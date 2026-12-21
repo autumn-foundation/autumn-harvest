@@ -18,6 +18,8 @@ mod activity_start;
 mod activity_task;
 mod activity_timeout;
 mod attempt_support;
+#[cfg(test)]
+mod bookkeeping_tests;
 mod cache_gauge;
 mod capability_miss;
 mod child_completion;

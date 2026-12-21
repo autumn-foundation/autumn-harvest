@@ -12951,7 +12951,7 @@ fn can803_cross_type_non_positive_sla_is_dropped() {
 /// one. Keep it in sync: `every_workflow_command_variant_is_classified`
 /// fails if a variant is missing from the table.
 #[allow(clippy::too_many_lines)]
-fn terminal_policy_cases() -> Vec<(&'static str, WorkflowCommand, &'static str)> {
+pub(super) fn terminal_policy_cases() -> Vec<(&'static str, WorkflowCommand, &'static str)> {
     vec![
         (
             "RecordMarker",
