@@ -118,6 +118,7 @@ impl DurableSource for PgDurableSource {
 /// The frames are the `/stream` frames, and the SSE `id:` is the offset.
 /// Auth and the 400 and 404 responses are the same as for `/stream`. The 503
 /// for a missing or unreachable LISTEN database applies to a live run only.
+/// The SQLite plugin needs no LISTEN database, so it never answers it.
 /// A live stream holds one `LISTEN` connection. A pooled connection is held
 /// for one page read only.
 pub(super) async fn stream_workflow_progress_durable(

@@ -161,7 +161,8 @@ impl ProgressSource for PgProgressSource {
 /// - `404` if the execution does not exist.
 /// - `503` if the LISTEN/NOTIFY database URL is not configured or the
 ///   notification database is unreachable. Both are server-side conditions,
-///   and retriable.
+///   and retriable. The SQLite plugin needs no URL, so it never answers this
+///   `503`.
 /// - A single `event: end` frame (then close) if the execution is already
 ///   terminal at connect.
 pub(super) async fn stream_workflow_progress(

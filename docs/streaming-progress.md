@@ -97,7 +97,8 @@ no-op: that context is never drained by the worker persist path.
 
 This is a **product-UX channel, not an audit record.**
 
-- **Dropped when nobody is listening.** Chunks ride Postgres `LISTEN`/`NOTIFY`.
+- **Dropped when nobody is listening.** Chunks ride Postgres `LISTEN`/`NOTIFY`,
+  or the in-process hub on SQLite.
   If no subscriber is connected to the execution's channel at publish time, the
   chunk is **dropped**. The durable workflow **result** remains authoritative —
   the stream is a convenience, never the source of truth.
@@ -216,6 +217,24 @@ Embedders should rate-limit stream opens and/or cap concurrent streams per user.
 A global concurrent-stream cap is a possible future enhancement; today it is the
 embedder's responsibility.
 
+## Backends
+
+Both backends serve both routes with the same frames, status codes and auth
+posture. The shared producer loops are in `stream_core` of the plugin.
+
+- **Postgres.** Live chunks and durable wakes ride `LISTEN`/`NOTIFY`. A live
+  stream holds one `LISTEN` connection. With no notification database URL,
+  a route answers `503`. The durable stream of a terminal run needs no URL.
+- **SQLite.** Each driver feeds an in-process stream hub. The hub stands in
+  for `LISTEN`, so neither route needs a URL, and neither answers that
+  `503`. A stream holds no connection. Its reads share the read connection
+  of the file. A stopped driver ends each open stream with
+  `listen_connection_closed`.
+- **The SQLite hub is in-process.** It reaches the readers in the process of
+  the driver only. A run that another process drives sends no live chunk
+  there. Its durable stream still reads the stored chunks at each keepalive
+  tick. See [`sqlite-plugin.md`](sqlite-plugin.md#progress-streams).
+
 ## Durable mode (issue #1974)
 
 The durable mode stores each chunk and lets a reader resume at any offset. The
@@ -326,7 +345,8 @@ late chunk. The truncation marker does not count as an offset.
   tokens in one chunk for a long run.
 - **Handler contexts.** A chunk from an update or query handler is not
   stored, as for `publish_progress`.
-- **Postgres only.** The SQLite runtime ignores durable chunks.
+- **Both backends.** The SQLite runtime stores durable chunks with the
+  same rules. See [Backends](#backends).
 - **Plain JSON at rest.** Payload codecs do not encrypt stored chunks. Do not
   put secrets in a chunk.
 - **Continue-as-new.** A successor is a new `exec_id` and a new stream.

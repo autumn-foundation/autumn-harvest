@@ -2565,6 +2565,9 @@ This backend assumes **one writer process** against **one** SQLite file:
   task, and flips it to `RUNNING`. Under the single-writer assumption this is
   exactly-once by construction — no two claimers race.
 - **Polling replaces `LISTEN`/`NOTIFY`** (see [§7](#7-the-drive-model)).
+  The progress streams of the plugin use an in-process hub instead. It
+  reaches the readers of the writer process only (see
+  [`sqlite-plugin.md`](sqlite-plugin.md#progress-streams)).
 - **Restart = drop the runtime + reopen the file** (see
   [§10](#10-durability-and-crash-recovery)).
 
@@ -2910,8 +2913,9 @@ on Postgres. They write nothing. SQLite has no `NOTIFY`, so a
   gets no sink, as on Postgres, so its chunks drop.
 
 The plugin installs a sink that feeds an in-process hub. The chunks and
-the wakes never leave the process. See
-[`sqlite-plugin.md`](sqlite-plugin.md#how-it-runs).
+the wakes never leave the process. `GET /workflows/{id}/stream` and
+`GET /workflows/{id}/stream/durable` read the hub and the stored chunks.
+See [`sqlite-plugin.md`](sqlite-plugin.md#progress-streams).
 
 `RecordLog` goes to `harvest_workflow_logs` when a log policy is set (issue
 #2468). Set it with `set_workflow_log_policy(Some(WorkflowLogPolicy::new()))`.

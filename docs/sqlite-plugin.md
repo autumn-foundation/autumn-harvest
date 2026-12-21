@@ -592,6 +592,7 @@ flowchart LR
   So a publish never blocks the driver. A durable chunk wakes the
   durable readers after its commit, and wakes that wait merge.
   `HarvestSqlite::subscribe_progress` and `subscribe_durable` read the hub.
+  The [progress streams](#progress-streams) read it too.
 - **Streams are in-process only.** A Postgres `NOTIFY` reaches each
   listener of the database. The hub reaches the readers in the driver's
   process only. Another process sees no chunk and no wake. A chunk with no reader drops, as a `NOTIFY` with no
@@ -911,6 +912,8 @@ stores, so it can be a subset of the Postgres body.
 | `GET /workflows/{id}/awaitables` | admin only |
 | `GET /workflows/{id}/stack` | also by-id |
 | `GET /workflows/{id}/history/export` | `payload_policy`, `max_bytes` |
+| `GET /workflows/{id}/stream` | live progress chunks, not admin-gated. See [Progress streams](#progress-streams) |
+| `GET /workflows/{id}/stream/durable` | `after` or `Last-Event-ID`. Stored chunks, not admin-gated. See [Progress streams](#progress-streams) |
 | `GET /admin/history/exports` | `workflow_name`, `state`, `state_group`, `updated_after`, `updated_before`, `shard_id`, `limit`, `payload_policy`, `max_bytes`. See [Batch history export](#batch-history-export) |
 | `GET /admin/history/export-sample` | admin only. `workflow_name`, `states`, `per_workflow`, `order`, `shard_id`, `payload_policy`, `max_bytes`. See [Replay sample export](#replay-sample-export) |
 | `GET /ui/workflows`, `/ui/workflows/{id}` | [Vantage](#vantage) |
@@ -1003,12 +1006,35 @@ links the epic. These are the routes of these groups:
 - the queue, worker, build routing and task eligibility routes, and
   `PATCH /tasks/{id}` (#2948);
 - `GET /admin/status` and `GET /admin/shards/health` (#2949);
-- the completion triggers and deliveries, the diagnosis and the stream
-  routes (#2941).
+- the completion triggers and deliveries, the diagnosis, the execution
+  event stream and the change stream (#2941).
 
 The test `route_parity` in the SQLite plugin suite holds this list. It fails
 when a listed route is served, or when a route answers `501` and is not
 listed.
+
+### Progress streams
+
+`GET /workflows/{id}/stream` and `GET /workflows/{id}/stream/durable` send
+the Postgres frames with the Postgres status codes. Both backends run the
+producer loops of `stream_core`. See
+[`streaming-progress.md`](streaming-progress.md).
+
+- The stream hub of the file stands in for `LISTEN`. So neither route needs
+  a notification URL, and neither answers the Postgres `503` for one.
+- `/stream` follows the run on the hub before it reads the run, as Postgres
+  opens `LISTEN` first. A terminal run gets one `end` frame.
+- `/stream/durable` reads the stored chunks in pages of 256. A live run
+  waits for the hub wake or the keepalive tick.
+- Each keepalive tick reads the state of the run. A purged run ends the
+  stream with `deleted`.
+- A stopped driver closes the hub. Each open stream then ends with
+  `{"error":"listen_connection_closed"}`, as a dropped `LISTEN` connection
+  does on Postgres.
+- A stream holds the Harvest of its file. A tenant stream holds the lease
+  of the tenant, so the tenant file stays open while the stream lives.
+- The hub reaches the readers of its own process only. See
+  [How it runs](#how-it-runs).
 
 ### Admin reads
 

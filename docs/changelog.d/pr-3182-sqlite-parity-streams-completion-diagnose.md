@@ -8,10 +8,9 @@ fails the cycle. A terminal or erased run takes no chunk, but the terminal
 cycle keeps the chunks that it published before its outcome. A purge
 removes the chunks with the run, and an erasure deletes them and reports
 `stream_chunks_deleted`. `SqliteRuntime::stream_chunks_after` and
-`SqliteReader::stream_chunks_after` read them. The stream routes follow
-in a later change. Tests: `durable_stream` in the SQLite integration
-suite, and the `bookkeeping` conformance scenario, which now compares the
-stored chunks of each run.
+`SqliteReader::stream_chunks_after` read them. Tests: `durable_stream` in
+the SQLite integration suite, and the `bookkeeping` conformance scenario,
+which now compares the stored chunks of each run.
 
 **The SQLite runtime delivers ephemeral progress.** It dropped each
 `ctx.publish_progress` chunk and each activity chunk before. The runtime
@@ -22,3 +21,14 @@ in-process stream hub from each driver. `HarvestSqlite::subscribe_progress`
 and `subscribe_durable` read it. The streams never leave the process.
 Tests: `publish_progress` in the SQLite integration suite and
 `sqlite::stream_hub` in the plugin.
+
+**The SQLite plugin serves the progress streams.** `GET
+/workflows/{id}/stream` and `GET /workflows/{id}/stream/durable` answered
+`501` on SQLite before. They now send the Postgres frames with the Postgres
+status codes, through the producer loops that both backends share. The
+stream hub of the file stands in for `LISTEN`. So neither route needs a
+notification URL, and neither answers the Postgres `503` for a missing one.
+A stopped driver ends each open stream with `listen_connection_closed`. A
+negative `Last-Event-ID` answers `400` on both backends. Tests:
+`stream_parity` and `tenant_parity` in the SQLite plugin suite, and
+`progress_stream_integration` on Postgres.
