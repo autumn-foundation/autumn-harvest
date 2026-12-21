@@ -138,9 +138,7 @@ fn append_in_tx(
         .prepare_cached(
             "SELECT 1 FROM harvest_stream_chunks WHERE exec_id = ?1 AND stream_offset = ?2",
         )?
-        .query_row(params![id, DURABLE_STREAM_TRUNCATION_OFFSET], |_| Ok(()))
-        .optional()?
-        .is_some();
+        .exists(params![id, DURABLE_STREAM_TRUNCATION_OFFSET])?;
     if truncated {
         return Ok(0);
     }
@@ -212,9 +210,7 @@ fn table_exists(conn: &Connection) -> SqliteResult<bool> {
         .prepare_cached(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'harvest_stream_chunks'",
         )?
-        .query_row([], |_| Ok(()))
-        .optional()?
-        .is_some())
+        .exists([])?)
 }
 
 /// Load up to `limit` chunks of `exec` above `after`, in offset order.
