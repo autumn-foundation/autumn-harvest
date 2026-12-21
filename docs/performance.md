@@ -3153,6 +3153,10 @@ standalone note rather than part of the claim-path attribution table above:
   dropped the old view. No query reads a view before the loop waits. That
   was 31.18% of the cart replay at N=800. The loop now publishes it when it
   waits or ends: -30.85% `Ir` for the cart, -22.88% heap blocks.
+* [`docs/performance-entity-snapshot-recorded-decode.md`](performance-entity-snapshot-recorded-decode.md)
+  — each replayed entity op deep-copied its recorded snapshot out of the
+  matcher, decoded the copy and freed it. The copy was 24.70% of the cart
+  replay at N=800.
 * [`docs/performance-entity-history-bytes.md`](performance-entity-history-bytes.md)
   — a keyed entity on `SqliteRuntime`, one drive per op. Each cycle
   serialized the whole history to count its bytes: 53.13% of all `Ir` at
