@@ -743,6 +743,10 @@ pub struct EventStreamStart {
 /// and whether a send failed. The cursor moves only after a row is sent. Reading the last row of
 /// `rows` instead would report a row that this call never sent when `try_send` fails partway. That
 /// would hand a reconnecting client a cursor past events it never received.
+///
+/// A row at or before `last_sent` is dropped. The `event_id` of a run only grows, so the client
+/// already holds that row. A source cursor that falls back to the start of the run then replays
+/// no event to the client.
 fn send_event_rows(
     rows: &[StreamedEvent],
     mut last_sent: Option<i32>,
@@ -750,6 +754,9 @@ fn send_event_rows(
 ) -> (Option<i32>, Option<&'static str>, bool) {
     let mut found_terminal: Option<&'static str> = None;
     for row in rows {
+        if last_sent.is_some_and(|sent| row.event_id <= sent) {
+            continue;
+        }
         let frame = execution_event_frame(row.event_id, &row.event_type, row.data.clone());
         if tx.try_send(Ok(frame)).is_err() {
             return (last_sent, None, true);

@@ -64,12 +64,8 @@ impl RowCursor {
     /// A cursor of another shard is translated through its `event_id`.
     /// Compared directly with `id > row_id`, it would skip every later event
     /// when the target ids are lower. It would replay copied history when the
-    /// target ids are higher.
-    ///
-    /// The cursor falls back to `-1` when no `event_id` is known yet, or when
-    /// the target holds no row for it. The stream then resumes from the start,
-    /// bounded by the buffer depth. A failed lookup returns an error and keeps
-    /// the old shard, so the next read translates again.
+    /// target ids are higher. A failed lookup returns an error and keeps the
+    /// old shard, so the next read translates again.
     async fn follow_to(
         &mut self,
         conn: &mut AsyncPgConnection,
@@ -79,13 +75,48 @@ impl RowCursor {
         if shard == self.shard {
             return Ok(());
         }
-        self.row_id = match self.event_id {
-            Some(event_id) => store::row_id_for_event_id(conn, exec_id, event_id)
-                .await?
-                .unwrap_or(-1),
-            None => -1,
-        };
+        self.translate(conn, exec_id).await?;
         self.shard = shard;
+        Ok(())
+    }
+
+    /// Whether `rows`, read after this cursor, show that `row_id` names an
+    /// earlier copy of the run on the same shard.
+    ///
+    /// A move back to a shard deletes the old copy of the run there. It then
+    /// writes the history again with new, higher row ids. So the shard alone
+    /// does not tell a stale cursor. Rows that follow a valid cursor always
+    /// carry a higher `event_id`. A first row at or before `event_id` shows
+    /// that the cursor names the earlier copy.
+    const fn names_an_earlier_copy(&self, rows: &[HarvestEvent]) -> bool {
+        matches!(
+            (self.event_id, rows.first()),
+            (Some(event_id), Some(first)) if first.event_id <= event_id
+        )
+    }
+
+    /// Set `row_id` to the row of `event_id` on the shard of `conn`.
+    ///
+    /// The cursor falls back to `-1` when no `event_id` is known yet, or when
+    /// the shard holds no row for it. It then forgets `event_id` too, so the
+    /// pair stays consistent. Each read then loads at most the buffer depth,
+    /// from the first event on. The stream loop drops each event that it
+    /// already sent, so the client gets no event twice.
+    async fn translate(
+        &mut self,
+        conn: &mut AsyncPgConnection,
+        exec_id: ExecutionId,
+    ) -> HarvestResult<()> {
+        let row_id = match self.event_id {
+            Some(event_id) => store::row_id_for_event_id(conn, exec_id, event_id).await?,
+            None => None,
+        };
+        if let Some(row_id) = row_id {
+            self.row_id = row_id;
+        } else {
+            self.row_id = -1;
+            self.event_id = None;
+        }
         Ok(())
     }
 
@@ -175,7 +206,9 @@ impl EventSource for PgEventSource {
     /// fence ends the stream.
     ///
     /// One checkout gives the live shard and its connection. The cursor moves onto that shard
-    /// before the query, so a read after a migration never compares ids of two shards.
+    /// before the query, so a read after a migration never compares ids of two shards. A read
+    /// that finds an earlier copy of the run on the same shard translates the cursor and reads
+    /// again.
     async fn read_after(&mut self) -> EventRead {
         let (mut conn, shard) =
             match stream_conn_and_shard_for_execution(&self.api_state, self.exec_id).await {
@@ -191,7 +224,7 @@ impl EventSource for PgEventSource {
         {
             return EventRead::Skip;
         }
-        let Ok(rows) = store::load_events_after_row_id(
+        let Ok(mut rows) = store::load_events_after_row_id(
             &mut conn,
             self.exec_id,
             self.cursor.row_id,
@@ -201,6 +234,30 @@ impl EventSource for PgEventSource {
         else {
             return EventRead::Skip;
         };
+        // A move back to this shard wrote the history again. Translate the
+        // cursor and read again once. A failure keeps the cursor, so the next
+        // read finds the earlier copy again.
+        if self.cursor.names_an_earlier_copy(&rows) {
+            if self
+                .cursor
+                .translate(&mut conn, self.exec_id)
+                .await
+                .is_err()
+            {
+                return EventRead::Skip;
+            }
+            let Ok(again) = store::load_events_after_row_id(
+                &mut conn,
+                self.exec_id,
+                self.cursor.row_id,
+                self.buf_limit,
+            )
+            .await
+            else {
+                return EventRead::Skip;
+            };
+            rows = again;
+        }
         if let Some(last) = rows.last() {
             self.cursor.advance(last);
         }
@@ -485,4 +542,49 @@ pub(super) async fn stream_execution_events(
     Sse::new(rx)
         .keep_alive(KeepAlive::new().interval(keepalive_interval).text("ping"))
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(id: i64, event_id: i32) -> HarvestEvent {
+        HarvestEvent {
+            id,
+            workflow_exec_id: uuid::Uuid::nil(),
+            event_id,
+            event_type: "TimerFired".to_owned(),
+            event_data: serde_json::json!({}),
+            timestamp: jiff::Timestamp::UNIX_EPOCH,
+        }
+    }
+
+    fn cursor(row_id: i64, event_id: Option<i32>) -> RowCursor {
+        RowCursor {
+            shard: ShardId::new(0),
+            row_id,
+            event_id,
+        }
+    }
+
+    /// A move back writes the history again with higher row ids. The first
+    /// row after the old cursor then carries an `event_id` that the cursor
+    /// already passed.
+    #[test]
+    fn a_first_row_at_or_before_the_cursor_names_an_earlier_copy() {
+        let stale = cursor(4, Some(2));
+        assert!(stale.names_an_earlier_copy(&[row(9, 0), row(10, 1)]));
+        assert!(stale.names_an_earlier_copy(&[row(11, 2), row(12, 3)]));
+    }
+
+    #[test]
+    fn rows_after_a_valid_cursor_name_no_earlier_copy() {
+        let valid = cursor(4, Some(2));
+        assert!(!valid.names_an_earlier_copy(&[row(5, 3), row(6, 4)]));
+        assert!(!valid.names_an_earlier_copy(&[]));
+        assert!(
+            !cursor(-1, None).names_an_earlier_copy(&[row(1, 0)]),
+            "a cursor with no event_id reads from the start"
+        );
+    }
 }
