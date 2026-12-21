@@ -9,9 +9,9 @@ use super::parsing::parse_execution_id;
 use super::state::HarvestApiState;
 use super::workflow_detail::is_terminal_state;
 use crate::stream_core::{
-    LeftFence, PROGRESS_STREAM_CHANNEL_CAPACITY, PROGRESS_STREAM_KEEPALIVE, ProgressPoll,
-    ProgressSource, ProgressWake, ShardRecheck, end_frame, end_reason_of_state, poll_of_state,
-    run_progress_stream,
+    LeftFence, PROGRESS_STREAM_CHANNEL_CAPACITY, ProgressPoll, ProgressSource, ProgressWake,
+    ShardRecheck, end_frame, end_reason_of_state, poll_of_state, progress_stream_tick,
+    run_progress_stream, sse_response,
 };
 use autumn_harvest::notify::{ProgressWaitOutcome, WorkflowProgressListener};
 use autumn_harvest::schema::harvest_workflow_executions;
@@ -168,7 +168,7 @@ pub(super) async fn stream_workflow_progress(
     Extension(api_state): Extension<HarvestApiState>,
     Path(exec_id_raw): Path<String>,
 ) -> axum::response::Response {
-    use axum::response::sse::{Event, KeepAlive, Sse};
+    use axum::response::sse::Event;
 
     // Parse execution ID (400 on malformed).
     let exec_id = match parse_execution_id(&exec_id_raw) {
@@ -231,9 +231,7 @@ pub(super) async fn stream_workflow_progress(
 
     // Terminal-close poll cadence, bounded by a modest default and shortenable
     // via the shared SSE keepalive config.
-    let keepalive = api_state
-        .sse_keepalive_interval()
-        .min(PROGRESS_STREAM_KEEPALIVE);
+    let keepalive = progress_stream_tick(api_state.sse_keepalive_interval());
 
     // Bounded channel. `try_send` pushes chunks without blocking, so a slow
     // client can only cause chunk drops. It never causes unbounded buffering or
@@ -264,7 +262,5 @@ pub(super) async fn stream_workflow_progress(
         ));
     }
 
-    Sse::new(rx)
-        .keep_alive(KeepAlive::new().interval(keepalive).text("ping"))
-        .into_response()
+    sse_response(rx, keepalive)
 }

@@ -24,7 +24,7 @@ use autumn_web::reexports::axum;
 use axum::Router;
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
-use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::sse::Event;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use serde::Deserialize;
@@ -35,9 +35,9 @@ use super::{HarvestSqlite, HarvestSqliteError};
 use crate::api::is_terminal_state;
 use crate::stream_core::{
     DurableRead, DurableSource, DurableStart, DurableWake, LeftFence,
-    PROGRESS_STREAM_CHANNEL_CAPACITY, PROGRESS_STREAM_KEEPALIVE, ProgressPoll, ProgressSource,
-    ProgressWake, durable_stream_cursor, end_frame, end_reason_of_state, poll_of_state,
-    run_durable_stream, run_progress_stream,
+    PROGRESS_STREAM_CHANNEL_CAPACITY, ProgressPoll, ProgressSource, ProgressWake,
+    durable_stream_cursor, end_frame, end_reason_of_state, poll_of_state, progress_stream_tick,
+    run_durable_stream, run_progress_stream, sse_response,
 };
 
 /// The two progress stream routes. Neither is admin-gated.
@@ -63,23 +63,9 @@ struct SqliteDurableStreamQuery {
     after: Option<u64>,
 }
 
-/// The tick of a stream: the configured SSE keepalive, capped as on
-/// Postgres.
+/// The tick of a stream, as on Postgres.
 fn keepalive(state: &ApiState) -> Duration {
-    state
-        .flags
-        .sse_keepalive_interval()
-        .min(PROGRESS_STREAM_KEEPALIVE)
-}
-
-/// The SSE response over `rx`, with the keepalive comments of Postgres.
-fn sse(
-    rx: futures::channel::mpsc::Receiver<Result<Event, Infallible>>,
-    keepalive: Duration,
-) -> Response {
-    Sse::new(rx)
-        .keep_alive(KeepAlive::new().interval(keepalive).text("ping"))
-        .into_response()
+    progress_stream_tick(state.flags.sse_keepalive_interval())
 }
 
 /// The state of `exec`. A missing run is the `404` of the Postgres route.
@@ -176,7 +162,7 @@ async fn stream_progress(
         };
         tokio::spawn(run_progress_stream(source, keepalive, tx));
     }
-    sse(rx, keepalive)
+    sse_response(rx, keepalive)
 }
 
 /// The stored chunks of one run, and the durable wakes of the hub.
@@ -273,5 +259,5 @@ async fn stream_durable(
         wakes,
     };
     tokio::spawn(run_durable_stream(source, cursor, start, keepalive, tx));
-    sse(rx, keepalive)
+    sse_response(rx, keepalive)
 }

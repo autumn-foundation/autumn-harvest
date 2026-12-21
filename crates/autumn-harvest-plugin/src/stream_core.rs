@@ -68,6 +68,25 @@ pub fn listen_closed_frame() -> Event {
 /// modest default keeps close latency bounded.
 pub const PROGRESS_STREAM_KEEPALIVE: Duration = Duration::from_secs(5);
 
+/// The tick of a progress stream: the configured SSE keepalive, capped at
+/// [`PROGRESS_STREAM_KEEPALIVE`].
+pub fn progress_stream_tick(configured: Duration) -> Duration {
+    configured.min(PROGRESS_STREAM_KEEPALIVE)
+}
+
+/// The SSE response over `rx`. axum sends a `: ping` comment at each
+/// `keepalive`, so a proxy does not idle the connection.
+pub fn sse_response(
+    rx: futures::channel::mpsc::Receiver<Result<Event, Infallible>>,
+    keepalive: Duration,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    use axum::response::sse::{KeepAlive, Sse};
+    Sse::new(rx)
+        .keep_alive(KeepAlive::new().interval(keepalive).text("ping"))
+        .into_response()
+}
+
 /// Bounded producer→SSE channel capacity for the progress stream.
 ///
 /// Progress is a best-effort side channel. Chunks are sent non-blocking
