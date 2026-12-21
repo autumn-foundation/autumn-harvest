@@ -904,6 +904,15 @@ impl WorkflowChangeSignal {
         self.closed.store(true, Ordering::Release);
         self.notify.notify_one();
     }
+
+    /// The changes that no frame counted yet, and whether a source closed.
+    #[cfg(test)]
+    pub(crate) fn pending(&self) -> (u64, bool) {
+        (
+            self.count.load(Ordering::Relaxed),
+            self.closed.load(Ordering::Acquire),
+        )
+    }
 }
 
 /// The `changed` frame. It names no run and holds no payload.

@@ -307,6 +307,54 @@ async fn a_change_note_wakes_the_event_readers_of_its_run() {
     );
 }
 
+/// One drain counts one notification for each run that it names. Postgres
+/// sends one `NOTIFY` for each run that a transaction changed, whatever the
+/// kind of the change.
+#[tokio::test]
+async fn a_change_note_counts_one_notification_for_each_run() {
+    let (hub, _sink) = hub();
+    let (a, b) = (ExecutionId::new(), ExecutionId::new());
+    let first = hub.subscribe_changes();
+    let second = hub.subscribe_changes();
+    hub.changed(&[
+        ChangeNote::new(a, ChangeKind::Events, 3),
+        ChangeNote::new(a, ChangeKind::Row, 1),
+        ChangeNote::new(b, ChangeKind::Events, 1),
+    ]);
+    assert_eq!(first.signal().pending(), (2, false));
+    assert_eq!(second.signal().pending(), (2, false));
+
+    // A row change with no event is a change too.
+    hub.changed(&[ChangeNote::new(b, ChangeKind::Row, 1)]);
+    assert_eq!(first.signal().pending(), (3, false));
+
+    drop((first, second));
+    assert_eq!(hub.change_channels(), 0, "a dropped reader leaves the hub");
+    hub.changed(&[events_note(a)]);
+}
+
+/// The drop of the runtime sink closes each change reader. A later reader
+/// gets a closed signal at once.
+#[tokio::test]
+async fn dropping_the_sink_closes_each_change_reader() {
+    let (hub, sink) = hub();
+    let early = hub.subscribe_changes();
+    drop(sink);
+    assert_eq!(early.signal().pending(), (0, true));
+    let late = hub.subscribe_changes();
+    assert_eq!(late.signal().pending(), (0, true));
+    assert_eq!(hub.change_channels(), 0);
+}
+
+/// A dropped hub closes each change reader, also while no sink closed it.
+#[tokio::test]
+async fn a_dropped_hub_closes_each_change_reader() {
+    let hub = Arc::new(StreamHub::default());
+    let reader = hub.subscribe_changes();
+    drop(hub);
+    assert_eq!(reader.signal().pending(), (0, true));
+}
+
 /// The drop of the runtime sink closes the hub. Each reader sees the end,
 /// and a later reader sees it at once.
 #[tokio::test]
@@ -530,6 +578,7 @@ async fn a_driver_sends_the_change_notes_of_its_runs_to_its_hub() {
         .exec_id;
     let mut events = harvest.subscribe_events(exec);
     let mut durable = harvest.subscribe_durable(exec);
+    let changes = harvest.subscribe_changes();
     harvest
         .signal(exec, "go", Value::Null, None)
         .await
@@ -540,9 +589,14 @@ async fn a_driver_sends_the_change_notes_of_its_runs_to_its_hub() {
         None,
         "an appended event is no durable wake"
     );
+    assert!(
+        changes.signal().pending().0 >= 1,
+        "the change reader counts the signal"
+    );
 
     driver.shutdown().await;
     assert_eq!(woken_within(&mut events, COMES).await, Some(false));
+    assert!(changes.signal().pending().1, "a shutdown closes the reader");
 }
 
 /// A tenant driver gives the progress of its runs to its own hub.

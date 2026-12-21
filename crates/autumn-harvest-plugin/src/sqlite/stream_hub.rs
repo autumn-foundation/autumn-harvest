@@ -21,6 +21,8 @@ use autumn_harvest_sqlite::ProgressSink;
 use autumn_harvest_sqlite::change_notes::ChangeNote;
 use tokio::sync::{broadcast, watch};
 
+use crate::stream_core::WorkflowChangeSignal;
+
 /// The live chunks that wait for one reader of a run. A reader that falls
 /// further behind loses the oldest chunks, and the publish never blocks.
 pub const PROGRESS_HUB_CAPACITY: usize = 256;
@@ -49,6 +51,9 @@ struct HubState {
     durable: HashMap<ExecutionId, watch::Sender<u64>>,
     /// The event wake count of each run, merged as the durable wakes are.
     events: HashMap<ExecutionId, watch::Sender<u64>>,
+    /// The signal of each change stream reader, by its subscription id.
+    #[allow(dead_code)]
+    changes: HashMap<u64, Arc<WorkflowChangeSignal>>,
 }
 
 /// The wakes that a [`DurableSubscription`] follows.
@@ -157,6 +162,16 @@ impl StreamHub {
         }
     }
 
+    /// Follow the changes of every run of the file.
+    #[allow(dead_code)]
+    pub(crate) fn subscribe_changes(self: &Arc<Self>) -> ChangeSubscription {
+        ChangeSubscription {
+            hub: Arc::downgrade(self),
+            id: 0,
+            signal: Arc::default(),
+        }
+    }
+
     /// Wake the event readers of each run in `notes`.
     ///
     /// Postgres sends one `NOTIFY` on the events channel for an append and
@@ -251,6 +266,12 @@ impl StreamHub {
     fn event_channels(&self) -> usize {
         self.lock().events.len()
     }
+
+    /// The change stream readers.
+    #[cfg(test)]
+    fn change_channels(&self) -> usize {
+        self.lock().changes.len()
+    }
 }
 
 /// What one wait on a [`ProgressSubscription`] got.
@@ -340,6 +361,25 @@ impl Drop for DurableSubscription {
 
 /// The event wakes of one run. It waits as a [`DurableSubscription`] does.
 pub type EventSubscription = DurableSubscription;
+
+/// The changes of every run of one file, for one change stream.
+///
+/// The hub notes each change on the signal while the subscription lives.
+/// The subscription does not keep the hub. A dropped hub closes the signal.
+#[allow(dead_code)]
+pub struct ChangeSubscription {
+    hub: Weak<StreamHub>,
+    id: u64,
+    signal: Arc<WorkflowChangeSignal>,
+}
+
+#[allow(dead_code)]
+impl ChangeSubscription {
+    /// The signal that the producer of the change stream reads.
+    pub(crate) fn signal(&self) -> Arc<WorkflowChangeSignal> {
+        Arc::clone(&self.signal)
+    }
+}
 
 /// The progress sink of the runtime of one file.
 ///

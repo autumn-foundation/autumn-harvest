@@ -1,9 +1,11 @@
-//! `GET /workflows/{id}/stream`, `GET /workflows/{id}/stream/durable` and
-//! `GET /executions/{exec_id}/events/stream` on the SQLite plugin.
+//! `GET /workflows/{id}/stream`, `GET /workflows/{id}/stream/durable`,
+//! `GET /executions/{exec_id}/events/stream` and
+//! `GET /workflows/changes/stream` on the SQLite plugin.
 //!
 //! Each test mirrors a test of `progress_stream_integration.rs`,
-//! `sse_stream_tests.rs` or `read_path_decode_integration.rs`. Both suites
-//! call the frame checks of `support/wire_contract.rs`.
+//! `sse_stream_tests.rs`, `read_path_decode_integration.rs` or
+//! `workflow_filter_integration.rs`. Both suites call the frame checks of
+//! `support/wire_contract.rs`.
 //!
 //! The Postgres suite starts a run before its worker. The SQLite driver
 //! runs a run at its start. So a run here waits for the `go` signal first
@@ -133,6 +135,15 @@ async fn effects_wf(ctx: &WorkflowContext, n: u32) -> Result<u32, String> {
     Ok(n)
 }
 
+/// Upserts one search attribute, then waits for `go`.
+#[workflow]
+async fn attrs_wf(ctx: &WorkflowContext, _input: Value) -> Result<Value, String> {
+    ctx.upsert_search_attrs([("phase".to_owned(), Some(json!("blocked")))])
+        .map_err(|e| e.to_string())?;
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    Ok(json!("tagged"))
+}
+
 /// Set once the run of [`redriven_wf`] may wait instead of failing. Only
 /// one test starts it.
 static REDRIVE_HEALED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -183,7 +194,8 @@ fn boot_with(profile: &str, decode: bool) -> Fixture {
             held_wf,
             echo_wf,
             effects_wf,
-            redriven_wf
+            redriven_wf,
+            attrs_wf
         ])
         .activities(activities![speak])
         .api(PREFIX);
@@ -278,6 +290,37 @@ impl Fixture {
             .oneshot(builder.body(Body::empty()).unwrap())
             .await
             .expect("stream request")
+    }
+
+    async fn patch(&self, uri: &str, body: &Value) -> StatusCode {
+        let request = Request::builder()
+            .method("PATCH")
+            .uri(format!("{PREFIX}{uri}"))
+            .header("host", super::token_contract::HOST)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        self.app
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("patch request")
+            .status()
+    }
+
+    /// Set the triage owner of `exec`.
+    async fn triage(&self, exec: ExecutionId, owner: &str) {
+        let status = self
+            .patch(
+                &format!("/workflows/{exec}/triage"),
+                &json!({ "owner": owner }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    async fn changes(&self) -> axum::response::Response {
+        self.get("/workflows/changes/stream", None).await
     }
 
     async fn events(
@@ -1233,4 +1276,195 @@ async fn sse_stream_audits_its_open_and_its_close() {
         Vec::<Value>::new()
     );
     fx.assert_replays(exec, held_wf_info()).await;
+}
+
+// ── `GET /workflows/changes/stream` ───────────────────────────────────────────
+
+/// The longest wait for a `changed` frame that must come.
+const CHANGE_DEADLINE: Duration = Duration::from_secs(10);
+
+/// A quiet time longer than the gap between two `changed` frames. A change
+/// that a frame has not counted yet shows within it.
+const CHANGE_QUIET: Duration = Duration::from_millis(1500);
+
+/// The frames of one open change stream, read one at a time.
+struct ChangeReader {
+    stream: axum::body::BodyDataStream,
+    buf: String,
+}
+
+impl ChangeReader {
+    fn new(resp: axum::response::Response) -> Self {
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["content-type"], "text/event-stream");
+        Self {
+            stream: resp.into_body().into_data_stream(),
+            buf: String::new(),
+        }
+    }
+
+    /// The next frame, or `None` at the end of the body or of `wait`.
+    async fn next(&mut self, wait: Duration) -> Option<SseFrame> {
+        let sleep = tokio::time::sleep(wait);
+        tokio::pin!(sleep);
+        loop {
+            while let Some(idx) = self.buf.find("\n\n") {
+                let raw: String = self.buf[..idx].to_string();
+                self.buf.drain(..idx + 2);
+                if let Some(frame) = wire_contract::parse_sse_frame(&raw) {
+                    return Some(frame);
+                }
+            }
+            tokio::select! {
+                () = &mut sleep => return None,
+                chunk = self.stream.next() => match chunk {
+                    Some(Ok(bytes)) => self.buf.push_str(&String::from_utf8_lossy(&bytes)),
+                    Some(Err(_)) | None => return None,
+                }
+            }
+        }
+    }
+
+    /// The count of the next `changed` frame, after its shape check.
+    async fn changed(&mut self) -> u64 {
+        let frame = self
+            .next(CHANGE_DEADLINE)
+            .await
+            .expect("a changed frame comes");
+        wire_contract::changed_frame_shape(&frame)
+    }
+
+    /// Read until no frame comes for [`CHANGE_QUIET`].
+    async fn settle(&mut self) {
+        while let Some(frame) = self.next(CHANGE_QUIET).await {
+            wire_contract::changed_frame_shape(&frame);
+        }
+    }
+}
+
+/// The twin of `change_stream_sends_changed_after_an_event`. A frame names
+/// no run and holds no payload.
+#[tokio::test(flavor = "multi_thread")]
+async fn change_stream_sends_changed_after_an_event() {
+    let fx = boot("dev");
+    let mut reader = ChangeReader::new(fx.changes().await);
+    let exec = fx
+        .start_with("echo_wf", json!({"secret": "TimerFired"}))
+        .await;
+    let frame = reader
+        .next(CHANGE_DEADLINE)
+        .await
+        .expect("a changed frame after the start");
+    wire_contract::changed_frame_shape(&frame);
+    assert!(!frame.data.contains(&exec.to_string()), "{frame:?}");
+    assert!(!frame.data.contains("TimerFired"), "{frame:?}");
+    fx.wait_for_state(exec, "COMPLETED").await;
+    fx.assert_replays(exec, echo_wf_info()).await;
+}
+
+/// The twin of `change_stream_needs_admin_and_a_notification_url`. The
+/// route is admin-gated. The in-process hub stands in for `LISTEN`, so the
+/// stream needs no notification URL and never answers `503`.
+#[tokio::test(flavor = "multi_thread")]
+async fn change_stream_needs_admin_and_no_notification_url() {
+    let prod = boot("prod");
+    assert_eq!(prod.changes().await.status(), StatusCode::UNAUTHORIZED);
+
+    let dev = boot("dev");
+    let resp = dev.changes().await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["content-type"], "text/event-stream");
+}
+
+/// The twin of `change_stream_ends_with_stream_error_when_a_listener_closes`.
+/// A stopped driver closes the hub, as a dropped `LISTEN` connection does.
+#[tokio::test(flavor = "multi_thread")]
+async fn change_stream_ends_with_stream_error_when_the_driver_stops() {
+    let fx = boot("dev");
+    let mut reader = ChangeReader::new(fx.changes().await);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    fx.handle.shutdown().await.expect("shutdown");
+    let frame = reader
+        .next(CHANGE_DEADLINE)
+        .await
+        .expect("a stream-error frame after the driver stops");
+    wire_contract::change_stream_error_shape(&frame);
+    assert!(
+        reader.next(CHANGE_QUIET).await.is_none(),
+        "the stream ends after its error frame"
+    );
+}
+
+/// The twin of `change_stream_signals_a_triage_update`. A triage update
+/// appends no event, but `owner` is a list filter.
+#[tokio::test(flavor = "multi_thread")]
+async fn change_stream_signals_a_triage_update() {
+    let fx = boot("dev");
+    let exec = fx.start("held_wf").await;
+    fx.wait_for_state(exec, "RUNNING").await;
+    let mut reader = ChangeReader::new(fx.changes().await);
+    reader.settle().await;
+    let before = fx.handle.history(exec).await.expect("history").len();
+
+    fx.triage(exec, "alice").await;
+    reader.changed().await;
+    assert_eq!(
+        fx.handle.history(exec).await.expect("history").len(),
+        before,
+        "a triage update appends no event"
+    );
+    fx.go(exec).await;
+    fx.wait_for_state(exec, "COMPLETED").await;
+    fx.assert_replays(exec, held_wf_info()).await;
+}
+
+/// The twin of `change_stream_signals_a_search_attribute_update`. The run
+/// upserts its search attributes, then parks on a signal wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn change_stream_signals_a_search_attribute_update() {
+    let fx = boot("dev");
+    let mut reader = ChangeReader::new(fx.changes().await);
+    let exec = fx.start("attrs_wf").await;
+    reader.changed().await;
+    let attrs = fx
+        .handle
+        .describe(exec)
+        .await
+        .expect("describe")
+        .summary
+        .search_attributes
+        .into_value()
+        .unwrap_or_default();
+    assert_eq!(attrs.get("phase"), Some(&json!("blocked")));
+    fx.go(exec).await;
+    fx.wait_for_state(exec, "COMPLETED").await;
+    fx.assert_replays(exec, attrs_wf_info()).await;
+}
+
+/// Changes within the gap after a frame join into the next frame. Each run
+/// that a write changed counts one notification, as one Postgres `NOTIFY`.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_changes_within_a_second_join_into_one_frame() {
+    let fx = boot("dev");
+    let (a, b) = (fx.start("held_wf").await, fx.start("held_wf").await);
+    fx.wait_for_state(a, "RUNNING").await;
+    fx.wait_for_state(b, "RUNNING").await;
+    let mut reader = ChangeReader::new(fx.changes().await);
+    reader.settle().await;
+
+    fx.triage(a, "alice").await;
+    assert_eq!(reader.changed().await, 1);
+    fx.triage(b, "bob").await;
+    fx.triage(a, "carol").await;
+    assert_eq!(reader.changed().await, 2, "two changes join into one frame");
+    assert!(
+        reader.next(CHANGE_QUIET).await.is_none(),
+        "no change is left"
+    );
+
+    for exec in [a, b] {
+        fx.go(exec).await;
+        fx.wait_for_state(exec, "COMPLETED").await;
+        fx.assert_replays(exec, held_wf_info()).await;
+    }
 }
