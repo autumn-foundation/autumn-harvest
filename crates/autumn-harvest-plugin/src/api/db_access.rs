@@ -154,6 +154,26 @@ pub(super) async fn stream_conn_for_execution(
     )
 }
 
+/// [`stream_conn_for_execution`], also returning the shard of the connection.
+///
+/// A read with a shard-local cursor needs both. One checkout gives both, so
+/// the read never resolves the shard a second time.
+pub(super) async fn stream_conn_and_shard_for_execution(
+    api_state: &HarvestApiState,
+    exec_id: ExecutionId,
+) -> FencedCheckout<(PoolConn, ShardId)> {
+    let Ok(pool) = api_state.storage_pool() else {
+        return FencedCheckout::Retry;
+    };
+    FencedCheckout::from_result(
+        ::autumn_harvest::shard_rebalance::conn_for_execution_forwarded_with_shard(
+            pool.sharded_pool(),
+            exec_id,
+        )
+        .await,
+    )
+}
+
 /// The shard `exec_id` lives on now, for an SSE producer's listener rebind.
 /// The walk follows the forwarding pointer with a checkout on each hop, so
 /// a run that moved outside the fence is caught here first.

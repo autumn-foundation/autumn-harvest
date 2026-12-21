@@ -3,8 +3,8 @@
 use super::audit_list::audit_context;
 use super::auth::has_harvest_admin_access;
 use super::db_access::{
-    FencedCheckout, db_conn_for_execution, load_execution, stream_conn_for_execution,
-    stream_live_shard,
+    FencedCheckout, db_conn_for_execution, db_conn_for_execution_with_shard, load_execution,
+    stream_conn_and_shard_for_execution, stream_live_shard,
 };
 use super::decode::{read_path_decoder, sse_frame_data};
 use super::errors::map_error;
@@ -16,6 +16,7 @@ use crate::stream_core::{
     end_reason_of_state, run_event_stream,
 };
 use autumn_harvest::audit::{self, OP_PAYLOAD_DECODE_READ};
+use autumn_harvest::error::HarvestResult;
 use autumn_harvest::models::HarvestEvent;
 use autumn_harvest::notify::{WorkflowEventListener, WorkflowEventWaitOutcome};
 use autumn_harvest::payload_codec::PayloadCodecs;
@@ -27,6 +28,7 @@ use autumn_web::session::Session;
 use axum::Extension;
 use axum::extract::Path;
 use axum::response::IntoResponse;
+use diesel_async::AsyncPgConnection;
 
 // ── SSE execution event stream ──────────────────────────────────
 
@@ -41,6 +43,59 @@ fn streamed_event(row: &HarvestEvent, decoder: Option<&PayloadCodecs>) -> Stream
     }
 }
 
+/// The read cursor of a Postgres event stream.
+///
+/// `row_id` is a `harvest_events.id`. Each shard has its own `id` sequence, so
+/// the cursor keeps the shard that `row_id` belongs to. A migration copies
+/// `event_id` byte-for-byte but never `id`.
+struct RowCursor {
+    /// The shard that `row_id` belongs to.
+    shard: ShardId,
+    /// The `harvest_events.id` of the last row read. `-1` reads from the start.
+    row_id: i64,
+    /// The stable per-execution twin of `row_id`. A move to another shard
+    /// translates the cursor with it. See `store::row_id_for_event_id`.
+    event_id: Option<i32>,
+}
+
+impl RowCursor {
+    /// Move the cursor onto `shard`, the shard of `conn`, before a read there.
+    ///
+    /// A cursor of another shard is translated through its `event_id`.
+    /// Compared directly with `id > row_id`, it would skip every later event
+    /// when the target ids are lower. It would replay copied history when the
+    /// target ids are higher.
+    ///
+    /// The cursor falls back to `-1` when no `event_id` is known yet, or when
+    /// the target holds no row for it. The stream then resumes from the start,
+    /// bounded by the buffer depth. A failed lookup returns an error and keeps
+    /// the old shard, so the next read translates again.
+    async fn follow_to(
+        &mut self,
+        conn: &mut AsyncPgConnection,
+        exec_id: ExecutionId,
+        shard: ShardId,
+    ) -> HarvestResult<()> {
+        if shard == self.shard {
+            return Ok(());
+        }
+        self.row_id = match self.event_id {
+            Some(event_id) => store::row_id_for_event_id(conn, exec_id, event_id)
+                .await?
+                .unwrap_or(-1),
+            None => -1,
+        };
+        self.shard = shard;
+        Ok(())
+    }
+
+    /// Move the cursor to `row`, the last row of a read.
+    const fn advance(&mut self, row: &HarvestEvent) {
+        self.row_id = row.id;
+        self.event_id = Some(row.event_id);
+    }
+}
+
 /// The Postgres source of an execution event stream: a `LISTEN` connection on
 /// `harvest_events`, on the shard that holds the run.
 struct PgEventSource {
@@ -50,11 +105,8 @@ struct PgEventSource {
     listener: WorkflowEventListener,
     /// The shard of the listener. The close audit names it.
     listener_shard: ShardId,
-    /// The `harvest_events.id` of the last row read, local to `listener_shard`.
-    last_seen_id: i64,
-    /// The stable per-execution twin of `last_seen_id`. The shard rebind
-    /// translates the cursor with it. See `store::row_id_for_event_id`.
-    last_seen_event_id: Option<i32>,
+    /// The read cursor. Each read moves it onto the shard that it reads.
+    cursor: RowCursor,
     /// The most rows that one read loads, so a burst stays bounded in memory.
     buf_limit: Option<i64>,
 }
@@ -68,46 +120,21 @@ impl EventSource for PgEventSource {
     /// would silently degrade from event-driven to poll-only delivery for the rest of its life once
     /// a migration happens.
     ///
+    /// The rebind moves the listener only. The loop calls it at most once per keepalive, so a read
+    /// can reach a new shard first. Thus each read translates the cursor itself. See
+    /// [`RowCursor::follow_to`].
+    ///
     /// A fenced miss ends the stream. The run moved to a shard the policy never saw.
     async fn follow(&mut self) -> Result<(), LeftFence> {
         let current_shard = match stream_live_shard(&self.api_state, self.exec_id).await {
-            FencedCheckout::Ready(shard) => Some(shard),
-            FencedCheckout::Retry => None,
+            FencedCheckout::Ready(shard) => shard,
+            FencedCheckout::Retry => return Ok(()),
             FencedCheckout::LeftFence => return Err(LeftFence),
         };
-        if let Some(current_shard) = current_shard
-            && current_shard != self.listener_shard
+        if current_shard != self.listener_shard
             && let Ok(url) = self.api_state.sse_notification_url(current_shard)
             && let Ok(l) = WorkflowEventListener::connect(&url).await
         {
-            // Translate the resume cursor to the shard being rebound to. `last_seen_id` is
-            // `harvest_events.id`, local to whichever database currently holds it. The NEW shard
-            // has its own, unrelated `id` sequence. Comparing directly via `id > last_seen_id`
-            // could silently drop every later event (target ids lower) or replay copied history as
-            // duplicates (target ids higher).
-            //
-            // Reset to the documented `-1` fallback (resume from the start, bounded by
-            // `buf_limit`) whenever translation cannot complete for any reason. A resumed stream
-            // with an empty backfill has no `last_seen_event_id` yet. A transient checkout or query
-            // failure leaves the lookup unresolved too. Either way, leaving the OLD shard's cursor
-            // in place would compare it against the new shard's own `id` sequence. That is exactly
-            // the fault this translation prevents.
-            self.last_seen_id = match self.last_seen_event_id {
-                Some(event_id) => {
-                    match stream_conn_for_execution(&self.api_state, self.exec_id).await {
-                        FencedCheckout::Ready(mut target_conn) => {
-                            store::row_id_for_event_id(&mut target_conn, self.exec_id, event_id)
-                                .await
-                                .ok()
-                                .flatten()
-                                .unwrap_or(-1)
-                        }
-                        FencedCheckout::LeftFence => return Err(LeftFence),
-                        FencedCheckout::Retry => -1,
-                    }
-                }
-                None => -1,
-            };
             self.listener = l;
             self.listener_shard = current_shard;
         }
@@ -146,25 +173,36 @@ impl EventSource for PgEventSource {
     /// Load new events from the pool, capped to the buffer depth. A DB failure skips this batch.
     /// The periodic tick catches missed events if no further wake arrives. A run that left the
     /// fence ends the stream.
+    ///
+    /// One checkout gives the live shard and its connection. The cursor moves onto that shard
+    /// before the query, so a read after a migration never compares ids of two shards.
     async fn read_after(&mut self) -> EventRead {
-        let rows = match stream_conn_for_execution(&self.api_state, self.exec_id).await {
-            FencedCheckout::Ready(mut conn) => match store::load_events_after_row_id(
-                &mut conn,
-                self.exec_id,
-                self.last_seen_id,
-                self.buf_limit,
-            )
+        let (mut conn, shard) =
+            match stream_conn_and_shard_for_execution(&self.api_state, self.exec_id).await {
+                FencedCheckout::Ready(checkout) => checkout,
+                FencedCheckout::LeftFence => return EventRead::LeftFence,
+                FencedCheckout::Retry => return EventRead::Skip,
+            };
+        if self
+            .cursor
+            .follow_to(&mut conn, self.exec_id, shard)
             .await
-            {
-                Ok(rows) => rows,
-                Err(_) => return EventRead::Skip,
-            },
-            FencedCheckout::LeftFence => return EventRead::LeftFence,
-            FencedCheckout::Retry => return EventRead::Skip,
+            .is_err()
+        {
+            return EventRead::Skip;
+        }
+        let Ok(rows) = store::load_events_after_row_id(
+            &mut conn,
+            self.exec_id,
+            self.cursor.row_id,
+            self.buf_limit,
+        )
+        .await
+        else {
+            return EventRead::Skip;
         };
         if let Some(last) = rows.last() {
-            self.last_seen_id = last.id;
-            self.last_seen_event_id = Some(last.event_id);
+            self.cursor.advance(last);
         }
         EventRead::Rows(
             rows.iter()
@@ -253,8 +291,9 @@ pub(super) async fn stream_execution_events(
     // `exec_id.shard()` here would open the LISTEN connection against a rebalanced execution's
     // origin instead of the live shard `conn` below resolves to. Every subsequent notification
     // would be missed.
-    let mut conn = match db_conn_for_execution(&api_state, exec_id).await {
-        Ok(c) => c,
+    // The backfill cursor below is a row id of `conn_shard`, the shard of this connection.
+    let (mut conn, conn_shard) = match db_conn_for_execution_with_shard(&api_state, exec_id).await {
+        Ok(checkout) => checkout,
         Err(e) => return e.into_response(),
     };
     let execution = match load_execution(&mut conn, exec_id).await {
@@ -384,12 +423,15 @@ pub(super) async fn stream_execution_events(
         decoder,
         listener,
         listener_shard: shard,
-        last_seen_id: backfill.last().map_or(last_row_id, |r| r.id),
-        // Falls back to the client's own translated cursor, not `None`, when backfill was empty.
-        // An empty backfill means the cursor was already caught up. It does not mean no event_id
-        // is known. `None` here would reset a migration that lands mid-stream with zero new events
-        // to -1 (from the start) on its next rebind. That would replay the whole history.
-        last_seen_event_id: backfill.last().map(|r| r.event_id).or(last_event_id),
+        cursor: RowCursor {
+            shard: conn_shard,
+            row_id: backfill.last().map_or(last_row_id, |r| r.id),
+            // Falls back to the client's own cursor, not `None`, when the backfill was empty. An
+            // empty backfill means the cursor was already caught up. It does not mean no event_id
+            // is known. `None` here would reset the cursor to -1 (from the start) when a read
+            // first reaches a new shard. That would replay the whole history.
+            event_id: backfill.last().map(|r| r.event_id).or(last_event_id),
+        },
         buf_limit: i64::try_from(buffer_depth).ok(),
     };
     let start = EventStreamStart {
