@@ -12,6 +12,7 @@ use crate::error::{SqliteError, SqliteResult};
 use crate::history_cap::CapCheck;
 use crate::{composition, queue, store, worker};
 
+use super::completion::Fire;
 use super::run_rows::delete_open_rows;
 use super::spec::ActivitySpec;
 
@@ -116,13 +117,15 @@ pub(super) fn fail_dropped_tasks(
 /// Both seals record the core `WorkflowCancelled` event, as Postgres does for
 /// cancel and terminate. The event is the last one in the history, so a
 /// cleanup that ran before it replays. The seal also calls
-/// [`delete_open_rows`].
+/// [`delete_open_rows`]. `fire` says which closed runs fire their
+/// completion triggers.
 pub(super) fn seal_with_cancel_event(
     conn: &Connection,
     exec: ExecutionId,
     state: &str,
     reason: &str,
     now: i64,
+    fire: Fire<'_>,
 ) -> SqliteResult<()> {
     let event = WorkflowEvent::WorkflowCancelled {
         reason: reason.to_string(),
@@ -132,5 +135,5 @@ pub(super) fn seal_with_cancel_event(
     delete_open_rows(conn, exec)?;
     // Settle the parent and the detached children of the closed run (issue
     // #2026).
-    composition::close_execution(conn, exec, &event, now)
+    composition::close_execution(conn, exec, &event, now, fire)
 }

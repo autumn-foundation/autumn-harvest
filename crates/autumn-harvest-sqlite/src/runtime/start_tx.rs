@@ -66,8 +66,11 @@ fn cancel_and_seal_prior(
     store::seal_execution(conn, prior_exec, SEALED_STATE)?;
     // A live prior closes here, so settle its parent and its detached
     // children (issue #2026). A terminal prior settled them when it ended.
+    // The new run replaces the prior, so no completion trigger fires, as in
+    // the Postgres replace.
     if let Some(event) = &cancelled {
-        composition::close_execution(conn, prior_exec, event, Timestamp::now().as_millisecond())?;
+        let now = Timestamp::now().as_millisecond();
+        composition::close_execution(conn, prior_exec, event, now, super::completion::Fire::Off)?;
     }
     Ok(())
 }

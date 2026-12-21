@@ -13,6 +13,7 @@ use super::commands::{
     Applied, apply_mutex_command, apply_timer_command, check_batch_shape, fire_at,
     persist_started_timer, schedule_local_activity, waits_with_deferred_local,
 };
+use super::completion::Fire;
 use super::features::command_name;
 use super::fork::serve_recorded_activities;
 use super::schedule_activity::apply_schedule_activity;
@@ -252,7 +253,10 @@ impl SqliteRuntime {
                     timers,
                 } => {
                     let at = clock.decided_at;
-                    if apply_cancel_race_losers(&tx, exec, *reason, activities, children, timers, at)? {
+                    let effects = super::completion::terminal_effects!(self);
+                    let fire = Fire::All(&effects);
+                    let losers = (activities.as_slice(), children.as_slice(), timers.as_slice());
+                    if apply_cancel_race_losers(&tx, exec, *reason, losers, at, fire)? {
                         produced = true;
                     }
                 }
@@ -264,10 +268,12 @@ impl SqliteRuntime {
                 | WorkflowCommand::RequestCancelExternalWorkflow { .. }
                 | WorkflowCommand::AwaitExternalWorkflow { .. }) => {
                     let at = clock.decided_at;
+                    let effects = super::completion::terminal_effects!(self);
                     let registry = composition::Registry {
                         workflows: &self.workflows,
                         policies: &self.workflow_policies,
                         ceilings: self.run_ceilings,
+                        fire: Fire::All(&effects),
                     };
                     if composition::apply_command(&tx, &registry, exec, history, cmd, at)? {
                         produced = true;

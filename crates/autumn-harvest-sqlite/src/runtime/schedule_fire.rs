@@ -19,7 +19,6 @@ use crate::error::{SqliteError, SqliteResult};
 use crate::pause::PAUSED_STATE;
 use crate::schedule::{self, Decision, Due, Fired};
 use crate::schedule_tick::{self, Begin, Dispatch, Overlap, Run, Step, Tick};
-use crate::shard_identity::IdMint;
 use crate::store;
 
 use super::SqliteRuntime;
@@ -27,6 +26,7 @@ use super::admission::{self, AdmissionPolicy, SlotGate};
 use super::cancel_seal::{
     CANCELLED_STATE, TERMINATED_STATE, fail_dropped_tasks, seal_with_cancel_event,
 };
+use super::completion::{Fire, TerminalEffects};
 use super::run_rows::RunFields;
 use super::spec::{ActivitySpec, stored_retry_json};
 use super::start_tx::{FreshRun, SlotStart, start_slot};
@@ -69,8 +69,9 @@ struct Launcher<'a> {
     config: &'a store::RunConfig,
     admission: Option<&'a AdmissionPolicy>,
     now: i64,
-    /// How each run mints its exec id.
-    mint: IdMint<'a>,
+    /// How each run mints its exec id, and how an overlap cleanup fires
+    /// the completion triggers of a run that it seals.
+    effects: TerminalEffects<'a>,
 }
 
 /// What a start of one slot did.
@@ -109,7 +110,7 @@ impl Launcher<'_> {
             input_check: None,
             admission: self.admission,
             gated: false,
-            mint: self.mint,
+            mint: self.effects.mint,
         };
         let started = start_slot(tx, name, slot, &due.cfg.input, fresh)?;
         if !started.created
@@ -179,18 +180,25 @@ fn clean_up(
     limit: u32,
     terminate: bool,
     activities: &HashMap<String, ActivitySpec>,
-    now: i64,
+    (now, fire): (i64, Fire<'_>),
 ) -> SqliteResult<(i64, bool)> {
     let mut freed = 0;
     let mut sealed = false;
     for (exec, state) in schedule::cleanup_targets(tx, &due.workflow_name, limit)? {
         let done = if terminate {
             sealed = true;
-            seal_with_cancel_event(tx, exec, TERMINATED_STATE, TERMINATE_OTHER_REASON, now)
+            seal_with_cancel_event(
+                tx,
+                exec,
+                TERMINATED_STATE,
+                TERMINATE_OTHER_REASON,
+                now,
+                fire,
+            )
         } else if state == PAUSED_STATE {
             sealed = true;
             fail_dropped_tasks(tx, exec, activities).and_then(|()| {
-                seal_with_cancel_event(tx, exec, CANCELLED_STATE, CANCEL_OTHER_REASON, now)
+                seal_with_cancel_event(tx, exec, CANCELLED_STATE, CANCEL_OTHER_REASON, now, fire)
             })
         } else {
             store::request_cancel(tx, exec, CANCEL_OTHER_REASON)
@@ -308,7 +316,7 @@ impl SqliteRuntime {
             config: &config,
             admission,
             now,
-            mint: IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
+            effects: super::completion::terminal_effects!(self),
         };
         let tx = self.conn.transaction()?;
         // Read the row again inside the transaction, so the slot cannot fire
@@ -476,7 +484,7 @@ impl SqliteRuntime {
             config: &config,
             admission,
             now,
-            mint: IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
+            effects: super::completion::terminal_effects!(self),
         };
         let mut buffered = due.buffered.clone();
         let mut dispatched: u32 = 0;
@@ -537,7 +545,7 @@ fn apply_overlap(
     run: &Run,
     verdict: Overlap,
     activities: &HashMap<String, ActivitySpec>,
-    now: i64,
+    (now, fire): (i64, Fire<'_>),
 ) -> SqliteResult<Option<(i64, bool)>> {
     let name = &due.workflow_name;
     match verdict {
@@ -573,8 +581,12 @@ fn apply_overlap(
             schedule::set_buffer(tx, due, &buffered, next)?;
             Ok(None)
         }
-        Overlap::Cancel(limit) => clean_up(tx, due, limit, false, activities, now).map(Some),
-        Overlap::Terminate(limit) => clean_up(tx, due, limit, true, activities, now).map(Some),
+        Overlap::Cancel(limit) => {
+            clean_up(tx, due, limit, false, activities, (now, fire)).map(Some)
+        }
+        Overlap::Terminate(limit) => {
+            clean_up(tx, due, limit, true, activities, (now, fire)).map(Some)
+        }
     }
 }
 
@@ -630,7 +642,15 @@ fn fire_run(
     };
     let mut outcome = Outcome::default();
     let verdict = schedule_tick::overlap(tick, run, running, &due.buffered);
-    let Some((freed, sealed)) = apply_overlap(tx, due, run, verdict, activities, now)? else {
+    let Some((freed, sealed)) = apply_overlap(
+        tx,
+        due,
+        run,
+        verdict,
+        activities,
+        (now, Fire::All(&launcher.effects)),
+    )?
+    else {
         return Ok(outcome);
     };
     running -= freed;

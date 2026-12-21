@@ -341,6 +341,7 @@ fn supersede_oldest(
                 id,
                 concurrency::SUPERSEDE_CANCEL_REASON,
                 jiff::Timestamp::now().as_millisecond(),
+                crate::runtime::Fire::Off,
             )?;
         } else {
             crate::store::request_cancel(conn, id, concurrency::SUPERSEDE_CANCEL_REASON)?;

@@ -217,7 +217,9 @@ pub(super) fn persist_terminal_pending_commands<'c>(
                 children,
                 timers,
             } => {
-                apply_cancel_race_losers(conn, exec, *reason, activities, children, timers, drain.now)?;
+                let losers = (activities.as_slice(), children.as_slice(), timers.as_slice());
+                let fire = drain.registry.fire;
+                apply_cancel_race_losers(conn, exec, *reason, losers, drain.now, fire)?;
             }
             // Benign bookkeeping: appends no event, gates no control flow.
             // `PublishProgress` (issue #791) writes nothing. The caller gives
@@ -389,10 +391,9 @@ pub(super) fn apply_cancel_race_losers(
     conn: &Connection,
     exec: ExecutionId,
     reason: LoserCancelReason,
-    activities: &[ActivityExecId],
-    children: &[ExecutionId],
-    timers: &[TimerId],
+    (activities, children, timers): (&[ActivityExecId], &[ExecutionId], &[TimerId]),
     now: i64,
+    fire: super::completion::Fire<'_>,
 ) -> SqliteResult<bool> {
     let mut changed = false;
     // Cancel a losing child, as Postgres does (issue #2026). Its close then
@@ -404,7 +405,7 @@ pub(super) fn apply_cancel_race_losers(
             .as_deref()
             .is_some_and(crate::pause::is_live)
         {
-            composition::cancel_execution(conn, *child, reason.message(), now)?;
+            composition::cancel_execution(conn, *child, reason.message(), now, fire)?;
             changed = true;
         }
     }

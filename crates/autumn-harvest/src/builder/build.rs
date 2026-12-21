@@ -106,6 +106,24 @@ impl HarvestBuilder {
         validate_workflow_duration_fields(&self.workflows)
     }
 
+    /// Check that each completion trigger names registered workflows, as
+    /// [`Self::try_build`] does.
+    ///
+    /// A backend that never calls `try_build` calls this instead, so an
+    /// unknown source or target fails its start too.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`HarvestBuilderError`] that `try_build` returns for the
+    /// first trigger with an unknown workflow.
+    pub fn validate_completion_triggers(&self) -> Result<(), HarvestBuilderError> {
+        validate_completion_triggers(
+            &self.completion_triggers,
+            &self.workflows,
+            &self.auto_registered_dag_workflows,
+        )
+    }
+
     /// Check the `audit_export_*` options, as [`Self::try_build`] does.
     ///
     /// A backend that never calls `try_build` calls this instead, so a bad

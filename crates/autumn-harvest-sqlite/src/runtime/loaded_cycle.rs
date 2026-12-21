@@ -29,6 +29,7 @@ use super::cancel_seal::{
     TERMINATED_STATE, TIMED_OUT_STATE,
 };
 use super::commands::{Applied, is_dispatch};
+use super::completion::Fire;
 use super::fork::recorded_fork_refusal;
 use super::outcome::RunState;
 use super::run_rows::{FailedRun, retry_plan};
@@ -587,6 +588,7 @@ impl SqliteRuntime {
             WorkflowOutcome::Completed { output, .. } => {
                 let tx = self.conn.transaction()?;
                 ingest.apply(&tx, exec)?;
+                let effects = super::completion::terminal_effects!(self);
                 // Persist terminal-cycle bookkeeping (issue #1068) BEFORE the
                 // terminal event, in command order, inside the SAME transaction —
                 // mirroring the Postgres `persist_terminal_outcome_commands`.
@@ -595,6 +597,7 @@ impl SqliteRuntime {
                         workflows: &self.workflows,
                         policies: &self.workflow_policies,
                         ceilings: self.run_ceilings,
+                        fire: Fire::All(&effects),
                     },
                     history,
                     cycle: TerminalCycle::Completing,
@@ -612,7 +615,13 @@ impl SqliteRuntime {
                 };
                 store::append_event(&tx, exec, &terminal)?;
                 store::set_completed(&tx, exec, &output)?;
-                composition::close_execution(&tx, exec, &terminal, decided_at)?;
+                composition::close_execution(
+                    &tx,
+                    exec,
+                    &terminal,
+                    decided_at,
+                    Fire::All(&effects),
+                )?;
                 tx.commit()?;
                 self.deliver_progress(exec, &pending);
                 Ok(RunState::Completed(output))

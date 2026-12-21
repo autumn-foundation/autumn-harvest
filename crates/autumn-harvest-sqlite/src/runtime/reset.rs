@@ -30,6 +30,7 @@ use crate::reset::{self as stored, ResetSource};
 use crate::{composition, history_cap, queue, store};
 
 use super::SqliteRuntime;
+use super::completion::{Fire, TerminalEffects};
 use super::fork::{is_fork, lineage_refusal};
 use super::run_rows::{ChainMode, successor_config};
 
@@ -206,7 +207,8 @@ impl SqliteRuntime {
 
         // Seal the source first. A start on the same key then sees one live
         // run, the new one.
-        seal(&tx, exec, new_exec, &request, now)?;
+        let effects = super::completion::terminal_effects!(self);
+        seal(&tx, exec, new_exec, &request, now, &effects)?;
 
         // The new run.
         let config = store::run_config(&tx, exec)?;
@@ -404,12 +406,16 @@ fn refuse_held_mutex(conn: &rusqlite::Connection, exec: ExecutionId) -> SqliteRe
 
 /// Seals the source of a reset. It appends `WorkflowResetTerminated`, sets
 /// the row `TERMINATED` and closes the run.
+///
+/// The source fires no completion trigger, as on Postgres: the new run
+/// continues its work. A child that the close cascade ends fires its own.
 fn seal(
     tx: &rusqlite::Connection,
     exec: ExecutionId,
     new_exec: ExecutionId,
     request: &WorkflowResetRequest,
     now: jiff::Timestamp,
+    effects: &TerminalEffects<'_>,
 ) -> SqliteResult<()> {
     let terminal = WorkflowEvent::WorkflowResetTerminated {
         reset_to_exec_id: new_exec,
@@ -430,7 +436,8 @@ fn seal(
         jiff::Timestamp::now().as_microsecond(),
     )?;
     store::release_run(tx, exec)?;
-    composition::close_execution(tx, exec, &terminal, now.as_millisecond())?;
+    let at = now.as_millisecond();
+    composition::close_execution(tx, exec, &terminal, at, Fire::Children(effects))?;
     Ok(())
 }
 

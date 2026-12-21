@@ -1,0 +1,65 @@
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/completion_trigger.rs`. See `docs/ledger/README.md`.
+
+["list"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_completion_triggers"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/completion_trigger.md"
+
+["load_by_source"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_completion_triggers"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/completion_trigger.md"
+
+["write"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_completion_triggers"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/completion_trigger.md"
+
+["sync_static"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_completion_triggers"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/completion_trigger.md"
+
+["insert_fire"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_completion_trigger_fires"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/completion_trigger.md"
+
+["set_fire_outcome"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_completion_trigger_fires"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/completion_trigger.md"
+
+["load_fire"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_completion_trigger_fires"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/completion_trigger.md"
+
+["load_source"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/completion_trigger.md"

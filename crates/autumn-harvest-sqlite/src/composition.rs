@@ -26,7 +26,7 @@ use autumn_harvest::{ExecutionId, WorkflowCommand, WorkflowEvent, WorkflowHandle
 use serde_json::Value;
 
 use crate::error::{SqliteError, SqliteResult};
-use crate::runtime::WorkflowPolicies;
+use crate::runtime::{Fire, WorkflowPolicies};
 use crate::{queue, store, worker};
 use rusqlite::Connection;
 
@@ -52,6 +52,9 @@ pub struct Registry<'a> {
     /// The fleet ceilings of the run timeouts. The chain ceiling caps the
     /// declared chain cap of an awaited child.
     pub ceilings: crate::RunCeilings,
+    /// How a cancel of another run fires the completion triggers of each
+    /// run that it ends.
+    pub fire: Fire<'a>,
 }
 
 /// Apply one composition command of a suspending cycle (issue #2026).
@@ -135,9 +138,12 @@ pub fn apply_command(
             conn,
             exec,
             history,
-            *cancel_id,
-            target,
-            *already_requested,
+            &CancelRequest {
+                cancel_id: *cancel_id,
+                target,
+                already_requested: *already_requested,
+            },
+            registry.fire,
             now,
         ),
         WorkflowCommand::AwaitExternalWorkflow {
@@ -298,19 +304,24 @@ fn child_recorded(history: &[WorkflowEvent], child_id: ExecutionId) -> bool {
 ///
 /// Every terminal path calls it. A path that skips it leaves a parent parked
 /// permanently, or a detached child running after its parent closed.
+///
+/// `fire` says which closed runs fire their completion triggers. Each run
+/// fires after its own close, in this transaction. So a target start
+/// commits with the terminal of its source.
 pub fn close_execution(
     conn: &Connection,
     exec: ExecutionId,
     terminal: &WorkflowEvent,
     now: i64,
+    fire: Fire<'_>,
 ) -> SqliteResult<()> {
     // The close of a scheduled run counts against the failure limit of its
     // schedule, as on Postgres.
     crate::schedule::on_run_closed(conn, exec, now)?;
     // A worklist, not recursion: a deep chain of detached children must not
     // overflow the stack. Each entry is a run that just closed.
-    let mut closed = vec![(exec, terminal.clone())];
-    while let Some((exec, terminal)) = closed.pop() {
+    let mut closed = vec![(exec, terminal.clone(), fire.root())];
+    while let Some((exec, terminal, effects)) = closed.pop() {
         notify_parent(conn, exec, &terminal, now)?;
         for (child, policy) in store::running_detached_children(conn, exec)? {
             let policy: ParentClosePolicy = policy
@@ -336,7 +347,10 @@ pub fn close_execution(
                     action: action.to_string(),
                 },
             )?;
-            closed.push((child, child_terminal));
+            closed.push((child, child_terminal, fire.children()));
+        }
+        if let Some(effects) = effects {
+            crate::runtime::fire_closed(conn, effects, exec, now)?;
         }
     }
     Ok(())
@@ -457,9 +471,10 @@ pub fn cancel_execution(
     exec: ExecutionId,
     reason: &str,
     now: i64,
+    fire: Fire<'_>,
 ) -> SqliteResult<()> {
     let event = seal_cancelled(conn, exec, reason)?;
-    close_execution(conn, exec, &event, now)
+    close_execution(conn, exec, &event, now, fire)
 }
 
 /// Seal a live run `CANCELLED`, and return its terminal event. The caller
@@ -639,11 +654,15 @@ fn cancel_external(
     conn: &Connection,
     caller: ExecutionId,
     history: &[WorkflowEvent],
-    cancel_id: ExternalCancelId,
-    target: &ExternalTarget,
-    already_requested: bool,
+    request: &CancelRequest<'_>,
+    fire: Fire<'_>,
     now: i64,
 ) -> SqliteResult<bool> {
+    let CancelRequest {
+        cancel_id,
+        target,
+        already_requested,
+    } = *request;
     if history.iter().any(|e| {
         matches!(e,
             WorkflowEvent::ExternalCancelDelivered { cancel_id: id }
@@ -678,9 +697,16 @@ fn cancel_external(
     )?;
     // A cancel wins over a pause, as on Postgres.
     if crate::pause::is_live(&state) {
-        cancel_execution(conn, id, EXTERNAL_CANCEL_REASON, now)?;
+        cancel_execution(conn, id, EXTERNAL_CANCEL_REASON, now, fire)?;
     }
     Ok(true)
+}
+
+/// A `RequestCancelExternalWorkflow` command.
+struct CancelRequest<'a> {
+    cancel_id: ExternalCancelId,
+    target: &'a ExternalTarget,
+    already_requested: bool,
 }
 
 /// Resolve an `AwaitExternalWorkflow` command in the caller's transaction.

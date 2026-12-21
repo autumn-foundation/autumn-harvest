@@ -1360,8 +1360,28 @@ fn every_terminal_writer_is_classified() {
     );
 }
 
-/// Each `close_execution` call names how it fires. A call that fires the
-/// root passes `Fire::All`.
+/// The length of the call at the start of `text`, up to and without its
+/// closing parenthesis.
+fn call_end(text: &str) -> usize {
+    let mut depth = 0_i32;
+    for (at, ch) in text.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return at;
+                }
+            }
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+/// Each `close_execution` call names how it fires, or forwards the mode
+/// that its own caller named. A call that fires the root passes
+/// `Fire::All`.
 #[test]
 fn every_close_names_its_fire_mode() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -1372,12 +1392,12 @@ fn every_close_names_its_fire_mode() {
             if call.contains("conn: &Connection") || text[..at].ends_with("fn ") {
                 continue;
             }
-            let end = call.find(';').unwrap_or(call.len());
+            let call = &call[..call_end(call)];
             assert!(
-                call[..end].contains("Fire::"),
+                call.contains("Fire::") || call.ends_with(", fire"),
                 "{}: a close must pass a fire mode: {}",
                 entry.display(),
-                &call[..end]
+                call
             );
         }
     }

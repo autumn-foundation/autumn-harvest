@@ -14,6 +14,7 @@ use super::SqliteRuntime;
 use super::admission;
 use super::cancel_seal::TIMED_OUT_STATE;
 use super::commands::is_dispatch;
+use super::completion::Fire;
 use super::outcome::{RunState, UNSUPPORTED_FEATURE_ERROR_TYPE};
 use super::run_rows::{
     ChainMode, RunFields, delete_open_rows, insert_run, start_retry, successor_config,
@@ -112,11 +113,13 @@ impl SqliteRuntime {
     ) -> SqliteResult<RunState> {
         let tx = self.conn.transaction()?;
         failure.ingest.apply(&tx, exec)?;
+        let effects = super::completion::terminal_effects!(self);
         let drain = TerminalDrain {
             registry: composition::Registry {
                 workflows: &self.workflows,
                 policies: &self.workflow_policies,
                 ceilings: self.run_ceilings,
+                fire: Fire::All(&effects),
             },
             history: failure.history,
             cycle: TerminalCycle::Failing,
@@ -145,7 +148,13 @@ impl SqliteRuntime {
                 IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
             )?;
         } else {
-            composition::close_execution(&tx, exec, &failure.terminal, clock.decided_at)?;
+            composition::close_execution(
+                &tx,
+                exec,
+                &failure.terminal,
+                clock.decided_at,
+                Fire::All(&effects),
+            )?;
         }
         tx.commit()?;
         self.deliver_progress(exec, pending.iter().copied());
@@ -277,7 +286,8 @@ impl SqliteRuntime {
         delete_open_rows(&tx, exec)?;
         // The run closes like any terminal run (issue #2026). A parent sees the
         // timeout, and the detached children get their policy, as on Postgres.
-        composition::close_execution(&tx, exec, &event, now)?;
+        let effects = super::completion::terminal_effects!(self);
+        composition::close_execution(&tx, exec, &event, now, Fire::All(&effects))?;
         tx.commit()?;
         self.forget_sealed_strikes()?;
         self.record_timeout(&workflow_name, kind);
@@ -370,7 +380,8 @@ impl SqliteRuntime {
         // age out (issue #2031). So remove the work no one can use any more
         // now, as the `TerminateIfRunning` seal does.
         delete_open_rows(&tx, exec)?;
-        composition::close_execution(&tx, exec, event, closed_at)?;
+        let effects = super::completion::terminal_effects!(self);
+        composition::close_execution(&tx, exec, event, closed_at, Fire::All(&effects))?;
         tx.commit()?;
         self.workflow_panic_strikes.remove(&exec);
         Ok(())
@@ -428,11 +439,13 @@ impl SqliteRuntime {
         let tx = self.conn.transaction()?;
         ingest.apply(&tx, exec)?;
         let history = store::load_history(&tx, exec)?;
+        let effects = super::completion::terminal_effects!(self);
         let drain = TerminalDrain {
             registry: composition::Registry {
                 workflows: &self.workflows,
                 policies: &self.workflow_policies,
                 ceilings: self.run_ceilings,
+                fire: Fire::All(&effects),
             },
             history: &history,
             cycle: TerminalCycle::Completing,

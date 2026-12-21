@@ -13,6 +13,7 @@ use super::cancel_seal::{
     TERMINATED_STATE, fail_dropped_tasks, reason_or, seal_with_cancel_event,
 };
 use super::checks::refuse_unless_running;
+use super::completion::Fire;
 use super::outcome::RunState;
 use super::terminal::{TerminalCycle, TerminalDrain, persist_terminal_pending_commands};
 
@@ -106,7 +107,15 @@ impl SqliteRuntime {
         let reason = reason_or(reason, DEFAULT_TERMINATE_REASON);
         let tx = self.conn.transaction()?;
         let now = (self.now_fn)().as_millisecond();
-        seal_with_cancel_event(&tx, exec, TERMINATED_STATE, &reason, now)?;
+        let effects = super::completion::terminal_effects!(self);
+        seal_with_cancel_event(
+            &tx,
+            exec,
+            TERMINATED_STATE,
+            &reason,
+            now,
+            Fire::All(&effects),
+        )?;
         tx.commit()?;
         // The cascade can seal detached descendants too (issue #2026).
         self.forget_sealed_strikes()
@@ -188,11 +197,13 @@ impl SqliteRuntime {
             let tx = self.conn.transaction()?;
             batch.ingest.apply(&tx, exec)?;
             let history = store::load_history(&tx, exec)?;
+            let effects = super::completion::terminal_effects!(self);
             let drain = TerminalDrain {
                 registry: composition::Registry {
                     workflows: &self.workflows,
                     policies: &self.workflow_policies,
                     ceilings: self.run_ceilings,
+                    fire: Fire::All(&effects),
                 },
                 history: &history,
                 cycle: TerminalCycle::Completing,
@@ -206,7 +217,14 @@ impl SqliteRuntime {
             if batch.caps.reached_with(&tx, exec, cascade)?.is_none() {
                 fail_dropped_tasks(&tx, exec, &self.activities)?;
                 if caps.reached_with(&tx, exec, cascade)?.is_none() {
-                    seal_with_cancel_event(&tx, exec, CANCELLED_STATE, reason, now)?;
+                    seal_with_cancel_event(
+                        &tx,
+                        exec,
+                        CANCELLED_STATE,
+                        reason,
+                        now,
+                        Fire::All(&effects),
+                    )?;
                     tx.commit()?;
                     self.deliver_progress(exec, batch.pending);
                     return Ok(RunState::Cancelled(reason.to_string()));
@@ -224,11 +242,13 @@ impl SqliteRuntime {
         if caps.reached_with(&tx, exec, cascade)?.is_some() {
             drop(tx);
             let tx = self.conn.transaction()?;
-            seal_with_cancel_event(&tx, exec, CANCELLED_STATE, reason, now)?;
+            let effects = super::completion::terminal_effects!(self);
+            seal_with_cancel_event(&tx, exec, CANCELLED_STATE, reason, now, Fire::All(&effects))?;
             tx.commit()?;
             return Ok(RunState::Cancelled(reason.to_string()));
         }
-        seal_with_cancel_event(&tx, exec, CANCELLED_STATE, reason, now)?;
+        let effects = super::completion::terminal_effects!(self);
+        seal_with_cancel_event(&tx, exec, CANCELLED_STATE, reason, now, Fire::All(&effects))?;
         tx.commit()?;
         Ok(RunState::Cancelled(reason.to_string()))
     }

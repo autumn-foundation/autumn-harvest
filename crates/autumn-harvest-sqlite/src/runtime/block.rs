@@ -8,6 +8,7 @@ use crate::history_cap::CapCheck;
 use crate::{composition, external_task, queue, store, worker};
 
 use super::SqliteRuntime;
+use super::completion::Fire;
 use super::outcome::{RunState, WORKFLOW_PANIC_MAX_ATTEMPTS};
 use super::terminal::CycleClock;
 
@@ -138,7 +139,8 @@ impl SqliteRuntime {
             // The plan can stop at the cap room. No drive reads the rest, so
             // remove it, as `seal_failed` does.
             queue::delete_undelivered_signals_for_execution(&tx, exec)?;
-            composition::close_execution(&tx, exec, &event, clock.decided_at)?;
+            let effects = super::completion::terminal_effects!(self);
+            composition::close_execution(&tx, exec, &event, clock.decided_at, Fire::All(&effects))?;
             tx.commit()?;
             Ok(RunState::Failed(decoded.message))
         } else {

@@ -36,10 +36,9 @@ fn a_race_loser_child_with_no_row_is_skipped() {
         &conn,
         parent,
         autumn_harvest::context::LoserCancelReason::RaceLoser,
-        &[],
-        &[ExecutionId::new()],
-        &[],
+        (&[], &[ExecutionId::new()], &[]),
         0,
+        crate::runtime::Fire::Off,
     )
     .unwrap();
     assert!(!changed);
@@ -72,7 +71,7 @@ fn a_hard_cancel_removes_a_stranded_running_task() {
     conn.execute("UPDATE harvest_tasks SET state = 'RUNNING'", [])
         .unwrap();
 
-    crate::composition::cancel_execution(&conn, exec, "ops", 0).unwrap();
+    crate::composition::cancel_execution(&conn, exec, "ops", 0, crate::runtime::Fire::Off).unwrap();
 
     let left: i64 = conn
         .query_row("SELECT COUNT(*) FROM harvest_tasks", [], |r| r.get(0))

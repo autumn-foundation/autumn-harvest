@@ -274,6 +274,8 @@ struct StartParts {
     schedules: Vec<autumn_harvest::policy::WorkflowSchedule>,
     /// The `#[dag]` definitions (issue #2934).
     dags: Vec<autumn_harvest::DagInfo>,
+    /// The code completion triggers. Each open syncs them as static rows.
+    completion_triggers: Vec<autumn_harvest::completion_trigger::CompletionTrigger>,
     /// `HarvestPlugin::retention` (issue #2471).
     retention: autumn_harvest::retention::RetentionConfig,
     /// The worker-session cap of the worker configuration.
@@ -333,6 +335,7 @@ impl StartParts {
             audit_retention_days: audit_retention_days(builder.retention_config()),
             schedules: builder.workflow_schedules().to_vec(),
             dags: builder.dag_infos().to_vec(),
+            completion_triggers: builder.registered_completion_triggers().to_vec(),
             retention: builder.retention_config().clone(),
             max_sessions: session_cap(builder.worker_config().max_concurrent_sessions),
             worker_labels: builder.worker_config().labels.clone(),
@@ -418,6 +421,10 @@ fn refuse_build(
     }
     // `try_build` refuses a workflow duration past the Postgres range.
     if let Err(error) = builder.validate_workflow_durations() {
+        panic!("{error}");
+    }
+    // `try_build` refuses a trigger with an unknown workflow.
+    if let Err(error) = builder.validate_completion_triggers() {
         panic!("{error}");
     }
     validate_config();
@@ -1141,7 +1148,7 @@ async fn start(
         metrics: parts.metrics,
         payload_ref_scope: files.fleet().map(|f| FleetRefScope::shared(&path, f)),
         codec_rotation_batch_size: parts.worker_config.codec_rotation_batch_size,
-        completion_triggers: Vec::new(),
+        completion_triggers: parts.completion_triggers,
     });
     let catalog = Arc::new(handle::Catalog::of(&registry));
     let occupancy = files.occupancy();
