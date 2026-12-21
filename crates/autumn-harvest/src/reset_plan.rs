@@ -417,9 +417,10 @@ pub enum WorkflowResetError {
         exec_id: ExecutionId,
         reason: String,
     },
-    /// A reset of a fork (issue #2000) would store a history at or past a
-    /// worker history cap. The new run could not run one workflow task, so
-    /// the reset is refused and the source is not sealed.
+    /// A reset would store a history at or past a worker history cap. Each
+    /// reset adds a marker, and a reset of a fork (issue #2000) also copies its
+    /// overrides again. The new run could not run one workflow task, so the
+    /// reset is refused and the source is not sealed.
     #[error("the reset would store {observed} history {measure}, which reaches the cap of {cap}")]
     HistoryCapReached {
         /// The capped measure: `events` or `bytes`.

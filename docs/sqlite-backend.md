@@ -890,8 +890,7 @@ detached child applies, as on every terminal path. No stored event changes.
 
 **A reset of a fork.** A source with `start_source = fork` stays a fork. The
 new run also gets `WorkflowForked` with the effects mode of that fork, then
-the overrides of that fork, byte for byte. A new history at a history cap is
-refused, and the source is not sealed.
+the overrides of that fork, byte for byte.
 
 **Refusals.** Each refusal is `SqliteError::Reset` and writes nothing:
 
@@ -903,6 +902,9 @@ refused, and the source is not sealed.
   be walked.
 - A point with an open side effect is `InvalidPoint`, with the unresolved
   side effects and the nearest valid points before and after it.
+- A new history at a history cap is `HistoryCapReached`, and the source is
+  not sealed. The marker counts, so a reset can reach a cap that the source
+  stayed under. Postgres refuses the same reset.
 
 The new history replays on the core `WorkflowReplayer`.
 

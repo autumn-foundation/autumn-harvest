@@ -678,6 +678,42 @@ async fn an_unknown_run_is_not_found() {
     );
 }
 
+// Mirrors `a_reset_that_reaches_a_history_cap_is_refused`. The source has one
+// event, so it stays under a cap of two. The reset copies that event and adds
+// its marker, so the new run reaches the cap. The refusal leaves the source
+// running, and one more event of room admits the same reset.
+#[tokio::test]
+async fn a_reset_that_reaches_a_history_cap_is_refused() {
+    let (_dir, path) = temp_db();
+    let (mut rt, _steps) = runtime(&path);
+    let exec = start_blocked(&mut rt, "waits").await;
+    let before = event_rows(&path, exec);
+    assert_eq!(before.len(), 1, "{before:?}");
+    rt.set_history_event_hard_cap(Some(2));
+
+    let error = reset_error(rt.reset(exec, request(0)).unwrap_err());
+
+    assert!(
+        matches!(
+            error,
+            WorkflowResetError::HistoryCapReached {
+                measure: "events",
+                observed: 2,
+                cap: 2,
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(column(&path, exec, "state").as_deref(), Some("RUNNING"));
+    assert_eq!(event_rows(&path, exec), before);
+    assert_eq!(execution_count(&path), 1);
+
+    rt.set_history_event_hard_cap(Some(3));
+    let result = rt.reset(exec, request(0)).unwrap();
+    assert_eq!(event_rows(&path, result.new_exec_id).len(), 2);
+    assert_eq!(column(&path, exec, "state").as_deref(), Some("TERMINATED"));
+}
+
 // ── Other source states ──────────────────────────────────────────────────────
 
 // A paused run can be reset without a resume, as on Postgres. The seal
