@@ -358,6 +358,13 @@ pub async fn run(scenario: &Scenario) -> Run {
             role,
             workflow,
             events: d.rt.load_history(id).expect("read a history"),
+            durable_chunks: d
+                .rt
+                .stream_chunks_after(id, None, i64::MAX)
+                .expect("read the durable chunks")
+                .into_iter()
+                .map(|row| (row.stream_offset, row.chunk))
+                .collect(),
         })
         .collect();
     Run {

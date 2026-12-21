@@ -1057,6 +1057,7 @@ pub mod shard_identity;
 mod sla;
 pub mod statement_trace;
 mod store;
+pub mod stream_chunks;
 mod summaries;
 mod swarm_board;
 pub mod tls_policy;

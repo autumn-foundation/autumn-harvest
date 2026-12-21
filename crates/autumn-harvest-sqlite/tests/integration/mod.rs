@@ -40,6 +40,7 @@ mod dispatch_support;
 mod docs_start_contract;
 mod drive_clock_refresh;
 mod durability;
+mod durable_stream;
 mod engine_metrics;
 mod entity_checkpoint_request;
 mod entity_state_projection;

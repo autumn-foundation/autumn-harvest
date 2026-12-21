@@ -1078,6 +1078,24 @@ impl SqliteReader {
         crate::workflow_log::load(&self.conn, exec, filter)
     }
 
+    /// Up to `limit` durable stream chunks of `exec` above `after`, in
+    /// offset order. `None` reads from the first chunk.
+    ///
+    /// The caller checks that the run exists. A run with no chunk reads as
+    /// an empty page.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn stream_chunks_after(
+        &self,
+        exec: ExecutionId,
+        after: Option<i64>,
+        limit: i64,
+    ) -> SqliteResult<Vec<crate::stream_chunks::StreamChunkRow>> {
+        crate::stream_chunks::load_after(&self.conn, exec, after, limit)
+    }
+
     /// The number of real log lines of `exec`. The marker does not count.
     ///
     /// # Errors
