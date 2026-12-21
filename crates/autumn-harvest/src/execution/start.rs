@@ -631,10 +631,10 @@ pub async fn start_or_load_workflow_execution_collect_with_codecs_and_quota_over
         workflow_attempt: request.workflow_attempt.cast_signed(),
         workflow_retry_policy: request.workflow_retry_policy.as_ref().map(|p| {
             // Clamp max_attempts to ceiling before persisting.
-            let mut p = p.clone();
-            if let Some(ceiling) = request.max_workflow_attempts_ceiling {
-                p.max_attempts = p.max_attempts.min(ceiling);
-            }
+            let p = crate::workflow_retry::clamp_attempts(
+                p.clone(),
+                request.max_workflow_attempts_ceiling,
+            );
             // A schedule policy carries its source (issue #2409).
             crate::workflow_retry::encode_stored(&p, request.workflow_retry_source)
         }),

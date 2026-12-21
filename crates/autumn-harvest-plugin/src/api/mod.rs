@@ -149,7 +149,9 @@ pub(crate) use children::{
 };
 pub use completion_triggers::CreateCompletionTriggerRequest;
 #[cfg(feature = "sqlite")]
-pub(crate) use concurrency::{admin_concurrency_limits, effective_admin_on_conflict};
+pub(crate) use concurrency::{
+    admin_concurrency_limits, concurrency_overrides, effective_admin_on_conflict,
+};
 pub use contract::{
     management_api_request_fields, management_api_response_fields, management_api_routes,
 };
@@ -166,7 +168,11 @@ pub(crate) use decode::{
     extension_session, read_path_decoder,
 };
 pub(crate) use dlq::is_form_urlencoded;
-pub(crate) use durable_stream::{DURABLE_STREAM_PAGE, DURABLE_STREAM_SEND_TIMEOUT, SseSender};
+#[cfg(feature = "sqlite")]
+pub(crate) use dlq::{
+    DlqBulkSelector, ParsedBulkDlqRequest, RedriveApiBody, dlq_bulk_empty_filter_response,
+    dlq_bulk_flash, dlq_form_redirect, parse_bulk_dlq_request, parse_bulk_replay_request,
+};
 pub use eligibility::{
     EligibilityShardError, EligibilitySummary, EligibleWorkerInfo, IneligibleWorkerInfo,
     QueueEligibilityResponse, ShardEligibilityResponse, TaskEligibilityResponse,
@@ -183,12 +189,14 @@ pub(crate) use external_handoffs::{
 #[cfg(feature = "sqlite")]
 pub(crate) use fairness::merge_paused_queue_rows;
 #[cfg(feature = "sqlite")]
-pub(crate) use history_export::parse_history_export_query;
-#[cfg(feature = "sqlite")]
-pub(crate) use history_export_load::history_export_error_response;
+pub(crate) use history_export::{
+    parse_history_batch_export_query, parse_history_export_query, parse_history_sample_export_query,
+};
 #[cfg(feature = "mcp")]
 pub(crate) use lifecycle::cancel_workflow;
 pub(crate) use lifecycle::metrics_recorder_or_noop;
+#[cfg(feature = "sqlite")]
+pub(crate) use list_filters::DeadLetterListQuery;
 pub use list_filters::WorkflowListPage;
 pub(crate) use list_filters::{CmpOp, KNOWN_WORKFLOW_STATES, SearchAttrPredicate, WorkflowFilters};
 #[cfg(feature = "sqlite")]
@@ -209,14 +217,15 @@ pub(crate) use parsing::parse_uuid;
 pub(crate) use parsing::{
     parse_reuse_policy, parse_workflow_result_wait_query, truncate_operator_reason,
 };
-pub(crate) use progress_stream::PROGRESS_STREAM_KEEPALIVE;
 #[cfg(feature = "sqlite")]
 pub(crate) use queue_pause::{
     PauseQueueRequest, ResumeQueueRequest, held_holds_audit_reason, queue_pause_audit_context,
     resume_released_audit_reason, summarise_pause_provenance, summarise_resume_provenance,
 };
 #[cfg(feature = "sqlite")]
-pub(crate) use quotas::quota_limit_fields;
+pub(crate) use quotas::{
+    cached_quota_overrides, merge_quota_rows, quota_overrides_or_cache, quota_workflow_types,
+};
 #[cfg(feature = "sqlite")]
 pub(crate) use rate_limits::{
     PacingOverrideResponse, RateLimitBucketView, RateLimitPacingOverrideRequest,
@@ -233,6 +242,8 @@ pub use reserved_names::{
 pub(crate) use reset_fork::fork_error_response;
 #[cfg(feature = "sqlite")]
 pub(crate) use reset_fork::reset_error_response;
+#[cfg(feature = "sqlite")]
+pub(crate) use retention_replay::replay_canary_audit;
 #[cfg(feature = "sqlite")]
 pub(crate) use router::agent_routes;
 pub use router::harvest_api_router;
@@ -304,6 +315,8 @@ pub(crate) use workflow_bodies::DagPatchRequest;
 pub(crate) use workflow_bodies::DagRetryResponse;
 #[cfg(feature = "sqlite")]
 pub(crate) use workflow_bodies::PauseWorkflowRequest;
+#[cfg(feature = "sqlite")]
+pub(crate) use workflow_bodies::ReplayDeadLetterResponse;
 #[cfg(any(feature = "webhooks", feature = "connectors"))]
 pub(crate) use workflow_bodies::SignalWithStartRequest;
 #[cfg(any(feature = "webhooks", feature = "mcp", feature = "connectors"))]
@@ -320,10 +333,11 @@ pub(crate) use workflow_detail::{
     WorkflowStackResponse, apply_checkpoint_response_budget, fold_pending_local_activities,
     latest_failures_by_activity, project_heartbeat_details,
 };
-pub use workflow_detail::{StallReason, StalledWorkflowRow};
 pub(crate) use workflow_detail::{
-    checkpoint_budget_decisions, heartbeat_details_truncation, is_terminal_state,
+    ExternalHandoffShardCoverage, checkpoint_budget_decisions, heartbeat_details_truncation,
+    is_terminal_state,
 };
+pub use workflow_detail::{StallReason, StalledWorkflowRow};
 #[cfg(feature = "sqlite")]
 pub(crate) use workflow_list::parse_summary_filters;
 pub use workflow_list::{SummaryListItem, SummaryListPage};

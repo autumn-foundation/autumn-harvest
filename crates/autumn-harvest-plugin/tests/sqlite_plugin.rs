@@ -127,8 +127,38 @@ mod tenant_parity;
 #[path = "sqlite_plugin/audit_parity.rs"]
 mod audit_parity;
 
+#[path = "sqlite_plugin/audit_export_parity.rs"]
+mod audit_export_parity;
+
 #[path = "sqlite_plugin/agent_routes_parity.rs"]
 mod agent_routes_parity;
+
+#[path = "sqlite_plugin/dlq_parity.rs"]
+mod dlq_parity;
+
+#[path = "sqlite_plugin/tls_policy_parity.rs"]
+mod tls_policy_parity;
+
+#[path = "sqlite_plugin/replay_canary_parity.rs"]
+mod replay_canary_parity;
+
+#[path = "sqlite_plugin/canary_parity.rs"]
+mod canary_parity;
+
+#[path = "sqlite_plugin/history_export_parity.rs"]
+mod history_export_parity;
+
+#[path = "sqlite_plugin/replay_sample_parity.rs"]
+mod replay_sample_parity;
+
+#[path = "sqlite_plugin/archived_history_parity.rs"]
+mod archived_history_parity;
+
+#[path = "sqlite_plugin/run_defaults_parity.rs"]
+mod run_defaults_parity;
+
+#[path = "sqlite_plugin/activity_defaults_parity.rs"]
+mod activity_defaults_parity;
 
 /// A value given to `HarvestPlugin::state`. The activity reads it back.
 #[derive(Debug)]
@@ -388,26 +418,56 @@ async fn app_code_gets_the_handle_from_the_app_state() {
     assert_eq!(result["output"]["shouted"], "hi ANT app=true");
 }
 
+/// A webhook queue for the refusal test. Each remaining refused option
+/// needs the webhook or connector feature.
+// The `#[webhook]` macro fixes the mapper signature: an owned event and a
+// `Result`.
+#[cfg(feature = "webhooks")]
+#[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
+#[webhook(path = "/hooks/greet", starts = "greet", queue = "fast")]
+fn queued_greet(_ctx: &WebhookCtx, evt: Value) -> Result<WorkflowId, String> {
+    Ok(WorkflowId::new(evt.to_string()))
+}
+
+#[cfg(feature = "webhooks")]
 #[test]
 fn an_option_with_no_sqlite_port_fails_the_build_and_names_its_issue() {
     let dir = tempfile::tempdir().unwrap();
-    let built =
-        std::panic::catch_unwind(|| {
-            TestApp::new()
-                .config(config(dir.path()))
-                .plugin(plugin().synthetic_canary(
-                    autumn_harvest_plugin::canary::CanaryConfig::new(Duration::from_secs(30)),
-                ))
-        });
+    let built = std::panic::catch_unwind(|| {
+        TestApp::new()
+            .config(config(dir.path()))
+            .plugin(plugin().webhooks(webhooks![queued_greet]))
+    });
     let payload = built.err().expect("the build refuses the option");
     let message = payload
         .downcast_ref::<String>()
         .cloned()
         .unwrap_or_default();
     assert!(
-        message.contains("HarvestPlugin::synthetic_canary (#2946)"),
+        message.contains("#[webhook(queue = ..)]: one SQLite writer drains every queue (#2948)"),
         "{message}"
     );
+}
+
+/// A workflow duration past the range of a Postgres interval fails the
+/// SQLite build, as `try_build` fails it on Postgres.
+#[test]
+fn an_out_of_range_chain_timeout_fails_the_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut info = greet_info();
+    info.chain_execution_timeout = Some(Duration::MAX);
+    let built = std::panic::catch_unwind(|| {
+        TestApp::new()
+            .config(config(dir.path()))
+            .plugin(plugin().workflows(vec![info]))
+    });
+    let payload = built.err().expect("the build refuses the duration");
+    let message = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .unwrap_or_default();
+    assert!(message.contains("chain_execution_timeout"), "{message}");
+    assert!(message.contains("greet"), "{message}");
 }
 
 /// The SQLite driver holds a cost-deferrable activity while the autumn cost
@@ -714,3 +774,6 @@ async fn a_tenant_route_without_per_tenant_is_a_404() {
     response.assert_status(404);
     assert!(response.text().contains("sqlite_per_tenant"));
 }
+
+#[path = "sqlite_plugin/shard_identity_parity.rs"]
+mod shard_identity_parity;

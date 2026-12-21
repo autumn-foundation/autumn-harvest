@@ -39,6 +39,9 @@ use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 /// A remote activity that declares all five defaults.
 const CHARGE: &str = "charge_card";
 /// A remote activity that declares none.
@@ -259,6 +262,7 @@ async fn get_reports_the_code_override_and_effective_values() {
     let (app, _registry) = build_app(&build_pool(&url));
     let (status, body) = request_json(&app, "GET", &route(CHARGE), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    wire_contract::activity_defaults_view_shape(&body, CHARGE);
     assert_eq!(body["activity_name"], CHARGE);
     assert_eq!(body["local"], false);
     assert_eq!(body["code"]["retry_max_attempts"], 5);
@@ -293,6 +297,7 @@ async fn a_patch_applies_at_once_and_a_clear_restores_the_code_values() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    wire_contract::activity_defaults_patch_shape(&body, CHARGE);
     assert_eq!(body["override"]["retry_max_attempts"], 1);
     assert_eq!(body["override"]["start_to_close_ms"], 90_000);
     assert_eq!(body["override"]["schedule_to_start_ms"], Value::Null);
@@ -323,6 +328,7 @@ async fn a_patch_applies_at_once_and_a_clear_restores_the_code_values() {
 
     let (status, body) = patch(&app, CHARGE, json!({ "clear_override": true })).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    wire_contract::activity_defaults_patch_shape(&body, CHARGE);
     assert_eq!(body["override"], Value::Null);
     assert_eq!(body["effective"], body["code"]);
     assert_eq!(registry.run_defaults().activity(CHARGE), None);
@@ -416,6 +422,7 @@ async fn a_local_activity_takes_its_two_supported_fields() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    wire_contract::activity_defaults_patch_shape(&body, LOCAL);
     assert_eq!(body["local"], true);
     assert_eq!(body["effective"]["retry_max_attempts"], 2);
     assert_eq!(body["effective"]["start_to_close_ms"], 5_000);
@@ -440,6 +447,7 @@ async fn the_override_list_names_each_activity_override() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let (status, body) = request_json(&app, "GET", "/admin/overrides", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    wire_contract::overrides_view_shape(&body);
     let entry = &body["activity_default_overrides"][0];
     assert_eq!(entry["activity_name"], CHARGE);
     assert_eq!(entry["schedule_to_close_ms"], 1_200_000);
@@ -448,5 +456,6 @@ async fn the_override_list_names_each_activity_override() {
 
     let (status, body) = request_json(&app, "GET", "/admin/config", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    wire_contract::override_counts_shape(&body["overrides"]);
     assert_eq!(body["overrides"]["activity_default_overrides"], json!(1));
 }

@@ -63,6 +63,13 @@ impl WorkflowContext {
         if self.replays_a_scope_cancel() {
             return false;
         }
+        // A replay probe hides a `WorkflowCancelled` seal. Once every event
+        // before it is consumed, the body sits where the cancel stopped the
+        // run. A no-match there is not drift either. Only a strict replay
+        // hides a seal, so the live path never locks the matcher here.
+        if self.strict_replay && self.at_cancel_seal_frontier() {
+            return false;
+        }
         self.strict_replay
             && !(self.canary_mode && self.match_history(|m| m.position() >= m.len()))
             // Issue #952: the FAILING-FRONTIER exception. A history sealed by a
@@ -89,6 +96,18 @@ impl WorkflowContext {
             .lock()
             .expect("matcher lock poisoned")
             .at_terminal_failure_frontier()
+    }
+
+    /// Whether the matcher sits at a hidden `WorkflowCancelled` seal — see
+    /// [`crate::replay::HistoryMatcher::at_cancel_seal_frontier`].
+    ///
+    /// It locks the matcher directly, as
+    /// [`Self::at_terminal_failure_frontier`] does.
+    pub(crate) fn at_cancel_seal_frontier(&self) -> bool {
+        self.matcher
+            .lock()
+            .expect("matcher lock poisoned")
+            .at_cancel_seal_frontier()
     }
 
     pub(in crate::context) fn check_strict_replay_no_match(

@@ -35,6 +35,9 @@ use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 /// When `HARVEST_TEST_PG_URL` is set (e.g. in CI without Docker Hub access),
 /// we skip container startup and use an already-running Postgres instance.
 /// Format: `postgres://user:pass@host:port/postgres` (admin database).
@@ -639,6 +642,12 @@ async fn sse_stream_resume_after_migration_uses_the_translated_event_id_cursor()
         Some("id: 3"),
         "stream-end must carry the translated, migration-stable event_id: {stream_end_block}"
     );
+    let frames = wire_contract::sse_frames(&stream_text);
+    let (end, events) = frames.split_last().expect("frames");
+    for frame in events {
+        wire_contract::event_frame_shape(frame);
+    }
+    wire_contract::stream_end_frame_shape(end, &exec_id.to_string());
 }
 
 #[tokio::test]
@@ -2040,6 +2049,7 @@ async fn change_stream_sends_changed_after_an_event() {
         .await
         .expect("a changed frame after the NOTIFY");
     assert!(frame.contains("\"notifications\":"), "{frame}");
+    wire_contract::changed_frame_shape(&wire_contract::parse_sse_frame(&frame).expect("a frame"));
     // The frame names no run and holds no payload.
     assert!(!frame.contains("TimerFired"), "{frame}");
     assert!(
@@ -2230,6 +2240,9 @@ async fn change_stream_ends_with_stream_error_when_a_listener_closes() {
         .await
         .expect("a stream-error frame after the listener closes");
     assert!(frame.contains("listener_closed"), "{frame}");
+    wire_contract::change_stream_error_shape(
+        &wire_contract::parse_sse_frame(&frame).expect("a frame"),
+    );
 }
 
 #[tokio::test]
@@ -2314,9 +2327,10 @@ async fn change_stream_signals_a_triage_update() {
         .expect("triage");
     assert_eq!(response.status(), StatusCode::OK);
 
-    wait_for_sse_event(stream, "changed", std::time::Duration::from_secs(10))
+    let frame = wait_for_sse_event(stream, "changed", std::time::Duration::from_secs(10))
         .await
         .expect("a changed frame after the triage update");
+    wire_contract::changed_frame_shape(&wire_contract::parse_sse_frame(&frame).expect("a frame"));
 }
 
 #[tokio::test]
@@ -2353,7 +2367,8 @@ async fn change_stream_signals_a_search_attribute_update() {
         .await
         .expect("update search attributes");
 
-    wait_for_sse_event(stream, "changed", std::time::Duration::from_secs(10))
+    let frame = wait_for_sse_event(stream, "changed", std::time::Duration::from_secs(10))
         .await
         .expect("a changed frame after the search attribute update");
+    wire_contract::changed_frame_shape(&wire_contract::parse_sse_frame(&frame).expect("a frame"));
 }

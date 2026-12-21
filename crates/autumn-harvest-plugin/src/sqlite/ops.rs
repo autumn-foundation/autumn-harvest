@@ -542,6 +542,9 @@ pub(super) struct AuditOutcome<'a> {
     pub(super) idempotency_key: Option<&'a str>,
     /// The actor in place of the header actor, if the route names one.
     pub(super) actor: Option<&'a str>,
+    /// The source in place of the header source, if the route names one.
+    /// A Vantage form post records `ui`, as on Postgres.
+    pub(super) source: Option<&'a str>,
 }
 
 /// Write one audit row with each outcome field, best effort.
@@ -560,6 +563,7 @@ pub(super) async fn audit_outcome(
     };
     let (header_actor, source, request_id) = crate::api::audit_context(headers, flags);
     let actor = outcome.actor.map_or(header_actor, ToOwned::to_owned);
+    let source = outcome.source.map_or(source, ToOwned::to_owned);
     let tenant = state
         .handle()
         .ok()

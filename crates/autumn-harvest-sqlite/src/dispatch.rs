@@ -59,6 +59,9 @@ pub struct DispatchSpec {
     pub requires: Option<String>,
     /// `#[activity(max_result_bytes = ..)]`.
     pub max_result_bytes: Option<u64>,
+    /// Whether the activity runs locally. A local activity stores no task
+    /// row, so it shares no concurrency key with another activity.
+    pub local: bool,
 }
 
 /// The rate limit of one activity.
@@ -155,7 +158,21 @@ impl DispatchSpec {
             rate_limit,
             requires: info.requires.map(str::to_owned),
             max_result_bytes: info.max_result_bytes,
+            local: info.is_local,
         })
+    }
+
+    /// The concurrency key that the task rows of this activity store.
+    ///
+    /// A local activity stores no task row, so it has no such key, as
+    /// [`concurrency_key`](autumn_harvest::activity_defaults::concurrency_key)
+    /// gives it on Postgres.
+    #[must_use]
+    pub fn task_key(&self) -> Option<&str> {
+        self.concurrency
+            .as_ref()
+            .filter(|_| !self.local)
+            .map(|(key, _)| key.as_str())
     }
 
     /// Check `self`, the options of `name`, against the options of each other
@@ -230,6 +247,32 @@ pub struct TaskDispatch {
 }
 
 impl TaskDispatch {
+    /// These fields with the heartbeat timeout, the start budget and the
+    /// concurrency cap of `defaults`.
+    ///
+    /// `defaults` holds the declared values with the operator override
+    /// applied. So the two budgets and the cap of the row follow the
+    /// override, as on the Postgres task row. A row with no key takes no
+    /// cap.
+    #[must_use]
+    pub fn with_defaults_of(
+        self,
+        defaults: &autumn_harvest::activity_defaults::ActivityDefaults,
+    ) -> Self {
+        Self {
+            heartbeat_timeout_ms: defaults
+                .heartbeat_timeout
+                .map(duration_to_millis_saturating),
+            schedule_to_start_ms: defaults
+                .schedule_to_start
+                .map(duration_to_millis_saturating),
+            concurrency_cap: defaults
+                .max_concurrent
+                .filter(|_| self.concurrency_key.is_some()),
+            ..self
+        }
+    }
+
     /// The fields of a task of `spec`.
     ///
     /// `input` reads the workflow input. Only a dynamic bucket key calls it.

@@ -43,6 +43,9 @@ use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 type HarvestApiApp = axum::Router;
 
 const SAMPLE_ROUTE: &str = "/admin/history/export-sample";
@@ -195,6 +198,10 @@ async fn get_json(app: &HarvestApiApp, uri: &str) -> (StatusCode, Value) {
         .await
         .expect("body");
     let json = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    // Each sample answer keeps the wire contract that the SQLite twin keeps.
+    if status == StatusCode::OK && uri.starts_with(SAMPLE_ROUTE) {
+        wire_contract::sample_manifest_shape(&json);
+    }
     (status, json)
 }
 

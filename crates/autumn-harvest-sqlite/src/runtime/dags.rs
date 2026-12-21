@@ -18,6 +18,7 @@ use serde_json::Value;
 
 use crate::error::{SqliteError, SqliteResult};
 use crate::schedule::StoredCode;
+use crate::shard_identity::IdMint;
 use crate::{ExecutionId, schedule, store};
 
 use super::SqliteRuntime;
@@ -164,14 +165,18 @@ impl SqliteRuntime {
                 }
             }
         }
+        let policy = self.workflow_policies.get(dag_name);
         let workflow_id = format!("{dag_name}-{}", uuid::Uuid::new_v4());
         let fresh = FreshRun {
             config: &config,
             started_at: now,
             fields: RunFields::default(),
             input_check: None,
-            admission: self.workflow_policies.get(dag_name).map(|p| &p.admission),
+            admission: policy
+                .as_ref()
+                .map(crate::runtime::WorkflowPolicy::admission),
             gated: false,
+            mint: IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
         };
         let outcome = start_in_tx(
             &tx,

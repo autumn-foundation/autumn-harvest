@@ -3,6 +3,9 @@
 //! `GET /workflows/{id}/archived-history` and its Vantage page read only from
 //! the history archiver on the installed runtime. These tests drive the real
 //! routers with a fake archiver.
+//!
+//! `tests/sqlite_plugin/archived_history_parity.rs` holds the SQLite twins.
+//! Both call the shared shape check of `support/wire_contract.rs`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -23,12 +26,16 @@ use autumn_harvest::worker::HandlerRegistry;
 use autumn_harvest_plugin::api::{
     HarvestApiRuntime, HarvestApiState, HarvestRetentionRuntime, harvest_api_router,
 };
+use autumn_harvest_plugin::tenant::VerifiedTenant;
 use autumn_harvest_plugin::ui::harvest_ui_router;
 use autumn_web::reexports::axum::Router;
 use autumn_web::reexports::axum::body::{Body, to_bytes};
 use autumn_web::reexports::http::{Method, Request, StatusCode};
 use autumn_web::session::Session;
 use tower::ServiceExt;
+
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
 
 const MARKER: &str = "PLAINTEXT-MARKER-1983";
 
@@ -41,6 +48,8 @@ enum Mode {
     WriteOnly,
     /// Fail every fetch.
     Fail,
+    /// Answer every fetch with one document, whatever the id.
+    Any(Box<HistoryExportDocument>),
 }
 
 struct FakeArchiver(Mode);
@@ -55,6 +64,7 @@ impl HistoryArchiver for FakeArchiver {
             Mode::Serve(docs) => Ok(docs.get(execution_id).cloned()),
             Mode::WriteOnly => Err(ArchiveFetchError::Unsupported),
             Mode::Fail => Err(ArchiveFetchError::Backend("bucket unreachable".into())),
+            Mode::Any(doc) => Ok(Some((**doc).clone())),
         };
         Box::pin(async move { result })
     }
@@ -188,6 +198,7 @@ async fn archived_history_is_served() {
     assert_eq!(json["schema"], "autumn-harvest.history-export");
     assert_eq!(json["events"][0]["type"], "WorkflowCompleted");
     assert_eq!(json["events"][0]["data"]["output"]["secret"], MARKER);
+    wire_contract::archived_history_shape(&json, &id.to_string(), 1);
 }
 
 #[tokio::test]
@@ -336,4 +347,79 @@ async fn vantage_caps_a_long_history() {
         1000,
         "1000 rows render"
     );
+}
+
+// ── The id of the document ──────────────────────────────────────────────────
+
+/// An archiver that answers with the document of another run. The route
+/// must not serve it.
+fn state_answering_any(doc: HistoryExportDocument) -> HarvestApiState {
+    state_with(Some(Arc::new(FakeArchiver(Mode::Any(Box::new(doc))))))
+}
+
+/// An archive document whose `execution_id` is not the requested run is
+/// refused. Its events never reach the caller.
+#[tokio::test]
+async fn an_archive_of_another_run_is_refused() {
+    let requested = ExecutionId::new();
+    let other = doc_with_events(ExecutionId::new(), vec![plain_event()]);
+    let state = state_answering_any(other);
+    let (status, body) = send(state.clone(), get_as_admin(&api_path(&requested))).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(!body.contains(MARKER), "{body}");
+    assert!(body.contains("another run"), "{body}");
+    let (status, html) = send(state, get_as_admin(&ui_path(&requested))).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{html}");
+    assert!(!html.contains(MARKER), "{html}");
+}
+
+// ── Tenancy ──────────────────────────────────────────────────────────────────
+
+fn doc_of_tenant(id: ExecutionId, tenant: Option<&str>) -> HistoryExportDocument {
+    let mut doc = doc_with_events(id, vec![plain_event()]);
+    doc.tenant = tenant.map(ToOwned::to_owned);
+    doc
+}
+
+/// An admin request bound to `tenant`, as an embedder auth layer binds it.
+fn get_as_tenant(uri: &str, tenant: &str) -> Request<Body> {
+    let mut request = get_as_admin(uri);
+    request
+        .extensions_mut()
+        .insert(VerifiedTenant::new(tenant).unwrap());
+    request
+}
+
+/// A tenant-bound caller reads the archive of its own run. An archive of
+/// another tenant, or of a run with no tenant, is a `404`, as for a live run.
+#[tokio::test]
+async fn a_tenant_bound_caller_reads_only_its_own_archives() {
+    for (tenant, expected) in [
+        (Some("acme"), StatusCode::OK),
+        (Some("globex"), StatusCode::NOT_FOUND),
+        (None, StatusCode::NOT_FOUND),
+    ] {
+        let id = ExecutionId::new();
+        let state = state_serving(doc_of_tenant(id, tenant));
+        let (status, body) = send(state, get_as_tenant(&api_path(&id), "acme")).await;
+        assert_eq!(status, expected, "archive of {tenant:?}: {body}");
+        if expected == StatusCode::OK {
+            let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+            wire_contract::archived_history_shape(&json, &id.to_string(), 1);
+            assert_eq!(json["tenant"], "acme", "{body}");
+        } else {
+            assert!(!body.contains(MARKER), "{body}");
+        }
+    }
+}
+
+/// A caller with no tenant binding reads the archive of any tenant.
+#[tokio::test]
+async fn an_unbound_admin_reads_the_archive_of_any_tenant() {
+    let id = ExecutionId::new();
+    let state = state_serving(doc_of_tenant(id, Some("globex")));
+    let (status, body) = send(state, get_as_admin(&api_path(&id))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json["tenant"], "globex", "{body}");
 }

@@ -16,7 +16,7 @@ tables = ["harvest_connector_dead_letters"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/auth.md"
 
-["SqliteAuthStore::insert_audit"]
+["insert_audit_row"]
 driver = "per_request"
 backend = ["sqlite"]
 kind = ["write"]
@@ -76,14 +76,5 @@ driver = "per_request"
 backend = ["sqlite"]
 kind = ["read"]
 tables = ["harvest_api_tokens"]
-measured = "unmeasured"
-plan = "docs/ledger/plans/autumn-harvest-sqlite/auth.md"
-
-
-["SqliteAuthStore::purge_audit_before"]
-driver = "per_tick"
-backend = ["sqlite"]
-kind = ["write"]
-tables = ["harvest_audit_log"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/auth.md"

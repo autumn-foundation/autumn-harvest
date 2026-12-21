@@ -570,6 +570,10 @@ const HARVEST_WRITE_PRIVILEGE_REQUIREMENTS: &[(&str, &[&str])] = &[
         "harvest_rate_limit_buckets",
         &["SELECT", "INSERT", "UPDATE", "DELETE"],
     ),
+    // Each process reads the stored TLS key exchange policy, and the admin
+    // routes upsert it. Without these grants a role passes preflight. Then
+    // each change fails, and the refresh keeps a stale policy.
+    ("harvest_tls_policy", &["SELECT", "INSERT", "UPDATE"]),
 ];
 
 // The audit insert of a sampling policy change takes its id from a
@@ -2569,6 +2573,19 @@ mod tests {
             .find(|(name, _)| *name == "harvest_schedule_override_receipts")
             .map(|(_, privileges)| *privileges);
         assert_eq!(covered, Some(&["SELECT", "INSERT", "UPDATE", "DELETE"][..]));
+    }
+
+    /// Each refresh loop reads the stored TLS policy, and each `PUT` or
+    /// `DELETE` upserts it under `FOR UPDATE`. A missing grant fails each
+    /// change with a 500.
+    #[test]
+    fn the_tls_policy_table_is_covered_by_the_privilege_probe() {
+        let covered = HARVEST_WRITE_PRIVILEGE_REQUIREMENTS
+            .iter()
+            .find(|(name, _)| *name == "harvest_tls_policy")
+            .map(|(_, privileges)| *privileges);
+        assert_eq!(covered, Some(&["SELECT", "INSERT", "UPDATE"][..]));
+        assert!(harvest_write_privilege_query().contains("harvest_tls_policy"));
     }
 
     /// The elected gauge sampler writes its read and prunes old rows. A

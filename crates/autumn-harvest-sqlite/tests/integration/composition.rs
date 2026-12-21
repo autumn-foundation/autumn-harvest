@@ -790,11 +790,9 @@ fn handler_of(name: &str) -> WorkflowHandlerFn {
 /// execution id, workflow id and parent id.
 ///
 /// A cancel is a hard seal. It ends a parked run, and the run's code never
-/// sees the `WorkflowCancelled` event. Strict core replay verifies a
-/// cancelled history in full, so it reports such a run as still parked. A
-/// Postgres history of the same run has the same bytes and the same result.
-/// For that history, replay the events the run wrote in frontier-tolerant
-/// (canary) mode. That mode accepts a run that parks at the end.
+/// sees the `WorkflowCancelled` event. Strict core replay stops at that seal,
+/// so it accepts a run that parks there. A Postgres history of the same run
+/// has the same bytes and the same result.
 fn assert_replays<'a>(
     rt: &SqliteRuntime,
     exec: ExecutionId,
@@ -813,25 +811,17 @@ async fn replay_history(
     workflow: &str,
 ) {
     let replayer = WorkflowReplayer::new().register_fn(workflow, handler_of(workflow));
-    // Post-terminal bookkeeping, such as a cascade record, can follow the cancel.
-    let cancel_at = history
-        .iter()
-        .position(|e| matches!(e, WorkflowEvent::WorkflowCancelled { .. }));
-    let events = cancel_at.map_or(&history[..], |at| &history[..at]);
-    // Every run in these tests uses its execution id as its workflow id.
+    // Every run in these tests uses its execution id as its workflow id. A
+    // cancelled run replays up to its seal, as on Postgres.
     let snapshot = serde_json::from_value(json!({
         "workflow_name": workflow,
         "execution_id": exec,
-        "events": events,
+        "events": history,
         "parent_execution_id": parent,
         "workflow_id": exec.to_string(),
     }))
     .unwrap();
-    let report = if cancel_at.is_some() {
-        replayer.replay_canary_snapshot(snapshot).await
-    } else {
-        replayer.replay_from_snapshot(snapshot).await
-    };
+    let report = replayer.replay_from_snapshot(snapshot).await;
     let recorded_failure = history.iter().rev().find_map(|e| match e {
         WorkflowEvent::WorkflowFailed { error, .. } => Some(error.clone()),
         _ => None,

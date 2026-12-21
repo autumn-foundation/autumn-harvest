@@ -841,6 +841,21 @@ fn synthetic_canary_defaults_off_and_sets_on_builder() {
     assert_eq!(stored.queues(), &["email".to_string()]);
 }
 
+/// The SQLite build serves the canary, so no check of it refuses the
+/// option.
+#[cfg(feature = "sqlite")]
+#[test]
+fn synthetic_canary_is_not_refused_on_sqlite() {
+    let cfg = crate::canary::CanaryConfig::new(std::time::Duration::from_secs(30));
+    let refused: Vec<_> = HarvestPlugin::new()
+        .synthetic_canary(cfg)
+        .sqlite_option_checks()
+        .into_iter()
+        .filter(|check| check.set)
+        .collect();
+    assert!(refused.is_empty(), "{refused:?}");
+}
+
 /// Issue #679: the rolled-up status thresholds default to the starter
 /// values and are overridable via the builder.
 #[test]

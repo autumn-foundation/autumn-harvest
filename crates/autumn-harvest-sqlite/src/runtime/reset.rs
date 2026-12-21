@@ -31,7 +31,7 @@ use crate::{composition, history_cap, queue, store};
 
 use super::SqliteRuntime;
 use super::fork::{is_fork, lineage_refusal};
-use super::run_rows::successor_config;
+use super::run_rows::{ChainMode, successor_config};
 
 /// The states that a reset seals without the terminal opt-in.
 const LIVE_STATES: &[&str] = &["RUNNING", "PAUSED"];
@@ -187,9 +187,12 @@ impl SqliteRuntime {
         exec: ExecutionId,
         request: WorkflowResetRequest,
     ) -> SqliteResult<ResetResult> {
+        self.refresh_own_run_defaults();
         self.seal_if_overdue(exec)?;
         let now = (self.now_fn)();
-        let new_exec = ExecutionId::new();
+        // The new run keeps the slot of the file, as a Postgres reset keeps
+        // the shard of its source.
+        let new_exec = self.id_mint().exec_id();
         let tx = self.conn.transaction()?;
         let CheckedReset {
             source,
@@ -207,7 +210,14 @@ impl SqliteRuntime {
 
         // The new run.
         let config = store::run_config(&tx, exec)?;
-        let mut config = successor_config(config, now.as_millisecond(), None, 1, None);
+        let mut config = successor_config(
+            config,
+            now.as_millisecond(),
+            None,
+            1,
+            None,
+            ChainMode::NewOrigin,
+        );
         config.retry_policy_json = None;
         store::insert_execution_with_config(
             &tx,

@@ -440,6 +440,85 @@ async fn an_authorizer_deny_is_audited_in_the_harvest_file() {
     assert_eq!(stored[0].operation, "authz.deny");
 }
 
+/// Denies every request that names shard 7.
+struct DenyShard7;
+
+impl HarvestAuthorizer for DenyShard7 {
+    fn authorize<'a>(&'a self, request: &'a AuthzRequest<'a>) -> AuthzFuture<'a> {
+        let decision = if request.shard == Some(autumn_harvest::types::ShardId::new(7)) {
+            AuthzDecision::deny("shard 7 is out of region")
+        } else {
+            AuthzDecision::Allow
+        };
+        Box::pin(std::future::ready(decision))
+    }
+}
+
+/// Mirrors the query shard part of `authorizer_denies_by_shard` in
+/// `authz_integration.rs`. The batch export names its shard in the query.
+/// A shard other than 0 is not in the file, so it reads as unavailable.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_authorizer_denies_the_batch_export_by_its_query_shard() {
+    let dir = tempfile::tempdir().unwrap();
+    let harvest_file = dir.path().join("app.harvest.db");
+    let plugin = plugin(&harvest_file)
+        .with_authorizer(DenyShard7)
+        .api_with_auth(PREFIX, axum::middleware::from_fn(pass));
+    let (app, _handle) = boot(dir.path(), "prod", plugin);
+
+    let (status, _) = send(
+        &app,
+        PREFIX,
+        Call::new("GET", "/admin/history/exports?shard_id=7"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "query shard_id=7");
+    let (status, body) = send(
+        &app,
+        PREFIX,
+        Call::new("GET", "/admin/history/exports?shard_id=3"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    super::wire_contract::history_batch_export_shape(&body);
+    assert_eq!(body["status"], "partial", "{body}");
+    assert_eq!(
+        body["shard_coverage"]["unavailable_shards"],
+        json!([{ "shard_id": 3, "reason": "shard pool is not configured" }]),
+        "{body}"
+    );
+}
+
+/// Mirrors the query shard part of `authorizer_denies_by_shard` for the
+/// sample export. The sample names its shard in the query too.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_authorizer_denies_the_sample_export_by_its_query_shard() {
+    let dir = tempfile::tempdir().unwrap();
+    let harvest_file = dir.path().join("app.harvest.db");
+    let plugin = plugin(&harvest_file)
+        .with_authorizer(DenyShard7)
+        .api_with_auth(PREFIX, axum::middleware::from_fn(pass));
+    let (app, _handle) = boot(dir.path(), "prod", plugin);
+
+    let (status, _) = send(
+        &app,
+        PREFIX,
+        Call::new("GET", "/admin/history/export-sample?shard_id=7"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "query shard_id=7");
+    let (status, body) = send(
+        &app,
+        PREFIX,
+        Call::new("GET", "/admin/history/export-sample?shard_id=3"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    super::wire_contract::sample_manifest_shape(&body);
+    assert_eq!(body["status"], "partial", "{body}");
+    assert_eq!(body["manifest"]["status"], "unavailable", "{body}");
+}
+
 /// A role deny writes one `authz.deny` row too.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_role_deny_is_audited_in_the_harvest_file() {

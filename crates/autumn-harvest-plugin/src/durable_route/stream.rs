@@ -31,7 +31,7 @@ use super::{
     Prepared, Problem, Started, check_key, failed_extra, problem_json, set_run_headers, time_left,
     within,
 };
-use crate::api::{
+use crate::stream_core::{
     DURABLE_STREAM_PAGE as PAGE, DURABLE_STREAM_SEND_TIMEOUT as SEND_TIMEOUT,
     PROGRESS_STREAM_KEEPALIVE as KEEPALIVE, SseSender,
 };

@@ -325,7 +325,7 @@ async fn bulk_replay_reports_each_refused_row() {
         ..Default::default()
     };
 
-    let result = rt.bulk_replay_dead_letters(&filter).unwrap();
+    let result = rt.bulk_replay_dead_letters(&filter.into()).unwrap();
 
     assert_eq!(result.matched, 1);
     assert_eq!(result.acted_on, 0);
@@ -348,7 +348,9 @@ async fn bulk_discard_deletes_the_rows_of_the_cause() {
         ..Default::default()
     };
 
-    let preview = rt.bulk_discard_dead_letters(&filter).unwrap();
+    let preview = rt
+        .bulk_discard_dead_letters(&filter.clone().into())
+        .unwrap();
     assert!(preview.dry_run);
     assert_eq!(preview.matched, 1);
     assert_eq!(preview.ids, vec![dead_letter_of(&rt, by_bytes).to_string()]);
@@ -359,10 +361,13 @@ async fn bulk_discard_deletes_the_rows_of_the_cause() {
     );
 
     let done = rt
-        .bulk_discard_dead_letters(&BulkDlqFilter {
-            dry_run: false,
-            ..filter
-        })
+        .bulk_discard_dead_letters(
+            &BulkDlqFilter {
+                dry_run: false,
+                ..filter
+            }
+            .into(),
+        )
         .unwrap();
     assert_eq!(done.acted_on, 1);
     assert_eq!(done.skipped, 0);

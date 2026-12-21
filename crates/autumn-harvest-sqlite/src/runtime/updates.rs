@@ -350,8 +350,10 @@ impl SqliteRuntime {
                 admission: scope
                     .workflow_policies
                     .get(workflow_name)
-                    .map(|p| &p.admission),
+                    .as_ref()
+                    .map(crate::runtime::WorkflowPolicy::admission),
                 gated: false,
+                mint: scope.id_mint(),
             },
         )
         .and_then(|started| {
@@ -488,7 +490,11 @@ impl SqliteRuntime {
         .with_parent_execution_id(parent)
         .with_pending_cancellation(cancel_reason)
         .with_execution_timeout(timeout)
-        .with_deadline(deadline);
+        .with_deadline(deadline)
+        // The same shard and router as the drive, so a child spawn replays
+        // the same id and the same refusal.
+        .with_current_shard_id(Some(self.id_mint().context_shard_id()))
+        .with_placement_router(None);
         for info in declarative {
             ctx.register_declarative_update_handler(info);
         }

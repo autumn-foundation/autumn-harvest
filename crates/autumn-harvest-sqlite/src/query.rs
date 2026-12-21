@@ -137,6 +137,12 @@ impl ReplayInput {
         &self.workflow_name
     }
 
+    /// The business workflow id of the run.
+    #[must_use]
+    pub fn workflow_id(&self) -> &str {
+        &self.workflow_id
+    }
+
     /// Whether the run is in a terminal state.
     #[must_use]
     pub const fn is_terminal(&self) -> bool {

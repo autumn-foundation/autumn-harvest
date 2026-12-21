@@ -878,3 +878,1120 @@ pub fn dag_retry_shape(body: &Value, dry_run: bool) {
     has_exactly(body, &fields);
     assert_eq!(body["dry_run"], dry_run, "{body}");
 }
+
+// ── TLS key exchange policy ──────────────────────────────────────────────────
+
+/// A policy as its config value.
+fn is_kx_policy(value: &Value) {
+    assert!(
+        value == "prefer-hybrid" || value == "require-pq",
+        "not a key exchange policy: {value}"
+    );
+}
+
+/// `GET /admin/tls/key-exchange-policy`, and the `tls` key of
+/// `GET /admin/config`. `stored` is `null` until an operator stores a
+/// policy. A reset keeps the row with a `null` policy.
+pub fn tls_policy_view_shape(body: &Value) {
+    has_exactly(body, &["key_exchange", "config", "stored", "stats"]);
+    is_kx_policy(&body["key_exchange"]);
+    is_kx_policy(&body["config"]);
+    let stored = &body["stored"];
+    if !stored.is_null() {
+        has_exactly(stored, &["policy", "revision", "updated_by", "updated_at"]);
+        if !stored["policy"].is_null() {
+            is_kx_policy(&stored["policy"]);
+        }
+        assert!(
+            stored["revision"]
+                .as_u64()
+                .is_some_and(|revision| revision > 0),
+            "{body}"
+        );
+        assert!(stored["updated_by"].is_string(), "{body}");
+        assert!(stored["updated_at"].is_string(), "{body}");
+    }
+    has_exactly(&body["stats"], &["post_quantum", "classical", "refused"]);
+    for counter in ["post_quantum", "classical", "refused"] {
+        assert!(body["stats"][counter].is_u64(), "{body}");
+    }
+}
+
+/// `PUT` and `DELETE /admin/tls/key-exchange-policy`. A reset has a `null`
+/// `new`, and a first change has a `null` `old`.
+pub fn tls_policy_change_shape(body: &Value) {
+    has_exactly(body, &["old", "new", "revision", "key_exchange"]);
+    for side in ["old", "new"] {
+        if !body[side].is_null() {
+            is_kx_policy(&body[side]);
+        }
+    }
+    assert!(
+        body["revision"]
+            .as_u64()
+            .is_some_and(|revision| revision > 0),
+        "{body}"
+    );
+    is_kx_policy(&body["key_exchange"]);
+}
+
+// ── POST /admin/workflows/replay-canary ──────────────────────────────────────
+
+/// `POST /admin/workflows/replay-canary`: the verdict, the counts, the
+/// failure details and the summary by workflow type.
+pub fn replay_canary_report_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "verdict",
+            "sampled",
+            "replay_succeeded",
+            "replay_failed",
+            "details",
+            "summary_by_type",
+            "truncated",
+        ],
+    );
+    assert!(
+        body["verdict"] == "pass" || body["verdict"] == "fail",
+        "{body}"
+    );
+    for count in ["sampled", "replay_succeeded", "replay_failed"] {
+        assert!(body[count].is_u64(), "{count}: {body}");
+    }
+    assert_eq!(
+        body["sampled"].as_u64(),
+        body["replay_succeeded"]
+            .as_u64()
+            .zip(body["replay_failed"].as_u64())
+            .map(|(succeeded, failed)| succeeded + failed),
+        "each sample succeeds or fails: {body}"
+    );
+    assert!(body["truncated"].is_boolean(), "{body}");
+    let details = body["details"].as_array().expect("details is an array");
+    assert_eq!(
+        Some(details.len() as u64),
+        body["replay_failed"].as_u64(),
+        "one detail per failure: {body}"
+    );
+    for detail in details {
+        has_exactly(
+            detail,
+            &[
+                "execution_id",
+                "workflow_name",
+                "kind",
+                "expected",
+                "actual",
+                "event_index",
+                "error",
+            ],
+        );
+        assert!(detail["execution_id"].is_string(), "{detail}");
+        assert!(detail["workflow_name"].is_string(), "{detail}");
+        assert!(detail["error"].is_string(), "{detail}");
+    }
+    let by_type = body["summary_by_type"]
+        .as_object()
+        .expect("summary_by_type is an object");
+    for summary in by_type.values() {
+        has_exactly(summary, &["sampled", "replay_succeeded", "replay_failed"]);
+    }
+}
+
+/// The audit row of one replay canary. A `fail` verdict is a failed row.
+/// The summary names the verdict and each count.
+pub fn replay_canary_audit_row(row: &Value, report: &Value) {
+    assert_eq!(row["operation"], "workflow.replay_canary", "{row}");
+    assert_eq!(row["target_type"], "workflow", "{row}");
+    assert!(row["target_id"].is_null(), "{row}");
+    let status = if report["verdict"] == "fail" {
+        "failed"
+    } else {
+        "succeeded"
+    };
+    assert_eq!(row["status"], status, "{row}");
+    let verdict = if report["verdict"] == "fail" {
+        "Fail"
+    } else {
+        "Pass"
+    };
+    let summary = format!(
+        "verdict={verdict}, sampled={}, succeeded={}, failed={}, truncated={}",
+        report["sampled"], report["replay_succeeded"], report["replay_failed"], report["truncated"]
+    );
+    assert_eq!(row["error_summary"], summary.as_str(), "{row}");
+}
+
+// ── GET /admin/canary ────────────────────────────────────────────────────────
+
+/// `GET /admin/canary`: the status, the staleness window and one probe per
+/// queue and shard, sorted. A probe with no success has no age and no
+/// round trip, and it is stale.
+pub fn canary_report_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "status",
+            "as_of",
+            "staleness_window_secs",
+            "probes",
+            "unavailable_shards",
+        ],
+    );
+    assert!(
+        ["complete", "partial", "unavailable"].contains(&body["status"].as_str().unwrap_or("")),
+        "{body}"
+    );
+    assert!(body["as_of"].is_string(), "{body}");
+    assert!(body["staleness_window_secs"].is_i64(), "{body}");
+    let probes = body["probes"].as_array().expect("probes is an array");
+    for probe in probes {
+        has_exactly(
+            probe,
+            &[
+                "queue",
+                "shard",
+                "last_success_at",
+                "age_of_last_success_secs",
+                "last_roundtrip_ms",
+                "success_count",
+                "failure_count",
+                "stale",
+            ],
+        );
+        assert!(probe["queue"].is_string(), "{probe}");
+        assert!(probe["shard"].is_i64(), "{probe}");
+        assert!(probe["success_count"].is_i64(), "{probe}");
+        assert!(probe["failure_count"].is_i64(), "{probe}");
+        assert!(probe["stale"].is_boolean(), "{probe}");
+        if probe["last_success_at"].is_null() {
+            assert!(probe["age_of_last_success_secs"].is_null(), "{probe}");
+            assert!(probe["last_roundtrip_ms"].is_null(), "{probe}");
+            assert_eq!(probe["stale"], true, "{probe}");
+        } else {
+            assert!(probe["last_success_at"].is_string(), "{probe}");
+            assert!(probe["age_of_last_success_secs"].is_i64(), "{probe}");
+            assert!(probe["last_roundtrip_ms"].is_i64(), "{probe}");
+        }
+    }
+    let order: Vec<(&str, i64)> = probes
+        .iter()
+        .map(|probe| {
+            (
+                probe["queue"].as_str().unwrap_or(""),
+                probe["shard"].as_i64().unwrap_or(0),
+            )
+        })
+        .collect();
+    let mut sorted = order.clone();
+    sorted.sort_unstable();
+    assert_eq!(order, sorted, "the probes are sorted: {body}");
+    for shard in body["unavailable_shards"]
+        .as_array()
+        .expect("unavailable_shards is an array")
+    {
+        has_exactly(shard, &["shard_id", "reason"]);
+    }
+}
+
+// ── GET /admin/history/exports ───────────────────────────────────────────────
+
+/// `GET /admin/history/exports`: the status, the echoed filters, one export
+/// document per run, the failures and the shard coverage. The status reads
+/// `partial` exactly when a shard is unavailable or a run failed.
+pub fn history_batch_export_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "status",
+            "observed_at",
+            "payload_policy",
+            "filters",
+            "exports",
+            "failures",
+            "shard_coverage",
+        ],
+    );
+    assert!(body["observed_at"].is_string(), "{body}");
+    assert!(
+        ["full", "redacted"].contains(&body["payload_policy"].as_str().unwrap_or("")),
+        "{body}"
+    );
+    has_exactly(
+        &body["filters"],
+        &[
+            "workflow_name",
+            "states",
+            "updated_after",
+            "updated_before",
+            "shard_id",
+            "limit",
+            "max_bytes",
+        ],
+    );
+    assert!(body["filters"]["states"].is_array(), "{body}");
+    assert!(body["filters"]["limit"].is_u64(), "{body}");
+    assert!(body["filters"]["max_bytes"].is_u64(), "{body}");
+    for export in body["exports"].as_array().expect("exports is an array") {
+        let events = export["event_count"]
+            .as_u64()
+            .and_then(|count| usize::try_from(count).ok())
+            .expect("event_count is a count");
+        history_export_shape(export, events);
+        assert_eq!(export["payload_policy"], body["payload_policy"], "{body}");
+    }
+    let failures = body["failures"].as_array().expect("failures is an array");
+    for failure in failures {
+        has_exactly(
+            failure,
+            &[
+                "execution_id",
+                "shard_id",
+                "reason",
+                "actual_bytes",
+                "max_bytes",
+            ],
+        );
+        assert!(failure["shard_id"].is_i64(), "{failure}");
+        assert!(failure["reason"].is_string(), "{failure}");
+    }
+    let coverage = &body["shard_coverage"];
+    has_exactly(
+        coverage,
+        &["inspected_shards", "matched_shards", "unavailable_shards"],
+    );
+    assert!(coverage["inspected_shards"].is_array(), "{body}");
+    assert!(coverage["matched_shards"].is_array(), "{body}");
+    let unavailable = coverage["unavailable_shards"]
+        .as_array()
+        .expect("unavailable_shards is an array");
+    for shard in unavailable {
+        has_exactly(shard, &["shard_id", "reason"]);
+    }
+    let partial = !unavailable.is_empty() || !failures.is_empty();
+    assert_eq!(
+        body["status"],
+        if partial { "partial" } else { "complete" },
+        "{body}"
+    );
+}
+
+// ── GET /admin/history/export-sample ─────────────────────────────────────────
+
+/// `GET /admin/history/export-sample`: the batch export fields, the echoed
+/// sample filters and the coverage manifest of the bundle.
+///
+/// The manifest counts the exported documents per type, and names each one.
+/// Its status reads `complete` exactly when no shard is unavailable.
+pub fn sample_manifest_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "status",
+            "observed_at",
+            "payload_policy",
+            "filters",
+            "manifest",
+            "exports",
+            "failures",
+            "shard_coverage",
+        ],
+    );
+    has_exactly(
+        &body["filters"],
+        &[
+            "workflow_name",
+            "states",
+            "per_workflow",
+            "order",
+            "shard_id",
+            "max_bytes",
+        ],
+    );
+    assert!(body["filters"]["per_workflow"].is_u64(), "{body}");
+    assert!(
+        ["oldest", "newest"].contains(&body["filters"]["order"].as_str().unwrap_or("")),
+        "{body}"
+    );
+    let manifest = &body["manifest"];
+    has_exactly(
+        manifest,
+        &[
+            "generated_at",
+            "status",
+            "states",
+            "per_workflow",
+            "sampled_total",
+            "in_flight_total",
+            "unavailable_shards",
+            "inspected_shards",
+            "truncated_by_size",
+            "export_failures",
+        ],
+    );
+    assert_eq!(manifest["states"], body["filters"]["states"], "{body}");
+    sample_manifest_counts(body);
+    sample_manifest_coverage(body);
+    let batch = serde_json::json!({
+        "status": body["status"],
+        "observed_at": body["observed_at"],
+        "payload_policy": body["payload_policy"],
+        "filters": {
+            "workflow_name": body["filters"]["workflow_name"],
+            "states": body["filters"]["states"],
+            "updated_after": null,
+            "updated_before": null,
+            "shard_id": body["filters"]["shard_id"],
+            "limit": 0,
+            "max_bytes": body["filters"]["max_bytes"],
+        },
+        "exports": body["exports"],
+        "failures": body["failures"],
+        "shard_coverage": body["shard_coverage"],
+    });
+    history_batch_export_shape(&batch);
+}
+
+/// The manifest counts each exported document once, under its type, and
+/// counts each failure.
+fn sample_manifest_counts(body: &Value) {
+    let manifest = &body["manifest"];
+    let exports = body["exports"].as_array().expect("exports is an array");
+    let mut sampled = 0;
+    let mut in_flight = 0;
+    for entry in manifest["per_workflow"].as_array().expect("per_workflow") {
+        has_exactly(
+            entry,
+            &[
+                "workflow_name",
+                "sampled",
+                "in_flight_total",
+                "sampled_execution_ids",
+            ],
+        );
+        let ids = entry["sampled_execution_ids"].as_array().expect("ids");
+        assert_eq!(entry["sampled"], ids.len(), "{entry}");
+        for id in ids {
+            assert!(
+                exports.iter().any(|export| export["execution_id"] == *id
+                    && export["workflow_name"] == entry["workflow_name"]),
+                "a named run has a document: {body}"
+            );
+        }
+        sampled += entry["sampled"].as_u64().expect("sampled");
+        in_flight += entry["in_flight_total"].as_u64().expect("in_flight_total");
+    }
+    assert_eq!(manifest["sampled_total"], sampled, "{body}");
+    assert_eq!(manifest["in_flight_total"], in_flight, "{body}");
+    assert_eq!(manifest["sampled_total"], exports.len(), "{body}");
+    assert_eq!(
+        manifest["export_failures"],
+        body["failures"].as_array().expect("failures").len(),
+        "{body}"
+    );
+}
+
+/// The manifest names the inspected and the unavailable shards of the body,
+/// and its status follows from them.
+fn sample_manifest_coverage(body: &Value) {
+    let manifest = &body["manifest"];
+    let unavailable = body["shard_coverage"]["unavailable_shards"]
+        .as_array()
+        .expect("unavailable_shards");
+    assert_eq!(
+        manifest["unavailable_shards"].as_array().map(Vec::len),
+        Some(unavailable.len()),
+        "{body}"
+    );
+    assert_eq!(
+        manifest["inspected_shards"], body["shard_coverage"]["inspected_shards"],
+        "{body}"
+    );
+    let status = if unavailable.is_empty() {
+        "complete"
+    } else if manifest["inspected_shards"] == serde_json::json!([]) {
+        "unavailable"
+    } else {
+        "partial"
+    };
+    assert_eq!(manifest["status"], status, "{body}");
+}
+
+// ── GET /workflows/{id}/archived-history ─────────────────────────────────────
+
+/// `GET /workflows/{id}/archived-history`: the export document that
+/// retention archived for `exec`, with `events` events.
+///
+/// The keys are the required keys of an export document. An optional key
+/// appears only with a value, and the check allows each one.
+pub fn archived_history_shape(body: &Value, exec: &str, events: usize) {
+    const REQUIRED: &[&str] = &[
+        "schema",
+        "version",
+        "workflow_name",
+        "execution_id",
+        "shard_id",
+        "exported_at",
+        "event_count",
+        "status",
+        "payload_policy",
+        "size_limit",
+        "events",
+    ];
+    const OPTIONAL: &[&str] = &[
+        "workflow_id",
+        "queue_name",
+        "context_headers",
+        "execution_timeout",
+        "deadline_at",
+        "parent_execution_id",
+        "start_provenance",
+        "tenant",
+    ];
+    for key in keys(body) {
+        assert!(
+            REQUIRED.contains(&key) || OPTIONAL.contains(&key),
+            "unexpected key {key}: {body}"
+        );
+    }
+    history_export_shape(body, events);
+    assert_eq!(body["schema"], "autumn-harvest.history-export", "{body}");
+    assert_eq!(body["execution_id"], exec, "{body}");
+    assert_eq!(body["payload_policy"], "full", "{body}");
+    assert!(body["status"]["state"].is_string(), "{body}");
+    assert!(body["status"]["terminal"].is_boolean(), "{body}");
+    has_fields(
+        &body["size_limit"],
+        &[
+            "max_bytes",
+            "actual_bytes",
+            "truncated",
+            "truncation_behavior",
+        ],
+    );
+}
+
+// ── GET and PATCH /admin/workflow-types/{workflow_name}/run-defaults ─────────
+
+/// The ten run-default fields. Each one is a number or `null`.
+const RUN_DEFAULT_FIELDS: &[&str] = &[
+    "sla_secs",
+    "execution_timeout_secs",
+    "chain_execution_timeout_secs",
+    "concurrency_limit",
+    "quota_max_active_executions",
+    "quota_max_history_bytes",
+    "quota_max_dead_letters",
+    "retry_max_attempts",
+    "retry_initial_interval_ms",
+    "retry_max_interval_ms",
+];
+
+/// One set of run-default fields, as `code` and `effective` hold them.
+fn run_default_fields_shape(fields: &Value) {
+    has_exactly(fields, RUN_DEFAULT_FIELDS);
+    for field in RUN_DEFAULT_FIELDS {
+        let value = &fields[*field];
+        assert!(value.is_null() || value.is_u64(), "{field}: {fields}");
+    }
+}
+
+/// A shard that a pass could not reach.
+fn unavailable_shards_shape(shards: &Value) {
+    for shard in shards.as_array().expect("unavailable_shards is an array") {
+        has_exactly(shard, &["shard_id", "reason"]);
+        assert!(shard["shard_id"].is_i64(), "{shard}");
+        assert!(shard["reason"].is_string(), "{shard}");
+    }
+}
+
+/// `GET /admin/workflow-types/{workflow_name}/run-defaults`: the code, the
+/// stored override or `null`, and the effective values. A `GET` carries no
+/// pass report.
+pub fn run_defaults_view_shape(body: &Value, workflow_name: &str) {
+    has_exactly(body, &["workflow_name", "code", "override", "effective"]);
+    run_defaults_body_shape(body, workflow_name);
+}
+
+/// The fields that a `GET` and a `PATCH` share.
+fn run_defaults_body_shape(body: &Value, workflow_name: &str) {
+    assert_eq!(body["workflow_name"], workflow_name, "{body}");
+    run_default_fields_shape(&body["code"]);
+    run_default_fields_shape(&body["effective"]);
+    let stored = &body["override"];
+    if !stored.is_null() {
+        let mut keys: Vec<&str> = RUN_DEFAULT_FIELDS.to_vec();
+        keys.extend(["reason", "updated_by", "updated_at"]);
+        has_exactly(stored, &keys);
+        for field in RUN_DEFAULT_FIELDS {
+            let value = &stored[*field];
+            assert!(value.is_null() || value.is_u64(), "{field}: {stored}");
+        }
+        assert!(
+            stored["reason"].is_null() || stored["reason"].is_string(),
+            "{stored}"
+        );
+        assert!(stored["updated_by"].is_string(), "{stored}");
+        assert!(stored["updated_at"].is_string(), "{stored}");
+    }
+}
+
+/// `PATCH /admin/workflow-types/{workflow_name}/run-defaults`: the view,
+/// with `recompute` when the request asked for one and `concurrency_raise`
+/// when it can change the limit of a type with a policy.
+pub fn run_defaults_patch_shape(body: &Value, workflow_name: &str) {
+    for key in keys(body) {
+        assert!(
+            [
+                "workflow_name",
+                "code",
+                "override",
+                "effective",
+                "recompute",
+                "concurrency_raise",
+            ]
+            .contains(&key),
+            "unexpected key {key}: {body}"
+        );
+    }
+    run_defaults_body_shape(body, workflow_name);
+    if let Some(recompute) = body.get("recompute") {
+        has_exactly(
+            recompute,
+            &["moved_runs", "unavailable_shards", "superseded"],
+        );
+        assert!(recompute["moved_runs"].is_u64(), "{recompute}");
+        assert!(recompute["superseded"].is_boolean(), "{recompute}");
+        unavailable_shards_shape(&recompute["unavailable_shards"]);
+    }
+    if let Some(raise) = body.get("concurrency_raise") {
+        has_exactly(raise, &["raised_tasks", "unavailable_shards", "superseded"]);
+        assert!(raise["raised_tasks"].is_u64(), "{raise}");
+        assert!(raise["superseded"].is_boolean(), "{raise}");
+        unavailable_shards_shape(&raise["unavailable_shards"]);
+    }
+}
+
+// ── The run-default overrides in the admin reads ─────────────────────────────
+
+/// One stored run-default override: the ten fields, the reason, the actor
+/// and the time of the last change.
+fn stored_run_default_shape(stored: &Value, extra: &[&str]) {
+    let mut fields: Vec<&str> = RUN_DEFAULT_FIELDS.to_vec();
+    fields.extend(["reason", "updated_by", "updated_at"]);
+    fields.extend(extra);
+    has_exactly(stored, &fields);
+    for field in RUN_DEFAULT_FIELDS {
+        let value = &stored[*field];
+        assert!(value.is_null() || value.is_u64(), "{field}: {stored}");
+    }
+    assert!(
+        stored["reason"].is_null() || stored["reason"].is_string(),
+        "{stored}"
+    );
+    assert!(stored["updated_by"].is_string(), "{stored}");
+    assert!(stored["updated_at"].is_string(), "{stored}");
+}
+
+/// `GET /admin/overrides`: the schedule, run-default and activity default
+/// overrides, and the shards that the route could not read.
+pub fn overrides_view_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "schedule_overrides",
+            "run_default_overrides",
+            "activity_default_overrides",
+            "unavailable_shards",
+        ],
+    );
+    for entry in body["schedule_overrides"]
+        .as_array()
+        .expect("schedule_overrides is an array")
+    {
+        has_exactly(
+            entry,
+            &[
+                "shard_ids",
+                "kind",
+                "name",
+                "fields",
+                "reason",
+                "updated_by",
+                "created_at",
+                "updated_at",
+            ],
+        );
+        assert!(entry["shard_ids"].is_array(), "{entry}");
+        assert!(entry["fields"].is_object(), "{entry}");
+    }
+    let names: Vec<&str> = body["run_default_overrides"]
+        .as_array()
+        .expect("run_default_overrides is an array")
+        .iter()
+        .map(|entry| {
+            stored_run_default_shape(entry, &["workflow_name"]);
+            entry["workflow_name"].as_str().expect("a workflow name")
+        })
+        .collect();
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    assert_eq!(names, sorted, "the list is by workflow name: {body}");
+    let names: Vec<&str> = body["activity_default_overrides"]
+        .as_array()
+        .expect("activity_default_overrides is an array")
+        .iter()
+        .map(|entry| {
+            stored_activity_default_shape(entry, &["activity_name"]);
+            entry["activity_name"].as_str().expect("an activity name")
+        })
+        .collect();
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    assert_eq!(names, sorted, "the list is by activity name: {body}");
+    unavailable_shards_shape(&body["unavailable_shards"]);
+}
+
+/// The `overrides` counts of `GET /admin/config`.
+pub fn override_counts_shape(counts: &Value) {
+    let fields = [
+        "schedule_overrides",
+        "run_default_overrides",
+        "activity_default_overrides",
+        "unavailable_shards",
+    ];
+    has_exactly(counts, &fields);
+    for field in fields {
+        assert!(counts[field].is_u64(), "{field}: {counts}");
+    }
+}
+
+/// The three quota caps. Each one is a number or `null`.
+fn quota_caps_shape(caps: &Value, extra: &[&str]) {
+    let fields = [
+        "max_active_executions",
+        "max_history_bytes",
+        "max_dead_letters",
+    ];
+    let mut keys = fields.to_vec();
+    keys.extend(extra);
+    has_exactly(caps, &keys);
+    for field in fields {
+        assert!(
+            caps[field].is_null() || caps[field].is_u64(),
+            "{field}: {caps}"
+        );
+    }
+}
+
+/// The `limits`, `code_limits` and `override` of one quota entry.
+fn quota_limit_fields_shape(entry: &Value) {
+    quota_caps_shape(&entry["limits"], &[]);
+    quota_caps_shape(&entry["code_limits"], &[]);
+    let named = &entry["override"];
+    if !named.is_null() {
+        quota_caps_shape(named, &["applies", "reason", "updated_by", "updated_at"]);
+        assert!(named["applies"].is_boolean(), "{named}");
+        for field in ["reason", "updated_by", "updated_at"] {
+            assert!(
+                named[field].is_null() || named[field].is_string(),
+                "{field}: {named}"
+            );
+        }
+    }
+}
+
+/// `GET /admin/quotas`: the usage of each key, each type with a cap, and
+/// where the overrides came from.
+pub fn quotas_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "quotas",
+            "workflow_types",
+            "override_source",
+            "status",
+            "unavailable_shards",
+        ],
+    );
+    assert!(
+        ["table", "cache"].contains(&body["override_source"].as_str().unwrap_or("")),
+        "{body}"
+    );
+    assert!(body["status"].is_string(), "{body}");
+    unavailable_shards_shape(&body["unavailable_shards"]);
+    for entry in body["quotas"].as_array().expect("quotas is an array") {
+        has_exactly(
+            entry,
+            &[
+                "workflow_name",
+                "quota_key",
+                "usage",
+                "limits",
+                "code_limits",
+                "override",
+                "shards",
+            ],
+        );
+        has_exactly(
+            &entry["usage"],
+            &["active_executions", "history_bytes", "dead_letters"],
+        );
+        for shard in entry["shards"].as_array().expect("shards is an array") {
+            has_exactly(
+                shard,
+                &[
+                    "shard_id",
+                    "active_executions",
+                    "history_bytes",
+                    "dead_letters",
+                ],
+            );
+        }
+        quota_limit_fields_shape(entry);
+    }
+    for entry in body["workflow_types"]
+        .as_array()
+        .expect("workflow_types is an array")
+    {
+        has_exactly(
+            entry,
+            &["workflow_name", "limits", "code_limits", "override"],
+        );
+        quota_limit_fields_shape(entry);
+    }
+}
+
+/// `GET /admin/concurrency`: one group per key and task type. A type with
+/// a policy on a `workflow` group reports its code, override and effective
+/// limits.
+pub fn concurrency_shape(body: &Value) {
+    for group in body.as_array().expect("an array of groups") {
+        has_exactly(
+            group,
+            &[
+                "key",
+                "task_type",
+                "max_concurrent",
+                "in_flight",
+                "pending",
+                "workflows",
+            ],
+        );
+        for field in ["max_concurrent", "in_flight", "pending"] {
+            assert!(group[field].is_i64(), "{field}: {group}");
+        }
+        for entry in group["workflows"].as_array().expect("workflows") {
+            if entry.get("code_limit").is_some() {
+                has_exactly(
+                    entry,
+                    &[
+                        "workflow_name",
+                        "on_conflict",
+                        "code_limit",
+                        "override_limit",
+                        "effective_limit",
+                    ],
+                );
+                assert!(entry["code_limit"].is_u64(), "{entry}");
+                assert!(entry["effective_limit"].is_u64(), "{entry}");
+                assert!(
+                    entry["override_limit"].is_null() || entry["override_limit"].is_u64(),
+                    "{entry}"
+                );
+            } else {
+                has_exactly(entry, &["workflow_name", "on_conflict"]);
+            }
+        }
+    }
+}
+
+// ── GET and PATCH /admin/activity-types/{activity_name}/defaults ─────────────
+
+/// The eight activity default fields. Each one is a number or `null`.
+const ACTIVITY_DEFAULT_FIELDS: &[&str] = &[
+    "retry_max_attempts",
+    "retry_initial_interval_ms",
+    "retry_max_interval_ms",
+    "start_to_close_ms",
+    "heartbeat_timeout_ms",
+    "schedule_to_start_ms",
+    "schedule_to_close_ms",
+    "max_concurrent",
+];
+
+/// One set of activity default fields, as `code` and `effective` hold them.
+fn activity_default_fields_shape(fields: &Value) {
+    has_exactly(fields, ACTIVITY_DEFAULT_FIELDS);
+    for field in ACTIVITY_DEFAULT_FIELDS {
+        let value = &fields[*field];
+        assert!(value.is_null() || value.is_u64(), "{field}: {fields}");
+    }
+}
+
+/// One stored activity default override: the eight fields, the reason, the
+/// actor and the time of the last change.
+fn stored_activity_default_shape(stored: &Value, extra: &[&str]) {
+    let mut fields: Vec<&str> = ACTIVITY_DEFAULT_FIELDS.to_vec();
+    fields.extend(["reason", "updated_by", "updated_at"]);
+    fields.extend(extra);
+    has_exactly(stored, &fields);
+    for field in ACTIVITY_DEFAULT_FIELDS {
+        let value = &stored[*field];
+        assert!(value.is_null() || value.is_u64(), "{field}: {stored}");
+    }
+    assert!(
+        stored["reason"].is_null() || stored["reason"].is_string(),
+        "{stored}"
+    );
+    assert!(stored["updated_by"].is_string(), "{stored}");
+    assert!(stored["updated_at"].is_string(), "{stored}");
+}
+
+/// The fields that a `GET` and a `PATCH` of the activity defaults share.
+fn activity_defaults_body_shape(body: &Value, activity_name: &str) {
+    assert_eq!(body["activity_name"], activity_name, "{body}");
+    assert!(body["local"].is_boolean(), "{body}");
+    activity_default_fields_shape(&body["code"]);
+    activity_default_fields_shape(&body["effective"]);
+    let stored = &body["override"];
+    if !stored.is_null() {
+        stored_activity_default_shape(stored, &[]);
+    }
+}
+
+/// `GET /admin/activity-types/{activity_name}/defaults`: the code values,
+/// the stored override or `null`, and the effective values. A `GET` carries
+/// no cap rewrite.
+pub fn activity_defaults_view_shape(body: &Value, activity_name: &str) {
+    has_exactly(
+        body,
+        &["activity_name", "local", "code", "override", "effective"],
+    );
+    activity_defaults_body_shape(body, activity_name);
+}
+
+/// `PATCH /admin/activity-types/{activity_name}/defaults`: the view, with
+/// `cap_rewrite` when the request can change the cap of a remote activity
+/// with a code cap.
+pub fn activity_defaults_patch_shape(body: &Value, activity_name: &str) {
+    for key in keys(body) {
+        assert!(
+            [
+                "activity_name",
+                "local",
+                "code",
+                "override",
+                "effective",
+                "cap_rewrite",
+            ]
+            .contains(&key),
+            "unexpected key {key}: {body}"
+        );
+    }
+    activity_defaults_body_shape(body, activity_name);
+    if let Some(rewrite) = body.get("cap_rewrite") {
+        has_exactly(
+            rewrite,
+            &[
+                "rewritten_tasks",
+                "unresolved_tasks",
+                "unavailable_shards",
+                "superseded",
+            ],
+        );
+        assert!(rewrite["rewritten_tasks"].is_u64(), "{rewrite}");
+        assert!(rewrite["unresolved_tasks"].is_u64(), "{rewrite}");
+        assert!(rewrite["superseded"].is_boolean(), "{rewrite}");
+        unavailable_shards_shape(&rewrite["unavailable_shards"]);
+    }
+}
+
+// ── SSE frames of the stream routes ──────────────────────────────────────────
+
+/// One SSE frame, as a harness reads it from a stream body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SseFrame {
+    /// The `id:` field, if any.
+    pub id: Option<String>,
+    /// The `event:` field, if any.
+    pub event: Option<String>,
+    /// The `data:` lines, joined with a newline.
+    pub data: String,
+}
+
+/// Read one SSE block. A keepalive comment alone is no frame.
+pub fn parse_sse_frame(block: &str) -> Option<SseFrame> {
+    let mut frame = SseFrame {
+        id: None,
+        event: None,
+        data: String::new(),
+    };
+    let mut data_lines = Vec::new();
+    let mut has_field = false;
+    for line in block.split('\n') {
+        let line = line.trim_end_matches('\r');
+        if let Some(v) = line.strip_prefix("id:") {
+            frame.id = Some(v.trim().to_owned());
+            has_field = true;
+        } else if let Some(v) = line.strip_prefix("event:") {
+            frame.event = Some(v.trim().to_owned());
+            has_field = true;
+        } else if let Some(v) = line.strip_prefix("data:") {
+            data_lines.push(v.strip_prefix(' ').unwrap_or(v).to_owned());
+            has_field = true;
+        }
+    }
+    frame.data = data_lines.join("\n");
+    has_field.then_some(frame)
+}
+
+/// Read every frame of an SSE body.
+pub fn sse_frames(body: &str) -> Vec<SseFrame> {
+    body.split("\n\n").filter_map(parse_sse_frame).collect()
+}
+
+/// The data of a frame, which is one line of JSON.
+fn frame_json(frame: &SseFrame) -> Value {
+    assert!(!frame.data.contains('\n'), "one data line: {frame:?}");
+    serde_json::from_str(&frame.data).unwrap_or_else(|e| panic!("JSON data ({e}): {frame:?}"))
+}
+
+/// A `stream-end` or `end` reason: a lower-case state with hyphens.
+fn is_end_reason(reason: &str) -> bool {
+    !reason.is_empty() && reason.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+}
+
+/// A `progress` frame of `GET /workflows/{id}/stream`. Its `id:` is the
+/// `seq`, and its data is the chunk as published, with no envelope.
+pub fn progress_frame_shape(frame: &SseFrame) -> (u64, Value) {
+    assert_eq!(frame.event.as_deref(), Some("progress"), "{frame:?}");
+    let seq = frame
+        .id
+        .as_deref()
+        .and_then(|id| id.parse::<u64>().ok())
+        .unwrap_or_else(|| panic!("the id is the u64 seq: {frame:?}"));
+    (seq, frame_json(frame))
+}
+
+/// An `activity` frame of `GET /workflows/{id}/stream`. It has no `id:`, so
+/// it never moves the `seq` of the workflow chunks. Its data holds the
+/// activity envelope and the chunk under `data`.
+pub fn activity_frame_shape(frame: &SseFrame) -> Value {
+    assert_eq!(frame.event.as_deref(), Some("activity"), "{frame:?}");
+    assert_eq!(frame.id, None, "an activity frame has no id: {frame:?}");
+    let data = frame_json(frame);
+    has_exactly(&data, &["_harvest_activity", "data"]);
+    has_exactly(
+        &data["_harvest_activity"],
+        &["activity_id", "activity_type", "attempt", "index"],
+    );
+    let envelope = &data["_harvest_activity"];
+    assert!(envelope["activity_id"].is_string(), "{data}");
+    assert!(envelope["activity_type"].is_string(), "{data}");
+    assert!(envelope["attempt"].is_u64(), "{data}");
+    assert!(envelope["index"].is_u64(), "{data}");
+    data
+}
+
+/// A `progress` frame of `GET /workflows/{id}/stream/durable`. Its `id:` is
+/// the stored offset, and its data is the stored chunk.
+pub fn durable_progress_frame_shape(frame: &SseFrame) -> (i64, Value) {
+    assert_eq!(frame.event.as_deref(), Some("progress"), "{frame:?}");
+    let offset = frame
+        .id
+        .as_deref()
+        .and_then(|id| id.parse::<i64>().ok())
+        .unwrap_or_else(|| panic!("the id is the i64 offset: {frame:?}"));
+    assert!(offset >= 0, "an offset is not negative: {frame:?}");
+    (offset, frame_json(frame))
+}
+
+/// The `end` frame of a progress stream: no `id:`, and data with the reason
+/// only. The reason is the terminal state, or `deleted` for a purged run.
+pub fn progress_end_frame_shape(frame: &SseFrame, reason: &str) {
+    assert_eq!(frame.event.as_deref(), Some("end"), "{frame:?}");
+    assert_eq!(frame.id, None, "an end frame has no id: {frame:?}");
+    let data = frame_json(frame);
+    has_exactly(&data, &["reason"]);
+    assert_eq!(data["reason"], reason, "{frame:?}");
+    assert!(is_end_reason(reason), "{reason}");
+}
+
+/// One event frame of `GET /executions/{exec_id}/events/stream`. Its `id:`
+/// is the `event_id`, its `event:` is the event type, and its data is the
+/// inner payload, never the stored envelope.
+pub fn event_frame_shape(frame: &SseFrame) -> (i32, String) {
+    let event = frame
+        .event
+        .clone()
+        .unwrap_or_else(|| panic!("an event frame names its type: {frame:?}"));
+    assert!(
+        event.starts_with(|c: char| c.is_ascii_uppercase())
+            && event.chars().all(|c| c.is_ascii_alphanumeric()),
+        "the event is a type name: {frame:?}"
+    );
+    let event_id = frame
+        .id
+        .as_deref()
+        .and_then(|id| id.parse::<i32>().ok())
+        .unwrap_or_else(|| panic!("the id is the i32 event_id: {frame:?}"));
+    let data = frame_json(frame);
+    assert!(
+        !(data.get("type") == Some(&Value::String(event.clone())) && data.get("data").is_some()),
+        "the data is the inner payload, not the envelope: {frame:?}"
+    );
+    (event_id, event)
+}
+
+/// The `stream-end` frame of the execution event stream. Its `id:` is the
+/// last `event_id` the stream knows, or empty. Its data holds the reason,
+/// the run and the raw state.
+pub fn stream_end_frame_shape(frame: &SseFrame, exec: &str) -> String {
+    assert_eq!(frame.event.as_deref(), Some("stream-end"), "{frame:?}");
+    let id = frame
+        .id
+        .as_deref()
+        .unwrap_or_else(|| panic!("a stream-end frame has an id line: {frame:?}"));
+    assert!(
+        id.is_empty() || id.parse::<i32>().is_ok(),
+        "the id is an event_id or empty: {frame:?}"
+    );
+    let data = frame_json(frame);
+    has_exactly(&data, &["reason", "execution_id", "state"]);
+    assert_eq!(data["execution_id"], exec, "{frame:?}");
+    let reason = data["reason"].as_str().unwrap_or_default().to_owned();
+    assert!(is_end_reason(&reason), "{frame:?}");
+    assert_eq!(
+        data["state"],
+        reason.to_uppercase().replace('-', "_"),
+        "the state is the raw form of the reason: {frame:?}"
+    );
+    reason
+}
+
+/// A `changed` frame of `GET /workflows/changes/stream`. It has no `id:`,
+/// names no run and holds only the count of notifications.
+pub fn changed_frame_shape(frame: &SseFrame) -> u64 {
+    assert_eq!(frame.event.as_deref(), Some("changed"), "{frame:?}");
+    assert_eq!(frame.id, None, "a changed frame has no id: {frame:?}");
+    let data = frame_json(frame);
+    has_exactly(&data, &["notifications"]);
+    let count = data["notifications"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("a count: {frame:?}"));
+    assert!(count >= 1, "a frame counts at least one change: {frame:?}");
+    count
+}
+
+/// The last frame of a change stream whose listener closed. The client
+/// connects again.
+pub fn change_stream_error_shape(frame: &SseFrame) {
+    assert_eq!(frame.event.as_deref(), Some("stream-error"), "{frame:?}");
+    assert_eq!(
+        frame_json(frame),
+        serde_json::json!({"error": "listener_closed", "retry": true}),
+        "{frame:?}"
+    );
+}

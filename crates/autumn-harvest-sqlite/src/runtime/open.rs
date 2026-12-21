@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use autumn_harvest::WorkflowHistoryPolicy;
 use autumn_harvest::builder::DEFAULT_MAX_WORKFLOW_PAUSE_DURATION;
@@ -61,6 +62,92 @@ impl SqliteRuntime {
         Self::from_connection(conn, writer_lock, Checkpointer::External)
     }
 
+    /// As [`open`](Self::open), behind a write fence. See
+    /// [`fence`](crate::fence).
+    ///
+    /// The commit hook goes in before the first write, so the schema step,
+    /// the migration and the open reclaim pass through it. When the fence
+    /// names an epoch, the open refuses a file that records a newer one,
+    /// before any write. It then records its own epoch in the file. It
+    /// never lowers the recorded epoch.
+    ///
+    /// ```rust,ignore
+    /// let fence: Arc<dyn WriteFence> = Arc::new(MyLease::new(epoch));
+    /// let mut rt = SqliteRuntime::open_fenced(&path, fence)?;
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`open`](Self::open). Returns
+    /// [`SqliteError::Fenced`](crate::SqliteError::Fenced) when the fence is
+    /// closed, or when the file records a newer epoch.
+    pub fn open_fenced(
+        path: impl AsRef<Path>,
+        fence: Arc<dyn crate::fence::WriteFence>,
+    ) -> SqliteResult<Self> {
+        Self::open_fenced_with(path.as_ref(), fence, Checkpointer::Sqlite)
+    }
+
+    /// As [`open_fenced`](Self::open_fenced), for a file that an external
+    /// replicator ships. See [`open_replicated`](Self::open_replicated).
+    ///
+    /// # Errors
+    ///
+    /// As [`open_fenced`](Self::open_fenced).
+    pub fn open_replicated_fenced(
+        path: impl AsRef<Path>,
+        fence: Arc<dyn crate::fence::WriteFence>,
+    ) -> SqliteResult<Self> {
+        Self::open_fenced_with(path.as_ref(), fence, Checkpointer::External)
+    }
+
+    fn open_fenced_with(
+        path: &Path,
+        fence: Arc<dyn crate::fence::WriteFence>,
+        checkpointer: Checkpointer,
+    ) -> SqliteResult<Self> {
+        let mut conn = Connection::open(path)?;
+        let writer_lock = lock::acquire(&conn, path)?;
+        // The checks before the runtime exists release the lock on a refusal.
+        let checked = crate::fence::install(&mut conn, fence).and_then(|state| {
+            if let Some(epoch) = state.epoch() {
+                let stamped = crate::fleet_epoch::read_on(&conn)?;
+                if stamped > epoch {
+                    return Err(crate::fence::newer_epoch(stamped, epoch));
+                }
+            }
+            Ok(state)
+        });
+        let state = match checked {
+            Ok(state) => state,
+            Err(error) => {
+                if let Some(lock) = &writer_lock {
+                    lock.release(&conn);
+                }
+                return Err(error);
+            }
+        };
+        let epoch = state.epoch();
+        let mut runtime = Self::from_connection(conn, writer_lock, checkpointer)?;
+        runtime.fence = Some(state);
+        if let Some(epoch) = epoch {
+            runtime.raise_fleet_epoch(epoch)?;
+        }
+        Ok(runtime)
+    }
+
+    /// Whether the write fence has refused a commit of this runtime.
+    ///
+    /// A refusal is final. The runtime then refuses each write with
+    /// [`SqliteError::Fenced`](crate::SqliteError::Fenced). Reads still
+    /// serve. An unfenced runtime is never fenced.
+    #[must_use]
+    pub fn is_fenced(&self) -> bool {
+        self.fence
+            .as_ref()
+            .is_some_and(crate::fence::FenceState::refused)
+    }
+
     /// Calls `observe` after each statement that the connection of this
     /// runtime finishes, so an embedder can profile the engine's SQL. A
     /// second call replaces the observer. See
@@ -86,6 +173,72 @@ impl SqliteRuntime {
     /// `SQLite` refuses the change.
     pub fn stop_observing_statements(&mut self) -> SqliteResult<()> {
         crate::statement_trace::stop(&mut self.conn)
+    }
+
+    /// Claim the file for the fleet slot `slot` under the key name
+    /// `key_name`.
+    ///
+    /// The first claim stores the identity in the file. A later claim of the
+    /// same identity changes nothing, and so does a reopen. From the claim
+    /// on, each id that the file mints encodes `slot`. Runs that the file
+    /// started before keep their ids. See
+    /// [`shard_identity`](crate::shard_identity).
+    ///
+    /// # Errors
+    ///
+    /// - [`SqliteError::InvalidShardSlot`](crate::SqliteError::InvalidShardSlot)
+    ///   for a slot outside 0 to 65534.
+    /// - [`SqliteError::ShardMismatch`](crate::SqliteError::ShardMismatch)
+    ///   when the file belongs to another slot or key name. The claim
+    ///   changes nothing.
+    pub fn claim_shard(
+        &mut self,
+        slot: autumn_harvest::types::ShardId,
+        key_name: &str,
+    ) -> SqliteResult<()> {
+        let identity = crate::shard_identity::claim(&self.conn, slot, key_name)?;
+        self.shard_identity = Some(identity);
+        Ok(())
+    }
+
+    /// The slot identity of the file, or `None` for an unclaimed file.
+    #[must_use]
+    pub const fn shard_identity(&self) -> Option<&crate::shard_identity::ShardIdentity> {
+        self.shard_identity.as_ref()
+    }
+
+    /// Set the shard router that plans the workflow id of a start with no
+    /// business id. `None` removes it.
+    ///
+    /// In a claimed file, such a start takes an id that the router hashes to
+    /// the slot of the file. A later start that names the id then routes to
+    /// this file. The router never reaches the workflow context. So a
+    /// non-default child placement keeps its `Config` refusal, and a child
+    /// never lands outside this file.
+    pub fn set_shard_router(&mut self, router: Option<autumn_harvest::shard::ShardRouter>) {
+        self.shard_router = router;
+    }
+
+    /// Set the probe that reads the other files of a slot fleet. `None`
+    /// removes it.
+    ///
+    /// A cross-type continue-as-new asks the probe who holds the target key
+    /// in the other files of the fleet. The router of the probe names the
+    /// slot of that key, and it does not change how this runtime mints ids.
+    /// So the control file of a slot fleet takes a probe too. With a router
+    /// and no probe, a continuation into a key of another slot fails closed,
+    /// as a Postgres worker with no sharded pool does. See
+    /// [`fleet_occupancy`](crate::fleet_occupancy).
+    pub fn set_fleet_occupancy(
+        &mut self,
+        probe: Option<std::sync::Arc<dyn crate::fleet_occupancy::FleetOccupancy>>,
+    ) {
+        self.fleet_occupancy = probe;
+    }
+
+    /// How a start of this runtime mints the ids of a new run.
+    pub(super) fn id_mint(&self) -> crate::shard_identity::IdMint<'_> {
+        crate::shard_identity::IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref())
     }
 
     /// Record that a fleet host opens this file under `epoch`. It never
@@ -200,8 +353,10 @@ impl SqliteRuntime {
         conn.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
         // A failed setup builds no runtime, so `Drop` never runs. Release the
         // lock here, or an in-memory owner row would outlive the failed open.
-        let claim_sync = match Self::prepare(&conn, checkpointer) {
-            Ok(claim_sync) => claim_sync,
+        let prepared = Self::prepare(&conn, checkpointer)
+            .and_then(|claim_sync| Ok((claim_sync, crate::shard_identity::read(&conn)?)));
+        let (claim_sync, shard_identity) = match prepared {
+            Ok(prepared) => prepared,
             Err(err) => {
                 if let Some(lock) = &writer_lock {
                     lock.release(&conn);
@@ -212,15 +367,16 @@ impl SqliteRuntime {
         Ok(Self {
             conn,
             workflows: HashMap::new(),
-            workflow_policies: HashMap::new(),
+            workflow_policies: super::WorkflowPolicies::default(),
             activities: HashMap::new(),
             update_handlers: HashMap::new(),
             query_handlers: HashMap::new(),
             log_policy: None,
             update_timeout: UPDATE_TIMEOUT,
             workflow_panic_strikes: HashMap::new(),
-            now_fn: std::sync::Arc::new(Timestamp::now),
+            now_fn: Arc::new(Timestamp::now),
             writer_lock,
+            fence: None,
             history_policy: WorkflowHistoryPolicy::default(),
             drive_blocked: HashSet::new(),
             query_timeout: DEFAULT_QUERY_TIMEOUT,
@@ -244,12 +400,16 @@ impl SqliteRuntime {
             breakers: std::sync::Arc::default(),
             activity_input_caps: HashMap::new(),
             max_workflow_pause_duration: DEFAULT_MAX_WORKFLOW_PAUSE_DURATION,
+            run_ceilings: super::RunCeilings::default(),
             payload_offloader: None,
             payload_ref_scope: None,
             payload_scope_off_logged: false,
             payload_codecs: autumn_harvest::payload_codec::PayloadCodecs::default(),
             codec_column_cursor: crate::codec_rotation::ColumnCursor::default(),
             codec_rotation_batch_size: autumn_harvest::codec_rotation::CODEC_ROTATION_DEFAULT_BATCH,
+            shard_identity,
+            shard_router: None,
+            fleet_occupancy: None,
         })
     }
 

@@ -8,7 +8,7 @@ use autumn_harvest::{ExecutionId, ExternalActivityToken};
 pub enum SqliteError {
     /// A `rusqlite` / `SQLite`-level error.
     #[error("sqlite error: {0}")]
-    Sqlite(#[from] rusqlite::Error),
+    Sqlite(#[source] rusqlite::Error),
 
     /// Another runtime holds the single-writer lock on this database file
     /// (issue #1834).
@@ -23,6 +23,57 @@ pub enum SqliteError {
     DatabaseLocked {
         /// The lock file next to the database.
         path: std::path::PathBuf,
+    },
+
+    /// The write fence of this file refused a commit, or a fenced open.
+    ///
+    /// Another host may own the slot of the file now. The commit rolled
+    /// back, so it changed nothing. A fenced runtime refuses each later
+    /// commit too. Open the file again under a held epoch. See
+    /// [`fence`](crate::fence).
+    #[error("the write fence refused the write: {detail}")]
+    Fenced {
+        /// Why the fence refused.
+        detail: String,
+    },
+
+    /// No minted workflow id hashed to the slot of the file.
+    ///
+    /// The mint tries many ids, so this is very rare. The start changed
+    /// nothing, and a retry mints new ids. An id of another slot is never
+    /// kept: a later start that names it would miss this run.
+    #[error("could not place a new workflow id on slot {slot} after {attempts} attempts")]
+    MintExhausted {
+        /// The slot of the file.
+        slot: i32,
+        /// The ids that the mint tried.
+        attempts: u32,
+    },
+
+    /// The file holds the identity of another slot or key name.
+    ///
+    /// A fleet copied or moved the file to the path of another slot. The
+    /// claim changed nothing. See [`shard_identity`](crate::shard_identity).
+    #[error(
+        "the file belongs to slot {stored_slot} ({stored_key}), not to slot {claimed_slot} \
+         ({claimed_key})"
+    )]
+    ShardMismatch {
+        /// The slot that the file stores.
+        stored_slot: i32,
+        /// The key name that the file stores.
+        stored_key: String,
+        /// The slot of the refused claim.
+        claimed_slot: i32,
+        /// The key name of the refused claim.
+        claimed_key: String,
+    },
+
+    /// A claim names a slot that no execution id can encode.
+    #[error("invalid configuration: shard slot {slot} is outside 0 to 65534")]
+    InvalidShardSlot {
+        /// The refused slot.
+        slot: i32,
     },
 
     /// A file-system error on a path this backend manages, such as the
@@ -607,6 +658,21 @@ pub enum SqliteError {
     #[error("corrupt stored value: {0}")]
     Corrupt(String),
 
+    /// A change of the stored TLS key exchange policy breaks a rule of the
+    /// change, such as a blank actor. It holds the Postgres text.
+    #[error("{0}")]
+    InvalidTlsPolicy(String),
+
+    /// A change of a run-default override breaks a rule of the change, such
+    /// as a zero duration. It holds the Postgres text.
+    #[error("{0}")]
+    InvalidRunDefault(String),
+
+    /// A change of an activity default override breaks a rule of the change,
+    /// such as a zero timeout. It holds the Postgres text.
+    #[error("{0}")]
+    InvalidActivityDefault(String),
+
     /// A write ledger entry, or a stored ledger row, breaks a ledger rule
     /// (issue #3072). A refused batch writes no row.
     #[error(transparent)]
@@ -778,6 +844,17 @@ pub enum SqliteError {
     /// [`Stuck`](Self::Stuck).
     #[error("fleet driver made no progress within the iteration safety bound (runaway)")]
     Runaway,
+}
+
+impl From<rusqlite::Error> for SqliteError {
+    /// A commit that the write fence refused becomes [`Self::Fenced`]. Every
+    /// other error stays [`Self::Sqlite`].
+    fn from(error: rusqlite::Error) -> Self {
+        if crate::fence::is_refusal(&error) {
+            return crate::fence::refused();
+        }
+        Self::Sqlite(error)
+    }
 }
 
 impl From<autumn_harvest::fork_plan::WorkflowForkError> for SqliteError {

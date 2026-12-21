@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use autumn_harvest::policy::OverlapPolicy;
 use autumn_harvest::schedule_plan::next_fire_after;
 use autumn_harvest::schedule_plan::overlap::ALLOW_ALL_MAX_STARTS_PER_TICK;
+use autumn_harvest::workflow_retry::RetryPolicySource;
 use jiff::Timestamp;
 use rusqlite::Connection;
 use serde_json::json;
@@ -18,6 +19,7 @@ use crate::error::{SqliteError, SqliteResult};
 use crate::pause::PAUSED_STATE;
 use crate::schedule::{self, Decision, Due, Fired};
 use crate::schedule_tick::{self, Begin, Dispatch, Overlap, Run, Step, Tick};
+use crate::shard_identity::IdMint;
 use crate::store;
 
 use super::SqliteRuntime;
@@ -25,8 +27,9 @@ use super::admission::{self, AdmissionPolicy, SlotGate};
 use super::cancel_seal::{
     CANCELLED_STATE, TERMINATED_STATE, fail_dropped_tasks, seal_with_cancel_event,
 };
-use super::spec::ActivitySpec;
-use super::start_tx::{SlotStart, start_slot};
+use super::run_rows::RunFields;
+use super::spec::{ActivitySpec, stored_retry_json};
+use super::start_tx::{FreshRun, SlotStart, start_slot};
 
 /// The reason that a `CancelOther` cleanup gives, as on Postgres.
 const CANCEL_OTHER_REASON: &str = "overlap policy CancelOther: new firing";
@@ -66,6 +69,8 @@ struct Launcher<'a> {
     config: &'a store::RunConfig,
     admission: Option<&'a AdmissionPolicy>,
     now: i64,
+    /// How each run mints its exec id.
+    mint: IdMint<'a>,
 }
 
 /// What a start of one slot did.
@@ -97,15 +102,16 @@ impl Launcher<'_> {
         let SlotGate::Open(bucket) = gate else {
             return Ok(Started::Held);
         };
-        let started = start_slot(
-            tx,
-            name,
-            slot,
-            &due.cfg.input,
-            self.config,
-            self.admission,
-            self.now,
-        )?;
+        let fresh = FreshRun {
+            config: self.config,
+            started_at: self.now,
+            fields: RunFields::default(),
+            input_check: None,
+            admission: self.admission,
+            gated: false,
+            mint: self.mint,
+        };
+        let started = start_slot(tx, name, slot, &due.cfg.input, fresh)?;
         if !started.created
             && let Some(bucket) = bucket
         {
@@ -268,7 +274,11 @@ impl SqliteRuntime {
     fn slot_config(&self, due: &Due, now: i64) -> SqliteResult<store::RunConfig> {
         let mut config = self.start_config(&due.workflow_name, now)?;
         if let Some(retry) = &due.cfg.retry_policy {
-            config.retry_policy_json = Some(serde_json::to_string(retry)?);
+            config.retry_policy_json = Some(stored_retry_json(
+                retry,
+                RetryPolicySource::Schedule,
+                self.run_ceilings,
+            )?);
         }
         Ok(config)
     }
@@ -292,7 +302,14 @@ impl SqliteRuntime {
         }
         self.check_registered(name)?;
         let config = self.slot_config(&due, now)?;
-        let admission = self.workflow_policies.get(name).map(|p| &p.admission);
+        let policy = self.workflow_policies.get(name);
+        let admission = policy.as_ref().map(super::WorkflowPolicy::admission);
+        let launcher = Launcher {
+            config: &config,
+            admission,
+            now,
+            mint: IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
+        };
         let tx = self.conn.transaction()?;
         // Read the row again inside the transaction, so the slot cannot fire
         // twice.
@@ -374,14 +391,7 @@ impl SqliteRuntime {
                 }
                 Outcome::default()
             }
-            Begin::Run(run) => {
-                let launcher = Launcher {
-                    config: &config,
-                    admission,
-                    now,
-                };
-                fire_run(&tx, &tick, &due, &run, &launcher, &self.activities)?
-            }
+            Begin::Run(run) => fire_run(&tx, &tick, &due, &run, &launcher, &self.activities)?,
         };
         tx.commit()?;
         self.record_fire(name, &outcome);
@@ -442,7 +452,8 @@ impl SqliteRuntime {
         }
         self.check_registered(name)?;
         let config = self.slot_config(&due, now)?;
-        let admission = self.workflow_policies.get(name).map(|p| &p.admission);
+        let policy = self.workflow_policies.get(name);
+        let admission = policy.as_ref().map(super::WorkflowPolicy::admission);
         let tx = self.conn.transaction()?;
         let Some(due) = schedule::load_buffered(&tx, name)? else {
             return Ok(Outcome::default());
@@ -465,6 +476,7 @@ impl SqliteRuntime {
             config: &config,
             admission,
             now,
+            mint: IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
         };
         let mut buffered = due.buffered.clone();
         let mut dispatched: u32 = 0;

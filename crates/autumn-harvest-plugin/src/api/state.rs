@@ -364,6 +364,10 @@ pub struct HarvestApiState {
     /// server starts. This only matters if ambient configuration changed in
     /// the narrow window after that.
     require_embedded_harvest_mode: Arc<Mutex<bool>>,
+    /// The revision fence of the stored TLS key exchange policy. The admin
+    /// routes and the refresh of this app apply through it. Each install
+    /// of a store makes a new fence, because the revisions count per store.
+    tls_policy_fence: Arc<Mutex<Arc<autumn_harvest::pq_tls::stored::RevisionFence>>>,
     /// The token and audit store of a SQLite app.
     #[cfg(feature = "sqlite")]
     sqlite_auth_store: Arc<Mutex<Option<Arc<autumn_harvest_sqlite::SqliteAuthStore>>>>,
@@ -391,6 +395,9 @@ pub struct HarvestApiState {
 struct SqliteBackendSlot {
     on: std::sync::atomic::AtomicBool,
     handle: std::sync::OnceLock<crate::sqlite::HarvestSqlite>,
+    /// The slot fleet cell of the boot. A start surface outside the HTTP
+    /// routes reads its start files through it.
+    slots: std::sync::OnceLock<crate::sqlite::SlotCell>,
 }
 
 impl Default for HarvestApiState {
@@ -454,6 +461,7 @@ impl Default for HarvestApiState {
             canary_config: Arc::new(Mutex::new(None)),
             agent_overlay_store: Arc::new(Mutex::new(None)),
             require_embedded_harvest_mode: Arc::new(Mutex::new(false)),
+            tls_policy_fence: Arc::default(),
             #[cfg(feature = "sqlite")]
             sqlite_auth_store: Arc::new(Mutex::new(None)),
             #[cfg(feature = "sqlite")]
@@ -1273,6 +1281,27 @@ impl HarvestApiState {
             .storage_pool
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(pool);
+        self.renew_tls_policy_fence();
+    }
+
+    /// The revision fence of the stored TLS key exchange policy of this
+    /// app.
+    pub(crate) fn tls_policy_fence(&self) -> Arc<autumn_harvest::pq_tls::stored::RevisionFence> {
+        Arc::clone(
+            &self
+                .tls_policy_fence
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    /// Make a new fence for a new store. A new store counts its revisions
+    /// from one again.
+    fn renew_tls_policy_fence(&self) {
+        *self
+            .tls_policy_fence
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::default();
     }
 
     /// Clear the currently running Harvest runtime snapshot.
@@ -1348,6 +1377,17 @@ impl HarvestApiState {
             .sqlite_auth_store
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(store);
+        self.renew_tls_policy_fence();
+    }
+
+    /// The token and audit store of a SQLite app, or `None` before startup
+    /// and on Postgres. The audit export routes run on it (issue #953).
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn sqlite_auth_store(&self) -> Option<Arc<autumn_harvest_sqlite::SqliteAuthStore>> {
+        self.sqlite_auth_store
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Mark this state as the state of a SQLite app.
@@ -1383,6 +1423,33 @@ impl HarvestApiState {
         }
         Some(self.sqlite_backend.handle.get().cloned().ok_or_else(|| {
             AutumnError::service_unavailable_msg("the Harvest SQLite backend is not running yet")
+        }))
+    }
+
+    /// Install the slot fleet cell of a SQLite app.
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn install_sqlite_slots(&self, cell: crate::sqlite::SlotCell) {
+        let _ = self.sqlite_backend.slots.set(cell);
+    }
+
+    /// The start files of a SQLite app: the control Harvest and, in slot
+    /// mode, the slot fleet.
+    ///
+    /// `None` on Postgres. `Some(Err)` is a `503` before startup, and in
+    /// slot mode before the slot fleet runs.
+    #[cfg(all(
+        feature = "sqlite",
+        any(feature = "mcp", feature = "webhooks", feature = "connectors")
+    ))]
+    pub(crate) fn sqlite_files(&self) -> Option<Result<crate::sqlite::StartFiles, AutumnError>> {
+        let control = self.sqlite_handle()?;
+        Some(control.and_then(|control| {
+            self.sqlite_backend
+                .slots
+                .get()
+                .cloned()
+                .unwrap_or_default()
+                .files(control)
         }))
     }
 

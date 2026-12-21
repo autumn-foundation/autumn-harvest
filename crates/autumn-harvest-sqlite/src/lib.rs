@@ -30,6 +30,10 @@
 //!   The lock dies with its process, so a crash leaves no stale lock. A read-only
 //!   inspector connection still works. Do not delete the lock file while a
 //!   runtime runs.
+//! - **A fleet file fences each commit.** [`SqliteRuntime::open_fenced`] puts
+//!   a commit hook in front of each write, migration included. A closed
+//!   [`fence::WriteFence`] rolls the commit back with [`SqliteError::Fenced`].
+//!   The first refusal is final, so a stale owner never commits again.
 //! - **`BEGIN IMMEDIATE` replaces `SELECT … FOR UPDATE SKIP LOCKED`.** A task
 //!   claim takes `SQLite`'s database-level write lock up front, selects the oldest
 //!   ready task, and flips it to `RUNNING`. Under the single-writer assumption
@@ -328,7 +332,19 @@
 //! - the rest of the management API (#2941).
 //!
 //! Schedules, retention and worker sessions run here. See
-//! [`SqliteRuntime::set_worker_id`].
+//! [`SqliteRuntime::set_worker_id`]. The audit export runs here too. See
+//! [`audit_export`]. The stored TLS key exchange policy runs here. See
+//! [`tls_policy`]. The control file stores the run-default overrides. See
+//! [`run_defaults`]. Each start applies them, as on Postgres. The control
+//! router of the plugin reads and writes them, and moves the SLA of the runs
+//! in flight with [`run_defaults::recompute_in_flight_sla`]. The admin reads
+//! of the plugin list them with
+//! [`SqliteAuthStore::run_default_overrides`]. The control file also stores
+//! the activity default overrides. Each schedule applies them, as on
+//! Postgres, the `max_concurrent` cap included.
+//! [`run_defaults::set_live_activity_caps`] sets the cap of the live task
+//! rows after a change. The control router of the plugin reads and writes
+//! them, and lists them with [`SqliteAuthStore::activity_default_overrides`].
 //!
 //! ## Start-boundary reuse policy — enforced (issue #1068)
 //!
@@ -542,7 +558,8 @@
 //! [`SqliteRuntime::replay_dead_letter`], the discard methods and
 //! [`SqliteRuntime::redrive_dead_letter`] act on them, as the Postgres
 //! routes do. A redrive appends `WorkflowRedriven` and reopens the
-//! `FAILED` run.
+//! `FAILED` run. [`SqliteReader`] reads the list, the count and the
+//! aggregate, so the plugin routes read the file off the driver.
 //!
 //! ## Timers, mutex, local activities, timeout and retry (issue #2029)
 //!
@@ -622,9 +639,21 @@
 //!   `harvest.workflow.sla_breached` once for it. The flag ends no run and
 //!   appends no event.
 //!
-//! One field is a gap, because Postgres honors it. This backend drops
-//! `chain_execution_timeout`, so a continue-as-new chain runs with no chain
-//! cap.
+//! - **`chain_execution_timeout`.** A start stores the chain cap and a chain
+//!   deadline from its start. A retry and a continue-as-new carry the
+//!   deadline verbatim, so a loop of continue-as-new cannot escape it. A
+//!   drive at or past the chain deadline ends the run `TIMED_OUT` with the
+//!   error `timeout: WorkflowChain for <name>`. When both deadlines have
+//!   passed, the chain wins, as in the Postgres scan. A chain timeout
+//!   records `harvest.workflow.chain_timeout`, and a run timeout records
+//!   `harvest.workflow.timeout`.
+//!
+//! `SqliteRuntime::set_run_ceilings` sets the three fleet ceilings of
+//! `HarvestBuilder`. The execution ceiling caps the run timeout of a start.
+//! The chain ceiling caps a declared chain cap, and it is the default of a
+//! start. A detached child gets no run timeout and no chain cap. The
+//! attempts ceiling caps the retry policy that a start stores, and the
+//! attempts of an override at a failure.
 //!
 //! The parity guard of the runtime lists each refused or ignored field with
 //! its issue. It fails on a field that it does not list. See "The parity
@@ -978,6 +1007,7 @@ mod agent_policy_log;
 mod agent_store;
 #[doc(hidden)]
 pub mod append_only;
+pub mod audit_export;
 mod auth;
 mod batch;
 mod calendar;
@@ -991,10 +1021,13 @@ mod entity_state;
 mod erase;
 mod error;
 mod external_task;
+pub mod fence;
 pub mod fleet_epoch;
+pub mod fleet_occupancy;
 mod fork;
 mod history_cache;
 mod history_cap;
+mod history_export;
 mod history_page;
 mod llm_ledger;
 mod lock;
@@ -1011,6 +1044,8 @@ mod refusal;
 mod rerun;
 mod reset;
 mod retention;
+mod retention_archive;
+pub mod run_defaults;
 mod runtime;
 mod schedule;
 mod schedule_backfill;
@@ -1018,11 +1053,13 @@ mod schedule_runs;
 mod schedule_tick;
 mod schema;
 mod session;
+pub mod shard_identity;
 mod sla;
 pub mod statement_trace;
 mod store;
 mod summaries;
 mod swarm_board;
+pub mod tls_policy;
 mod triage;
 mod update;
 mod version_reads;
@@ -1036,6 +1073,7 @@ mod write_ledger_export;
 pub use autumn_harvest::llm_ledger::LlmCall;
 pub use autumn_harvest::{ExecutionId, ExternalActivityToken, WorkflowEvent};
 
+pub use crate::admin_reads::CanaryRun;
 #[doc(hidden)]
 pub use crate::admin_reads::{
     ScheduleOverrideRow, UNATTRIBUTED_GROUP, UsageQuery, UsageRow, schema_tables,
@@ -1045,18 +1083,22 @@ pub use crate::agent_policy_log::SqlitePolicyLog;
 pub use crate::agent_store::SqliteAgentStoreDb;
 pub use crate::auth::{
     AuditFilter, AuditRow, MAX_AUDIT_PAGE, NewAuditRow, NewDeadLetter, NewToken, SqliteAuthStore,
-    StoredToken,
+    StoredToken, insert_audit_row,
 };
 pub use crate::calendar::{CalendarDetail, CalendarRow};
-pub use crate::dead_letter::DeadLetter;
+pub use crate::dead_letter::{DeadLetter, DeadLetterSelection};
 pub use crate::entity_state::EntityStateRow;
 pub use crate::error::{SqliteError, SqliteResult};
 pub use crate::external_task::{
     DEFAULT_HANDOFF_LIMIT, ExternalHandoff, ExternalHandoffFilter, ExternalTaskState,
     MAX_HANDOFF_LIMIT,
 };
+pub use crate::fleet_occupancy::{FleetOccupancy, ProbeScope, SlotFileOccupancy};
 pub use crate::history_cache::DEFAULT_HISTORY_CACHE_BYTES;
 pub use crate::history_cap::HistoryCapReason;
+pub use crate::history_export::{
+    HistoryExportFilter, HistoryExportRow, HistorySampleFilter, HistorySampleRow,
+};
 pub use crate::history_page::{
     DEFAULT_HISTORY_PAGE, HistoryFilter, HistoryPage, MAX_HISTORY_PAGE, PagedEvent,
 };
@@ -1073,6 +1115,9 @@ pub use crate::payload_scope::{PayloadRefScope, PayloadScopeError, PayloadScopeF
 pub use crate::query::{DEFAULT_QUERY_TIMEOUT, ReplayInput};
 pub use crate::rate_limit_admin::{RateLimitBucketRow, RatePacing};
 pub use crate::retention::{PURGE_BATCH, PurgeCursor, PurgePolicy, PurgeReport};
+pub use crate::retention_archive::{
+    ARCHIVE_BATCH, ArchiveBatch, purge_with_archiver, purge_with_archiver_as_of,
+};
 pub use crate::runtime::{
     AUTO_RESUME_ACTOR, ActivityBody, ActivitySpec, Admission, AdmittedUpdate,
     BATCH_RESET_MAX_COHORT, BatchAdmission, BatchResetReport, BatchResetRequest, BatchStartReport,
@@ -1080,10 +1125,11 @@ pub use crate::runtime::{
     ExecutionOutcome, ForceFailActivityOutcome, HeldBatch, HeldDebounce, LedgerActivityBody,
     MAX_PAUSE_REASON_LEN, MAX_THROTTLE_OVERRIDE_TTL, PassReport, PausedWorkflowExecution,
     PendingKind, PendingStart, QuotaUsage, ResumedWorkflowExecution, RetryActivityNowOutcome,
-    RunState, SignalDelivery, SignalWithStart, SignalWithStartOutcome, SqliteRerunRequest,
-    SqliteRuntime, StartOptions, StartOutcome, ThrottleAdmission, ThrottleBacklog, ThrottleBucket,
-    ThrottleOverride, UNSUPPORTED_FEATURE_ERROR_TYPE, UpdateWithStart, UpdateWithStartOutcome,
-    admission_producer_contract, deliver_write_ledger_claim,
+    RunCeilings, RunState, SignalDelivery, SignalWithStart, SignalWithStartOutcome,
+    SqliteRerunRequest, SqliteRuntime, StartOptions, StartOutcome, ThrottleAdmission,
+    ThrottleBacklog, ThrottleBucket, ThrottleOverride, UNSUPPORTED_FEATURE_ERROR_TYPE,
+    UpdateWithStart, UpdateWithStartOutcome, admission_producer_contract,
+    deliver_write_ledger_claim,
 };
 pub use crate::schedule::{
     DecisionFilter, ScheduleDecision, ScheduleOverride, ScheduleSummary, ScheduleTrigger,
@@ -1098,7 +1144,9 @@ pub use crate::summaries::SummaryRow;
 #[doc(hidden)]
 pub use crate::swarm_board::SqliteSwarmBoard;
 #[doc(hidden)]
-pub use crate::version_reads::{MarkerVersion, OpenRunCount, RunStartRow, VersionMarkerRow};
+pub use crate::version_reads::{
+    CanarySample, MarkerVersion, OpenRunCount, RunStartRow, VersionMarkerRow,
+};
 pub use crate::visibility::{
     DEFAULT_LIST_LIMIT, ExecutionDescription, ExecutionFilter, ExecutionPage, ExecutionSummary,
     ListCursor, MAX_FILTER_TERMS, MAX_LIST_LIMIT, SqliteReader, Stored,
@@ -1106,6 +1154,9 @@ pub use crate::visibility::{
 pub use crate::workflow_log::{
     LogFilter, LogLine, WORKFLOW_LOG_TRUNCATION_MESSAGE, WORKFLOW_LOG_TRUNCATION_SEQ,
 };
+/// The connection that [`SqliteAuthStore::write_tx`] hands its closure. A
+/// route that pairs a change with its audit row names it (issue #953).
+pub use rusqlite::Connection;
 // The depth cap is shared with the Postgres backend (issue #2225).
 #[doc(inline)]
 pub use autumn_harvest::payload_depth::{MAX_PAYLOAD_DEPTH, PAYLOAD_TOO_DEEP_ERROR_TYPE};

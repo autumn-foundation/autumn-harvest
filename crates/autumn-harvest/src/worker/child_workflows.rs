@@ -1258,9 +1258,10 @@ pub(super) fn resolve_child_workflow_defaults(
     let chain_ceiling = registry
         .max_workflow_chain_timeout
         .and_then(crate::time::from_std_bounded);
-    let chain_execution_timeout = chain_execution_timeout
-        .and_then(crate::time::from_std_bounded)
-        .map(|d| chain_ceiling.map_or(d, |ceiling| d.min(ceiling)));
+    let chain_execution_timeout = crate::timeout_rules::child_chain_timeout(
+        chain_execution_timeout.and_then(crate::time::from_std_bounded),
+        chain_ceiling,
+    );
     // `checked_add_chrono_range` guards against `Duration::MAX` overflow
     // (issue #617): `DateTime + Duration` panics; yield `None` instead.
     let chain_deadline_at =

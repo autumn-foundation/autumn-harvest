@@ -677,38 +677,7 @@ fn install_completion_callback_config(built: &BuiltHarvest) {
 fn prepare_audit_export_config(
     built: &BuiltHarvest,
 ) -> Option<Arc<autumn_harvest::audit_export::AuditExportRuntimeConfig>> {
-    let audit_config = built.audit_export_config();
-    let sink: Option<Arc<dyn autumn_harvest::audit_export::AuditSink>> =
-        audit_config.sink.clone().or_else(|| {
-            audit_config.webhook_url.as_ref().map(|url| {
-                Arc::new(crate::audit_sink::ReqwestAuditSink::new(url.clone()))
-                    as Arc<dyn autumn_harvest::audit_export::AuditSink>
-            })
-        });
-    sink.map(|sink| {
-        // `HarvestBuilder::try_build` rejects a webhook with no secret. So the
-        // empty-key fallback means an embedder-supplied sink that authenticates
-        // some other way (IAM, mTLS, a local file). Warn rather than fail: a
-        // signature is not always the relevant control there.
-        let secret = audit_config.secret.clone().unwrap_or_else(|| {
-            tracing::warn!(
-                "no audit-export HMAC secret was configured via \
-                 HarvestBuilder::audit_export_secret(...) -- exported batches will carry \
-                 an X-Harvest-Signature computed with an empty key, which any third party \
-                 can reproduce; it conveys no authenticity and a receiver must not treat \
-                 it as tamper evidence"
-            );
-            autumn_harvest::completion_callback::CallbackSecret::new(Vec::new())
-        });
-        Arc::new(autumn_harvest::audit_export::AuditExportRuntimeConfig {
-            sink,
-            secret,
-            batch_size: audit_config.effective_batch_size(),
-            backoff: audit_config.backoff.clone(),
-            lease: audit_config.effective_lease(),
-            chain_key: autumn_harvest::audit_export::runtime_chain_key(audit_config),
-        })
-    })
+    crate::audit_sink::runtime_config(built.audit_export_config())
 }
 
 /// Publish the resolved audit-export config to the process-global static.

@@ -4,6 +4,7 @@ use crate::context::WorkflowCommand;
 use crate::error::{HarvestError, HarvestResult};
 use crate::event::WorkflowEvent;
 use crate::executor::WorkflowOutcome;
+use crate::progress::PROGRESS_MAX_CHUNKS_PER_CYCLE;
 use crate::store;
 use crate::types::ExecutionId;
 use diesel_async::{AsyncConnection, AsyncPgConnection};
@@ -659,57 +660,27 @@ pub(super) async fn notify_progress_from_commands(
     exec_id: ExecutionId,
     commands: &[WorkflowCommand],
 ) {
-    let mut fired = 0usize;
-    let mut dropped_over_cap = 0usize;
-    for cmd in commands {
-        if let WorkflowCommand::PublishProgress { seq, chunk } = cmd {
-            if fired >= PROGRESS_MAX_CHUNKS_PER_CYCLE {
-                dropped_over_cap += 1;
-                continue;
-            }
-            fired += 1;
-            if let Err(e) =
-                crate::notify::notify_workflow_progress(conn, exec_id.as_uuid(), *seq, chunk).await
-            {
-                tracing::warn!(
-                    workflow_exec_id = %exec_id.as_uuid(),
-                    seq = *seq,
-                    error = %e,
-                    "failed to publish progress chunk (best-effort, dropped)"
-                );
-            }
+    let chunks = crate::progress::collect_progress_chunks(commands);
+    for (seq, chunk) in chunks.send {
+        if let Err(e) =
+            crate::notify::notify_workflow_progress(conn, exec_id.as_uuid(), seq, chunk).await
+        {
+            tracing::warn!(
+                workflow_exec_id = %exec_id.as_uuid(),
+                seq,
+                error = %e,
+                "failed to publish progress chunk (best-effort, dropped)"
+            );
         }
     }
-    if dropped_over_cap > 0 {
+    if chunks.dropped > 0 {
         tracing::warn!(
             workflow_exec_id = %exec_id.as_uuid(),
-            dropped = dropped_over_cap,
+            dropped = chunks.dropped,
             cap = PROGRESS_MAX_CHUNKS_PER_CYCLE,
             "progress chunks exceeded per-cycle ceiling; excess dropped (best-effort)"
         );
     }
-}
-
-/// Collect this cycle's durable stream chunks, in emission order (issue #1974).
-///
-/// Pure. The offset is a `u64` call ordinal and the column is an `i64`. The
-/// cast clamps below [`store::DURABLE_STREAM_TRUNCATION_OFFSET`], so a real
-/// chunk can never take the marker slot.
-fn collect_durable_stream_chunks(commands: &[WorkflowCommand]) -> Vec<store::DurableStreamChunk> {
-    commands
-        .iter()
-        .filter_map(|cmd| match cmd {
-            WorkflowCommand::PublishDurableProgress { offset, chunk } => {
-                Some(store::DurableStreamChunk {
-                    offset: i64::try_from(*offset)
-                        .unwrap_or(i64::MAX)
-                        .min(store::DURABLE_STREAM_TRUNCATION_OFFSET - 1),
-                    chunk: chunk.clone(),
-                })
-            }
-            _ => None,
-        })
-        .collect()
 }
 
 /// Store this cycle's durable stream chunks and wake their readers
@@ -733,7 +704,7 @@ pub(super) async fn persist_durable_stream_from_commands(
     exec_id: ExecutionId,
     commands: &[WorkflowCommand],
 ) -> HarvestResult<()> {
-    let chunks = collect_durable_stream_chunks(commands);
+    let chunks = crate::progress::collect_durable_stream_chunks(commands);
     if chunks.is_empty() {
         return Ok(());
     }
@@ -754,11 +725,3 @@ pub(super) async fn persist_durable_stream_from_commands(
     }))
     .await
 }
-
-/// Per-decision-cycle ceiling on the number of `ctx.publish_progress` chunks the
-/// worker forwards as `pg_notify` round-trips (issue #791). Each chunk is one
-/// serial `SELECT pg_notify(...)` in the persist transaction. This bounds the
-/// round-trips of a pathological publish loop, and its burst into the shared
-/// Postgres async NOTIFY queue. Excess chunks in a single cycle are dropped
-/// best-effort (progress is disposable).
-const PROGRESS_MAX_CHUNKS_PER_CYCLE: usize = 10_000;

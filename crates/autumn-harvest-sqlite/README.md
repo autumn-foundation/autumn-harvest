@@ -95,6 +95,11 @@ A complete, runnable version is in
   (issue #1834): it locks `<database>.lock`, and a second runtime on the same
   file fails fast with `SqliteError::DatabaseLocked`. The lock dies with its
   process, so a crash leaves no stale lock.
+- **Write fence of a fleet file.** `SqliteRuntime::open_fenced(path, fence)`
+  installs a commit hook before the first write, migration included. A closed
+  `WriteFence` rolls each commit back with `SqliteError::Fenced`, and the first
+  refusal is final. A fenced open records its epoch, and refuses a file that
+  records a newer one. See ADR 0026 in the repository docs.
 - **Polling drive model.** SQLite has no push notification, so instead of
   `LISTEN`/`NOTIFY` you *drive* the runtime: `poll_once` / `run_until_blocked` /
   `run_until_idle` drain all ready work and re-run the workflow until every run
@@ -124,7 +129,17 @@ A complete, runnable version is in
   moves a run to `PAUSED`, and `resume_workflow(exec, actor)` moves it back
   and shifts its open deadlines by the pause span. The rules follow Postgres.
   A paused run runs no cycle, so its activities and timers wait too. A pause
-  past `max_workflow_pause_duration` resumes itself.
+  past `max_workflow_pause_duration` resumes itself. A pause does not move
+  the chain deadline.
+- **Run ceilings.** `set_run_ceilings(RunCeilings)` takes the
+  `max_workflow_execution_timeout`, `max_workflow_chain_timeout` and
+  `max_workflow_attempts` of `HarvestBuilder`. The rules follow Postgres.
+  The execution ceiling caps the run timeout of a start. The chain ceiling
+  caps the chain cap of a start and is its default. A detached child gets
+  no run timeout and no chain cap. The attempts ceiling caps the retry
+  policy that a start stores, and the attempts of an override at a
+  failure. A drive at or past the chain deadline ends the run
+  `TIMED_OUT`, as the Postgres scan does.
 - **Activity and queue pause (issue #2938).** `pause_activity(name, reason,
   actor)` and `pause_queue(name, reason, actor)` hold the pending tasks of
   one activity type or one queue. A resume credits the held time to the
@@ -209,7 +224,9 @@ ships, a gap is rejected by name:
 - Distributed / multi-writer workers; multi-server crash recovery (#2948).
 - `LISTEN`/`NOTIFY` push wake-ups (#2948).
 - The full management API (`HarvestPlugin` serves the core routes, issue
-  #2467; the rest is #2941), sharding and the dead-letter routes (#2949).
+  #2467, the dead-letter routes, the TLS key exchange policy routes, the
+  run-defaults routes and the activity defaults routes; the rest is #2941)
+  and sharding (#2949).
 
 A batch that breaks a solo rule is not a gap. Postgres refuses it too: a
 mutex acquire or an external activity beside another awaitable, or a local

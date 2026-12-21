@@ -38,6 +38,9 @@ use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 /// A remote activity with a code cap of 3 under its own key.
 const CAPPED: &str = "call_partner";
 /// A remote activity with no code cap.
@@ -266,6 +269,7 @@ async fn get_reports_the_code_override_and_effective_cap() {
     let (app, _state, _registry) = build_app(&build_pool(&url));
     let (status, body) = request_json(&app, "GET", &route(CAPPED), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    wire_contract::activity_defaults_view_shape(&body, CAPPED);
     assert_eq!(body["code"]["max_concurrent"], CODE_CAP);
     assert_eq!(body["effective"]["max_concurrent"], CODE_CAP);
     assert_eq!(body["override"], Value::Null);
@@ -305,6 +309,7 @@ async fn a_lower_cap_rewrites_the_live_rows_and_a_clear_restores_the_code_cap() 
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    wire_contract::activity_defaults_patch_shape(&body, CAPPED);
     assert_eq!(body["override"]["max_concurrent"], 1);
     assert_eq!(body["effective"]["max_concurrent"], 1);
     assert_eq!(body["code"]["max_concurrent"], CODE_CAP);
@@ -364,6 +369,7 @@ async fn only_a_change_that_names_the_cap_rewrites_rows() {
 
     let (status, body) = patch(&app, CAPPED, json!({ "start_to_close_ms": 90_000 })).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    wire_contract::activity_defaults_patch_shape(&body, CAPPED);
     assert_eq!(body["cap_rewrite"], Value::Null, "{body}");
 
     let (status, body) = patch(&app, CAPPED, json!({ "max_concurrent": 2 })).await;
@@ -470,6 +476,7 @@ async fn the_override_list_shows_the_cap() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let (status, body) = request_json(&app, "GET", "/admin/overrides", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    wire_contract::overrides_view_shape(&body);
     let entry = &body["activity_default_overrides"][0];
     assert_eq!(entry["activity_name"], CAPPED);
     assert_eq!(entry["max_concurrent"], 2);

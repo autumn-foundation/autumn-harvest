@@ -444,3 +444,127 @@ async fn erase_scrubs_summary_only_execution() {
         "no original data survives: {text}"
     );
 }
+
+// ── The history archiver ─────────────────────────────────────────────────────
+
+/// An archiver that records each document. With `hang`, each archive marks
+/// `entered` and then waits far past the test.
+#[derive(Default)]
+struct RecordingArchiver {
+    docs: std::sync::Mutex<Vec<autumn_harvest::history_export::HistoryExportDocument>>,
+    hang: bool,
+    entered: std::sync::atomic::AtomicBool,
+}
+
+/// A shared [`RecordingArchiver`], so the test reads what the plugin wrote.
+#[derive(Clone, Default)]
+struct SharedArchiver(std::sync::Arc<RecordingArchiver>);
+
+impl autumn_harvest::HistoryArchiver for SharedArchiver {
+    fn archive(
+        &self,
+        doc: &autumn_harvest::history_export::HistoryExportDocument,
+    ) -> autumn_harvest::ArchiverFuture<'_> {
+        let doc = doc.clone();
+        Box::pin(async move {
+            self.0
+                .entered
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            if self.0.hang {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+            }
+            self.0.docs.lock().unwrap().push(doc);
+            Ok(())
+        })
+    }
+}
+
+/// A one-second retention with `archiver`, timed out after `timeout_secs`.
+fn archived_plugin(archiver: SharedArchiver, timeout_secs: u64) -> HarvestPlugin {
+    plugin()
+        .retention(RetentionConfig {
+            max_age_secs: Some(1),
+            tick_interval_secs: 3600,
+            archival_timeout_secs: timeout_secs,
+            ..RetentionConfig::default()
+        })
+        .history_archiver(archiver)
+}
+
+/// Start one `sum_tick` run and wait for its end. Returns its id.
+async fn completed_run(client: &TestClient, n: i64) -> String {
+    let response = client
+        .post("/harvest/workflows/sum_tick/start")
+        .json(&json!({ "input": n }))
+        .send()
+        .await;
+    response.assert_status(201);
+    let exec = response.json::<Value>()["execution_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    eventually(client, &format!("/workflows/{exec}"), |status, body| {
+        status == 200 && body["execution"]["state"] == "COMPLETED"
+    })
+    .await;
+    exec
+}
+
+/// A builder archiver receives each run that a retention pass removes, as
+/// the Postgres retention loop sends it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_builder_archiver_receives_each_purged_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let archiver = SharedArchiver::default();
+    let client = boot(dir.path(), "dev", archived_plugin(archiver.clone(), 30));
+    let exec = completed_run(&client, 7).await;
+    // The age counts on the real clock, from the close of the run.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    client
+        .post("/harvest/admin/retention/run-now")
+        .send()
+        .await
+        .assert_ok();
+    eventually(&client, "/admin/retention", |status, body| {
+        status == 200 && body["per_shard"][0]["deleted_count"] == 1
+    })
+    .await;
+    let (status, _) = get(&client, &format!("/workflows/{exec}")).await;
+    assert_eq!(status, 404, "the run is gone");
+    let docs = archiver.0.docs.lock().unwrap().clone();
+    assert_eq!(docs.len(), 1, "the archiver got the run first");
+    assert_eq!(docs[0].execution_id.to_string(), exec);
+    assert_eq!(docs[0].workflow_name, "sum_tick");
+    assert_eq!(docs[0].status.state, "COMPLETED");
+}
+
+/// The archive runs off the driver task. A hung archiver keeps its run, and
+/// the driver still drives new runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_driver_keeps_driving_while_the_archiver_hangs() {
+    let dir = tempfile::tempdir().unwrap();
+    let archiver = SharedArchiver(std::sync::Arc::new(RecordingArchiver {
+        hang: true,
+        ..RecordingArchiver::default()
+    }));
+    let client = boot(dir.path(), "dev", archived_plugin(archiver.clone(), 3600));
+    let kept = completed_run(&client, 1).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    client
+        .post("/harvest/admin/retention/run-now")
+        .send()
+        .await
+        .assert_ok();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !archiver.0.entered.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "the archiver never ran");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // A new run completes while the archive hangs.
+    completed_run(&client, 2).await;
+    let (status, _) = get(&client, &format!("/workflows/{kept}")).await;
+    assert_eq!(status, 200, "a hung archive keeps its run");
+}

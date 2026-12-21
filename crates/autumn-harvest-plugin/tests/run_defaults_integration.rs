@@ -45,6 +45,9 @@ use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 const WF: &str = "nightly_etl";
 const OTHER_WF: &str = "hourly_report";
 const THREE_HOURS: Duration = Duration::from_hours(3);
@@ -57,7 +60,10 @@ const BATCH_WF: &str = "bulk_import";
 /// per tenant.
 const THROTTLED_WF: &str = "paced_import";
 
-async fn setup_test_database_url() -> (String, ContainerAsync<Postgres>) {
+async fn setup_test_database_url() -> (String, Option<ContainerAsync<Postgres>>) {
+    if let Ok(url) = std::env::var("HARVEST_TEST_DATABASE_URL") {
+        return (fresh_database(&url).await, None);
+    }
     let container = Postgres::default()
         .with_init_sql(autumn_harvest::test_init_sql().into_bytes())
         .with_tag("16")
@@ -67,7 +73,32 @@ async fn setup_test_database_url() -> (String, ContainerAsync<Postgres>) {
     let host = container.get_host().await.expect("host");
     let port = container.get_host_port_ipv4(5432).await.expect("port");
     let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-    (url, container)
+    (url, Some(container))
+}
+
+/// Create and migrate a new database next to the database at `url`.
+async fn fresh_database(url: &str) -> String {
+    use diesel_async::SimpleAsyncConnection;
+    let mut admin = connect(url).await;
+    let (base, query) = url
+        .split_once('?')
+        .map_or((url, None), |(b, q)| (b, Some(q)));
+    let prefix = base.rsplit_once('/').map_or(base, |(prefix, _)| prefix);
+    let name = format!("harvest_run_defaults_{}", Uuid::new_v4().simple());
+    diesel::sql_query(format!("CREATE DATABASE {name}"))
+        .execute(&mut admin)
+        .await
+        .expect("create database");
+    let fresh = query.map_or_else(
+        || format!("{prefix}/{name}"),
+        |q| format!("{prefix}/{name}?{q}"),
+    );
+    connect(&fresh)
+        .await
+        .batch_execute(&autumn_harvest::test_init_sql())
+        .await
+        .expect("migrate fresh database");
+    fresh
 }
 
 fn build_test_pool(database_url: &str) -> DbPool {
@@ -384,6 +415,7 @@ async fn an_override_sla_sets_the_deadline_of_a_new_start() {
 
     let (status, body) = patch(&app, WF, json!({ "sla_secs": 300, "reason": "tighter" })).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    wire_contract::run_defaults_patch_shape(&body, WF);
     assert_eq!(body["code"]["sla_secs"], json!(3 * 3600));
     assert_eq!(body["override"]["sla_secs"], json!(300));
     assert_eq!(body["override"]["reason"], json!("tighter"));
@@ -398,6 +430,7 @@ async fn an_override_sla_sets_the_deadline_of_a_new_start() {
 
     let (status, body) = request_json(&app, "GET", &route(WF), None).await;
     assert_eq!(status, StatusCode::OK);
+    wire_contract::run_defaults_view_shape(&body, WF);
     assert_eq!(body["effective"]["sla_secs"], json!(300));
 }
 
@@ -434,6 +467,7 @@ async fn the_recompute_moves_in_flight_runs_and_the_scanner_fires() {
     // AC3: the opt-in moves the RUNNING run of the type only.
     let (status, body) = patch(&app, WF, json!({ "recompute_in_flight": true })).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    wire_contract::run_defaults_patch_shape(&body, WF);
     assert_eq!(body["recompute"]["moved_runs"], json!(1), "{body}");
     assert_eq!(body["recompute"]["unavailable_shards"], json!([]));
     assert_eq!(deadlines(&url, running).await.sla(), secs(1));
@@ -531,6 +565,47 @@ async fn bad_requests_are_refused_and_changes_are_audited() {
     );
 }
 
+/// A change and its success audit row commit together. When the audit
+/// insert fails, no override is stored, the cache keeps the code value,
+/// and the failed attempt is audited.
+#[tokio::test]
+async fn a_failed_success_audit_leaves_no_stored_change() {
+    use diesel_async::SimpleAsyncConnection;
+    let (url, _container) = setup_test_database_url().await;
+    let app = build_app(&build_test_pool(&url));
+    let mut conn = connect(&url).await;
+    conn.batch_execute(
+        "CREATE FUNCTION refuse_run_defaults_success() RETURNS trigger AS $$ \
+         BEGIN \
+           IF NEW.operation = 'workflow_type.run_defaults' AND NEW.status = 'succeeded' THEN \
+             RAISE EXCEPTION 'the audit insert is refused'; \
+           END IF; \
+           RETURN NEW; \
+         END $$ LANGUAGE plpgsql; \
+         CREATE TRIGGER refuse_run_defaults_success BEFORE INSERT ON harvest_audit_log \
+           FOR EACH ROW EXECUTE FUNCTION refuse_run_defaults_success();",
+    )
+    .await
+    .expect("install the refusing trigger");
+
+    let (status, body) = patch(&app, WF, json!({ "sla_secs": 300 })).await;
+    assert!(status.is_server_error(), "{status}: {body}");
+    let (status, body) = request_json(&app, "GET", &route(WF), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["override"],
+        Value::Null,
+        "the change rolled back: {body}"
+    );
+    let id = start(&app, WF).await;
+    assert_eq!(
+        deadlines(&url, id).await.sla(),
+        secs(3 * 3600),
+        "the cache keeps the code value"
+    );
+    assert_eq!(audit_statuses(&mut conn).await, ["failed"]);
+}
+
 /// Both routes sit behind the admin guard.
 #[tokio::test]
 async fn the_routes_require_admin_auth() {
@@ -573,6 +648,7 @@ async fn the_override_list_names_actor_reason_and_time() {
 
     let (status, body) = request_json(&app, "GET", "/admin/overrides", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    wire_contract::overrides_view_shape(&body);
     let dag = &body["schedule_overrides"][0];
     assert_eq!(dag["kind"], json!("dag"));
     assert_eq!(dag["name"], json!("nightly_dag"));
@@ -591,6 +667,7 @@ async fn the_override_list_names_actor_reason_and_time() {
 
     let (status, body) = request_json(&app, "GET", "/admin/config", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    wire_contract::override_counts_shape(&body["overrides"]);
     assert_eq!(
         body["overrides"],
         json!({

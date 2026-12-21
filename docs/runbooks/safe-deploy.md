@@ -1142,6 +1142,8 @@ The replay canary performs an in-memory execution audit:
 2. **Multi-Shard Sampling:** It queries currently `RUNNING` workflow executions across all active shards (using `iter_shards()`).
 3. **In-Memory Replay:** It uses the candidate build's `WorkflowReplayer` and registered workflow definitions to replay those executions' history in-memory from start to current state.
 4. **Compatibility Report:** If any execution fails to replay (due to non-determinism, changed steps, or code panics), the canary returns a `fail` verdict and details the failing execution ID, event index, and expected vs actual mismatch.
+5. **Live Replay Settings:** Each history decodes with the payload codecs of the registry. The replay runs under the history policy of the registry, as a worker does.
+6. **Classic DAG Runs:** A classic DAG run has no workflow handler, so no replay can match it. The canary leaves it out of the sample.
 
 ---
 

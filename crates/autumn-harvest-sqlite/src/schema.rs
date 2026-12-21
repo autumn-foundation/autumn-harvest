@@ -547,9 +547,16 @@ CREATE TABLE IF NOT EXISTS harvest_executions (
                                            -- run is recorded. Each start writes 1.
                                            -- The first cycle sets it to 0, so a
                                            -- reopen does not count the run again.
-    tenant TEXT                            -- the verified tenant of the run (issue
+    tenant TEXT,                           -- the verified tenant of the run (issue
                                            -- #1977). NULL = no tenant. A derived
                                            -- run copies it. History never holds it.
+    chain_execution_timeout_ms INTEGER,    -- the chain lifetime cap in milliseconds.
+                                           -- NULL = no chain cap. A retry and a
+                                           -- continue-as-new copy it.
+    chain_deadline_at INTEGER              -- the epoch-millisecond chain deadline,
+                                           -- anchored at the first run of the chain.
+                                           -- NULL = no chain deadline. A pause never
+                                           -- moves it.
 );
 
 -- Non-unique lookup index for the (workflow_name, workflow_id) reuse-policy probe
@@ -1261,6 +1268,145 @@ CREATE INDEX IF NOT EXISTS idx_harvest_dead_letters_quota
 -- The purge and the redrive filter read the rows of one run.
 CREATE INDEX IF NOT EXISTS idx_harvest_dead_letters_exec
     ON harvest_dead_letters (exec_id);
+
+-- The slot identity of this file. A fleet claims it once, and each id that
+-- the file mints encodes the slot. A slot fits in the 16 bits of an id, and
+-- the top value is the UNENCODED mark. The row never changes, so a claim as
+-- another slot is refused. The table is new, so `CREATE TABLE IF NOT EXISTS`
+-- adds it to an older file. An older file holds no row and mints UNENCODED
+-- ids, as before.
+CREATE TABLE IF NOT EXISTS harvest_shard_identity (
+    id       INTEGER PRIMARY KEY CHECK (id = 1),
+    slot     INTEGER NOT NULL CHECK (slot BETWEEN 0 AND 65534),
+    key_name TEXT    NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS harvest_shard_identity_immutable
+    BEFORE UPDATE ON harvest_shard_identity
+BEGIN
+    SELECT RAISE(ABORT, 'harvest_shard_identity rows are immutable');
+END;
+
+-- The TLS key exchange policy that an operator stored, as on Postgres. The
+-- control file holds the one row. A NULL `key_exchange` means that the
+-- config of each process decides: a reset writes it. `revision` counts
+-- every set and reset, so it never goes back. `updated_at_us` holds epoch
+-- microseconds. The table is new, so `CREATE TABLE IF NOT EXISTS` adds it
+-- to an older file. An older file holds no row, so its config decides.
+CREATE TABLE IF NOT EXISTS harvest_tls_policy (
+    singleton     INTEGER PRIMARY KEY CHECK (singleton = 1),
+    key_exchange  TEXT    CHECK (key_exchange IN ('prefer-hybrid', 'require-pq')),
+    revision      INTEGER NOT NULL CHECK (revision > 0),
+    updated_by    TEXT    NOT NULL CHECK (updated_by <> ''),
+    updated_at_us INTEGER NOT NULL
+);
+
+-- The run-default overrides that an operator stored, as on Postgres. The
+-- control file holds them. A row overrides the code defaults of one workflow
+-- type, and a NULL column inherits the code value. Each CHECK keeps the
+-- Postgres bound, so the table refuses a value that the engine cannot read.
+-- One such row would fail the load of every override. A value must also be
+-- an integer, as the Postgres column types require. The `_us` columns hold
+-- epoch microseconds. The table is new, so `CREATE TABLE IF NOT EXISTS`
+-- adds it to an older file. An older file holds no row, so the code decides.
+CREATE TABLE IF NOT EXISTS harvest_run_default_overrides (
+    workflow_name                TEXT    PRIMARY KEY,
+    sla_secs                     INTEGER CHECK (sla_secs IS NULL
+        OR (typeof(sla_secs) = 'integer' AND sla_secs > 0)),
+    execution_timeout_secs       INTEGER CHECK (execution_timeout_secs IS NULL
+        OR (typeof(execution_timeout_secs) = 'integer' AND execution_timeout_secs > 0)),
+    chain_execution_timeout_secs INTEGER CHECK (chain_execution_timeout_secs IS NULL
+        OR (typeof(chain_execution_timeout_secs) = 'integer'
+            AND chain_execution_timeout_secs > 0)),
+    concurrency_limit            INTEGER CHECK (concurrency_limit IS NULL
+        OR (typeof(concurrency_limit) = 'integer'
+            AND concurrency_limit BETWEEN 1 AND 2147483647)),
+    quota_max_active_executions  INTEGER CHECK (quota_max_active_executions IS NULL
+        OR (typeof(quota_max_active_executions) = 'integer'
+            AND quota_max_active_executions BETWEEN 1 AND 4294967295)),
+    quota_max_history_bytes      INTEGER CHECK (quota_max_history_bytes IS NULL
+        OR (typeof(quota_max_history_bytes) = 'integer' AND quota_max_history_bytes > 0)),
+    quota_max_dead_letters       INTEGER CHECK (quota_max_dead_letters IS NULL
+        OR (typeof(quota_max_dead_letters) = 'integer'
+            AND quota_max_dead_letters BETWEEN 1 AND 4294967295)),
+    retry_max_attempts           INTEGER CHECK (retry_max_attempts IS NULL
+        OR (typeof(retry_max_attempts) = 'integer'
+            AND retry_max_attempts BETWEEN 1 AND 2147483647)),
+    retry_initial_interval_ms    INTEGER CHECK (retry_initial_interval_ms IS NULL
+        OR (typeof(retry_initial_interval_ms) = 'integer'
+            AND retry_initial_interval_ms BETWEEN 1 AND 31536000000)),
+    retry_max_interval_ms        INTEGER CHECK (retry_max_interval_ms IS NULL
+        OR (typeof(retry_max_interval_ms) = 'integer'
+            AND retry_max_interval_ms BETWEEN 1 AND 31536000000)),
+    reason                       TEXT,
+    updated_by                   TEXT    NOT NULL,
+    created_at_us                INTEGER NOT NULL,
+    updated_at_us                INTEGER NOT NULL,
+    CHECK (retry_max_interval_ms >= retry_initial_interval_ms),
+    CHECK (
+        sla_secs IS NOT NULL
+        OR execution_timeout_secs IS NOT NULL
+        OR chain_execution_timeout_secs IS NOT NULL
+        OR concurrency_limit IS NOT NULL
+        OR quota_max_active_executions IS NOT NULL
+        OR quota_max_history_bytes IS NOT NULL
+        OR quota_max_dead_letters IS NOT NULL
+        OR retry_max_attempts IS NOT NULL
+        OR retry_initial_interval_ms IS NOT NULL
+        OR retry_max_interval_ms IS NOT NULL
+    )
+);
+
+-- The activity default overrides that an operator stored, as on Postgres.
+-- The control file holds them. A row overrides the code defaults of one
+-- activity, and a NULL column inherits the code value. Each CHECK keeps the
+-- Postgres bound, so the table refuses a value that the engine cannot read.
+-- A timeout stops at 100 years and a retry delay at 365 days. A count fits
+-- the Postgres `INTEGER` column. A value must also be an integer, as the
+-- Postgres column types require. The `_us` columns hold epoch
+-- microseconds. The table is new, so `CREATE TABLE IF NOT EXISTS` adds it
+-- to an older file. An older file holds no row, so the code decides.
+CREATE TABLE IF NOT EXISTS harvest_activity_default_overrides (
+    activity_name             TEXT    PRIMARY KEY,
+    retry_max_attempts        INTEGER CHECK (retry_max_attempts IS NULL
+        OR (typeof(retry_max_attempts) = 'integer'
+            AND retry_max_attempts BETWEEN 1 AND 2147483647)),
+    retry_initial_interval_ms INTEGER CHECK (retry_initial_interval_ms IS NULL
+        OR (typeof(retry_initial_interval_ms) = 'integer'
+            AND retry_initial_interval_ms BETWEEN 1 AND 31536000000)),
+    retry_max_interval_ms     INTEGER CHECK (retry_max_interval_ms IS NULL
+        OR (typeof(retry_max_interval_ms) = 'integer'
+            AND retry_max_interval_ms BETWEEN 1 AND 31536000000)),
+    start_to_close_ms         INTEGER CHECK (start_to_close_ms IS NULL
+        OR (typeof(start_to_close_ms) = 'integer'
+            AND start_to_close_ms BETWEEN 1 AND 3153600000000)),
+    heartbeat_timeout_ms      INTEGER CHECK (heartbeat_timeout_ms IS NULL
+        OR (typeof(heartbeat_timeout_ms) = 'integer'
+            AND heartbeat_timeout_ms BETWEEN 1 AND 3153600000000)),
+    schedule_to_start_ms      INTEGER CHECK (schedule_to_start_ms IS NULL
+        OR (typeof(schedule_to_start_ms) = 'integer'
+            AND schedule_to_start_ms BETWEEN 1 AND 3153600000000)),
+    schedule_to_close_ms      INTEGER CHECK (schedule_to_close_ms IS NULL
+        OR (typeof(schedule_to_close_ms) = 'integer'
+            AND schedule_to_close_ms BETWEEN 1 AND 3153600000000)),
+    max_concurrent            INTEGER CHECK (max_concurrent IS NULL
+        OR (typeof(max_concurrent) = 'integer'
+            AND max_concurrent BETWEEN 1 AND 2147483647)),
+    reason                    TEXT,
+    updated_by                TEXT    NOT NULL,
+    created_at_us             INTEGER NOT NULL,
+    updated_at_us             INTEGER NOT NULL,
+    CHECK (retry_max_interval_ms >= retry_initial_interval_ms),
+    CHECK (
+        retry_max_attempts IS NOT NULL
+        OR retry_initial_interval_ms IS NOT NULL
+        OR retry_max_interval_ms IS NOT NULL
+        OR start_to_close_ms IS NOT NULL
+        OR heartbeat_timeout_ms IS NOT NULL
+        OR schedule_to_start_ms IS NOT NULL
+        OR schedule_to_close_ms IS NOT NULL
+        OR max_concurrent IS NOT NULL
+    )
+);
 "
 );
 
@@ -1394,6 +1540,8 @@ use crate::error::SqliteResult;
 /// - **issue #2951** — `idx_harvest_executions_type_state`. The active-run
 ///   count of a schedule seeks on it by type and state. It is built with the
 ///   schedule index.
+/// - **issue #796** — `idx_harvest_executions_canary`, the partial index of
+///   the canary runs. It is built after the close time column exists.
 /// - **issue #2390** — `harvest_schedules.code_json`, the code value of a
 ///   schedule. It is nullable. The next upsert of an old row fills it, and an
 ///   override of a row without it is refused. The override table is new, so
@@ -1442,6 +1590,9 @@ use crate::error::SqliteResult;
 /// - **issue #1977** — `harvest_executions.tenant`, the verified tenant of a
 ///   run. It is nullable, so an old row has no tenant. A tenant start then
 ///   counts the row as a run of another tenant, as on Postgres.
+/// - **chain lifetime cap** — `harvest_executions.chain_execution_timeout_ms`
+///   and `chain_deadline_at`. Each is nullable, so an old row has no chain
+///   cap and no chain deadline.
 ///
 /// # Errors
 ///
@@ -1532,6 +1683,7 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
         "ALTER TABLE harvest_executions ADD COLUMN schedule_name TEXT",
     )?;
     conn.execute_batch(SCHEDULE_AND_RETENTION_INDEXES)?;
+    conn.execute_batch(CANARY_INDEX)?;
     add_admission_keys(conn)?;
     add_recorded_at(conn)?;
     add_schedule_code(conn)?;
@@ -1551,7 +1703,22 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
         "tenant",
         "ALTER TABLE harvest_executions ADD COLUMN tenant TEXT",
     )?;
+    add_chain_columns(conn)?;
     widen_ledger_model_check(conn)
+}
+
+/// Add the chain lifetime cap of a run to an older file. An old row has no
+/// chain cap and no chain deadline.
+fn add_chain_columns(conn: &Connection) -> SqliteResult<()> {
+    for column in ["chain_execution_timeout_ms", "chain_deadline_at"] {
+        add_column_if_absent(
+            conn,
+            "harvest_executions",
+            column,
+            &format!("ALTER TABLE harvest_executions ADD COLUMN {column} INTEGER"),
+        )?;
+    }
+    Ok(())
 }
 
 /// Add the start marker of the start metric to an older file.
@@ -1997,6 +2164,15 @@ const SCHEDULE_AND_RETENTION_INDEXES: &str = "\
     CREATE INDEX IF NOT EXISTS idx_harvest_executions_closed \
         ON harvest_executions (closed_at, exec_id) WHERE closed_at IS NOT NULL;";
 
+/// The partial index that `GET /admin/canary` reads (issue #796). It holds
+/// the canary runs only, in close order, so the read never scans user runs.
+/// Its predicate names the literal prefix, as the read does. SQLite uses a
+/// partial index only when the query names the same term.
+const CANARY_INDEX: &str = "\
+    CREATE INDEX IF NOT EXISTS idx_harvest_executions_canary \
+        ON harvest_executions (closed_at DESC) \
+        WHERE substr(workflow_name, 1, 22) = '__harvest_canary_probe';";
+
 /// The indexes of the admission keys. The supersede and the quota reads
 /// filter on the type and the key. A run with no key is outside each index.
 const ADMISSION_KEY_INDEXES: &str = "\
@@ -2100,7 +2276,7 @@ fn add_dispatch_task_columns(conn: &Connection) -> SqliteResult<()> {
 /// `table`/`column` are backend-internal string LITERALS, never caller input. So
 /// the `PRAGMA table_info(...)` probe can interpolate them safely. A `PRAGMA` takes
 /// its table name as a bare identifier, not a bindable parameter.
-fn add_column_if_absent(
+pub fn add_column_if_absent(
     conn: &Connection,
     table: &str,
     column: &str,
@@ -2557,6 +2733,37 @@ mod tests {
             "sla_breached",
             "sla_breached_at",
         ] {
+            assert!(column_exists(&fresh, "harvest_executions", column).unwrap());
+        }
+    }
+
+    // An old `harvest_executions` gets the two chain columns. The old row
+    // has no chain cap and no chain deadline.
+    #[test]
+    fn migrate_adds_the_chain_columns() {
+        let conn = old_database();
+        conn.execute(
+            "INSERT INTO harvest_executions (exec_id, workflow_name, input_json, state) \
+             VALUES ('e1', 'wf', '{}', 'RUNNING')",
+            [],
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+
+        let row: (Option<i64>, Option<i64>) = conn
+            .query_row(
+                "SELECT chain_execution_timeout_ms, chain_deadline_at \
+                 FROM harvest_executions WHERE exec_id = 'e1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (None, None));
+        let fresh = Connection::open_in_memory().unwrap();
+        fresh.execute_batch(SCHEMA).unwrap();
+        for column in ["chain_execution_timeout_ms", "chain_deadline_at"] {
             assert!(column_exists(&fresh, "harvest_executions", column).unwrap());
         }
     }

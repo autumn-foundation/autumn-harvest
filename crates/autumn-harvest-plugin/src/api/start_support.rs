@@ -13,6 +13,8 @@ use autumn_harvest::audit::{
 };
 use autumn_harvest::models::NewAuditRecord;
 use autumn_harvest::schema::harvest_workflow_executions;
+use autumn_harvest::shard::ShardPlacement;
+use autumn_harvest::shard_rules::{StartPlacementInput, plan_start_shard};
 use autumn_harvest::types::{ExecutionId, ShardId, UpdateId};
 use autumn_harvest::worker::HandlerRegistry;
 use autumn_harvest::{SignalWithStartOutcome, UpdateWithStartOutcome};
@@ -620,7 +622,21 @@ pub(super) async fn handle_malformed_start_body(
     // extractor rejection. This is safe: never a false dedup, never a duplicate run. It is also
     // narrow. The common header-key usage omits `workflow_id` (auto-generated), which routes by the
     // key and IS found. A well-behaved client sends a consistent valid body on retries.
-    let shard = runtime.router.pick_for_idempotency_key(workflow_name, &key);
+    //
+    // The shared start rule routes a keyed start with no `workflow_id` by the key. The probe drops
+    // the id that the rule mints, because no run starts here.
+    let Ok(plan) = plan_start_shard(
+        &runtime.router,
+        &StartPlacementInput {
+            workflow_name,
+            workflow_id: None,
+            idempotency_key: Some(&key),
+            placement: &ShardPlacement::Auto,
+        },
+    ) else {
+        return rejection.into_response();
+    };
+    let shard = plan.shard;
     let (actor, source, request_id) = audit_context(headers, api_state);
     let route = "POST /workflows/{workflow_name}/start";
     if let Some(resp) = probe_committed_start_replay(

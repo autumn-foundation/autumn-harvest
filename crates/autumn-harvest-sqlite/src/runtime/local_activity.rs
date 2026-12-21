@@ -1,5 +1,6 @@
 //! Local activities.
 
+use autumn_harvest::timeout_rules::TimeoutKind;
 use autumn_harvest::{ExecutionId, WorkflowEvent};
 
 use crate::error::{SqliteError, SqliteResult};
@@ -34,20 +35,30 @@ impl SqliteRuntime {
         cancel_reason: Option<&str>,
     ) -> SqliteResult<Option<RunState>> {
         let mut previous_failure = run.last_error.clone();
-        let deadline = store::run_config(&self.conn, exec)?.deadline_at;
+        let config = store::run_config(&self.conn, exec)?;
+        let deadline = config.earliest_deadline();
+        // The first deadline of the run bounds an attempt. That is the run
+        // deadline or the chain deadline. The drive awaits the attempt
+        // serially, so no later pass can end the run while it runs. The
+        // Postgres scan ends the run at either deadline. The seal names the
+        // chain when both deadlines have passed, because the chain wins.
+        let fired = |(at, kind): (i64, TimeoutKind), now: i64| {
+            config.fired_timeout(now).unwrap_or((at, kind))
+        };
         for attempt in run.failed_attempts.saturating_add(1)..=run.max_attempts() {
             let spec = self
                 .activities
                 .get(&run.name)
                 .ok_or_else(|| SqliteError::unregistered(&run.name))?;
-            // Issue #2029: an attempt stops at the workflow deadline. A run
-            // past it ends `TIMED_OUT`, and the attempt records no result.
+            // Issue #2029: an attempt stops at the first deadline. A run past
+            // it ends `TIMED_OUT`, and the attempt records no result.
             let left = match deadline {
-                Some(at) if failure_now() >= at => {
-                    return self.seal_timed_out(exec, at, failure_now()).map(Some);
+                Some(first @ (at, _)) if failure_now() >= at => {
+                    let now = failure_now();
+                    return self.seal_timed_out(exec, fired(first, now), now).map(Some);
                 }
-                Some(at) => Some(std::time::Duration::from_millis(
-                    at.saturating_sub(failure_now()).unsigned_abs(),
+                Some((at, _)) => Some(std::time::Duration::from_millis(
+                    at.saturating_sub(failure_now()).max(0).unsigned_abs(),
                 )),
                 None => None,
             };
@@ -62,8 +73,9 @@ impl SqliteRuntime {
                 failure_now(),
             )
             .await;
-            if let Some(at) = deadline.filter(|at| failure_now() >= *at) {
-                return self.seal_timed_out(exec, at, failure_now()).map(Some);
+            if let Some(first) = deadline.filter(|(at, _)| failure_now() >= *at) {
+                let now = failure_now();
+                return self.seal_timed_out(exec, fired(first, now), now).map(Some);
             }
             let (events, backoff) = worker::local_attempt_events(exec, &run, attempt, result);
             // The next attempt sees the stored message, as on Postgres.

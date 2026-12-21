@@ -16,26 +16,12 @@ use crate::error::HarvestError;
 use crate::error::HarvestResult;
 use crate::error::database_error;
 use crate::schema::harvest_workflow_executions;
+pub use crate::shard_rules::{ResolvedRun, select_resolved_run};
 use crate::types::ExecutionId;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Business-id ("latest run") resolution (issue #805)
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// A single candidate run resolved for a `(workflow_name, workflow_id)` pair
-/// on one shard (issue #805).
-///
-/// Deliberately lightweight — only the fields the "latest run" ranking needs —
-/// so business-id resolution never loads a full [`WorkflowExecution`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedRun {
-    /// The internal execution id of the resolved run.
-    pub exec_id: ExecutionId,
-    /// The run's execution state (e.g. `RUNNING`, `COMPLETED`).
-    pub state: String,
-    /// When the run started; used to break ties among terminal runs.
-    pub started_at: jiff::Timestamp,
-}
 
 /// The terminal states used by the SQL ranking filter in
 /// [`resolve_execution_id_by_workflow_id`].
@@ -48,32 +34,6 @@ pub struct ResolvedRun {
 /// states are terminal. The drift is gone by construction, not only guarded by
 /// a test.
 const RESOLVE_TERMINAL_STATES: &[&str] = crate::erase::TERMINAL_STATES;
-
-/// Pick the single best "latest run" from per-shard candidates (issue #805).
-///
-/// Ranking, matching the business-id resolution rule:
-/// 1. the **non-terminal** candidate with the greatest `started_at`. This is
-///    an active run, and at most one should exist per
-///    `(workflow_name, workflow_id)`.
-/// 2. otherwise the **most recent terminal** run by `started_at`.
-/// 3. otherwise `None`.
-///
-/// Pure and no-DB: the plugin resolver fans out across shards, collects each
-/// shard's best candidate, and calls this to pick the global winner. Terminal
-/// classification delegates to [`crate::erase::is_terminal_state`] so it cannot
-/// drift from the rest of the engine.
-#[must_use]
-pub fn select_resolved_run(candidates: Vec<ResolvedRun>) -> Option<ResolvedRun> {
-    if let Some(active) = candidates
-        .iter()
-        .filter(|c| !crate::erase::is_terminal_state(&c.state))
-        .max_by_key(|c| c.started_at)
-        .cloned()
-    {
-        return Some(active);
-    }
-    candidates.into_iter().max_by_key(|c| c.started_at)
-}
 
 /// Resolve the best "latest run" for `(workflow_name, workflow_id)` on ONE
 /// shard (issue #805).

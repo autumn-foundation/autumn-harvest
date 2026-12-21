@@ -26,15 +26,9 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
         "DELETE /admin/queues/{queue_name}/fairness/{fairness_key}",
         2948,
     ),
-    ("DELETE /admin/tls/key-exchange-policy", 2941),
-    ("GET /admin/activity-types/{activity_name}/defaults", 2941),
-    ("GET /admin/audit-export", 2947),
     ("GET /admin/build-routing", 2948),
     ("GET /admin/build-routing/compat", 2948),
-    ("GET /admin/canary", 2946),
     ("GET /admin/completion-triggers", 2941),
-    ("GET /admin/history/export-sample", 2941),
-    ("GET /admin/history/exports", 2941),
     ("GET /admin/queue-coverage", 2948),
     ("GET /admin/queues/scaling", 2948),
     ("GET /admin/queues/{queue_name}/eligibility", 2948),
@@ -42,13 +36,6 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
     ("GET /admin/shards/health", 2949),
     ("GET /admin/status", 2949),
     ("GET /admin/tasks/{id}/eligibility", 2948),
-    ("GET /admin/tls/key-exchange-policy", 2941),
-    (
-        "GET /admin/workflow-types/{workflow_name}/run-defaults",
-        2941,
-    ),
-    ("GET /dead-letters", 2949),
-    ("GET /dead-letters/aggregate", 2949),
     ("GET /executions/{exec_id}/events/stream", 2941),
     ("GET /workers", 2948),
     ("GET /workers/drain-preview", 2948),
@@ -56,20 +43,11 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
     ("GET /workers/{worker_id}", 2948),
     ("GET /workers/{worker_id}/pinned", 2948),
     ("GET /workflows/changes/stream", 2941),
-    ("GET /workflows/{id}/archived-history", 2941),
     ("GET /workflows/{id}/completion-deliveries", 2941),
     ("GET /workflows/{id}/diagnose", 2941),
     ("GET /workflows/{id}/stream", 2941),
     ("GET /workflows/{id}/stream/durable", 2941),
-    ("PATCH /admin/activity-types/{activity_name}/defaults", 2941),
-    (
-        "PATCH /admin/workflow-types/{workflow_name}/run-defaults",
-        2941,
-    ),
     ("PATCH /tasks/{id}", 2948),
-    ("POST /admin/audit-export/decommission", 2947),
-    ("POST /admin/audit-export/reactivate", 2947),
-    ("POST /admin/audit-export/redrive", 2947),
     ("POST /admin/build-routing/compat", 2948),
     ("POST /admin/build-routing/policies", 2948),
     ("POST /admin/build-routing/ramp", 2948),
@@ -79,17 +57,11 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
         "POST /admin/queues/{queue_name}/fairness/{fairness_key}",
         2948,
     ),
-    ("POST /admin/workflows/replay-canary", 2946),
-    ("POST /dead-letters/discard", 2949),
-    ("POST /dead-letters/replay", 2949),
-    ("POST /dead-letters/{id}/replay", 2949),
-    ("POST /dlq/redrive", 2949),
     ("POST /workers/{worker_id}/drain", 2948),
     (
         "POST /workflows/{id}/completion-deliveries/{delivery_id}/redrive",
         2941,
     ),
-    ("PUT /admin/tls/key-exchange-policy", 2941),
 ];
 
 /// Each route whose probe never ends, because it serves a stream. A probe of
@@ -162,6 +134,9 @@ async fn probe_all(client: &TestClient) -> Probes {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn every_unserved_postgres_route_is_in_the_allow_list() {
+    // The `DELETE` probe of the TLS policy resets the policy of the process.
+    let _tls = super::tls_policy_parity::SERIAL.lock().await;
+    let _restore = super::tls_policy_parity::RestorePolicy;
     let dir = tempfile::tempdir().unwrap();
     let client = super::app(dir.path(), "dev");
     let Probes {

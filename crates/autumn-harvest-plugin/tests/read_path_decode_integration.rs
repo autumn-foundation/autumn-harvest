@@ -13,8 +13,9 @@
 //! the engine write AES-256-GCM envelopes into the codec columns (issue
 //! #1979).
 //!
-//! **Sandbox note:** a sandbox without Docker only compile-checks this file
-//! (`cargo test --no-run`), matching the #543/#544/#601 precedent.
+//! **Sandbox note:** with `HARVEST_TEST_DATABASE_URL` set, each test creates
+//! and migrates a fresh database on that server, so it runs without Docker.
+//! Otherwise it uses testcontainers Postgres 16, as CI does.
 
 #![allow(clippy::too_many_lines)]
 
@@ -47,7 +48,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use diesel::prelude::*;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
-use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
 use jiff::Timestamp;
 use serde_json::{Value, json};
 use testcontainers::ContainerAsync;
@@ -55,6 +56,9 @@ use testcontainers::ImageExt;
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
+
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
 
 fn init_sql() -> Vec<u8> {
     autumn_harvest::test_init_sql().as_bytes().to_vec()
@@ -122,7 +126,30 @@ fn unknown_codec_envelope() -> Value {
 
 // ── Harness ──────────────────────────────────────────────────────────────────
 
-async fn setup_database() -> (String, ContainerAsync<Postgres>) {
+/// Provision a migrated database. `HARVEST_TEST_DATABASE_URL` names a
+/// server for a fresh database. Without it, the suite starts a container.
+async fn setup_database() -> (String, Option<ContainerAsync<Postgres>>) {
+    if let Ok(admin_url) = std::env::var("HARVEST_TEST_DATABASE_URL") {
+        let db_name = format!("harvest_decode_{}", uuid::Uuid::new_v4().simple());
+        let mut admin = AsyncPgConnection::establish(&admin_url)
+            .await
+            .expect("connect admin");
+        diesel::sql_query(format!("CREATE DATABASE \"{db_name}\""))
+            .execute(&mut admin)
+            .await
+            .expect("create test database");
+        let (before, _) = admin_url
+            .rsplit_once('/')
+            .expect("url has a database segment");
+        let url = format!("{before}/{db_name}");
+        let mut conn = AsyncPgConnection::establish(&url)
+            .await
+            .expect("connect test db");
+        conn.batch_execute(&autumn_harvest::test_init_sql())
+            .await
+            .expect("run migrations");
+        return (url, None);
+    }
     let container = Postgres::default()
         .with_init_sql(init_sql())
         .with_tag("16")
@@ -132,7 +159,7 @@ async fn setup_database() -> (String, ContainerAsync<Postgres>) {
     let host = container.get_host().await.unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-    (url, container)
+    (url, Some(container))
 }
 
 fn build_pool(url: &str) -> DbPool {
@@ -1397,6 +1424,13 @@ async fn sse_stream_emits_decoded_frames_and_writes_decode_audit_at_open() {
         !stream_text.contains("_harvest_codec_envelope"),
         "SSE frames must not leak envelopes: {stream_text}"
     );
+    let frames = wire_contract::sse_frames(&stream_text);
+    let (last, events) = frames.split_last().expect("frames");
+    assert!(!events.is_empty(), "{stream_text}");
+    for frame in events {
+        wire_contract::event_frame_shape(frame);
+    }
+    wire_contract::stream_end_frame_shape(last, &exec_id.to_string());
 
     let audit = decode_audit_rows(&mut conn).await;
     assert_eq!(
@@ -1475,6 +1509,11 @@ async fn sse_stream_end_block_carries_id_execution_id_and_state() {
         end_block.contains("\"state\":\"COMPLETED\""),
         "stream-end data must carry the raw state: {end_block}"
     );
+    let end = wire_contract::parse_sse_frame(end_block).expect("the stream-end frame");
+    assert_eq!(
+        wire_contract::stream_end_frame_shape(&end, &exec_id.to_string()),
+        "completed"
+    );
 }
 
 /// Issue #1458 (semantics updated for #1405): a reconnect with
@@ -1547,6 +1586,8 @@ async fn sse_stream_end_uses_last_event_id_header_when_backfill_is_empty() {
         Some(format!("id: {last_event_id}")).as_deref(),
         "an empty backfill must echo the client's own Last-Event-ID as id: {end_block}"
     );
+    let end = wire_contract::parse_sse_frame(end_block).expect("the stream-end frame");
+    wire_contract::stream_end_frame_shape(&end, &exec_id.to_string());
 }
 
 /// Issue #1405: `event_id` is `i32`. A non-numeric `Last-Event-ID` must

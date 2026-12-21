@@ -149,6 +149,7 @@ pub async fn drain_ready(
         else {
             break;
         };
+        owner.metrics.record_shard_dispatched(owner.shard_label);
 
         let gate = session_gate(conn, exec_id, &task, spec, owner, failure_now)?;
         let (session::Gate::Admit, Some(spec)) = (gate, spec) else {
@@ -471,6 +472,7 @@ fn claim_ready<'a>(
         labels: owner.labels,
         breakers: owner.breakers,
         held: owner.cost_hold.filter(|hold| hold.holds()),
+        overrides: owner.activity_defaults,
     };
     if claim_sync == ClaimSync::Deferred {
         let mut relaxed = RelaxedSync::begin(conn)?;
@@ -503,6 +505,8 @@ struct ClaimScan<'a, 'b> {
     breakers: &'b CircuitBreakerRegistry,
     /// The cost hold of this worker while its signal is high, else `None`.
     held: Option<&'b autumn_harvest::cost_hold::CostHold>,
+    /// The run-default cache. A freeze applies its activity override.
+    overrides: &'b autumn_harvest::run_defaults::RunDefaultsCache,
 }
 
 /// One claim transaction: the `RUNNING` flip and the freeze commit together.
@@ -551,7 +555,14 @@ fn claim_in_tx<'a>(
         }
         // Freeze or read the resolved defaults (issue #1068) in this same
         // transaction. See [`freeze_defaults_at_claim`].
-        freeze_defaults_at_claim(&tx, scan.exec_id, &mut task, spec)?;
+        freeze_defaults_at_claim(
+            &tx,
+            scan.exec_id,
+            &mut task,
+            spec,
+            scan.overrides,
+            scan.activities,
+        )?;
         if frozen_only && task.dispatch.rate_limit_key.is_some() {
             drop(tx);
             return Ok(Claimed::NeedsSync);
@@ -646,6 +657,13 @@ pub struct RunOwner<'a> {
     /// The recorder of the catalogue metrics. Each attempt records its
     /// duration and its outcome on it.
     pub metrics: &'a dyn autumn_harvest::telemetry::MetricsRecorder,
+    /// The run-default cache of the runtime. A late registration freezes
+    /// the activity override of its map at the first claim.
+    pub activity_defaults: &'a autumn_harvest::run_defaults::RunDefaultsCache,
+    /// The label of the slot of the file on the dispatch metric. Each claim
+    /// counts once on it, as each Postgres dispatch counts on its shard. An
+    /// unclaimed file counts on 0, the label of the Postgres default shard.
+    pub shard_label: u16,
 }
 
 /// The payload store and the codecs of the fan-out result writer.
@@ -1296,8 +1314,9 @@ fn silent_between(
 ///   `apply_schedule_activity` and the pre-#1068 claim-time fallback (#1069).
 ///   The command override wins. It is stored as `task.retry_policy` and
 ///   `.start_to_close_ms` on the TYPED path. The RAW path falls back to the
-///   spec's full `default_retry_policy` and `default_start_to_close`. The
-///   absolute deadline anchors to `scheduled_at`, which a retry requeue never
+///   spec's full `default_retry_policy` and `default_start_to_close`. Each
+///   declared value takes the operator override of `overrides` first, as at
+///   a schedule. The absolute deadline anchors to `scheduled_at`, which a retry requeue never
 ///   changes. Claim time would extend the budget by the registration wait, and
 ///   retries move `run_at` forward. For a normally registered activity,
 ///   `scheduled_at` is the schedule `now`. So the deadline is the pre-#1068
@@ -1315,28 +1334,37 @@ fn freeze_defaults_at_claim(
     exec_id: ExecutionId,
     task: &mut ClaimedTask,
     spec: &ActivitySpec,
+    overrides: &autumn_harvest::run_defaults::RunDefaultsCache,
+    activities: &HashMap<String, ActivitySpec>,
 ) -> SqliteResult<()> {
     if task.defaults_frozen {
         return Ok(());
     }
+    // The declared values with the operator override applied. The first
+    // claim of a late registration is its schedule, so the override applies
+    // here, as at a schedule.
+    let defaults = spec.schedule_defaults(&task.name, overrides, activities);
+    // The command override's cap (stored as `task.max_attempts`) wins over
+    // the cap of the resolved default policy.
+    task.max_attempts = Some(
+        task.max_attempts
+            .unwrap_or_else(|| spec.attempts_under(defaults.retry_policy.as_ref())),
+    );
     if task.retry_policy.is_none() {
-        task.retry_policy.clone_from(&spec.default_retry_policy);
+        task.retry_policy.clone_from(&defaults.retry_policy);
     }
     if task.start_to_close_ms.is_none() {
-        task.start_to_close_ms = spec
+        task.start_to_close_ms = defaults
             .start_to_close
             .map(crate::runtime::duration_to_millis_saturating);
     }
     // A workflow pause before this claim credited its span, as the shift on
     // Postgres moves a deadline set at the schedule.
-    task.schedule_to_close_at = spec.schedule_to_close.map(|d| {
+    task.schedule_to_close_at = defaults.schedule_to_close.map(|d| {
         task.scheduled_at
             .saturating_add(task.close_credit_ms)
             .saturating_add(crate::runtime::duration_to_millis_saturating(d))
     });
-    // The command override's cap (stored as `task.max_attempts`) wins over
-    // the cap of the registered spec.
-    task.max_attempts = Some(task.max_attempts.unwrap_or(spec.max_attempts));
 
     let retry_json = task
         .retry_policy
@@ -1357,7 +1385,8 @@ fn freeze_defaults_at_claim(
     // and it wins.
     let dispatch = crate::dispatch::TaskDispatch::resolve(&spec.dispatch, || {
         store::execution_input(conn, exec_id)
-    })?;
+    })?
+    .with_defaults_of(&defaults);
     if task.schedule_to_start_at.is_none() {
         task.dispatch.schedule_to_start_ms = dispatch.schedule_to_start_ms;
         task.schedule_to_start_at = dispatch.schedule_to_start_ms.map(|ms| {
@@ -2951,6 +2980,10 @@ mod tests {
     static TEST_BREAKERS: std::sync::LazyLock<super::CircuitBreakerRegistry> =
         std::sync::LazyLock::new(super::CircuitBreakerRegistry::empty);
 
+    /// The run-default cache the drain tests pass. It holds no override.
+    static TEST_RUN_DEFAULTS: std::sync::LazyLock<autumn_harvest::run_defaults::RunDefaultsCache> =
+        std::sync::LazyLock::new(autumn_harvest::run_defaults::RunDefaultsCache::new);
+
     /// The owner the drain tests pass. Their closure bodies never read it.
     fn test_owner() -> super::RunOwner<'static> {
         super::RunOwner {
@@ -2968,6 +3001,8 @@ mod tests {
             cost_hold: None,
             result_store: None,
             metrics: &autumn_harvest::telemetry::NoOpMetrics,
+            activity_defaults: &TEST_RUN_DEFAULTS,
+            shard_label: 0,
             write_ledger: None,
         }
     }
@@ -4525,7 +4560,15 @@ mod tests {
             .unwrap()
             .expect("a ready task");
         assert!(!task.defaults_frozen, "the seeded task is unfrozen");
-        super::freeze_defaults_at_claim(&tx, exec, &mut task, &spec).unwrap();
+        super::freeze_defaults_at_claim(
+            &tx,
+            exec,
+            &mut task,
+            &spec,
+            &TEST_RUN_DEFAULTS,
+            &HashMap::new(),
+        )
+        .unwrap();
         tx.commit().unwrap();
 
         let (state, frozen) = state_and_frozen(&conn, exec);
@@ -4580,7 +4623,15 @@ mod tests {
         let (tx, mut task) = queue::claim_next_ready_task_tx(&mut conn, exec, 0)
             .unwrap()
             .expect("re-claimable after the rolled-back gap");
-        super::freeze_defaults_at_claim(&tx, exec, &mut task, &spec).unwrap();
+        super::freeze_defaults_at_claim(
+            &tx,
+            exec,
+            &mut task,
+            &spec,
+            &TEST_RUN_DEFAULTS,
+            &HashMap::new(),
+        )
+        .unwrap();
         tx.commit().unwrap();
         let (state, frozen) = state_and_frozen(&conn, exec);
         assert_eq!(
@@ -4687,7 +4738,15 @@ mod tests {
             let (tx, mut task) = queue::claim_next_ready_task_tx(&mut conn, exec, 0)
                 .unwrap()
                 .expect("a ready task");
-            let err = super::freeze_defaults_at_claim(&tx, exec, &mut task, &spec).unwrap_err();
+            let err = super::freeze_defaults_at_claim(
+                &tx,
+                exec,
+                &mut task,
+                &spec,
+                &TEST_RUN_DEFAULTS,
+                &HashMap::new(),
+            )
+            .unwrap_err();
             assert!(
                 matches!(err, crate::error::SqliteError::Sqlite(_)),
                 "the injected freeze failure surfaces as a Sqlite error, got {err:?}",
@@ -4716,7 +4775,15 @@ mod tests {
         let (tx, mut task) = queue::claim_next_ready_task_tx(&mut conn, exec, 0)
             .unwrap()
             .expect("re-claimable after the rolled-back error path");
-        super::freeze_defaults_at_claim(&tx, exec, &mut task, &spec).unwrap();
+        super::freeze_defaults_at_claim(
+            &tx,
+            exec,
+            &mut task,
+            &spec,
+            &TEST_RUN_DEFAULTS,
+            &HashMap::new(),
+        )
+        .unwrap();
         tx.commit().unwrap();
         let (state, frozen) = state_and_frozen(&conn, exec);
         assert_eq!(
@@ -4795,6 +4862,7 @@ mod tests {
             labels: &TEST_LABELS,
             breakers: &TEST_BREAKERS,
             held: None,
+            overrides: &TEST_RUN_DEFAULTS,
         };
         let relaxed = super::claim_in_tx(&mut conn, &scan, true).unwrap();
         assert!(matches!(relaxed, super::Claimed::NeedsSync));
