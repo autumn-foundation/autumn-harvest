@@ -27,6 +27,7 @@ use super::driver::{
     Admitted, Command, KeyedSignal, MAX_CHAIN_HOPS, MAX_RETRY_HOPS, Retention, RoutedSignal,
     RoutedUpdate, SignalWithStartParams, Started, StopAck, UpdateWithStartParams,
 };
+use super::stream_hub::{DurableSubscription, ProgressSubscription, StreamHub};
 
 /// Why a [`HarvestSqlite`] call failed.
 #[derive(Debug, thiserror::Error)]
@@ -118,6 +119,8 @@ struct Inner {
     retention: Arc<Retention>,
     /// The write fence of a tenant file. `None` for the control Harvest.
     fence: Option<Arc<super::fence::FleetWriteFence>>,
+    /// The stream hub of the file, which its driver feeds.
+    hub: Arc<StreamHub>,
 }
 
 impl std::fmt::Debug for HarvestSqlite {
@@ -136,6 +139,7 @@ impl HarvestSqlite {
         path: PathBuf,
         catalog: Arc<Catalog>,
         retention: Arc<Retention>,
+        hub: Arc<StreamHub>,
     ) -> Self {
         let mut workflows: Vec<String> = catalog
             .workflows
@@ -160,6 +164,7 @@ impl HarvestSqlite {
                 tenant: None,
                 retention,
                 fence: None,
+                hub,
             }),
             lease: None,
         }
@@ -192,6 +197,28 @@ impl HarvestSqlite {
             ),
             _ => HarvestSqliteError::Stopped,
         }
+    }
+
+    /// Follow the live progress chunks of `exec` in this process.
+    ///
+    /// Each workflow chunk of a committed cycle comes, then each activity
+    /// chunk as its attempt sends it. Nothing is stored, so a chunk sent
+    /// before the call never comes. The Postgres equivalent is `LISTEN` on
+    /// the progress channel of the run. A run that another process drives
+    /// sends nothing here.
+    #[must_use]
+    pub fn subscribe_progress(&self, exec: ExecutionId) -> ProgressSubscription {
+        self.inner.hub.subscribe_progress(exec)
+    }
+
+    /// Follow the durable stream wakes of `exec` in this process.
+    ///
+    /// A wake comes after a committed cycle offered durable chunks. Read the
+    /// stored chunks again when it comes. Wakes that come before a wait
+    /// merge into one.
+    #[must_use]
+    pub fn subscribe_durable(&self, exec: ExecutionId) -> DurableSubscription {
+        self.inner.hub.subscribe_durable(exec)
     }
 
     /// A copy that keeps its tenant database open while it lives.

@@ -50,6 +50,7 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+use super::stream_hub::{HubSink, StreamHub};
 use super::wake::WakeReport;
 
 /// The most commands the driver runs before each drive pass.
@@ -982,6 +983,9 @@ pub enum Command {
 pub struct Driver {
     pub sender: mpsc::Sender<Command>,
     task: Option<tokio::task::JoinHandle<()>>,
+    /// The stream hub of the file. The runtime gives it each live chunk and
+    /// each durable wake, and the hub closes when the runtime drops.
+    pub hub: Arc<StreamHub>,
 }
 
 impl Driver {
@@ -1117,8 +1121,13 @@ impl Driver {
     /// This loop reloads the shared run-default cache from its file. A
     /// tenant loop never does, so each tenant reads the overrides of the
     /// control file.
-    pub(crate) fn start(runtime: SqliteRuntime, tick: Duration, retention: Arc<Retention>) -> Self {
+    pub(crate) fn start(
+        mut runtime: SqliteRuntime,
+        tick: Duration,
+        retention: Arc<Retention>,
+    ) -> Self {
         let (sender, receiver) = mpsc::channel(COMMAND_BACKLOG);
+        let hub = feed_hub(&mut runtime);
         let stop = CancellationToken::new();
         let task = tokio::spawn(async move {
             let reply = DRIVER_TASK
@@ -1135,6 +1144,7 @@ impl Driver {
         Self {
             sender,
             task: Some(task),
+            hub,
         }
     }
 
@@ -1148,15 +1158,20 @@ impl Driver {
     ///
     /// [`HarvestTenant::current`]: super::HarvestTenant::current
     pub(crate) fn spawn_tenant(
-        runtime: SqliteRuntime,
+        mut runtime: SqliteRuntime,
         tick: Duration,
         retention: Arc<Retention>,
         key: FleetDbKey,
         stop: CancellationToken,
         on_exit: Box<dyn FnOnce() + Send>,
         wake: Option<WakeReport>,
-    ) -> (mpsc::Sender<Command>, tokio::task::JoinHandle<()>) {
+    ) -> (
+        mpsc::Sender<Command>,
+        tokio::task::JoinHandle<()>,
+        Arc<StreamHub>,
+    ) {
         let (sender, receiver) = mpsc::channel(COMMAND_BACKLOG);
+        let hub = feed_hub(&mut runtime);
         let task = tokio::spawn(super::fleet::scoped(key, async move {
             // Declared first, so it runs last: after the runtime drops, on a
             // return and on an abort alike.
@@ -1178,7 +1193,7 @@ impl Driver {
                 let _ = reply.send(());
             }
         }));
-        (sender, task)
+        (sender, task, hub)
     }
 
     /// Stop the drive loop and wait for it.
@@ -1194,6 +1209,17 @@ impl Driver {
             tracing::warn!("the harvest-sqlite driver did not stop cleanly");
         }
     }
+}
+
+/// Give the runtime a new stream hub as its progress sink, and return the
+/// hub.
+///
+/// The runtime holds the only sink. So the hub closes when the runtime
+/// drops, which is when its driver stops.
+fn feed_hub(runtime: &mut SqliteRuntime) -> Arc<StreamHub> {
+    let hub = Arc::new(StreamHub::default());
+    runtime.set_progress_sink(Some(Arc::new(HubSink(Arc::clone(&hub)))));
+    hub
 }
 
 /// Runs its closure when dropped.
@@ -2412,7 +2438,7 @@ mod tests {
             async move { book.due_names(at).await.expect("due") }
         };
         assert_eq!(due(first).await, vec![key.name()], "a start records now");
-        let (sender, task) = Driver::spawn_tenant(
+        let (sender, task, _hub) = Driver::spawn_tenant(
             runtime,
             Duration::from_millis(250),
             retention,

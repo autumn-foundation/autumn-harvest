@@ -863,6 +863,7 @@ mod tests {
             path,
             Arc::new(Catalog::of(&registry)),
             retention,
+            Arc::clone(&driver.hub),
         );
         let pool = pool(&format!("sqlite://{}", dir.path().join("app.db").display()));
         ensure_schema(&pool).await.unwrap();

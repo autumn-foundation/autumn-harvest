@@ -71,6 +71,7 @@ mod schedule_backfill;
 mod schedule_forecast;
 mod schedule_history;
 mod slots;
+mod stream_hub;
 mod tls_policy;
 mod triage;
 #[cfg(any(feature = "webhooks", feature = "connectors"))]
@@ -101,6 +102,9 @@ pub(crate) use outbox::{SqliteOutbox, warn_if_stranded};
 pub use replica::{REPLICA_ENGINE, TenantReplica, tenant_harvest_replica_root};
 pub(crate) use run_tenants::RunTenants;
 pub use slots::{SLOT_FLEET_NAME, SlotCell, StartFiles};
+pub use stream_hub::{
+    DurableSubscription, PROGRESS_HUB_CAPACITY, ProgressRecv, ProgressSubscription,
+};
 pub use wake::SCHEMA_SQL as TENANT_WAKES_SCHEMA_SQL;
 
 /// The `autumn-harvest-sqlite` types that [`HarvestSqlite`] takes and returns.
@@ -1158,6 +1162,7 @@ async fn start(
         path.clone(),
         catalog,
         retention,
+        Arc::clone(&driver.hub),
     );
     let outbox = runtime_config.outbox;
     keep_control(state, slot, driver, &handle, handles, outbox, tick).await?;

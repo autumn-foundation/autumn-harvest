@@ -241,6 +241,7 @@ mod tests {
             path.clone(),
             Arc::new(Catalog::of(&registry)),
             retention,
+            Arc::clone(&driver.hub),
         );
         (harvest, driver, path)
     }

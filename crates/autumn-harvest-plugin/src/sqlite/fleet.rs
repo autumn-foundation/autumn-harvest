@@ -730,7 +730,7 @@ impl Shared {
             .wakes
             .as_ref()
             .map(|wakes| WakeReport::new(Arc::clone(wakes), key.clone()));
-        let (sender, task) = Driver::spawn_tenant(
+        let (sender, task, hub) = Driver::spawn_tenant(
             runtime,
             self.tick,
             Arc::clone(&retention),
@@ -752,7 +752,8 @@ impl Shared {
                 "{key} closed while its Harvest started"
             )));
         }
-        let handle = HarvestSqlite::new(sender, reader, path, Arc::clone(&self.catalog), retention)
+        let catalog = Arc::clone(&self.catalog);
+        let handle = HarvestSqlite::new(sender, reader, path, catalog, retention, hub)
             .for_tenant(key)
             .fenced_by(fence);
         // The pump claims and applies through the driver. Its own token

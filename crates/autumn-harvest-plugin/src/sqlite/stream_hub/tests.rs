@@ -1,0 +1,446 @@
+// The `#[workflow]` macro needs an `async fn`.
+#![allow(clippy::unused_async)]
+
+use std::time::Duration;
+
+use autumn_harvest::prelude::*;
+use autumn_harvest::types::ActivityExecId;
+use autumn_harvest_sqlite::{SqliteRuntime, StartOptions};
+use serde_json::{Value, json};
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
+
+use super::super::driver::{Command, Driver, Registry, Retention};
+use super::super::handle::{Catalog, HarvestSqlite};
+use super::*;
+
+/// The longest wait for a chunk or a wake that must come.
+const COMES: Duration = Duration::from_secs(10);
+
+/// The wait that shows that nothing comes.
+const NOTHING: Duration = Duration::from_millis(300);
+
+/// Waits for `go`, publishes a live and a durable chunk, then waits for
+/// `end`. The test follows the run before `go`.
+#[workflow]
+async fn gated(ctx: &WorkflowContext, _n: i64) -> Result<i64, String> {
+    ctx.wait_for_signal("go")
+        .await
+        .map_err(|error| error.to_string())?;
+    ctx.publish_progress(json!("live"))
+        .map_err(|error| error.to_string())?;
+    ctx.publish_durable_progress(json!("stored"))
+        .map_err(|error| error.to_string())?;
+    ctx.wait_for_signal("end")
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(0)
+}
+
+/// Publishes a durable chunk, then waits for a signal.
+#[workflow]
+async fn durable_then_wait(ctx: &WorkflowContext, _n: i64) -> Result<i64, String> {
+    ctx.publish_durable_progress(json!("stored"))
+        .map_err(|error| error.to_string())?;
+    ctx.wait_for_signal("never")
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(0)
+}
+
+#[activity]
+async fn step(_ctx: &ActivityContext, _input: Value) -> Result<Value, String> {
+    Ok(Value::Null)
+}
+
+/// Publishes a durable chunk, then schedules a step in the same cycle.
+#[workflow]
+async fn durable_then_step(ctx: &WorkflowContext, _n: i64) -> Result<i64, String> {
+    ctx.publish_durable_progress(json!("rolled back"))
+        .map_err(|error| error.to_string())?;
+    let _: Value = ctx
+        .execute_activity(&step_info(), Value::Null)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(0)
+}
+
+fn hub() -> (Arc<StreamHub>, HubSink) {
+    let hub = Arc::new(StreamHub::default());
+    let sink = HubSink(Arc::clone(&hub));
+    (hub, sink)
+}
+
+fn activity_chunk(exec: ExecutionId, index: u64) -> ActivityProgress {
+    ActivityProgress {
+        execution_id: exec,
+        activity_id: ActivityExecId::new(),
+        activity_type: "model_turn".to_owned(),
+        attempt: 1,
+        index,
+        chunk: json!({"text": "tok"}),
+    }
+}
+
+async fn recv_within(sub: &mut ProgressSubscription, wait: Duration) -> Option<ProgressRecv> {
+    tokio::time::timeout(wait, sub.recv()).await.ok()
+}
+
+async fn woken_within(sub: &mut DurableSubscription, wait: Duration) -> Option<bool> {
+    tokio::time::timeout(wait, sub.woken()).await.ok()
+}
+
+fn chunk(seq: u64, chunk: Value, activity: bool) -> ProgressRecv {
+    ProgressRecv::Chunk(ProgressNotifyPayload {
+        seq,
+        chunk,
+        activity,
+    })
+}
+
+// ── The hub ──────────────────────────────────────────────────────────────────
+
+/// A reader that follows the run before the publish gets the chunk. An
+/// activity chunk carries its envelope and its flag, as on the Postgres
+/// progress channel.
+#[tokio::test]
+async fn a_subscriber_before_the_publish_receives_the_chunk() {
+    let (hub, sink) = hub();
+    let exec = ExecutionId::new();
+    let other = ExecutionId::new();
+    let mut sub = hub.subscribe_progress(exec);
+    let mut other_sub = hub.subscribe_progress(other);
+
+    sink.publish_workflow(exec, 7, json!("a"));
+    let progress = activity_chunk(exec, 0);
+    sink.publish(progress.clone());
+
+    assert_eq!(
+        recv_within(&mut sub, COMES).await,
+        Some(chunk(7, json!("a"), false))
+    );
+    assert_eq!(
+        recv_within(&mut sub, COMES).await,
+        Some(chunk(0, progress.wire_chunk(), true))
+    );
+    assert_eq!(
+        recv_within(&mut other_sub, NOTHING).await,
+        None,
+        "a chunk reaches the readers of its own run only"
+    );
+}
+
+/// A chunk with no reader drops, as a `NOTIFY` with no listener does.
+#[tokio::test]
+async fn a_chunk_with_no_subscriber_is_dropped() {
+    let (hub, sink) = hub();
+    let exec = ExecutionId::new();
+    sink.publish_workflow(exec, 1, json!("early"));
+    let mut sub = hub.subscribe_progress(exec);
+    assert_eq!(recv_within(&mut sub, NOTHING).await, None);
+}
+
+/// A run keeps its channels while a reader follows it. The last reader
+/// that goes takes them away, and a later publish makes none.
+#[tokio::test]
+async fn a_channel_goes_at_zero_receivers() {
+    let (hub, sink) = hub();
+    let exec = ExecutionId::new();
+    let first = hub.subscribe_progress(exec);
+    let second = hub.subscribe_progress(exec);
+    let durable = hub.subscribe_durable(exec);
+    assert_eq!(hub.channels(), (1, 1));
+
+    drop(first);
+    assert_eq!(hub.channels(), (1, 1), "a reader still follows the run");
+    drop(second);
+    drop(durable);
+    assert_eq!(hub.channels(), (0, 0));
+
+    sink.publish_workflow(exec, 1, json!("late"));
+    sink.wake_durable(exec);
+    assert_eq!(
+        hub.channels(),
+        (0, 0),
+        "a publish with no reader keeps nothing"
+    );
+}
+
+/// A reader that does not read loses the oldest chunks. The publish never
+/// waits for it.
+#[tokio::test]
+async fn a_full_channel_drops_and_does_not_block() {
+    let (hub, sink) = hub();
+    let exec = ExecutionId::new();
+    let mut sub = hub.subscribe_progress(exec);
+    let total = PROGRESS_HUB_CAPACITY as u64 + 44;
+
+    let publish = tokio::task::spawn_blocking(move || {
+        for seq in 0..total {
+            sink.publish_workflow(exec, seq, json!(seq));
+        }
+        sink
+    });
+    let sink = tokio::time::timeout(COMES, publish)
+        .await
+        .expect("the publish never blocks")
+        .expect("join");
+
+    assert_eq!(
+        recv_within(&mut sub, COMES).await,
+        Some(ProgressRecv::Lagged(44))
+    );
+    assert_eq!(
+        recv_within(&mut sub, COMES).await,
+        Some(chunk(44, json!(44), false))
+    );
+    let mut last = None;
+    while let Some(ProgressRecv::Chunk(payload)) = recv_within(&mut sub, NOTHING).await {
+        last = Some(payload.seq);
+    }
+    assert_eq!(last, Some(total - 1), "the newest chunks stay");
+    drop(sink);
+}
+
+/// Wakes that come before the reader looks merge into one.
+#[tokio::test]
+async fn durable_wakes_merge() {
+    let (hub, sink) = hub();
+    let exec = ExecutionId::new();
+    let mut sub = hub.subscribe_durable(exec);
+    let mut other = hub.subscribe_durable(ExecutionId::new());
+    for _ in 0..3 {
+        sink.wake_durable(exec);
+    }
+    assert_eq!(woken_within(&mut sub, COMES).await, Some(true));
+    assert_eq!(
+        woken_within(&mut sub, NOTHING).await,
+        None,
+        "wakes that arrive before the reader looks must merge into one"
+    );
+    assert_eq!(woken_within(&mut other, NOTHING).await, None);
+}
+
+/// The drop of the runtime sink closes the hub. Each reader sees the end,
+/// and a later reader sees it at once.
+#[tokio::test]
+async fn dropping_the_sink_closes_every_receiver() {
+    let (hub, sink) = hub();
+    let exec = ExecutionId::new();
+    let mut progress = hub.subscribe_progress(exec);
+    let mut durable = hub.subscribe_durable(exec);
+    drop(sink);
+
+    assert_eq!(
+        recv_within(&mut progress, COMES).await,
+        Some(ProgressRecv::Closed)
+    );
+    assert_eq!(woken_within(&mut durable, COMES).await, Some(false));
+    let mut late = hub.subscribe_progress(exec);
+    assert_eq!(
+        recv_within(&mut late, COMES).await,
+        Some(ProgressRecv::Closed)
+    );
+    let mut late_durable = hub.subscribe_durable(exec);
+    assert_eq!(woken_within(&mut late_durable, COMES).await, Some(false));
+    assert_eq!(hub.channels(), (0, 0));
+}
+
+/// A dropped hub closes each reader, also while the sink is still alive.
+#[tokio::test]
+async fn a_dropped_hub_closes_every_receiver() {
+    let hub = Arc::new(StreamHub::default());
+    let exec = ExecutionId::new();
+    let mut progress = hub.subscribe_progress(exec);
+    let mut durable = hub.subscribe_durable(exec);
+    drop(hub);
+    assert_eq!(
+        recv_within(&mut progress, COMES).await,
+        Some(ProgressRecv::Closed)
+    );
+    assert_eq!(woken_within(&mut durable, COMES).await, Some(false));
+}
+
+// ── The hub behind a runtime ─────────────────────────────────────────────────
+
+fn runtime_with(sink: HubSink, path: &std::path::Path) -> SqliteRuntime {
+    let mut runtime = SqliteRuntime::open(path).expect("open");
+    runtime.register_workflow(&durable_then_wait_info());
+    runtime.register_workflow(&durable_then_step_info());
+    runtime.register_activity(&step_info());
+    runtime.set_progress_sink(Some(Arc::new(sink)));
+    runtime
+}
+
+/// The twin of `the_listener_wakes_on_commit_only_and_merges_wakes`. A
+/// rolled-back cycle wakes no reader. A committed one does.
+#[tokio::test]
+async fn the_durable_wake_follows_a_commit_only() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (hub, sink) = hub();
+    let mut runtime = runtime_with(sink, &dir.path().join("wake.db"));
+    // The first schedule breaches a cap of one event, so its cycle rolls back.
+    runtime.set_history_event_hard_cap(Some(1));
+
+    let rolled_back = runtime
+        .start_workflow("durable_then_step", json!(0))
+        .expect("start");
+    let mut sub = hub.subscribe_durable(rolled_back);
+    runtime.run_until_blocked(rolled_back).await.expect("drive");
+    assert_eq!(
+        woken_within(&mut sub, NOTHING).await,
+        None,
+        "a rolled-back cycle must not wake a reader"
+    );
+
+    let committed = runtime
+        .start_workflow("durable_then_wait", json!(0))
+        .expect("start");
+    let mut sub = hub.subscribe_durable(committed);
+    runtime.run_until_blocked(committed).await.expect("drive");
+    assert_eq!(woken_within(&mut sub, COMES).await, Some(true));
+    assert_eq!(
+        runtime
+            .stream_chunks_after(committed, None, 10)
+            .expect("read")
+            .len(),
+        1,
+        "the reader finds the chunk when it wakes"
+    );
+}
+
+/// The twin of `a_failed_wake_never_fails_the_chunk_write`. A closed hub
+/// drops the wake, and the chunk write still commits.
+#[tokio::test]
+async fn a_failed_wake_never_fails_the_chunk_write() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (hub, sink) = hub();
+    let mut runtime = runtime_with(sink, &dir.path().join("closed.db"));
+    hub.close();
+    let exec = runtime
+        .start_workflow("durable_then_wait", json!(0))
+        .expect("start");
+    runtime.run_until_blocked(exec).await.expect("drive");
+    assert_eq!(
+        runtime
+            .stream_chunks_after(exec, None, 10)
+            .expect("read")
+            .len(),
+        1
+    );
+}
+
+// ── The hub behind a driver ──────────────────────────────────────────────────
+
+fn registry() -> Registry {
+    Registry {
+        workflows: vec![gated_info()],
+        ..Registry::empty()
+    }
+}
+
+/// Start a `gated` run, follow it, then let it publish.
+async fn follow_a_gated_run(
+    harvest: &HarvestSqlite,
+) -> (ExecutionId, ProgressSubscription, DurableSubscription) {
+    let started = harvest
+        .start("gated", json!(0), StartOptions::new())
+        .await
+        .expect("start");
+    let exec = started.exec_id;
+    let progress = harvest.subscribe_progress(exec);
+    let durable = harvest.subscribe_durable(exec);
+    harvest
+        .signal(exec, "go", Value::Null, None)
+        .await
+        .expect("signal");
+    (exec, progress, durable)
+}
+
+/// The control driver gives the progress of its runs to the hub of its
+/// handle. Its shutdown closes the hub.
+#[tokio::test]
+async fn a_driver_sends_the_progress_of_its_runs_to_its_hub() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let registry = registry();
+    let path = dir.path().join("driver.harvest.db");
+    let runtime = Driver::open(&path, &registry).expect("open");
+    let retention = Arc::new(Retention::new(&registry.retention));
+    let driver = Driver::start(runtime, Duration::from_millis(20), Arc::clone(&retention));
+    let reader = autumn_harvest_sqlite::SqliteReader::open(&path).expect("reader");
+    let harvest = HarvestSqlite::new(
+        driver.sender.clone(),
+        reader,
+        path,
+        Arc::new(Catalog::of(&registry)),
+        retention,
+        Arc::clone(&driver.hub),
+    );
+
+    let (_exec, mut progress, mut durable) = follow_a_gated_run(&harvest).await;
+    assert_eq!(
+        recv_within(&mut progress, COMES)
+            .await
+            .map(|got| match got {
+                ProgressRecv::Chunk(payload) => payload.chunk,
+                other => panic!("expected a chunk, got {other:?}"),
+            }),
+        Some(json!("live"))
+    );
+    assert_eq!(woken_within(&mut durable, COMES).await, Some(true));
+
+    driver.shutdown().await;
+    assert_eq!(
+        recv_within(&mut progress, COMES).await,
+        Some(ProgressRecv::Closed)
+    );
+    assert_eq!(woken_within(&mut durable, COMES).await, Some(false));
+}
+
+/// A tenant driver gives the progress of its runs to its own hub.
+#[tokio::test]
+async fn a_tenant_driver_sends_the_progress_of_its_runs_to_its_hub() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let registry = registry();
+    let path = dir.path().join("tenant.harvest.db");
+    let runtime = Driver::open(&path, &registry).expect("open");
+    let retention = Arc::new(Retention::new(&registry.retention));
+    let stop = CancellationToken::new();
+    let (sender, task, hub) = Driver::spawn_tenant(
+        runtime,
+        Duration::from_millis(20),
+        Arc::clone(&retention),
+        autumn_web::fleet_layout::FleetDbKey::Slot(3),
+        stop.clone(),
+        Box::new(|| {}),
+        None,
+    );
+    let reader = autumn_harvest_sqlite::SqliteReader::open(&path).expect("reader");
+    let harvest = HarvestSqlite::new(
+        sender.clone(),
+        reader,
+        path,
+        Arc::new(Catalog::of(&registry)),
+        retention,
+        hub,
+    );
+
+    let (_exec, mut progress, mut durable) = follow_a_gated_run(&harvest).await;
+    assert!(matches!(
+        recv_within(&mut progress, COMES).await,
+        Some(ProgressRecv::Chunk(_))
+    ));
+    assert_eq!(woken_within(&mut durable, COMES).await, Some(true));
+
+    let (reply, stopped) = oneshot::channel();
+    sender
+        .send(Command::Shutdown { reply: Some(reply) })
+        .await
+        .expect("send");
+    stopped.await.expect("stopped");
+    task.await.expect("join");
+    assert_eq!(
+        recv_within(&mut progress, COMES).await,
+        Some(ProgressRecv::Closed)
+    );
+}
