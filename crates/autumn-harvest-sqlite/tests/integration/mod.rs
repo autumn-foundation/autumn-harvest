@@ -70,6 +70,7 @@ mod payload_store;
 mod policy_guard;
 mod portable_activity;
 mod portable_fixture;
+mod publish_progress;
 mod queue_pause;
 mod race_activities;
 mod race_buffered_signal;

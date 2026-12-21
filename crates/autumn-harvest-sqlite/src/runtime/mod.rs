@@ -32,6 +32,7 @@ mod open;
 mod outcome;
 mod pause;
 mod payloads;
+mod progress;
 mod purge;
 mod queries;
 mod rate_limits;
@@ -87,6 +88,7 @@ pub use outcome::{
 pub use pause::{
     AUTO_RESUME_ACTOR, MAX_PAUSE_REASON_LEN, PausedWorkflowExecution, ResumedWorkflowExecution,
 };
+pub use progress::ProgressSink;
 pub use rerun::SqliteRerunRequest;
 pub use spec::child_run_config;
 pub use spec::{
@@ -258,6 +260,9 @@ pub struct SqliteRuntime {
     /// Reads the other files of a slot fleet for a cross-type
     /// continue-as-new. See [`fleet_occupancy`](crate::fleet_occupancy).
     fleet_occupancy: Option<std::sync::Arc<dyn crate::fleet_occupancy::FleetOccupancy>>,
+    /// Where the live progress chunks go. `None` drops them. See
+    /// [`set_progress_sink`](Self::set_progress_sink).
+    progress_sink: Option<std::sync::Arc<dyn ProgressSink>>,
 }
 
 impl Drop for SqliteRuntime {

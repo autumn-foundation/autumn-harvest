@@ -410,6 +410,7 @@ impl SqliteRuntime {
             shard_identity,
             shard_router: None,
             fleet_occupancy: None,
+            progress_sink: None,
         })
     }
 
