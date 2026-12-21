@@ -118,6 +118,13 @@ async fn ct_parent(ctx: &WorkflowContext, input: Value) -> Result<Value, String>
     ctx.wait_for_signal("go").await.map_err(|e| e.to_string())
 }
 
+/// The latest run of a doc wins. A start cancels the older run of its doc.
+#[workflow(concurrency(key = "input.doc", limit = 1, on_conflict = "cancel_running"))]
+async fn ct_latest(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    Ok(input)
+}
+
 const fn no_jitter(max_attempts: u32) -> RetryPolicy {
     RetryPolicy {
         max_attempts,
@@ -148,6 +155,7 @@ fn infos() -> Vec<WorkflowInfo> {
         ct_flaky_info(),
         ct_slow_info(),
         ct_parent_info(),
+        ct_latest_info(),
     ]
 }
 
@@ -1075,6 +1083,31 @@ async fn a_replaced_prior_does_not_fire() {
         f.target(id, prior).is_none(),
         "the replaced prior does not fire"
     );
+}
+
+/// A latest-wins start cancels a paused older run at once. The older run
+/// fires its `Cancelled` trigger, as the Postgres supersede cancel does.
+#[tokio::test]
+async fn a_superseded_paused_run_fires_its_cancelled_trigger() {
+    let mut f = Fixture::new();
+    let id = f.trigger(
+        "ct_latest",
+        "ct_target",
+        &[TerminalState::Cancelled],
+        InputMapping::Passthrough,
+    );
+    let (old, _) = f.run("ct_latest", json!({ "doc": "d" })).await;
+    f.rt.pause_workflow(old, None, "ops").unwrap();
+    f.rt.start_workflow("ct_latest", json!({ "doc": "d" }))
+        .unwrap();
+
+    let target = f.target(id, old).expect("the superseded run fires");
+    assert_eq!(target.start_source.as_deref(), Some("completion_trigger"));
+    assert_eq!(
+        f.metrics.take_fires(),
+        vec![(id.to_string(), "started".to_string())]
+    );
+    f.assert_replays(old).await;
 }
 
 // ── Core twins ──────────────────────────────────────────────────────────────
