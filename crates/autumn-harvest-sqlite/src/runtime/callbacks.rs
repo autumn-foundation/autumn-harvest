@@ -19,6 +19,12 @@ impl super::SqliteRuntime {
     pub fn set_completion_callback_config(&mut self, config: Option<Arc<CallbackRuntimeConfig>>) {
         self.callback_config = config;
     }
+
+    /// The completion-callback config of this runtime, if any.
+    #[must_use]
+    pub const fn completion_callback_config(&self) -> Option<&Arc<CallbackRuntimeConfig>> {
+        self.callback_config.as_ref()
+    }
 }
 
 /// Check the stored targets `stored` of the source `exec` of a copy that

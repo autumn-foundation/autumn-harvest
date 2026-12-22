@@ -703,6 +703,7 @@ impl Shared {
                 .in_tenant_file(key.tenant().map(ToString::to_string)),
         );
         let reader = super::open_reader(&path, &registry);
+        let callbacks = registry.completion_callbacks.is_some();
         drop(registry);
         let reader = reader.map_err(HarvestSqliteError::Tenant)?;
         if let Some(replicas) = &self.replicas {
@@ -756,14 +757,34 @@ impl Shared {
         let handle = HarvestSqlite::new(sender, reader, path, catalog, retention, hub)
             .for_tenant(key)
             .fenced_by(fence);
-        // The pump claims and applies through the driver. Its own token
-        // lets the fleet stop it before the database closes (issue #3074).
+        self.spawn_pumps(db, &handle, &stop, export, callbacks);
+        Ok(handle)
+    }
+
+    /// Spawn the pumps of a tenant file: the write ledger pump with an
+    /// export, and the completion-callback pump with a config.
+    ///
+    /// A pump claims and applies through the driver. Its own token lets
+    /// the fleet stop it before the database closes (issue #3074).
+    fn spawn_pumps(
+        &self,
+        db: &FleetDatabase,
+        handle: &HarvestSqlite,
+        stop: &CancellationToken,
+        export: Option<autumn_harvest::write_ledger::WriteLedgerExport>,
+        callbacks: bool,
+    ) {
         if let Some(export) = export {
             let pump_stop = stop.child_token();
             let pump = super::ledger::spawn(handle.clone(), export, self.tick, pump_stop.clone());
             db.register_worker(pump_stop, pump);
         }
-        Ok(handle)
+        if callbacks {
+            let pump_stop = stop.child_token();
+            let pump =
+                super::completion_callbacks::spawn(handle.clone(), self.tick, pump_stop.clone());
+            db.register_worker(pump_stop, pump);
+        }
     }
 
     /// Close the tenant `key` of a fenced driver.

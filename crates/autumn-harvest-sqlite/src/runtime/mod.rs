@@ -83,7 +83,7 @@ pub use admission::{
 pub use admission::{admit_child, llm_budget};
 pub use batch_reset::{BATCH_RESET_MAX_COHORT, BatchResetReport, BatchResetRequest};
 pub use batch_start::{BatchStartReport, BatchStartRequest};
-pub use callback_delivery::{DeliveryClaim, DeliveryReport};
+pub use callback_delivery::{COMPLETION_DELIVERY_BATCH, DeliveryClaim, DeliveryReport};
 pub use completion::{Fire, fire_closed};
 pub use engine_metrics::QUEUE as METRICS_QUEUE;
 pub use ledger_export::deliver_write_ledger_claim;

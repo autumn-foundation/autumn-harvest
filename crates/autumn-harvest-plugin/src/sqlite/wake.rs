@@ -440,8 +440,8 @@ pub fn report_value(
     Some(later().map_or(retry, |at| at.min(retry)))
 }
 
-/// The wake of a write ledger backlog that is due at `due`, for a stopped
-/// driver.
+/// The wake of a write ledger backlog or a completion delivery that is due
+/// at `due`, for a stopped driver.
 ///
 /// A closed file runs no pump, so rows that wait need a wake. A backlog
 /// that is due already waited through the last open. The wake drained what
@@ -572,8 +572,17 @@ impl WakeReport {
             .ok()
             .flatten()
             .map(|due| ledger_wake(due, now));
-        self.book
-            .record_in(&self.tenant, earliest(value, ledger), self.generation);
+        // A delivery backoff wakes the tenant as a ledger backlog does.
+        let delivery = runtime
+            .completion_delivery_due_at()
+            .ok()
+            .flatten()
+            .map(|due| ledger_wake(due, now));
+        self.book.record_in(
+            &self.tenant,
+            earliest(earliest(value, ledger), delivery),
+            self.generation,
+        );
     }
 }
 
@@ -759,12 +768,13 @@ async fn wake(fleet: &HarvestFleet, book: &WakeBook, key: &FleetDbKey) {
     let opened = background.opened;
     match fleet.handle_of(background.db).await {
         Ok(handle) => {
-            // The pump runs apart from the driver. So the wake streams the
+            // The pumps run apart from the driver. So the wake streams the
             // ledger rows of the drive itself before the fleet closes the
-            // tenant.
+            // tenant. It also sends each completion callback that is due.
             let settle = async {
                 handle.settle().await?;
                 super::ledger::drain(&handle).await;
+                super::completion_callbacks::drain(&handle).await;
                 Ok::<(), crate::sqlite::HarvestSqliteError>(())
             };
             match tokio::time::timeout(WAKE_BUDGET, settle).await {

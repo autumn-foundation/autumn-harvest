@@ -18,6 +18,33 @@ A full scan of a partial index reads only the rows that match its predicate.
 
 The full statement text is in `docs/perf-artifacts/ledger-census/statements.json`.
 
+## `apply_batch`
+
+Statements: 2. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `UPDATE harvest_completion_deliveries SET state = 'DELIVERED', last_status = ?3, last_error = NULL, d...` | `harvest_completion_deliveries`: Search on `sqlite_autoindex_harvest_completion_deliveries_1` |
+| 2 | `UPDATE harvest_completion_deliveries SET state = 'PENDING', next_attempt_at = ?3, last_status = ?4, ...` | `harvest_completion_deliveries`: Search on `sqlite_autoindex_harvest_completion_deliveries_1` |
+
+## `claim_due`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `UPDATE harvest_completion_deliveries SET state = 'INFLIGHT', attempt = attempt + 1, next_attempt_at ...` | `harvest_completion_deliveries`: Search on `sqlite_autoindex_harvest_completion_deliveries_1`; `harvest_completion_deliveries`: Search on `idx_harvest_completion_deliveries_due` |
+
+## `dead_letter`
+
+Statements: 3. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT payload FROM harvest_completion_deliveries WHERE id = ?1` | `harvest_completion_deliveries`: Search on `sqlite_autoindex_harvest_completion_deliveries_1` |
+| 2 | `UPDATE harvest_completion_deliveries SET state = 'FAILED', last_status = ?3, last_error = ?4, update...` | `harvest_completion_deliveries`: Search on `sqlite_autoindex_harvest_completion_deliveries_1` |
+| 3 | `INSERT INTO harvest_dead_letters (id, original_task_id, queue_name, task_type, exec_id, activity_nam...` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1`; `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
+
 ## `insert_delivery`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: none.
@@ -25,3 +52,19 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 | # | Statement | Access |
 |---|---|---|
 | 1 | `INSERT INTO harvest_completion_deliveries (id, exec_id, callback_index, workflow_name, workflow_id, ...` | no table |
+
+## `next_due_at`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT MIN(next_attempt_at) FROM harvest_completion_deliveries WHERE state IN ('PENDING', 'INFLIGHT'...` | `harvest_completion_deliveries`: Search on `idx_harvest_completion_deliveries_due` |
+
+## `reread_payloads`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT id, payload FROM harvest_completion_deliveries WHERE id IN (SELECT value FROM json_each(?1))` | `harvest_completion_deliveries`: Search on `sqlite_autoindex_harvest_completion_deliveries_1` |

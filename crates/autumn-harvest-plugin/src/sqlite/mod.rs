@@ -41,6 +41,7 @@ mod batch;
 mod calendars;
 mod canary;
 mod circuits;
+mod completion_callbacks;
 mod completion_triggers;
 pub(crate) mod dags;
 mod dead_letters;
@@ -232,6 +233,8 @@ struct Slot {
     wake_sweep: Option<Relay>,
     /// The write ledger pump of the control file (issue #3074).
     ledger_pump: Option<Relay>,
+    /// The completion-callback delivery pump of the control file.
+    callback_pump: Option<Relay>,
     /// The audit exporter of the control file (issue #953).
     audit_pump: Option<Relay>,
     /// The refresh of the stored TLS key exchange policy (issue #2920).
@@ -724,6 +727,19 @@ async fn stop(slot: &Mutex<Slot>) {
             slot.fleet_loops.take(),
         )
     };
+    let callback_pump = slot
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .callback_pump
+        .take();
+    // The pump claims and applies through the driver, so it stops first. A
+    // claim that it drops is sent again when its lease ends.
+    if let Some((stop, task)) = callback_pump {
+        stop.cancel();
+        if task.await.is_err() {
+            tracing::warn!("the harvest-sqlite completion-callback pump did not stop cleanly");
+        }
+    }
     // The exporter releases its claim, so the next start sends it at once.
     if let Some((stop, task)) = audit_pump {
         stop.cancel();
@@ -1676,11 +1692,13 @@ fn start_connectors(
 /// The relay of the outbox and its stop token.
 type Relay = (CancellationToken, tokio::task::JoinHandle<()>);
 
-/// Start the outbox and the write ledger pump, then keep the driver, the
-/// relay and the pump for the shutdown hook.
+/// Start the outbox, the write ledger pump and the completion-callback
+/// pump, then keep the driver, the relay and the pumps for the shutdown
+/// hook.
 ///
-/// The pump runs only when the write ledger switch has an export. It
-/// polls at `tick`, the interval of the driver.
+/// The ledger pump runs only when the write ledger switch has an export.
+/// The callback pump runs only with a completion-callback config. Each
+/// one polls at `tick`, the interval of the driver.
 ///
 /// # Errors
 ///
@@ -1711,6 +1729,10 @@ async fn keep_control(
     slot.lock()
         .unwrap_or_else(PoisonError::into_inner)
         .ledger_pump = ledger_pump;
+    let callback_pump = completion_callbacks::start(handle, tick).await;
+    slot.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .callback_pump = callback_pump;
     Ok(())
 }
 

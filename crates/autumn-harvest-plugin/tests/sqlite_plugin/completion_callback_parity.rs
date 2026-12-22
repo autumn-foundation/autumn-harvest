@@ -540,7 +540,7 @@ async fn wait_delivery(dir: &std::path::Path, exec: &str, state: &str) {
 }
 
 /// The pump of the plugin posts a signed callback to a local target with
-/// the HTTP deliverer, then marks the row `DELIVERED`, as the Postgres
+/// the HTTP deliverer. It then marks the row `DELIVERED`, as the Postgres
 /// scanner does.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_pump_posts_a_signed_callback_to_a_local_target() {

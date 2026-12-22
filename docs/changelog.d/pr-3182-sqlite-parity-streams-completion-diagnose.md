@@ -119,9 +119,19 @@ and audit rows, and the terminal transaction writes one delivery row for
 each matching target. Each runtime keeps its own callback config, set from
 the new `HarvestPlugin::completion_callbacks` option. A retry, a
 continue-as-new, a reset, a fork and a rerun keep the targets, and a live
-fork and a rerun check them again. The rows are not sent yet on SQLite. On
-both backends a stored value that does not decode now logs a warning.
-Before, Postgres sent no per-run callback and logged nothing. Tests:
+fork and a rerun check them again. On both backends a stored value that
+does not decode now logs a warning. Before, Postgres sent no per-run
+callback and logged nothing. Tests:
 `completion_callback` in the SQLite integration suite,
 `completion_callback_parity` in the SQLite plugin suite, and
 `completion_callback_tests` on Postgres.
+
+**SQLite sends completion callbacks.** A delivery pump now sends the
+delivery rows of each SQLite file, with the Postgres claim, lease, retry,
+SSRF re-check and `CALLBACK` dead letter. The claim and the apply run on
+the driver, and the posts run on a task of their own, so a slow target
+never holds the writer. A closed fleet tenant wakes when a delivery is
+due. An embedded app calls `fire_due_completion_deliveries`. Tests:
+`completion_callback` in the SQLite integration suite,
+`completion_callback_parity` in the SQLite plugin suite, and
+`a_closed_tenant_wakes_to_send_a_due_callback` in the fleet wake suite.

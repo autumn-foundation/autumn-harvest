@@ -872,6 +872,32 @@ conn.transaction(async |conn| {
 - **In-memory app database.** Its pool has one connection. A flush then
   waits while the caller holds that connection. Use a file.
 
+## Completion callbacks
+
+`HarvestPlugin::completion_callbacks(config)` sets the completion-callback
+config on both backends. On SQLite each file sends its own deliveries:
+
+- A pump runs at the driver tick for the control file and for each open
+  fleet tenant file. It runs only with a config, so an app with no config
+  sends no query for the deliveries.
+- The claim and the apply run on the driver. The posts run on a task of
+  the pump, so a slow or hanging target never holds the single writer.
+- The pump uses the Postgres rules: a batch of at most 100 rows, a lease
+  of 30 s, a check of each target against the live allowlist, the shared
+  retry and Retry-After rule, and a `CALLBACK` dead letter on the
+  `completion-callback` queue. Each write is guarded on the attempt of its
+  claim, so a late apply changes nothing.
+- With no deliverer in the config, the plugin sends with the HTTP
+  deliverer, as on Postgres. Each runtime signs with its own secret.
+- A fleet tenant file that the plugin wakes sends its due deliveries
+  before the file closes. A file that closes with a delivery that waits
+  records a wake at the end of its backoff.
+- A stop during a post drops the claim. Its rows go again when their lease
+  ends, as after a crash of the Postgres scanner.
+
+See [Completion callbacks](sqlite-backend.md#completion-callbacks) for the
+runtime calls.
+
 ## Completion triggers
 
 `HarvestPlugin::completion_triggers` adds triggers in code, on both

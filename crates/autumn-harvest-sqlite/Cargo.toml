@@ -34,6 +34,8 @@ tracing = { workspace = true }
 tokio = { workspace = true }
 # The orphan blob sweep stops on the shutdown token of its caller.
 tokio-util = { version = "0.7", features = ["rt"] }
+# The delivery pump posts the completion callbacks of a batch at the same time.
+futures = { workspace = true }
 
 [dev-dependencies]
 # `testing` gives the cross-backend replay harness (`WorkflowReplayer`).

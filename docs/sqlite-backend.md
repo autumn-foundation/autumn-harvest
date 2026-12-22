@@ -2472,9 +2472,30 @@ let options = StartOptions::new().completion_callbacks(json!([
   A value that does not decode, or a target that the allowlist now refuses,
   is `SqliteError::StoredCallbackTargets` and writes nothing.
 
-The rows wait in the file. This backend does not send them yet, and an
-erasure and a codec rotation do not touch their payload yet. See
-[§12](#12-gaps-and-follow-ups).
+The delivery pump sends the rows, as the Postgres scanner does:
+
+- `claim_completion_deliveries` claims at most `COMPLETION_DELIVERY_BATCH`
+  due rows in one writer turn, and sets each one `INFLIGHT` with a 30 s
+  lease. It reads each payload again, and checks each target against the
+  live allowlist. A refused target dead-letters at once.
+- `DeliveryClaim::deliver` decodes, signs and posts each body at the same
+  time. It sends no query, so it runs off the writer. A body that does not
+  decode is not sent, and its attempt fails.
+- `apply_completion_deliveries` classifies each attempt with the shared
+  rule, and counts a backoff from the apply. Each write matches the attempt
+  of the claim. A row that it gives up becomes `FAILED` with a `CALLBACK`
+  dead letter on the `completion-callback` queue. The dead letter takes the
+  payload that the row holds then, so it never restores an erased body.
+- `fire_due_completion_deliveries` runs the three steps for an embedded
+  app. `completion_delivery_due_at` gives the next due time.
+
+Two Postgres scanner tests have no twin here. One file is one shard, so
+`scanner_scopes_claims_to_the_assigned_shard_when_shards_share_a_pool` and
+`scanner_skips_an_unreachable_shard_and_still_delivers_the_next` do not
+apply.
+
+An erasure and a codec rotation do not touch the payload of a delivery
+yet. See [§12](#12-gaps-and-follow-ups).
 
 ---
 
@@ -2923,8 +2944,8 @@ implementation does not ship. The silent gaps follow the list.
 - A schedule `queue_name`: #2948. A schedule `all_writable_shards`:
   #2949.
 - The management routes that answer `501`: #2941.
-- The delivery of a completion callback row, and the erasure, the codec
-  rotation and the retention of its payload: #2941.
+- The erasure, the codec rotation and the retention of the payload of a
+  completion callback row: #2941.
 - The offload of an over-threshold payload to the payload store, the codec
   column encoding, and the activation and retirement of a codec key with
   the key state table: #2945.
