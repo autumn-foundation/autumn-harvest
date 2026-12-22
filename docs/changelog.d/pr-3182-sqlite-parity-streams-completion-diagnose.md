@@ -371,3 +371,12 @@ busy handler for that step. So an open failed with "database is locked"
 while another connection wrote to the file. Now `wal_mode::enter` tries
 the switch again until the busy timeout expires. Tests: the
 `store_open_wal` suite of the SQLite crate.
+
+**A SQLite fan-out holds one slot file at a time.** A fan-out read and an
+admin write in slot mode opened every slot file first and held each lease
+to the end. A background open never goes past `max_open`. So a deployment
+with more slot files than `max_open` answered `partial`, and the later
+slots reported no room. Now a fan-out opens one file, reads it, and closes
+a file that it opened before it opens the next. A history export keeps one
+file open at a time. Test: `a_fan_out_reads_more_slot_files_than_max_open`
+in the `sqlite_plugin_slots` suite.
