@@ -173,7 +173,6 @@ pub(crate) use decode::{
     audit_decoded_read, decode_error_field, decode_graph_history, decode_workflow_execution_fields,
     extension_session, read_path_decoder,
 };
-pub(crate) use diagnose::WorkflowDiagnoseResponse;
 pub(crate) use dlq::is_form_urlencoded;
 #[cfg(feature = "sqlite")]
 pub(crate) use dlq::{
@@ -183,6 +182,10 @@ pub(crate) use dlq::{
 pub use eligibility::{
     EligibilityShardError, EligibilitySummary, EligibleWorkerInfo, IneligibleWorkerInfo,
     QueueEligibilityResponse, ShardEligibilityResponse, TaskEligibilityResponse,
+};
+pub(crate) use eligibility::{
+    OperatorPauseHolds, sort_reason_codes, task_intrinsic_impediment_reasons,
+    task_is_activity_paused,
 };
 pub(crate) use errors::map_error;
 #[cfg(feature = "sqlite")]

@@ -197,3 +197,17 @@ the block, and so does a completed, failed or timed-out end. A
 continue-as-new successor does not inherit the diagnostic. The history
 does not change, so each blocked history replays. Tests: `nondeterminism`
 in the SQLite integration suite, the twin of `nd_block_tests`.
+
+**The diagnose report splits into a backend read and a shared verdict.**
+`build_diagnosis_report` still reads every Postgres fact with the same
+queries. It now fills a neutral `DiagnoseSnapshot` in the plugin's
+`diagnose_core` module. A `Liveness` trait answers the worker questions of
+each row, so the set of eligible workers is still computed once per row.
+The Postgres implementation keeps the build, capability, session and
+breaker rules. The shared `finish` builds the facts, consults the replay
+only when it can change the verdict, and renders the response. The
+replay comes in as a closure under a deadline. A failed replay still
+degrades to `history_only`, and a timeout still gives
+`wait_set_timed_out`. The wire shape and every verdict are unchanged.
+Tests: the `diagnose_core` unit tests drive `finish` with a fake
+liveness, and `stall_diagnosis_integration` passes with no edit.

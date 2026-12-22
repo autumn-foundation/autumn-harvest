@@ -8,11 +8,13 @@ use autumn_harvest::awaitables::{Awaitable, AwaitableKind};
 use autumn_harvest::payload_codec::{LossyDecodeOutcome, PayloadCodecs};
 use autumn_harvest::stall_diagnosis::ExecutionHealth;
 
+use super::WorkflowDiagnoseResponse;
 use super::{
     DiagnoseRun, DiagnoseSnapshot, DiagnoseTask, DiagnoseWorkflowTask, Liveness, TaskLiveness,
-    WorkflowTaskLiveness, finish,
+    WorkflowTaskLiveness, circuit_cooldown_until, contributing_reasons_for,
+    decode_surfaced_activity_error, finish, local_circuit_snapshot_is_authoritative,
 };
-use crate::api::{WorkflowAwaitablesResponse, WorkflowDiagnoseResponse};
+use crate::api::WorkflowAwaitablesResponse;
 
 /// A worker model with one fixed answer for every row.
 struct FakeLiveness {
@@ -131,8 +133,8 @@ async fn diagnose<F, Fut>(
     replay: F,
 ) -> WorkflowDiagnoseResponse
 where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = ReplayResult>,
+    F: FnOnce() -> Fut + Send,
+    Fut: Future<Output = ReplayResult> + Send,
 {
     let mut outcome = LossyDecodeOutcome::default();
     finish(
@@ -220,7 +222,7 @@ async fn a_database_verdict_skips_the_replay() {
     let response = diagnose(snapshot, &FakeLiveness::live(), unused_replay).await;
     assert_eq!(response.wait_set, "not_consulted");
     assert_eq!(kind(&response), Some("healthy_in_progress"));
-    assert!(response.contributing_reason_codes.is_empty());
+    assert_eq!(response.contributing_reason_codes, [] as [String; 0]);
 }
 
 #[tokio::test]
@@ -270,7 +272,7 @@ async fn a_breaker_counts_only_when_the_liveness_says_it_is_authoritative() {
     peer.run.execution_id = "exec-2".to_string();
     let response = diagnose(peer, &liveness, unused_replay).await;
     assert_eq!(kind(&response), Some("healthy_in_progress"));
-    assert!(response.contributing_reason_codes.is_empty());
+    assert_eq!(response.contributing_reason_codes, [] as [String; 0]);
 }
 
 #[tokio::test]
@@ -417,4 +419,446 @@ async fn a_terminal_run_decodes_its_error_and_reads_no_facts() {
     assert_eq!(terminal.state, "FAILED");
     assert_eq!(terminal.error.as_deref(), Some("card declined"));
     assert!(outcome.touched(), "a surfaced error must be audited");
+}
+
+// ── Decode exactly what is surfaced ──────────────
+//
+// The per-row activity facts carry `last_error` RAW so a LOSING row's
+// encrypted error is never decrypted and never written to the
+// `payload.decode_read` audit row. Only the winning verdict's error is
+// decoded, and only when a decoder is active.
+
+#[test]
+fn only_the_surfaced_activity_error_is_decoded() {
+    use autumn_harvest::stall_diagnosis::BlockedOn;
+
+    let codecs = reversing_codecs();
+    let encoded = encoded_error_envelope("card declined");
+
+    // The winning verdict's error IS decoded, and the outcome is non-empty
+    // so the caller's `payload.decode_read` audit row is written.
+    let mut winner = BlockedOn::ActivityRetrying {
+        activity_name: Some("charge_card".to_string()),
+        attempt: 3,
+        last_error: Some(encoded),
+        next_attempt_at: None,
+    };
+    let outcome = decode_surfaced_activity_error(&mut winner, Some(&codecs));
+    assert!(outcome.touched(), "a surfaced error must be audited");
+    let BlockedOn::ActivityRetrying {
+        last_error: Some(decoded),
+        ..
+    } = &winner
+    else {
+        panic!("verdict shape changed: {winner:?}");
+    };
+    assert_eq!(decoded, "card declined");
+    assert!(
+        !decoded.contains("_harvest_codec_envelope"),
+        "the surfaced error must not leak the envelope: {decoded}"
+    );
+}
+
+#[test]
+fn a_losing_rows_error_is_never_decoded_or_audited() {
+    use autumn_harvest::stall_diagnosis::BlockedOn;
+
+    let codecs = reversing_codecs();
+    // The fan-out case: a retrying row loses precedence to a paused-queue row, so its error never
+    // reaches the caller.
+    let mut winner = BlockedOn::ActivityQueuePaused {
+        queue: "payments".to_string(),
+        activity_name: Some("charge_card".to_string()),
+    };
+    let outcome = decode_surfaced_activity_error(&mut winner, Some(&codecs));
+    assert!(
+        !outcome.touched(),
+        "an unsurfaced error must not write a decode audit row"
+    );
+}
+
+#[test]
+fn decode_is_a_noop_without_an_active_decoder() {
+    use autumn_harvest::stall_diagnosis::BlockedOn;
+
+    let encoded = encoded_error_envelope("card declined");
+    let mut winner = BlockedOn::ActivityRetrying {
+        activity_name: None,
+        attempt: 1,
+        last_error: Some(encoded.clone()),
+        next_attempt_at: None,
+    };
+    let outcome = decode_surfaced_activity_error(&mut winner, None);
+    assert!(!outcome.touched());
+    let BlockedOn::ActivityRetrying {
+        last_error: Some(unchanged),
+        ..
+    } = &winner
+    else {
+        panic!("verdict shape changed: {winner:?}");
+    };
+    assert_eq!(
+        unchanged, &encoded,
+        "with no decoder the stored bytes must be returned verbatim"
+    );
+}
+
+#[test]
+fn a_retrying_verdict_without_an_error_is_a_noop() {
+    use autumn_harvest::stall_diagnosis::BlockedOn;
+
+    let codecs = reversing_codecs();
+    let mut winner = BlockedOn::ActivityRetrying {
+        activity_name: None,
+        attempt: 1,
+        last_error: None,
+        next_attempt_at: None,
+    };
+    let outcome = decode_surfaced_activity_error(&mut winner, Some(&codecs));
+    assert!(!outcome.touched());
+}
+
+// ── Stall diagnosis — derivation helpers ──────────────────
+
+#[test]
+fn circuit_cooldown_until_derives_an_absolute_deadline() {
+    let now = jiff::Timestamp::now();
+    let at = circuit_cooldown_until(now, 30.0).expect("30s is representable");
+    assert_eq!((at - now).as_secs(), 30);
+}
+
+#[test]
+fn circuit_cooldown_until_degrades_on_unrepresentable_input() {
+    // A missing `cooldown_until` is already the documented shape for a
+    // force-opened breaker, so degrading is never a lie. But it must never
+    // panic or wrap.
+    let now = jiff::Timestamp::now();
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 1e30] {
+        assert!(
+            circuit_cooldown_until(now, bad).is_none(),
+            "{bad} must not yield a cooldown"
+        );
+    }
+    // Zero is representable and simply means "probe now".
+    assert_eq!(circuit_cooldown_until(now, 0.0), Some(now));
+}
+
+#[test]
+fn contributing_reasons_union_across_rows_not_just_the_winner() {
+    use autumn_harvest::stall_diagnosis::PendingActivityFacts;
+    // Slot A: paused queue (the highest-ranked verdict, so `blocked_on`
+    // names it). Slot B: no live poller. The `no_live_worker` condition
+    // holds and MUST still be surfaced — that is the endpoint's whole
+    // "100% of the time it holds" guarantee.
+    let base = |queue: &str| PendingActivityFacts {
+        activity_name: Some("send_email".to_string()),
+        queue: queue.to_string(),
+        task_state: "PENDING".to_string(),
+        claimant_is_live: None,
+        attempt: 1,
+        last_error: None,
+        scheduled_at: jiff::Timestamp::now() - jiff::SignedDuration::from_secs(10),
+        rate_limit_key: None,
+        concurrency_key: None,
+        queue_paused: false,
+        activity_paused: false,
+        has_live_worker: true,
+        circuit_phase: None,
+        circuit_cooldown_until: None,
+        circuit_forced_open: false,
+        rate_limit_saturated: false,
+        rate_limit_bucket_missing: false,
+        concurrency_saturated: false,
+    };
+    let mut a = base("paused-q");
+    a.queue_paused = true;
+    let mut b = base("dead-q");
+    b.has_live_worker = false;
+
+    let reasons = contributing_reasons_for(&[a, b], jiff::Timestamp::now());
+    assert!(
+        reasons.iter().any(|r| r == "queue_paused"),
+        "expected queue_paused in {reasons:?}"
+    );
+    assert!(
+        reasons.iter().any(|r| r == "no_live_worker"),
+        "a lower-ranked sibling's cause must not be hidden behind the winner: {reasons:?}"
+    );
+}
+
+#[test]
+fn contributing_reasons_skip_claim_gates_for_a_claimed_row() {
+    use autumn_harvest::stall_diagnosis::PendingActivityFacts;
+    // A row a live worker already holds is running; reporting `queue_paused`
+    // next to `health: healthy` would be self-contradictory.
+    let facts = PendingActivityFacts {
+        activity_name: Some("send_email".to_string()),
+        queue: "email".to_string(),
+        task_state: "RUNNING".to_string(),
+        claimant_is_live: None,
+        attempt: 1,
+        last_error: None,
+        scheduled_at: jiff::Timestamp::now() - jiff::SignedDuration::from_secs(10),
+        rate_limit_key: None,
+        concurrency_key: None,
+        queue_paused: true,
+        activity_paused: false,
+        has_live_worker: true,
+        circuit_phase: None,
+        circuit_cooldown_until: None,
+        circuit_forced_open: false,
+        rate_limit_saturated: false,
+        rate_limit_bucket_missing: false,
+        concurrency_saturated: false,
+    };
+    assert_eq!(
+        contributing_reasons_for(&[facts], jiff::Timestamp::now()),
+        [] as [std::string::String; 0]
+    );
+}
+
+#[test]
+fn contributing_reasons_report_an_orphaned_claimed_row() {
+    use autumn_harvest::stall_diagnosis::PendingActivityFacts;
+    // The converse: a claimed row whose fleet is gone is an orphan. Worker liveness is not a
+    // claim-time gate, so it holds for a claimed row too.
+    let facts = PendingActivityFacts {
+        activity_name: Some("send_email".to_string()),
+        queue: "email".to_string(),
+        task_state: "RUNNING".to_string(),
+        claimant_is_live: None,
+        attempt: 1,
+        last_error: None,
+        scheduled_at: jiff::Timestamp::now() - jiff::SignedDuration::from_secs(10),
+        rate_limit_key: None,
+        concurrency_key: None,
+        queue_paused: false,
+        activity_paused: false,
+        has_live_worker: false,
+        circuit_phase: None,
+        circuit_cooldown_until: None,
+        circuit_forced_open: false,
+        rate_limit_saturated: false,
+        rate_limit_bucket_missing: false,
+        concurrency_saturated: false,
+    };
+    assert_eq!(
+        contributing_reasons_for(&[facts], jiff::Timestamp::now()),
+        vec!["no_live_worker".to_string()]
+    );
+}
+
+#[test]
+fn contributing_reasons_use_claimant_liveness_for_a_held_row() {
+    use autumn_harvest::stall_diagnosis::PendingActivityFacts;
+    // A row held by its own claimant, which has begun graceful shutdown. It
+    // is `Draining`, so it claims nothing new but IS finishing this row.
+    // Queue-level claim eligibility is false, but the claimant is alive and
+    // the classifier reports `healthy_in_progress`. So `no_live_worker` must
+    // NOT appear, or the reason codes would contradict the headline verdict.
+    let facts = PendingActivityFacts {
+        activity_name: Some("send_email".to_string()),
+        queue: "email".to_string(),
+        task_state: "RUNNING".to_string(),
+        claimant_is_live: Some(true),
+        attempt: 1,
+        last_error: None,
+        scheduled_at: jiff::Timestamp::now() - jiff::SignedDuration::from_secs(10),
+        rate_limit_key: None,
+        concurrency_key: None,
+        queue_paused: false,
+        activity_paused: false,
+        // Nothing *Active* covers the queue, so a PENDING row here would
+        // genuinely be `no_live_worker`.
+        has_live_worker: false,
+        circuit_phase: None,
+        circuit_cooldown_until: None,
+        circuit_forced_open: false,
+        rate_limit_saturated: false,
+        rate_limit_bucket_missing: false,
+        concurrency_saturated: false,
+    };
+    assert!(
+        contributing_reasons_for(&[facts], jiff::Timestamp::now()).is_empty(),
+        "a held row whose own claimant is alive is progressing; \
+             reporting no_live_worker would contradict `healthy_in_progress`"
+    );
+}
+
+#[test]
+fn contributing_reasons_report_an_orphan_even_when_an_active_peer_covers_the_queue() {
+    use autumn_harvest::stall_diagnosis::PendingActivityFacts;
+    // The mirror image: the recorded claimant is gone (a poison-pill orphan) while a healthy Active
+    // peer still covers the queue. A peer cannot pick up an already-claimed row, so the classifier
+    // reports `activity_no_worker` and the reason code must be present.
+    let facts = PendingActivityFacts {
+        activity_name: Some("send_email".to_string()),
+        queue: "email".to_string(),
+        task_state: "RUNNING".to_string(),
+        claimant_is_live: Some(false),
+        attempt: 1,
+        last_error: None,
+        scheduled_at: jiff::Timestamp::now() - jiff::SignedDuration::from_secs(10),
+        rate_limit_key: None,
+        concurrency_key: None,
+        queue_paused: false,
+        activity_paused: false,
+        // An Active peer covers the queue, so claim eligibility is true.
+        has_live_worker: true,
+        circuit_phase: None,
+        circuit_cooldown_until: None,
+        circuit_forced_open: false,
+        rate_limit_saturated: false,
+        rate_limit_bucket_missing: false,
+        concurrency_saturated: false,
+    };
+    assert_eq!(
+        contributing_reasons_for(&[facts], jiff::Timestamp::now()),
+        vec!["no_live_worker".to_string()],
+        "an orphan held by a dead claimant must surface no_live_worker even \
+             when a live Active peer covers the queue"
+    );
+}
+
+#[test]
+fn contributing_reasons_omit_circuit_open_once_the_organic_cooldown_clears_by_dispatch() {
+    use autumn_harvest::stall_diagnosis::{BlockingCircuitPhase, PendingActivityFacts};
+    // The headline verdict already skips `circuit_open` for an organic trip whose cooldown clears
+    // by the row's own effective dispatch instant. The reason codes must agree, or the response
+    // contradicts its documented "currently holds" contract.
+    let now = jiff::Timestamp::now();
+    let facts = PendingActivityFacts {
+        activity_name: Some("charge_card".to_string()),
+        queue: "billing".to_string(),
+        task_state: "PENDING".to_string(),
+        claimant_is_live: None,
+        attempt: 1,
+        last_error: Some("boom".to_string()),
+        scheduled_at: now - jiff::SignedDuration::from_secs(10),
+        rate_limit_key: None,
+        concurrency_key: None,
+        queue_paused: false,
+        activity_paused: false,
+        has_live_worker: true,
+        circuit_phase: Some(BlockingCircuitPhase::Open),
+        circuit_cooldown_until: Some(now - jiff::SignedDuration::from_secs(1)),
+        circuit_forced_open: false,
+        rate_limit_saturated: false,
+        rate_limit_bucket_missing: false,
+        concurrency_saturated: false,
+    };
+    let reasons = contributing_reasons_for(&[facts], now);
+    assert!(
+        !reasons.iter().any(|r| r == "circuit_open"),
+        "an already-cleared organic cooldown must not contribute circuit_open: {reasons:?}"
+    );
+}
+
+#[test]
+fn contributing_reasons_still_report_circuit_open_before_the_organic_cooldown_clears() {
+    use autumn_harvest::stall_diagnosis::{BlockingCircuitPhase, PendingActivityFacts};
+    // The converse case: a cooldown that has not yet reached the
+    // effective dispatch instant still fast-fails dispatch, so
+    // `circuit_open` must still be reported.
+    let now = jiff::Timestamp::now();
+    let facts = PendingActivityFacts {
+        activity_name: Some("charge_card".to_string()),
+        queue: "billing".to_string(),
+        task_state: "PENDING".to_string(),
+        claimant_is_live: None,
+        attempt: 1,
+        last_error: Some("boom".to_string()),
+        scheduled_at: now - jiff::SignedDuration::from_secs(10),
+        rate_limit_key: None,
+        concurrency_key: None,
+        queue_paused: false,
+        activity_paused: false,
+        has_live_worker: true,
+        circuit_phase: Some(BlockingCircuitPhase::Open),
+        circuit_cooldown_until: Some(now + jiff::SignedDuration::from_secs(60)),
+        circuit_forced_open: false,
+        rate_limit_saturated: false,
+        rate_limit_bucket_missing: false,
+        concurrency_saturated: false,
+    };
+    let reasons = contributing_reasons_for(&[facts], now);
+    assert!(
+        reasons.iter().any(|r| r == "circuit_open"),
+        "a still-cooling-down organic trip must contribute circuit_open: {reasons:?}"
+    );
+}
+
+#[test]
+fn contributing_reasons_report_circuit_open_for_a_forced_open_breaker_regardless_of_cooldown() {
+    use autumn_harvest::stall_diagnosis::{BlockingCircuitPhase, PendingActivityFacts};
+    // A forced-open breaker never admits a probe on a timer; only
+    // `force-close` clears it. A stray `cooldown_until` must not exempt
+    // it the way an organic trip's does.
+    let now = jiff::Timestamp::now();
+    let facts = PendingActivityFacts {
+        activity_name: Some("charge_card".to_string()),
+        queue: "billing".to_string(),
+        task_state: "PENDING".to_string(),
+        claimant_is_live: None,
+        attempt: 1,
+        last_error: Some("boom".to_string()),
+        scheduled_at: now - jiff::SignedDuration::from_secs(10),
+        rate_limit_key: None,
+        concurrency_key: None,
+        queue_paused: false,
+        activity_paused: false,
+        has_live_worker: true,
+        circuit_phase: Some(BlockingCircuitPhase::Open),
+        circuit_cooldown_until: Some(now - jiff::SignedDuration::from_secs(1)),
+        circuit_forced_open: true,
+        rate_limit_saturated: false,
+        rate_limit_bucket_missing: false,
+        concurrency_saturated: false,
+    };
+    let reasons = contributing_reasons_for(&[facts], now);
+    assert!(
+        reasons.iter().any(|r| r == "circuit_open"),
+        "a forced-open breaker must still contribute circuit_open: {reasons:?}"
+    );
+}
+
+/// The circuit registry is **in-process** (`circuit_breaker.rs`), and each
+/// worker process builds its own (`HandlerRegistry::new`). So a local
+/// snapshot describes only the local worker's breaker. It answers for a task
+/// ONLY when the local worker is the sole worker that could claim it.
+/// Otherwise a peer replica with a closed breaker can still dispatch it. A
+/// fleet-wide stall report would then be a false positive on the flagship
+/// verdict.
+#[test]
+fn local_circuit_snapshot_is_authoritative_only_for_a_sole_local_eligible_worker() {
+    // The local worker is the sole eligible worker, so its breaker is the one dispatch consults.
+    assert!(local_circuit_snapshot_is_authoritative(
+        &["w-local"],
+        Some("w-local")
+    ));
+
+    // A peer is also eligible. Its breaker may be closed, so the local snapshot cannot support a
+    // fleet-wide verdict.
+    assert!(!local_circuit_snapshot_is_authoritative(
+        &["w-local", "w-peer"],
+        Some("w-local")
+    ));
+
+    // The sole eligible worker is a different worker, so the local breaker does not apply to this
+    // task.
+    assert!(!local_circuit_snapshot_is_authoritative(
+        &["w-peer"],
+        Some("w-local")
+    ));
+
+    // No worker runs in this process (an API-only replica). Nothing drives the local registry, so
+    // it describes no dispatcher.
+    assert!(!local_circuit_snapshot_is_authoritative(&["w-peer"], None));
+
+    // No eligible worker at all -- `activity_no_worker` outranks the
+    // breaker anyway, but the predicate must not claim authority.
+    assert!(!local_circuit_snapshot_is_authoritative(
+        &[],
+        Some("w-local")
+    ));
 }

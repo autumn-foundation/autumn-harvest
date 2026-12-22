@@ -63,7 +63,6 @@ pub mod dag_retry;
 #[cfg(feature = "dev-runtime")]
 pub mod dev;
 /// The backend-neutral half of the diagnose route.
-#[cfg_attr(not(test), allow(dead_code))]
 mod diagnose_core;
 /// Durable routes: an Autumn route that runs as a keyed Harvest workflow.
 pub mod durable_route;
