@@ -894,3 +894,227 @@ async fn an_expired_hold_on_a_child_does_not_skip_it() {
     assert!(outcome.skipped_children.is_empty(), "{outcome:?}");
     assert!(!pii_in(&path, "harvest_events", child));
 }
+
+// ── Completion callback rows ─────────────────────────────────────────────────
+
+/// The frozen envelope of a callback of `exec`, with PII in its result.
+fn envelope(exec: ExecutionId) -> Value {
+    json!({
+        "execution_id": exec.to_string(),
+        "state": "COMPLETED",
+        "result": { "email": PII },
+    })
+}
+
+/// Insert one delivery row of `exec` in `state`, with the envelope of
+/// [`envelope`]. It has made 2 attempts, and its next one is due far in the
+/// future. Returns its id.
+fn insert_delivery(path: &std::path::Path, exec: ExecutionId, state: &str) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute(
+            "INSERT INTO harvest_completion_deliveries \
+               (id, exec_id, callback_index, workflow_name, workflow_id, target_url, \
+                event_filter, terminal_state, payload, state, attempt, max_attempts, \
+                retry_policy, next_attempt_at, created_at_us, updated_at_us) \
+             VALUES (?1, ?2, 0, 'pii_wf', 'pii', 'https://receiver.example.com/hook', \
+                     '{\"type\":\"AnyTerminal\"}', 'COMPLETED', ?3, ?4, 2, 5, '{}', \
+                     ?5, ?6, ?6)",
+            rusqlite::params![
+                id,
+                exec.to_string(),
+                envelope(exec).to_string(),
+                state,
+                DUE,
+                Timestamp::now().as_microsecond(),
+            ],
+        )
+        .unwrap();
+    id
+}
+
+/// The due time of each delivery of [`insert_delivery`], in epoch
+/// milliseconds.
+const DUE: i64 = 4_102_444_800_000;
+
+/// Insert the `CALLBACK` dead letter of `delivery`, with the envelope of
+/// [`envelope`] as its input.
+fn insert_callback_dead_letter(path: &std::path::Path, exec: ExecutionId, delivery: &str) {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute(
+            "INSERT INTO harvest_dead_letters \
+               (id, original_task_id, queue_name, task_type, exec_id, input_json, error, \
+                attempts, failed_at) \
+             VALUES (?1, ?2, 'completion-callback', 'CALLBACK', ?3, ?4, \
+                     'delivery exhausted 10 attempts', 10, ?5)",
+            rusqlite::params![
+                uuid::Uuid::new_v4().to_string(),
+                delivery,
+                exec.to_string(),
+                envelope(exec).to_string(),
+                Timestamp::now().as_microsecond(),
+            ],
+        )
+        .unwrap();
+}
+
+/// The stored JSON of `column` in the rows of `exec` in `table`.
+fn stored(path: &std::path::Path, table: &str, column: &str, exec: ExecutionId) -> Vec<Value> {
+    let raw = rusqlite::Connection::open(path).unwrap();
+    let mut stmt = raw
+        .prepare(&format!("SELECT {column} FROM {table} WHERE exec_id = ?1"))
+        .unwrap();
+    stmt.query_map([exec.to_string()], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(|text| serde_json::from_str(&text.unwrap()).unwrap())
+        .collect()
+}
+
+/// The state, the attempt and the due time of the delivery `id`.
+fn schedule(path: &std::path::Path, id: &str) -> (String, i64, i64) {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT state, attempt, next_attempt_at FROM harvest_completion_deliveries \
+             WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+}
+
+/// Purge each run two hours on, under a one-hour age. With `summary`, each
+/// purged run keeps a summary.
+fn purge(rt: &mut SqliteRuntime, summary: bool) -> u64 {
+    let mut policy =
+        autumn_harvest_sqlite::PurgePolicy::new().max_age(std::time::Duration::from_secs(3600));
+    if summary {
+        policy = policy.summary(autumn_harvest::retention::SummaryPolicy::for_days(30));
+    }
+    rt.purge_with_as_of(Timestamp::now() + SignedDuration::from_hours(2), &policy)
+        .unwrap()
+        .removed
+}
+
+/// Mirrors `erase_execution_exists_still_scrubs_callback_pii` and
+/// `erase_tombstones_pii_in_a_pending_completion_delivery_without_touching_its_schedule`.
+///
+/// The erasure tombstones the payload of a pending delivery and the input of
+/// a `CALLBACK` dead letter. The state, the attempt and the due time of the
+/// delivery stay, so it still posts, with the tombstone.
+#[tokio::test]
+async fn erase_execution_exists_still_scrubs_callback_pii() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("callback.db");
+    let mut rt = runtime(&path);
+    let exec = completed_pii_run(&mut rt).await;
+    let delivery = insert_delivery(&path, exec, "PENDING");
+    insert_callback_dead_letter(&path, exec, &delivery);
+    let before = schedule(&path, &delivery);
+    assert!(pii_in(&path, "harvest_completion_deliveries", exec));
+
+    let outcome = rt.erase_workflow_payloads(exec, "DSR-002").unwrap();
+
+    assert!(outcome.execution_row_scrubbed, "{outcome:?}");
+    assert_eq!(outcome.completion_deliveries_scrubbed, 1, "{outcome:?}");
+    assert_eq!(outcome.dead_letters_scrubbed, 1, "{outcome:?}");
+    let tombstone = [json!({ "_harvest_erased": true })];
+    assert_eq!(
+        stored(&path, "harvest_completion_deliveries", "payload", exec),
+        tombstone
+    );
+    assert_eq!(
+        stored(&path, "harvest_dead_letters", "input_json", exec),
+        tombstone
+    );
+    assert!(!pii_in(&path, "harvest_completion_deliveries", exec));
+    assert!(!pii_in(&path, "harvest_dead_letters", exec));
+    assert_eq!(
+        schedule(&path, &delivery),
+        before,
+        "the erasure leaves the schedule of the delivery alone"
+    );
+
+    // A repeat counts the rows again, as the Postgres update does.
+    let again = rt.erase_workflow_payloads(exec, "DSR-002").unwrap();
+    assert_eq!(again.completion_deliveries_scrubbed, 1, "{again:?}");
+}
+
+/// Mirrors `erase_tombstones_pii_in_a_callback_dead_letter_row`. The scrub
+/// reaches the `CALLBACK` dead letter of the run only. An activity dead
+/// letter of another run keeps its input.
+#[tokio::test]
+async fn erase_tombstones_pii_in_a_callback_dead_letter_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("callback.db");
+    let mut rt = runtime(&path);
+    let exec = completed_pii_run(&mut rt).await;
+    let other = completed_pii_run(&mut rt).await;
+    let delivery = insert_delivery(&path, exec, "FAILED");
+    insert_callback_dead_letter(&path, exec, &delivery);
+    insert_activity_dead_letter(&path, other);
+
+    let outcome = rt.erase_workflow_payloads(exec, "DSR-003").unwrap();
+
+    assert_eq!(outcome.dead_letters_scrubbed, 1, "{outcome:?}");
+    assert_eq!(
+        stored(&path, "harvest_dead_letters", "input_json", exec),
+        [json!({ "_harvest_erased": true })]
+    );
+    assert_eq!(
+        stored(&path, "harvest_dead_letters", "input_json", other),
+        [input()],
+        "the dead letter of another run keeps its input"
+    );
+}
+
+/// Mirrors `erase_summary_only_scrubs_lingering_completion_callback_pii`.
+///
+/// A purge keeps a `FAILED` delivery and its `CALLBACK` dead letter, and a
+/// summary of the run. An erasure of the summarized run scrubs all three.
+#[tokio::test]
+async fn erase_summary_only_scrubs_lingering_completion_callback_pii() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("callback.db");
+    let mut rt = runtime(&path);
+    let exec = completed_pii_run(&mut rt).await;
+    let delivery = insert_delivery(&path, exec, "FAILED");
+    insert_callback_dead_letter(&path, exec, &delivery);
+    assert_eq!(purge(&mut rt, true), 1);
+    assert!(pii_in(&path, "harvest_completion_deliveries", exec));
+    assert!(pii_in(&path, "harvest_dead_letters", exec));
+
+    let outcome = rt.erase_workflow_payloads(exec, "DSR-004").unwrap();
+
+    assert!(!outcome.execution_row_scrubbed, "the run row is gone");
+    assert!(outcome.summary_scrubbed, "{outcome:?}");
+    assert_eq!(outcome.completion_deliveries_scrubbed, 1, "{outcome:?}");
+    assert_eq!(outcome.dead_letters_scrubbed, 1, "{outcome:?}");
+    assert!(!pii_in(&path, "harvest_completion_deliveries", exec));
+    assert!(!pii_in(&path, "harvest_dead_letters", exec));
+    assert_eq!(schedule(&path, &delivery).0, "FAILED");
+}
+
+/// A purge with no summary keeps the callback rows of the run too. The
+/// summary-only path of Postgres counts them, so the erasure scrubs them
+/// and answers with an outcome, not with not found.
+#[tokio::test]
+async fn erase_of_a_purged_run_scrubs_its_lingering_callback_pii() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("callback.db");
+    let mut rt = runtime(&path);
+    let exec = completed_pii_run(&mut rt).await;
+    let delivery = insert_delivery(&path, exec, "FAILED");
+    insert_callback_dead_letter(&path, exec, &delivery);
+    assert_eq!(purge(&mut rt, false), 1);
+
+    let outcome = rt.erase_workflow_payloads(exec, "DSR-005").unwrap();
+
+    assert!(!outcome.summary_scrubbed, "{outcome:?}");
+    assert_eq!(outcome.completion_deliveries_scrubbed, 1, "{outcome:?}");
+    assert_eq!(outcome.dead_letters_scrubbed, 1, "{outcome:?}");
+    assert!(!pii_in(&path, "harvest_completion_deliveries", exec));
+    assert!(!pii_in(&path, "harvest_dead_letters", exec));
+}

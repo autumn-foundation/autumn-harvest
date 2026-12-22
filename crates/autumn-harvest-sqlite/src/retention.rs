@@ -289,6 +289,9 @@ pub struct PurgeReport {
     /// `true` when an archive failed or timed out. The pass stops at that
     /// run and keeps it.
     pub archive_failed: bool,
+    /// The `DELIVERED` completion deliveries whose run was gone. A dry run
+    /// reclaims none.
+    pub reclaimed_deliveries: u64,
 }
 
 /// The scope of one pass, in the order of [`purge_with`].

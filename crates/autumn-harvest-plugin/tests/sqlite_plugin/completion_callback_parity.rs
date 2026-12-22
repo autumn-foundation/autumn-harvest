@@ -653,3 +653,281 @@ async fn the_driver_keeps_driving_while_a_target_hangs() {
         Some("INFLIGHT")
     );
 }
+
+// ── Retention and erasure of the callback rows ──────────────────────────────
+
+/// The app of `config`, with the retention `retention`.
+fn app_with_retention(
+    dir: &std::path::Path,
+    config: CompletionCallbackBuilderConfig,
+    retention: autumn_harvest::RetentionConfig,
+) -> TestClient {
+    TestApp::new()
+        .config(super::config(dir))
+        .profile("dev")
+        .plugin(plugin(config).retention(retention))
+        .build()
+}
+
+/// A retention of `max_age_secs`, with no tick of its own in the test.
+fn retention(max_age_secs: u64) -> autumn_harvest::RetentionConfig {
+    autumn_harvest::RetentionConfig {
+        max_age_secs: Some(max_age_secs),
+        tick_interval_secs: 3600,
+        ..autumn_harvest::RetentionConfig::default()
+    }
+}
+
+/// Ask for a retention pass, and wait for the end of a pass that started
+/// after `since`. Returns the status of that pass.
+async fn run_pass_after(client: &TestClient, since: jiff::Timestamp) -> Value {
+    let queued = post(client, "/admin/retention/run-now", &json!({})).await;
+    assert_eq!(queued.status, 200, "{queued:?}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = get(client, "/admin/retention").await;
+        let ran_at = status.body["per_shard"][0]["ran_at"]
+            .as_str()
+            .and_then(|at| at.parse::<jiff::Timestamp>().ok());
+        if ran_at.is_some_and(|at| at > since) {
+            return status.body;
+        }
+        assert!(Instant::now() < deadline, "no pass ran: {status:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Insert one delivery row of `exec` in `state`, with `payload`. It has made
+/// 2 attempts, and its next attempt is due far in the future, so the pump
+/// never claims it. Returns its id.
+fn seed_delivery(dir: &std::path::Path, exec: &str, state: &str, payload: &Value) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    raw(dir)
+        .execute(
+            "INSERT INTO harvest_completion_deliveries \
+               (id, exec_id, callback_index, workflow_name, workflow_id, target_url, \
+                event_filter, terminal_state, payload, state, attempt, max_attempts, \
+                retry_policy, next_attempt_at, created_at_us, updated_at_us) \
+             VALUES (?1, ?2, 0, 'cbp_wf', 'cbp', 'https://hook.example/hook', \
+                     '{\"type\":\"AnyTerminal\"}', 'COMPLETED', ?3, ?4, 2, 5, '{}', \
+                     4102444800000, 0, 0)",
+            rusqlite::params![id, exec, payload.to_string(), state],
+        )
+        .unwrap();
+    id
+}
+
+/// Insert a dead letter of `exec` with `task_type` and `input`. Returns its
+/// id.
+fn seed_dead_letter(dir: &std::path::Path, exec: &str, task_type: &str, input: &Value) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    raw(dir)
+        .execute(
+            "INSERT INTO harvest_dead_letters \
+               (id, original_task_id, queue_name, task_type, exec_id, input_json, error, \
+                attempts, failed_at) \
+             VALUES (?1, ?2, 'completion-callback', ?3, ?4, ?5, 'exhausted', 10, 0)",
+            rusqlite::params![
+                id,
+                uuid::Uuid::new_v4().to_string(),
+                task_type,
+                exec,
+                input.to_string()
+            ],
+        )
+        .unwrap();
+    id
+}
+
+/// The count of rows of `table` with the id `id`.
+fn rows_with_id(dir: &std::path::Path, table: &str, id: &str) -> i64 {
+    raw(dir)
+        .query_row(
+            &format!("SELECT COUNT(*) FROM {table} WHERE id = ?1"),
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// The stored JSON of `column` of the row `id` of `table`.
+fn stored(dir: &std::path::Path, table: &str, column: &str, id: &str) -> Value {
+    let text: String = raw(dir)
+        .query_row(
+            &format!("SELECT {column} FROM {table} WHERE id = ?1"),
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+/// Mirrors `retention_preserves_a_failed_callback_delivery_and_its_dead_letter`.
+///
+/// A pass removes the run. Its `FAILED` delivery and its `CALLBACK` dead
+/// letter stay, and `GET /dead-letters` still lists the dead letter.
+#[tokio::test(flavor = "multi_thread")]
+async fn retention_preserves_a_failed_callback_delivery_and_its_dead_letter() {
+    let dir = tempfile::tempdir().unwrap();
+    let received = Received::default();
+    let target = local_target(400, received).await;
+    let client = app_with_retention(dir.path(), loopback(b"pump-secret"), retention(1));
+    let exec = completed(
+        &client,
+        &json!({
+            "input": {},
+            "completion_callbacks": [{ "url": target, "filter": { "type": "AnyTerminal" } }]
+        }),
+    )
+    .await;
+    wait_delivery(dir.path(), &exec, "FAILED").await;
+    assert_replays(&client, &exec).await;
+    // The age counts on the real clock, from the close of the run.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    let status = run_pass_after(&client, jiff::Timestamp::now()).await;
+
+    assert_eq!(status["per_shard"][0]["deleted_count"], 1, "{status}");
+    assert_eq!(
+        get(&client, &format!("/workflows/{exec}")).await.status,
+        404
+    );
+    assert_eq!(
+        delivery_state(dir.path(), &exec).as_deref(),
+        Some("FAILED"),
+        "a FAILED delivery survives the retention of its run"
+    );
+    let listed = get(&client, "/dead-letters").await;
+    assert_eq!(listed.status, 200, "{listed:?}");
+    let callbacks = listed.body["items"]
+        .as_array()
+        .or_else(|| listed.body.as_array())
+        .expect("a list of dead letters")
+        .iter()
+        .filter(|row| row["task_type"] == "CALLBACK")
+        .count();
+    assert_eq!(callbacks, 1, "its CALLBACK dead letter stays listed");
+}
+
+/// Mirrors `retention_reclaims_an_orphaned_delivered_completion_delivery`.
+///
+/// A pass deletes a `DELIVERED` row whose run is gone. A `FAILED` orphan
+/// stays for a redrive, and the `DELIVERED` row of a kept run stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn retention_reclaims_an_orphaned_delivered_completion_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app_with_retention(dir.path(), callbacks(), retention(7 * 24 * 60 * 60));
+    let kept = completed(&client, &json!({ "input": {} })).await;
+    let orphan_delivered = seed_delivery(
+        dir.path(),
+        &uuid::Uuid::new_v4().to_string(),
+        "DELIVERED",
+        &json!({}),
+    );
+    let orphan_failed = seed_delivery(
+        dir.path(),
+        &uuid::Uuid::new_v4().to_string(),
+        "FAILED",
+        &json!({}),
+    );
+    let kept_delivered = seed_delivery(dir.path(), &kept, "DELIVERED", &json!({}));
+
+    run_pass_after(&client, jiff::Timestamp::now()).await;
+
+    let table = "harvest_completion_deliveries";
+    assert_eq!(rows_with_id(dir.path(), table, &orphan_delivered), 0);
+    assert_eq!(rows_with_id(dir.path(), table, &orphan_failed), 1);
+    assert_eq!(rows_with_id(dir.path(), table, &kept_delivered), 1);
+    assert_replays(&client, &kept).await;
+}
+
+/// Mirrors `erase_tombstones_pii_in_a_pending_completion_delivery_without_touching_its_schedule`.
+#[tokio::test(flavor = "multi_thread")]
+async fn erase_tombstones_pii_in_a_pending_completion_delivery_without_touching_its_schedule() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let pii = "bob@example.com";
+    let exec = completed(&client, &json!({ "input": { "email": pii } })).await;
+    assert_replays(&client, &exec).await;
+    let delivery = seed_delivery(
+        dir.path(),
+        &exec,
+        "PENDING",
+        &json!({ "state": "COMPLETED", "result": { "email": pii } }),
+    );
+    let schedule = |dir: &std::path::Path| -> (String, i64, i64) {
+        raw(dir)
+            .query_row(
+                "SELECT state, attempt, next_attempt_at FROM harvest_completion_deliveries \
+                 WHERE id = ?1",
+                [&delivery],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+    };
+    let before = schedule(dir.path());
+
+    let erased = post(
+        &client,
+        &format!("/workflows/{exec}/erase-payloads"),
+        &json!({ "reason": "GDPR Art. 17 DSR-002" }),
+    )
+    .await;
+
+    assert_eq!(erased.status, 200, "{erased:?}");
+    assert_eq!(
+        erased.body["completion_deliveries_scrubbed"], 1,
+        "{erased:?}"
+    );
+    let payload = stored(
+        dir.path(),
+        "harvest_completion_deliveries",
+        "payload",
+        &delivery,
+    );
+    assert!(!payload.to_string().contains(pii), "{payload}");
+    assert_eq!(
+        schedule(dir.path()),
+        before,
+        "the erasure leaves the schedule alone"
+    );
+}
+
+/// Mirrors `erase_tombstones_pii_in_a_callback_dead_letter_row`. The
+/// activity dead letter of another run keeps its input.
+#[tokio::test(flavor = "multi_thread")]
+async fn erase_tombstones_pii_in_a_callback_dead_letter_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let pii = "carol@example.com";
+    let exec = completed(&client, &json!({ "input": { "email": pii } })).await;
+    let other = completed(&client, &json!({ "input": { "n": 2 } })).await;
+    let envelope = json!({ "state": "COMPLETED", "result": { "email": pii } });
+    seed_delivery(dir.path(), &exec, "FAILED", &envelope);
+    let letter = seed_dead_letter(dir.path(), &exec, "CALLBACK", &envelope);
+    let unrelated = json!({ "email": "unrelated@example.com" });
+    let other_letter = seed_dead_letter(dir.path(), &other, "ACTIVITY", &unrelated);
+
+    let erased = post(
+        &client,
+        &format!("/workflows/{exec}/erase-payloads"),
+        &json!({ "reason": "GDPR Art. 17 DSR-003" }),
+    )
+    .await;
+
+    assert_eq!(erased.status, 200, "{erased:?}");
+    assert_eq!(erased.body["dead_letters_scrubbed"], 1, "{erased:?}");
+    assert_eq!(
+        stored(dir.path(), "harvest_dead_letters", "input_json", &letter),
+        json!({ "_harvest_erased": true })
+    );
+    assert_eq!(
+        stored(
+            dir.path(),
+            "harvest_dead_letters",
+            "input_json",
+            &other_letter
+        ),
+        unrelated
+    );
+}

@@ -1300,3 +1300,157 @@ async fn an_undecodable_column_cell_blocks_completion_but_not_its_neighbours() {
         "an undecodable cell keeps the pass open"
     );
 }
+
+// ── The completion columns ───────────────────────────────────────────────────
+
+/// The value that each completion column of these tests holds.
+fn completion_value() -> Value {
+    json!({ "result": { "email": "erin@example.com" } })
+}
+
+/// Seed the completion columns of `exec` under `key_id`: one delivery
+/// payload, the input of its `CALLBACK` dead letter, and the input of one
+/// deferred trigger start of the run. Each row stays out of a pump and a
+/// relay.
+fn seed_completion_columns(
+    path: &std::path::Path,
+    codecs: &PayloadCodecs,
+    key_id: &str,
+    exec: ExecutionId,
+) {
+    let encoded = encode_under(codecs, key_id, &completion_value()).to_string();
+    let raw = Connection::open(path).unwrap();
+    let delivery = uuid::Uuid::new_v4().to_string();
+    raw.execute(
+        "INSERT INTO harvest_completion_deliveries \
+           (id, exec_id, callback_index, workflow_name, workflow_id, target_url, \
+            event_filter, terminal_state, payload, state, attempt, max_attempts, \
+            retry_policy, next_attempt_at, created_at_us, updated_at_us) \
+         VALUES (?1, ?2, 0, 'echo_wf', 'e', 'https://receiver.example.com/hook', \
+                 '{\"type\":\"AnyTerminal\"}', 'COMPLETED', ?3, 'FAILED', 5, 5, '{}', \
+                 0, 0, 0)",
+        params![delivery, exec.to_string(), encoded],
+    )
+    .unwrap();
+    raw.execute(
+        "INSERT INTO harvest_dead_letters \
+           (id, original_task_id, queue_name, task_type, exec_id, input_json, error, \
+            attempts, failed_at) \
+         VALUES (?1, ?2, 'completion-callback', 'CALLBACK', ?3, ?4, 'exhausted', 5, 0)",
+        params![
+            uuid::Uuid::new_v4().to_string(),
+            delivery,
+            exec.to_string(),
+            encoded
+        ],
+    )
+    .unwrap();
+    raw.execute(
+        "INSERT INTO harvest_completion_trigger_outbox \
+           (id, source_exec_id, trigger_id, target_shard, target_workflow_name, \
+            target_workflow_id, target_input, priority, max_workflow_input_bytes, \
+            created_at_us, next_attempt_at) \
+         VALUES (?1, ?2, 'trigger', 0, 'echo_wf', 'target', ?3, '\"Normal\"', 1024, 0, ?4)",
+        params![
+            uuid::Uuid::new_v4().to_string(),
+            exec.to_string(),
+            encoded,
+            i64::MAX / 2
+        ],
+    )
+    .unwrap();
+}
+
+/// The stored cell of each completion column of `exec`: the delivery
+/// payload, the dead letter input and the outbox input.
+fn completion_cells(path: &std::path::Path, exec: ExecutionId) -> Vec<Value> {
+    let raw = Connection::open(path).unwrap();
+    [
+        "SELECT payload FROM harvest_completion_deliveries WHERE exec_id = ?1",
+        "SELECT input_json FROM harvest_dead_letters WHERE exec_id = ?1",
+        "SELECT target_input FROM harvest_completion_trigger_outbox WHERE source_exec_id = ?1",
+    ]
+    .into_iter()
+    .map(|sql| {
+        let text: String = raw
+            .query_row(sql, [exec.to_string()], |r| r.get(0))
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        serde_json::from_str(&text).unwrap()
+    })
+    .collect()
+}
+
+/// Each completion column is a codec column, as on Postgres. The census
+/// counts each cell. The sweep moves each cell onto the active key, and the
+/// plaintext stays.
+#[tokio::test]
+async fn the_sweep_re_encrypts_the_completion_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rotation.db");
+    let codecs = two_key_registry();
+    let mut rt = runtime(&path, &codecs);
+    let exec = completed_echo(&mut rt, json!({ "n": 1 })).await;
+    seed_completion_columns(&path, &codecs, "k1", exec);
+    let events = events_under(&path, "k1");
+    assert_eq!(
+        rt.codec_rotation_progress()
+            .unwrap()
+            .rows_by_key_id
+            .get("k1"),
+        Some(&(events + 3)),
+        "the census counts each completion cell"
+    );
+    codecs.set_active_key("k2").unwrap();
+
+    while rt.sweep_codec_reencryption_once(100).unwrap() > 0 {}
+
+    for cell in completion_cells(&path, exec) {
+        assert_eq!(cell[CODEC_ENVELOPE_KID_KEY], "k2", "{cell}");
+        assert_eq!(codecs.decode_payload(&cell).unwrap(), completion_value());
+    }
+    let progress = rt.codec_rotation_progress().unwrap();
+    assert_eq!(progress.rows_remaining(), 0, "{progress:?}");
+    assert!(progress.cursor.unwrap().completed_at.is_some());
+    assert_replays(&rt, exec).await;
+}
+
+/// Mirrors `the_column_sweep_loses_to_an_erasure` for the completion
+/// columns. The erasure tombstones the delivery payload and the dead letter
+/// input, and deletes the waiting start. The sweep writes no ciphertext
+/// over a tombstone.
+#[tokio::test]
+async fn the_completion_column_sweep_loses_to_an_erasure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rotation.db");
+    let codecs = two_key_registry();
+    let mut rt = runtime(&path, &codecs);
+    let exec = completed_echo(&mut rt, json!({ "n": 1 })).await;
+    seed_completion_columns(&path, &codecs, "k1", exec);
+    rt.erase_workflow_payloads(exec, "DSR-6").unwrap();
+    codecs.set_active_key("k2").unwrap();
+
+    while rt.sweep_codec_reencryption_once(100).unwrap() > 0 {}
+
+    let raw = Connection::open(&path).unwrap();
+    for sql in [
+        "SELECT payload FROM harvest_completion_deliveries WHERE exec_id = ?1",
+        "SELECT input_json FROM harvest_dead_letters WHERE exec_id = ?1",
+    ] {
+        let text: String = raw
+            .query_row(sql, [exec.to_string()], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap(),
+            erasure_tombstone(),
+            "{sql}"
+        );
+    }
+    let waiting: i64 = raw
+        .query_row(
+            "SELECT count(*) FROM harvest_completion_trigger_outbox WHERE source_exec_id = ?1",
+            [exec.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(waiting, 0, "the erasure deleted the waiting start");
+}

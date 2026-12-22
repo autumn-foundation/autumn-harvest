@@ -643,3 +643,59 @@ async fn a_file_tenant_stamps_each_run_with_no_tenant() {
     assert_eq!(tenant_of(own).as_deref(), Some("bee"));
     assert_eq!(tenant_of(plain).as_deref(), Some("acme"));
 }
+
+// ── Completion deliveries ────────────────────────────────────────────────────
+
+/// Insert the delivery row `index` in `state` for the run `exec`, which may
+/// not exist. Returns the row id.
+fn insert_delivery(path: &std::path::Path, exec: &str, index: i64, state: &str) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute(
+            "INSERT INTO harvest_completion_deliveries \
+               (id, exec_id, callback_index, workflow_name, workflow_id, target_url, \
+                event_filter, terminal_state, payload, state, attempt, max_attempts, \
+                retry_policy, next_attempt_at, created_at_us, updated_at_us) \
+             VALUES (?1, ?2, ?3, 'archive_wf', 'a', 'https://receiver.example.com/hook', \
+                     '{\"type\":\"AnyTerminal\"}', 'COMPLETED', '{}', ?4, 1, 5, '{}', \
+                     0, 0, 0)",
+            rusqlite::params![id, exec, index, state],
+        )
+        .unwrap();
+    id
+}
+
+/// The ids of the delivery rows of the file, in order.
+fn delivery_ids(path: &std::path::Path) -> Vec<String> {
+    let raw = rusqlite::Connection::open(path).unwrap();
+    let mut stmt = raw
+        .prepare("SELECT id FROM harvest_completion_deliveries ORDER BY id")
+        .unwrap();
+    stmt.query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// A pass with an archiver keeps the callback rules of a pass with none. A
+/// `DELIVERED` row goes with its run, and a `FAILED` row stays. The pass
+/// also reclaims an orphaned `DELIVERED` row, as each Postgres tick does.
+#[tokio::test]
+async fn an_archive_pass_keeps_the_completion_delivery_rules() {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path);
+    let exec = finish(&mut rt, "archive_wf", json!({ "n": 1 })).await;
+    let run = exec.to_string();
+    insert_delivery(&path, &run, 0, "DELIVERED");
+    let failed = insert_delivery(&path, &run, 1, "FAILED");
+    insert_delivery(&path, &uuid::Uuid::new_v4().to_string(), 0, "DELIVERED");
+    let archiver = TestArchiver::default();
+
+    let report = pass(&mut rt, &archiver).await;
+
+    assert_eq!(report.removed, 1, "{report:?}");
+    assert_eq!(report.reclaimed_deliveries, 1, "{report:?}");
+    assert_eq!(delivery_ids(&path), vec![failed]);
+    assert_doc_replays(&archiver.docs()[0]).await;
+}
