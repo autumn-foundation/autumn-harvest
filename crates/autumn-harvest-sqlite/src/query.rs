@@ -46,6 +46,8 @@ pub struct ReplayInput {
     /// The drive's timeout and deadline, so `ctx.deadline()` matches (issue
     /// #2029).
     deadline: (Option<jiff::SignedDuration>, Option<jiff::Timestamp>),
+    /// The ambient context headers of the run. `None` = the run has none.
+    context_headers: Option<HashMap<String, String>>,
 }
 
 impl ReplayInput {
@@ -128,6 +130,7 @@ impl ReplayInput {
             // A child sees its parent here, as on a drive (issue #2026).
             parent: store::parent_link(conn, exec)?.map(|(parent, _)| parent),
             deadline: store::run_config(conn, exec)?.context_deadline(),
+            context_headers: None,
         })
     }
 
@@ -165,6 +168,13 @@ impl ReplayInput {
     #[must_use]
     pub const fn parent(&self) -> Option<ExecutionId> {
         self.parent
+    }
+
+    /// The ambient context headers of the run, as the drive gives them to
+    /// the workflow context. `None` = the run has none.
+    #[must_use]
+    pub const fn context_headers(&self) -> Option<&HashMap<String, String>> {
+        self.context_headers.as_ref()
     }
 
     /// The declared execution timeout and the deadline of the run.

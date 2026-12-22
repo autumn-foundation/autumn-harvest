@@ -340,6 +340,7 @@ impl SqliteRuntime {
             search_attributes,
             tenant,
             completion_callbacks,
+            context_headers: _,
         } = options;
         let fields = RunFields {
             memo: memo.as_ref(),

@@ -27,6 +27,7 @@ mod codec_rotation;
 mod completion_callback;
 mod completion_trigger;
 mod composition;
+mod context_headers;
 mod continue_as_new;
 mod cost_hold;
 mod cross_backend;
