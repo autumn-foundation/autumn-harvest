@@ -9,6 +9,9 @@
 //! `run_defaults_start_paths_tests.rs` and `fork_tests.rs` of the core
 //! crate. One file holds every run, so the cross-shard tests have no twin.
 //! Each history here replays on the core `WorkflowReplayer`.
+//!
+//! [`admission`] holds the twins of the admission gate and the supersede
+//! counters. [`outbox`] holds the twins of the quota outbox and its relay.
 
 // The `#[workflow]` macro references its input param through expansion.
 #![allow(clippy::used_underscore_binding)]
@@ -28,7 +31,7 @@ use autumn_harvest::prelude::*;
 use autumn_harvest::reset_plan::{ResetSignalReapplyPolicy, WorkflowResetRequest};
 use autumn_harvest::run_default_rules::RunDefaultChange;
 use autumn_harvest::run_defaults::RunDefaultPatch;
-use autumn_harvest::telemetry::MetricsRecorder;
+use autumn_harvest::telemetry::{MetricsRecorder, WorkflowStatus};
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest::{ParentClosePolicy, WorkflowIdReusePolicy, WorkflowInfo};
 use autumn_harvest_sqlite::{
@@ -125,6 +128,13 @@ async fn ct_latest(ctx: &WorkflowContext, input: Value) -> Result<Value, String>
     Ok(input)
 }
 
+/// One active run for each tenant. It waits for `go`.
+#[workflow(quota(key = "input.tenant", max_active_executions = 1))]
+async fn ct_quota_target(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    Ok(input)
+}
+
 const fn no_jitter(max_attempts: u32) -> RetryPolicy {
     RetryPolicy {
         max_attempts,
@@ -156,16 +166,22 @@ fn infos() -> Vec<WorkflowInfo> {
         ct_slow_info(),
         ct_parent_info(),
         ct_latest_info(),
+        ct_quota_target_info(),
     ]
 }
 
 // ── Metrics ─────────────────────────────────────────────────────────────────
 
-/// A recorder that keeps each fire and each skip of a trigger.
+/// A recorder that keeps each fire and each skip of a trigger, each
+/// admission block and bypass, and each supersede and cancelled end.
 #[derive(Default)]
 struct Capture {
     fires: Mutex<Vec<(String, String)>>,
     skips: Mutex<Vec<(String, String)>>,
+    blocked: Mutex<Vec<(String, String)>>,
+    bypassed: Mutex<Vec<String>>,
+    superseded: Mutex<Vec<String>>,
+    cancelled: Mutex<Vec<String>>,
 }
 
 impl Capture {
@@ -175,6 +191,22 @@ impl Capture {
 
     fn take_skips(&self) -> Vec<(String, String)> {
         std::mem::take(&mut *self.skips.lock().unwrap())
+    }
+
+    fn take_blocked(&self) -> Vec<(String, String)> {
+        std::mem::take(&mut *self.blocked.lock().unwrap())
+    }
+
+    fn take_bypassed(&self) -> Vec<String> {
+        std::mem::take(&mut *self.bypassed.lock().unwrap())
+    }
+
+    fn take_superseded(&self) -> Vec<String> {
+        std::mem::take(&mut *self.superseded.lock().unwrap())
+    }
+
+    fn take_cancelled(&self) -> Vec<String> {
+        std::mem::take(&mut *self.cancelled.lock().unwrap())
     }
 }
 
@@ -191,6 +223,30 @@ impl MetricsRecorder for Capture {
             .lock()
             .unwrap()
             .push((trigger_id.to_string(), reason.to_string()));
+    }
+
+    fn record_admission_blocked(&self, scope_kind: &str, reason_hash: &str) {
+        self.blocked
+            .lock()
+            .unwrap()
+            .push((scope_kind.to_string(), reason_hash.to_string()));
+    }
+
+    fn record_admission_bypassed(&self, producer: &str) {
+        self.bypassed.lock().unwrap().push(producer.to_string());
+    }
+
+    fn record_concurrency_superseded(&self, workflow: &str) {
+        self.superseded.lock().unwrap().push(workflow.to_string());
+    }
+
+    fn record_workflow_terminal(&self, workflow_name: &str, _queue: &str, outcome: WorkflowStatus) {
+        if matches!(outcome, WorkflowStatus::Cancelled) {
+            self.cancelled
+                .lock()
+                .unwrap()
+                .push(workflow_name.to_string());
+        }
     }
 }
 
@@ -316,6 +372,28 @@ impl Fixture {
             .completion_trigger_fire(source, trigger)
             .unwrap()
             .map(|fire| (fire.outcome, fire.target_workflow_name))
+    }
+
+    /// The stored state and pending cancel reason of `exec`.
+    fn row_state(&self, exec: ExecutionId) -> (String, Option<String>) {
+        self.raw()
+            .query_row(
+                "SELECT state, cancel_reason FROM harvest_executions WHERE exec_id = ?1",
+                [exec.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    /// The number of runs of `name`.
+    fn runs_of(&self, name: &str) -> i64 {
+        self.raw()
+            .query_row(
+                "SELECT COUNT(*) FROM harvest_executions WHERE workflow_name = ?1",
+                [name],
+                |r| r.get(0),
+            )
+            .unwrap()
     }
 
     /// Start `name` with `input` and drive it until it blocks.
@@ -1448,3 +1526,6 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
     }
     out
 }
+
+mod admission;
+mod outbox;

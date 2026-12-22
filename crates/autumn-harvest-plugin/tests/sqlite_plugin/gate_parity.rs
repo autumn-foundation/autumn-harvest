@@ -106,11 +106,8 @@ async fn admin_gates_exposes_producer_contract() {
     assert_eq!(status("debounce"), "gated_at_admission");
     assert_eq!(status("event_batch"), "gated_at_admission");
     assert_eq!(status("outbox"), "exempt_by_design");
-    assert_eq!(
-        status("completion_trigger"),
-        Value::Null,
-        "this backend has no completion trigger producer"
-    );
+    assert_eq!(status("completion_trigger"), "gated");
+    assert_eq!(status("completion_trigger_outbox"), "gated_at_relay");
     assert!(
         producers
             .iter()

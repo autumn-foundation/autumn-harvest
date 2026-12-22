@@ -1,0 +1,384 @@
+//! The admission gate of a trigger start, and the supersede counters of a
+//! target start.
+//!
+//! These tests mirror the completion trigger tests of
+//! `admission_gate_authoritative_tests.rs` and
+//! `concurrency_supersede_tests.rs` of the core crate.
+//!
+//! This backend has no gate cache. Each trigger start reads the gate rows
+//! of the file in its own transaction. So a fail-closed cache has no twin
+//! here. The twins check the two rules of those tests instead: a gate that
+//! is not active never blocks, and a known active gate always blocks.
+
+use autumn_harvest::admission_gate::GateScope;
+
+use super::*;
+
+/// Create a gate on the runtime of `f`.
+fn gate(f: &mut Fixture, scope: &GateScope, reason: &str) -> Uuid {
+    f.rt.create_admission_gate(scope, reason, None, "ops", None)
+        .unwrap()
+        .id
+        .0
+}
+
+/// The fires rows of `source`, as `(outcome, target_workflow_name)`.
+fn fires_of(f: &Fixture, source: ExecutionId) -> Vec<(Option<String>, Option<String>)> {
+    let conn = f.raw();
+    let mut stmt = conn
+        .prepare(
+            "SELECT outcome, target_workflow_name FROM harvest_completion_trigger_fires \
+             WHERE source_exec_id = ?1",
+        )
+        .unwrap();
+    stmt.query_map([source.to_string()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// Start a `ct_source` with `input`. A gate on all types would refuse the
+/// source itself, so a test starts the source before it adds the gate.
+fn start_source(f: &mut Fixture, input: Value) -> ExecutionId {
+    f.rt.start_workflow("ct_source", input).unwrap()
+}
+
+/// Drive `source` to its end.
+async fn finish(f: &mut Fixture, source: ExecutionId) -> RunState {
+    f.rt.run_until_blocked(source).await.unwrap()
+}
+
+fn blocked_fire() -> (Option<String>, Option<String>) {
+    (
+        Some("admission_blocked".to_string()),
+        Some("ct_target".to_string()),
+    )
+}
+
+/// Mirrors `completion_trigger_blocked_by_fleet_gate`. A fleet gate blocks
+/// the target start. The source still ends, and one fires row records the
+/// block.
+#[tokio::test]
+async fn a_fleet_gate_blocks_the_target_start() {
+    let mut f = Fixture::new();
+    let trigger = f.trigger(
+        "ct_source",
+        "ct_target",
+        COMPLETED,
+        InputMapping::Passthrough,
+    );
+    let source = start_source(&mut f, json!({ "n": 1 }));
+    gate(&mut f, &GateScope::Fleet, "incident-618");
+
+    let state = finish(&mut f, source).await;
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+
+    assert!(f.target(trigger, source).is_none(), "no target starts");
+    assert_eq!(f.runs_of("ct_target"), 0);
+    assert_eq!(
+        f.metrics.take_blocked(),
+        vec![("fleet".to_string(), "incident-618".to_string())]
+    );
+    assert_eq!(fires_of(&f, source), vec![blocked_fire()]);
+    assert_eq!(
+        f.metrics.take_fires(),
+        Vec::<(String, String)>::new(),
+        "a block is no fire"
+    );
+    f.assert_replays(source).await;
+}
+
+/// Mirrors `completion_trigger_block_counted_via_global_recorder_on_cancel_path`.
+/// A cancel fires the trigger in its own terminal transaction. A gate
+/// blocks that start too, and the runtime recorder counts the block.
+#[tokio::test]
+async fn a_gate_blocks_the_start_of_a_cancelled_source() {
+    let mut f = Fixture::new();
+    let trigger = f.trigger(
+        "ct_source",
+        "ct_target",
+        &[TerminalState::Cancelled],
+        InputMapping::Passthrough,
+    );
+    let (source, _) = f.run("ct_source", json!({ "wait": true })).await;
+    gate(&mut f, &GateScope::Fleet, "cancel-incident-618");
+    f.rt.cancel(source, "stop").unwrap();
+    let state = f.rt.run_until_blocked(source).await.unwrap();
+    assert!(matches!(state, RunState::Cancelled(_)), "{state:?}");
+
+    assert!(f.target(trigger, source).is_none());
+    assert_eq!(
+        f.metrics.take_blocked(),
+        vec![("fleet".to_string(), "cancel-incident-618".to_string())]
+    );
+    assert_eq!(fires_of(&f, source), vec![blocked_fire()]);
+    f.assert_replays(source).await;
+}
+
+/// Mirrors `completion_trigger_scoped_gate_matches_and_misses`.
+#[tokio::test]
+async fn a_scoped_gate_blocks_only_the_target_it_names() {
+    let mut f = Fixture::new();
+    let trigger = f.trigger(
+        "ct_source",
+        "ct_target",
+        COMPLETED,
+        InputMapping::Passthrough,
+    );
+    let other = gate(
+        &mut f,
+        &GateScope::WorkflowName("some_other_wf".to_string()),
+        "scoped-incident",
+    );
+    let (miss, _) = f.run("ct_source", json!({ "n": 1 })).await;
+    assert!(
+        f.target(trigger, miss).is_some(),
+        "a miss starts the target"
+    );
+    assert_eq!(f.metrics.take_blocked(), Vec::<(String, String)>::new());
+    f.rt.lift_admission_gate(other, "ops").unwrap();
+
+    gate(
+        &mut f,
+        &GateScope::WorkflowName("ct_target".to_string()),
+        "scoped-incident",
+    );
+    let (hit, _) = f.run("ct_source", json!({ "n": 2 })).await;
+    assert!(f.target(trigger, hit).is_none(), "a hit blocks the target");
+    assert_eq!(f.runs_of("ct_target"), 1);
+    let blocked = f.metrics.take_blocked();
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(blocked[0].0, "workflow_name");
+}
+
+/// Mirrors `completion_trigger_block_is_not_double_counted_on_reentry`.
+#[tokio::test]
+async fn a_block_is_counted_once_across_a_redelivery() {
+    let mut f = Fixture::new();
+    let trigger = f.trigger(
+        "ct_source",
+        "ct_target",
+        COMPLETED,
+        InputMapping::Passthrough,
+    );
+    let source = start_source(&mut f, json!({}));
+    gate(&mut f, &GateScope::Fleet, "reentry-incident");
+    finish(&mut f, source).await;
+    f.rt.evaluate_completion_triggers(source, TerminalState::Completed)
+        .unwrap();
+
+    assert_eq!(f.metrics.take_blocked().len(), 1, "one block");
+    assert_eq!(
+        f.metrics.take_fires(),
+        vec![(trigger.to_string(), "deduped".to_string())]
+    );
+    assert_eq!(fires_of(&f, source), vec![blocked_fire()]);
+    assert_eq!(f.runs_of("ct_target"), 0);
+}
+
+/// Mirrors `completion_trigger_starts_when_no_gate_cache`. With no gate
+/// row, the target starts and the fires row is a fire.
+#[tokio::test]
+async fn with_no_gate_the_target_starts() {
+    let mut f = Fixture::new();
+    let trigger = f.trigger(
+        "ct_source",
+        "ct_target",
+        COMPLETED,
+        InputMapping::Passthrough,
+    );
+    let (source, _) = f.run("ct_source", json!({})).await;
+
+    assert!(f.target(trigger, source).is_some());
+    assert_eq!(
+        fires_of(&f, source),
+        vec![(None, Some("ct_target".to_string()))]
+    );
+    assert_eq!(f.metrics.take_blocked(), Vec::<(String, String)>::new());
+}
+
+/// Mirrors `completion_trigger_fail_closed_no_cached_gate_proceeds`. A
+/// lifted gate and an expired gate are not active. Neither drops the start.
+#[tokio::test]
+async fn a_lifted_or_expired_gate_does_not_block() {
+    let mut f = Fixture::new();
+    let trigger = f.trigger(
+        "ct_source",
+        "ct_target",
+        COMPLETED,
+        InputMapping::Passthrough,
+    );
+    let lifted = gate(&mut f, &GateScope::Fleet, "lifted-incident");
+    f.rt.lift_admission_gate(lifted, "ops").unwrap();
+    f.rt.create_admission_gate(
+        &GateScope::Fleet,
+        "expired-incident",
+        None,
+        "ops",
+        Some(Timestamp::now() - jiff::SignedDuration::from_secs(60)),
+    )
+    .unwrap();
+
+    let (source, _) = f.run("ct_source", json!({})).await;
+    assert!(f.target(trigger, source).is_some(), "the start proceeds");
+    assert_eq!(f.metrics.take_blocked(), Vec::<(String, String)>::new());
+    assert_eq!(
+        fires_of(&f, source),
+        vec![(None, Some("ct_target".to_string()))]
+    );
+}
+
+/// Mirrors `completion_trigger_fail_closed_with_cached_gate_blocks`. A gate
+/// that another connection wrote, such as the operator store of the plugin,
+/// is a known active gate. So it blocks.
+#[tokio::test]
+async fn a_gate_of_another_connection_blocks() {
+    let mut f = Fixture::new();
+    let trigger = f.trigger(
+        "ct_source",
+        "ct_target",
+        COMPLETED,
+        InputMapping::Passthrough,
+    );
+    let source = start_source(&mut f, json!({}));
+    f.raw()
+        .execute(
+            "INSERT INTO harvest_admission_gates (id, scope_kind, scope_value, reason, \
+               created_at, created_by) VALUES (?1, 'fleet', NULL, 'cached-incident', ?2, 'ops')",
+            rusqlite::params![
+                Uuid::new_v4().to_string(),
+                Timestamp::now().as_microsecond()
+            ],
+        )
+        .unwrap();
+
+    finish(&mut f, source).await;
+    assert!(f.target(trigger, source).is_none());
+    assert_eq!(
+        f.metrics.take_blocked(),
+        vec![("fleet".to_string(), "cached-incident".to_string())]
+    );
+    assert_eq!(fires_of(&f, source), vec![blocked_fire()]);
+}
+
+/// A latest-wins trigger to `ct_latest` on the doc `d`.
+fn latest_trigger(f: &mut Fixture) -> Uuid {
+    f.trigger(
+        "ct_source",
+        "ct_latest",
+        COMPLETED,
+        InputMapping::Passthrough,
+    )
+}
+
+/// Mirrors `completion_trigger_supersede_emits_the_counters`.
+///
+/// The target supersedes a running incumbent. The supersede counts after
+/// the terminal transaction commits. The incumbent ends `CANCELLED` on its
+/// next drive, and that drive counts its cancelled end once.
+#[tokio::test]
+async fn a_target_supersede_emits_the_counters() {
+    let mut f = Fixture::new();
+    let trigger = latest_trigger(&mut f);
+    let (incumbent, _) = f.run("ct_latest", json!({ "doc": "d" })).await;
+    f.metrics.take_superseded();
+    f.metrics.take_cancelled();
+
+    let (source, _) = f.run("ct_source", json!({ "doc": "d" })).await;
+    let target = f.target(trigger, source).expect("the target started");
+
+    assert_eq!(f.metrics.take_superseded(), vec!["ct_latest".to_string()]);
+    let (_, reason) = f.row_state(incumbent);
+    assert!(reason.is_some(), "the incumbent has a pending cancel");
+    let state = f.rt.run_until_blocked(incumbent).await.unwrap();
+    assert!(matches!(state, RunState::Cancelled(_)), "{state:?}");
+    assert_eq!(f.metrics.take_cancelled(), vec!["ct_latest".to_string()]);
+    assert_eq!(f.row_state(target.exec).0, "RUNNING");
+    f.assert_replays(incumbent).await;
+    f.assert_replays(source).await;
+}
+
+/// A paused incumbent ends at once. The supersede and its cancelled end
+/// both count after the commit, as the Postgres start counts them.
+#[tokio::test]
+async fn a_target_supersede_of_a_paused_run_counts_its_end() {
+    let mut f = Fixture::new();
+    let trigger = latest_trigger(&mut f);
+    let (incumbent, _) = f.run("ct_latest", json!({ "doc": "d" })).await;
+    f.rt.pause_workflow(incumbent, None, "ops").unwrap();
+    f.metrics.take_cancelled();
+
+    let (source, _) = f.run("ct_source", json!({ "doc": "d" })).await;
+    assert!(f.target(trigger, source).is_some());
+
+    assert_eq!(f.row_state(incumbent).0, "CANCELLED");
+    assert_eq!(f.metrics.take_superseded(), vec!["ct_latest".to_string()]);
+    assert_eq!(f.metrics.take_cancelled(), vec!["ct_latest".to_string()]);
+}
+
+/// Mirrors `completion_trigger_supersede_rollback_never_emits_metrics`.
+///
+/// The first trigger supersedes the incumbent. The second trigger meets a
+/// key of another tenant, so the whole evaluation rolls back. The supersede
+/// rolls back too, and no counter moves.
+#[tokio::test]
+async fn a_rolled_back_supersede_emits_no_counter() {
+    let mut f = Fixture::new();
+    let source =
+        f.rt.start_workflow_with_options(
+            "ct_source",
+            json!({ "doc": "d" }),
+            StartOptions {
+                tenant: Some("acme".to_string()),
+                ..StartOptions::new()
+            },
+        )
+        .unwrap()
+        .exec_id;
+    f.rt.run_until_blocked(source).await.unwrap();
+    let incumbent =
+        f.rt.start_workflow_with_options(
+            "ct_latest",
+            json!({ "doc": "d" }),
+            StartOptions {
+                tenant: Some("acme".to_string()),
+                ..StartOptions::new()
+            },
+        )
+        .unwrap()
+        .exec_id;
+    f.rt.run_until_blocked(incumbent).await.unwrap();
+
+    let first = latest_trigger(&mut f);
+    f.clock.fetch_add(1, Ordering::SeqCst);
+    let second = f.trigger(
+        "ct_source",
+        "ct_other_target",
+        COMPLETED,
+        InputMapping::Passthrough,
+    );
+    f.rt.start_workflow_with_options(
+        "ct_other_target",
+        json!({}),
+        StartOptions {
+            tenant: Some("globex".to_string()),
+            ..StartOptions::new().workflow_id(format!("completion-trigger-{second}-{source}"))
+        },
+    )
+    .unwrap();
+    f.metrics.take_superseded();
+    f.metrics.take_cancelled();
+
+    let result =
+        f.rt.evaluate_completion_triggers(source, TerminalState::Completed);
+    assert!(result.is_err(), "the tenant conflict aborts: {result:?}");
+
+    assert_eq!(f.row_state(incumbent), ("RUNNING".to_string(), None));
+    assert!(f.target(first, source).is_none(), "the target rolled back");
+    assert_eq!(f.runs_of("ct_latest"), 1);
+    assert_eq!(f.metrics.take_superseded(), Vec::<String>::new());
+    assert_eq!(f.metrics.take_cancelled(), Vec::<String>::new());
+    // A later commit drains nothing that the rollback undid.
+    f.rt.poll_once().await.unwrap();
+    assert_eq!(f.metrics.take_superseded(), Vec::<String>::new());
+}

@@ -627,11 +627,13 @@ fn the_producer_contract_names_the_sqlite_producers() {
         [
             "api",
             "batch_start",
+            "completion_trigger",
             "webhook_delegate",
             "scheduler",
             "debounce",
             "throttle",
             "event_batch",
+            "completion_trigger_outbox",
             "outbox",
         ]
     );
