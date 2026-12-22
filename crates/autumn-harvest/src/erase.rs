@@ -1624,9 +1624,9 @@ mod db {
     /// keeps the backup verify scan from a false lost relay. A fire that
     /// resolved before keeps its outcome.
     ///
-    /// The `DELETE` blocks and never skips a locked row. A relay claims its
-    /// row `FOR UPDATE SKIP LOCKED`, so the erasure waits for a relay that
-    /// holds the claim. A relay that started or blocked the target deleted
+    /// The `DELETE` blocks and never skips a locked row. A relay claim
+    /// locks its row and skips a row that another claim holds. So the
+    /// erasure waits for a relay that holds the claim. A relay that started or blocked the target deleted
     /// the row, and the erasure then finds none. A relay that backed off on
     /// a full quota keeps the row, and the erasure deletes it. A claim after
     /// the erasure finds no row and starts nothing, whatever input its
