@@ -430,6 +430,9 @@ pub struct EraseOutcome {
     /// A workflow or activity row holds a copy of the task input. Without
     /// this scrub, the same PII stays in the DLQ until retention or redrive.
     pub dead_letters_scrubbed: usize,
+    /// Number of waiting completion-trigger starts of the run that the
+    /// erasure deleted from the outbox.
+    pub trigger_outbox_rows_deleted: usize,
     /// Outcomes for terminal child executions that were recursively erased.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<Self>,
@@ -1005,6 +1008,7 @@ mod db {
                 entity_states_scrubbed: 0,
                 completion_deliveries_scrubbed,
                 dead_letters_scrubbed,
+                trigger_outbox_rows_deleted: 0,
                 children,
                 skipped_children,
                 failures,
@@ -1750,6 +1754,7 @@ mod db {
             entity_states_scrubbed,
             completion_deliveries_scrubbed,
             dead_letters_scrubbed,
+            trigger_outbox_rows_deleted: 0,
             children,
             skipped_children,
             failures,
@@ -2043,6 +2048,7 @@ mod tests {
             entity_states_scrubbed: 8,
             completion_deliveries_scrubbed: 3,
             dead_letters_scrubbed: 1,
+            trigger_outbox_rows_deleted: 2,
             children: vec![],
             skipped_children: vec![],
             failures: vec![],
@@ -2063,6 +2069,15 @@ mod tests {
         assert_eq!(v["stream_chunks_deleted"], 6);
         assert_eq!(v["ledger_rows_deleted"], 9);
         assert_eq!(v["entity_states_scrubbed"], 8);
+        assert_eq!(v["trigger_outbox_rows_deleted"], 2);
+        // An older server sends no count, which reads as zero.
+        let mut older = v;
+        older
+            .as_object_mut()
+            .expect("an object")
+            .remove("trigger_outbox_rows_deleted");
+        let read: EraseOutcome = serde_json::from_value(older).expect("an older outcome reads");
+        assert_eq!(read.trigger_outbox_rows_deleted, 0);
     }
 
     // ── summary scrub value (issue #752) ──────────────────────────────────────
@@ -2091,6 +2106,7 @@ mod tests {
             entity_states_scrubbed: 0,
             completion_deliveries_scrubbed: 0,
             dead_letters_scrubbed: 0,
+            trigger_outbox_rows_deleted: 0,
             children: vec![],
             skipped_children: vec![],
             failures: vec![],

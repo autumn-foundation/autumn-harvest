@@ -481,3 +481,210 @@ async fn the_outbox_relay_start_takes_the_overrides_and_the_ceiling() {
         "the fleet ceiling caps the override"
     );
 }
+
+// ── Erasure of the source ───────────────────────────────────────────────────
+
+/// The address that the erasure tests store in a source input.
+const PII: &str = "alice@example.com";
+
+impl Fixture {
+    /// Store a passthrough trigger to `ct_quota_target`, fill its slot, and
+    /// run a source whose output carries [`PII`]. The quota defers the
+    /// start, so the output waits in the outbox.
+    async fn deferred_pii_start(&mut self) -> (Uuid, ExecutionId, ExecutionId) {
+        let trigger = self.trigger(
+            "ct_source",
+            "ct_quota_target",
+            COMPLETED,
+            InputMapping::Passthrough,
+        );
+        let blocker = self.blocker().await;
+        let (source, state) = self
+            .run("ct_source", json!({ "tenant": "acme", "email": PII }))
+            .await;
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        assert_eq!(self.outbox_of(source).len(), 1, "the start waits");
+        (trigger, source, blocker)
+    }
+
+    /// The number of outbox rows whose stored input holds [`PII`].
+    fn outbox_rows_with_pii(&self) -> i64 {
+        self.raw()
+            .query_row(
+                "SELECT COUNT(*) FROM harvest_completion_trigger_outbox \
+                 WHERE target_input LIKE '%' || ?1 || '%'",
+                [PII],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    /// The stored input of the outbox row `id`.
+    fn outbox_input(&self, id: &str) -> String {
+        self.raw()
+            .query_row(
+                "SELECT target_input FROM harvest_completion_trigger_outbox WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+}
+
+/// The fires row of a start that an erasure dropped.
+fn source_erased() -> Option<(Option<String>, Option<String>)> {
+    Some((
+        Some("source_erased".to_string()),
+        Some("ct_quota_target".to_string()),
+    ))
+}
+
+/// Mirrors `erase_drops_the_waiting_trigger_start_of_the_run`.
+///
+/// A full quota keeps the start of the target in the outbox, with a copy
+/// of the source output. An erasure of the source deletes that row and
+/// marks the fire `source_erased`. A repeat finds no row.
+#[tokio::test]
+async fn an_erasure_drops_the_waiting_trigger_start_of_the_source() {
+    let mut f = Fixture::new();
+    let (trigger, source, _blocker) = f.deferred_pii_start().await;
+
+    let outcome = f.rt.erase_workflow_payloads(source, "gdpr").unwrap();
+
+    assert_eq!(outcome.trigger_outbox_rows_deleted, 1, "{outcome:?}");
+    assert!(f.outbox_of(source).is_empty(), "the erasure drops the row");
+    assert_eq!(f.outbox_rows_with_pii(), 0, "no outbox row keeps the PII");
+    assert_eq!(f.fire(trigger, source), source_erased());
+
+    let again = f.rt.erase_workflow_payloads(source, "gdpr").unwrap();
+    assert_eq!(again.trigger_outbox_rows_deleted, 0, "{again:?}");
+    assert_eq!(f.fire(trigger, source), source_erased());
+}
+
+/// Mirrors `the_outbox_sweep_starts_no_target_after_an_erasure`.
+///
+/// The quota frees after the erasure. The relay then finds no row, so it
+/// starts no target with the erased output.
+#[tokio::test]
+async fn the_relay_starts_no_target_after_the_source_is_erased() {
+    let mut f = Fixture::new();
+    let (trigger, source, blocker) = f.deferred_pii_start().await;
+    f.rt.erase_workflow_payloads(source, "gdpr").unwrap();
+
+    f.rt.cancel(blocker, "free the slot").unwrap();
+    f.rt.run_until_blocked(blocker).await.unwrap();
+    f.pass().await;
+
+    assert!(
+        f.target(trigger, source).is_none(),
+        "the relay starts no target from the erased output"
+    );
+    assert_eq!(f.runs_of("ct_quota_target"), 1, "only the blocker ran");
+    assert_eq!(f.metrics.take_bypassed(), Vec::<String>::new());
+    assert_eq!(f.fire(trigger, source), source_erased());
+}
+
+/// Mirrors `erase_keeps_the_waiting_trigger_start_of_another_run`.
+///
+/// An erasure deletes only the rows of its own source. The waiting start
+/// of another run keeps its stored input and its pending fire.
+#[tokio::test]
+async fn an_erasure_keeps_the_waiting_trigger_start_of_another_run() {
+    let mut f = Fixture::new();
+    let other = f.insert_outbox(
+        "ct_quota_target",
+        &json!({ "tenant": "acme", "email": PII }),
+        created(0),
+    );
+    f.insert_pending_fire(&other, "ct_quota_target");
+    let stored = f.outbox_input(&other.id);
+    let (source, state) = f.run("ct_source", json!({ "email": PII })).await;
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+
+    let outcome = f.rt.erase_workflow_payloads(source, "gdpr").unwrap();
+
+    assert_eq!(outcome.trigger_outbox_rows_deleted, 0, "{outcome:?}");
+    assert!(f.outbox_exists(&other.id), "another run keeps its row");
+    assert_eq!(f.outbox_input(&other.id), stored, "its input is unchanged");
+    assert_eq!(
+        f.fire(other.trigger, other.source),
+        Some((None, Some("ct_quota_target".to_string())))
+    );
+}
+
+/// Mirrors `erase_with_no_waiting_trigger_start_reports_none`.
+///
+/// The target starts inline, so no start waits. The erasure deletes no
+/// row and leaves the fire as it is. Erasure does not reach a trigger
+/// target, so the target keeps its input.
+#[tokio::test]
+async fn an_erasure_with_no_waiting_trigger_start_reports_none() {
+    let mut f = Fixture::new();
+    let trigger = f.trigger(
+        "ct_source",
+        "ct_target",
+        COMPLETED,
+        InputMapping::Passthrough,
+    );
+    let (source, state) = f.run("ct_source", json!({ "email": PII })).await;
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+
+    let outcome = f.rt.erase_workflow_payloads(source, "gdpr").unwrap();
+
+    assert_eq!(outcome.trigger_outbox_rows_deleted, 0, "{outcome:?}");
+    assert!(outcome.events_scrubbed > 0, "{outcome:?}");
+    assert!(outcome.execution_row_scrubbed, "{outcome:?}");
+    assert_eq!(outcome.dead_letters_scrubbed, 0, "{outcome:?}");
+    assert_eq!(
+        f.fire(trigger, source),
+        Some((None, Some("ct_target".to_string()))),
+        "a delivered fire is not relabelled"
+    );
+    let target = f
+        .target(trigger, source)
+        .expect("the target started inline");
+    assert_eq!(target.input, json!({ "email": PII }));
+    assert!(
+        matches!(
+            f.rt.erase_workflow_payloads(ExecutionId::new(), "gdpr"),
+            Err(autumn_harvest_sqlite::SqliteError::ExecutionNotFound(_))
+        ),
+        "an unknown id is still not found"
+    );
+}
+
+/// Mirrors `a_summary_only_erase_drops_the_waiting_trigger_start`.
+///
+/// A purge keeps only a summary of the source. It does not delete the
+/// outbox row. The erasure takes the summary path and still drops the row.
+#[tokio::test]
+async fn an_erasure_of_a_purged_source_drops_its_waiting_trigger_start() {
+    let mut f = Fixture::new();
+    let (trigger, source, _blocker) = f.deferred_pii_start().await;
+    let policy = autumn_harvest_sqlite::PurgePolicy::new()
+        .max_age(Duration::from_secs(86_400))
+        .summary(autumn_harvest::retention::SummaryPolicy::for_days(30));
+    // The close time of a run is on the real clock, as in the retention
+    // tests.
+    let two_days_on = Timestamp::now() + jiff::SignedDuration::from_hours(48);
+    f.rt.purge_with_as_of(two_days_on, &policy).unwrap();
+    assert_eq!(
+        f.raw()
+            .query_row(
+                "SELECT COUNT(*) FROM harvest_executions WHERE exec_id = ?1",
+                [source.to_string()],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap(),
+        0,
+        "the purge removes the source run"
+    );
+    assert_eq!(f.outbox_of(source).len(), 1, "the purge keeps the row");
+
+    let outcome = f.rt.erase_workflow_payloads(source, "gdpr").unwrap();
+
+    assert!(outcome.summary_scrubbed, "{outcome:?}");
+    assert_eq!(outcome.trigger_outbox_rows_deleted, 1, "{outcome:?}");
+    assert!(f.outbox_of(source).is_empty(), "the erasure drops the row");
+    assert_eq!(f.fire(trigger, source), source_erased());
+}

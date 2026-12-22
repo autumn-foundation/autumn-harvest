@@ -114,6 +114,7 @@ fn scrub_node(
         // This backend keeps no completion delivery.
         completion_deliveries_scrubbed: 0,
         dead_letters_scrubbed,
+        trigger_outbox_rows_deleted: 0,
         children,
         skipped_children,
         failures,
@@ -157,6 +158,7 @@ fn summary_only_node(
         entity_states_scrubbed: 0,
         completion_deliveries_scrubbed: 0,
         dead_letters_scrubbed: 0,
+        trigger_outbox_rows_deleted: 0,
         children,
         skipped_children,
         failures,
