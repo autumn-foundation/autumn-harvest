@@ -971,7 +971,7 @@ stores, so it can be a subset of the Postgres body.
 | Route | Notes |
 | --- | --- |
 | `GET /health`, `/health/live`, `/health/ready` | `/health` adds `backend: "sqlite"` and `path`. `/health/ready` reads the file |
-| `GET /workflows` | `workflow_name`, `workflow_id`, `workflow_id_prefix`, `state`, `owner`, `severity`, `legal_hold`, `limit`, `page_size`, `cursor` |
+| `GET /workflows` | `workflow_name`, `workflow_id`, `workflow_id_prefix`, `state`, `owner`, `severity`, `legal_hold`, `sla_breached`, `nd_blocked`, `limit`, `page_size`, `cursor` |
 | `GET /workflows/registered` | |
 | `GET /workflows/{id}` | the run and the first 100 events |
 | `GET /workflows/{id}/history` | `after`, `limit`, `event_type` |
@@ -1416,6 +1416,13 @@ Describe returns the SLA fields of the Postgres row: `sla` as
 `[seconds, nanoseconds]`, `sla_deadline_at`, `sla_breached` and
 `sla_breached_at`. `GET /workflows?sla_breached=true` lists the breached
 runs only.
+
+Each list row and the describe carry the replay-divergence block of the
+Postgres row: `nd_blocked_at`, `nd_block_reason` and `nd_block_count`. A run
+with no block reads `null`, `null` and `0`. `GET /workflows?nd_blocked=true`
+lists only the `RUNNING` runs that a divergence blocks. A cancel or a
+terminate keeps a stale marker, so the filter leaves out an ended run, as on
+Postgres. See [the runbook](runbooks/nondeterminism-block.md).
 
 ### Batch history export
 

@@ -241,3 +241,12 @@ yet. `docs/sqlite-plugin.md` lists them. Both suites now check each answer
 with `diagnose_response_shape`. Tests: `diagnose_parity` in the SQLite
 plugin suite, `stall_diagnosis_integration`, and the new rows of
 `sqlite::diagnose` and of the SQLite `diagnose` suite.
+
+**The SQLite list and describe show the replay-divergence block.** The
+SQLite list refused `nd_blocked=true` with a `400`, and the describe had no
+block fields. The list now keeps only the `RUNNING` runs that a divergence
+blocks, as on Postgres. Each list row and the describe carry
+`nd_blocked_at`, `nd_block_reason` and `nd_block_count`. Tests:
+`nd_block_parity` in the SQLite plugin suite, and
+`the_list_filter_keeps_only_the_live_blocked_runs` in the SQLite
+integration suite.

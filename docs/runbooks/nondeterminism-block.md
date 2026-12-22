@@ -50,7 +50,9 @@ non-terminally:
   ```
   Lists every RUNNING execution currently blocked, with the diagnostic columns
   on each row. Composes with the other list filters (`workflow_name=`,
-  `no_progress_minutes=`, pagination).
+  `no_progress_minutes=`, pagination). The SQLite list serves the same filter
+  and the same row fields. It refuses `no_progress_minutes=` with a `400`, so
+  use `workflow_name=`, `state=` and pagination there.
 
 ## Identify the offending build
 
@@ -188,7 +190,8 @@ and continues from exactly where it was — zero data loss, no manual reset.
   timeouts.
 - **Sticky affinity is cleared** on block, so the re-dispatch can be claimed
   by any worker — including one already running the rolled-back build during
-  a mixed-fleet rollout.
+  a mixed-fleet rollout. SQLite has no sticky affinity. One driver runs every
+  cycle of its file.
 
 ## Escalation: reset-from-history
 
