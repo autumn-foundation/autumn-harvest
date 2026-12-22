@@ -328,3 +328,25 @@ override stay on the file of the request. Tests: the `shard_read_parity`
 module of the `sqlite_plugin_slots` suite, and
 `a_single_file_still_reports_shard_zero_and_complete` in the SQLite
 `read_parity` suite.
+
+**A failed trigger restore is reported.** A completion trigger create on
+Postgres writes each shard in turn. When a later shard fails, the route
+restores the earlier shards. Before, it dropped each failed restore with no
+log, so a shard could keep a trigger that the API reported as not written.
+Now each failed restore logs an error with the trigger id and the shard.
+The error body names the unrestored shards, and the status does not change.
+The SQLite store writes a trigger in one transaction, so it has no restore.
+Test: `test_trigger_failed_restore_names_the_unrestored_shard` in
+`completion_triggers_integration`.
+
+**A SQLite start closes a run at its own time.** A `cancel_running` start
+cancels a paused run of its key at once. A `TerminateIfRunning` start
+cancels each live run of its id. Before, these cancels read the wall clock.
+Under an injected clock or an as-of drive, a completion trigger fire then
+had the wrong time, and a child timeout could fire too early. Now each
+cancel uses the time of the start. Tests:
+`a_superseded_paused_run_closes_at_the_runtime_clock` and
+`a_scheduled_supersede_closes_at_the_as_of_time` in the SQLite
+`completion_trigger` suite, and
+`a_reuse_seal_closes_an_awaited_child_at_the_runtime_clock` in its
+`composition` suite.

@@ -1879,6 +1879,42 @@ async fn a_reuse_seal_of_a_running_child_fails_its_parent() {
     assert_replays(&rt, parent, "parent_reports_waiter").await;
 }
 
+/// A reuse seal closes an awaited child at the runtime clock. A child
+/// timeout that the clock has not reached does not fire.
+#[tokio::test]
+async fn a_reuse_seal_closes_an_awaited_child_at_the_runtime_clock() {
+    let mut rt = runtime();
+    let clock = Arc::new(AtomicI64::new(1_767_225_600_000));
+    let read = Arc::clone(&clock);
+    rt.set_clock(move || jiff::Timestamp::from_millisecond(read.load(Ordering::SeqCst)).unwrap());
+    let parent = rt.start_workflow("parent_child_timeout", json!(0)).unwrap();
+    rt.run_until_blocked(parent).await.unwrap();
+    let child = children_of(&rt, parent)[0];
+
+    clock.fetch_add(1_000, Ordering::SeqCst);
+    rt.start_workflow_with_reuse_policy(
+        "waits_for_go",
+        &child.to_string(),
+        json!(0),
+        WorkflowIdReusePolicy::TerminateIfRunning,
+    )
+    .unwrap();
+
+    let history = rt.load_history(parent).unwrap();
+    assert!(
+        !history
+            .iter()
+            .any(|e| matches!(e, WorkflowEvent::TimerFired { .. })),
+        "the child timeout is not due: {history:#?}"
+    );
+    let state = rt.run_until_blocked(parent).await.unwrap();
+    assert!(
+        matches!(state, RunState::Failed(ref m) if m.contains("superseded by a TerminateIfRunning")),
+        "{state:?}"
+    );
+    assert_replays(&rt, parent, "parent_child_timeout").await;
+}
+
 /// An await reports a run that a reuse seal superseded by its last terminal.
 #[tokio::test]
 async fn an_await_of_a_superseded_target_reports_its_last_terminal() {

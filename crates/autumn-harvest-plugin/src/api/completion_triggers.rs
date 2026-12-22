@@ -170,8 +170,9 @@ pub(super) async fn create_completion_trigger(
         let mut conn = match acquire_conn(shard_pool).await {
             Ok(c) => c,
             Err(e) => {
-                restore_shards(&pool, &completed_shards, &original_states, trigger_id).await;
-                return Err(e);
+                let unrestored =
+                    restore_shards(&pool, &completed_shards, &original_states, trigger_id).await;
+                return Err(with_unrestored(e, trigger_id, &unrestored));
             }
         };
 
@@ -202,12 +203,15 @@ pub(super) async fn create_completion_trigger(
         {
             Ok(Some(r)) => r,
             Ok(None) => {
-                restore_shards(&pool, &completed_shards, &original_states, trigger_id).await;
-                return Err(static_refusal());
+                let unrestored =
+                    restore_shards(&pool, &completed_shards, &original_states, trigger_id).await;
+                return Err(with_unrestored(static_refusal(), trigger_id, &unrestored));
             }
             Err(e) => {
-                restore_shards(&pool, &completed_shards, &original_states, trigger_id).await;
-                return Err(map_error(database_error(e)));
+                let unrestored =
+                    restore_shards(&pool, &completed_shards, &original_states, trigger_id).await;
+                let error = map_error(database_error(e));
+                return Err(with_unrestored(error, trigger_id, &unrestored));
             }
         };
 
@@ -229,38 +233,86 @@ pub(super) async fn create_completion_trigger(
 /// write on a later shard.
 ///
 /// A shard whose row did not exist loses the new row. The restore is best
-/// effort. A failed restore leaves that shard with the new row.
+/// effort. A failed restore leaves that shard with the new row. So each
+/// failure is logged at error level, and the function returns the shards
+/// that it could not restore.
 async fn restore_shards(
     pool: &HarvestDbPool,
     completed: &[ShardId],
     original: &HashMap<ShardId, Option<CompletionTriggerDb>>,
     trigger_id: uuid::Uuid,
-) {
-    use autumn_harvest::schema::harvest_completion_triggers::dsl as triggers_dsl;
-
+) -> Vec<ShardId> {
+    let mut unrestored = Vec::new();
     for shard in completed {
-        let Ok(mut conn) = acquire_conn(pool.pool_for(*shard)).await else {
-            continue;
-        };
-        let target = autumn_harvest::schema::harvest_completion_triggers::table
-            .filter(triggers_dsl::id.eq(trigger_id));
-        if let Some(Some(old_row)) = original.get(shard) {
-            let _ = diesel::update(target)
-                .set((
-                    triggers_dsl::source_workflow_name.eq(&old_row.source_workflow_name),
-                    triggers_dsl::terminal_states.eq(&old_row.terminal_states),
-                    triggers_dsl::target_workflow_name.eq(&old_row.target_workflow_name),
-                    triggers_dsl::input_mapping.eq(&old_row.input_mapping),
-                    triggers_dsl::queue_name.eq(&old_row.queue_name),
-                    triggers_dsl::is_static.eq(old_row.is_static),
-                    triggers_dsl::created_at.eq(old_row.created_at.to_diesel()),
-                    triggers_dsl::updated_at.eq(old_row.updated_at.to_diesel()),
-                    triggers_dsl::condition.eq(&old_row.condition),
-                ))
-                .execute(&mut conn)
-                .await;
-        } else {
-            let _ = diesel::delete(target).execute(&mut conn).await;
+        let old_row = original.get(shard).and_then(Option::as_ref);
+        if let Err(error) = restore_shard(pool, *shard, old_row, trigger_id).await {
+            tracing::error!(
+                %trigger_id,
+                %shard,
+                %error,
+                "completion trigger restore failed; the shard keeps the new row"
+            );
+            unrestored.push(*shard);
         }
     }
+    unrestored
+}
+
+/// Restore the trigger row of one shard to `old_row`, or delete it when
+/// `old_row` is `None`.
+async fn restore_shard(
+    pool: &HarvestDbPool,
+    shard: ShardId,
+    old_row: Option<&CompletionTriggerDb>,
+    trigger_id: uuid::Uuid,
+) -> Result<(), String> {
+    use autumn_harvest::schema::harvest_completion_triggers::dsl as triggers_dsl;
+
+    let mut conn = acquire_conn(pool.pool_for(shard))
+        .await
+        .map_err(|error| error.message())?;
+    let target = autumn_harvest::schema::harvest_completion_triggers::table
+        .filter(triggers_dsl::id.eq(trigger_id));
+    let written = if let Some(old_row) = old_row {
+        diesel::update(target)
+            .set((
+                triggers_dsl::source_workflow_name.eq(&old_row.source_workflow_name),
+                triggers_dsl::terminal_states.eq(&old_row.terminal_states),
+                triggers_dsl::target_workflow_name.eq(&old_row.target_workflow_name),
+                triggers_dsl::input_mapping.eq(&old_row.input_mapping),
+                triggers_dsl::queue_name.eq(&old_row.queue_name),
+                triggers_dsl::is_static.eq(old_row.is_static),
+                triggers_dsl::created_at.eq(old_row.created_at.to_diesel()),
+                triggers_dsl::updated_at.eq(old_row.updated_at.to_diesel()),
+                triggers_dsl::condition.eq(&old_row.condition),
+            ))
+            .execute(&mut conn)
+            .await
+    } else {
+        diesel::delete(target).execute(&mut conn).await
+    };
+    written.map(drop).map_err(|error| error.to_string())
+}
+
+/// Name the shards that a failed restore left with the new row.
+///
+/// The error keeps its status. An empty list returns the error unchanged.
+fn with_unrestored(
+    error: AutumnError,
+    trigger_id: uuid::Uuid,
+    unrestored: &[ShardId],
+) -> AutumnError {
+    if unrestored.is_empty() {
+        return error;
+    }
+    let shards = unrestored
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    AutumnError::internal_server_error_msg(format!(
+        "{}; the restore of completion trigger {trigger_id} failed, unrestored shards: [{shards}]",
+        error.message()
+    ))
+    .with_status(error.status())
 }
