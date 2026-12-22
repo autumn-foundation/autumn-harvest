@@ -98,6 +98,25 @@ impl SqliteRuntime {
         }
     }
 
+    /// Record the terminal of a run that a deadline ended outside a cycle.
+    ///
+    /// A late signal, update, cancel or start can seal an overdue run. No
+    /// cycle ends that run, so [`Self::record_cycle_end`] never sees it. A
+    /// later drive reads the stored outcome and records nothing. So the seal
+    /// records `harvest.workflow.terminal` here, as the Postgres scan does.
+    /// The scan records no duration, so this call records none.
+    ///
+    /// A canary probe records no terminal, as on Postgres. Its seal records
+    /// its failure in [`Self::record_timeout`].
+    pub(super) fn record_sealed_terminal(&self, workflow_name: &str) {
+        emit_workflow_terminal(
+            self.metrics.as_ref(),
+            workflow_name,
+            QUEUE,
+            WorkflowStatus::TimedOut,
+        );
+    }
+
     /// Record the end of a run, when the cycle of an open run ends it.
     ///
     /// The cycle records `harvest.workflow.duration` and the terminal
