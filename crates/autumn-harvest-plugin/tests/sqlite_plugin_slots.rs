@@ -2365,6 +2365,73 @@ async fn a_patch_of_a_code_schedule_on_a_slot_file_outlives_a_restart() {
     host.close_all().await;
 }
 
+/// The move into slot mode carries the pause of an `all_writable_shards`
+/// schedule to every slot that it targets, not only to its home slot. So
+/// no slot fires the paused schedule. Each slot takes the state once: a
+/// slot that opens again keeps a later operator change.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_all_writable_shards_schedule_stays_paused_on_every_slot() {
+    const N: u32 = 4;
+    let dir = tempfile::tempdir().unwrap();
+    let control = dir.path().join("a.harvest.db");
+    let schedule = || dag_schedule(Duration::from_secs(1)).with_all_writable_shards();
+    let single = HarvestPlugin::new()
+        .activities(activities![slot_step])
+        .dags(dags![slot_dag])
+        .workflow_schedule(schedule())
+        .sqlite_path(&control)
+        .api("/harvest");
+
+    let host = boot_plugin(dir.path(), "a", single);
+    let id = autumn_harvest_sqlite::schedule_id("slot_dag");
+    host.client
+        .post(&format!("/harvest/admin/schedules/{id}/pause"))
+        .json(&json!({ "reason": "incident 9" }))
+        .send()
+        .await
+        .assert_ok();
+    stop(host).await;
+
+    let host = boot_plugin(
+        dir.path(),
+        "a",
+        plugin(N, &control).workflow_schedule(schedule()),
+    );
+    let slots = fleet_slot_shards(N).unwrap();
+    // A fresh row fires within a second, so three seconds show a leak.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    for slot in &slots {
+        let file = host.slot_file(*slot);
+        let row = schedules_in(&file)
+            .into_iter()
+            .find(|row| row.workflow_name == "slot_dag")
+            .unwrap_or_else(|| panic!("{slot:?} holds no row"));
+        assert!(row.paused, "{slot:?} lost the pause");
+        assert_eq!(row.pause_reason.as_deref(), Some("incident 9"), "{slot:?}");
+        assert!(
+            workflow_ids_in(&file, "slot_dag").is_empty(),
+            "{slot:?} fired a paused schedule"
+        );
+    }
+
+    // An operator resumes one slot. Its next open keeps the resume.
+    let other = slots[1];
+    let other_id = autumn_harvest_sqlite::schedule_id_on("slot_dag", Some(other));
+    host.client
+        .post(&format!("/harvest/admin/schedules/{other_id}/resume"))
+        .send()
+        .await
+        .assert_ok();
+    host.close_open().await;
+    let _reopened = slot_harvest(&host, other).await;
+    let row = schedules_in(&host.slot_file(other))
+        .into_iter()
+        .find(|row| row.workflow_name == "slot_dag")
+        .expect("the row");
+    assert!(!row.paused, "a reopen restored the old pause");
+    host.close_all().await;
+}
+
 /// A plain workflow schedule with `all_writable_shards` fails the build,
 /// as `try_build` fails it on Postgres. Only a DAG schedule and the
 /// liveness canary may set it.

@@ -17,18 +17,20 @@
 //!
 //! The probes of the synthetic canary stay on the control file, because
 //! `GET /admin/canary` reads that file. The control file holds no other code
-//! schedule in slot mode. The first boot in slot mode moves each one off it. The delete on the control file commits
-//! first. The slot file then registers the schedule and takes the pause and
-//! the override of the old row. A crash between the two can miss a fire,
-//! but never fires one slot twice.
+//! schedule in slot mode. The first boot in slot mode moves each one off
+//! it. The delete on the control file commits first. Each slot file that
+//! the schedule targets then registers it and takes the pause and the
+//! override of the old row. So a paused `all_writable_shards` schedule stays
+//! paused on every slot. A crash between the two can miss a fire, but never
+//! fires one slot twice.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
 use autumn_harvest::canary::is_canary_workflow;
 use autumn_harvest::policy::WorkflowSchedule;
 use autumn_harvest::shard::ShardRouter;
-use autumn_harvest::shard_rules::{schedule_targets_shard, workflow_schedule_shard};
+use autumn_harvest::shard_rules::schedule_targets_shard;
 use autumn_harvest::types::ShardId;
 use autumn_harvest_sqlite::{ScheduleOverride, SqliteError, SqliteRuntime};
 
@@ -45,25 +47,43 @@ struct Carried {
     over: Option<ScheduleOverride>,
 }
 
+/// The state of one moved schedule and the slots that took it.
+#[derive(Debug)]
+struct Entry {
+    /// The state of the old row.
+    state: Carried,
+    /// The slots that took the state.
+    taken: HashSet<ShardId>,
+}
+
 /// The code schedules that the first boot in slot mode moved off the
-/// control file, by workflow name. The home slot of each one takes its
-/// state when it opens.
+/// control file, by workflow name. Each slot that a schedule targets takes
+/// its state once, when it first opens.
+///
+/// A slot that opens again does not take the state again. So a later
+/// operator change on that slot stays.
 #[derive(Debug, Default)]
-pub struct CarriedSchedules(Mutex<HashMap<String, Carried>>);
+pub struct CarriedSchedules(Mutex<HashMap<String, Entry>>);
 
 impl CarriedSchedules {
-    fn put(&self, name: String, carried: Carried) {
+    fn put(&self, name: String, state: Carried) {
+        let entry = Entry {
+            state,
+            taken: HashSet::new(),
+        };
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(name, carried);
+            .insert(name, entry);
     }
 
-    fn take(&self, name: &str) -> Option<Carried> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(name)
+    /// The state of `name` for `slot`, if that slot has not taken it yet.
+    fn take_for(&self, name: &str, slot: ShardId) -> Option<Carried> {
+        let mut carried = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = carried.get_mut(name)?;
+        let state = entry.taken.insert(slot).then(|| entry.state.clone());
+        drop(carried);
+        state
     }
 }
 
@@ -135,8 +155,8 @@ pub fn sync_control_schedules(
 /// Register the code schedules of the slot file of `slot`, before its
 /// driver runs.
 ///
-/// It upserts each schedule that the router assigns to `slot`. The home
-/// slot of a schedule also takes its state from `carried`. A DAG schedule
+/// It upserts each schedule that the router assigns to `slot`. Each such
+/// row also takes its state from `carried`, once per slot. A DAG schedule
 /// that the router assigns elsewhere loses its row here.
 ///
 /// # Errors
@@ -159,9 +179,7 @@ pub fn sync_slot_schedules(
             runtime.upsert_schedule(schedule).map_err(|error| {
                 format!("cannot register the schedule of {name} on SQLite: {error}")
             })?;
-            if workflow_schedule_shard(schedule, router) == slot {
-                restore(runtime, schedule, carried);
-            }
+            restore(runtime, schedule, carried, slot);
         } else if schedule.dag_name.is_some() {
             match runtime.delete_schedule(name) {
                 Ok(()) => tracing::info!(
@@ -181,13 +199,19 @@ pub fn sync_slot_schedules(
     Ok(())
 }
 
-/// Give the row of `schedule` the state that it had on the control file.
+/// Give the row of `schedule` on `slot` the state that it had on the
+/// control file.
 ///
 /// A failure keeps the code value of the row and logs it. The schedule
 /// still runs, so the slot open does not fail.
-fn restore(runtime: &mut SqliteRuntime, schedule: &WorkflowSchedule, carried: &CarriedSchedules) {
+fn restore(
+    runtime: &mut SqliteRuntime,
+    schedule: &WorkflowSchedule,
+    carried: &CarriedSchedules,
+    slot: ShardId,
+) {
     let name = &schedule.workflow_name;
-    let Some(state) = carried.take(name) else {
+    let Some(state) = carried.take_for(name, slot) else {
         return;
     };
     if let Some(over) = state.over
