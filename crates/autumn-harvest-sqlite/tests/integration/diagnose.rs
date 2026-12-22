@@ -197,6 +197,12 @@ fn exec_sql(path: &Path, sql: &str, params: impl rusqlite::Params) {
         .unwrap();
 }
 
+/// Drive `exec` to its end, so that its whole history replays.
+async fn finish(rt: &mut SqliteRuntime, exec: ExecutionId) {
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+}
+
 /// `info` registered under `name`.
 fn named(name: &'static str, info: WorkflowInfo) -> WorkflowInfo {
     WorkflowInfo { name, ..info }
@@ -241,6 +247,9 @@ async fn a_parked_task_reads_back_with_its_rate_key_concurrency_key_and_capabili
         BTreeMap::from([("lane".to_owned(), 0)])
     );
     assert_eq!(read.drive_due_at, None, "the run waits for its task");
+
+    rt.set_worker_labels([("gpu", "true")]).unwrap();
+    finish(&mut rt, exec).await;
     assert_replays(
         "gated_wf",
         gated_wf_info().handler,
@@ -291,6 +300,9 @@ async fn a_pending_external_handoff_reads_back_and_its_deadline_is_no_timer() {
     );
     assert!(read.timers.is_empty(), "{:?}", read.timers);
     assert_eq!(read.tasks, []);
+
+    assert!(rt.complete_external(token, json!("done")).unwrap());
+    finish(&mut rt, exec).await;
     assert_replays(
         "bridge",
         bridge_info().handler,
@@ -331,6 +343,11 @@ async fn an_awaited_child_reads_back_but_a_detached_child_does_not() {
     assert_eq!(read.children.len(), 1, "{:?}", read.children);
     assert_eq!(read.children[0].child_exec_id, awaited);
     assert_eq!(read.children[0].child_state, "RUNNING");
+
+    let awaited: ExecutionId = awaited.parse().unwrap();
+    rt.send_signal(awaited, "go", json!("now")).unwrap();
+    finish(&mut rt, awaited).await;
+    finish(&mut rt, exec).await;
     assert_replays(
         "parent",
         parent_info().handler,
@@ -347,8 +364,8 @@ async fn an_unfired_timer_and_a_buffered_signal_read_back() {
     let (mut rt, path, clock) = runtime(&dir);
     let exec = rt.start_workflow("sleeper", json!(0)).unwrap();
     rt.run_until_blocked(exec).await.unwrap();
-    clock.advance(5_000);
-    rt.send_signal(exec, "go", json!("now")).unwrap();
+    rt.send_signal_as_of(exec, "go", json!("now"), ms(T0 + 5_000))
+        .unwrap();
 
     let read = facts(&path, exec, ms(T0 + 6_000));
     assert_eq!(
@@ -359,6 +376,9 @@ async fn an_unfired_timer_and_a_buffered_signal_read_back() {
     );
     assert_eq!(read.oldest_buffered_signal_at, Some(ms(T0 + 5_000)));
     assert_eq!(read.drive_due_at, Some(ms(T0 + 5_000)));
+
+    clock.advance(3_600_000);
+    finish(&mut rt, exec).await;
     assert_replays(
         "sleeper",
         sleeper_info().handler,
@@ -392,7 +412,7 @@ async fn a_held_queue_and_a_held_activity_read_back() {
 #[tokio::test]
 async fn a_drained_rate_bucket_is_saturated_and_a_missing_one_is_not() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut rt, path, _clock) = runtime(&dir);
+    let (mut rt, path, clock) = runtime(&dir);
     let exec = rt.start_workflow("slow_twice", json!(1)).unwrap();
     let state = rt.run_until_blocked(exec).await.unwrap();
     assert!(matches!(state, RunState::WaitingTimer), "{state:?}");
@@ -416,6 +436,9 @@ async fn a_drained_rate_bucket_is_saturated_and_a_missing_one_is_not() {
         read.saturated_rate_limit_keys.is_empty(),
         "a missing bucket heals on the next claim"
     );
+
+    clock.advance(1_000_000);
+    finish(&mut rt, exec).await;
     assert_replays(
         "slow_twice",
         slow_twice_info().handler,
@@ -485,6 +508,16 @@ async fn the_nd_block_columns_read_back() {
     assert!(retry_at > drive, "{retry_at} must follow {drive}");
     assert_eq!(read.drive_due_at, Some(retry_at));
 
+    // v1 comes back after the backoff and the timer, and ends the run.
+    {
+        let mut rt = SqliteRuntime::open(&path).unwrap();
+        rt.register_workflow(&named("nd_wf", nd_v1_info()));
+        let state = rt
+            .run_until_blocked_as_of(exec, t0 + SignedDuration::from_hours(2))
+            .await
+            .unwrap();
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+    }
     let history = SqliteReader::open(&path)
         .unwrap()
         .load_history(exec)
@@ -508,6 +541,9 @@ async fn a_new_run_is_due_for_its_first_drive() {
     let read = facts(&path, exec, ms(T0 + 1_000));
     assert!(!read.run.start_pending);
     assert_eq!(read.drive_due_at, None, "the run waits for its signal");
+
+    rt.send_signal(exec, "go", json!("now")).unwrap();
+    finish(&mut rt, exec).await;
     assert_replays("leaf", leaf_info().handler, rt.load_history(exec).unwrap()).await;
 }
 

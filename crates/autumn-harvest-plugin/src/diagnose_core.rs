@@ -692,7 +692,7 @@ fn workflow_task_facts<L: Liveness + ?Sized>(
     let live = liveness.workflow_task(&task);
     WorkflowTaskFacts {
         has_worker: task.worker_id.is_some(),
-        queue_paused: paused_queues.contains(&task.queue_name),
+        queue_paused: task.held_by_queue_pause && paused_queues.contains(&task.queue_name),
         has_live_worker: live.has_live_worker,
         claimant_is_live: live.claimant_is_live,
         state: task.state,

@@ -2129,6 +2129,22 @@ Limits:
 | `stream_chunks_after` | one page of the durable stream chunks |
 | `events_after`, `has_event` | the stored events after a cursor, for the execution event stream |
 | `replay_input` | the rows of a replay, with a context that matches the drive |
+| `diagnose_facts` | the facts of a stall diagnosis, in one read transaction |
+
+`diagnose_facts` reads the facts that the Postgres diagnose report reads.
+Three facts differ, because this backend differs:
+
+- A task has no retry state. A backoff is a `PENDING` row with a later
+  `run_at`.
+- A run has no workflow task row. `drive_due_at` gives the time at which a
+  drive has work for the run: the end of a start or retry backoff, the first
+  drive of a new run, or a buffered signal. The plugin reports that time as
+  a `PENDING` workflow task.
+- A missing rate bucket is no refusal. A claim builds it again from the
+  declared limit, so only a drained bucket is saturated.
+
+The timer list leaves out the deadline of an external handoff. Postgres
+keeps that deadline on the handoff row, not as a timer.
 
 These reads expect the current schema. Open the file with a runtime first,
 so that the runtime migrates it.

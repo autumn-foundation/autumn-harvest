@@ -211,3 +211,19 @@ degrades to `history_only`, and a timeout still gives
 `wait_set_timed_out`. The wire shape and every verdict are unchanged.
 Tests: the `diagnose_core` unit tests drive `finish` with a fake
 liveness, and `stall_diagnosis_integration` passes with no edit.
+
+**The SQLite store reads the diagnose facts.** `SqliteReader::diagnose_facts`
+reads the run, the open tasks, the pending handoffs, the awaited children,
+the unfired timers, the buffered signals, the holds, the drained rate
+buckets and the running count of each concurrency key in one read
+transaction. A run has no workflow task row on this backend. So the reader
+gives the time at which a drive has work for the run, and the plugin
+reports that time as a `PENDING` workflow task. The plugin's
+`SqliteLiveness` answers the worker questions for the one driver of a file.
+A parked row, a session row pinned to another host, an unregistered
+activity and an unmet requirement have no live worker. The driver's
+breakers are authoritative. The shared snapshot gets two flags: `parked`
+on a task row, and `held_by_queue_pause` on the workflow task, because a
+SQLite queue hold holds no drive. The route still answers `501` until it
+is wired. Tests: `diagnose` in the SQLite integration suite and
+`sqlite::diagnose` in the plugin unit tests.

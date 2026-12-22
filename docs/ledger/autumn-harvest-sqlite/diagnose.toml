@@ -1,0 +1,65 @@
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/diagnose.rs`. See `docs/ledger/README.md`.
+
+["awaited_children"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/diagnose.md"
+
+["held_names"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_activity_pauses", "harvest_queue_pauses"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/diagnose.md"
+
+["last_event_at"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_events"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/diagnose.md"
+
+["oldest_buffered_signal"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_signals"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/diagnose.md"
+
+["open_tasks"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_tasks"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/diagnose.md"
+
+["pending_handoffs"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_external_tasks"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/diagnose.md"
+
+["run_row"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/diagnose.md"
+
+["unfired_timers"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_timers"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/diagnose.md"

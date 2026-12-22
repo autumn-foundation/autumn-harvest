@@ -973,6 +973,12 @@
 //! [`SqliteRuntime::annotate_workflow`] sets the triage tags of a run. Neither
 //! appends an event.
 //!
+//! [`SqliteReader::diagnose_facts`] reads the facts of a stall diagnosis in
+//! one read transaction, as the Postgres diagnose report reads them. A run has
+//! no workflow task row here, so [`DiagnoseFacts::drive_due_at`] gives the time
+//! at which a drive has work for the run. A missing rate bucket is no refusal,
+//! because a claim builds it again from the declared limit.
+//!
 //! Two triggers keep `harvest_events` append-only, as the Postgres trigger of
 //! issue #1817 does. They refuse each `UPDATE` that no sanctioned writer
 //! makes, and an `INSERT OR REPLACE` of a stored event. `DELETE` stays open

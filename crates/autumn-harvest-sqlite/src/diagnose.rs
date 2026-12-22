@@ -23,9 +23,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use autumn_harvest::stall_diagnosis::{
     ExternalHandoffFacts, NdBlockFacts, PendingChildFacts, PendingTimerFacts,
 };
+use autumn_harvest::time::from_microsecond_clamped;
 use autumn_harvest::{ExecutionId, SessionId};
 use jiff::Timestamp;
+use rusqlite::{Connection, OptionalExtension};
 
+use crate::dispatch;
+use crate::dispatch_pause::Hold;
 use crate::error::{SqliteError, SqliteResult};
 use crate::visibility::SqliteReader;
 
@@ -134,7 +138,268 @@ impl SqliteReader {
     /// Returns [`SqliteError::ExecutionNotFound`] for an unknown run, and
     /// [`SqliteError::Sqlite`] when a read fails.
     pub fn diagnose_facts(&self, exec: ExecutionId, now: Timestamp) -> SqliteResult<DiagnoseFacts> {
-        let _ = (crate::store::execution_exists(&self.conn, exec)?, now);
-        Err(SqliteError::ExecutionNotFound(exec))
+        // One snapshot of the file. The writer can commit between two
+        // statements, and the facts would then disagree.
+        let tx = self.conn.unchecked_transaction()?;
+        let facts = read_facts(&tx, exec, now)?;
+        tx.commit()?;
+        Ok(facts)
     }
+}
+
+/// The open states of a run. Every other state is terminal.
+const OPEN_STATES: [&str; 2] = ["RUNNING", "PAUSED"];
+
+fn read_facts(conn: &Connection, exec: ExecutionId, now: Timestamp) -> SqliteResult<DiagnoseFacts> {
+    let id = exec.to_string();
+    let run = run_row(conn, &id)?.ok_or(SqliteError::ExecutionNotFound(exec))?;
+    let mut facts = DiagnoseFacts {
+        last_event_at: last_event_at(conn, &id)?,
+        run,
+        tasks: Vec::new(),
+        external_handoffs: Vec::new(),
+        children: Vec::new(),
+        timers: Vec::new(),
+        oldest_buffered_signal_at: None,
+        drive_due_at: None,
+        paused_queues: BTreeSet::new(),
+        paused_activities: BTreeSet::new(),
+        saturated_rate_limit_keys: BTreeSet::new(),
+        running_by_concurrency_key: BTreeMap::new(),
+    };
+    if !OPEN_STATES.contains(&facts.run.state.as_str()) {
+        return Ok(facts);
+    }
+    facts.tasks = open_tasks(conn, &id)?;
+    facts.external_handoffs = pending_handoffs(conn, &id)?;
+    facts.children = awaited_children(conn, &id)?;
+    facts.timers = unfired_timers(conn, &id)?;
+    facts.oldest_buffered_signal_at = oldest_buffered_signal(conn, &id)?;
+    facts.drive_due_at = drive_due_at(&facts.run, facts.oldest_buffered_signal_at, now);
+    facts.paused_queues = held_names(conn, Hold::Queue)?;
+    facts.paused_activities = held_names(conn, Hold::Activity)?;
+    let now_ms = now.as_millisecond();
+    // The claim takes a token only from a `PENDING` row, so a `RUNNING` row
+    // has no rate gate left.
+    let rate_keys: BTreeSet<&str> = facts
+        .tasks
+        .iter()
+        .filter(|task| task.state == "PENDING")
+        .filter_map(|task| task.rate_limit_key.as_deref())
+        .collect();
+    for key in rate_keys {
+        if dispatch::stored_bucket(conn, key)?.is_some_and(|bucket| !bucket.has_token(now_ms)) {
+            facts.saturated_rate_limit_keys.insert(key.to_owned());
+        }
+    }
+    let concurrency_keys: BTreeSet<&str> = facts
+        .tasks
+        .iter()
+        .filter(|task| task.state == "PENDING")
+        .filter_map(|task| task.concurrency_key.as_deref())
+        .collect();
+    for key in concurrency_keys {
+        let running = dispatch::running_with_key(conn, key)?;
+        facts
+            .running_by_concurrency_key
+            .insert(key.to_owned(), running);
+    }
+    Ok(facts)
+}
+
+/// When a drive has work for an open run, or `None`.
+///
+/// A backoff gates every drive of the run until it ends, so a backoff that
+/// has not ended is the drive time. Else a run that no drive started yet is
+/// due at its start, and a buffered signal is due at its arrival. A backoff
+/// that ended is no evidence, because a drive does not clear it.
+fn drive_due_at(
+    run: &DiagnoseRunRow,
+    oldest_signal: Option<Timestamp>,
+    now: Timestamp,
+) -> Option<Timestamp> {
+    if run.state != "RUNNING" {
+        return None;
+    }
+    let backoff = [run.start_at, run.local_retry_at]
+        .into_iter()
+        .flatten()
+        .filter(|at| *at > now)
+        .max();
+    if backoff.is_some() {
+        return backoff;
+    }
+    let first_drive = run
+        .start_pending
+        .then(|| run.start_at.or(run.started_at).unwrap_or(now));
+    [first_drive, oldest_signal].into_iter().flatten().min()
+}
+
+fn micros(value: Option<i64>) -> Option<Timestamp> {
+    value.map(from_microsecond_clamped)
+}
+
+fn run_row(conn: &Connection, id: &str) -> SqliteResult<Option<DiagnoseRunRow>> {
+    conn.prepare_cached(
+        "SELECT workflow_id, workflow_name, state, error, closed_at, paused_at, pause_actor, \
+                start_at, local_retry_at, start_pending, started_at, nd_blocked_at, \
+                nd_block_reason, nd_block_count \
+         FROM harvest_executions WHERE exec_id = ?1",
+    )?
+    .query_row([id], |row| {
+        let nd_blocked_at: Option<i64> = row.get(11)?;
+        let nd_block_reason: Option<String> = row.get(12)?;
+        let nd_block_count: i64 = row.get(13)?;
+        Ok(DiagnoseRunRow {
+            workflow_id: row.get(0)?,
+            workflow_name: row.get(1)?,
+            state: row.get(2)?,
+            error: row.get(3)?,
+            closed_at: micros(row.get(4)?),
+            paused_at: micros(row.get(5)?),
+            pause_actor: row.get(6)?,
+            start_at: row.get::<_, Option<i64>>(7)?.map(dispatch::millis),
+            local_retry_at: row.get::<_, Option<i64>>(8)?.map(dispatch::millis),
+            start_pending: row.get::<_, i64>(9)? != 0,
+            started_at: micros(row.get(10)?),
+            nd_block: nd_blocked_at.map(|at| NdBlockFacts {
+                blocked_at: from_microsecond_clamped(at),
+                reason: nd_block_reason,
+                block_count: i32::try_from(nd_block_count).unwrap_or(i32::MAX),
+            }),
+        })
+    })
+    .optional()
+    .map_err(Into::into)
+}
+
+fn last_event_at(conn: &Connection, id: &str) -> SqliteResult<Option<Timestamp>> {
+    let newest: Option<i64> = conn
+        .prepare_cached("SELECT MAX(recorded_at) FROM harvest_events WHERE exec_id = ?1")?
+        .query_row([id], |row| row.get(0))?;
+    Ok(micros(newest))
+}
+
+/// The open activity rows of the run, in due order, as the Postgres read
+/// orders by `scheduled_at` and then by id.
+fn open_tasks(conn: &Connection, id: &str) -> SqliteResult<Vec<DiagnoseTaskRow>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT state, name, queue, attempt, last_error, run_at, rate_limit_key, \
+                concurrency_key, concurrency_cap, required_capabilities, session_id, \
+                session_worker_id, parked \
+         FROM harvest_tasks WHERE exec_id = ?1 AND state IN ('PENDING', 'RUNNING') \
+         ORDER BY run_at, seq, task_id",
+    )?;
+    let rows = statement.query_map([id], |row| {
+        Ok((
+            DiagnoseTaskRow {
+                state: row.get(0)?,
+                activity_name: row.get(1)?,
+                queue: row.get(2)?,
+                attempt: i32::try_from(row.get::<_, i64>(3)?).unwrap_or(i32::MAX),
+                last_error: row.get(4)?,
+                run_at: dispatch::millis(row.get(5)?),
+                rate_limit_key: row.get(6)?,
+                concurrency_key: row.get(7)?,
+                concurrency_cap: row
+                    .get::<_, Option<i64>>(8)?
+                    .map(|cap| i32::try_from(cap).unwrap_or(i32::MAX)),
+                required_capabilities: row.get(9)?,
+                session_id: None,
+                session_worker_id: row.get(11)?,
+                parked: row.get::<_, i64>(12)? != 0,
+            },
+            row.get::<_, Option<String>>(10)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (mut task, session) = row?;
+        task.session_id = session
+            .map(|text| text.parse())
+            .transpose()
+            .map_err(|_| SqliteError::corrupt("harvest_tasks.session_id"))?;
+        Ok(task)
+    })
+    .collect()
+}
+
+/// The `PENDING` handoffs of the run, in the order and up to the limit of
+/// the Postgres read.
+fn pending_handoffs(conn: &Connection, id: &str) -> SqliteResult<Vec<ExternalHandoffFacts>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT token, name FROM harvest_external_tasks \
+         WHERE exec_id = ?1 AND state = 'PENDING' \
+         ORDER BY deadline_at, updated_at DESC, token LIMIT ?2",
+    )?;
+    let rows = statement.query_map(rusqlite::params![id, MAX_HANDOFFS], |row| {
+        Ok(ExternalHandoffFacts {
+            token: row.get(0)?,
+            activity_name: Some(row.get(1)?),
+        })
+    })?;
+    rows.collect::<Result<_, _>>().map_err(Into::into)
+}
+
+/// The most handoffs that a diagnosis reads, as on Postgres.
+const MAX_HANDOFFS: i64 = 500;
+
+/// The open awaited children of the run.
+///
+/// A detached child keeps its parent link, but its policy column is set. It
+/// never wakes its parent, so the parent never waits on it. Counting it
+/// would hide the real wait of a parent, as on Postgres.
+fn awaited_children(conn: &Connection, id: &str) -> SqliteResult<Vec<PendingChildFacts>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT exec_id, state FROM harvest_executions \
+         WHERE parent_exec_id = ?1 AND parent_close_policy IS NULL \
+           AND state IN ('RUNNING', 'PAUSED') \
+         ORDER BY exec_id",
+    )?;
+    let rows = statement.query_map([id], |row| {
+        Ok(PendingChildFacts {
+            child_exec_id: row.get(0)?,
+            child_state: row.get(1)?,
+        })
+    })?;
+    rows.collect::<Result<_, _>>().map_err(Into::into)
+}
+
+/// The unfired timers that the body armed.
+///
+/// The deadline of an external handoff is a timer row too, but the body
+/// armed no such timer. Postgres keeps that deadline on the handoff row, so
+/// the read leaves it out.
+fn unfired_timers(conn: &Connection, id: &str) -> SqliteResult<Vec<PendingTimerFacts>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT fire_at FROM harvest_timers \
+         WHERE exec_id = ?1 AND fired = 0 AND timer_id NOT GLOB '__external_deadline:*' \
+         ORDER BY fire_at, arm_seq",
+    )?;
+    let rows = statement.query_map([id], |row| {
+        Ok(PendingTimerFacts {
+            fires_at: dispatch::millis(row.get(0)?),
+        })
+    })?;
+    rows.collect::<Result<_, _>>().map_err(Into::into)
+}
+
+fn oldest_buffered_signal(conn: &Connection, id: &str) -> SqliteResult<Option<Timestamp>> {
+    let oldest: Option<i64> = conn
+        .prepare_cached(
+            "SELECT MIN(received_at) FROM harvest_signals WHERE exec_id = ?1 AND delivered = 0",
+        )?
+        .query_row([id], |row| row.get(0))?;
+    Ok(oldest.map(dispatch::millis))
+}
+
+/// Each name that an operator holds. A claim refuses a held name on every
+/// queue, so the read is not narrowed to the run.
+fn held_names(conn: &Connection, hold: Hold) -> SqliteResult<BTreeSet<String>> {
+    let sql = match hold {
+        Hold::Queue => "SELECT queue_name FROM harvest_queue_pauses",
+        Hold::Activity => "SELECT activity_name FROM harvest_activity_pauses",
+    };
+    let mut statement = conn.prepare_cached(sql)?;
+    let rows = statement.query_map([], |row| row.get(0))?;
+    rows.collect::<Result<_, _>>().map_err(Into::into)
 }

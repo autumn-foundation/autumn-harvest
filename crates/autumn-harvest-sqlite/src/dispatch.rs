@@ -414,6 +414,11 @@ impl StoredBucket {
             .available(self.tokens, millis(self.last_refilled_at), millis(now))
     }
 
+    /// Whether the bucket holds one token at `now`, as a claim decides it.
+    pub fn has_token(&self, now: i64) -> bool {
+        self.available(now) >= 1.0 - TOKEN_EPSILON
+    }
+
     /// The epoch millisecond at which a balance of `available` at `now`
     /// holds one token.
     ///
