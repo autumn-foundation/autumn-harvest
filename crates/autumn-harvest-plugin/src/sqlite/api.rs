@@ -2774,6 +2774,17 @@ mod tests {
         assert!(ListQuery::parse(Some("state=BOGUS")).is_err());
     }
 
+    /// `nd_blocked=true` sets the block filter, as on Postgres. Any other
+    /// value filters nothing.
+    #[test]
+    fn the_list_query_parses_nd_blocked() {
+        let filter = |raw: &str| ListQuery::parse(Some(raw)).unwrap().into_filter();
+        assert!(filter("nd_blocked=true").nd_blocked);
+        assert!(filter("nd_blocked=TRUE").nd_blocked);
+        assert!(!filter("nd_blocked=false").nd_blocked);
+        assert!(!filter("limit=5").nd_blocked);
+    }
+
     #[test]
     fn the_page_size_follows_the_postgres_bounds() {
         let size = |raw: &str| ListQuery::parse(Some(raw)).unwrap().page_size();

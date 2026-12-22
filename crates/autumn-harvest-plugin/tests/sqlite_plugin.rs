@@ -172,6 +172,9 @@ mod completion_callback_parity;
 #[path = "sqlite_plugin/diagnose_parity.rs"]
 mod diagnose_parity;
 
+#[path = "sqlite_plugin/nd_block_parity.rs"]
+mod nd_block_parity;
+
 /// A value given to `HarvestPlugin::state`. The activity reads it back.
 #[derive(Debug)]
 struct Prefix(&'static str);
