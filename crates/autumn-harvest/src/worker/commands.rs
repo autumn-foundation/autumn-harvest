@@ -123,26 +123,14 @@ pub(super) fn should_requeue_signal_wait(commands: &[WorkflowCommand]) -> bool {
     });
 
     let only_wait_or_bookkeeping = commands.iter().all(|cmd| {
-        matches!(
-            cmd,
-            WorkflowCommand::WaitForSignal { .. }
-                | WorkflowCommand::SignalExternalWorkflow { .. }
-                | WorkflowCommand::RequestCancelExternalWorkflow { .. }
-                | WorkflowCommand::AwaitExternalWorkflow { .. }
-                | WorkflowCommand::RecordMarker { .. }
-                | WorkflowCommand::RecordSideEffect { .. }
-                | WorkflowCommand::RecordUpdateResult { .. }
-                | WorkflowCommand::UpsertSearchAttributes { .. }
-                | WorkflowCommand::SetCurrentDetails { .. }
-                | WorkflowCommand::PublishProgress { .. }
-                | WorkflowCommand::PublishDurableProgress { .. }
-                | WorkflowCommand::RecordLog { .. }
-                | WorkflowCommand::SpawnDetachedChildWorkflow { .. }
-                | WorkflowCommand::CancelRaceLosers { .. }
-                | WorkflowCommand::ArmTimer { .. }
-                | WorkflowCommand::CancelTimer { .. }
-                | WorkflowCommand::ReleaseMutex { .. }
-        )
+        cmd.is_batch_bookkeeping()
+            || matches!(
+                cmd,
+                WorkflowCommand::WaitForSignal { .. }
+                    | WorkflowCommand::SignalExternalWorkflow { .. }
+                    | WorkflowCommand::RequestCancelExternalWorkflow { .. }
+                    | WorkflowCommand::AwaitExternalWorkflow { .. }
+            )
     });
 
     has_wait && only_wait_or_bookkeeping
@@ -151,25 +139,7 @@ pub(super) fn should_requeue_signal_wait(commands: &[WorkflowCommand]) -> bool {
 /// Whether `commands` is non-empty and holds only bookkeeping commands, which
 /// park no wait.
 pub(super) fn only_bookkeeping_commands(commands: &[WorkflowCommand]) -> bool {
-    !commands.is_empty()
-        && commands.iter().all(|cmd| {
-            matches!(
-                cmd,
-                WorkflowCommand::RecordMarker { .. }
-                    | WorkflowCommand::RecordSideEffect { .. }
-                    | WorkflowCommand::RecordUpdateResult { .. }
-                    | WorkflowCommand::UpsertSearchAttributes { .. }
-                    | WorkflowCommand::SetCurrentDetails { .. }
-                    | WorkflowCommand::PublishProgress { .. }
-                    | WorkflowCommand::PublishDurableProgress { .. }
-                    | WorkflowCommand::RecordLog { .. }
-                    | WorkflowCommand::SpawnDetachedChildWorkflow { .. }
-                    | WorkflowCommand::CancelRaceLosers { .. }
-                    | WorkflowCommand::ArmTimer { .. }
-                    | WorkflowCommand::CancelTimer { .. }
-                    | WorkflowCommand::ReleaseMutex { .. }
-            )
-        })
+    !commands.is_empty() && commands.iter().all(WorkflowCommand::is_batch_bookkeeping)
 }
 
 /// Whether this suspension batch is a durable mutex acquire (issue #691):
@@ -187,19 +157,7 @@ pub(super) fn should_handle_mutex_acquire(commands: &[WorkflowCommand]) -> bool 
     for cmd in commands {
         match cmd {
             WorkflowCommand::AcquireMutex { .. } => acquire_count += 1,
-            WorkflowCommand::ReleaseMutex { .. }
-            | WorkflowCommand::RecordMarker { .. }
-            | WorkflowCommand::RecordSideEffect { .. }
-            | WorkflowCommand::RecordUpdateResult { .. }
-            | WorkflowCommand::UpsertSearchAttributes { .. }
-            | WorkflowCommand::SetCurrentDetails { .. }
-            | WorkflowCommand::PublishProgress { .. }
-            | WorkflowCommand::PublishDurableProgress { .. }
-            | WorkflowCommand::RecordLog { .. }
-            | WorkflowCommand::SpawnDetachedChildWorkflow { .. }
-            | WorkflowCommand::CancelRaceLosers { .. }
-            | WorkflowCommand::ArmTimer { .. }
-            | WorkflowCommand::CancelTimer { .. } => {}
+            cmd if cmd.is_batch_bookkeeping() => {}
             _ => return false,
         }
     }

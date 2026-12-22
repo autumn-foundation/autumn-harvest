@@ -572,6 +572,51 @@ impl WorkflowCommand {
             | Self::ReleaseMutex { .. } => false,
         }
     }
+
+    /// Returns `true` for a command that parks no wait in a suspension batch.
+    ///
+    /// Each one records a fact, arms or cancels a timer, spawns a detached
+    /// child, releases a mutex or tears down a race loser. The shared
+    /// pre-suspension steps of the worker persist it on every path. So every
+    /// suspension-shape predicate of the worker skips it.
+    ///
+    /// The SQLite runtime keeps a copy of this set in its own
+    /// `is_batch_bookkeeping`. Change both together.
+    ///
+    /// The match is exhaustive on purpose: a new variant must decide whether
+    /// it is bookkeeping.
+    #[cfg(feature = "db")]
+    pub(crate) const fn is_batch_bookkeeping(&self) -> bool {
+        match self {
+            Self::RecordMarker { .. }
+            | Self::RecordSideEffect { .. }
+            | Self::RecordUpdateResult { .. }
+            | Self::UpsertSearchAttributes { .. }
+            | Self::SetCurrentDetails { .. }
+            | Self::PublishProgress { .. }
+            | Self::PublishDurableProgress { .. }
+            | Self::RecordLog { .. }
+            | Self::SpawnDetachedChildWorkflow { .. }
+            | Self::CancelRaceLosers { .. }
+            | Self::ArmTimer { .. }
+            | Self::CancelTimer { .. }
+            | Self::ReleaseMutex { .. } => true,
+            Self::ScheduleActivity { .. }
+            | Self::WaitForActivity { .. }
+            | Self::StartTimer { .. }
+            | Self::StartChildWorkflow { .. }
+            | Self::ScheduleExternalActivity { .. }
+            | Self::WaitForSignal { .. }
+            | Self::Complete { .. }
+            | Self::Fail { .. }
+            | Self::ContinueAsNew { .. }
+            | Self::RunLocalActivity { .. }
+            | Self::SignalExternalWorkflow { .. }
+            | Self::RequestCancelExternalWorkflow { .. }
+            | Self::AwaitExternalWorkflow { .. }
+            | Self::AcquireMutex { .. } => false,
+        }
+    }
 }
 
 // Manual Debug because oneshot::Sender is not Debug.

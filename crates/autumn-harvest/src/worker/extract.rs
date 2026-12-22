@@ -23,24 +23,7 @@ fn extract_single_command<T>(
     // Bookkeeping and fire-and-forget commands, such as markers, search
     // attributes, timer arms and detached spawns, are processed elsewhere.
     // So they do not count toward the suspension type.
-    let mut iter = commands.iter().filter(|cmd| {
-        !matches!(
-            cmd,
-            WorkflowCommand::RecordMarker { .. }
-                | WorkflowCommand::RecordSideEffect { .. }
-                | WorkflowCommand::RecordUpdateResult { .. }
-                | WorkflowCommand::UpsertSearchAttributes { .. }
-                | WorkflowCommand::SetCurrentDetails { .. }
-                | WorkflowCommand::PublishProgress { .. }
-                | WorkflowCommand::PublishDurableProgress { .. }
-                | WorkflowCommand::RecordLog { .. }
-                | WorkflowCommand::SpawnDetachedChildWorkflow { .. }
-                | WorkflowCommand::CancelRaceLosers { .. }
-                | WorkflowCommand::ArmTimer { .. }
-                | WorkflowCommand::CancelTimer { .. }
-                | WorkflowCommand::ReleaseMutex { .. }
-        )
-    });
+    let mut iter = commands.iter().filter(|cmd| !cmd.is_batch_bookkeeping());
 
     let first_cmd = iter.next()?;
 
@@ -64,19 +47,7 @@ pub(super) fn extract_all_scheduled_activities(
 
     for cmd in commands {
         match cmd {
-            WorkflowCommand::RecordMarker { .. }
-            | WorkflowCommand::RecordSideEffect { .. }
-            | WorkflowCommand::RecordUpdateResult { .. }
-            | WorkflowCommand::UpsertSearchAttributes { .. }
-            | WorkflowCommand::SetCurrentDetails { .. }
-            | WorkflowCommand::PublishProgress { .. }
-            | WorkflowCommand::PublishDurableProgress { .. }
-            | WorkflowCommand::RecordLog { .. }
-            | WorkflowCommand::SpawnDetachedChildWorkflow { .. }
-            | WorkflowCommand::CancelRaceLosers { .. }
-            | WorkflowCommand::ArmTimer { .. }
-            | WorkflowCommand::CancelTimer { .. }
-            | WorkflowCommand::ReleaseMutex { .. } => {}
+            cmd if cmd.is_batch_bookkeeping() => {}
             WorkflowCommand::ScheduleActivity {
                 activity_id,
                 name,
@@ -125,19 +96,7 @@ pub(super) fn extract_all_activity_waits(
 
     for cmd in commands {
         match cmd {
-            WorkflowCommand::RecordMarker { .. }
-            | WorkflowCommand::RecordSideEffect { .. }
-            | WorkflowCommand::RecordUpdateResult { .. }
-            | WorkflowCommand::UpsertSearchAttributes { .. }
-            | WorkflowCommand::SetCurrentDetails { .. }
-            | WorkflowCommand::PublishProgress { .. }
-            | WorkflowCommand::PublishDurableProgress { .. }
-            | WorkflowCommand::RecordLog { .. }
-            | WorkflowCommand::SpawnDetachedChildWorkflow { .. }
-            | WorkflowCommand::CancelRaceLosers { .. }
-            | WorkflowCommand::ArmTimer { .. }
-            | WorkflowCommand::CancelTimer { .. }
-            | WorkflowCommand::ReleaseMutex { .. } => {}
+            cmd if cmd.is_batch_bookkeeping() => {}
             WorkflowCommand::WaitForActivity { activity_id, .. } => activity_ids.push(*activity_id),
             _ => return None,
         }
@@ -184,27 +143,15 @@ pub(super) fn extract_started_timer_for_suspension(
 
     // Every other command must be bookkeeping, a signal wait or an external-workflow command.
     let is_valid = commands.iter().all(|cmd| {
-        matches!(
-            cmd,
-            WorkflowCommand::StartTimer { .. }
-                | WorkflowCommand::WaitForSignal { .. }
-                | WorkflowCommand::SignalExternalWorkflow { .. }
-                | WorkflowCommand::RequestCancelExternalWorkflow { .. }
-                | WorkflowCommand::AwaitExternalWorkflow { .. }
-                | WorkflowCommand::RecordMarker { .. }
-                | WorkflowCommand::RecordSideEffect { .. }
-                | WorkflowCommand::RecordUpdateResult { .. }
-                | WorkflowCommand::UpsertSearchAttributes { .. }
-                | WorkflowCommand::SetCurrentDetails { .. }
-                | WorkflowCommand::PublishProgress { .. }
-                | WorkflowCommand::PublishDurableProgress { .. }
-                | WorkflowCommand::RecordLog { .. }
-                | WorkflowCommand::SpawnDetachedChildWorkflow { .. }
-                | WorkflowCommand::CancelRaceLosers { .. }
-                | WorkflowCommand::ArmTimer { .. }
-                | WorkflowCommand::CancelTimer { .. }
-                | WorkflowCommand::ReleaseMutex { .. }
-        )
+        cmd.is_batch_bookkeeping()
+            || matches!(
+                cmd,
+                WorkflowCommand::StartTimer { .. }
+                    | WorkflowCommand::WaitForSignal { .. }
+                    | WorkflowCommand::SignalExternalWorkflow { .. }
+                    | WorkflowCommand::RequestCancelExternalWorkflow { .. }
+                    | WorkflowCommand::AwaitExternalWorkflow { .. }
+            )
     });
 
     if is_valid { Some(first_timer) } else { None }
@@ -215,30 +162,13 @@ pub(super) fn extract_started_timer_for_suspension(
 ///
 /// Returns `Some(children)`, with more than one child for parallel spawns. Returns
 /// `None` for a bookkeeping-only batch, or when any non-bookkeeping command is of
-/// another kind. Bookkeeping is the same set that `extract_single_command` skips.
+/// another kind. Bookkeeping is [`WorkflowCommand::is_batch_bookkeeping`].
 pub(super) fn extract_all_started_child_workflows(
     commands: &[WorkflowCommand],
 ) -> Option<Vec<StartedChildWorkflowCommand>> {
     let non_markers: Vec<&WorkflowCommand> = commands
         .iter()
-        .filter(|c| {
-            !matches!(
-                c,
-                WorkflowCommand::RecordMarker { .. }
-                    | WorkflowCommand::RecordSideEffect { .. }
-                    | WorkflowCommand::RecordUpdateResult { .. }
-                    | WorkflowCommand::UpsertSearchAttributes { .. }
-                    | WorkflowCommand::SetCurrentDetails { .. }
-                    | WorkflowCommand::PublishProgress { .. }
-                    | WorkflowCommand::PublishDurableProgress { .. }
-                    | WorkflowCommand::RecordLog { .. }
-                    | WorkflowCommand::SpawnDetachedChildWorkflow { .. }
-                    | WorkflowCommand::CancelRaceLosers { .. }
-                    | WorkflowCommand::ArmTimer { .. }
-                    | WorkflowCommand::CancelTimer { .. }
-                    | WorkflowCommand::ReleaseMutex { .. }
-            )
-        })
+        .filter(|c| !c.is_batch_bookkeeping())
         .collect();
 
     if non_markers.is_empty() {
@@ -520,6 +450,8 @@ pub(super) fn extract_mixed_suspension_batch(
             // `handle_suspended_workflow`, `plan_timer_lifecycle`,
             // `build_suspension_events`, `create_detached_child_executions` and
             // `apply_race_loser_cancellations`, exactly as on every other path.
+            // This arm lists the set of `WorkflowCommand::is_batch_bookkeeping`.
+            // It stays a list, so the match stays exhaustive.
             WorkflowCommand::RecordMarker { .. }
             | WorkflowCommand::RecordSideEffect { .. }
             | WorkflowCommand::RecordUpdateResult { .. }
