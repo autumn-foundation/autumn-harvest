@@ -301,15 +301,14 @@ impl SqliteRuntime {
         //   writer plus an occasional external reader (a monitoring/inspector
         //   connection coexists with the writer without an immediate
         //   `SQLITE_BUSY`). Persisted in the file header; a harmless no-op on an
-        //   in-memory database (always "memory"-journalled).
+        //   in-memory database (always "memory"-journalled). The busy handler
+        //   does not cover the switch, so [`crate::wal_mode::enter`] retries it.
         // - `busy_timeout = 5000` (ms): a second connection that races the
         //   writer's `BEGIN IMMEDIATE` claim lock retries briefly instead of
         //   failing instantly with `SQLITE_BUSY`.
-        conn.execute_batch(
-            "PRAGMA busy_timeout = 5000;\n\
-             PRAGMA journal_mode = WAL;\n\
-             PRAGMA synchronous = FULL;",
-        )?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+        crate::wal_mode::enter(conn)?;
+        conn.execute_batch("PRAGMA synchronous = FULL;")?;
         conn.execute_batch(schema::SCHEMA)?;
         conn.execute_batch(schema::APPEND_ONLY_GUARD)?;
         // A sanction row that a crash left would open the guard.

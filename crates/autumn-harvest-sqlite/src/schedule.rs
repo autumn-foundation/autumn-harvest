@@ -622,6 +622,13 @@ pub fn load_override(
     }))
 }
 
+/// The override fields that the column `column` stores as `json`.
+pub fn override_fields(json: &str, column: &str) -> SqliteResult<WorkflowSchedulePatch> {
+    serde_json::from_str::<OverrideFieldsJson>(json)
+        .map(OverrideFieldsJson::into_fields)
+        .map_err(|_| SqliteError::corrupt(column))
+}
+
 /// Merge `patch` over the stored override of `workflow_name` at `now`
 /// (issue #2390), and return the effective schedule.
 ///
@@ -637,9 +644,24 @@ pub fn set_override(
     reason: Option<&str>,
     now: i64,
 ) -> SqliteResult<WorkflowSchedule> {
+    let tx = conn.unchecked_transaction()?;
+    let effective = set_override_in(&tx, workflow_name, patch, (actor, reason), now)?;
+    tx.commit()?;
+    Ok(effective)
+}
+
+/// [`set_override`] inside the open transaction of `conn`. The caller
+/// commits, so the override can share its transaction with other writes.
+pub fn set_override_in(
+    conn: &Connection,
+    workflow_name: &str,
+    patch: &WorkflowSchedulePatch,
+    (actor, reason): (&str, Option<&str>),
+    now: i64,
+) -> SqliteResult<WorkflowSchedule> {
     refuse_unsupported_override(patch)?;
     let edit = |stored: WorkflowSchedulePatch| merge_workflow_fields(patch, &stored);
-    replace_override(conn, workflow_name, edit, (actor, reason), now)
+    replace_override_in(conn, workflow_name, edit, (actor, reason), now)
 }
 
 /// Replace the stored override of `workflow_name` with `edit` of it at
@@ -657,8 +679,22 @@ pub fn replace_override(
     now: i64,
 ) -> SqliteResult<WorkflowSchedule> {
     let tx = conn.unchecked_transaction()?;
-    let code = load_code(&tx, workflow_name)?;
-    let stored = load_override(&tx, workflow_name)?
+    let effective = replace_override_in(&tx, workflow_name, edit, (actor, reason), now)?;
+    tx.commit()?;
+    Ok(effective)
+}
+
+/// [`replace_override`] inside the open transaction `tx`. The caller
+/// commits.
+fn replace_override_in(
+    tx: &Connection,
+    workflow_name: &str,
+    edit: impl FnOnce(WorkflowSchedulePatch) -> WorkflowSchedulePatch,
+    (actor, reason): (&str, Option<&str>),
+    now: i64,
+) -> SqliteResult<WorkflowSchedule> {
+    let code = load_code(tx, workflow_name)?;
+    let stored = load_override(tx, workflow_name)?
         .map(|stored| stored.fields)
         .unwrap_or_default();
     let merged = edit(stored);
@@ -688,13 +724,12 @@ pub fn replace_override(
             now,
         ])?;
     }
-    write_row(&tx, &effective, &code, now)?;
+    write_row(tx, &effective, &code, now)?;
     // `write_row` keeps the stored pause. Return that pause, not the code one.
     let mut effective = effective;
     effective.paused = tx
         .prepare_cached("SELECT paused FROM harvest_schedules WHERE workflow_name = ?1")?
         .query_row([workflow_name], |row| row.get(0))?;
-    tx.commit()?;
     Ok(effective)
 }
 
@@ -791,6 +826,18 @@ pub const OVERRIDE_REFUSALS: &[Refusal<WorkflowSchedulePatch>] =
 /// Remove the schedule of `workflow_name`. Its runs keep running.
 pub fn delete(conn: &Connection, workflow_name: &str) -> SqliteResult<()> {
     let tx = conn.unchecked_transaction()?;
+    let removed = delete_in(&tx, workflow_name)?;
+    tx.commit()?;
+    if !removed {
+        return Err(SqliteError::ScheduleNotFound(workflow_name.to_string()));
+    }
+    Ok(())
+}
+
+/// [`delete`] inside the open transaction `tx`. Returns whether a schedule
+/// row existed. The caller commits, so the delete can share its
+/// transaction with other writes.
+pub fn delete_in(tx: &Connection, workflow_name: &str) -> SqliteResult<bool> {
     let removed = tx
         .prepare_cached("DELETE FROM harvest_schedules WHERE workflow_name = ?1")?
         .execute([workflow_name])?;
@@ -802,11 +849,7 @@ pub fn delete(conn: &Connection, workflow_name: &str) -> SqliteResult<()> {
     // schedule has a new id, so it shows no backfill.
     tx.prepare_cached("DELETE FROM harvest_backfill_log WHERE schedule_name = ?1")?
         .execute([workflow_name])?;
-    tx.commit()?;
-    if removed == 0 {
-        return Err(SqliteError::ScheduleNotFound(workflow_name.to_string()));
-    }
-    Ok(())
+    Ok(removed > 0)
 }
 
 /// Pause or resume the schedule of `workflow_name`.
@@ -823,6 +866,19 @@ pub fn set_paused(
     now: i64,
 ) -> SqliteResult<()> {
     let tx = conn.unchecked_transaction()?;
+    set_paused_in(&tx, workflow_name, paused, reason, now)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// [`set_paused`] inside the open transaction `tx`. The caller commits.
+pub fn set_paused_in(
+    tx: &Connection,
+    workflow_name: &str,
+    paused: bool,
+    reason: Option<&str>,
+    now: i64,
+) -> SqliteResult<()> {
     let Some((spec, was_paused, effective)) = tx
         .prepare_cached(
             "SELECT schedule_json, paused, effective_json FROM harvest_schedules \
@@ -866,7 +922,6 @@ pub fn set_paused(
             ])?;
         }
     }
-    tx.commit()?;
     Ok(())
 }
 

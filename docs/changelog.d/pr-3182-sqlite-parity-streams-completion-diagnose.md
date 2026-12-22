@@ -259,6 +259,19 @@ with `all_writable_shards` at build, as `try_build` does. Tests:
 `sqlite_plugin_slots`, and `schedule_fields` and `schedules` in the SQLite
 integration suite.
 
+**A crash during the move to slot mode keeps the schedule state.** The
+first boot in slot mode kept the pause and the override of a moved code
+schedule in memory only. A boot that stopped after the control file deleted
+the row, but before the slot took the state, lost both. The next boot then
+fired a paused schedule. Now the control file keeps the state in a handoff
+row, in the transaction of the delete. Each boot reads the rows before any
+slot opens. Each slot applies the state and records the take in one
+transaction, so a restart does not restore an old pause over a later
+change. Tests:
+`a_boot_that_stops_before_the_slot_takes_a_schedule_keeps_its_pause` and
+`a_resume_on_a_slot_after_the_move_outlives_a_restart` in
+`sqlite_plugin_slots`, and the `schedule_handoff` suite of the SQLite crate.
+
 **The SQLite list and describe show the replay-divergence block.** The
 SQLite list refused `nd_blocked=true` with a `400`, and the describe had no
 block fields. The list now keeps only the `RUNNING` runs that a divergence
@@ -328,6 +341,36 @@ override stay on the file of the request. Tests: the `shard_read_parity`
 module of the `sqlite_plugin_slots` suite, and
 `a_single_file_still_reports_shard_zero_and_complete` in the SQLite
 `read_parity` suite.
+
+**A failed trigger restore is reported.** A completion trigger create on
+Postgres writes each shard in turn. When a later shard fails, the route
+restores the earlier shards. Before, it dropped each failed restore with no
+log, so a shard could keep a trigger that the API reported as not written.
+Now each failed restore logs an error with the trigger id and the shard.
+The error body names the unrestored shards, and the status does not change.
+The SQLite store writes a trigger in one transaction, so it has no restore.
+Test: `test_trigger_failed_restore_names_the_unrestored_shard` in
+`completion_triggers_integration`.
+
+**A SQLite start closes a run at its own time.** A `cancel_running` start
+cancels a paused run of its key at once. A `TerminateIfRunning` start
+cancels each live run of its id. Before, these cancels read the wall clock.
+Under an injected clock or an as-of drive, a completion trigger fire then
+had the wrong time, and a child timeout could fire too early. Now each
+cancel uses the time of the start. Tests:
+`a_superseded_paused_run_closes_at_the_runtime_clock` and
+`a_scheduled_supersede_closes_at_the_as_of_time` in the SQLite
+`completion_trigger` suite, and
+`a_reuse_seal_closes_an_awaited_child_at_the_runtime_clock` in its
+`composition` suite.
+
+**A SQLite store open waits for another writer of a new file.** Each store
+open and the runtime open switch the file to WAL. On a new file the switch
+reads the file and then asks for the write lock. SQLite does not call the
+busy handler for that step. So an open failed with "database is locked"
+while another connection wrote to the file. Now `wal_mode::enter` tries
+the switch again until the busy timeout expires. Tests: the
+`store_open_wal` suite of the SQLite crate.
 
 **SQLite slot mode signals, cancels and awaits a run in another file
 (#2949).** A request to a run in another file used to fail

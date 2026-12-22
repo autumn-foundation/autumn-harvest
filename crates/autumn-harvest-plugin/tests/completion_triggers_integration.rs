@@ -2451,6 +2451,96 @@ async fn test_trigger_compensating_rollback_restores_existing() {
     assert_eq!(trigger.target_workflow_name, "initial_target_wf");
 }
 
+/// A failed compensating restore is reported, not dropped.
+///
+/// Shard 1 refuses the insert, so the route restores shard 0. Shard 0
+/// refuses the delete, so it keeps the new row. The error body names
+/// shard 0 and the trigger id. The status stays the `503` of the failed
+/// write.
+#[tokio::test]
+async fn test_trigger_failed_restore_names_the_unrestored_shard() {
+    use autumn_harvest::schema::harvest_completion_triggers::dsl as triggers_dsl;
+    let _lock = TEST_MUTEX
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ((shard0_url, shard1_url), _container) = setup_sharded_databases().await;
+    let pool0 = build_pool(&shard0_url);
+    let pool1 = build_pool(&shard1_url);
+
+    let refuse = |operation: &str| {
+        format!(
+            "CREATE FUNCTION refuse_trigger_write() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'test refuses the {operation}'; END $$; \
+             CREATE TRIGGER refuse_trigger_write BEFORE {operation} \
+             ON harvest_completion_triggers FOR EACH ROW \
+             EXECUTE FUNCTION refuse_trigger_write();"
+        )
+    };
+    let mut conn0 = pool0.get().await.unwrap();
+    conn0.batch_execute(&refuse("DELETE")).await.unwrap();
+    let mut conn1 = pool1.get().await.unwrap();
+    conn1.batch_execute(&refuse("INSERT")).await.unwrap();
+    drop(conn1);
+
+    let mut pools = BTreeMap::new();
+    pools.insert(ShardId::new(0), pool0.clone());
+    pools.insert(ShardId::new(1), pool1.clone());
+    let sharded_pool = ShardedDbPool::from_map(pools, ShardId::new(0));
+    let router = ShardRouter::new(
+        vec![ShardId::new(0), ShardId::new(1)],
+        vec![ShardId::new(0), ShardId::new(1)],
+        ShardId::new(0),
+    );
+
+    let api_state = HarvestApiState::new();
+    api_state.set_admin_auth_boundary(true);
+    api_state.install_storage_pool(HarvestDbPool::sharded(sharded_pool));
+    api_state.install(HarvestApiRuntime::new(
+        test_registry(),
+        Arc::new(DagCatalog::default()),
+        Arc::new(Vec::new()),
+        Some("completion-trigger-test-failed-restore".to_string()),
+        vec!["default".to_string()],
+        SchedulerMonitor::offline(),
+        HarvestRetentionRuntime::disabled(autumn_harvest::RetentionConfig::default()),
+        router.clone(),
+    ));
+    let app = harvest_api_router(api_state);
+
+    let trigger_id = uuid::Uuid::new_v4();
+    let (status, body) = post_json(
+        &app,
+        "/admin/completion-triggers",
+        json!({
+            "id": trigger_id,
+            "source_workflow_name": "source_wf",
+            "terminal_states": ["Completed"],
+            "target_workflow_name": "target_wf",
+            "input_mapping": {"type": "Passthrough"}
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body: {body}");
+    let detail = body["detail"].as_str().expect("the error has a detail");
+    assert!(
+        detail.contains("unrestored shards: [0]"),
+        "the detail names shard 0: {detail}"
+    );
+    assert!(
+        detail.contains(&trigger_id.to_string()),
+        "the detail names the trigger: {detail}"
+    );
+
+    let kept = triggers_dsl::harvest_completion_triggers
+        .find(trigger_id)
+        .first::<autumn_harvest::models::CompletionTriggerDb>(&mut conn0)
+        .await
+        .optional()
+        .unwrap();
+    assert!(kept.is_some(), "shard 0 keeps the row it could not restore");
+}
+
 #[tokio::test]
 async fn test_exact_pool_routing_cross_shard() {
     use autumn_harvest::completion_trigger::enforce_completion_triggers_outbox;

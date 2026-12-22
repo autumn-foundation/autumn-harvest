@@ -204,6 +204,60 @@ impl SqliteRuntime {
         schedule::load_override(&self.conn, workflow_name)
     }
 
+    /// Move the schedule of `workflow_name` off this file, for the slots
+    /// `targets`.
+    ///
+    /// One transaction copies the pause and the override into a handoff
+    /// row, and deletes the schedule. So a crash loses no operator state.
+    /// [`schedule_handoffs`](Self::schedule_handoffs) reads the row, and
+    /// [`take_schedule_handoff`](Self::take_schedule_handoff) applies it on
+    /// a slot file. A new move of the name replaces the old row.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::ScheduleNotFound`] when no schedule exists,
+    /// and [`SqliteError::Sqlite`] when a write fails. Nothing is written
+    /// then.
+    pub fn hand_off_schedule(
+        &mut self,
+        workflow_name: &str,
+        targets: &[autumn_harvest::types::ShardId],
+    ) -> SqliteResult<()> {
+        let now = (self.now_fn)().as_millisecond();
+        crate::schedule_handoff::hand_off(&self.conn, workflow_name, targets, now)
+    }
+
+    /// Every schedule that moved off this file, by workflow name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Corrupt`] for a stored value that does not
+    /// parse, and [`SqliteError::Sqlite`] if the query fails.
+    pub fn schedule_handoffs(&self) -> SqliteResult<Vec<crate::ScheduleHandoff>> {
+        crate::schedule_handoff::list(&self.conn)
+    }
+
+    /// Give the schedule row of `handoff` on this file its carried pause and
+    /// override, once.
+    ///
+    /// One transaction applies the state and records the take. Returns
+    /// `false`, and writes nothing, when this file took the handoff before.
+    /// So a later operator change on this file stays. An override that no
+    /// longer validates is left out with a warning.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::ScheduleNotFound`] when this file holds no row
+    /// of the name, and [`SqliteError::Sqlite`] when a write fails. Nothing
+    /// is written then.
+    pub fn take_schedule_handoff(
+        &mut self,
+        handoff: &crate::ScheduleHandoff,
+    ) -> SqliteResult<bool> {
+        let now = (self.now_fn)().as_millisecond();
+        crate::schedule_handoff::take(&self.conn, handoff, now)
+    }
+
     /// Every stored schedule, by workflow name (issue #2031).
     ///
     /// # Errors

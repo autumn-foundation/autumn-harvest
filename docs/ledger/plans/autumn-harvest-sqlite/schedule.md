@@ -58,7 +58,7 @@ Statements: 1. Backend: SQLite. Tables with no usable index: `harvest_schedule_d
 |---|---|---|
 | 1 | `SELECT id, schedule_name, target_kind, decision, reason_code, detail_json, occurred_at, next_fir...` | `harvest_schedule_decisions`: no usable index |
 
-## `delete`
+## `delete_in`
 
 Statements: 3. Backend: SQLite. Tables with no usable index: none.
 
@@ -168,7 +168,7 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 |---|---|---|
 | 1 | `INSERT INTO harvest_schedule_decisions (schedule_name, target_kind, decision, reason_code, detai...` | no table |
 
-## `replace_override`
+## `replace_override_in`
 
 Statements: 2. Backend: SQLite. Tables with no usable index: none.
 
@@ -217,7 +217,7 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 |---|---|---|
 | 1 | `UPDATE harvest_schedules SET next_run_at = ?2, due_at = ?3 WHERE workflow_name = ?1` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
 
-## `set_paused`
+## `set_paused_in`
 
 Statements: 4. Backend: SQLite. Tables with no usable index: none.
 

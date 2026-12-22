@@ -474,7 +474,7 @@ Statements: 2. Tables with no usable index: none.
 | 1 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_ex...` | `harvest_schedules`: Index Scan on `harvest_schedules_pkey` |
 | 2 | `SELECT $1` | no table |
 
-## `restore_shards`
+## `restore_shard`
 
 Statements: 2. Tables with no usable index: none.
 
