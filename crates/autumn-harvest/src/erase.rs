@@ -1556,14 +1556,14 @@ mod db {
     /// The cascade of children and the cascade of trigger targets share it,
     /// so both apply the same gates.
     ///
-    /// - It re-reads the state and the hold under a `FOR UPDATE` row lock
-    ///   (issue #747). The erase transaction of the caller locks only the
+    /// - It re-reads the state and the hold under a `FOR UPDATE` row lock.
+    ///   The erase transaction of the caller locks only the
     ///   caller row. The lock here serializes against `set_legal_hold`, so a
     ///   hold placed on this node after an unlocked list read is still seen.
     /// - A node that is not terminal is a skip. A held node is a deliberate
-    ///   skip, not a failure (issue #747). Its events stay intact.
-    /// - A node with no execution row is a summary-only node (issue #752,
-    ///   AC6). A summary row of a node on another shard is on that shard,
+    ///   skip, not a failure. Its events stay intact.
+    /// - A node with no execution row is a summary-only node. A summary
+    ///   row of a node on another shard is on that shard,
     ///   where `conn` already is.
     ///
     /// Every database error propagates to the caller.
@@ -1596,14 +1596,12 @@ mod db {
 
     /// Check out a connection to `shard` within a bound.
     ///
-    /// A bare `pool.get().await` can wait forever (issue #1263 item 10
-    /// follow-up). The caller keeps its own connection checked out for the
+    /// A bare `pool.get().await` can wait forever. The caller keeps its own connection checked out for the
     /// whole recursive descent, and the top-level call keeps a transaction
     /// open on it. Picture a node on shard A with a node on B, and a node
     /// on B with a node back on A. Once a pool is small or busy, that
     /// reciprocal chain can deadlock here. The bound turns that hang into a
-    /// reportable failure, as `worker::shard_acquire_bound` (issue #961)
-    /// does.
+    /// reportable failure, as `worker::shard_acquire_bound` does.
     async fn checkout_bounded(
         pool: &ShardedDbPool,
         shard: i32,
@@ -1627,8 +1625,8 @@ mod db {
     /// `true` when the node `exec_id` on shard `own` and the shard `target`
     /// share one physical database.
     ///
-    /// A small deployment can map two logical shards onto the same pool
-    /// (issue #1146). A second checkout from a pool that this call already
+    /// A small deployment can map two logical shards onto the same pool. A
+    /// second checkout from a pool that this call already
     /// holds one from can starve a `max_size = 1` pool. So a caller reuses
     /// its own connection for an aliased shard. A node with no known shard
     /// takes the shard that its id routes to.
