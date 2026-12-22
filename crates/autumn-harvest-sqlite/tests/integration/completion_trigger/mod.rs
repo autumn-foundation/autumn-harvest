@@ -173,10 +173,12 @@ fn infos() -> Vec<WorkflowInfo> {
 // ── Metrics ─────────────────────────────────────────────────────────────────
 
 /// A recorder that keeps each fire and each skip of a trigger, each
-/// admission block and bypass, and each supersede and cancelled end.
+/// admission block and bypass, each supersede and cancelled end, and each
+/// quota refusal.
 #[derive(Default)]
 struct Capture {
     fires: Mutex<Vec<(String, String)>>,
+    rejected: Mutex<Vec<(String, String)>>,
     skips: Mutex<Vec<(String, String)>>,
     blocked: Mutex<Vec<(String, String)>>,
     bypassed: Mutex<Vec<String>>,
@@ -208,6 +210,10 @@ impl Capture {
     fn take_cancelled(&self) -> Vec<String> {
         std::mem::take(&mut *self.cancelled.lock().unwrap())
     }
+
+    fn take_rejected(&self) -> Vec<(String, String)> {
+        std::mem::take(&mut *self.rejected.lock().unwrap())
+    }
 }
 
 impl MetricsRecorder for Capture {
@@ -234,6 +240,13 @@ impl MetricsRecorder for Capture {
 
     fn record_admission_bypassed(&self, producer: &str) {
         self.bypassed.lock().unwrap().push(producer.to_string());
+    }
+
+    fn record_quota_rejected(&self, workflow: &str, resource: &str) {
+        self.rejected
+            .lock()
+            .unwrap()
+            .push((workflow.to_string(), resource.to_string()));
     }
 
     fn record_concurrency_superseded(&self, workflow: &str) {

@@ -16,8 +16,8 @@ mod quota;
 mod status;
 mod throttle;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest::{ExecutionId, WorkflowInfo};
@@ -53,6 +53,39 @@ pub fn runtime(infos: &[WorkflowInfo]) -> (SqliteRuntime, Clock) {
     let clock = Clock(Arc::new(AtomicI64::new(T0)));
     clock.install(&mut rt);
     (rt, clock)
+}
+
+/// A recorder that keeps each `harvest.quota.rejected` sample, as
+/// `(workflow, resource)`.
+#[derive(Default)]
+pub struct Rejected(Mutex<Vec<(String, String)>>);
+
+impl Rejected {
+    /// Install a new recorder on `rt`.
+    pub fn install(rt: &mut SqliteRuntime) -> Arc<Self> {
+        let rejected = Arc::new(Self::default());
+        rt.set_metrics(rejected.clone());
+        rejected
+    }
+
+    /// Take the samples since the last call.
+    pub fn take(&self) -> Vec<(String, String)> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+impl autumn_harvest::telemetry::MetricsRecorder for Rejected {
+    fn record_quota_rejected(&self, workflow: &str, resource: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .push((workflow.to_owned(), resource.to_owned()));
+    }
+}
+
+/// The sample of one refusal of `workflow` at `resource`.
+pub fn rejected(workflow: &str, resource: &str) -> Vec<(String, String)> {
+    vec![(workflow.to_owned(), resource.to_owned())]
 }
 
 /// A runtime on a file in `dir`, with `infos` registered and a clock at

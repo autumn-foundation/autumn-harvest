@@ -10,7 +10,7 @@ use autumn_harvest::prelude::*;
 use autumn_harvest_sqlite::{RunState, SqliteRuntime};
 use serde_json::{Value, json};
 
-use super::{assert_replays, runtime};
+use super::{Rejected, assert_replays, rejected, runtime};
 
 /// One LLM step: check the budget, then record a call of 11 tokens and
 /// 3 micro-dollars.
@@ -95,8 +95,11 @@ fn with_step_and_clock(infos: &[autumn_harvest::WorkflowInfo]) -> (SqliteRuntime
 #[tokio::test]
 async fn a_run_budget_stops_further_llm_steps_once_exceeded() {
     let mut rt = with_step(&[run_budget_info()]);
+    let metrics = Rejected::install(&mut rt);
     let (exec, output) = run(&mut rt, "run_budget", "acme", 5).await;
     assert_eq!(output, json!({ "ran": 2, "resource": "run_llm_tokens" }));
+    // The refusal counts on the quota metric, under its LLM resource.
+    assert_eq!(metrics.take(), rejected("run_budget", "run_llm_tokens"));
     assert_eq!(
         rt.llm_ledger(exec).unwrap().len(),
         2,
