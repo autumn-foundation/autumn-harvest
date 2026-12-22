@@ -366,10 +366,12 @@ async fn history_exports_read_each_slot_and_name_its_shard() {
         .await;
     response.assert_ok();
     let body: Value = response.json();
+    // The sample reads in-flight runs only, so it names the files it read.
     assert_eq!(
-        exported_shards(&body),
-        BTreeSet::from([0, 8192, CONTROL]),
+        body["shard_coverage"]["inspected_shards"],
+        json!([0, 4096, 8192, 12288, CONTROL]),
         "{body}"
     );
+    assert_eq!(body["status"], "complete", "{body}");
     host.close_all().await;
 }
