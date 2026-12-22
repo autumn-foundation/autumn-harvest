@@ -786,11 +786,12 @@ async fn a_lost_tenure_deletes_the_projection_file() {
     };
     let _ = fx.add(&key, "late").await;
 
+    // The close deletes the file before it forgets the index. So wait for
+    // both, or the index check can run between the two steps.
     eventually("the fence deletes the projection file", async || {
-        !node.file(partition).exists()
+        !node.file(partition).exists() && !node.worker.has_entity_projection(exec).await
     })
     .await;
-    assert!(!node.worker.has_entity_projection(exec).await);
     let rows = node.query(&fx.pool, &key).await.expect("history");
     assert_eq!(rows.source, EntitySqlSource::History);
     assert!(!node.file(partition).exists(), "no tenure, no file");

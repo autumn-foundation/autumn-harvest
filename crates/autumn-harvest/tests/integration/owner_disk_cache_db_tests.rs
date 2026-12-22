@@ -836,11 +836,12 @@ async fn a_lost_tenure_deletes_the_partition_file() {
     };
     fx.signal(exec).await;
 
+    // The close deletes the file before it forgets the index. So wait for
+    // both, or the index check can run between the two steps.
     eventually("the fence deletes the partition file", async || {
-        !fx.file(partition).exists()
+        !fx.file(partition).exists() && !node.worker.has_disk_cached_execution(exec).await
     })
     .await;
-    assert!(!node.worker.has_disk_cached_execution(exec).await);
     node.stop().await;
     free_row(&mut fx.conn, partition).await;
 }
