@@ -52,9 +52,6 @@ use super::ops::{Audit, audit};
 use super::{HarvestSqlite, HarvestSqliteError};
 use crate::api::HarvestApiState;
 
-/// The shard id of every row. One file is one shard.
-const SHARD: i32 = 0;
-
 const RETRY_NOW_ROUTE: &str = "POST /workflows/{id}/activities/{activity_exec_id}/retry-now";
 const FAIL_NOW_ROUTE: &str = "POST /workflows/{id}/activities/{activity_exec_id}/fail-now";
 const COMPLETE_ROUTE: &str = "POST /activities/external/{token}/complete";
@@ -547,8 +544,9 @@ async fn heartbeat(
 
 // ── Handoff reads ────────────────────────────────────────────────────────────
 
-/// The operator row of one handoff, on shard `0`. It carries no payload.
-fn operator_row(handoff: ExternalHandoff) -> ExternalHandoffRow {
+/// The operator row of one handoff, on the shard of its file. It carries
+/// no payload.
+fn operator_row(handoff: ExternalHandoff, shard_id: i32) -> ExternalHandoffRow {
     ExternalHandoffRow {
         token: handoff.token,
         workflow_exec_id: handoff.execution_id,
@@ -560,7 +558,7 @@ fn operator_row(handoff: ExternalHandoff) -> ExternalHandoffRow {
         created_at: handoff.created_at,
         updated_at: handoff.updated_at,
         deadline_at: handoff.deadline_at,
-        shard_id: SHARD,
+        shard_id,
     }
 }
 
@@ -595,35 +593,42 @@ fn sqlite_filter(filters: &ExternalHandoffFilters) -> Result<ExternalHandoffFilt
     Ok(filter)
 }
 
-/// The operator rows that `filter` selects.
+/// The operator rows that `filter` selects, read from each file.
 async fn handoff_rows(
     state: &ApiState,
     filter: ExternalHandoffFilter,
-) -> Result<Vec<ExternalHandoffRow>, AutumnError> {
-    let rows = on_driver(&state.handle()?, move |runtime| {
-        runtime.list_external_handoffs(&filter)
+) -> Vec<crate::shard_fanout::ShardObservation<ExternalHandoffRow>> {
+    super::fanout::observe(state, |shard, handle| {
+        let filter = filter.clone();
+        async move {
+            let rows = on_driver(&handle, move |runtime| {
+                runtime.list_external_handoffs(&filter)
+            })
+            .await?;
+            Ok::<_, HarvestSqliteError>(
+                rows.into_iter()
+                    .map(|row| operator_row(row, shard))
+                    .collect(),
+            )
+        }
     })
     .await
-    .map_err(map_error)?;
-    Ok(rows.into_iter().map(operator_row).collect())
 }
 
 /// `GET /admin/external-handoffs`.
 ///
-/// The query keys, the order and the body are the Postgres ones. A filter
-/// on another shard reads nothing, and names that shard as unavailable.
+/// The query keys, the order and the body are the Postgres ones. Each file
+/// is one shard. A filter on a shard that no file serves names that shard
+/// as unavailable.
 async fn list_handoffs(
     State(state): State<ApiState>,
     RawQuery(raw_query): RawQuery,
 ) -> Result<Json<Value>, AutumnError> {
     let filters = crate::api::parse_external_handoff_query(raw_query.as_deref())?;
-    let rows = if filters.shard_id.is_none_or(|shard| shard == SHARD) {
-        handoff_rows(&state, sqlite_filter(&filters)?).await?
-    } else {
-        Vec::new()
-    };
-    Ok(Json(crate::api::one_shard_handoff_list(
-        rows, &filters, SHARD,
+    let observations = handoff_rows(&state, sqlite_filter(&filters)?).await;
+    Ok(Json(crate::api::fanout_handoff_list(
+        observations,
+        &filters,
     )))
 }
 
@@ -634,6 +639,6 @@ async fn get_handoff(
 ) -> Result<Json<Value>, AutumnError> {
     let token = crate::api::parse_external_token(&raw)?;
     let filter = ExternalHandoffFilter::new().token(token).limit(1);
-    let row = handoff_rows(&state, filter).await?.into_iter().next();
-    crate::api::one_shard_handoff_detail(row, token, SHARD).map(Json)
+    let observations = handoff_rows(&state, filter).await;
+    crate::api::fanout_handoff_detail(observations, token).map(Json)
 }

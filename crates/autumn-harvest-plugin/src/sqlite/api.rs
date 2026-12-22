@@ -2406,7 +2406,7 @@ async fn signal_by_id(
     let (route, row) = delivered.row().map_or_else(
         || {
             let summary = "business-id resolution failed";
-            let row = Row::failed(Some(target_id), summary, None);
+            let row = Row::failed(Some(target_id), summary, false);
             (SIGNAL_BY_ID_ROUTE, row)
         },
         |row| (SIGNAL_ROUTE, row),

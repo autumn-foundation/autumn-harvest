@@ -26,9 +26,6 @@ use super::api::ApiState;
 use crate::canary::{CanaryReport, CanaryRow, build_canary_report};
 use crate::shard_fanout::ShardObservation;
 
-/// The one shard of a Harvest file.
-const SHARD: i32 = 0;
-
 /// The queue of a probe whose name has no queue part.
 const QUEUE: &str = "default";
 
@@ -46,20 +43,22 @@ pub(super) fn routes(state: &ApiState) -> Router<()> {
 
 /// `GET /admin/canary`, as on Postgres.
 ///
-/// A disabled canary answers an empty, complete report. A failed read
-/// reports shard `0` as unavailable. It never answers an error status, as
-/// on Postgres.
+/// A disabled canary answers an empty, complete report. The probes run in
+/// the control file, so the report reads that file as its one shard. A
+/// failed read reports that shard as unavailable. It never answers an error
+/// status, as on Postgres.
 async fn canary(State(state): State<ApiState>) -> Result<Json<CanaryReport>, AutumnError> {
     let now = Timestamp::now();
     let Some(cfg) = state.flags.canary_config() else {
         return Ok(Json(CanaryReport::empty(now)));
     };
+    let shard = super::fanout::request_shard(&state);
     let expected: Vec<(String, i32)> = cfg
         .queues()
         .iter()
-        .map(|queue| (queue.clone(), SHARD))
+        .map(|queue| (queue.clone(), shard))
         .collect();
-    let observation = observe(&state).await;
+    let observation = observe(&state, shard).await;
     Ok(Json(build_canary_report(
         &expected,
         &[observation],
@@ -72,7 +71,7 @@ async fn canary(State(state): State<ApiState>) -> Result<Json<CanaryReport>, Aut
 ///
 /// A driver that is not running yet, and a failed read, give an observation
 /// with an error. The merge then names the shard as unavailable.
-async fn observe(state: &ApiState) -> ShardObservation<CanaryRow> {
+async fn observe(state: &ApiState, shard_id: i32) -> ShardObservation<CanaryRow> {
     let read = match state.handle.get() {
         Some(handle) => handle
             .read(|reader| reader.canary_rows(ROW_CAP))
@@ -82,12 +81,12 @@ async fn observe(state: &ApiState) -> ShardObservation<CanaryRow> {
     };
     match read {
         Ok(runs) => ShardObservation {
-            shard_id: SHARD,
+            shard_id,
             rows: runs.into_iter().filter_map(canary_row).collect(),
             error: None,
         },
         Err(error) => ShardObservation {
-            shard_id: SHARD,
+            shard_id,
             rows: Vec::new(),
             error: Some(error),
         },

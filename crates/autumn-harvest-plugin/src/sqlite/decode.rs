@@ -17,9 +17,6 @@ use axum::http::HeaderMap;
 use super::api::ApiState;
 use super::ops::{Audit, AuditOutcome, audit_outcome, audit_row};
 
-/// The shard of every SQLite audit row.
-const SHARD: i32 = 0;
-
 /// The codecs of a read, or `None` when the caller must see the stored
 /// values.
 pub(super) async fn decoder(
@@ -65,7 +62,7 @@ pub(super) async fn audit_decoded_from(
     };
     let outcome = AuditOutcome {
         status: STATUS_SUCCEEDED,
-        shard_id: Some(SHARD),
+        shard_id: Some(super::fanout::request_shard(state)),
         source,
         ..AuditOutcome::default()
     };
@@ -92,5 +89,13 @@ pub(super) async fn audit_decoded_request(
         target_id: None,
         route,
     };
-    audit_row(state, headers, &row, STATUS_SUCCEEDED, None, Some(SHARD)).await;
+    audit_row(
+        state,
+        headers,
+        &row,
+        STATUS_SUCCEEDED,
+        None,
+        Some(super::fanout::request_shard(state)),
+    )
+    .await;
 }

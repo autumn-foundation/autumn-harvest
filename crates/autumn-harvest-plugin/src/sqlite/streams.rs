@@ -56,9 +56,6 @@ use crate::stream_core::{
 /// The route template of the execution event stream, for its audit rows.
 const EVENT_STREAM_ROUTE: &str = "GET /executions/{exec_id}/events/stream";
 
-/// The shard of every SQLite audit row.
-const SHARD: i32 = 0;
-
 /// The stream routes. The execution event stream and the change stream are
 /// admin-gated.
 pub(super) fn routes(flags: &HarvestApiState) -> Router<ApiState> {
@@ -378,7 +375,15 @@ async fn audit_event_stream(
         target_id: Some(&target),
         route: EVENT_STREAM_ROUTE,
     };
-    audit_row(state, headers, &row, STATUS_SUCCEEDED, None, Some(SHARD)).await;
+    audit_row(
+        state,
+        headers,
+        &row,
+        STATUS_SUCCEEDED,
+        None,
+        Some(super::fanout::request_shard(state)),
+    )
+    .await;
 }
 
 /// `GET /executions/{exec_id}/events/stream`.

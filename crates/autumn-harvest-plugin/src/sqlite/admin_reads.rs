@@ -15,9 +15,9 @@
 //! - `GET /admin/codec/rotation` reports the progress of a codec key
 //!   rotation.
 //!
-//! The file is one shard, so each fan-out body names shard `0`. The pure
-//! steps of the Postgres routes build each body, so the two backends cannot
-//! drift on a field.
+//! Each file is one shard, as `super::fanout` names it, so a fan-out body
+//! names the shard of each file. The pure steps of the Postgres routes build
+//! each body, so the two backends cannot drift on a field.
 
 use std::time::Duration;
 
@@ -45,11 +45,7 @@ use crate::overrides_api::{
     OverridesView, ScheduleOverrideEntry, activity_default_entries, run_default_entries,
 };
 use crate::preflight::{PreflightCheckResult, PreflightReport, PreflightStatus, check};
-use crate::shard_fanout::ShardObservation;
 use crate::usage::{UsageParams, UsageResponse, build_usage_response};
-
-/// The one shard of a Harvest file.
-const SHARD: i32 = 0;
 
 /// The admin read routes. Each `/admin` route needs harvest admin, as on
 /// Postgres.
@@ -77,45 +73,42 @@ pub fn routes(flags: &HarvestApiState) -> Router<ApiState> {
 ///
 /// The route pins the active key once, before the read. So the body cannot
 /// show a finished rotation beside a key that a concurrent flip set. It only
-/// reads: it never rewrites a row and never moves the sweep. A failed read
-/// reports the shard as unavailable, never as zero rows remaining.
+/// reads: it never rewrites a row and never moves the sweep. It reads each
+/// file. A failed read reports its shard as unavailable, never as zero rows
+/// remaining.
 async fn codec_rotation(State(state): State<ApiState>) -> Result<Json<Value>, AutumnError> {
-    let handle = state.handle()?;
     let codecs = state.flags.payload_codecs();
     let active_key_id = codecs.active_key_id();
     let registered_key_ids = codecs.registered_key_ids();
-    let pinned = active_key_id.clone();
-    let read = handle
-        .read(move |reader| reader.codec_rotation_progress_against(&codecs, &pinned))
-        .await;
-    let observation = match read {
-        Ok(progress) => ShardObservation {
-            shard_id: SHARD,
-            rows: vec![(SHARD, progress)],
-            error: None,
-        },
-        Err(error) => ShardObservation {
-            shard_id: SHARD,
-            rows: Vec::new(),
-            error: Some(error.to_string()),
-        },
-    };
+    let observations = super::fanout::observe(&state, |shard, handle| {
+        let (codecs, pinned) = (codecs.clone(), active_key_id.clone());
+        async move {
+            let progress = handle
+                .read(move |reader| reader.codec_rotation_progress_against(&codecs, &pinned))
+                .await?;
+            Ok::<_, super::HarvestSqliteError>(vec![(shard, progress)])
+        }
+    })
+    .await;
     Ok(Json(crate::api::codec_rotation_report(
         &active_key_id,
         &registered_key_ids,
-        vec![observation],
+        observations,
     )))
 }
 
-/// The configuration view of a plugin that drives its file every `tick`.
+/// The configuration view of a plugin that drives its files every `tick`.
 ///
-/// The file is one shard that one writer serves. So the topology names
-/// shard `0`, and the pool has one connection.
+/// Each file is one shard that one writer serves, so the pool has one
+/// connection. `shard_ids` names the shard of each file. A lone file is
+/// shard `0`, and slot mode names each slot and the control file.
 pub(super) fn capture_config(
     worker: &WorkerConfig,
     caps: PayloadCapsView,
     tick: Duration,
+    shard_ids: Vec<i32>,
 ) -> EffectiveConfigView {
+    let configured = shard_ids.len() > 1;
     EffectiveConfigView::capture(
         worker,
         caps,
@@ -126,9 +119,9 @@ pub(super) fn capture_config(
         },
         tick,
         Some(ShardedInfo {
-            configured: false,
-            shard_count: 0,
-            shard_ids: vec![SHARD],
+            configured,
+            shard_count: if configured { shard_ids.len() } else { 0 },
+            shard_ids,
         }),
         None,
     )
@@ -137,8 +130,8 @@ pub(super) fn capture_config(
 /// `GET /admin/config`, as on Postgres.
 ///
 /// The `tls.stored` policy is the row of the control file. A failed read
-/// gives `null`, as on Postgres. A failed override read counts shard `0`
-/// in `unavailable_shards`.
+/// gives `null`, as on Postgres. A failed override read counts the shard of
+/// its file in `unavailable_shards`.
 async fn config(
     State(state): State<ApiState>,
 ) -> Result<Json<EffectiveConfigResponse>, AutumnError> {
@@ -146,7 +139,7 @@ async fn config(
     let view = handle.catalog().effective_config.clone().ok_or_else(|| {
         AutumnError::service_unavailable_msg("effective configuration not available")
     })?;
-    let overrides = Some(collect_overrides(&state, &handle).await.counts());
+    let overrides = Some(collect_overrides(&state).await.counts());
     let stored = super::tls_policy::read_stored(&state.flags)
         .await
         .unwrap_or_else(|error| {
@@ -162,52 +155,61 @@ async fn config(
 
 /// `GET /admin/overrides`, as on Postgres.
 ///
-/// A failed read names shard `0` in `unavailable_shards`. It never reads
-/// as an empty list.
+/// A failed read names the shard of its file in `unavailable_shards`. It
+/// never reads as an empty list.
 async fn overrides(State(state): State<ApiState>) -> Result<Json<OverridesView>, AutumnError> {
-    let handle = state.handle()?;
-    Ok(Json(collect_overrides(&state, &handle).await))
+    Ok(Json(collect_overrides(&state).await))
 }
 
-/// Every stored override of the file of `handle` and of the control file.
+/// Every stored override of each file and of the control file.
 ///
-/// The schedule overrides live in the file of the request. The run-default
+/// The schedule overrides live in the file of each schedule. The run-default
 /// and activity default overrides live in the control file. A failed read
-/// of any of them names shard `0` as unavailable, and the list keeps the
-/// rest, as on Postgres.
-async fn collect_overrides(state: &ApiState, handle: &HarvestSqlite) -> OverridesView {
+/// names the shard of its file as unavailable, and the list keeps the rest,
+/// as on Postgres.
+async fn collect_overrides(state: &ApiState) -> OverridesView {
     let mut view = OverridesView {
         schedule_overrides: Vec::new(),
         run_default_overrides: Vec::new(),
         activity_default_overrides: Vec::new(),
         unavailable_shards: Vec::new(),
     };
-    match handle
-        .read(autumn_harvest_sqlite::SqliteReader::schedule_overrides)
-        .await
-    {
-        Ok(rows) => {
-            view.schedule_overrides = rows
-                .into_iter()
+    let observations = super::fanout::observe(state, |shard, handle| async move {
+        let rows = handle
+            .read(autumn_harvest_sqlite::SqliteReader::schedule_overrides)
+            .await?;
+        Ok::<_, super::HarvestSqliteError>(
+            rows.into_iter()
                 .map(|row| ScheduleOverrideEntry {
-                    shard_ids: vec![SHARD],
+                    shard_ids: vec![shard],
                     summary: override_summary(row),
                 })
-                .collect();
-            // Postgres lists by kind, then name.
-            view.schedule_overrides.sort_by(|a, b| {
-                (&a.summary.kind, &a.summary.name).cmp(&(&b.summary.kind, &b.summary.name))
-            });
+                .collect(),
+        )
+    })
+    .await;
+    for observation in observations {
+        match observation.error {
+            Some(reason) => view.name_unavailable(observation.shard_id, reason),
+            None => view.schedule_overrides.extend(observation.rows),
         }
-        Err(error) => view.name_unavailable(SHARD, error.to_string()),
     }
+    // Postgres lists by kind, then name, then shards.
+    view.schedule_overrides.sort_by(|a, b| {
+        (&a.summary.kind, &a.summary.name, &a.shard_ids).cmp(&(
+            &b.summary.kind,
+            &b.summary.name,
+            &b.shard_ids,
+        ))
+    });
+    let control = super::fanout::request_shard(state);
     match super::type_defaults::stored_overrides(state).await {
         Ok(rows) => view.run_default_overrides = run_default_entries(rows),
-        Err(error) => view.name_unavailable(SHARD, error.to_string()),
+        Err(error) => view.name_unavailable(control, error.to_string()),
     }
     match super::type_defaults::stored_activity_overrides(state).await {
         Ok(rows) => view.activity_default_overrides = activity_default_entries(rows),
-        Err(error) => view.name_unavailable(SHARD, error.to_string()),
+        Err(error) => view.name_unavailable(control, error.to_string()),
     }
     view
 }
@@ -282,23 +284,19 @@ async fn usage(
         // overflow, as on Postgres.
         row_limit: max_groups.saturating_add(1),
     };
-    let observation = match handle.read(move |reader| reader.usage(&query)).await {
-        Ok(rows) => ShardObservation {
-            shard_id: SHARD,
-            rows: rows.into_iter().map(usage_shard_row).collect(),
-            error: None,
-        },
-        Err(error) => ShardObservation {
-            shard_id: SHARD,
-            rows: Vec::new(),
-            error: Some(error.to_string()),
-        },
-    };
+    let observations = super::fanout::observe(&state, |_, handle| {
+        let query = query.clone();
+        async move {
+            let rows = handle.read(move |reader| reader.usage(&query)).await?;
+            Ok::<_, super::HarvestSqliteError>(rows.into_iter().map(usage_shard_row).collect())
+        }
+    })
+    .await;
     let response = build_usage_response(
         params.from,
         params.to,
         &params.group_by,
-        vec![observation],
+        observations,
         max_groups,
     )
     .map_err(|error| {
@@ -336,13 +334,15 @@ fn usage_shard_row(row: UsageRow) -> UsageShardRow {
 /// wedged file cannot hide them.
 async fn preflight(State(state): State<ApiState>) -> Result<Json<PreflightReport>, AutumnError> {
     let handle = state.handle()?;
+    // The checks read the file of the request, as the shard of that file.
+    let shard = super::fanout::shard_of(&state, &handle);
     let api_reachability = api_reachability(&handle);
     let admin_auth_boundary = crate::preflight::check_admin_auth_boundary(&state.flags);
     let file_checks = tokio::time::timeout(crate::preflight::DB_CHECK_BUDGET, async {
         (
-            migrations(&handle).await,
-            driver_checks(&handle).await,
-            dlq_read_access(&handle).await,
+            migrations(&handle, shard).await,
+            driver_checks(&handle, shard).await,
+            dlq_read_access(&handle, shard).await,
         )
     })
     .await;
@@ -402,7 +402,7 @@ fn queues(handle: &HarvestSqlite) -> Vec<&'static str> {
 }
 
 /// The file has each table of the current schema.
-async fn migrations(handle: &HarvestSqlite) -> PreflightCheckResult {
+async fn migrations(handle: &HarvestSqlite, shard: i32) -> PreflightCheckResult {
     match handle
         .read(autumn_harvest_sqlite::SqliteReader::missing_schema_tables)
         .await
@@ -420,7 +420,7 @@ async fn migrations(handle: &HarvestSqlite) -> PreflightCheckResult {
             PreflightStatus::Fail,
             "the Harvest file lacks tables of the current schema",
             Some("Open the file with this plugin version, so its runtime migrates it."),
-            vec![SHARD],
+            vec![shard],
             json!({ "missing_tables": missing }),
         ),
         Err(error) => check(
@@ -428,7 +428,7 @@ async fn migrations(handle: &HarvestSqlite) -> PreflightCheckResult {
             PreflightStatus::Fail,
             "the schema of the Harvest file could not be read",
             Some("Check the path and the permissions of the Harvest file."),
-            vec![SHARD],
+            vec![shard],
             json!({ "error": error.to_string() }),
         ),
     }
@@ -438,7 +438,10 @@ async fn migrations(handle: &HarvestSqlite) -> PreflightCheckResult {
 ///
 /// The driver opens the file with the writer lock, and holds it while it
 /// runs. So a job that the driver runs proves both.
-async fn driver_checks(handle: &HarvestSqlite) -> (PreflightCheckResult, PreflightCheckResult) {
+async fn driver_checks(
+    handle: &HarvestSqlite,
+    shard: i32,
+) -> (PreflightCheckResult, PreflightCheckResult) {
     let readable = handle
         .read(|reader| reader.missing_schema_tables().map(drop))
         .await;
@@ -460,9 +463,9 @@ async fn driver_checks(handle: &HarvestSqlite) -> (PreflightCheckResult, Preflig
             "one or more configured shards are not readable and writable by the Harvest role"
         },
         (!passed).then_some("Check the path, the disk and the permissions of the Harvest file."),
-        if passed { Vec::new() } else { vec![SHARD] },
+        if passed { Vec::new() } else { vec![shard] },
         json!({ "shards": [{
-            "shard_id": SHARD,
+            "shard_id": shard,
             "status": if passed { "pass" } else { "fail" },
             "readable": read_error.is_none(),
             "writable": write_error.is_none(),
@@ -486,7 +489,7 @@ async fn driver_checks(handle: &HarvestSqlite) -> (PreflightCheckResult, Preflig
                 PreflightStatus::Fail,
                 "the driver of the Harvest file does not answer",
                 Some("Restart the app. One process may hold the writer lock of a file."),
-                vec![SHARD],
+                vec![shard],
                 json!({ "held": false, "error": error }),
             )
         },
@@ -498,19 +501,19 @@ async fn driver_checks(handle: &HarvestSqlite) -> (PreflightCheckResult, Preflig
 ///
 /// The probe reads one row of the table, then counts the rows. The detail
 /// of the one shard holds the count, or the error of the failed read.
-async fn dlq_read_access(handle: &HarvestSqlite) -> PreflightCheckResult {
+async fn dlq_read_access(handle: &HarvestSqlite, shard_id: i32) -> PreflightCheckResult {
     let count = handle
         .read(|reader| {
             reader.list_dead_letters(1, None)?;
             reader.dead_letter_count()
         })
         .await;
-    let (status, shard) = count.map_or_else(
+    let (status, detail) = count.map_or_else(
         |_| {
             (
                 PreflightStatus::Fail,
                 json!({
-                    "shard_id": SHARD,
+                    "shard_id": shard_id,
                     "status": "fail",
                     "error": "dead-letter table is not readable",
                 }),
@@ -519,7 +522,7 @@ async fn dlq_read_access(handle: &HarvestSqlite) -> PreflightCheckResult {
         |count| {
             (
                 PreflightStatus::Pass,
-                json!({ "shard_id": SHARD, "status": "pass", "dead_letter_count": count }),
+                json!({ "shard_id": shard_id, "status": "pass", "dead_letter_count": count }),
             )
         },
     );
@@ -533,8 +536,8 @@ async fn dlq_read_access(handle: &HarvestSqlite) -> PreflightCheckResult {
             "dead-letter queue read access failed on one or more shards"
         },
         (!passed).then_some("Open the file with this plugin version, and check its permissions."),
-        if passed { Vec::new() } else { vec![SHARD] },
-        json!({ "shards": [shard] }),
+        if passed { Vec::new() } else { vec![shard_id] },
+        json!({ "shards": [detail] }),
     )
 }
 

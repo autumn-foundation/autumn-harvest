@@ -194,7 +194,7 @@ pub(crate) use errors::quota_exceeded_body;
 pub(crate) use external_activities::parse_external_token;
 #[cfg(feature = "sqlite")]
 pub(crate) use external_handoffs::{
-    one_shard_handoff_detail, one_shard_handoff_list, parse_external_handoff_query,
+    fanout_handoff_detail, fanout_handoff_list, parse_external_handoff_query,
 };
 #[cfg(feature = "sqlite")]
 pub(crate) use fairness::merge_paused_queue_rows;

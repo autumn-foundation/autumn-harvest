@@ -66,6 +66,21 @@ pub(super) fn shard_of(state: &ApiState, handle: &HarvestSqlite) -> i32 {
     }
 }
 
+/// The shard of the file that serves the request: the file of a tenant
+/// route or a slot route, else the control file.
+pub(super) fn request_shard(state: &ApiState) -> i32 {
+    super::api::request_file().map_or_else(
+        || {
+            if slot_fleet(state).is_some() {
+                CONTROL_SHARD
+            } else {
+                FILE_SHARD
+            }
+        },
+        |handle| shard_of(state, &handle),
+    )
+}
+
 /// The shards that a fan-out of the request reads, in ascending order.
 pub(super) fn expected(state: &ApiState) -> Vec<i32> {
     if let Some(handle) = super::api::request_file() {

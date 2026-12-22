@@ -414,7 +414,9 @@ async fn children_page(
             .map(api::WorkflowChildResponse::from)
             .collect(),
         next_cursor,
-        status: FanoutStatus::from_counts(1, 0),
+        // A child starts in the file of its parent, so one file holds the
+        // whole tree and the read is complete.
+        status: FanoutStatus::Complete,
         unavailable_shards: Vec::new(),
     }))
 }
@@ -523,7 +525,8 @@ fn lineage_report(
         },
         parent_close_policy: policy.and_then(|policy| policy.parse().ok()),
     }));
-    report.status = FanoutStatus::from_counts(1, 0);
+    // One file holds the whole tree, as for the children page.
+    report.status = FanoutStatus::Complete;
     Ok(report)
 }
 

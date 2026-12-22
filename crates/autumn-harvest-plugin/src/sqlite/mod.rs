@@ -383,12 +383,29 @@ impl StartParts {
     }
 
     /// The configuration that `GET /admin/config` reports, for a driver
-    /// that ticks every `tick`.
+    /// that ticks every `tick`, with the slot setup of slot mode.
     fn effective_config(
         &self,
         tick: Duration,
+        slots: Option<&slots::SlotSetup>,
     ) -> autumn_harvest::effective_config::EffectiveConfigView {
-        admin_reads::capture_config(&self.worker_config, self.payload_caps.clone(), tick)
+        let shard_ids = slots.map_or_else(
+            || vec![fanout::FILE_SHARD],
+            |setup| {
+                autumn_harvest::shard_rules::fleet_slot_shards(setup.shard_count)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|slot| slot.as_i32())
+                    .chain([fanout::CONTROL_SHARD])
+                    .collect()
+            },
+        );
+        admin_reads::capture_config(
+            &self.worker_config,
+            self.payload_caps.clone(),
+            tick,
+            shard_ids,
+        )
     }
 }
 
@@ -1200,9 +1217,9 @@ async fn start(
         replica_set: tenant_replica.is_some(),
         slots: slots::SlotSetup::resolve(&sqlite_config.slots, code_slots, &path),
     };
-    let files = choose_files(state, choice, &handles.slots).await?;
     let tick = Duration::from_millis(sqlite_config.tick_ms);
-    let effective_config = Arc::new(parts.effective_config(tick));
+    let effective_config = Arc::new(parts.effective_config(tick, choice.slots.as_ref()));
+    let files = choose_files(state, choice, &handles.slots).await?;
     let audit = parts.audit_store();
     let registry = Arc::new(Registry {
         workflows: parts.workflows,

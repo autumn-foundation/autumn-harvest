@@ -56,9 +56,6 @@ const BATCH_RESET_ROUTE: &str = "POST /workflows/batch_reset";
 const BATCH_START_ROUTE: &str = "POST /workflows/batch_start";
 const BATCH_SUBMIT_ROUTE: &str = "POST /batch-operations";
 
-/// The shard of each run of one file.
-const SHARD: i32 = 0;
-
 /// The batch routes. The writes need harvest admin, as on Postgres.
 pub fn routes(flags: &HarvestApiState) -> Router<ApiState> {
     let admin = middleware::from_fn_with_state(flags.clone(), crate::api::require_harvest_admin);
@@ -462,7 +459,8 @@ async fn submit_batch_operation(
     }
     let handle = state.handle()?;
     if request.dry_run {
-        return preview(&handle, action, request).await;
+        let shard = super::fanout::shard_of(&state, &handle);
+        return preview(&handle, shard, action, request).await;
     }
     if action == BatchAction::Signal
         && let Some(signal_name) = request.signal_name.as_deref()
@@ -533,9 +531,11 @@ async fn submit_batch_operation(
 /// The dry-run preview of a submission, with the Postgres fold.
 ///
 /// It skips the signal checks, as on Postgres. A preview reports the blast
-/// radius, not whether the signal is valid.
+/// radius, not whether the signal is valid. A batch runs on the file that
+/// takes its submission, so the preview reads that file only, as `shard`.
 async fn preview(
     handle: &HarvestSqlite,
+    shard: i32,
     action: BatchAction,
     request: SubmitBatchOperationRequest,
 ) -> Result<Response, AutumnError> {
@@ -551,7 +551,7 @@ async fn preview(
     .await
     .map_err(map_error)?;
     let outcome = ShardPreviewOutcome::Counted {
-        shard_id: SHARD,
+        shard_id: shard,
         count,
         sample_rows,
     };
