@@ -257,6 +257,11 @@ async fn bridge(ctx: &WorkflowContext, _n: i64) -> Result<Value, String> {
 }
 
 #[workflow]
+async fn completes(_ctx: &WorkflowContext, n: i64) -> Result<Value, String> {
+    Ok(json!(n))
+}
+
+#[workflow]
 async fn fails(_ctx: &WorkflowContext, _n: i64) -> Result<Value, String> {
     Err("boom".to_owned())
 }
@@ -296,6 +301,7 @@ fn base() -> HarvestPlugin {
             awaiting_parent,
             detaching_parent,
             bridge,
+            completes,
             fails,
             pinned
         ])
@@ -323,6 +329,25 @@ fn gpu_plugin() -> HarvestPlugin {
         labels: HashMap::from([("gpu".to_owned(), "true".to_owned())]),
         ..WorkerConfig::default()
     })
+}
+
+/// `plugin` on a worker that hosts sessions. The default worker hosts none.
+fn sessions(plugin: HarvestPlugin) -> HarvestPlugin {
+    plugin.worker(WorkerConfig {
+        max_concurrent_sessions: 4,
+        ..WorkerConfig::default()
+    })
+}
+
+/// Waits until the member row of the `pinned` run names its host.
+async fn wait_for_the_pin(dir: &Path, exec: &str) {
+    wait_rows(
+        dir,
+        exec,
+        "SELECT COUNT(*) FROM harvest_tasks WHERE exec_id = ?1 \
+         AND name = 'session_activity' AND session_worker_id IS NOT NULL",
+    )
+    .await;
 }
 
 fn app_of(dir: &Path, profile: &str, plugin: HarvestPlugin) -> TestClient {
@@ -615,12 +640,24 @@ async fn ac2_not_due_task_without_an_error_reports_deferred_not_retrying() {
 async fn ac6_running_with_no_pending_work_is_stalled() {
     let dir = tempfile::tempdir().unwrap();
     let client = app(dir.path());
-    let exec = start(&client, "napper").await;
-    diagnose_kind(&client, &exec, "sleeping_timer").await;
-    // The timer of the run goes, as the Postgres fixture has none.
-    raw(dir.path())
-        .execute("DELETE FROM harvest_timers WHERE exec_id = ?1", [&exec])
-        .unwrap();
+    let exec = start(&client, "completes").await;
+    diagnose_kind(&client, &exec, "terminal").await;
+    stop_driver(&client).await;
+    // The run opens again with its start event only, as the Postgres
+    // fixture seeds it. A replay then finds no wait.
+    let conn = raw(dir.path());
+    conn.execute(
+        "UPDATE harvest_executions SET state = 'RUNNING', output_json = NULL, \
+         closed_at = NULL WHERE exec_id = ?1",
+        [&exec],
+    )
+    .unwrap();
+    conn.execute(
+        "DELETE FROM harvest_events WHERE exec_id = ?1 \
+         AND json_extract(event_json, '$.type') <> 'WorkflowStarted'",
+        [&exec],
+    )
+    .unwrap();
 
     let body = diagnose(&client, &exec).await;
     assert_eq!(kind(&body), "no_pending_work", "{body}");
@@ -852,14 +889,37 @@ async fn diagnose_requires_admin() {
 }
 
 /// Twin of `ac2_saturated_rate_limit_bucket_reports_activity_rate_limited`.
-/// The first call takes the one token, so the second waits on the bucket.
+///
+/// The first call takes the one token. The gate then moves the second row to
+/// the refill time, so the row is not due. That is a deferral, with the
+/// drained bucket as its reason.
 #[tokio::test(flavor = "multi_thread")]
 async fn ac2_saturated_rate_limit_bucket_reports_activity_rate_limited() {
     let dir = tempfile::tempdir().unwrap();
     let client = app(dir.path());
     let exec = start(&client, "paced_twice").await;
+    let body = diagnose_kind(&client, &exec, "activity_deferred").await;
+    assert!(reasons(&body).contains(&"rate_limit_exhausted"), "{body}");
 
-    let body = diagnose_kind(&client, &exec, "activity_rate_limited").await;
+    // A body of another run keeps the driver busy, so no claim moves the
+    // row again. The row is then due while its bucket is still empty.
+    let held = start(&client, "held").await;
+    wait_rows(
+        dir.path(),
+        &held,
+        "SELECT COUNT(*) FROM harvest_tasks WHERE exec_id = ?1 AND state = 'RUNNING'",
+    )
+    .await;
+    raw(dir.path())
+        .execute(
+            "UPDATE harvest_tasks SET run_at = ?2 WHERE exec_id = ?1 \
+             AND state = 'PENDING' AND name = 'send_paced'",
+            rusqlite::params![exec, now_ms() - 1_000],
+        )
+        .unwrap();
+
+    let body = diagnose(&client, &exec).await;
+    assert_eq!(kind(&body), "activity_rate_limited", "{body}");
     assert_eq!(body["blocked_on"]["key"], "tenant:acme", "{body}");
     assert_eq!(body["health"], "healthy", "a bucket refills: {body}");
     assert!(reasons(&body).contains(&"rate_limit_exhausted"), "{body}");
@@ -1039,6 +1099,8 @@ async fn nd_blocked_execution_reports_the_block_not_healthy_dispatch() {
     let client = app(dir.path());
     let exec = start(&client, "napper").await;
     diagnose_kind(&client, &exec, "sleeping_timer").await;
+    // A later drive clears the marker, so no drive may run after the write.
+    stop_driver(&client).await;
     mark_nd_blocked(dir.path(), &exec, "activity mismatch at event 7", 4);
 
     let body = diagnose(&client, &exec).await;
@@ -1056,6 +1118,8 @@ async fn nd_block_outranks_a_wedged_activity_but_keeps_its_reason_codes() {
     let client = app(dir.path());
     let exec = start(&client, "ghost_call").await;
     diagnose_kind(&client, &exec, "activity_no_worker").await;
+    // A later drive clears the marker, so no drive may run after the write.
+    stop_driver(&client).await;
     mark_nd_blocked(dir.path(), &exec, "timer mismatch at event 3", 1);
 
     let body = diagnose(&client, &exec).await;
@@ -1109,37 +1173,51 @@ async fn awaited_child_is_still_reported_as_pending() {
 
 // ── Sessions and capabilities ───────────────────────────────────────────────
 
-/// Twin of `session_pinned_task_whose_host_is_gone_reports_no_worker`. The
-/// first app pins the session to its worker. The second app is a restart,
-/// so the host of the session is gone.
+/// Twin of `session_pinned_task_whose_host_is_gone_reports_no_worker`.
+///
+/// The first app pins the session to its worker, and does not register the
+/// member. The second app is a restart, so the host of the session is gone.
+/// A claim of the member then breaks the session. So a body of another run
+/// keeps the new driver busy while the member is due.
 #[tokio::test(flavor = "multi_thread")]
 async fn session_pinned_task_whose_host_is_gone_reports_no_worker() {
     let dir = tempfile::tempdir().unwrap();
     let exec = {
-        let client = app_of(dir.path(), "dev", base().activities(activities![hold]));
-        let exec = start(&client, "pinned").await;
-        wait_rows(
+        let client = app_of(
             dir.path(),
-            &exec,
-            "SELECT COUNT(*) FROM harvest_tasks WHERE exec_id = ?1 \
-             AND name = 'session_activity' AND session_worker_id IS NOT NULL",
-        )
-        .await;
+            "dev",
+            sessions(base().activities(activities![hold])),
+        );
+        let exec = start(&client, "pinned").await;
+        wait_for_the_pin(dir.path(), &exec).await;
         stop_driver(&client).await;
         exec
     };
-    let client = app(dir.path());
+    delay_open_rows(dir.path(), &exec, HOLD);
+    let client = app_of(dir.path(), "dev", sessions(plugin()));
+    let held = start(&client, "held").await;
+    wait_rows(
+        dir.path(),
+        &held,
+        "SELECT COUNT(*) FROM harvest_tasks WHERE exec_id = ?1 AND state = 'RUNNING'",
+    )
+    .await;
+    delay_open_rows(dir.path(), &exec, Duration::ZERO);
 
-    let body = diagnose_kind(&client, &exec, "activity_no_worker").await;
+    let body = diagnose(&client, &exec).await;
+    assert_eq!(kind(&body), "activity_no_worker", "{body}");
+    assert_eq!(body["blocked_on"]["queue"], "gpu", "{body}");
     assert_eq!(body["health"], "stalled", "{body}");
 }
 
-/// Twin of `session_pinned_task_whose_host_is_live_is_healthy`.
+/// Twin of `session_pinned_task_whose_host_is_live_is_healthy`. The member
+/// runs on the host that its session pins.
 #[tokio::test(flavor = "multi_thread")]
 async fn session_pinned_task_whose_host_is_live_is_healthy() {
     let dir = tempfile::tempdir().unwrap();
-    let client = app(dir.path());
+    let client = app_of(dir.path(), "dev", sessions(plugin()));
     let exec = start(&client, "pinned").await;
+    wait_for_the_pin(dir.path(), &exec).await;
 
     let body = diagnose_kind(&client, &exec, "healthy_in_progress").await;
     assert_eq!(body["health"], "healthy", "{body}");
@@ -1171,6 +1249,10 @@ async fn task_requiring_a_satisfied_capability_is_healthy() {
 
 /// The first app schedules `activity` before any app registers it, so its
 /// row stores no requirement. Returns the run.
+///
+/// The row becomes due after [`STARTUP_GRACE`]. The start of an app waits
+/// for its driver, and a driver that runs a holding body first delays that
+/// start by the whole body.
 async fn unsnapshotted_run(dir: &Path, workflow: &str, activity: &str) -> String {
     let client = app_of(dir, "dev", base());
     let exec = start(&client, workflow).await;
@@ -1180,7 +1262,23 @@ async fn unsnapshotted_run(dir: &Path, workflow: &str, activity: &str) -> String
     );
     wait_rows(dir, &exec, &sql).await;
     stop_driver(&client).await;
+    delay_open_rows(dir, &exec, STARTUP_GRACE);
     exec
+}
+
+/// How long a row waits, so that the next app starts before it is due.
+const STARTUP_GRACE: Duration = Duration::from_secs(2);
+
+/// Moves each open row of `exec` to `delay` from now.
+fn delay_open_rows(dir: &Path, exec: &str, delay: Duration) {
+    let due = now_ms() + i64::try_from(delay.as_millis()).unwrap();
+    raw(dir)
+        .execute(
+            "UPDATE harvest_tasks SET run_at = ?2 WHERE exec_id = ?1 \
+             AND state IN ('PENDING', 'RUNNING')",
+            rusqlite::params![exec, due],
+        )
+        .unwrap();
 }
 
 /// Twin of `unsnapshotted_task_is_gated_by_the_registered_requirements`.

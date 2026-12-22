@@ -13,6 +13,7 @@
 //! | `run-chain` | `reconstruct_legacy_chain_order`, `assemble_run_chain` |
 //! | `timeline` | `derive_timeline` |
 //! | `awaitables` | `drive_query_replay_async`, `classify_replayed_wait_set` |
+//! | `diagnose` | `diagnose_core::finish` |
 //! | `history/export` | `HistoryExportRun::export` |
 //! | `admin/history/exports` | `history_bundle::export_batch` |
 //! | `admin/history/export-sample` | `history_bundle::export_sample` |
@@ -747,9 +748,16 @@ pub(super) async fn awaitables(
     State(state): State<ApiState>,
     Path(IdParams { id }): Path<IdParams>,
 ) -> Result<Json<api::WorkflowAwaitablesResponse>, AutumnError> {
-    use autumn_harvest::awaitables::AWAITABLE_CATEGORY_CAP;
     let exec = parse_exec(&id)?;
-    let handle = state.handle()?;
+    awaitables_report(&state.handle()?, exec).await.map(Json)
+}
+
+/// The awaitables report of `exec`. The diagnose route replays with it too.
+async fn awaitables_report(
+    handle: &HarvestSqlite,
+    exec: ExecutionId,
+) -> Result<api::WorkflowAwaitablesResponse, AutumnError> {
+    use autumn_harvest::awaitables::AWAITABLE_CATEGORY_CAP;
     // One read decides the branch and loads the rows. A run that ends
     // between two reads then cannot answer as live with a terminal state.
     let read = handle
@@ -782,7 +790,7 @@ pub(super) async fn awaitables(
     let read = match read {
         Ok(read) => read,
         Err(run) => {
-            return Ok(Json(api::WorkflowAwaitablesResponse {
+            return Ok(api::WorkflowAwaitablesResponse {
                 execution_id: exec.to_string(),
                 workflow_id: run.workflow_id,
                 workflow_name: run.workflow_name,
@@ -794,7 +802,7 @@ pub(super) async fn awaitables(
                 truncated: false,
                 truncated_kinds: Vec::new(),
                 category_cap: AWAITABLE_CATEGORY_CAP,
-            }));
+            });
         }
     };
     let AwaitablesRows {
@@ -807,7 +815,7 @@ pub(super) async fn awaitables(
     let (wait_set, reason, mut projection) =
         wait_set(handle.catalog(), &run.workflow_name, replay, &rows, &timers).await;
     api::enrich_activity_deadlines(&mut projection, &deadlines);
-    Ok(Json(api::WorkflowAwaitablesResponse {
+    Ok(api::WorkflowAwaitablesResponse {
         execution_id: exec.to_string(),
         workflow_id: run.workflow_id,
         workflow_name: run.workflow_name,
@@ -819,7 +827,7 @@ pub(super) async fn awaitables(
         truncated: projection.truncated,
         truncated_kinds: projection.truncated_kinds,
         category_cap: projection.category_cap,
-    }))
+    })
 }
 
 /// The wait-set of a parked run, by a replay with the drive's handlers.
@@ -883,6 +891,111 @@ async fn wait_set(
     )
     .await;
     api::classify_replayed_wait_set(&ctx, outcome, rows, Some(timers))
+}
+
+// ── Diagnose ────────────────────────────────────────────────────────────────
+
+/// The route template of the diagnosis, for its decode audit row.
+const DIAGNOSE_ROUTE: &str = "GET /workflows/{id}/diagnose";
+
+/// How long the diagnosis waits for the driver to give its breakers.
+///
+/// The driver runs each activity body in its own turn. A long body keeps the
+/// driver busy, and a diagnosis must not wait for that body. A busy driver
+/// still runs, so its rows keep their live worker. The report then reads no
+/// breaker.
+const DRIVER_ANSWER_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The breakers of the driver, as a diagnosis reads them.
+///
+/// `list` prunes the window of each breaker and reads its phase, but never
+/// moves it. Only a claim moves a breaker from open to half-open.
+fn driver_breakers(
+    breakers: Option<&autumn_harvest::circuit_breaker::CircuitBreakerRegistry>,
+) -> crate::diagnose_core::DiagnoseBreakers {
+    breakers.map_or_else(Default::default, |breakers| {
+        crate::diagnose_core::DiagnoseBreakers {
+            tracked: breakers.tracked_activity_names().to_vec(),
+            phases: breakers
+                .list(std::time::Instant::now())
+                .into_iter()
+                .map(|snap| (snap.activity_name.clone(), snap))
+                .collect(),
+        }
+    })
+}
+
+/// `GET /workflows/{id}/diagnose` (issue #809). Admin only, as on Postgres.
+///
+/// The file gives the facts, and the driver is the one worker of the file.
+/// The shared `finish` gives the verdict, so both backends share one rule.
+/// The report writes nothing and never moves a breaker. It decodes the one
+/// error that it surfaces, and audits that decode as Postgres does.
+pub(super) async fn diagnose(
+    State(state): State<ApiState>,
+    Path(IdParams { id }): Path<IdParams>,
+    headers: HeaderMap,
+    session: Option<axum::Extension<Session>>,
+) -> Result<Json<crate::diagnose_core::WorkflowDiagnoseResponse>, AutumnError> {
+    let exec = parse_exec(&id)?;
+    let decoder = super::decode::decoder(&state, session).await;
+    let handle = state.handle()?;
+    // This instant backs the event age only. It is never compared.
+    let report_started_at = Timestamp::now();
+    let driver = tokio::time::timeout(
+        DRIVER_ANSWER_BUDGET,
+        handle.run(|runtime| runtime.circuit_breakers()),
+    )
+    .await;
+    let (driver_runs, breakers) = match driver {
+        Ok(Ok(breakers)) => (true, Some(breakers)),
+        Ok(Err(_)) => (false, None),
+        Err(_) => (true, None),
+    };
+    // `now` follows the breaker read at once. Each comparison of the report
+    // uses it, so a cooldown that already ended reads as ended.
+    let now = Timestamp::now();
+    let breakers = driver_breakers(breakers.as_deref());
+    let facts = handle
+        .read(move |reader| reader.diagnose_facts(exec, now))
+        .await
+        .map_err(|error| match error {
+            super::HarvestSqliteError::Sqlite(SqliteError::ExecutionNotFound(_)) => {
+                AutumnError::not_found_msg(format!(
+                    "workflow execution {exec} not found \
+                     (classic DAG runs are not on the execution path)"
+                ))
+            }
+            other => map_error(other),
+        })?;
+    let catalog = handle.catalog();
+    let liveness = super::diagnose::SqliteLiveness {
+        driver_runs,
+        worker_id: catalog.worker_id.clone(),
+        labels: catalog.worker_labels.clone(),
+        activities: catalog.activities.keys().cloned().collect(),
+        workflow_registered: catalog
+            .workflows
+            .iter()
+            .any(|info| info.name == facts.run.workflow_name),
+    };
+    let mut snapshot =
+        super::diagnose::snapshot(exec, facts, report_started_at, now, &catalog.requirements);
+    snapshot.breakers = breakers;
+    let replay_handle = handle.clone();
+    let replay = move || async move { awaitables_report(&replay_handle, exec).await };
+    let mut outcome = autumn_harvest::payload_codec::LossyDecodeOutcome::default();
+    let report = crate::diagnose_core::finish(
+        snapshot,
+        &liveness,
+        replay,
+        autumn_harvest_sqlite::DEFAULT_QUERY_TIMEOUT,
+        decoder.as_ref(),
+        &mut outcome,
+    )
+    .await;
+    super::decode::audit_decoded(&state, &headers, exec, DIAGNOSE_ROUTE, outcome).await;
+    Ok(Json(report))
 }
 
 // ── Stack ───────────────────────────────────────────────────────────────────

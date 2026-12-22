@@ -502,7 +502,7 @@ fn routes(flags: &HarvestApiState) -> Router<ApiState> {
 
 /// The read routes of issue #2468. See [`super::reads`].
 ///
-/// Summaries, logs and awaitables are admin routes on Postgres. The same
+/// Summaries, logs, awaitables and diagnose are admin routes on Postgres. The same
 /// gate guards them here. A route that reads no query key refuses one, as
 /// the core routes do.
 fn read_routes(flags: &HarvestApiState) -> Router<ApiState> {
@@ -544,6 +544,12 @@ fn read_routes(flags: &HarvestApiState) -> Router<ApiState> {
         .route(
             "/workflows/{id}/awaitables",
             get(reads::awaitables)
+                .route_layer(no_query.clone())
+                .route_layer(admin.clone()),
+        )
+        .route(
+            "/workflows/{id}/diagnose",
+            get(reads::diagnose)
                 .route_layer(no_query.clone())
                 .route_layer(admin.clone()),
         )

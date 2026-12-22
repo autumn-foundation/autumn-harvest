@@ -290,7 +290,7 @@ fn open_tasks(conn: &Connection, id: &str) -> SqliteResult<Vec<DiagnoseTaskRow>>
     let mut statement = conn.prepare_cached(
         "SELECT state, name, queue, attempt, last_error, run_at, rate_limit_key, \
                 concurrency_key, concurrency_cap, required_capabilities, session_id, \
-                session_worker_id, parked \
+                session_worker_id, parked, defaults_frozen \
          FROM harvest_tasks WHERE exec_id = ?1 AND state IN ('PENDING', 'RUNNING') \
          ORDER BY run_at, seq, task_id",
     )?;
@@ -312,7 +312,7 @@ fn open_tasks(conn: &Connection, id: &str) -> SqliteResult<Vec<DiagnoseTaskRow>>
                 session_id: None,
                 session_worker_id: row.get(11)?,
                 parked: row.get::<_, i64>(12)? != 0,
-                defaults_frozen: true,
+                defaults_frozen: row.get::<_, i64>(13)? != 0,
             },
             row.get::<_, Option<String>>(10)?,
         ))

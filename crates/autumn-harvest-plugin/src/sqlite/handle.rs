@@ -1202,6 +1202,14 @@ pub struct Catalog {
     pub run_defaults: Arc<autumn_harvest::run_defaults::RunDefaultsCache>,
     /// The fleet ceiling on the workflow `max_attempts` of a new run.
     pub max_workflow_attempts: Option<u32>,
+    /// The worker id of the driver. A session member runs only on the host
+    /// that its session pins.
+    pub worker_id: String,
+    /// The labels of the driver. A row runs only when they meet its
+    /// requirements.
+    pub worker_labels: HashMap<String, String>,
+    /// The `requires` of each `#[activity]` that declares one, by name.
+    pub requirements: HashMap<String, String>,
     /// The configuration that `GET /admin/config` reports.
     pub effective_config:
         Option<std::sync::Arc<autumn_harvest::effective_config::EffectiveConfigView>>,
@@ -1304,6 +1312,13 @@ impl Catalog {
                 .collect(),
             run_defaults: Arc::clone(&registry.run_defaults),
             max_workflow_attempts: registry.run_ceilings.max_workflow_attempts,
+            worker_id: registry.worker_id.clone(),
+            worker_labels: registry.worker_labels.clone(),
+            requirements: registry
+                .activities
+                .iter()
+                .filter_map(|info| Some((info.name.to_owned(), info.requires?.to_owned())))
+                .collect(),
             effective_config: registry.effective_config.clone(),
             state: Arc::downgrade(&registry.state),
         }

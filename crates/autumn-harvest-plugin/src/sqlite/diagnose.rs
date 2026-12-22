@@ -5,9 +5,6 @@
 //! questions of each row for the one worker of a file: its driver. The shared
 //! `finish` then gives the verdict, so both backends share one rule.
 
-// The diagnose route reads these items. Until it does, only the tests do.
-#![cfg_attr(not(test), expect(dead_code, reason = "the diagnose route reads it"))]
-
 use std::collections::{HashMap, HashSet};
 
 use autumn_harvest::ExecutionId;
@@ -111,14 +108,15 @@ impl Liveness for SqliteLiveness {
 /// The shared snapshot of the facts of `exec`.
 ///
 /// `report_started_at` backs the event age only. `now` is the instant of
-/// every comparison, as the reader used it. The caller adds the breakers of
-/// the driver.
+/// every comparison, as the reader used it. `registered` holds the `requires`
+/// of each registered activity, by name. The caller adds the breakers of the
+/// driver.
 pub fn snapshot(
     exec: ExecutionId,
     facts: DiagnoseFacts,
     report_started_at: Timestamp,
     now: Timestamp,
-    _registered: &HashMap<String, String>,
+    registered: &HashMap<String, String>,
 ) -> DiagnoseSnapshot {
     let DiagnoseFacts {
         run,
@@ -150,7 +148,7 @@ pub fn snapshot(
         last_event_at,
     );
     snapshot.now = now;
-    snapshot.tasks = tasks.into_iter().map(task).collect();
+    snapshot.tasks = tasks.into_iter().map(|row| task(row, registered)).collect();
     snapshot.workflow_task = drive_due_at.map(workflow_task);
     snapshot.external_handoffs = external_handoffs;
     snapshot.children = children;
@@ -170,7 +168,19 @@ pub fn snapshot(
 /// row.
 const ACTIVITY_TASK: &str = "activity";
 
-fn task(row: DiagnoseTaskRow) -> DiagnoseTask {
+/// The neutral row of a task row.
+///
+/// A row that the run scheduled before its activity was registered stores no
+/// requirement. Its first claim freezes the registered `requires` and then
+/// gates on them. So the row takes them here, as the Postgres report falls
+/// back to the registry for a row with no snapshot. A frozen row keeps the
+/// value that it froze.
+fn task(row: DiagnoseTaskRow, registered: &HashMap<String, String>) -> DiagnoseTask {
+    let required_capabilities = row.required_capabilities.or_else(|| {
+        (!row.defaults_frozen)
+            .then(|| registered.get(&row.activity_name).cloned())
+            .flatten()
+    });
     DiagnoseTask {
         state: row.state,
         activity_name: Some(row.activity_name),
@@ -184,7 +194,7 @@ fn task(row: DiagnoseTaskRow) -> DiagnoseTask {
         concurrency_cap: row.concurrency_cap,
         task_type: ACTIVITY_TASK.to_owned(),
         required_build_id: None,
-        required_capabilities: row.required_capabilities.map(serde_json::Value::String),
+        required_capabilities: required_capabilities.map(serde_json::Value::String),
         session_id: row.session_id.map(|session| session.as_uuid()),
         sticky_worker_id: row.session_worker_id,
         // The driver runs the row in its own claim, so no row records a
