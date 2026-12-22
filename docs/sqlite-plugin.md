@@ -1426,7 +1426,9 @@ terminal run and of its terminal children, and answers the Postgres
 keeps outside the events: the task input, its heartbeat checkpoint, the
 output of a successful attempt and the input of an external activity
 handoff. `GET /admin/external-handoffs` then serves the tombstone as the
-input. See the PII erasure paragraph of
+input. It deletes each completion-trigger start of the run that waits in
+the outbox, and `trigger_outbox_rows_deleted` counts them, as on Postgres.
+See the PII erasure paragraph of
 [the SQLite backend guide](sqlite-backend.md). A run that is not terminal,
 or that is under an active legal hold, answers `409` with the Postgres
 text. A held child is a skip in the

@@ -89,6 +89,31 @@ CREATE TABLE harvest_completion_trigger_outbox (
 );
 ```
 
+### An erasure of the source drops a waiting start
+
+An outbox row holds the target input, and that input can copy the source
+output. So `POST /workflows/{id}/erase-payloads` deletes each outbox row of
+the erased run, in the erase transaction. Postgres and SQLite apply the same
+rule.
+
+* The row is deleted, not tombstoned. A tombstone would start the target with
+  `{"_harvest_erased": true}` as its input. The target never starts. Rerun,
+  reset, fork and redrive refuse an erased input for the same reason.
+* The fires row of each deleted pair records the outcome `source_erased`. A
+  re-evaluation then dedupes and starts nothing. The backup verify scan
+  excludes a resolved fire, so it reports no lost relay.
+* Every outbox row of the source goes, whatever its input mapping. The row
+  does not record its mapping. So a `Static` start that waits on a full quota
+  when its source is erased never starts.
+* `EraseOutcome.trigger_outbox_rows_deleted` counts the deleted rows. No
+  metric counts them. The fire counted `started` when the start was deferred.
+* On Postgres, the erasure waits for a relay that holds the claim of a row.
+  A claim after the erasure finds no row and starts nothing.
+
+Erasure does not reach a target that started before it. An inline target and
+a relayed target each hold the mapped input in their own run. Erase each
+target on its own.
+
 ---
 
 ## Builder API
@@ -279,7 +304,8 @@ A condition-skip is **resolved-skipped**, not silently dropped:
 * The `(source_exec_id, trigger_id)` row is inserted into
   `harvest_completion_trigger_fires` through the same `ON CONFLICT DO NOTHING` PK path a real
   fire uses, with the skip reason recorded in the additive `outcome` column
-  (`NULL` = fired, `condition_unmet` = skipped). A re-delivered terminal (e.g. the
+  (`NULL` = fired, `condition_unmet` = skipped). An erasure of the source
+  records `source_erased` over a start that waits in the outbox. A re-delivered terminal (e.g. the
   parent-close cascade re-entering evaluation) dedupes against that row exactly like a real
   fire — a skipped terminal can never late-fire, even if the condition is later loosened.
   Note the row's `fired_at` column records the **resolution** time — the moment the pair was
