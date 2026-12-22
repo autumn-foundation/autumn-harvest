@@ -89,9 +89,8 @@ enum Decision {
 
 /// Where the run of an exec id lives.
 enum Located {
-    /// The file that holds the run, and the key to close after the step
-    /// when the relay opened the file.
-    File(HarvestSqlite, Option<FleetDbKey>),
+    /// The file that holds the run.
+    File(HarvestSqlite),
     /// No file of the deployment can hold the run.
     Absent,
     /// The file cannot be read here.
@@ -260,11 +259,7 @@ impl Relay {
         };
         let answer = match target {
             ExternalTarget::ExecutionId(exec) => match self.file_of(*exec).await {
-                Located::File(file, opened) => {
-                    let answer = deliver(file, *exec, false).await;
-                    self.close(opened).await;
-                    answer
-                }
+                Located::File(file) => deliver(file, *exec, false).await,
                 Located::Absent => return Decision::Unknown,
                 Located::Uninspected => return Decision::Pending,
             },
@@ -286,13 +281,11 @@ impl Relay {
                         _ => Decision::Pending,
                     };
                 };
-                let Located::File(file, opened) = self.file_of_shard(shard).await else {
+                let Located::File(file) = self.file_of_shard(shard).await else {
                     return Decision::Pending;
                 };
                 let live = !autumn_harvest::erase::is_terminal_state(&run.state);
-                let answer = deliver(file, run.exec_id, true).await;
-                self.close(opened).await;
-                match answer {
+                match deliver(file, run.exec_id, true).await {
                     // The run moved after the fan-out. A later sweep finds it
                     // again, as the Postgres by-id verdict leaves it pending.
                     Ok(Ok(SignalAnswer::Failed(_) | SignalAnswer::NotFound)) if live => {
@@ -333,17 +326,11 @@ impl Relay {
         };
         match target {
             ExternalTarget::ExecutionId(exec) => match self.file_of(*exec).await {
-                Located::File(file, opened) => {
-                    let answer = cancel(file, *exec).await;
-                    self.close(opened).await;
-                    match answer {
-                        Ok(Ok(CancelAnswer::Cancelled | CancelAnswer::AlreadyTerminal)) => {
-                            delivered()
-                        }
-                        Ok(Ok(CancelAnswer::NotFound)) => Decision::Unknown,
-                        _ => Decision::Pending,
-                    }
-                }
+                Located::File(file) => match cancel(file, *exec).await {
+                    Ok(Ok(CancelAnswer::Cancelled | CancelAnswer::AlreadyTerminal)) => delivered(),
+                    Ok(Ok(CancelAnswer::NotFound)) => Decision::Unknown,
+                    _ => Decision::Pending,
+                },
                 Located::Absent => Decision::Unknown,
                 Located::Uninspected => Decision::Pending,
             },
@@ -363,9 +350,8 @@ impl Relay {
                     } => {
                         let live = !autumn_harvest::erase::is_terminal_state(&run.state);
                         if live {
-                            if let Located::File(file, opened) = self.file_of_shard(shard).await {
+                            if let Located::File(file) = self.file_of_shard(shard).await {
                                 let _ = cancel(file, run.exec_id).await;
-                                self.close(opened).await;
                             }
                             // The cancel stands. A later complete fan-out
                             // makes the assertion.
@@ -393,16 +379,14 @@ impl Relay {
     ) -> Decision {
         let mut run = target;
         for _ in 0..MAX_AWAIT_HOPS {
-            let (file, opened) = match self.file_of(run).await {
-                Located::File(file, opened) => (file, opened),
+            let file = match self.file_of(run).await {
+                Located::File(file) => file,
                 Located::Absent if run == target => return Decision::Unknown,
                 Located::Absent | Located::Uninspected => return Decision::Pending,
             };
             let answer = file
                 .run(move |runtime| runtime.external_await_answer(await_id, run))
                 .await;
-            drop(file);
-            self.close(opened).await;
             match answer {
                 Ok(Ok(AwaitAnswer::Outcome(event))) => return Decision::Record(event),
                 Ok(Ok(AwaitAnswer::NotFound)) if run == target => return Decision::Unknown,
@@ -419,10 +403,10 @@ impl Relay {
             return Located::Uninspected;
         };
         let Some((_, slots)) = fleet.slot_placement() else {
-            return Located::File(control.clone(), None);
+            return Located::File(control.clone());
         };
         match exec_target(slots, exec) {
-            ExecTarget::Control => Located::File(control.clone(), None),
+            ExecTarget::Control => Located::File(control.clone()),
             ExecTarget::Slot(key) => open_slot(fleet, &key).await,
             ExecTarget::Unknown(_) => Located::Absent,
         }
@@ -434,7 +418,7 @@ impl Relay {
             return Located::Uninspected;
         };
         if shard == ShardId::UNENCODED {
-            return Located::File(control.clone(), None);
+            return Located::File(control.clone());
         }
         let key = fleet
             .slot_placement()
@@ -445,20 +429,14 @@ impl Relay {
         }
     }
 
-    /// Close the slot file `opened` that a step of the relay opened, and
-    /// wait for the close. A file in use stays open.
-    async fn close(&self, opened: Option<FleetDbKey>) {
-        if let (Some(key), Some(fleet)) = (opened, self.fleet.get()) {
-            fleet.close_background(&key).await;
-        }
-    }
-
     /// Read the run of a by-id key in the control file and each slot file.
     /// With `key`, also check each file for a signal of that key.
     ///
-    /// It reads one file at a time, and closes each file that it opened
-    /// before it opens the next. So more slot files than `max_open` still
-    /// give a complete read, as the fan-out of a request does.
+    /// It reads one file at a time, and holds no handle between files. The
+    /// files that it opened stay open until the idle close, as for the
+    /// fan-out of a request. An open with no room closes another file
+    /// first. So more slot files than `max_open` still give a complete
+    /// read.
     async fn fan_out(&self, workflow_name: &str, workflow_id: &str, key: Option<&str>) -> Fanout {
         let mut fanout = Fanout::default();
         let (Some(fleet), Some(control)) = (self.fleet.get(), self.control.get()) else {
@@ -478,14 +456,8 @@ impl Relay {
             let Some(file_key) = key_of(slots, *slot) else {
                 continue;
             };
-            match open_tracked(fleet, &file_key).await {
-                Ok(Some((file, opened))) => {
-                    fanout.read(*slot, &file, wanted).await;
-                    drop(file);
-                    if opened {
-                        fleet.close_background(&file_key).await;
-                    }
-                }
+            match open_with_room(fleet, &file_key).await {
+                Ok(Some(file)) => fanout.read(*slot, &file, wanted).await,
                 Ok(None) => fanout.uninspected.push(UninspectedShard::new(
                     *slot,
                     format!("the fleet has no room to open {file_key} now (max_open)"),
@@ -506,19 +478,19 @@ impl Relay {
 /// The tries of one background open that finds no room.
 const ROOM_TRIES: usize = 4;
 
-/// Open the slot file `key` with a background open, only when it exists,
-/// and whether this open opened it. `None` is no room under `max_open`.
+/// Open the slot file `key` with a background open, only when it exists.
+/// `None` is no room under `max_open`.
 ///
 /// An open that finds no room closes one file that only background work
 /// used, and tries again. A bound keeps a busy fleet from holding the
 /// relay.
-async fn open_tracked(
+async fn open_with_room(
     fleet: &HarvestFleet,
     key: &FleetDbKey,
-) -> Result<Option<(HarvestSqlite, bool)>, HarvestSqliteError> {
+) -> Result<Option<HarvestSqlite>, HarvestSqliteError> {
     for _ in 0..ROOM_TRIES {
-        if let Some(found) = fleet.open_existing_tracked(key).await? {
-            return Ok(Some(found));
+        if let Some((file, _)) = fleet.open_existing_tracked(key).await? {
+            return Ok(Some(file));
         }
         if !fleet.close_any_background().await {
             break;
@@ -529,8 +501,8 @@ async fn open_tracked(
 
 /// Open the slot file `key` with a background open, only when it exists.
 async fn open_slot(fleet: &HarvestFleet, key: &FleetDbKey) -> Located {
-    match open_tracked(fleet, key).await {
-        Ok(Some((file, opened))) => Located::File(file, opened.then(|| key.clone())),
+    match open_with_room(fleet, key).await {
+        Ok(Some(file)) => Located::File(file),
         Ok(None) => Located::Uninspected,
         Err(HarvestSqliteError::Fleet(FleetError::NotFound { .. })) => Located::Absent,
         Err(error) => {
