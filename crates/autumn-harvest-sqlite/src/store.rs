@@ -886,9 +886,10 @@ pub fn set_start_fields(
 
 /// Copy the fields a successor inherits from `from` to `to`.
 ///
-/// They are the memo and the search attributes (issue #2027), the schedule
-/// (issue #2031) with its origin and slot, the concurrency and quota keys,
-/// and the completion-callback targets. A continue-as-new and a workflow
+/// They are the memo and the search attributes (issue #2027), and the
+/// schedule (issue #2031) with its origin and slot. They are also the
+/// concurrency and quota keys and the completion-callback targets. A
+/// continue-as-new and a workflow
 /// retry are the same logical run, as on Postgres.
 pub fn copy_inherited_fields(
     conn: &Connection,
