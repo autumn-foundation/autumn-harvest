@@ -143,6 +143,9 @@ pub struct DiagnoseTask {
     /// answer the CLAIMANT's own liveness for a `RUNNING` row -- a distinct
     /// question from whether the queue is claim-eligible right now.
     pub worker_id: Option<String>,
+    /// Whether a claim parked the row until the labels of a worker change.
+    /// A backend with no parked rows leaves it `false`.
+    pub parked: bool,
 }
 
 /// The open workflow task row of the run.
@@ -168,6 +171,9 @@ pub struct DiagnoseWorkflowTask {
     pub created_at: Option<jiff::Timestamp>,
     /// The timer fire instant that the row records.
     pub timer_fires_at: Option<jiff::Timestamp>,
+    /// Whether an operator hold on `queue_name` holds the row. A backend
+    /// whose queue holds cover only activity tasks sets it `false`.
+    pub held_by_queue_pause: bool,
 }
 
 /// The circuit breakers that this process can see.

@@ -91,6 +91,7 @@ fn pending_task(now: jiff::Timestamp) -> DiagnoseTask {
         session_id: None,
         sticky_worker_id: None,
         worker_id: None,
+        parked: false,
     }
 }
 
@@ -322,6 +323,7 @@ async fn the_workflow_task_liveness_feeds_the_workflow_task_facts() {
         sticky_worker_id: None,
         created_at: None,
         timer_fires_at: None,
+        held_by_queue_pause: true,
     });
     let mut liveness = FakeLiveness::live();
     liveness.workflow_task.has_live_worker = false;
@@ -861,4 +863,38 @@ fn local_circuit_snapshot_is_authoritative_only_for_a_sole_local_eligible_worker
         &[],
         Some("w-local")
     ));
+}
+
+/// A workflow task on a held queue, with the hold applying or not.
+fn workflow_task_on_a_held_queue(held_by_queue_pause: bool) -> DiagnoseSnapshot {
+    let mut snapshot = snapshot("RUNNING");
+    snapshot.paused_queues.insert("decisions".to_string());
+    snapshot.workflow_task = Some(DiagnoseWorkflowTask {
+        state: "PENDING".to_string(),
+        worker_id: None,
+        queue_name: "decisions".to_string(),
+        scheduled_at: snapshot.now - jiff::SignedDuration::from_secs(10),
+        required_build_id: None,
+        required_capabilities: None,
+        session_id: None,
+        sticky_worker_id: None,
+        created_at: None,
+        timer_fires_at: None,
+        held_by_queue_pause,
+    });
+    snapshot
+}
+
+#[tokio::test]
+async fn a_queue_hold_reports_a_held_workflow_task() {
+    let snapshot = workflow_task_on_a_held_queue(true);
+    let response = diagnose(snapshot, &FakeLiveness::live(), unused_replay).await;
+    assert_eq!(kind(&response), Some("workflow_queue_paused"));
+}
+
+#[tokio::test]
+async fn a_queue_hold_that_holds_no_workflow_task_leaves_it_claimable() {
+    let snapshot = workflow_task_on_a_held_queue(false);
+    let response = diagnose(snapshot, &FakeLiveness::live(), unused_replay).await;
+    assert_eq!(kind(&response), Some("healthy_in_progress"));
 }

@@ -769,6 +769,8 @@ pub async fn build_diagnosis_report(
                 session_id,
                 sticky_worker_id,
                 worker_id,
+                // Postgres parks no row. A capability miss releases the claim instead.
+                parked: false,
             },
         )
         .collect();
@@ -836,6 +838,8 @@ pub async fn build_diagnosis_report(
             sticky_worker_id,
             created_at: created_at.map(SqlTimestamp::to_jiff),
             timer_fires_at: timer_fires_at.map(SqlTimestamp::to_jiff),
+            // A queue hold holds the workflow tasks of the queue too.
+            held_by_queue_pause: true,
         },
     );
 

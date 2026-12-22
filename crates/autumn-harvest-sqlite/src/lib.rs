@@ -1029,6 +1029,7 @@ mod completion_callback;
 pub mod completion_trigger;
 mod composition;
 mod dead_letter;
+mod diagnose;
 mod dispatch;
 mod dispatch_pause;
 mod entity_state;
@@ -1102,6 +1103,7 @@ pub use crate::auth::{
 };
 pub use crate::calendar::{CalendarDetail, CalendarRow};
 pub use crate::dead_letter::{DeadLetter, DeadLetterSelection};
+pub use crate::diagnose::{DiagnoseFacts, DiagnoseRunRow, DiagnoseTaskRow};
 pub use crate::entity_state::EntityStateRow;
 pub use crate::error::{SqliteError, SqliteResult};
 pub use crate::external_task::{

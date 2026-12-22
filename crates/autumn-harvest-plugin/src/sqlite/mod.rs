@@ -46,6 +46,7 @@ mod completion_triggers;
 pub(crate) mod dags;
 mod dead_letters;
 mod decode;
+mod diagnose;
 mod driver;
 mod fence;
 mod fleet;
