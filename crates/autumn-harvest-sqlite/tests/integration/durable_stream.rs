@@ -750,3 +750,44 @@ async fn durable_progress_replays_with_zero_divergence() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn an_append_reads_the_stored_bounds_with_index_seeks() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::{Arc, Mutex};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bounds_seek.db");
+    let (_rt, exec) = running(&path).await;
+    let stored: Vec<_> = (0..2_000).map(|i| chunk(i, json!(i))).collect();
+    assert_eq!(append(&raw(&path), exec, &stored, 10_000), 2_000);
+
+    // A new connection runs the bounds read once, so its counter covers one run.
+    let mut conn = raw(&path);
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&steps);
+    conn.trace_v2(
+        TraceEventCodes::SQLITE_TRACE_PROFILE,
+        Some(move |event: TraceEvent<'_>| {
+            if let TraceEvent::Profile(statement, _) = event
+                && statement.sql().contains("stream_offset <")
+            {
+                let vm = statement.get_status(rusqlite::StatementStatus::VmStep);
+                seen.lock().unwrap().push(vm);
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        append(&conn, exec, &[chunk(2_000, json!(2_000))], 10_000),
+        1
+    );
+
+    let steps = steps.lock().unwrap().clone();
+    assert!(!steps.is_empty(), "the append read no bounds");
+    // Index seeks take a few dozen steps. A walk of the run's chunks takes thousands.
+    assert!(
+        steps.iter().all(|&vm| vm < 200),
+        "the bounds read walked the chunks: {steps:?}"
+    );
+}

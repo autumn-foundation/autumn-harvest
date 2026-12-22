@@ -142,15 +142,7 @@ fn append_in_tx(
     if truncated {
         return Ok(0);
     }
-    // The marker is not a real offset, so the bounds read leaves it out.
-    let (lowest, highest): (Option<i64>, Option<i64>) = conn
-        .prepare_cached(
-            "SELECT min(stream_offset), max(stream_offset) FROM harvest_stream_chunks \
-             WHERE exec_id = ?1 AND stream_offset < ?2",
-        )?
-        .query_row(params![id, DURABLE_STREAM_TRUNCATION_OFFSET], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })?;
+    let (lowest, highest) = stored_bounds(conn, &id)?;
     let stored = StoredStreamChunks {
         lowest,
         highest,
@@ -187,6 +179,25 @@ fn append_in_tx(
         ])?;
     }
     Ok(inserted)
+}
+
+/// The lowest and the highest real offset of the run of `id`.
+///
+/// The marker is not a real offset, so the read leaves it out. Each bound is
+/// its own subquery. `SQLite` reads a lone `min` or `max` with one index seek.
+/// It walks every stored chunk of the run when one query holds both.
+fn stored_bounds(conn: &Connection, id: &str) -> SqliteResult<(Option<i64>, Option<i64>)> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT \
+             (SELECT min(stream_offset) FROM harvest_stream_chunks \
+              WHERE exec_id = ?1 AND stream_offset < ?2), \
+             (SELECT max(stream_offset) FROM harvest_stream_chunks \
+              WHERE exec_id = ?1 AND stream_offset < ?2)",
+        )?
+        .query_row(params![id, DURABLE_STREAM_TRUNCATION_OFFSET], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?)
 }
 
 /// The count of stored chunks of the run of `id`, for the cap.
