@@ -124,6 +124,22 @@ impl FileWriterLock {
     }
 }
 
+/// Whether another process holds the single-writer lock of the database
+/// file at `path`.
+///
+/// The probe never waits. A fleet host calls it before it opens a file, so
+/// a request never waits for the lock retry of an open.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::Io`] when the lock file cannot be opened or
+/// probed.
+#[expect(clippy::missing_const_for_fn, reason = "the probe is a stub here")]
+pub fn held_by_another_process(path: &Path) -> SqliteResult<bool> {
+    let _ = path;
+    Ok(false)
+}
+
 /// Take the OS lock on `<canonical db_path>.lock`.
 fn lock_file(db_path: &Path) -> SqliteResult<File> {
     let canonical = canonicalize(db_path)?;

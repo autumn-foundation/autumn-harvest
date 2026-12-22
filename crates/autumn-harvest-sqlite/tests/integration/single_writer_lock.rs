@@ -159,6 +159,44 @@ fn a_killed_holder_does_not_leave_a_stale_lock() {
     SqliteRuntime::open(&path).expect("the kernel must release a dead process's lock");
 }
 
+/// The probe of a fleet host sees the lock of another process at once, and
+/// sees it go when that process dies.
+#[test]
+fn a_probe_sees_the_lock_of_another_process() {
+    let (_dir, path) = temp_db();
+    drop(SqliteRuntime::open(&path).unwrap());
+    assert!(!autumn_harvest_sqlite::held_by_another_process(&path).unwrap());
+    let mut holder = ChildGuard(spawn_probe(&path, "hold"));
+    assert_eq!(probe_line(&mut holder.0), HOLDING);
+
+    let began = std::time::Instant::now();
+    assert!(autumn_harvest_sqlite::held_by_another_process(&path).unwrap());
+    assert!(
+        began.elapsed() < std::time::Duration::from_millis(25),
+        "the probe never waits for the lock: {:?}",
+        began.elapsed()
+    );
+
+    holder.0.kill().unwrap();
+    holder.0.wait().unwrap();
+    assert!(!autumn_harvest_sqlite::held_by_another_process(&path).unwrap());
+    SqliteRuntime::open(&path).expect("the probe releases what it tried");
+}
+
+/// A lock of this process is no sibling. A file with no database is free.
+#[test]
+fn a_probe_does_not_count_a_lock_of_this_process() {
+    let (dir, path) = temp_db();
+    let runtime = SqliteRuntime::open(&path).unwrap();
+    assert!(!autumn_harvest_sqlite::held_by_another_process(&path).unwrap());
+    let err = SqliteRuntime::open(&path).err().expect("still one writer");
+    assert!(matches!(err, SqliteError::DatabaseLocked { .. }), "{err}");
+    drop(runtime);
+    let missing = dir.path().join("missing.sqlite3");
+    assert!(!autumn_harvest_sqlite::held_by_another_process(&missing).unwrap());
+    assert!(!missing.exists(), "a probe creates no database");
+}
+
 #[test]
 fn a_second_open_in_the_same_process_fails_until_the_first_drops() {
     let (_dir, path) = temp_db();
