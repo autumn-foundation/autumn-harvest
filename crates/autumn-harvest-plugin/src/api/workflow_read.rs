@@ -393,11 +393,14 @@ pub(super) async fn get_archived_workflow_history(
     headers: axum::http::HeaderMap,
     maybe_session: Option<Extension<Session>>,
     verified: Option<Extension<crate::tenant::VerifiedTenant>>,
-) -> Result<Json<autumn_harvest::history_export::HistoryExportDocument>, AutumnError> {
-    let exec_id = parse_execution_id(&id)?;
+) -> axum::response::Response {
+    let exec_id = match parse_execution_id(&id) {
+        Ok(exec_id) => exec_id,
+        Err(error) => return error.into_response(),
+    };
     let decoder = read_path_decoder(&api_state, extension_session(maybe_session)).await;
     let tenant = verified.map(|Extension(tenant)| tenant.as_str().to_owned());
-    let doc = fetch_archived_history(
+    let read = fetch_archived_history(
         &api_state,
         &headers,
         exec_id,
@@ -406,8 +409,8 @@ pub(super) async fn get_archived_workflow_history(
         "GET /workflows/{id}/archived-history",
         None,
     )
-    .await?;
-    Ok(Json(doc))
+    .await;
+    crate::archived_history::answer(read)
 }
 
 pub(super) async fn get_workflow_result(

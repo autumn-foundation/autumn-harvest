@@ -11,6 +11,10 @@
 //!   the archive of another run gets a `503`, and the caller sees no event.
 //! - A tenant-bound read serves only an archive of its own tenant. Any other
 //!   archive is a `404`, the same answer as for a missing archive.
+//!
+//! A `404` for an archive of another tenant carries an
+//! [`ArchiveTenantRefusal`] in its response extensions. The tenant binding
+//! layer reads it and writes one `authz.deny` row. The body does not change.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,10 +24,68 @@ use autumn_harvest::payload_codec::{LossyDecodeOutcome, PayloadCodecs};
 use autumn_harvest::retention::HistoryArchiver;
 use autumn_harvest::types::ExecutionId;
 use autumn_web::error::AutumnError;
+use autumn_web::reexports::axum;
+use axum::Json;
+use axum::response::{IntoResponse, Response};
 
 /// The answer of a read that finds no archive for `exec_id`.
 fn not_found(exec_id: ExecutionId) -> AutumnError {
-    AutumnError::not_found_msg(format!("archived history for workflow execution {exec_id}"))
+    AutumnError::not_found_msg(not_found_text(exec_id))
+}
+
+/// The text of the `404`. A refusal and a missing archive share it.
+fn not_found_text(exec_id: ExecutionId) -> String {
+    format!("archived history for workflow execution {exec_id}")
+}
+
+/// The archive of `exec_id` belongs to another tenant than the read.
+///
+/// Its text is the text of a missing archive, so the answer names no tenant.
+#[derive(Debug)]
+struct OtherTenantArchive {
+    exec_id: ExecutionId,
+    owner: Option<String>,
+}
+
+impl std::fmt::Display for OtherTenantArchive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&not_found_text(self.exec_id))
+    }
+}
+
+impl std::error::Error for OtherTenantArchive {}
+
+/// The mark of a `404` that refuses the archive of another tenant.
+///
+/// The tenant binding layer takes it from the response and writes one
+/// `authz.deny` row. It never reaches the caller.
+#[derive(Clone, Debug)]
+pub struct ArchiveTenantRefusal {
+    /// The tenant that the archive records.
+    pub owner: Option<String>,
+}
+
+/// The answer of the archived-history API route on both backends.
+///
+/// A refusal of another tenant gets an [`ArchiveTenantRefusal`] in its
+/// response extensions.
+pub fn answer(read: Result<HistoryExportDocument, AutumnError>) -> Response {
+    match read {
+        Ok(doc) => Json(doc).into_response(),
+        Err(error) => {
+            let refusal =
+                error
+                    .downcast_ref::<OtherTenantArchive>()
+                    .map(|refused| ArchiveTenantRefusal {
+                        owner: refused.owner.clone(),
+                    });
+            let mut response = error.into_response();
+            if let Some(refusal) = refusal {
+                response.extensions_mut().insert(refusal);
+            }
+            response
+        }
+    }
 }
 
 /// Read the archive of `exec_id` from `archiver` under `timeout`.
@@ -80,7 +142,10 @@ pub async fn fetch_archived(
     if let Some(tenant) = tenant
         && doc.tenant.as_deref() != Some(tenant)
     {
-        return Err(not_found(exec_id));
+        return Err(AutumnError::not_found(OtherTenantArchive {
+            exec_id,
+            owner: doc.tenant,
+        }));
     }
     let mut outcome = LossyDecodeOutcome::default();
     if let Some(codecs) = decoder {

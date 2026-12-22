@@ -1221,7 +1221,6 @@ It can use only the routes in `TENANT_SCOPED_ROUTES`:
 - `GET /workflows/{id}/stream/durable`, the durable progress stream (#1974).
 - `GET /workflows/{id}/archived-history`. Retention removed the run, so the
   handler checks the tenant that the archive records. An archive of another tenant, or with no tenant, answers `404`.
-  This refusal writes no `authz.deny` row.
 
 Public routes such as `/health` also answer. The token scope still applies,
 so a `read` tenant token cannot cancel.
