@@ -211,6 +211,7 @@ fn task_row() -> DiagnoseTaskRow {
         session_id: None,
         session_worker_id: None,
         parked: true,
+        defaults_frozen: true,
     }
 }
 
@@ -247,7 +248,7 @@ fn the_snapshot_maps_the_run_and_each_side_table() {
         block_count: 3,
     });
     let now = t0() + SignedDuration::from_secs(5);
-    let snap = snapshot(exec, read, now, now);
+    let snap = snapshot(exec, read, now, now, &HashMap::new());
 
     assert_eq!(snap.run.execution_id, exec.to_string());
     assert_eq!(snap.run.workflow_id, "order-1");
@@ -276,7 +277,7 @@ fn the_snapshot_maps_the_run_and_each_side_table() {
 
 #[test]
 fn the_snapshot_maps_a_task_row_onto_the_neutral_row() {
-    let snap = snapshot(ExecutionId::new(), facts(), t0(), t0());
+    let snap = snapshot(ExecutionId::new(), facts(), t0(), t0(), &HashMap::new());
     let task = &snap.tasks[0];
     assert_eq!(task.state, "PENDING");
     assert_eq!(task.activity_name.as_deref(), Some("render"));
@@ -302,7 +303,7 @@ fn the_snapshot_maps_a_session_pin() {
     let session = autumn_harvest::SessionId::new();
     read.tasks[0].session_id = Some(session);
     read.tasks[0].session_worker_id = Some("worker-b".to_owned());
-    let snap = snapshot(ExecutionId::new(), read, t0(), t0());
+    let snap = snapshot(ExecutionId::new(), read, t0(), t0(), &HashMap::new());
     assert_eq!(snap.tasks[0].session_id, Some(session.as_uuid()));
     assert_eq!(snap.tasks[0].sticky_worker_id.as_deref(), Some("worker-b"));
 }
@@ -312,7 +313,7 @@ fn a_run_due_for_a_drive_gets_a_pending_workflow_task() {
     let mut read = facts();
     let due = t0() + SignedDuration::from_secs(600);
     read.drive_due_at = Some(due);
-    let snap = snapshot(ExecutionId::new(), read, t0(), t0());
+    let snap = snapshot(ExecutionId::new(), read, t0(), t0(), &HashMap::new());
     let task = snap.workflow_task.expect("a due run has a workflow task");
     assert_eq!(task.state, "PENDING");
     assert_eq!(task.worker_id, None);
@@ -331,7 +332,7 @@ fn a_terminal_run_maps_its_outcome() {
     read.run.state = "FAILED".to_owned();
     read.run.error = Some("boom".to_owned());
     read.run.closed_at = Some(t0());
-    let snap = snapshot(ExecutionId::new(), read, t0(), t0());
+    let snap = snapshot(ExecutionId::new(), read, t0(), t0(), &HashMap::new());
     assert_eq!(snap.run.state, "FAILED");
     assert_eq!(snap.run.error.as_deref(), Some("boom"));
     assert_eq!(snap.run.completed_at, Some(t0()));
@@ -343,7 +344,67 @@ fn a_paused_run_maps_its_pause() {
     read.run.state = "PAUSED".to_owned();
     read.run.paused_at = Some(t0());
     read.run.pause_actor = Some("oncall".to_owned());
-    let snap = snapshot(ExecutionId::new(), read, t0(), t0());
+    let snap = snapshot(ExecutionId::new(), read, t0(), t0(), &HashMap::new());
     assert_eq!(snap.run.paused_at, Some(t0()));
     assert_eq!(snap.run.pause_actor.as_deref(), Some("oncall"));
+}
+
+// ── Registered requirements ─────────────────────────────────────────────────
+
+/// The `requires` of each registered activity, by name.
+fn registered() -> HashMap<String, String> {
+    HashMap::from([("render".to_owned(), "gpu = true".to_owned())])
+}
+
+/// A row that the run scheduled before its activity was registered.
+fn unsnapshotted_row(activity: &str) -> DiagnoseTaskRow {
+    DiagnoseTaskRow {
+        activity_name: activity.to_owned(),
+        required_capabilities: None,
+        parked: false,
+        defaults_frozen: false,
+        ..task_row()
+    }
+}
+
+/// Twin of `unsnapshotted_task_is_gated_by_the_registered_requirements`. The
+/// first claim freezes the registered `requires`, so the row takes them.
+#[test]
+fn an_unsnapshotted_row_takes_the_registered_requirements() {
+    let mut read = facts();
+    read.tasks = vec![unsnapshotted_row("render")];
+    let snap = snapshot(ExecutionId::new(), read, t0(), t0(), &registered());
+    assert_eq!(
+        snap.tasks[0].required_capabilities,
+        Some(serde_json::Value::String("gpu = true".to_owned()))
+    );
+    let mut cpu = liveness();
+    cpu.labels = HashMap::from([("gpu".to_owned(), "false".to_owned())]);
+    cpu.activities.insert("render".to_owned());
+    assert!(!cpu.activity(&snap.tasks[0], false).has_live_worker);
+    let mut gpu = cpu.clone();
+    gpu.labels = HashMap::from([("gpu".to_owned(), "true".to_owned())]);
+    assert!(gpu.activity(&snap.tasks[0], false).has_live_worker);
+}
+
+/// Twin of `unsnapshotted_task_for_an_ungated_activity_is_unaffected`.
+#[test]
+fn an_unsnapshotted_row_of_an_ungated_activity_has_no_requirement() {
+    let mut read = facts();
+    read.tasks = vec![unsnapshotted_row("charge")];
+    let snap = snapshot(ExecutionId::new(), read, t0(), t0(), &registered());
+    assert_eq!(snap.tasks[0].required_capabilities, None);
+    assert!(liveness().activity(&snap.tasks[0], false).has_live_worker);
+}
+
+/// A frozen row keeps the value that it froze, as the claim reads it.
+#[test]
+fn a_frozen_row_ignores_the_registered_requirements() {
+    let mut read = facts();
+    read.tasks = vec![DiagnoseTaskRow {
+        defaults_frozen: true,
+        ..unsnapshotted_row("render")
+    }];
+    let snap = snapshot(ExecutionId::new(), read, t0(), t0(), &registered());
+    assert_eq!(snap.tasks[0].required_capabilities, None);
 }

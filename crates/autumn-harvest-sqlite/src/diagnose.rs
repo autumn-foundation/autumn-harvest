@@ -95,6 +95,9 @@ pub struct DiagnoseTaskRow {
     /// Whether a claim parked the row, because the labels of the worker do
     /// not meet its requirements.
     pub parked: bool,
+    /// Whether the row froze its options. A row that was scheduled before
+    /// its activity was registered freezes them at its first claim.
+    pub defaults_frozen: bool,
 }
 
 /// Everything that a diagnosis reads from one file.
@@ -309,6 +312,7 @@ fn open_tasks(conn: &Connection, id: &str) -> SqliteResult<Vec<DiagnoseTaskRow>>
                 session_id: None,
                 session_worker_id: row.get(11)?,
                 parked: row.get::<_, i64>(12)? != 0,
+                defaults_frozen: true,
             },
             row.get::<_, Option<String>>(10)?,
         ))

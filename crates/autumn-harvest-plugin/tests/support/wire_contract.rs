@@ -2227,3 +2227,108 @@ pub fn redrive_unknown_delivery_shape(reply: &Reply, delivery_id: &str) {
         "{reply:?}"
     );
 }
+
+// ── GET /workflows/{id}/diagnose ─────────────────────────────────────────────
+
+/// A diagnosis answer. A terminal run carries `terminal_outcome` and no
+/// `blocked_on`. Any other run carries a typed `blocked_on` and no outcome.
+/// Returns the `blocked_on` type, or `terminal`.
+pub fn diagnose_response_shape(body: &Value) -> String {
+    has_fields(
+        body,
+        &[
+            "execution_id",
+            "workflow_id",
+            "workflow_name",
+            "state",
+            "health",
+            "summary",
+            "last_event_age_seconds",
+            "contributing_reason_codes",
+            "wait_set",
+        ],
+    );
+    let fields: Vec<&str> = body
+        .as_object()
+        .map(|fields| fields.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    for field in &fields {
+        assert!(
+            [
+                "execution_id",
+                "workflow_id",
+                "workflow_name",
+                "state",
+                "health",
+                "blocked_on",
+                "summary",
+                "last_event_age_seconds",
+                "last_event_at",
+                "terminal_outcome",
+                "contributing_reason_codes",
+                "wait_set",
+                "wait_set_reason",
+            ]
+            .contains(field),
+            "a diagnosis has no field '{field}': {body}"
+        );
+    }
+    let health = body["health"].as_str().expect("health is a string");
+    assert!(
+        [
+            "healthy",
+            "degraded",
+            "stalled",
+            "blocked_external",
+            "terminal"
+        ]
+        .contains(&health),
+        "an unknown health '{health}': {body}"
+    );
+    assert!(
+        body["summary"].is_string(),
+        "the summary is a string: {body}"
+    );
+    assert!(
+        body["last_event_age_seconds"].is_null() || body["last_event_age_seconds"].is_f64(),
+        "the event age is a number or null: {body}"
+    );
+    if let Some(at) = body.get("last_event_at") {
+        assert!(
+            at.as_str()
+                .unwrap_or_default()
+                .parse::<jiff::Timestamp>()
+                .is_ok(),
+            "last_event_at is an RFC 3339 time: {body}"
+        );
+    }
+    for code in body["contributing_reason_codes"]
+        .as_array()
+        .expect("contributing_reason_codes is a list")
+    {
+        assert!(code.is_string(), "a reason code is a string: {body}");
+    }
+    let wait_set = body["wait_set"].as_str().expect("wait_set is a string");
+    assert!(
+        ["replayed", "history_only", "not_consulted"].contains(&wait_set),
+        "an unknown wait_set '{wait_set}': {body}"
+    );
+    if let Some(reason) = body.get("wait_set_reason") {
+        assert!(reason.is_string(), "{body}");
+        assert_eq!(
+            wait_set, "history_only",
+            "only a degraded wait set has a reason: {body}"
+        );
+    }
+    if health == "terminal" {
+        assert!(body.get("blocked_on").is_none(), "{body}");
+        let outcome = &body["terminal_outcome"];
+        assert_eq!(outcome["state"], body["state"], "{body}");
+        return "terminal".to_owned();
+    }
+    assert!(body.get("terminal_outcome").is_none(), "{body}");
+    body["blocked_on"]["type"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a live run carries a typed blocked_on: {body}"))
+        .to_owned()
+}

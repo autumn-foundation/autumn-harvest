@@ -59,6 +59,14 @@ async fn gated_wf(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Calls an activity that no runtime of this file registers.
+#[workflow]
+async fn orphan_call(ctx: &WorkflowContext, n: i64) -> Result<Value, String> {
+    ctx.execute_activity_raw("unregistered", json!(n), "default")
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// One token per thousand seconds, so a second call waits.
 #[activity(
     rate_limit_rps = 0.001,
@@ -655,5 +663,35 @@ async fn an_unknown_run_is_not_found() {
     assert!(
         matches!(err, SqliteError::ExecutionNotFound(id) if id == unknown),
         "{err}"
+    );
+}
+
+/// A row that the run scheduled before its activity was registered has no
+/// frozen options. Its first claim freezes the registered ones, so the
+/// plugin reads the registered requirements for it.
+#[tokio::test]
+async fn a_row_scheduled_before_its_registration_reads_back_unfrozen() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, path, _clock) = runtime(&dir);
+    rt.register_workflow(&orphan_call_info());
+    let orphan = rt.start_workflow("orphan_call", json!(1)).unwrap();
+    // The drive stores the row, then stops at the unregistered activity.
+    let stopped = rt.run_until_blocked(orphan).await;
+    assert!(
+        matches!(stopped, Err(SqliteError::UnregisteredActivity(_))),
+        "{stopped:?}"
+    );
+    let gated = rt.start_workflow("gated_wf", json!(7)).unwrap();
+    rt.run_until_blocked(gated).await.unwrap();
+
+    let read = facts(&path, orphan, ms(T0));
+    assert_eq!(read.tasks.len(), 1, "{read:?}");
+    assert_eq!(read.tasks[0].activity_name, "unregistered");
+    assert_eq!(read.tasks[0].required_capabilities, None);
+    assert!(!read.tasks[0].defaults_frozen, "{read:?}");
+    let read = facts(&path, gated, ms(T0));
+    assert!(
+        read.tasks[0].defaults_frozen,
+        "a schedule froze it: {read:?}"
     );
 }

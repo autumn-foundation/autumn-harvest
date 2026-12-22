@@ -118,6 +118,7 @@ pub fn snapshot(
     facts: DiagnoseFacts,
     report_started_at: Timestamp,
     now: Timestamp,
+    _registered: &HashMap<String, String>,
 ) -> DiagnoseSnapshot {
     let DiagnoseFacts {
         run,
