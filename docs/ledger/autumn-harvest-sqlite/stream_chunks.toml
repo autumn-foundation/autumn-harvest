@@ -31,6 +31,14 @@ tables = ["harvest_stream_chunks"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/stream_chunks.md"
 
+["stored_bounds"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_stream_chunks"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/stream_chunks.md"
+
 ["stored_count"]
 driver = "per_task"
 backend = ["sqlite"]
