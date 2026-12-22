@@ -345,7 +345,7 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `UPDATE harvest_executions SET started_at = ?2, memo = ?3, search_attrs = ?4 WHERE exec_id = ?1` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
+| 1 | `UPDATE harvest_executions SET started_at = ?2, memo = ?3, search_attrs = ?4, completion_callbacks = ...` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
 
 ## `set_terminal_with_reason`
 

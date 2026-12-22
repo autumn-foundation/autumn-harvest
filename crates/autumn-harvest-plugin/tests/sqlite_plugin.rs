@@ -166,6 +166,9 @@ mod stream_parity;
 #[path = "sqlite_plugin/completion_trigger_parity.rs"]
 mod completion_trigger_parity;
 
+#[path = "sqlite_plugin/completion_callback_parity.rs"]
+mod completion_callback_parity;
+
 /// A value given to `HarvestPlugin::state`. The activity reads it back.
 #[derive(Debug)]
 struct Prefix(&'static str);

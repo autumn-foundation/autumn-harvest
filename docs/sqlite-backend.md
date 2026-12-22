@@ -2439,6 +2439,46 @@ serves `GET` and `POST /admin/completion-triggers` with the Postgres
 status codes and body. See
 [§12](#12-gaps-and-follow-ups) for the queue gap.
 
+### Completion callbacks
+
+A completion callback sends the terminal result of a run to a URL. Both
+backends plan the delivery rows with `autumn_harvest::completion_callback`,
+so a filter, an SSRF check and an envelope decide each row the same way.
+See [Completion callbacks](completion-callbacks.md) for the targets, the
+allowlist and the envelope.
+
+```rust
+use autumn_harvest_sqlite::StartOptions;
+
+let options = StartOptions::new().completion_callbacks(json!([
+    { "url": "https://hook.example/done", "filter": { "type": "AnyTerminal" } }
+]));
+```
+
+- `set_completion_callback_config` gives a runtime its config. Each
+  runtime keeps its own, so two tenants in one process sign with their own
+  secrets. The plugin builds it from `HarvestPlugin::completion_callbacks`
+  and the `completion_callback_*` builder options. With no deliverer, it
+  uses the HTTP deliverer, as Postgres does.
+- The terminal transaction writes one `harvest_completion_deliveries` row
+  for each default and per-run target whose filter matches. A repeat of the
+  terminal writes no second row. The row holds the envelope in the column
+  form of the codec, and the retry policy of that moment.
+- A target that the live allowlist refuses writes no row. The warning
+  names its origin only, so a token in the URL stays out of the logs.
+- A stored value that does not decode sends no per-run callback, and logs a
+  warning with the exec id. Postgres logs the same warning.
+- A retry, a continue-as-new, a reset, a fork and a rerun keep the targets
+  of their source. A debounce and a batch merge the targets of each
+  admission. A recorded fork and a quiet live fork write no row.
+- A live fork and a rerun check the stored targets of their source again.
+  A value that does not decode, or a target that the allowlist now refuses,
+  is `SqliteError::StoredCallbackTargets` and writes nothing.
+
+The rows wait in the file. This backend does not send them yet, and an
+erasure and a codec rotation do not touch their payload yet. See
+[§12](#12-gaps-and-follow-ups).
+
 ---
 
 ## 9a. External activities
@@ -2886,6 +2926,8 @@ implementation does not ship. The silent gaps follow the list.
 - A schedule `queue_name`: #2948. A schedule `all_writable_shards`:
   #2949.
 - The management routes that answer `501`: #2941.
+- The delivery of a completion callback row, and the erasure, the codec
+  rotation and the retention of its payload: #2941.
 - The offload of an over-threshold payload to the payload store, the codec
   column encoding, and the activation and retirement of a codec key with
   the key state table: #2945.

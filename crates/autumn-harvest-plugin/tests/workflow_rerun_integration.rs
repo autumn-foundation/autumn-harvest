@@ -20,6 +20,9 @@
 // suites (`start_idempotency_integration.rs`, `admission_gate_authoritative_localpg.rs`).
 #![allow(clippy::await_holding_lock)]
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 use jiff_diesel::ToDiesel;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -3833,6 +3836,15 @@ async fn rerun_rejects_a_cloned_completion_callback_no_longer_allowlisted() {
     assert_eq!(
         body["url"].as_str(),
         Some("https://stale-receiver.example.com/hook")
+    );
+    wire_contract::callback_target_rejected_shape(
+        &wire_contract::Reply {
+            status: status.as_u16(),
+            retry_after: None,
+            execution_id: None,
+            body,
+        },
+        "https://stale-receiver.example.com/hook",
     );
 
     // Nothing was started, and the source was never sealed.

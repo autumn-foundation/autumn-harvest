@@ -229,6 +229,11 @@ pub struct Registry {
     /// The completion triggers in code. Each open syncs them into its file
     /// as static rows, as the Postgres runner syncs each shard.
     pub completion_triggers: Vec<autumn_harvest::completion_trigger::CompletionTrigger>,
+    /// The completion-callback config of the builder. Each runtime writes
+    /// its delivery rows with it. Postgres keeps the same config in one
+    /// process global, which this backend does not use.
+    pub completion_callbacks:
+        Option<Arc<autumn_harvest::completion_callback::CallbackRuntimeConfig>>,
 }
 
 impl Registry {
@@ -264,6 +269,7 @@ impl Registry {
             codec_rotation_batch_size: autumn_harvest::codec_rotation::CODEC_ROTATION_DEFAULT_BATCH,
             metrics: Arc::new(autumn_harvest::telemetry::NoOpMetrics),
             completion_triggers: Vec::new(),
+            completion_callbacks: None,
         }
     }
 }
@@ -1093,6 +1099,7 @@ impl Driver {
         runtime
             .sync_completion_triggers(&registry.completion_triggers)
             .map_err(|error| format!("cannot sync the completion triggers: {error}"))?;
+        runtime.set_completion_callback_config(registry.completion_callbacks.clone());
         Ok(runtime)
     }
 

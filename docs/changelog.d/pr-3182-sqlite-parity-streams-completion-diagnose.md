@@ -113,6 +113,19 @@ nothing was logged. Tests: `completion_trigger_parity` and `route_parity`
 in the SQLite plugin suite, `completion_trigger` in the SQLite
 integration suite, and `completion_triggers_integration` on Postgres.
 
+**SQLite runs take completion callbacks.** The SQLite start route refused
+`completion_callbacks` before. It now checks them with the Postgres codes
+and audit rows, and the terminal transaction writes one delivery row for
+each matching target. Each runtime keeps its own callback config, set from
+the new `HarvestPlugin::completion_callbacks` option. A retry, a
+continue-as-new, a reset, a fork and a rerun keep the targets, and a live
+fork and a rerun check them again. The rows are not sent yet on SQLite. On
+both backends a stored value that does not decode now logs a warning.
+Before, Postgres sent no per-run callback and logged nothing. Tests:
+`completion_callback` in the SQLite integration suite,
+`completion_callback_parity` in the SQLite plugin suite, and
+`completion_callback_tests` on Postgres.
+
 **An erasure drops the waiting trigger starts of its run.** A full quota
 at a trigger target keeps the start in the outbox, with a copy of the
 source output. Before, an erasure of the source left that row on both

@@ -28,6 +28,9 @@ pub struct ResetSource {
     pub start_source: Option<String>,
     /// The run that the source started from, as text.
     pub start_source_ref: Option<String>,
+    /// The per-run completion-callback targets as stored JSON text. A fork
+    /// and a reset copy them.
+    pub completion_callbacks: Option<String>,
 }
 
 /// The gate columns of `exec`, or `None` for an unknown id.
@@ -40,7 +43,7 @@ pub fn source_row(conn: &Connection, exec: ExecutionId) -> SqliteResult<Option<R
     let row = conn
         .prepare_cached(
             "SELECT state, workflow_name, workflow_id, input_json, parent_exec_id, \
-               start_source, start_source_ref \
+               start_source, start_source_ref, completion_callbacks \
              FROM harvest_executions WHERE exec_id = ?1",
         )?
         .query_row(params![exec.to_string()], |r| {
@@ -52,11 +55,20 @@ pub fn source_row(conn: &Connection, exec: ExecutionId) -> SqliteResult<Option<R
                 r.get::<_, Option<String>>(4)?,
                 r.get::<_, Option<String>>(5)?,
                 r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
             ))
         })
         .optional()?;
-    let Some((state, workflow_name, workflow_id, input, parent, start_source, start_source_ref)) =
-        row
+    let Some((
+        state,
+        workflow_name,
+        workflow_id,
+        input,
+        parent,
+        start_source,
+        start_source_ref,
+        completion_callbacks,
+    )) = row
     else {
         return Ok(None);
     };
@@ -74,6 +86,7 @@ pub fn source_row(conn: &Connection, exec: ExecutionId) -> SqliteResult<Option<R
         parent,
         start_source,
         start_source_ref,
+        completion_callbacks,
     }))
 }
 
@@ -274,9 +287,10 @@ pub fn append_raw_events(
 /// Copy the fields that a reset keeps from `from` to the new run `to`, and
 /// stamp its start time and provenance.
 ///
-/// The memo, the search attributes, and the concurrency and quota keys come
-/// from the source. The schedule does not, because a reset is an operator
-/// action, not a schedule fire.
+/// The memo, the search attributes, the concurrency and quota keys, and the
+/// completion-callback targets come from the source, as on Postgres. The
+/// schedule does not, because a reset is an operator action, not a
+/// schedule fire.
 ///
 /// # Errors
 ///
@@ -290,8 +304,8 @@ pub fn stamp_fork_row(
 ) -> SqliteResult<()> {
     conn.prepare_cached(
         "UPDATE harvest_executions SET \
-           (memo, search_attrs, concurrency_key, quota_key) = \
-           (SELECT memo, search_attrs, concurrency_key, quota_key \
+           (memo, search_attrs, concurrency_key, quota_key, completion_callbacks) = \
+           (SELECT memo, search_attrs, concurrency_key, quota_key, completion_callbacks \
               FROM harvest_executions WHERE exec_id = ?1), \
            started_at = ?3, start_source = ?4, start_source_ref = ?1 \
          WHERE exec_id = ?2",

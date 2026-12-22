@@ -1477,7 +1477,6 @@ impl SqliteStartBody {
             ("batch_key", self.batch_key.is_some()),
             ("batch_max_size", self.batch_max_size.is_some()),
             ("batch_max_wait", self.batch_max_wait.is_some()),
-            ("completion_callbacks", self.completion_callbacks.is_some()),
             ("context_headers", self.context_headers.is_some()),
             ("priority", self.priority.is_some()),
             ("fairness_key", self.fairness_key.is_some()),
@@ -1485,6 +1484,53 @@ impl SqliteStartBody {
             ("shard_id", self.shard_id.is_some()),
             ("residency_key", self.residency_key.is_some()),
         ])
+    }
+}
+
+/// The Postgres `422` of a completion-callback target that the SSRF policy
+/// refuses. A start, a live fork and a rerun answer it.
+pub(super) fn rejected_callback_target(
+    url: &str,
+    rejection: &autumn_harvest::completion_callback::SsrfRejection,
+) -> Response {
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(json!({
+            "error": "completion callback target rejected",
+            "url": url,
+            "rejection": rejection,
+        })),
+    )
+        .into_response()
+}
+
+/// Check the per-run callback targets of a start against the allowlist of
+/// the app, as the Postgres start route does.
+///
+/// Returns the audit summary and the Postgres answer of a refusal: `400`
+/// for a list that does not decode, `422` for a refused target.
+fn callback_targets_refusal(state: &ApiState, raw: Value) -> Option<(&'static str, Response)> {
+    use autumn_harvest::completion_callback::{
+        CallbackTargetsError, parse_and_validate_callback_targets,
+    };
+    let policy = state.flags.completion_callback_ssrf_policy();
+    match parse_and_validate_callback_targets(raw, &policy) {
+        Ok(_) => None,
+        Err(CallbackTargetsError::Malformed(message)) => Some((
+            "malformed completion_callbacks",
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "malformed completion_callbacks",
+                    "message": message,
+                })),
+            )
+                .into_response(),
+        )),
+        Err(CallbackTargetsError::Rejected { url, rejection }) => Some((
+            "completion callback target rejected",
+            rejected_callback_target(&url, &rejection),
+        )),
     }
 }
 
@@ -1663,14 +1709,27 @@ pub(super) async fn start(
             return Err(error);
         }
     };
+    let input = request.input.unwrap_or(Value::Null);
+    // Postgres checks the callback targets after the input schema. So an
+    // input that breaks its schema skips this check, and the admission
+    // answers the schema `400`. The run stores the targets as given.
+    if let Some(raw) = &request.completion_callbacks
+        && handle.validate_input(&workflow_name, &input).is_ok()
+        && let Some((summary, response)) = callback_targets_refusal(&state, raw.clone())
+    {
+        audit
+            .refuse(&state, &headers, &workflow_name, summary)
+            .await;
+        return Ok(response);
+    }
     let mut options = StartOptions::new().reuse_policy(reuse_policy);
     options.workflow_id = request.workflow_id;
     options.memo = request.memo;
     options.search_attributes = request.search_attrs.unwrap_or_default();
+    options.completion_callbacks = request.completion_callbacks;
     // The binding layer sets the verified tenant, and the new run keeps it.
     // The body cannot set a tenant (issue #1977).
     options.tenant = verified.map(|axum::Extension(tenant)| tenant.as_str().to_owned());
-    let input = request.input.unwrap_or(Value::Null);
     let admitted = handle
         .admit_with_state(&workflow_name, input, options)
         .await;

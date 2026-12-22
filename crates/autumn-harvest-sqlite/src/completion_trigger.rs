@@ -398,6 +398,10 @@ pub(crate) struct SourceRun {
     pub(crate) tenant: Option<String>,
     /// How the run started. A fork reads its effects mode from history.
     pub(crate) start_source: Option<String>,
+    /// The per-run completion-callback targets as stored JSON text.
+    pub(crate) completion_callbacks: Option<String>,
+    /// The close time in epoch microseconds. `None` while the run is open.
+    pub(crate) closed_at_us: Option<i64>,
 }
 
 /// The [`SourceRun`] of `exec`, or `None` for an unknown run.
@@ -409,8 +413,8 @@ pub(crate) struct SourceRun {
 pub(crate) fn load_source(conn: &Connection, exec: ExecutionId) -> SqliteResult<Option<SourceRun>> {
     let row = conn
         .prepare_cached(
-            "SELECT workflow_name, workflow_id, state, error, output_json, tenant, start_source \
-             FROM harvest_executions WHERE exec_id = ?1",
+            "SELECT workflow_name, workflow_id, state, error, output_json, tenant, start_source, \
+             completion_callbacks, closed_at FROM harvest_executions WHERE exec_id = ?1",
         )?
         .query_row([exec.to_string()], |row| {
             Ok((
@@ -422,6 +426,8 @@ pub(crate) fn load_source(conn: &Connection, exec: ExecutionId) -> SqliteResult<
                     output: None,
                     tenant: row.get(5)?,
                     start_source: row.get(6)?,
+                    completion_callbacks: row.get(7)?,
+                    closed_at_us: row.get(8)?,
                 },
                 row.get::<_, Option<String>>(4)?,
             ))

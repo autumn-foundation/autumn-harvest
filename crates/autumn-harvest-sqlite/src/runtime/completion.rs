@@ -1,4 +1,4 @@
-//! Completion triggers on this runtime.
+//! Completion triggers and completion callbacks on this runtime.
 //!
 //! The terminal transaction of a run fires its triggers, as the Postgres
 //! terminal commit does. [`composition::close_execution`] calls
@@ -9,15 +9,17 @@
 //! The steps run in the Postgres order:
 //!
 //! 1. A recorded fork and a quiet live fork fire nothing.
-//! 2. The shared plan of `autumn_harvest::completion_trigger` decides each
+//! 2. The completion callbacks write one delivery row for each matching
+//!    target, as `enqueue_completion_deliveries` does on Postgres.
+//! 3. The shared plan of `autumn_harvest::completion_trigger` decides each
 //!    trigger: skip, record a resolved skip, or start the target.
-//! 3. An active admission gate on the target drops the start. Its fires
+//! 4. An active admission gate on the target drops the start. Its fires
 //!    row records `admission_blocked`, and the block counts once.
-//! 4. A start then inserts its fires row. A row that exists is a dedupe.
-//! 5. The target starts with the run defaults, the fleet ceilings and the
+//! 5. A start then inserts its fires row. A row that exists is a dedupe.
+//! 6. The target starts with the run defaults, the fleet ceilings and the
 //!    tenant of its source. An oversized input records
 //!    `payload_too_large`.
-//! 6. A full quota at the target defers the start. The start rolls back to
+//! 7. A full quota at the target defers the start. The start rolls back to
 //!    its savepoint, and an outbox row keeps the encoded input and the
 //!    tenant. [`super::completion_outbox`] relays the row on a later pass.
 //!    Any other start error aborts the terminal transaction.
@@ -29,6 +31,9 @@
 use std::collections::HashMap;
 
 use autumn_harvest::WorkflowIdReusePolicy;
+use autumn_harvest::completion_callback::{
+    CallbackRuntimeConfig, DeliveryFacts, plan_deliveries, stored_callback_targets_text,
+};
 use autumn_harvest::completion_trigger::{
     CompletionTrigger, CompletionTriggerView, FirePlan, FireSource, OUTCOME_ADMISSION_BLOCKED,
     OUTCOME_PAYLOAD_TOO_LARGE, TerminalState, plan_trigger_fire,
@@ -42,6 +47,7 @@ use rusqlite::Connection;
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::completion_callback::{DeliveryRun, insert_delivery};
 use crate::completion_trigger::{self as stored, NewOutboxRow, SourceRun, TriggerFire};
 use crate::error::{SqliteError, SqliteResult};
 use crate::shard_identity::IdMint;
@@ -71,8 +77,11 @@ pub struct TerminalEffects<'a> {
     pub metrics: &'a (dyn MetricsRecorder + Send + Sync),
     /// The id mint of a target run.
     pub mint: IdMint<'a>,
-    /// The codecs of the column form of an outbox input.
+    /// The codecs of the column form of an outbox input and of a callback
+    /// payload.
     pub codecs: &'a PayloadCodecs,
+    /// The completion-callback config. `None` writes no delivery row.
+    pub callbacks: Option<&'a CallbackRuntimeConfig>,
 }
 
 /// Build the [`TerminalEffects`] of the runtime `$rt`.
@@ -91,6 +100,7 @@ macro_rules! terminal_effects {
                 $rt.shard_router.as_ref(),
             ),
             codecs: &$rt.payload_codecs,
+            callbacks: $rt.callback_config.as_deref(),
         }
     };
 }
@@ -201,6 +211,7 @@ fn evaluate(
     if skips_completion_effects(conn, exec, source)? {
         return Ok(());
     }
+    enqueue_deliveries(conn, effects, exec, source, state, now)?;
     let triggers = stored::load_by_source(conn, &source.workflow_name)?;
     let fire_source = FireSource {
         exec_id: exec,
@@ -237,6 +248,53 @@ fn evaluate(
                 start_target(conn, effects, exec, source, &target, now)?;
             }
         }
+    }
+    Ok(())
+}
+
+/// Write the completion-callback delivery rows of `exec` for `state`, as
+/// the Postgres `enqueue_completion_deliveries` does.
+///
+/// A runtime with no config writes none. The shared plan decides the rows
+/// and checks each target against the live SSRF policy again. Each payload
+/// takes the column form of the runtime codec, as the Postgres row does.
+fn enqueue_deliveries(
+    conn: &Connection,
+    effects: &TerminalEffects<'_>,
+    exec: ExecutionId,
+    source: &SourceRun,
+    state: TerminalState,
+    now: i64,
+) -> SqliteResult<()> {
+    let Some(config) = effects.callbacks else {
+        return Ok(());
+    };
+    let per_run =
+        stored_callback_targets_text(exec.as_uuid(), source.completion_callbacks.as_deref());
+    let facts = DeliveryFacts {
+        exec_id: exec.as_uuid(),
+        workflow_name: &source.workflow_name,
+        workflow_id: &source.workflow_id,
+        state,
+        error: source.error.as_deref(),
+        completed_at: source
+            .closed_at_us
+            .and_then(|us| jiff::Timestamp::from_microsecond(us).ok()),
+    };
+    // The stored output is plaintext, so the plan decodes nothing.
+    let planned = plan_deliveries(config, &per_run, &facts, || Ok(source.output.clone()))
+        .map_err(crate::codec::user_error)?;
+    let run = DeliveryRun {
+        exec,
+        workflow_name: &source.workflow_name,
+        workflow_id: &source.workflow_id,
+    };
+    for delivery in &planned {
+        let payload = effects
+            .codecs
+            .encode_column(&delivery.payload)
+            .map_err(crate::codec::user_error)?;
+        insert_delivery(conn, &run, delivery, &payload.to_string(), now)?;
     }
     Ok(())
 }

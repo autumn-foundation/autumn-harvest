@@ -2078,3 +2078,42 @@ pub fn completion_trigger_view_shape(body: &Value) -> String {
     );
     id.to_owned()
 }
+
+// ── Completion-callback targets ──────────────────────────────────────────────
+
+/// A refused callback target: `422`, with the error, the URL and the
+/// reason. A start, a live fork and a rerun answer the same way.
+pub fn callback_target_rejected_shape(reply: &Reply, url: &str) {
+    assert_eq!(reply.status, 422, "{reply:?}");
+    let body = &reply.body;
+    has_exactly(body, &["error", "url", "rejection"]);
+    assert_eq!(
+        body["error"], "completion callback target rejected",
+        "{body}"
+    );
+    assert_eq!(body["url"], url, "{body}");
+    assert!(
+        body["rejection"]["code"].is_string(),
+        "the reason carries a code: {body}"
+    );
+}
+
+/// A start with a list of targets that does not decode: `400`, with the
+/// error and the decode message.
+pub fn malformed_callbacks_shape(reply: &Reply) {
+    assert_eq!(reply.status, 400, "{reply:?}");
+    let body = &reply.body;
+    has_exactly(body, &["error", "message"]);
+    assert_eq!(body["error"], "malformed completion_callbacks", "{body}");
+    assert!(body["message"].is_string(), "{body}");
+}
+
+/// A fork or a rerun of a run whose stored targets do not decode: `400`.
+/// The message names the column.
+pub fn unparseable_stored_callbacks_shape(reply: &Reply) {
+    assert_eq!(reply.status, 400, "{reply:?}");
+    assert!(
+        reply.body.to_string().contains("completion_callbacks"),
+        "{reply:?}"
+    );
+}

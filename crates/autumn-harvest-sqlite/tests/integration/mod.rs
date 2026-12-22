@@ -24,6 +24,7 @@ mod cancellable_timers;
 mod chain_timeout;
 mod change_notes;
 mod codec_rotation;
+mod completion_callback;
 mod completion_trigger;
 mod composition;
 mod continue_as_new;

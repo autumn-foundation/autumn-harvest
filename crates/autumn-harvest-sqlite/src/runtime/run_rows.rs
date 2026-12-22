@@ -71,8 +71,9 @@ pub(super) fn insert_fresh_execution(
     })
 }
 
-/// The memo and the search attributes that a new run starts with (issue
-/// #2027), and the tenant of a caller start (issue #1977).
+/// The fields that a new run starts with. These are the memo and the search
+/// attributes (issue #2027), the tenant of a caller start (issue #1977) and
+/// the callback targets.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct RunFields<'a> {
     pub(super) memo: Option<&'a Value>,
@@ -80,6 +81,8 @@ pub(super) struct RunFields<'a> {
     /// The verified tenant of a caller start. The start copies it into the
     /// [`store::RunConfig`] of the run, which stores it.
     pub(super) tenant: Option<&'a str>,
+    /// The per-run completion-callback targets of a caller start.
+    pub(super) completion_callbacks: Option<&'a Value>,
 }
 
 /// Insert a `RUNNING` row for `exec` and its `WorkflowStarted` event. A
@@ -112,8 +115,11 @@ pub(super) fn insert_run(
         conn,
         exec,
         started_at.as_microsecond(),
-        fresh.fields.memo,
-        fresh.fields.search_attrs,
+        store::StartFields {
+            memo: fresh.fields.memo,
+            search_attrs: fresh.fields.search_attrs,
+            completion_callbacks: fresh.fields.completion_callbacks,
+        },
     )?;
     store::append_event(
         conn,

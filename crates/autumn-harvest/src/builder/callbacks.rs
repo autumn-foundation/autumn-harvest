@@ -89,6 +89,19 @@ impl HarvestBuilder {
         self
     }
 
+    /// Replace the whole completion-callback config.
+    ///
+    /// A host that builds the config in one place, such as the plugin,
+    /// passes it here. The fields keep the meaning of the setters above.
+    #[must_use]
+    pub fn completion_callback_settings(
+        mut self,
+        config: crate::completion_callback::CompletionCallbackBuilderConfig,
+    ) -> Self {
+        self.completion_callback_config = config;
+        self
+    }
+
     /// The completion-callback config collected so far.
     ///
     /// A backend that starts from the builder resolves its runtime config

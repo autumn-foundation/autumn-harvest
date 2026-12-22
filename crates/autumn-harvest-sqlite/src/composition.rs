@@ -231,7 +231,12 @@ pub fn start_child(
     // List and describe read the start time from the row (issue #2027). The
     // deadline counts from it.
     let started_at = autumn_harvest::time::from_millisecond_clamped(now);
-    store::set_start_fields(conn, child_id, started_at.as_microsecond(), None, None)?;
+    store::set_start_fields(
+        conn,
+        child_id,
+        started_at.as_microsecond(),
+        store::StartFields::default(),
+    )?;
     store::append_event(
         conn,
         child_id,

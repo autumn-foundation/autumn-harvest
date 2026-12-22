@@ -156,11 +156,13 @@ impl SqliteRuntime {
             memo,
             search_attributes,
             tenant,
+            completion_callbacks,
         } = options;
         let fields = RunFields {
             memo: memo.as_ref(),
             search_attrs: (!search_attributes.is_empty()).then_some(&search_attributes),
             tenant: tenant.as_deref(),
+            completion_callbacks: completion_callbacks.as_ref(),
         };
         self.start_workflow_with_policy_inner(
             workflow_name,

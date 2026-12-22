@@ -88,7 +88,7 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `SELECT workflow_name, workflow_id, state, error, output_json, tenant, start_source FROM harvest_exec...` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
+| 1 | `SELECT workflow_name, workflow_id, state, error, output_json, tenant, start_source, completion_callb...` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
 
 ## `insert_outbox`
 

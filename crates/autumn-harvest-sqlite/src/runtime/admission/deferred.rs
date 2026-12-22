@@ -42,6 +42,35 @@ pub(super) struct StoredOptions {
     /// The slot of a held slot start, in epoch microseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) scheduled_for: Option<i64>,
+    /// The per-run completion-callback targets. A debounce and a batch
+    /// keep the targets of each admission. See [`merge_callbacks`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) completion_callbacks: Option<Value>,
+}
+
+/// The callback targets of two admissions of one held start: the targets
+/// of `held`, then the targets of `new`.
+///
+/// Postgres concatenates the two arrays in the same order, for a debounce
+/// and for a batch. Each other option of a held start keeps one value. So
+/// a caller that asked for a callback gets it, whichever admission fires.
+/// The start dedups a repeated `(url, filter)` pair.
+pub(super) fn merge_callbacks(held: Option<Value>, new: Option<Value>) -> Option<Value> {
+    fn items(value: Value) -> Vec<Value> {
+        match value {
+            Value::Array(items) => items,
+            other => vec![other],
+        }
+    }
+    match (held, new) {
+        (None, new) => new,
+        (held, None) => held,
+        (Some(held), Some(new)) => {
+            let mut merged = items(held);
+            merged.extend(items(new));
+            Some(Value::Array(merged))
+        }
+    }
 }
 
 /// The timestamp of `ms` epoch milliseconds, clamped to the `jiff` range.
@@ -67,19 +96,27 @@ pub(super) fn debounce(
     now: i64,
     (window_ms, max_wait_ms): (i64, i64),
 ) -> SqliteResult<DebounceAdmission> {
-    let held: Option<(String, i64, i64)> = conn
+    let held: Option<(String, i64, i64, String)> = conn
         .prepare_cached(
-            "SELECT workflow_id, max_fire_at, pending_count FROM harvest_debounce \
+            "SELECT workflow_id, max_fire_at, pending_count, start_options FROM harvest_debounce \
               WHERE workflow_name = ?1 AND debounce_key = ?2",
         )?
         .query_row(params![workflow_name, key], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })
         .optional()?;
     let input_json = serde_json::to_string(input)?;
-    let options_json = serde_json::to_string(options)?;
     let trailing = now.saturating_add(window_ms);
-    let (workflow_id, fire_at, pending_count) = if let Some((id, max_fire_at, count)) = held {
+    let (workflow_id, fire_at, pending_count) = if let Some((id, max_fire_at, count, stored)) = held
+    {
+        // The last admission wins each option but the callback targets.
+        let stored: StoredOptions = serde_json::from_str(&stored)?;
+        let mut options = options.clone();
+        options.completion_callbacks = merge_callbacks(
+            stored.completion_callbacks,
+            options.completion_callbacks.take(),
+        );
+        let options_json = serde_json::to_string(&options)?;
         let fire_at = trailing.min(max_fire_at);
         let count = count.saturating_add(1);
         conn.prepare_cached(
@@ -98,6 +135,7 @@ pub(super) fn debounce(
         ])?;
         (id, fire_at, count)
     } else {
+        let options_json = serde_json::to_string(options)?;
         let max_fire_at = now.saturating_add(max_wait_ms);
         let fire_at = trailing.min(max_fire_at);
         conn.prepare_cached(
@@ -175,7 +213,8 @@ pub(super) fn put_batch(
            buffered_payloads, start_options, fire_at, max_size, created_at, updated_at) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8) \
          ON CONFLICT (workflow_name, batch_key) DO UPDATE SET \
-           buffered_payloads = excluded.buffered_payloads, updated_at = excluded.updated_at",
+           buffered_payloads = excluded.buffered_payloads, \
+           start_options = excluded.start_options, updated_at = excluded.updated_at",
     )?
     .execute(params![
         workflow_name,

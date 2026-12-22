@@ -29,6 +29,9 @@ pub struct RerunSource {
     pub schedule_name: Option<String>,
     /// The schedule slot in epoch microseconds, if any.
     pub scheduled_for: Option<i64>,
+    /// The per-run completion-callback targets as stored JSON text. A
+    /// rerun checks them again, then copies them.
+    pub completion_callbacks: Option<String>,
 }
 
 /// The [`RerunSource`] of `exec`, or `None` for an unknown id.
@@ -41,7 +44,7 @@ pub fn source_row(conn: &Connection, exec: ExecutionId) -> SqliteResult<Option<R
     let row = conn
         .prepare_cached(
             "SELECT state, workflow_name, workflow_id, input_json, memo, search_attrs, \
-               schedule_name, scheduled_for \
+               schedule_name, scheduled_for, completion_callbacks \
              FROM harvest_executions WHERE exec_id = ?1",
         )?
         .query_row(params![exec.to_string()], |r| {
@@ -54,10 +57,21 @@ pub fn source_row(conn: &Connection, exec: ExecutionId) -> SqliteResult<Option<R
                 r.get::<_, Option<String>>(5)?,
                 r.get::<_, Option<String>>(6)?,
                 r.get::<_, Option<i64>>(7)?,
+                r.get::<_, Option<String>>(8)?,
             ))
         })
         .optional()?;
-    let Some((state, workflow_name, workflow_id, input, memo, attrs, schedule_name, slot)) = row
+    let Some((
+        state,
+        workflow_name,
+        workflow_id,
+        input,
+        memo,
+        attrs,
+        schedule_name,
+        slot,
+        callbacks,
+    )) = row
     else {
         return Ok(None);
     };
@@ -79,6 +93,7 @@ pub fn source_row(conn: &Connection, exec: ExecutionId) -> SqliteResult<Option<R
         search_attrs,
         schedule_name,
         scheduled_for: slot,
+        completion_callbacks: callbacks,
     }))
 }
 

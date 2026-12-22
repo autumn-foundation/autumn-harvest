@@ -311,6 +311,9 @@ struct StartParts {
     /// The `audit_export_*` options, resolved as on Postgres. `None` runs
     /// no exporter (issue #953).
     audit_export: Option<Arc<autumn_harvest::audit_export::AuditExportRuntimeConfig>>,
+    /// The completion-callback config, resolved as on Postgres. With no
+    /// deliverer from the builder, the HTTP deliverer sends each callback.
+    completion_callbacks: Option<Arc<autumn_harvest::completion_callback::CallbackRuntimeConfig>>,
 }
 
 impl StartParts {
@@ -355,6 +358,7 @@ impl StartParts {
             write_ledger: builder.write_ledger_config(),
             cost_deferral,
             audit_export: crate::audit_sink::runtime_config(builder.audit_export_config()),
+            completion_callbacks: completion_callback_config(builder),
         }
     }
 
@@ -380,6 +384,24 @@ impl StartParts {
     ) -> autumn_harvest::effective_config::EffectiveConfigView {
         admin_reads::capture_config(&self.worker_config, self.payload_caps.clone(), tick)
     }
+}
+
+/// The completion-callback config of `builder`, as the Postgres runner
+/// resolves it. A deliverer from the builder wins. Else the HTTP deliverer
+/// sends each callback, as on Postgres.
+fn completion_callback_config(
+    builder: &HarvestBuilder,
+) -> Option<Arc<autumn_harvest::completion_callback::CallbackRuntimeConfig>> {
+    autumn_harvest::completion_callback::resolve_callback_runtime_config(
+        builder.completion_callback_config(),
+        || {
+            let deliverer: Arc<
+                dyn autumn_harvest::completion_callback::CompletionCallbackDeliverer,
+            > = Arc::new(crate::callback_deliverer::ReqwestCallbackDeliverer::new());
+            Some(deliverer)
+        },
+    )
+    .map(Arc::new)
 }
 
 /// The SQLite session cap for a worker-config cap.
@@ -427,6 +449,17 @@ fn refuse_build(
     // `try_build` refuses a trigger with an unknown workflow.
     if let Err(error) = builder.validate_completion_triggers() {
         panic!("{error}");
+    }
+    // `try_build` refuses a default callback target that the allowlist
+    // refuses, with the same error.
+    if let Err((url, rejection)) = builder
+        .completion_callback_config()
+        .validate_default_targets()
+    {
+        panic!(
+            "{}",
+            autumn_harvest::HarvestBuilderError::CallbackTargetRejected { url, rejection }
+        );
     }
     validate_config();
 }
@@ -484,22 +517,15 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
     #[cfg(not(feature = "oidc"))]
     let boundary = api_middleware.is_some();
     let api_state = sqlite_api_state(allow_unauthenticated_mutations, boundary);
-    // The read routes decode with the codecs of the runtime, as on Postgres.
-    // Both are in place before the server binds.
-    api_state.set_payload_codecs(builder.payload_codecs().clone());
-    api_state.set_decode_payloads_on_read(decode_payloads_on_read);
-    api_state.set_agent_overlay_store(agent_overlay_store);
-    // `GET /admin/canary` reads the probe queues and the staleness window.
-    api_state.set_canary_config(canary);
-    // The roles of a login replace those of `with_roles`, as on Postgres.
+    api_settings(
+        &api_state,
+        &builder,
+        decode_payloads_on_read,
+        agent_overlay_store,
+        canary,
+    );
     #[cfg(feature = "oidc")]
-    let auth = crate::api::AdminAuthLayers {
-        roles: oidc
-            .as_ref()
-            .map(|login| login.roles().clone())
-            .or(auth.roles),
-        ..auth
-    };
+    let auth = with_login_roles(auth, oidc.as_ref());
     let handles = Handles::installed(&api_state);
 
     // The trigger routes are app-level routes, as on Postgres. Each one
@@ -593,6 +619,39 @@ fn with_canary(
         ),
         None => builder,
     }
+}
+
+/// The roles of a login replace those of `with_roles`, as on Postgres.
+#[cfg(feature = "oidc")]
+fn with_login_roles(
+    auth: crate::api::AdminAuthLayers,
+    oidc: Option<&crate::oidc::OidcLogin>,
+) -> crate::api::AdminAuthLayers {
+    crate::api::AdminAuthLayers {
+        roles: oidc.map(|login| login.roles().clone()).or(auth.roles),
+        ..auth
+    }
+}
+
+/// Give `api_state` the settings that its routes read from the builder.
+/// Each one is in place before the server binds.
+fn api_settings(
+    api_state: &HarvestApiState,
+    builder: &HarvestBuilder,
+    decode_payloads_on_read: bool,
+    agent_overlay_store: Option<Arc<dyn autumn_harvest_agent::ProfileOverlayStore>>,
+    canary: Option<crate::canary::CanaryConfig>,
+) {
+    // The read routes decode with the codecs of the runtime, as on Postgres.
+    api_state.set_payload_codecs(builder.payload_codecs().clone());
+    api_state.set_decode_payloads_on_read(decode_payloads_on_read);
+    api_state.set_agent_overlay_store(agent_overlay_store);
+    // `GET /admin/canary` reads the probe queues and the staleness window.
+    api_state.set_canary_config(canary);
+    // The start route checks each per-run callback target against the
+    // allowlist of the builder, as on Postgres.
+    api_state
+        .set_completion_callback_ssrf_policy(builder.completion_callback_config().ssrf_policy());
 }
 
 fn sqlite_api_state(allow_unauthenticated_mutations: bool, boundary: bool) -> HarvestApiState {
@@ -1150,6 +1209,7 @@ async fn start(
         payload_ref_scope: files.fleet().map(|f| FleetRefScope::shared(&path, f)),
         codec_rotation_batch_size: parts.worker_config.codec_rotation_batch_size,
         completion_triggers: parts.completion_triggers,
+        completion_callbacks: parts.completion_callbacks,
     });
     let catalog = Arc::new(handle::Catalog::of(&registry));
     let occupancy = files.occupancy();
