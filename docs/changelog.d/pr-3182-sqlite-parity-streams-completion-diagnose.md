@@ -350,3 +350,11 @@ cancel uses the time of the start. Tests:
 `completion_trigger` suite, and
 `a_reuse_seal_closes_an_awaited_child_at_the_runtime_clock` in its
 `composition` suite.
+
+**A SQLite store open waits for another writer of a new file.** Each store
+open and the runtime open switch the file to WAL. On a new file the switch
+reads the file and then asks for the write lock. SQLite does not call the
+busy handler for that step. So an open failed with "database is locked"
+while another connection wrote to the file. Now `wal_mode::enter` tries
+the switch again until the busy timeout expires. Tests: the
+`store_open_wal` suite of the SQLite crate.

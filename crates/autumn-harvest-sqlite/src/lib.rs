@@ -1088,6 +1088,7 @@ mod update;
 mod version_reads;
 mod visibility;
 mod wake;
+mod wal_mode;
 mod worker;
 mod workflow_log;
 pub mod write_ledger;
