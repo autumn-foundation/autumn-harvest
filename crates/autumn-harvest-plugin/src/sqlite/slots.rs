@@ -51,6 +51,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::fleet::{HarvestFleet, Placement};
 use super::handle::{HarvestSqlite, HarvestSqliteError};
+use super::slot_schedules::CarriedSchedules;
 
 /// The name of the slot fleet. Its replica keys and its logs carry it.
 pub const SLOT_FLEET_NAME: &str = "harvest";
@@ -146,13 +147,14 @@ pub fn build_fleet(
         .map_err(|error| format!("harvest.sqlite.slots: {error}"))?;
     let router = slot_router(&slots);
     let occupancy = slot_occupancy(&fleet, &router, &slots, &setup.control, ownership);
+    let carried = Arc::new(CarriedSchedules::new(router.clone(), slots.clone()));
     Ok((
         fleet,
         Placement::Slot {
             router,
             slots,
             occupancy,
-            carried: Arc::default(),
+            carried,
         },
     ))
 }

@@ -104,6 +104,7 @@ mod schedule_backfill;
 mod schedule_calendars;
 mod schedule_decision_log;
 mod schedule_fields;
+mod schedule_handoff;
 mod schedule_override_fields;
 mod schedule_override_fixture;
 mod schedule_overrides;

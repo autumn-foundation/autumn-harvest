@@ -1071,6 +1071,7 @@ pub mod run_defaults;
 mod runtime;
 mod schedule;
 mod schedule_backfill;
+mod schedule_handoff;
 mod schedule_runs;
 mod schedule_tick;
 mod schema;
@@ -1162,6 +1163,7 @@ pub use crate::schedule::{
     schedule_id, schedule_id_on, schedule_key,
 };
 pub use crate::schedule_backfill::{BackfillLog, BackfillReport, BackfillRequest, ORIGIN_BACKFILL};
+pub use crate::schedule_handoff::{HandoffOverride, ScheduleHandoff};
 pub use crate::schedule_runs::{ScheduleRun, ScheduleRunCount, ScheduleRunFilter};
 pub use crate::session::{SessionRecord, SessionState};
 pub use crate::statement_trace::StatementTrace;

@@ -18,13 +18,27 @@
 //! The probes of the synthetic canary stay on the control file, because
 //! `GET /admin/canary` reads that file. The control file holds no other code
 //! schedule in slot mode. The first boot in slot mode moves each one off
-//! it. The delete on the control file commits first. Each slot file that
-//! the schedule targets then registers it and takes the pause and the
-//! override of the old row. So a paused `all_writable_shards` schedule stays
-//! paused on every slot. A crash between the two can miss a fire, but never
-//! fires one slot twice.
+//! it, as the runtime module `schedule_handoff` describes:
+//!
+//! ```text
+//! control file, one transaction ── keep the pause and the override in a
+//!                                   handoff row, and delete the schedule
+//! each boot ─────────────────────── load every handoff row, before any
+//!                                   slot driver starts
+//! slot file, one transaction ────── apply the state, and record the take
+//! ```
+//!
+//! Each slot file that the schedule targets registers it, then takes the
+//! pause and the override of the old row. So a paused `all_writable_shards`
+//! schedule stays paused on every slot. A crash at any step loses no state.
+//! The handoff row stays on the control file, and the next boot loads it
+//! again. A slot takes a handoff once, so a later operator change on that
+//! slot stays. The slot upserts the row and takes the state in two
+//! transactions. Its driver starts only after both, so no fire comes in
+//! between. A crash in between leaves an unpaused row with no driver, and
+//! the next open takes the state before its driver starts.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 
 use autumn_harvest::canary::is_canary_workflow;
@@ -32,58 +46,63 @@ use autumn_harvest::policy::WorkflowSchedule;
 use autumn_harvest::shard::ShardRouter;
 use autumn_harvest::shard_rules::schedule_targets_shard;
 use autumn_harvest::types::ShardId;
-use autumn_harvest_sqlite::{ScheduleOverride, SqliteError, SqliteRuntime};
+use autumn_harvest_sqlite::{ScheduleHandoff, SqliteError, SqliteRuntime};
 
 use super::driver::Registry;
 
-/// The operator state of a code schedule that left the control file.
-#[derive(Debug, Clone)]
-struct Carried {
-    /// The old row is paused.
-    paused: bool,
-    /// The reason of the pause of the old row.
-    pause_reason: Option<String>,
-    /// The operator override of the old row.
-    over: Option<ScheduleOverride>,
-}
-
-/// The state of one moved schedule and the slots that took it.
-#[derive(Debug)]
-struct Entry {
-    /// The state of the old row.
-    state: Carried,
-    /// The slots that took the state.
-    taken: HashSet<ShardId>,
-}
-
-/// The code schedules that the first boot in slot mode moved off the
-/// control file, by workflow name. Each slot that a schedule targets takes
-/// its state once, when it first opens.
+/// The code schedules that moved off the control file, by workflow name.
 ///
-/// A slot that opens again does not take the state again. So a later
-/// operator change on that slot stays.
-#[derive(Debug, Default)]
-pub struct CarriedSchedules(Mutex<HashMap<String, Entry>>);
+/// Each boot loads them from the control file before any slot opens. Each
+/// slot that a schedule targets takes its state when it opens. The slot
+/// file records the take, so a slot that opens again does not take the
+/// state again.
+#[derive(Debug)]
+pub struct CarriedSchedules {
+    /// The router over `slots`.
+    router: ShardRouter,
+    /// The slot set, in ascending order.
+    slots: Vec<ShardId>,
+    /// The handoff rows of the control file.
+    handoffs: Mutex<HashMap<String, ScheduleHandoff>>,
+}
 
 impl CarriedSchedules {
-    fn put(&self, name: String, state: Carried) {
-        let entry = Entry {
-            state,
-            taken: HashSet::new(),
-        };
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(name, entry);
+    /// No handoff yet, for the slot set `slots` of `router`.
+    pub fn new(router: ShardRouter, slots: Vec<ShardId>) -> Self {
+        Self {
+            router,
+            slots,
+            handoffs: Mutex::default(),
+        }
     }
 
-    /// The state of `name` for `slot`, if that slot has not taken it yet.
-    fn take_for(&self, name: &str, slot: ShardId) -> Option<Carried> {
-        let mut carried = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let entry = carried.get_mut(name)?;
-        let state = entry.taken.insert(slot).then(|| entry.state.clone());
-        drop(carried);
-        state
+    /// The slots that `schedule` targets.
+    fn targets(&self, schedule: &WorkflowSchedule) -> Vec<ShardId> {
+        self.slots
+            .iter()
+            .copied()
+            .filter(|slot| schedule_targets_shard(schedule, &self.router, *slot))
+            .collect()
+    }
+
+    /// Replace the loaded handoffs with `handoffs`.
+    fn load(&self, handoffs: Vec<ScheduleHandoff>) {
+        let handoffs = handoffs
+            .into_iter()
+            .map(|handoff| (handoff.workflow_name.clone(), handoff))
+            .collect();
+        *self.handoffs.lock().unwrap_or_else(PoisonError::into_inner) = handoffs;
+    }
+
+    /// The handoff of `name`, if it targets `slot`. A slot that a later
+    /// widening adds is no target, so it keeps the code value.
+    fn for_slot(&self, name: &str, slot: ShardId) -> Option<ScheduleHandoff> {
+        self.handoffs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+            .filter(|handoff| handoff.targets.contains(&slot))
+            .cloned()
     }
 }
 
@@ -93,18 +112,19 @@ pub fn on_slots(schedule: &WorkflowSchedule) -> bool {
     !is_canary_workflow(&schedule.workflow_name)
 }
 
-/// Whether `registry` registers `name` as a code schedule of the slot files.
-fn is_slot_code(registry: &Registry, name: &str) -> bool {
+/// The code schedule `name` of the slot files, if `registry` registers one.
+fn slot_code<'a>(registry: &'a Registry, name: &str) -> Option<&'a WorkflowSchedule> {
     registry
         .schedules
         .iter()
-        .any(|schedule| schedule.workflow_name == name && on_slots(schedule))
+        .find(|schedule| schedule.workflow_name == name && on_slots(schedule))
 }
 
 /// Register the code schedules of the control file in slot mode, and move
-/// each other code schedule of `registry` off it, into `carried`.
+/// each other code schedule of `registry` off it, into a handoff row. Then
+/// load every handoff row into `carried`.
 ///
-/// Each delete commits before the slot file registers the schedule. A
+/// Each move commits before any slot file registers the schedule. A
 /// disabled scheduler moves none, as it registers none.
 ///
 /// # Errors
@@ -132,23 +152,18 @@ pub fn sync_control_schedules(
         .map_err(|error| cannot("each workflow", error))?;
     for row in rows {
         let name = row.workflow_name;
-        if !is_slot_code(registry, &name) {
+        let Some(schedule) = slot_code(registry, &name) else {
             continue;
-        }
-        let over = runtime
-            .schedule_override(&name)
-            .map_err(|error| cannot(&name, error))?;
+        };
         runtime
-            .delete_schedule(&name)
+            .hand_off_schedule(&name, &carried.targets(schedule))
             .map_err(|error| cannot(&name, error))?;
         tracing::info!(schedule = %name, "the code schedule moves off the control file");
-        let state = Carried {
-            paused: row.paused,
-            pause_reason: row.pause_reason,
-            over,
-        };
-        carried.put(name, state);
     }
+    let handoffs = runtime
+        .schedule_handoffs()
+        .map_err(|error| cannot("each workflow", error))?;
+    carried.load(handoffs);
     Ok(())
 }
 
@@ -162,7 +177,8 @@ pub fn sync_control_schedules(
 /// # Errors
 ///
 /// Returns a message that names the schedule and the refusal, as the
-/// control file does.
+/// control file does. A failed take of the moved state also fails, so no
+/// driver fires the schedule without its pause. The next open tries again.
 pub fn sync_slot_schedules(
     runtime: &mut SqliteRuntime,
     registry: &Registry,
@@ -179,7 +195,7 @@ pub fn sync_slot_schedules(
             runtime.upsert_schedule(schedule).map_err(|error| {
                 format!("cannot register the schedule of {name} on SQLite: {error}")
             })?;
-            restore(runtime, schedule, carried, slot);
+            restore(runtime, name, carried, slot)?;
         } else if schedule.dag_name.is_some() {
             match runtime.delete_schedule(name) {
                 Ok(()) => tracing::info!(
@@ -199,36 +215,32 @@ pub fn sync_slot_schedules(
     Ok(())
 }
 
-/// Give the row of `schedule` on `slot` the state that it had on the
-/// control file.
+/// Give the row of `name` on `slot` the state that it had on the control
+/// file, unless the slot file took it before.
 ///
-/// A failure keeps the code value of the row and logs it. The schedule
-/// still runs, so the slot open does not fail.
+/// # Errors
+///
+/// Returns a message that names the schedule when the take fails.
 fn restore(
     runtime: &mut SqliteRuntime,
-    schedule: &WorkflowSchedule,
+    name: &str,
     carried: &CarriedSchedules,
     slot: ShardId,
-) {
-    let name = &schedule.workflow_name;
-    let Some(state) = carried.take_for(name, slot) else {
-        return;
+) -> Result<(), String> {
+    let Some(handoff) = carried.for_slot(name, slot) else {
+        return Ok(());
     };
-    if let Some(over) = state.over
-        && let Err(error) = runtime.set_schedule_override(
-            name,
-            &over.fields,
-            &over.updated_by,
-            over.reason.as_deref(),
-        )
-    {
-        tracing::warn!(schedule = %name, %error, "the override did not move with the schedule");
+    let taken = runtime.take_schedule_handoff(&handoff).map_err(|error| {
+        format!("cannot give the schedule of {name} its state from the control file: {error}")
+    })?;
+    if taken {
+        tracing::info!(
+            schedule = %name,
+            slot = slot.as_i32(),
+            "the slot took the state of the moved schedule"
+        );
     }
-    if state.paused
-        && let Err(error) = runtime.pause_schedule_with_reason(name, state.pause_reason.as_deref())
-    {
-        tracing::warn!(schedule = %name, %error, "the pause did not move with the schedule");
-    }
+    Ok(())
 }
 
 #[cfg(test)]

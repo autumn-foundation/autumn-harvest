@@ -532,10 +532,14 @@ its slot:
   schedules of the slot files yet.
 
 **The first boot in slot mode moves each code schedule off the control
-file.** The delete on the control file commits first. The slot file then
-registers the schedule, and takes the pause and the override of the old row.
-A crash between the two can miss a fire, but never fires one slot twice. The
-next fire comes from the slot file. The run counters, the last fire and an
+file.** One transaction on the control file keeps the pause and the
+override of the old row in a handoff row, and deletes the old row. Each
+boot reads the handoff rows before any slot file opens. Each slot file that
+the schedule targets registers it. Then one transaction applies the pause
+and the override, and records the take. So a crash loses no operator state,
+and a restart does not restore an old pause over a later change. A crash
+can delay a fire, but the move never fires one slot twice. The next fire
+comes from the slot file. The run counters, the last fire and an
 exhausted run limit start again on the slot file. Old fires stay in the
 control file, and their history and decisions stay there.
 [Code schedules in slot mode](upgrading/sqlite-slot-schedules.md) gives the

@@ -259,6 +259,19 @@ with `all_writable_shards` at build, as `try_build` does. Tests:
 `sqlite_plugin_slots`, and `schedule_fields` and `schedules` in the SQLite
 integration suite.
 
+**A crash during the move to slot mode keeps the schedule state.** The
+first boot in slot mode kept the pause and the override of a moved code
+schedule in memory only. A boot that stopped after the control file deleted
+the row, but before the slot took the state, lost both. The next boot then
+fired a paused schedule. Now the control file keeps the state in a handoff
+row, in the transaction of the delete. Each boot reads the rows before any
+slot opens. Each slot applies the state and records the take in one
+transaction, so a restart does not restore an old pause over a later
+change. Tests:
+`a_boot_that_stops_before_the_slot_takes_a_schedule_keeps_its_pause` and
+`a_resume_on_a_slot_after_the_move_outlives_a_restart` in
+`sqlite_plugin_slots`, and the `schedule_handoff` suite of the SQLite crate.
+
 **The SQLite list and describe show the replay-divergence block.** The
 SQLite list refused `nd_blocked=true` with a `400`, and the describe had no
 block fields. The list now keeps only the `RUNNING` runs that a divergence

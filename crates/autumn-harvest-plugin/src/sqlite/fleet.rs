@@ -185,8 +185,9 @@ pub enum Placement {
         /// cross-type continue-as-new asks it who holds the target key. Each
         /// runtime of the fleet and the control runtime share it.
         occupancy: Arc<autumn_harvest_sqlite::SlotFileOccupancy>,
-        /// The code schedules that this boot moved off the control file.
-        /// The home slot of each one takes its state when it opens.
+        /// The code schedules that moved off the control file, as the
+        /// control file keeps them. Each target slot takes the state of one
+        /// once, when it opens.
         carried: Arc<super::slot_schedules::CarriedSchedules>,
     },
 }

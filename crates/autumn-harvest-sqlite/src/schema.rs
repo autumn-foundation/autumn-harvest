@@ -55,6 +55,9 @@
 //! - `harvest_schedule_overrides` — operator overrides of those schedules
 //!   (issue #2390). One row per workflow name. An override wins over the code
 //!   value and survives a reopen, as on Postgres.
+//! - `harvest_schedule_handoffs` and `harvest_schedule_handoff_takes` — the
+//!   code schedules that left the control file in slot mode, and the moves
+//!   that a slot file took. See `schedule_handoff`.
 //! - `harvest_entity_state` — the newest state snapshot of each entity key
 //!   (issue #2259), as on Postgres. A trigger writes it. See
 //!   [`entity_state`](crate::entity_state).
@@ -925,6 +928,30 @@ CREATE TABLE IF NOT EXISTS harvest_schedule_overrides (
     updated_by    TEXT NOT NULL,
     created_at    INTEGER NOT NULL,        -- epoch milliseconds
     updated_at    INTEGER NOT NULL         -- epoch milliseconds
+);
+
+-- The code schedules that left this file in slot mode. One row per
+-- workflow name keeps the operator state of the old row, so each target
+-- slot takes it once. See `schedule_handoff`.
+CREATE TABLE IF NOT EXISTS harvest_schedule_handoffs (
+    workflow_name        TEXT PRIMARY KEY,
+    handoff_id           TEXT NOT NULL,    -- a UUID v4, one per move
+    paused               INTEGER NOT NULL,
+    pause_reason         TEXT,
+    override_fields_json TEXT,             -- NULL when the old row had no
+                                           -- override
+    override_reason      TEXT,
+    override_by          TEXT,
+    targets_json         TEXT NOT NULL,    -- the target slots, a JSON array
+    handed_at            INTEGER NOT NULL  -- epoch milliseconds
+);
+
+-- The schedule handoffs that this file took. One row per handoff id, so a
+-- reopen applies no handoff twice.
+CREATE TABLE IF NOT EXISTS harvest_schedule_handoff_takes (
+    handoff_id    TEXT PRIMARY KEY,
+    workflow_name TEXT NOT NULL,
+    taken_at      INTEGER NOT NULL         -- epoch milliseconds
 );
 
 -- External (task-token) activity handoffs. One row per token. A dispatcher
