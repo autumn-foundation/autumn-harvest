@@ -227,3 +227,17 @@ on a task row, and `held_by_queue_pause` on the workflow task, because a
 SQLite queue hold holds no drive. The route still answers `501` until it
 is wired. Tests: `diagnose` in the SQLite integration suite and
 `sqlite::diagnose` in the plugin unit tests.
+
+**`GET /workflows/{id}/diagnose` runs on SQLite.** The admin route maps the
+facts of the file and the driver's liveness into the shared `finish`, so
+both backends give the same verdict and the same wire shape. The replay
+reuses the awaitables report under the query timeout. The report decodes
+the error that it shows and audits that decode. A stopped driver leaves no
+live worker. A row that a run scheduled before its activity was registered
+takes the registered requirements, as its first claim freezes them. This
+is the last management route of the SQLite plugin that answered `501`.
+A missing rate bucket and the tests of several workers have no SQLite twin
+yet. `docs/sqlite-plugin.md` lists them. Both suites now check each answer
+with `diagnose_response_shape`. Tests: `diagnose_parity` in the SQLite
+plugin suite, `stall_diagnosis_integration`, and the new rows of
+`sqlite::diagnose` and of the SQLite `diagnose` suite.

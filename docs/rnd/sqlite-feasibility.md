@@ -483,7 +483,7 @@ Of the Postgres-gated suites, portability splits three ways:
 | Replay determinism, event-schema fidelity | **Yes — and ported.** | Cross-backend replay, golden encoding, typed-failure metadata |
 | Single-execution lifecycle | **Yes — ported with substitutes.** | Retry policy/backoff, timers across restart, signals, payload caps, reuse-policy matrix |
 | Multi-worker contention | **No — semantically void.** | SKIP LOCKED claim exclusivity, HA scheduler claim (#350), sticky routing (#235), poison-pill peer-liveness reclaim (#367) |
-| Fleet/operational surfaces | **No — out of model.** | Sharding, management API, Vantage UI, build routing, worker fleet registry |
+| Fleet/operational surfaces | **No — out of model.** | Sharding, the Vantage write pages, build routing, worker fleet registry |
 
 The third row is the honest one: those tests are not "hard to port", they are
 **not meaningful**. A claim-exclusivity test on a single-writer backend asserts
@@ -533,10 +533,10 @@ re-opened, not extended.
 
 Multi-worker/multi-process; push wakeups (polling latency floor); per-key fleet
 concurrency (#247); sticky routing (#235); poison-pill peer reclaim (#367);
-sharding; management API and Vantage UI; and a cross-type
+sharding; the Vantage write pages; and a cross-type
 continue-as-new (same-type `continue_as_new` shipped in #2023) — each
 **rejected loudly by name** at the command layer rather than silently
-ignored. External activities shipped in #2607. Local activities, cancellable timers, the
+ignored. The management API shipped in #2941. External activities shipped in #2607. Local activities, cancellable timers, the
 workflow mutex, `execution_timeout` and workflow retry shipped in #2029.
 Child workflows and signal, cancel and await between runs shipped in #2026.
 Worker sessions shipped in #2935.

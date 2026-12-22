@@ -1000,6 +1000,7 @@ stores, so it can be a subset of the Postgres body.
 | `GET /workflows/{id}/timeline` | |
 | `GET /workflows/{id}/logs` | admin only. `limit`, `cursor`, `level`, `since` |
 | `GET /workflows/{id}/awaitables` | admin only |
+| `GET /workflows/{id}/diagnose` | admin only. See [Stall diagnosis](#stall-diagnosis) |
 | `GET /workflows/{id}/stack` | also by-id |
 | `GET /workflows/{id}/history/export` | `payload_policy`, `max_bytes` |
 | `GET /workflows/{id}/stream` | live progress chunks, not admin-gated. See [Progress streams](#progress-streams) |
@@ -1100,8 +1101,7 @@ links the epic. These are the routes of these groups:
 
 - the queue, worker, build routing and task eligibility routes, and
   `PATCH /tasks/{id}` (#2948);
-- `GET /admin/status` and `GET /admin/shards/health` (#2949);
-- the diagnosis (#2941).
+- `GET /admin/status` and `GET /admin/shards/health` (#2949).
 
 The test `route_parity` in the SQLite plugin suite holds this list. It fails
 when a listed route is served, or when a route answers `501` and is not
@@ -1161,6 +1161,46 @@ the Postgres status codes. Both backends run `run_event_stream` of
 - In slot mode, an exec id routes the stream to the file of its slot.
 - The shard cutover tests of `authz_integration.rs` have no SQLite twin
   yet. They wait for the shard moves of #2949.
+
+### Stall diagnosis
+
+`GET /workflows/{id}/diagnose` answers the Postgres report with the Postgres
+status codes. Both backends give the verdict with `finish` of
+`diagnose_core`, so one rule ranks the facts.
+
+- The route is admin-gated, as on Postgres. It refuses a query key, as the
+  awaitables route does. An unknown run answers `404` with the Postgres text.
+- `SqliteReader::diagnose_facts` reads the facts of the run in one read
+  transaction. The report writes nothing and never moves a breaker.
+- The driver is the one worker of the file. A stopped driver leaves no live
+  worker. A driver that runs an activity body still runs, so its rows keep
+  their worker. The report then reads no breaker.
+- A row has a live worker when the app registers its activity and the
+  labels of the driver meet its requirements. A session member needs the
+  driver that its session pins. A restart changes the worker id.
+- A row that a run scheduled before its activity was registered takes the
+  registered requirements. Its first claim freezes them, as on Postgres.
+- A run has no workflow task row. A run that a drive has work for reports a
+  `PENDING` workflow task, so it is not `no_pending_work`.
+- A rate limit wait moves the row to the refill time. A real run then reports
+  `activity_deferred` with `rate_limit_exhausted`. A due row on a drained
+  bucket reports `activity_rate_limited`, as on Postgres.
+- The replay runs the awaitables report under the query timeout. A failed
+  replay degrades to `history_only`, as on Postgres.
+- The report decodes the error that it shows. A decode adds one
+  `payload.decode_read` audit row.
+- In slot mode, an exec id routes the report to the file of its slot.
+
+Some Postgres tests have no SQLite twin:
+
+- The build, draining and replica worker tests wait for several workers on
+  one file (#2948). The tests of one worker have twins.
+- A missing rate bucket is no refusal here, because a claim builds it again.
+  The Postgres test of a missing bucket has no twin until that rule is
+  decided.
+- A driver probes an organic breaker at once, so the tests of a breaker
+  that the snapshot already cleared have no HTTP twin. The unit tests of
+  `sqlite::diagnose` cover the breaker rule.
 
 ### Workflow change stream
 

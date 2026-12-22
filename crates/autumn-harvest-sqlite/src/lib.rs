@@ -328,8 +328,7 @@
 //!
 //! - multi-writer workers, push wake-ups and multi-server crash recovery
 //!   (#2948);
-//! - sharding (#2949);
-//! - the rest of the management API (#2941).
+//! - sharding (#2949).
 //!
 //! Schedules, retention and worker sessions run here. See
 //! [`SqliteRuntime::set_worker_id`]. The audit export runs here too. See
