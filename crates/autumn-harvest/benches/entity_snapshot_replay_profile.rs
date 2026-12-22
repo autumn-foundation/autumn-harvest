@@ -40,6 +40,14 @@
 //! The replay must suspend at the next op wait with no other command, and
 //! the handler must run once per op. So each recorded snapshot matched.
 //!
+//! Two more modes drive the same recording:
+//!
+//! - `query`: replay the run through `executor::drive_query_replay`, then
+//!   answer the entity state query. A query on a run with no state
+//!   projection does this. Read the inclusive cost of `query`.
+//! - `live`: replay the run up to its last op signal, then run that op live.
+//!   It uses `replay` too. It needs the `interleaved` layout.
+//!
 //! # Running
 //!
 //! ```text
@@ -56,11 +64,16 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use autumn_harvest::context::{WorkflowCommand, WorkflowContext};
-use autumn_harvest::entity::{ENTITY_OP_SIGNAL, ENTITY_STATE_SIDE_EFFECT, Entity, EntityMessage};
+use autumn_harvest::entity::{
+    ENTITY_OP_SIGNAL, ENTITY_STATE_QUERY, ENTITY_STATE_SIDE_EFFECT, Entity, EntityMessage,
+};
 use autumn_harvest::event::{SideEffectKind, WorkflowEvent};
-use autumn_harvest::executor::{WorkflowOutcome, run_workflow};
+use autumn_harvest::executor::{
+    QueryReplayOutcome, WorkflowOutcome, drive_query_replay, run_workflow,
+};
 use autumn_harvest::info::WorkflowHandlerFn;
 use autumn_harvest::testing::{TestRunStatus, WorkflowTestEnv};
 use autumn_harvest::types::ExecutionId;
@@ -402,6 +415,47 @@ fn replay(
     rt.block_on(run_workflow(exec_id, events, handler, json!({})))
 }
 
+/// Replay `events` once and answer the entity state query, as a query on a
+/// run with no state projection does.
+#[inline(never)]
+fn query(handler: WorkflowHandlerFn, events: Vec<WorkflowEvent>) -> Value {
+    let exec_id = ExecutionId::from_uuid(uuid::Uuid::from_u128(2259));
+    let ctx = WorkflowContext::for_replay(exec_id, events);
+    let outcome = drive_query_replay(&ctx, handler, json!({}), Duration::from_secs(3_600));
+    assert_eq!(outcome, QueryReplayOutcome::Suspended);
+    ctx.execute_query(ENTITY_STATE_QUERY)
+        .expect("the entity answers its state query")
+}
+
+/// The events up to and with the last op signal. The next decision runs that
+/// op live.
+fn before_last_op(events: &[WorkflowEvent]) -> &[WorkflowEvent] {
+    let last = events
+        .iter()
+        .rposition(|event| matches!(event, WorkflowEvent::SignalReceived { .. }))
+        .expect("the history holds an op signal");
+    &events[..=last]
+}
+
+/// Check that the decision ran one op live: it records the snapshot and the
+/// checkpoint decision, then waits for the next op.
+fn check_live_outcome(outcome: &WorkflowOutcome) {
+    let WorkflowOutcome::Suspended { commands } = outcome else {
+        panic!("the live op must suspend at the next op wait, got {outcome:?}");
+    };
+    assert!(
+        matches!(
+            commands.as_slice(),
+            [
+                WorkflowCommand::RecordSideEffect { .. },
+                WorkflowCommand::RecordSideEffect { .. },
+                WorkflowCommand::WaitForSignal { .. },
+            ]
+        ),
+        "the live op must record a snapshot and a decision, then wait"
+    );
+}
+
 /// Check that the replay matched every recorded event and stopped at the
 /// next op wait.
 fn check_outcome(outcome: &WorkflowOutcome) {
@@ -447,7 +501,7 @@ fn main() {
                 json.len()
             );
         }
-        "replay" => {
+        "replay" | "query" | "live" => {
             let recording = file.map_or_else(
                 || record(&rt, shape, layout, n),
                 |path| {
@@ -456,10 +510,25 @@ fn main() {
                 },
             );
             let bytes = check_recording(&recording, shape, layout, n);
+            assert!(
+                mode != "live" || layout == Layout::Interleaved,
+                "live mode needs the interleaved layout"
+            );
+            let expected = expected_state(shape, n);
             for _ in 0..reps {
                 HANDLED.store(0, Ordering::Relaxed);
-                let outcome = replay(&rt, shape.handler(), recording.events.clone());
-                check_outcome(&outcome);
+                match mode.as_str() {
+                    "query" => assert_eq!(
+                        query(shape.handler(), recording.events.clone()),
+                        expected,
+                        "the query must answer the state after every op"
+                    ),
+                    "live" => {
+                        let events = before_last_op(&recording.events).to_vec();
+                        check_live_outcome(&replay(&rt, shape.handler(), events));
+                    }
+                    _ => check_outcome(&replay(&rt, shape.handler(), recording.events.clone())),
+                }
                 assert_eq!(
                     HANDLED.load(Ordering::Relaxed),
                     n,
@@ -467,13 +536,16 @@ fn main() {
                 );
             }
             println!(
-                "entity_snapshot_replay_profile: mode=replay shape={shape_name} \
+                "entity_snapshot_replay_profile: mode={mode} shape={shape_name} \
                  layout={layout_name} n={n} reps={reps} events={} snapshot_bytes={bytes}",
                 recording.events.len()
             );
         }
         other => {
-            panic!("ENTITY_SNAPSHOT_REPLAY_PROFILE_MODE must be record or replay, got {other:?}")
+            panic!(
+                "ENTITY_SNAPSHOT_REPLAY_PROFILE_MODE must be record, replay, query or live, \
+                 got {other:?}"
+            )
         }
     }
 }

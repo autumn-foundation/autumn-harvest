@@ -3158,6 +3158,10 @@ standalone note rather than part of the claim-path attribution table above:
   matcher, decoded the copy and freed it. The copy was 24.70% of the cart
   replay at N=800. The decode now reads the recorded value in place:
   -32.28% `Ir` for the cart, -10.89% for the counter, -21.44% heap blocks.
+* [`docs/performance-entity-replayed-checkpoint.md`](performance-entity-replayed-checkpoint.md)
+  — a replay serialized the whole entity history to compute a checkpoint
+  decision that it then read from the history. That was 25.68% of a cart
+  query at N=800 and 39.57% of a counter query.
 * [`docs/performance-entity-history-bytes.md`](performance-entity-history-bytes.md)
   — a keyed entity on `SqliteRuntime`, one drive per op. Each cycle
   serialized the whole history to count its bytes: 53.13% of all `Ir` at
