@@ -145,6 +145,10 @@ pub struct DiagnoseTask {
     pub worker_id: Option<String>,
     /// Whether a claim parked the row until the labels of a worker change.
     /// A backend with no parked rows leaves it `false`.
+    #[cfg_attr(
+        not(feature = "sqlite"),
+        expect(dead_code, reason = "only the SQLite liveness reads it")
+    )]
     pub parked: bool,
 }
 
