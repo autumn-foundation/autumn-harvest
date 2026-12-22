@@ -869,6 +869,62 @@ async fn a_run_first_driven_after_its_deadline_records_its_start_once() {
     assert_eq!(f.start_pending(exec), 0, "the seal takes the marker");
 }
 
+/// A late signal seals an overdue run that no cycle drove. The seal records
+/// the start, the run timeout counter and the `timed_out` terminal once. It
+/// records no duration, because the Postgres scan records none. A later
+/// drive reads the stored outcome and records nothing.
+#[tokio::test]
+async fn an_overdue_run_sealed_by_a_signal_records_its_terminal_once() {
+    let mut f = Fixture::new();
+    let exec = f.rt.start_workflow("em_bounded", json!(1)).unwrap();
+    f.advance(2_000);
+    assert!(f.rt.send_signal(exec, "go", json!(null)).is_err());
+
+    let expected = [
+        started("em_bounded"),
+        Call::Timeout("em_bounded".into(), "default".into()),
+        Call::Terminal(
+            "em_bounded".into(),
+            "default".into(),
+            WorkflowStatus::TimedOut,
+        ),
+    ];
+    assert_eq!(f.spy.calls(), expected, "the seal records each call once");
+    assert_eq!(f.start_pending(exec), 0, "the seal takes the marker");
+
+    let done = f.rt.run_until_blocked_as_of(exec, f.now()).await.unwrap();
+    assert!(matches!(done, RunState::TimedOut(_)), "{done:?}");
+    assert_eq!(f.spy.calls(), expected, "the drive records nothing again");
+    assert_replays(f.rt.load_history(exec).unwrap(), &em_bounded_info()).await;
+}
+
+/// A cancel seals an overdue run that a cycle drove. The seal records the
+/// timeout counter and the `timed_out` terminal once. The start stays the
+/// one that the first cycle recorded.
+#[tokio::test]
+async fn an_overdue_run_sealed_by_a_cancel_records_its_terminal_once() {
+    let mut f = Fixture::new();
+    let exec = f.rt.start_workflow("em_bounded", json!(1)).unwrap();
+    let parked = f.rt.run_until_blocked_as_of(exec, f.now()).await.unwrap();
+    assert!(matches!(parked, RunState::WaitingSignal(_)), "{parked:?}");
+    f.advance(2_000);
+    assert!(f.rt.cancel(exec, "late").is_err());
+
+    let expected = [
+        started("em_bounded"),
+        Call::Timeout("em_bounded".into(), "default".into()),
+        Call::Terminal(
+            "em_bounded".into(),
+            "default".into(),
+            WorkflowStatus::TimedOut,
+        ),
+    ];
+    assert_eq!(f.spy.calls(), expected, "the seal records each call once");
+    let done = f.rt.run_until_blocked_as_of(exec, f.now()).await.unwrap();
+    assert!(matches!(done, RunState::TimedOut(_)), "{done:?}");
+    assert_eq!(f.spy.calls(), expected, "the drive records nothing again");
+}
+
 /// A debounce holds a start. The run records its start once, when the
 /// window ends and the drive starts it.
 #[tokio::test]
