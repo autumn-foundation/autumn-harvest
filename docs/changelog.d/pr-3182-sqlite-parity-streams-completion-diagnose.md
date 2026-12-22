@@ -372,11 +372,23 @@ while another connection wrote to the file. Now `wal_mode::enter` tries
 the switch again until the busy timeout expires. Tests: the
 `store_open_wal` suite of the SQLite crate.
 
-**A SQLite fan-out holds one slot file at a time.** A fan-out read and an
-admin write in slot mode opened every slot file first and held each lease
-to the end. A background open never goes past `max_open`. So a deployment
-with more slot files than `max_open` answered `partial`, and the later
-slots reported no room. Now a fan-out opens one file, reads it, and closes
-a file that it opened before it opens the next. A history export keeps one
-file open at a time. Test: `a_fan_out_reads_more_slot_files_than_max_open`
-in the `sqlite_plugin_slots` suite.
+**A SQLite fan-out reads more slot files than `max_open`.** A fan-out read
+and an admin write in slot mode opened every slot file first and held each
+lease to the end. A background open never goes past `max_open`. So a
+deployment with more slot files than `max_open` answered `partial`, and the
+later slots reported no room. Now a fan-out opens one file at a time. When
+an open finds no room, the fan-out closes the oldest file that it opened,
+or another file that only a background open used, and tries again. Test:
+`a_fan_out_reads_more_slot_files_than_max_open` in the
+`sqlite_plugin_slots` suite.
+
+**A SQLite fan-out keeps its slot files open while the fleet has room.** A
+fan-out closes no file unless an open finds no room. Its files stay open
+until the idle close, so a dashboard that polls a count opens no slot file
+again. A history export holds each file that it opened until its end,
+unless an open finds no room. So a load reads the file that its candidate
+read opened, and a request open cannot take that room between the two.
+Tests:
+`a_fan_out_keeps_its_files_open_while_the_fleet_has_room` and
+`a_history_export_opens_each_slot_file_once` in the `sqlite_plugin_slots`
+suite.

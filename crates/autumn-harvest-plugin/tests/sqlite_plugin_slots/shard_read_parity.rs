@@ -560,7 +560,6 @@ async fn a_history_export_opens_each_slot_file_once() {
     let dir = tempfile::tempdir().unwrap();
     let host = boot(dir.path(), "a", 4, None);
     let (x, y) = (slot(0), slot(8192));
-    let mut runs = Vec::new();
     for (index, target) in [x, y, x, y].into_iter().enumerate() {
         let exec = start(
             &host.client,
@@ -570,7 +569,6 @@ async fn a_history_export_opens_each_slot_file_once() {
         )
         .await;
         completed(&host, &exec).await;
-        runs.push(exec);
     }
     host.close_open().await;
     let opens = OpenCount::install(&host);
