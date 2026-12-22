@@ -491,25 +491,34 @@ impl Retention {
     /// With a history archiver, a step either sends a batch to the archive
     /// and returns [`Step::Archiving`], or commits the batch whose archive
     /// ended. A dry run archives nothing, as on Postgres.
+    ///
+    /// A real pass reclaims each orphaned `DELIVERED` delivery, as each
+    /// Postgres tick does. The count stays out of `deleted_count`, which
+    /// counts runs.
     pub async fn step(&self, runtime: &mut SqliteRuntime, stop: &CancellationToken) -> Step {
-        let (started, mut tick) = self
+        let resumed = self
             .pass
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take()
-            .unwrap_or_else(|| {
-                (
-                    Instant::now(),
-                    RetentionTickResult {
-                        ran_at: Some(jiff::Timestamp::now()),
-                        ..RetentionTickResult::default()
-                    },
-                )
-            });
+            .take();
+        let fresh = resumed.is_none();
+        let (started, mut tick) = resumed.unwrap_or_else(|| {
+            (
+                Instant::now(),
+                RetentionTickResult {
+                    ran_at: Some(jiff::Timestamp::now()),
+                    ..RetentionTickResult::default()
+                },
+            )
+        });
         let left = match (&self.policy, &self.archive) {
             (None, _) => Step::Done,
             (Some(policy), Some(archive)) if !policy.dry_run => {
-                self.archive_step(archive, runtime, policy, &mut tick).await
+                if fresh && !reclaim_orphaned_deliveries(runtime, &mut tick) {
+                    Step::Done
+                } else {
+                    self.archive_step(archive, runtime, policy, &mut tick).await
+                }
             }
             (Some(policy), _) => {
                 let report = runtime.purge_with(&self.resumed(policy));
@@ -714,6 +723,26 @@ impl Retention {
             .run_orphan_sweep_pass(&self.config, &mut state, stop)
             .await;
         *self.orphans.lock().unwrap_or_else(PoisonError::into_inner) = state;
+    }
+}
+
+/// Reclaim each orphaned `DELIVERED` delivery at the start of a pass with
+/// a history archiver. A pass with none reclaims them in its purge.
+///
+/// The Postgres tick runs the reclaim before its candidates, and a failed
+/// reclaim fails the tick. So a failure here records the error and ends the
+/// pass. Returns `false` then.
+fn reclaim_orphaned_deliveries(
+    runtime: &mut SqliteRuntime,
+    tick: &mut RetentionTickResult,
+) -> bool {
+    match runtime.reclaim_orphaned_deliveries() {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::warn!(%error, "harvest-sqlite retention pass failed");
+            tick.last_error = Some(error.to_string());
+            false
+        }
     }
 }
 

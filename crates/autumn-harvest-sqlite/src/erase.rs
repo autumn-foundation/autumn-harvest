@@ -168,13 +168,28 @@ pub fn scrub_activity_rows(conn: &Connection, exec: ExecutionId) -> SqliteResult
 /// Tombstone the input of each dead letter of `exec`. Returns the row count.
 ///
 /// A history cap copies the input of the run into its dead letter, so the
-/// row holds the same PII as the run row. Each row counts, as the Postgres
+/// row holds the same PII as the run row. A `CALLBACK` dead letter copies
+/// the envelope of its delivery, and retention keeps it after the run. Each row counts, as the Postgres
 /// scrub counts each dead letter of the run. The error text, the attempts
 /// and the triage tags stay. A redrive refuses a run with an erased input,
 /// so a scrubbed row never runs again.
 pub fn scrub_dead_letters(conn: &Connection, exec: ExecutionId) -> SqliteResult<usize> {
     Ok(conn
         .prepare_cached("UPDATE harvest_dead_letters SET input_json = ?2 WHERE exec_id = ?1")?
+        .execute(params![exec.to_string(), tombstone_text()])?)
+}
+
+/// Tombstone the payload of each completion delivery of `exec`. Returns the
+/// row count.
+///
+/// A delivery freezes the envelope of the run, with its result or its
+/// error. Retention keeps a delivery that is not `DELIVERED`, so it can
+/// outlive the run. Only the payload changes. The state, the attempt and
+/// the due time stay, so a pending delivery posts the tombstone. Each row
+/// counts, as the Postgres scrub counts each delivery of the run.
+pub fn scrub_completion_deliveries(conn: &Connection, exec: ExecutionId) -> SqliteResult<usize> {
+    Ok(conn
+        .prepare_cached("UPDATE harvest_completion_deliveries SET payload = ?2 WHERE exec_id = ?1")?
         .execute(params![exec.to_string(), tombstone_text()])?)
 }
 

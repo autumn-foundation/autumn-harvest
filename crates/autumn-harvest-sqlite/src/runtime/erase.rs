@@ -7,8 +7,8 @@
 //! row, the signals, the activity rows and the entity state snapshot. The
 //! activity rows include the task inputs and their heartbeat checkpoints.
 //! It tombstones the input of each external activity handoff too, and the
-//! input of each dead letter. It deletes the log lines and the cost ledger
-//! rows.
+//! input of each dead letter and the payload of each completion delivery.
+//! It deletes the log lines and the cost ledger rows.
 //!
 //! An erasure also deletes each completion-trigger start of the run that
 //! waits in the outbox, as on Postgres. Its fires row records
@@ -16,7 +16,9 @@
 //!
 //! A purge with a summary policy keeps only a summary of a run. An erasure
 //! of that run tombstones the result and the search attributes of the
-//! summary, as on Postgres. The cascade reaches a summarized child too.
+//! summary, as on Postgres. The cascade reaches a summarized child too. A
+//! purge also keeps a delivery that is not `DELIVERED` and its `CALLBACK`
+//! dead letter. An erasure of a purged run tombstones both.
 //!
 //! The gate refuses a run that is not terminal, and a run under an active
 //! legal hold. The cascade then erases each terminal child. A child that is
@@ -92,7 +94,7 @@ fn scrub_node(
     let signals_scrubbed = stored::scrub_signals(conn, exec)?;
     stored::scrub_activity_rows(conn, exec)?;
     stored::scrub_external_inputs(conn, exec)?;
-    let dead_letters_scrubbed = stored::scrub_dead_letters(conn, exec)?;
+    let (completion_deliveries_scrubbed, dead_letters_scrubbed) = scrub_payload_copies(conn, exec)?;
     let logs_deleted = stored::delete_logs(conn, exec)?;
     let stream_chunks_deleted = crate::stream_chunks::delete(conn, exec)?;
     let ledger_rows_deleted = stored::delete_ledger(conn, exec)?;
@@ -116,8 +118,7 @@ fn scrub_node(
         stream_chunks_deleted,
         ledger_rows_deleted,
         entity_states_scrubbed,
-        // This backend keeps no completion delivery.
-        completion_deliveries_scrubbed: 0,
+        completion_deliveries_scrubbed,
         dead_letters_scrubbed,
         trigger_outbox_rows_deleted,
         children,
@@ -129,12 +130,28 @@ fn scrub_node(
     })
 }
 
+/// Scrub the frozen copies of the output of `exec` that its run row does
+/// not hold, as the Postgres `scrub_payload_copies` does. Returns
+/// `(completion_deliveries_scrubbed, dead_letters_scrubbed)`.
+///
+/// Both tables key on the run id alone, so the scrub works with and without
+/// a run row. Retention keeps a delivery that is not `DELIVERED` and its
+/// `CALLBACK` dead letter. Each still holds the result or the error of the
+/// run.
+fn scrub_payload_copies(conn: &Connection, exec: ExecutionId) -> SqliteResult<(usize, usize)> {
+    Ok((
+        stored::scrub_completion_deliveries(conn, exec)?,
+        stored::scrub_dead_letters(conn, exec)?,
+    ))
+}
+
 /// Scrub the summary of a purged run, then cascade to its children, as the
 /// Postgres `erase_summary_only_node` does.
 ///
-/// The purge removed every other row of the run except a waiting trigger
-/// start. So only the summary and that start hold its data. Returns `None`
-/// when `exec` has no summary, no waiting start and no child.
+/// The purge removed most rows of the run. It kept a waiting trigger start,
+/// a delivery that is not `DELIVERED` and a `CALLBACK` dead letter. So only
+/// the summary and those rows hold its data. Returns `None` when
+/// `exec` has none of them and no child.
 fn summary_only_node(
     conn: &Connection,
     exec: ExecutionId,
@@ -148,9 +165,12 @@ fn summary_only_node(
     // The purge keeps the outbox rows of the run, so a waiting start still
     // holds a copy of the erased output.
     let trigger_outbox_rows_deleted = stored::drop_trigger_starts(conn, exec)?;
+    let (completion_deliveries_scrubbed, dead_letters_scrubbed) = scrub_payload_copies(conn, exec)?;
     let (children, skipped_children, failures) = cascade(conn, exec, now, visited)?;
     if !summary_scrubbed
         && !key_destroyed
+        && completion_deliveries_scrubbed == 0
+        && dead_letters_scrubbed == 0
         && trigger_outbox_rows_deleted == 0
         && children.is_empty()
         && skipped_children.is_empty()
@@ -165,13 +185,13 @@ fn summary_only_node(
         summary_scrubbed,
         signals_scrubbed: 0,
         // The purge removed the log lines, the stream chunks, the ledger
-        // rows, the dead letters and the entity state of the run.
+        // rows and the entity state of the run.
         logs_deleted: 0,
         stream_chunks_deleted: 0,
         ledger_rows_deleted: 0,
         entity_states_scrubbed: 0,
-        completion_deliveries_scrubbed: 0,
-        dead_letters_scrubbed: 0,
+        completion_deliveries_scrubbed,
+        dead_letters_scrubbed,
         trigger_outbox_rows_deleted,
         children,
         skipped_children,

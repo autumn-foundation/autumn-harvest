@@ -1308,10 +1308,9 @@ fn completion_value() -> Value {
     json!({ "result": { "email": "erin@example.com" } })
 }
 
-/// Seed the completion columns of `exec` under `key_id`: one delivery
-/// payload, the input of its `CALLBACK` dead letter, and the input of one
-/// deferred trigger start of the run. Each row stays out of a pump and a
-/// relay.
+/// Seed the completion columns of `exec` under `key_id`. The rows are one
+/// delivery, its `CALLBACK` dead letter and one deferred trigger start of
+/// the run. Each row stays out of a pump and a relay.
 fn seed_completion_columns(
     path: &std::path::Path,
     codecs: &PayloadCodecs,

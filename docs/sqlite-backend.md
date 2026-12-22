@@ -1232,8 +1232,9 @@ run. The redriven history replays on the core `WorkflowReplayer`.
 
 The quota check counts the stored dead letters of a key against
 `max_dead_letters`. `purge_terminal` deletes the dead letters of each run
-that it removes. An erasure tombstones the input of each dead letter of
-the run and of each erased child, as on Postgres. The error text, the
+that it removes, apart from a `CALLBACK` dead letter, as on Postgres. An
+erasure tombstones the input of each dead letter of the run and of each
+erased child, as on Postgres. The error text, the
 attempts and the triage tags stay.
 
 ### Timers, mutex, local activities, timeout and retry (issue #2029)
@@ -1538,6 +1539,13 @@ table's `exec_id` keep each batch a set of seeks. A damaged row is skipped.
   run, as after a Postgres retention sweep.
 - The purge frees pages for reuse, so the file stops growing. It does not
   shrink. Run `VACUUM` to shrink it.
+- The completion callback rows follow the Postgres purge. A `DELIVERED`
+  delivery goes with its run. A pending, claimed or `FAILED` delivery
+  stays for its retry or its redrive, and so does its `CALLBACK` dead
+  letter. Each other dead letter of the run goes. Each real call of
+  `purge_terminal`, `purge_with` and `purge_with_archiver` first deletes
+  each `DELIVERED` delivery whose run is gone, as each Postgres tick does.
+  `PurgeReport::reclaimed_deliveries` counts them. A dry run deletes none.
 - `PurgePolicy::batch_limit` bounds the batches of one `purge_with` call.
   A call that stops early names its position in `PurgeReport::next_cursor`.
   `PurgePolicy::resume_from` starts the next call there, as the Postgres
@@ -1627,7 +1635,11 @@ and the workflow task holds a copy of the run output. The erasure also
 tombstones the input of each external activity handoff, in every state. It
 destroys the write ledger digest key of each erased run and leaves a marker.
 It tombstones the input of each dead letter of the run. A history cap writes
-that row with a copy of the run input.
+that row with a copy of the run input. It tombstones the payload of each
+completion delivery of the run, and keeps its state, its attempt and its
+due time, as on Postgres. A pending delivery then posts the tombstone. A
+purge keeps a delivery that is not `DELIVERED` and its `CALLBACK` dead
+letter, so an erasure of a purged run tombstones both too.
 It deletes each completion-trigger start of the run that waits in the
 outbox, and the fires row of that pair records `source_erased`, as on
 Postgres. So the relay never starts the target from the erased output.
@@ -2179,9 +2191,14 @@ The sweep keeps the Postgres rules:
 - With no keyed codec, or with the identity codec as the active key, a
   batch sends no statement. A batch of `0` or less turns the sweep off.
 
-The codec columns outside the event log hold the entity snapshot only, as
-the entity state trigger copies an encoded value. The run columns hold
-plain values, so they have nothing to rotate. The census and the sweep read
+The codec columns outside the event log are the entity snapshot, the input
+of a deferred completion trigger start, the payload of a completion
+delivery and the input of a dead letter. The entity state trigger copies an
+encoded value, and the completion rows keep the column form of the codec,
+as on Postgres. A `CALLBACK` dead letter keeps one envelope layer of its
+delivery. The run columns hold plain values, so they have nothing to
+rotate. Each column write is a compare-and-swap, so the sweep loses to an
+erasure. The census and the sweep read
 each envelope in Rust, so the two agree on what an envelope is.
 
 `SqliteRuntime::codec_rotation_progress` and
@@ -2497,8 +2514,10 @@ Two Postgres scanner tests have no twin here. One file is one shard, so
 `scanner_skips_an_unreachable_shard_and_still_delivers_the_next` do not
 apply.
 
-An erasure and a codec rotation do not touch the payload of a delivery
-yet. See [§12](#12-gaps-and-follow-ups).
+Retention keeps a delivery that still needs a retry or a redrive, and its
+`CALLBACK` dead letter. An erasure tombstones the payload of each
+delivery, and the codec rotation sweeps it. See the retention, erasure and
+codec rotation sections.
 
 ---
 
@@ -2947,8 +2966,6 @@ implementation does not ship. The silent gaps follow the list.
 - A schedule `queue_name`: #2948. A schedule `all_writable_shards`:
   #2949.
 - The management routes that answer `501`: #2941.
-- The erasure, the codec rotation and the retention of the payload of a
-  completion callback row: #2941.
 - The offload of an over-threshold payload to the payload store, the codec
   column encoding, and the activation and retirement of a codec key with
   the key state table: #2945.

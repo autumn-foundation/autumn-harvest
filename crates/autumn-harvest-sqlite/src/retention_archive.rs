@@ -367,6 +367,9 @@ fn still_candidates<'a>(
 /// The first failed or timed-out archive stops the call. The report then
 /// sets [`PurgeReport::archive_failed`], and the failed run stays.
 ///
+/// A real call first reclaims each orphaned `DELIVERED` delivery, as
+/// [`SqliteRuntime::purge_with`] does.
+///
 /// # Errors
 ///
 /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) if a read or
@@ -399,6 +402,7 @@ pub async fn purge_with_archiver_as_of(
     let offloader = runtime.payload_offloader().cloned();
     let mut report = PurgeReport {
         complete: true,
+        reclaimed_deliveries: runtime.reclaim_orphaned_deliveries()?,
         ..PurgeReport::default()
     };
     let mut cursor = policy.resume_from.clone();

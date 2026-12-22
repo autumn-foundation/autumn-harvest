@@ -59,6 +59,11 @@ pub(crate) struct CodecColumn {
 /// event, so its snapshot holds the ciphertext of that event. A deferred
 /// completion trigger start keeps the column form of its input, as on
 /// Postgres.
+///
+/// A completion delivery keeps the column form of its envelope, as on
+/// Postgres. Its `CALLBACK` dead letter keeps one envelope layer of that
+/// envelope. The other dead letters copy a plain run input, so the sweep
+/// finds no envelope in them.
 pub(crate) const CODEC_COLUMNS: &[CodecColumn] = &[
     CodecColumn {
         table: "harvest_entity_state",
@@ -67,6 +72,14 @@ pub(crate) const CODEC_COLUMNS: &[CodecColumn] = &[
     CodecColumn {
         table: "harvest_completion_trigger_outbox",
         column: "target_input",
+    },
+    CodecColumn {
+        table: "harvest_completion_deliveries",
+        column: "payload",
+    },
+    CodecColumn {
+        table: "harvest_dead_letters",
+        column: "input_json",
     },
 ];
 

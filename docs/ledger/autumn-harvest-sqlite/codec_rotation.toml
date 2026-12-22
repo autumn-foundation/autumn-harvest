@@ -28,7 +28,7 @@ plan = "docs/ledger/plans/autumn-harvest-sqlite/codec_rotation.md"
 driver = "per_tick"
 backend = ["sqlite"]
 kind = ["read"]
-tables = ["harvest_completion_trigger_outbox", "harvest_entity_state", "harvest_events"]
+tables = ["harvest_completion_deliveries", "harvest_completion_trigger_outbox", "harvest_dead_letters", "harvest_entity_state", "harvest_events"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/codec_rotation.md"
 
@@ -52,7 +52,7 @@ plan = "docs/ledger/plans/autumn-harvest-sqlite/codec_rotation.md"
 driver = "per_tick"
 backend = ["sqlite"]
 kind = ["read"]
-tables = ["harvest_completion_trigger_outbox", "harvest_entity_state"]
+tables = ["harvest_completion_deliveries", "harvest_completion_trigger_outbox", "harvest_dead_letters", "harvest_entity_state"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/codec_rotation.md"
 

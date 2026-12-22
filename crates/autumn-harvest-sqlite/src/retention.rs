@@ -34,11 +34,8 @@ pub const PURGE_BATCH: u32 = 256;
 
 /// The tables that hold rows of a run. Each has an index that leads with
 /// `exec_id`. The execution row goes last.
-const RUN_TABLES: [&str; 15] = [
+const RUN_TABLES: [&str; 14] = [
     "harvest_events",
-    // The dead letters of a run go with it, as the Postgres purge deletes
-    // them.
-    "harvest_dead_letters",
     // The projection row of a key goes with its run, as the Postgres
     // foreign key removes it (issue #2259).
     "harvest_entity_state",
@@ -61,6 +58,47 @@ const RUN_TABLES: [&str; 15] = [
     "harvest_payload_refs",
     "harvest_executions",
 ];
+
+/// The tables that keep some rows of a removed run, as on Postgres. Each
+/// entry is a table and the filter of the rows that go. Each table has an
+/// index that leads with `exec_id`.
+///
+/// A filter must not steer the planner off that index. The unary `+` on
+/// `state` keeps the due index out of the plan. That index would read each
+/// `DELIVERED` row of the file for each batch.
+const FILTERED_RUN_TABLES: [(&str, &str); 2] = [
+    // A `CALLBACK` dead letter stays. Its `FAILED` delivery stays for a
+    // redrive, and the dead letter list must still show it. A redrive
+    // deletes the dead letter when it succeeds. The other dead letters go.
+    ("harvest_dead_letters", "task_type <> 'CALLBACK'"),
+    // A `DELIVERED` delivery has nothing left to do, so it goes. A pending,
+    // claimed or failed delivery stays for its retry or its redrive. Its
+    // payload is frozen, so its delivery does not need the run row.
+    ("harvest_completion_deliveries", "+state = 'DELIVERED'"),
+];
+
+/// One batch of the `DELIVERED` deliveries whose run is gone, after the
+/// keyset cursor `(?1, ?2)`, as the Postgres tick reclaims them.
+///
+/// A delivery can resolve after retention removed its run. No later pass
+/// reads that run again, so the reclaim finds the row by its own state. A
+/// row that is not `DELIVERED` stays for its retry or its redrive.
+///
+/// The query names the due index. It seeks the `DELIVERED` rows, and probes
+/// the run of each one by key. The cursor moves past each reclaimed row, so
+/// each batch reads the kept rows of live runs once.
+const ORPHANED_DELIVERIES: &str = "\
+    SELECT d.next_attempt_at, d.rowid FROM harvest_completion_deliveries d \
+    INDEXED BY idx_harvest_completion_deliveries_due \
+     WHERE d.state = 'DELIVERED' \
+       AND (d.next_attempt_at, d.rowid) > (?1, ?2) \
+       AND NOT EXISTS ( \
+           SELECT 1 FROM harvest_executions e WHERE e.exec_id = d.exec_id) \
+     ORDER BY d.next_attempt_at, d.rowid \
+     LIMIT ?3";
+
+/// Delete one delivery row by its `rowid`.
+const DELETE_DELIVERY: &str = "DELETE FROM harvest_completion_deliveries WHERE rowid = ?1";
 
 /// One batch of candidates, oldest first, after the keyset cursor `(?2,
 /// ?3)`. The index on `(closed_at, exec_id)` serves both the filter and the
@@ -340,6 +378,9 @@ pub const fn origin() -> Position {
 ///
 /// A candidate whose `exec_id` is not text is damaged. The purge skips it,
 /// so one bad row cannot stop retention.
+///
+/// The purge first reclaims each orphaned `DELIVERED` delivery, as
+/// [`purge_with`] does.
 pub fn purge_terminal(
     conn: &mut Connection,
     now_micros: i64,
@@ -354,6 +395,7 @@ pub fn purge_terminal(
         dry_run: false,
         summary: None,
     };
+    reclaim_orphaned_deliveries(conn)?;
     // No caller releases the blobs here. The orphan sweep deletes them.
     let mut report = PurgeReport::default();
     purge_scope(
@@ -373,6 +415,9 @@ pub fn purge_terminal(
 /// Each type override then runs its own pass on its own type, in name order.
 /// The global pass then runs on every other run. A call starts at
 /// [`PurgePolicy::resume_from`], and skips each scope before it.
+///
+/// A real call first reclaims each orphaned `DELIVERED` delivery, as each
+/// Postgres tick does. A dry run reclaims none.
 pub fn purge_with(
     conn: &mut Connection,
     now_micros: i64,
@@ -383,6 +428,9 @@ pub fn purge_with(
         complete: true,
         ..PurgeReport::default()
     };
+    if !policy.dry_run {
+        report.reclaimed_deliveries = reclaim_orphaned_deliveries(conn)?;
+    }
     let mut budget = policy.max_batches;
     for pass in scopes(now_micros, policy)? {
         let stop = purge_scope(
@@ -625,6 +673,15 @@ pub fn unpinned<'a>(
 /// continue-as-new successor or of a fork does.
 pub fn delete_runs(tx: &Connection, ids: &str) -> SqliteResult<(usize, Vec<String>)> {
     let blobs = crate::payload_refs::keys_of_runs(tx, ids)?;
+    for (table, filter) in FILTERED_RUN_TABLES {
+        tx.execute(
+            &format!(
+                "DELETE FROM {table} \
+                 WHERE exec_id IN (SELECT value FROM json_each(?1)) AND {filter}"
+            ),
+            [ids],
+        )?;
+    }
     let mut deleted = 0;
     for table in RUN_TABLES {
         deleted = tx.execute(
@@ -641,6 +698,41 @@ pub fn delete_runs(tx: &Connection, ids: &str) -> SqliteResult<(usize, Vec<Strin
     Ok((deleted, released))
 }
 
+/// Delete each `DELIVERED` completion delivery whose run is gone. Returns
+/// the rows deleted.
+///
+/// The Postgres tick runs the same reclaim once per pass, before its
+/// candidates. Each batch of at most [`PURGE_BATCH`] rows is one short write
+/// transaction. The read and the delete of a batch are in one transaction,
+/// so no run comes back between them.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub fn reclaim_orphaned_deliveries(conn: &mut Connection) -> SqliteResult<u64> {
+    let mut cursor = (i64::MIN, i64::MIN);
+    let mut total = 0;
+    loop {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let rows: Vec<(i64, i64)> = tx
+            .prepare_cached(ORPHANED_DELIVERIES)?
+            .query_map(params![cursor.0, cursor.1, PURGE_BATCH], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        let mut delete = tx.prepare_cached(DELETE_DELIVERY)?;
+        for (_, rowid) in &rows {
+            total += delete.execute([rowid])? as u64;
+        }
+        drop(delete);
+        tx.commit()?;
+        match rows.last() {
+            Some(last) if rows.len() == PURGE_BATCH as usize => cursor = *last,
+            _ => return Ok(total),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use rusqlite::Connection;
@@ -650,7 +742,8 @@ mod tests {
     use rusqlite::types::Value;
 
     use super::{
-        CANDIDATES, PINNED_BY_RECORDED_FORK, PurgeCursor, RUN_TABLES, ScopeKey, origin, start_of,
+        CANDIDATES, FILTERED_RUN_TABLES, ORPHANED_DELIVERIES, PINNED_BY_RECORDED_FORK, PurgeCursor,
+        RUN_TABLES, ScopeKey, origin, start_of,
     };
     use crate::schema;
 
@@ -703,6 +796,44 @@ mod tests {
                 "{table}: {delete}"
             );
         }
+        for (table, filter) in FILTERED_RUN_TABLES {
+            let delete = plan(
+                &conn,
+                &format!(
+                    "DELETE FROM {table} \
+                     WHERE exec_id IN (SELECT value FROM json_each('[]')) AND {filter}"
+                ),
+            );
+            assert!(
+                delete.contains(&format!("SEARCH {table} USING INDEX"))
+                    && delete.contains("(exec_id=?)"),
+                "{table}: {delete}"
+            );
+        }
+    }
+
+    // The reclaim seeks the `DELIVERED` rows in index order, and probes the
+    // run of each one by key. A sort or a scan would grow with every
+    // delivery of the file.
+    #[test]
+    fn the_reclaim_seeks_the_delivered_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(schema::SCHEMA).unwrap();
+        schema::migrate(&conn).unwrap();
+
+        let reclaim = plan(
+            &conn,
+            &ORPHANED_DELIVERIES
+                .replace("?1", "0")
+                .replace("?2", "0")
+                .replace("?3", "256"),
+        );
+        assert!(
+            reclaim.contains("idx_harvest_completion_deliveries_due")
+                && !reclaim.contains("TEMP B-TREE")
+                && !reclaim.contains("SCAN harvest_executions"),
+            "{reclaim}"
+        );
     }
 
     // The fork pin walks the fork rows below a candidate. Each step probes

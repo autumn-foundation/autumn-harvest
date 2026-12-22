@@ -42,6 +42,15 @@ Statements: 9. Backend: SQLite. Tables with no usable index: none.
 | 8 | `DELETE FROM harvest_timers WHERE exec_id IN (SELECT value FROM json_each(?1))` | `harvest_timers`: Search on `sqlite_autoindex_harvest_timers_1` |
 | 9 | `DELETE FROM harvest_workflow_logs WHERE exec_id IN (SELECT value FROM json_each(?1))` | `harvest_workflow_logs`: Search on `sqlite_autoindex_harvest_workflow_logs_1` |
 
+## `reclaim_orphaned_deliveries`
+
+Statements: 2. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT d.next_attempt_at, d.rowid FROM harvest_completion_deliveries d INDEXED BY idx_harvest_comp...` | `harvest_completion_deliveries`: Search on `idx_harvest_completion_deliveries_due`<br>`harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
+| 2 | `DELETE FROM harvest_completion_deliveries WHERE rowid = ?1` | `harvest_completion_deliveries`: Search on the primary key |
+
 ## `unpinned`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: none.

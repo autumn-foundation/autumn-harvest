@@ -931,3 +931,49 @@ async fn erase_tombstones_pii_in_a_callback_dead_letter_row() {
         unrelated
     );
 }
+
+/// An archiver that keeps nothing and never fails.
+struct Discard;
+
+impl autumn_harvest::HistoryArchiver for Discard {
+    fn archive(
+        &self,
+        _doc: &autumn_harvest::history_export::HistoryExportDocument,
+    ) -> autumn_harvest::retention::ArchiverFuture<'_> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// A pass with a history archiver reclaims an orphaned `DELIVERED` row
+/// too, as each Postgres tick does with or without an archiver.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_archiving_retention_pass_reclaims_an_orphaned_delivered_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = TestApp::new()
+        .config(super::config(dir.path()))
+        .profile("dev")
+        .plugin(
+            plugin(callbacks())
+                .retention(retention(7 * 24 * 60 * 60))
+                .history_archiver(Discard),
+        )
+        .build();
+    let orphan = seed_delivery(
+        dir.path(),
+        &uuid::Uuid::new_v4().to_string(),
+        "DELIVERED",
+        &json!({}),
+    );
+
+    let status = run_pass_after(&client, jiff::Timestamp::now()).await;
+
+    assert_eq!(
+        status["per_shard"][0]["last_error"],
+        Value::Null,
+        "{status}"
+    );
+    assert_eq!(
+        rows_with_id(dir.path(), "harvest_completion_deliveries", &orphan),
+        0
+    );
+}

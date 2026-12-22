@@ -44,6 +44,19 @@ impl SqliteRuntime {
         retention::purge_with(&mut self.conn, now.as_microsecond(), policy)
     }
 
+    /// Delete each `DELIVERED` completion delivery whose run is gone, as
+    /// each Postgres retention tick does. Returns the rows deleted.
+    ///
+    /// [`purge_with`](Self::purge_with) runs it on each real call. A pass
+    /// with a history archiver calls it once, before its first batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) if a read or a delete fails.
+    pub fn reclaim_orphaned_deliveries(&mut self) -> SqliteResult<u64> {
+        retention::reclaim_orphaned_deliveries(&mut self.conn)
+    }
+
     /// Read the next batch of archive candidates under `policy`.
     ///
     /// The batch holds the stored history of each run. Pass it to

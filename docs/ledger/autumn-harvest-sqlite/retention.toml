@@ -12,7 +12,15 @@ plan = "docs/ledger/plans/autumn-harvest-sqlite/retention.md"
 driver = "per_tick"
 backend = ["sqlite"]
 kind = ["read", "write"]
-tables = ["harvest_events", "harvest_dead_letters", "harvest_entity_state", "harvest_tasks", "harvest_timers", "harvest_signals", "harvest_activity_attempts", "harvest_llm_ledger", "harvest_write_ledger_keys", "harvest_workflow_logs", "harvest_external_tasks", "harvest_sessions", "harvest_payload_refs", "harvest_executions"]
+tables = ["harvest_events", "harvest_dead_letters", "harvest_completion_deliveries", "harvest_entity_state", "harvest_tasks", "harvest_timers", "harvest_signals", "harvest_activity_attempts", "harvest_llm_ledger", "harvest_write_ledger_keys", "harvest_workflow_logs", "harvest_external_tasks", "harvest_sessions", "harvest_payload_refs", "harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/retention.md"
+
+["reclaim_orphaned_deliveries"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_completion_deliveries", "harvest_executions"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/retention.md"
 

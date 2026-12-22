@@ -894,6 +894,14 @@ config on both backends. On SQLite each file sends its own deliveries:
   records a wake at the end of its backoff.
 - A stop during a post drops the claim. Its rows go again when their lease
   ends, as after a crash of the Postgres scanner.
+- Retention keeps a delivery that waits, is claimed or `FAILED`, and its
+  `CALLBACK` dead letter, as on Postgres. So `GET /dead-letters` still
+  lists a failed callback after its run is purged. A `DELIVERED` delivery
+  goes with its run, and each real retention pass deletes the `DELIVERED`
+  rows whose run is gone.
+- An erasure tombstones the payload of each delivery of the run and the
+  input of its `CALLBACK` dead letter, also after a purge. The state and
+  the schedule of the delivery stay. The codec rotation sweeps both.
 
 See [Completion callbacks](sqlite-backend.md#completion-callbacks) for the
 runtime calls.
@@ -1454,6 +1462,8 @@ output of a successful attempt and the input of an external activity
 handoff. `GET /admin/external-handoffs` then serves the tombstone as the
 input. It deletes each completion-trigger start of the run that waits in
 the outbox, and `trigger_outbox_rows_deleted` counts them, as on Postgres.
+It tombstones the payload of each completion delivery of the run, and
+`completion_deliveries_scrubbed` counts them, as on Postgres.
 See the PII erasure paragraph of
 [the SQLite backend guide](sqlite-backend.md). A run that is not terminal,
 or that is under an active legal hold, answers `409` with the Postgres

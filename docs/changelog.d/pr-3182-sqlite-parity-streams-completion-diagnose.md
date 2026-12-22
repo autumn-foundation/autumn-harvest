@@ -150,3 +150,18 @@ due. An embedded app calls `fire_due_completion_deliveries`. Tests:
 `completion_callback` in the SQLite integration suite,
 `completion_callback_parity` in the SQLite plugin suite, and
 `a_closed_tenant_wakes_to_send_a_due_callback` in the fleet wake suite.
+
+**SQLite retention, erasure and codec rotation cover completion data.**
+Before, the SQLite purge deleted every dead letter and kept every
+delivery of a purged run. So a failed callback left the dead letter list,
+and a delivered row stayed for ever. The erasure counted no delivery,
+and the codec rotation skipped the delivery payload. Now the purge keeps a
+`CALLBACK` dead letter and a delivery that is not `DELIVERED`, and deletes
+a `DELIVERED` delivery with its run. Each real pass deletes each
+`DELIVERED` delivery whose run is gone, and
+`PurgeReport::reclaimed_deliveries` counts them. An erasure tombstones the
+payload of each delivery and keeps its schedule, also after a purge. The
+codec rotation sweeps the delivery payload and the dead letter input, and
+loses to an erasure. Tests: `retention`, `retention_archive`, `erasure`
+and `codec_rotation` in the SQLite integration suite, and
+`completion_callback_parity` in the SQLite plugin suite.
