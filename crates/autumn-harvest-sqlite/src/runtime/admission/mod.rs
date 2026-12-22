@@ -320,6 +320,9 @@ SELECT exec_id, state FROM harvest_executions \
 /// Postgres cancel of a paused run does. One
 /// start sheds at most
 /// [`SUPERSEDE_SCAN_LIMIT`](concurrency::SUPERSEDE_SCAN_LIMIT) runs.
+///
+/// Each shed run gets a row in the superseded table of the connection. The
+/// runtime counts the row after the commit, so a rollback counts nothing.
 fn supersede_oldest(
     conn: &Connection,
     (exec, workflow_name): (ExecutionId, &str),
