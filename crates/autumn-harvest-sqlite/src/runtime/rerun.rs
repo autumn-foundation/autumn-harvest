@@ -182,11 +182,11 @@ impl SqliteRuntime {
     /// 3. It resolves the key. A rerun under the source key seals the
     ///    source, unless another run holds the key or a schedule started the
     ///    source.
-    /// 4. It starts the new run with the input, the memo, the search
-    ///    attributes, the callback targets, the context headers, the timeout
-    ///    and the retry policy of the source. The run
-    ///    starts at attempt 1 with no schedule. Its admission keys resolve
-    ///    from its input under the current policy of its type.
+    /// 4. It starts the new run with the input, the memo and the search
+    ///    attributes of the source. The run also keeps the callback
+    ///    targets, the context headers, the timeout and the retry policy of
+    ///    the source. It starts at attempt 1 with no schedule. Its admission
+    ///    keys resolve from its input under the current policy of its type.
     /// 5. It records the provenance `rerun` with the source id.
     ///
     /// # Errors
