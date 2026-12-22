@@ -290,6 +290,7 @@ impl SqliteRuntime {
                 gated: true,
                 mint: effects.mint,
                 superseded: Fire::All(&effects),
+                metrics: effects.metrics,
             },
         )?;
         store::stamp_start_source(

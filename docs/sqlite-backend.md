@@ -152,8 +152,7 @@ async fn reserve_inventory(ctx: &ActivityContext, order: Order) -> Result<String
 >   `harvest_tasks.reclaims` column holds the count, and the open adds it
 >   to an older file. Postgres also counts the starts before a redrive
 >   (issue #3015).
-> - `ctx.state::<T>()` is always `None`, `ctx.headers()` is empty, and
->   `ctx.metrics()` records nothing.
+> - `ctx.headers()` is empty.
 > - `heartbeat_timeout` is honored. See
 >   [Activity dispatch options](#activity-dispatch-options).
 
@@ -1342,6 +1341,16 @@ attempt records its duration and its attempt. Each new timer records
 each skip for a gate or a calendar. Each label `queue` is `default`. Set
 the recorder before the first drive, so that no start goes to the default
 recorder.
+
+Each quota refusal records `harvest.quota.rejected{workflow, resource}`
+once, as on Postgres. A refused start, child, trigger start, outbox relay
+and held start each count when their quota check refuses the run. The
+count stays when the transaction rolls back, so each later retry that is
+refused counts again. A continue-as-new successor and a workflow retry are
+exempt from the quota, so they never count. A fork over the
+`max_history_bytes` cap of its key does not count, on either backend. The
+context of each activity attempt gets the recorder too. So `ctx.metrics()`
+in an activity records on it, and so does an LLM budget refusal.
 
 A synthetic canary probe records only the `harvest.canary.*` metrics, as on
 Postgres. A completed probe records `harvest.canary.success` and its round

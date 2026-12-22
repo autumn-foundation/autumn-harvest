@@ -303,6 +303,7 @@ impl SqliteRuntime {
                 gated,
                 mint: effects.mint,
                 superseded: Fire::All(&effects),
+                metrics: effects.metrics,
             },
         )?;
         tx.commit()?;

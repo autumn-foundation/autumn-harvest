@@ -262,3 +262,13 @@ and `an_overdue_run_sealed_by_a_cancel_records_its_terminal_once` in the
 SQLite `engine_metrics` suite, and
 `a_signal_seal_records_the_chain_counter_and_the_terminal_once` in the
 SQLite `chain_timeout` suite.
+
+**A SQLite quota refusal records `harvest.quota.rejected`.** SQLite refused
+a start over its quota but recorded no metric, so a dashboard read zero.
+Each quota check that refuses a run now records the metric with the type
+and the resource, as on Postgres. A refused start, child, trigger start,
+outbox relay and held start each count. The context of each activity
+attempt now gets the runtime recorder. So `ctx.metrics()` in an activity
+and an LLM budget refusal record too. Tests: the `quota_metric` tests of
+the SQLite `admission` and `completion_trigger` suites, and
+`a_run_budget_stops_further_llm_steps_once_exceeded`.

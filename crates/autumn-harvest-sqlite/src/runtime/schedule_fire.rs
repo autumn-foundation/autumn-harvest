@@ -112,6 +112,7 @@ impl Launcher<'_> {
             gated: false,
             mint: self.effects.mint,
             superseded: Fire::All(&self.effects),
+            metrics: self.effects.metrics,
         };
         let started = start_slot(tx, name, slot, &due.cfg.input, fresh)?;
         if !started.created

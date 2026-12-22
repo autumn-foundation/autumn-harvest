@@ -120,6 +120,7 @@ impl SqliteRuntime {
                 policies: &self.workflow_policies,
                 ceilings: self.run_ceilings,
                 fire: Fire::All(&effects),
+                metrics: effects.metrics,
             },
             history: failure.history,
             cycle: TerminalCycle::Failing,
@@ -146,6 +147,7 @@ impl SqliteRuntime {
                 retry.config.clone(),
                 &retry.plan,
                 IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
+                effects.metrics,
             )?;
         } else {
             composition::close_execution(
@@ -530,6 +532,7 @@ impl SqliteRuntime {
                 policies: &self.workflow_policies,
                 ceilings: self.run_ceilings,
                 fire: Fire::All(&effects),
+                metrics: effects.metrics,
             },
             history: &history,
             cycle: TerminalCycle::Completing,
@@ -585,6 +588,7 @@ impl SqliteRuntime {
                 gated: false,
                 mint: IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
                 superseded: Fire::Off,
+                metrics: &*self.metrics,
             },
         )?;
         // The successor keeps the admission keys. It is exempt from the quota.

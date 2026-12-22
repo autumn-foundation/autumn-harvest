@@ -210,6 +210,7 @@ impl SqliteRuntime {
                     policies: &self.workflow_policies,
                     ceilings: self.run_ceilings,
                     fire: Fire::All(&effects),
+                    metrics: effects.metrics,
                 },
                 history: &history,
                 cycle: TerminalCycle::Completing,

@@ -158,6 +158,7 @@ fn start_item_in_tx(
             gated: true,
             mint: effects.mint,
             superseded: Fire::All(effects),
+            metrics: effects.metrics,
         },
     )?;
     if outcome.created {

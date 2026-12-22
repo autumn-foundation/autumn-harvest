@@ -355,6 +355,7 @@ impl SqliteRuntime {
             gated: false,
             mint: effects.mint,
             superseded: Fire::All(&effects),
+            metrics: effects.metrics,
         };
         let outcome = start_in_tx(
             &tx,

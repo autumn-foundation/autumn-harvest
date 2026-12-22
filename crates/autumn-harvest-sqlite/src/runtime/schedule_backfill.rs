@@ -317,6 +317,7 @@ fn start_one(
         gated: false,
         mint: dispatch.effects.mint,
         superseded: Fire::All(&dispatch.effects),
+        metrics: dispatch.effects.metrics,
     };
     let outcome = start_in_tx(
         conn,

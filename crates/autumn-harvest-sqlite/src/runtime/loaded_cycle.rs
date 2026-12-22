@@ -598,6 +598,7 @@ impl SqliteRuntime {
                         policies: &self.workflow_policies,
                         ceilings: self.run_ceilings,
                         fire: Fire::All(&effects),
+                        metrics: effects.metrics,
                     },
                     history,
                     cycle: TerminalCycle::Completing,
@@ -800,7 +801,7 @@ impl SqliteRuntime {
                         offloader,
                         codecs: &codecs,
                     }),
-                    metrics: metrics.as_ref(),
+                    metrics: &metrics,
                     activity_defaults: &activity_defaults,
                     shard_label: self
                         .shard_identity

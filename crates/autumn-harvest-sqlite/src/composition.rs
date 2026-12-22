@@ -55,6 +55,8 @@ pub struct Registry<'a> {
     /// How a cancel of another run fires the completion triggers of each
     /// run that it ends.
     pub fire: Fire<'a>,
+    /// The recorder of a quota refusal of a child.
+    pub metrics: &'a dyn autumn_harvest::telemetry::MetricsRecorder,
 }
 
 /// Apply one composition command of a suspending cycle (issue #2026).
@@ -244,7 +246,14 @@ pub fn start_child(
     )?;
     // A child over its quota fails the cycle. The drive of the parent then
     // waits and tries the cycle again.
-    crate::runtime::admit_child(conn, type_policy.as_ref(), child_id, workflow_name, input)?;
+    crate::runtime::admit_child(
+        conn,
+        registry.metrics,
+        type_policy.as_ref(),
+        child_id,
+        workflow_name,
+        input,
+    )?;
     Ok(true)
 }
 
