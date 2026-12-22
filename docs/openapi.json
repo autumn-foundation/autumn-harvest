@@ -2028,6 +2028,7 @@
                     "created_at": {},
                     "id": {},
                     "input_mapping": {},
+                    "is_static": {},
                     "queue_name": {},
                     "source_workflow_name": {},
                     "target_workflow_name": {},
@@ -2074,6 +2075,9 @@
           },
           "404": {
             "description": "The source or target workflow name is not registered."
+          },
+          "409": {
+            "description": "The id names a static trigger that the builder declares. The next boot sync would overwrite or delete a route change, so nothing is stored."
           },
           "500": {
             "description": "Database error."

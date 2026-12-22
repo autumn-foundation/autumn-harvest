@@ -559,6 +559,10 @@ pub enum TriggerRequestError {
     /// The output guard does not decode, or it breaks a bound.
     #[error("invalid trigger condition: {0}")]
     InvalidCondition(String),
+    /// The id names a static trigger. The builder owns it, and the next
+    /// boot sync would overwrite or delete a route change.
+    #[error("completion trigger '{0}' is static: change it in the builder, or use another id")]
+    StaticTrigger(Uuid),
 }
 
 /// A [`CompletionTriggerRequest`] after its defaults and checks.
@@ -578,6 +582,20 @@ pub struct TriggerRegistration {
     pub queue_name: Option<String>,
     /// The output guard. `None` means that the trigger always fires.
     pub condition: Option<TriggerCondition>,
+}
+
+impl From<TriggerRegistration> for CompletionTrigger {
+    fn from(registration: TriggerRegistration) -> Self {
+        Self {
+            id: registration.id,
+            source_workflow_name: registration.source_workflow_name,
+            terminal_states: registration.terminal_states,
+            target_workflow_name: registration.target_workflow_name,
+            input_mapping: registration.input_mapping,
+            queue_name: registration.queue_name,
+            condition: registration.condition,
+        }
+    }
 }
 
 /// The stored JSON columns of a [`TriggerRegistration`].
@@ -726,6 +744,8 @@ pub struct FireSource<'a> {
 pub enum FireSkipReason {
     /// The terminal state is not in the states of the trigger.
     StateMismatch,
+    /// The stored terminal states do not decode, so no state can match.
+    TerminalStatesInvalid,
     /// The stored output guard does not decode, or it breaks a bound.
     ConditionInvalid,
     /// The target input breaks the input schema of the target type.
@@ -741,6 +761,9 @@ impl FireSkipReason {
     ) {
         match self {
             Self::StateMismatch => {}
+            Self::TerminalStatesInvalid => {
+                metrics.record_completion_trigger_skipped(trigger_name, "terminal_states_invalid");
+            }
             Self::ConditionInvalid => {
                 metrics.record_completion_trigger_skipped(trigger_name, "condition_invalid");
             }
@@ -819,7 +842,7 @@ fn map_target_input(
 /// The steps run in the order of the Postgres terminal commit:
 ///
 /// 1. The terminal state must be in the states of the trigger. Stored
-///    states that do not decode match no state.
+///    states that do not decode skip with a warning and a metric.
 /// 2. The output guard reads the decoded source output. A guard that does
 ///    not decode skips with no fires row. An unmet guard records a row.
 /// 3. The input mapping builds the target input. A mapping that does not
@@ -837,8 +860,26 @@ pub fn plan_trigger_fire(
     source: &FireSource<'_>,
     target_schema: impl FnOnce() -> Option<Value>,
 ) -> FirePlan {
+    // A row that a newer binary wrote can name a state that this binary
+    // does not know. The trigger then fails closed with no fires row, as an
+    // invalid guard does. The metric makes the skip visible.
     let terminal_states: Vec<TerminalState> =
-        serde_json::from_value(trigger.terminal_states.clone()).unwrap_or_default();
+        match serde_json::from_value(trigger.terminal_states.clone()) {
+            Ok(states) => states,
+            Err(error) => {
+                tracing::warn!(
+                    trigger_id = %trigger.id,
+                    source_exec_id = %source.exec_id,
+                    terminal_states = %trigger.terminal_states,
+                    %error,
+                    "Completion trigger has unparseable stored terminal states; \
+                     skipping it with no fires row. Repair the row or re-create the trigger."
+                );
+                return FirePlan::Skip {
+                    reason: FireSkipReason::TerminalStatesInvalid,
+                };
+            }
+        };
     if !terminal_states.contains(&state) {
         return FirePlan::Skip {
             reason: FireSkipReason::StateMismatch,
@@ -4619,20 +4660,44 @@ mod plan_tests {
     }
 
     #[test]
-    fn stored_states_that_do_not_decode_match_no_state() {
+    fn stored_states_that_do_not_decode_skip_with_their_own_reason() {
         let exec = crate::types::ExecutionId::new();
-        let plan = plan_trigger_fire(
-            &view(json!("not a list"), passthrough(), None),
-            TerminalState::Completed,
-            None,
-            &source(exec),
-            no_schema,
-        );
-        assert_eq!(
-            plan,
-            FirePlan::Skip {
-                reason: FireSkipReason::StateMismatch
+        for states in [json!("not a list"), json!(["Completed", "Exploded"])] {
+            let plan = plan_trigger_fire(
+                &view(states, passthrough(), None),
+                TerminalState::Completed,
+                None,
+                &source(exec),
+                no_schema,
+            );
+            assert_eq!(
+                plan,
+                FirePlan::Skip {
+                    reason: FireSkipReason::TerminalStatesInvalid
+                }
+            );
+        }
+    }
+
+    /// A skip for stored states that do not decode records its own reason.
+    #[test]
+    fn an_invalid_states_skip_records_its_reason() {
+        #[derive(Default)]
+        struct Skips(std::sync::Mutex<Vec<(String, String)>>);
+        impl crate::telemetry::MetricsRecorder for Skips {
+            fn record_completion_trigger_skipped(&self, trigger_id: &str, reason: &str) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((trigger_id.to_owned(), reason.to_owned()));
             }
+        }
+        let skips = Skips::default();
+        FireSkipReason::TerminalStatesInvalid.record(&skips, "t");
+        FireSkipReason::StateMismatch.record(&skips, "t");
+        assert_eq!(
+            skips.0.into_inner().unwrap(),
+            vec![("t".to_owned(), "terminal_states_invalid".to_owned())]
         );
     }
 

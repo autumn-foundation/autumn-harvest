@@ -26,6 +26,14 @@ Statements: 1. Backend: SQLite. Tables with no usable index: `harvest_completion
 |---|---|---|
 | 1 | `SELECT id, source_workflow_name, terminal_states, target_workflow_name, input_mapping, queue_name, i...` | `harvest_completion_triggers`: **no usable index**; a temp B-tree sorts the rows |
 
+## `load`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT id, source_workflow_name, terminal_states, target_workflow_name, input_mapping, queue_name, i...` | `harvest_completion_triggers`: Search on `sqlite_autoindex_harvest_completion_triggers_1` |
+
 ## `load_by_source`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: none.

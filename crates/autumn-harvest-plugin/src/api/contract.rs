@@ -2467,6 +2467,7 @@ pub const fn management_api_response_fields()
                 "target_workflow_name",
                 "input_mapping",
                 "queue_name",
+                "is_static",
                 "created_at",
                 "updated_at",
                 "condition",

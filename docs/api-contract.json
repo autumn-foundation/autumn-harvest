@@ -9897,6 +9897,7 @@
           "target_workflow_name",
           "input_mapping",
           "queue_name",
+          "is_static",
           "created_at",
           "updated_at",
           "condition"
@@ -9910,6 +9911,10 @@
         {
           "status": 404,
           "description": "The source or target workflow name is not registered."
+        },
+        {
+          "status": 409,
+          "description": "The id names a static trigger that the builder declares. The next boot sync would overwrite or delete a route change, so nothing is stored."
         },
         {
           "status": 500,

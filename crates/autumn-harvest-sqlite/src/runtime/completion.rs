@@ -548,16 +548,22 @@ impl super::SqliteRuntime {
         stored::sync_static(&mut self.conn, triggers, now)
     }
 
-    /// Store one trigger, as `POST /admin/completion-triggers` does.
+    /// Store one trigger, as `POST /admin/completion-triggers` does, and
+    /// return the stored row.
     ///
-    /// A new row is not static. An update of a static row keeps it static.
+    /// A new row is not static. The builder owns a static row, so the id of
+    /// one is refused, as on Postgres.
     ///
     /// # Errors
     ///
-    /// Returns a persistence error.
-    pub fn put_completion_trigger(&mut self, trigger: &CompletionTrigger) -> SqliteResult<()> {
+    /// Returns [`SqliteError::StaticCompletionTrigger`] for the id of a
+    /// static trigger, or a persistence error.
+    pub fn put_completion_trigger(
+        &mut self,
+        trigger: &CompletionTrigger,
+    ) -> SqliteResult<CompletionTriggerView> {
         let now = (self.now_fn)().as_microsecond();
-        stored::upsert(&self.conn, trigger, now)
+        stored::upsert(&mut self.conn, trigger, now)
     }
 
     /// The triggers of this file, the oldest first.

@@ -30,9 +30,11 @@ pub trait MetricsRecorder: Send + Sync {
 
     /// A completion trigger's output guard skipped a fire (issue #810).
     ///
-    /// `reason` is one of: `"condition_unmet"` (guard evaluated `false`) or
+    /// `reason` is one of: `"condition_unmet"` (guard evaluated `false`),
     /// `"condition_invalid"` (stored condition unparseable/over-cap —
-    /// fail-closed skip). Emitted only when the resolved-skip fires row is
+    /// fail-closed skip) or `"terminal_states_invalid"` (stored terminal
+    /// states unparseable, so no state can match). `condition_unmet` is
+    /// emitted only when the resolved-skip fires row is
     /// freshly inserted; a redelivery of an already-resolved skip records
     /// `"deduped"` on [`Self::record_completion_trigger_fired`] instead.
     fn record_completion_trigger_skipped(&self, trigger_id: &str, reason: &str) {

@@ -514,6 +514,11 @@ pub enum SqliteError {
     #[error("{0}")]
     InvalidGate(String),
 
+    /// A route write names a static completion trigger. The builder owns
+    /// it, so the write changes nothing. The text is the core refusal.
+    #[error("{}", autumn_harvest::completion_trigger::TriggerRequestError::StaticTrigger(*.0))]
+    StaticCompletionTrigger(uuid::Uuid),
+
     /// The active gates reach their cap, so no gate can be added.
     #[error("cannot create admission gate: active gate limit of {limit} reached")]
     GateLimitReached {

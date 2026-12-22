@@ -41,6 +41,7 @@ mod batch;
 mod calendars;
 mod canary;
 mod circuits;
+mod completion_triggers;
 pub(crate) mod dags;
 mod dead_letters;
 mod decode;

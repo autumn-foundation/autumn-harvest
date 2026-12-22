@@ -4,12 +4,14 @@ use super::db_access::acquire_conn;
 use super::errors::map_error;
 use super::reserved_names::ReservedWorkflowType;
 use super::state::HarvestApiState;
+use crate::HarvestDbPool;
 use autumn_harvest::completion_trigger::{
     CompletionTriggerRequest, CompletionTriggerView, InputMapping, TerminalState,
     TriggerRequestError,
 };
 use autumn_harvest::error::database_error;
 use autumn_harvest::models::{CompletionTriggerDb, NewCompletionTriggerDb};
+use autumn_harvest::types::ShardId;
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
 use axum::http::StatusCode;
@@ -18,6 +20,7 @@ use diesel::{ExpressionMethods, QueryDsl, SelectableHelper};
 use diesel_async::RunQueryDsl;
 use jiff_diesel::ToDiesel;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct CreateCompletionTriggerRequest {
@@ -112,6 +115,9 @@ pub(super) async fn create_completion_trigger(
         Err(e @ TriggerRequestError::InvalidCondition(_)) => {
             return Err(AutumnError::bad_request_msg(e.to_string()));
         }
+        Err(e @ TriggerRequestError::StaticTrigger(_)) => {
+            return Err(AutumnError::conflict_msg(e.to_string()));
+        }
     };
     let trigger_id = registration.id;
     let columns = registration
@@ -132,7 +138,7 @@ pub(super) async fn create_completion_trigger(
     let pool = api_state.storage_pool().map_err(map_error)?;
 
     // Read the existing trigger definitions from every shard, so a failure can restore them.
-    let mut original_states = std::collections::HashMap::new();
+    let mut original_states = HashMap::new();
     for (shard, shard_pool) in pool.iter_shards() {
         let mut conn = acquire_conn(shard_pool).await?;
         let existing = triggers_dsl::harvest_completion_triggers
@@ -146,6 +152,17 @@ pub(super) async fn create_completion_trigger(
         original_states.insert(shard, existing);
     }
 
+    // The builder owns a static trigger. The next boot sync overwrites or
+    // deletes a route change, so the route refuses the id with `409`.
+    let static_refusal =
+        || AutumnError::conflict_msg(TriggerRequestError::StaticTrigger(trigger_id).to_string());
+    if original_states
+        .values()
+        .any(|row| row.as_ref().is_some_and(|row| row.is_static))
+    {
+        return Err(static_refusal());
+    }
+
     let mut inserted_row = None;
     let mut completed_shards = Vec::new();
 
@@ -153,45 +170,15 @@ pub(super) async fn create_completion_trigger(
         let mut conn = match acquire_conn(shard_pool).await {
             Ok(c) => c,
             Err(e) => {
-                for rolled_shard in completed_shards {
-                    let rolled_pool = pool.pool_for(rolled_shard);
-                    if let Ok(mut rollback_conn) = acquire_conn(rolled_pool).await {
-                        if let Some(Some(old_row)) = original_states.get(&rolled_shard) {
-                            let _ = diesel::update(
-                                autumn_harvest::schema::harvest_completion_triggers::table
-                                    .filter(triggers_dsl::id.eq(trigger_id)),
-                            )
-                            .set((
-                                triggers_dsl::source_workflow_name
-                                    .eq(&old_row.source_workflow_name),
-                                triggers_dsl::terminal_states.eq(&old_row.terminal_states),
-                                triggers_dsl::target_workflow_name
-                                    .eq(&old_row.target_workflow_name),
-                                triggers_dsl::input_mapping.eq(&old_row.input_mapping),
-                                triggers_dsl::queue_name.eq(&old_row.queue_name),
-                                triggers_dsl::is_static.eq(old_row.is_static),
-                                triggers_dsl::created_at.eq(old_row.created_at.to_diesel()),
-                                triggers_dsl::updated_at.eq(old_row.updated_at.to_diesel()),
-                                triggers_dsl::condition.eq(&old_row.condition),
-                            ))
-                            .execute(&mut rollback_conn)
-                            .await;
-                        } else {
-                            let _ = diesel::delete(
-                                autumn_harvest::schema::harvest_completion_triggers::table
-                                    .filter(triggers_dsl::id.eq(trigger_id)),
-                            )
-                            .execute(&mut rollback_conn)
-                            .await;
-                        }
-                    }
-                }
+                restore_shards(&pool, &completed_shards, &original_states, trigger_id).await;
                 return Err(e);
             }
         };
 
-        let row =
-            match diesel::insert_into(autumn_harvest::schema::harvest_completion_triggers::table)
+        // The filter keeps a static row that a boot sync wrote after the
+        // read above. The upsert then returns no row.
+        let upsert =
+            diesel::insert_into(autumn_harvest::schema::harvest_completion_triggers::table)
                 .values(&new_row)
                 .on_conflict(triggers_dsl::id)
                 .do_update()
@@ -203,48 +190,26 @@ pub(super) async fn create_completion_trigger(
                     triggers_dsl::queue_name.eq(&new_row.queue_name),
                     triggers_dsl::condition.eq(&new_row.condition),
                     triggers_dsl::updated_at.eq(jiff::Timestamp::now().to_diesel()),
-                ))
-                .get_result::<CompletionTriggerDb>(&mut conn)
-                .await
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    for rolled_shard in completed_shards {
-                        let rolled_pool = pool.pool_for(rolled_shard);
-                        if let Ok(mut rollback_conn) = acquire_conn(rolled_pool).await {
-                            if let Some(Some(old_row)) = original_states.get(&rolled_shard) {
-                                let _ = diesel::update(
-                                    autumn_harvest::schema::harvest_completion_triggers::table
-                                        .filter(triggers_dsl::id.eq(trigger_id)),
-                                )
-                                .set((
-                                    triggers_dsl::source_workflow_name
-                                        .eq(&old_row.source_workflow_name),
-                                    triggers_dsl::terminal_states.eq(&old_row.terminal_states),
-                                    triggers_dsl::target_workflow_name
-                                        .eq(&old_row.target_workflow_name),
-                                    triggers_dsl::input_mapping.eq(&old_row.input_mapping),
-                                    triggers_dsl::queue_name.eq(&old_row.queue_name),
-                                    triggers_dsl::is_static.eq(old_row.is_static),
-                                    triggers_dsl::created_at.eq(old_row.created_at.to_diesel()),
-                                    triggers_dsl::updated_at.eq(old_row.updated_at.to_diesel()),
-                                    triggers_dsl::condition.eq(&old_row.condition),
-                                ))
-                                .execute(&mut rollback_conn)
-                                .await;
-                            } else {
-                                let _ = diesel::delete(
-                                    autumn_harvest::schema::harvest_completion_triggers::table
-                                        .filter(triggers_dsl::id.eq(trigger_id)),
-                                )
-                                .execute(&mut rollback_conn)
-                                .await;
-                            }
-                        }
-                    }
-                    return Err(map_error(database_error(e)));
-                }
-            };
+                ));
+        let upsert = diesel::query_dsl::methods::FilterDsl::filter(
+            upsert,
+            triggers_dsl::is_static.eq(false),
+        );
+        let row = match upsert
+            .get_result::<CompletionTriggerDb>(&mut conn)
+            .await
+            .optional()
+        {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                restore_shards(&pool, &completed_shards, &original_states, trigger_id).await;
+                return Err(static_refusal());
+            }
+            Err(e) => {
+                restore_shards(&pool, &completed_shards, &original_states, trigger_id).await;
+                return Err(map_error(database_error(e)));
+            }
+        };
 
         inserted_row = Some(row);
         completed_shards.push(shard);
@@ -258,4 +223,44 @@ pub(super) async fn create_completion_trigger(
         Json(CompletionTriggerView::from(inserted_row)),
     )
         .into_response())
+}
+
+/// Restore the trigger rows of `completed` to `original`, after a failed
+/// write on a later shard.
+///
+/// A shard whose row did not exist loses the new row. The restore is best
+/// effort. A failed restore leaves that shard with the new row.
+async fn restore_shards(
+    pool: &HarvestDbPool,
+    completed: &[ShardId],
+    original: &HashMap<ShardId, Option<CompletionTriggerDb>>,
+    trigger_id: uuid::Uuid,
+) {
+    use autumn_harvest::schema::harvest_completion_triggers::dsl as triggers_dsl;
+
+    for shard in completed {
+        let Ok(mut conn) = acquire_conn(pool.pool_for(*shard)).await else {
+            continue;
+        };
+        let target = autumn_harvest::schema::harvest_completion_triggers::table
+            .filter(triggers_dsl::id.eq(trigger_id));
+        if let Some(Some(old_row)) = original.get(shard) {
+            let _ = diesel::update(target)
+                .set((
+                    triggers_dsl::source_workflow_name.eq(&old_row.source_workflow_name),
+                    triggers_dsl::terminal_states.eq(&old_row.terminal_states),
+                    triggers_dsl::target_workflow_name.eq(&old_row.target_workflow_name),
+                    triggers_dsl::input_mapping.eq(&old_row.input_mapping),
+                    triggers_dsl::queue_name.eq(&old_row.queue_name),
+                    triggers_dsl::is_static.eq(old_row.is_static),
+                    triggers_dsl::created_at.eq(old_row.created_at.to_diesel()),
+                    triggers_dsl::updated_at.eq(old_row.updated_at.to_diesel()),
+                    triggers_dsl::condition.eq(&old_row.condition),
+                ))
+                .execute(&mut conn)
+                .await;
+        } else {
+            let _ = diesel::delete(target).execute(&mut conn).await;
+        }
+    }
 }

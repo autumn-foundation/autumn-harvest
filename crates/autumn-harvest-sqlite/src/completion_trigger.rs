@@ -91,6 +91,17 @@ pub fn list(conn: &Connection) -> SqliteResult<Vec<CompletionTriggerView>> {
     collect(stmt.query_map([], read_view)?)
 }
 
+/// The trigger `id`, if this file holds it.
+///
+/// # Errors
+///
+/// As [`list`].
+pub fn load(conn: &Connection, id: Uuid) -> SqliteResult<Option<CompletionTriggerView>> {
+    let mut stmt = conn.prepare_cached(&format!("SELECT {VIEW_COLUMNS} WHERE id = ?1"))?;
+    let rows = collect(stmt.query_map([id.to_string()], read_view)?)?;
+    Ok(rows.into_iter().next())
+}
+
 /// The triggers whose source type is `source_workflow_name`.
 ///
 /// # Errors
@@ -122,8 +133,8 @@ fn columns(trigger: &CompletionTrigger) -> SqliteResult<(String, String, Option<
 /// Insert or update `trigger` at `now_us`.
 ///
 /// A new row is static only when `is_static` is true. An update keeps the
-/// creation time. It sets the static flag only when `is_static` is true, so
-/// a route update of a code trigger keeps it static, as on Postgres.
+/// creation time. It sets the static flag only when `is_static` is true.
+/// [`upsert`] never reaches a static row, because it refuses its id first.
 fn write(
     conn: &Connection,
     trigger: &CompletionTrigger,
@@ -157,14 +168,32 @@ fn write(
     Ok(())
 }
 
-/// Insert or update `trigger` at `now_us`. A new row is not static. An
-/// update keeps the static flag of the row.
+/// Insert or update `trigger` for a route at `now_us`, and return the
+/// stored row.
+///
+/// A new row is not static. An update replaces each column but the
+/// creation time, as on Postgres. A static row belongs to the builder, and
+/// the next sync overwrites or deletes a route change. So the write refuses
+/// its id and changes nothing. One transaction holds the check, the write
+/// and the read.
 ///
 /// # Errors
 ///
-/// Returns a persistence error.
-pub fn upsert(conn: &Connection, trigger: &CompletionTrigger, now_us: i64) -> SqliteResult<()> {
-    write(conn, trigger, false, now_us)
+/// Returns [`SqliteError::StaticCompletionTrigger`] for the id of a static
+/// row, or a persistence error.
+pub fn upsert(
+    conn: &mut Connection,
+    trigger: &CompletionTrigger,
+    now_us: i64,
+) -> SqliteResult<CompletionTriggerView> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if load(&tx, trigger.id)?.is_some_and(|row| row.is_static) {
+        return Err(SqliteError::StaticCompletionTrigger(trigger.id));
+    }
+    write(&tx, trigger, false, now_us)?;
+    let stored = load(&tx, trigger.id)?.ok_or_else(|| SqliteError::corrupt("trigger row"))?;
+    tx.commit()?;
+    Ok(stored)
 }
 
 /// Make `triggers` the static rows of this file, in one transaction.
