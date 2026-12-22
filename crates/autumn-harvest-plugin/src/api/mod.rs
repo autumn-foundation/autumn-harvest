@@ -173,6 +173,7 @@ pub(crate) use decode::{
     audit_decoded_read, decode_error_field, decode_graph_history, decode_workflow_execution_fields,
     extension_session, read_path_decoder,
 };
+pub(crate) use diagnose::WorkflowDiagnoseResponse;
 pub(crate) use dlq::is_form_urlencoded;
 #[cfg(feature = "sqlite")]
 pub(crate) use dlq::{
