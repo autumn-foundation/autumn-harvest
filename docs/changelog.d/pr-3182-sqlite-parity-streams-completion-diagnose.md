@@ -310,3 +310,13 @@ as it does for a live run. The `404` body does not change. A missing
 archive writes no row. Tests: `a_refused_archive_writes_one_deny_row` and
 `a_missing_archive_writes_no_deny_row` in `tenant_binding_integration` and
 in the SQLite plugin suite.
+
+**A failed trigger restore is reported.** A completion trigger create on
+Postgres writes each shard in turn. When a later shard fails, the route
+restores the earlier shards. Before, it dropped each failed restore with no
+log, so a shard could keep a trigger that the API reported as not written.
+Now each failed restore logs an error with the trigger id and the shard.
+The error body names the unrestored shards, and the status does not change.
+The SQLite store writes a trigger in one transaction, so it has no restore.
+Test: `test_trigger_failed_restore_names_the_unrestored_shard` in
+`completion_triggers_integration`.
