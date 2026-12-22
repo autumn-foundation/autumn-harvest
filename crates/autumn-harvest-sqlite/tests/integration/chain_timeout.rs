@@ -947,6 +947,55 @@ async fn chain_cap_fires_via_scanner_when_per_run_cap_would_not() {
     assert_replays(&timed_info(), history).await;
 }
 
+/// A late signal seals an overdue run outside its cycle. The seal records
+/// the chain counter and the `timed_out` terminal, as the Postgres scan does.
+/// A later drive reads the stored outcome and counts neither again.
+#[tokio::test]
+async fn a_signal_seal_records_the_chain_counter_and_the_terminal_once() {
+    let mut f = Fixture::with_ceilings(chain_ceiling(HOUR));
+    let spy = f.spy();
+    let exec = f.start_blocked("timed", json!(0)).await;
+
+    f.set_ms(T0 + HOUR);
+    let refused = f.rt.send_signal(exec, "go", json!(null));
+    assert!(
+        matches!(
+            refused,
+            Err(SqliteError::WorkflowNotRunning { ref state, .. }) if state == "TIMED_OUT"
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(
+        spy.chain_count_for("timed"),
+        1,
+        "the seal fires the chain counter"
+    );
+    assert_eq!(
+        spy.run_count_for("timed"),
+        0,
+        "the run counter does not fire"
+    );
+    assert_eq!(
+        spy.timed_out_terminals_for("timed"),
+        1,
+        "the seal records the terminal"
+    );
+
+    let state = f.rt.run_until_blocked(exec).await.unwrap();
+    assert_timed_out(&state, &timeout_text(TimeoutType::WorkflowChain, "timed"));
+    assert_eq!(
+        spy.chain_count_for("timed"),
+        1,
+        "the drive counts no second timeout"
+    );
+    assert_eq!(
+        spy.timed_out_terminals_for("timed"),
+        1,
+        "the drive counts no second terminal"
+    );
+    assert_replays(&timed_info(), f.rt.load_history(exec).unwrap()).await;
+}
+
 /// A run with a chain cap and no run timeout ends at its chain deadline.
 #[tokio::test]
 async fn chain_only_expiry_times_out_without_panicking() {

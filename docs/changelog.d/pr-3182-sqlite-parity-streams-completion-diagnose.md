@@ -267,3 +267,15 @@ blocks, as on Postgres. Each list row and the describe carry
 `nd_block_parity` in the SQLite plugin suite, and
 `the_list_filter_keeps_only_the_live_blocked_runs` in the SQLite
 integration suite.
+
+**A SQLite timeout seal outside a cycle records its terminal.** A late
+signal, update, cancel or start can end an overdue SQLite run. That seal
+recorded the timeout counter only. It now also records
+`harvest.workflow.terminal` with the `timed_out` outcome, as the Postgres
+scan does. It records no duration, because the scan records none. A run
+that no cycle drove also records its start. A later drive records nothing
+again. Tests: `an_overdue_run_sealed_by_a_signal_records_its_terminal_once`
+and `an_overdue_run_sealed_by_a_cancel_records_its_terminal_once` in the
+SQLite `engine_metrics` suite, and
+`a_signal_seal_records_the_chain_counter_and_the_terminal_once` in the
+SQLite `chain_timeout` suite.

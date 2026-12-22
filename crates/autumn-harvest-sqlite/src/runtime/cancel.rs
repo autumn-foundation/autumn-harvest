@@ -147,7 +147,13 @@ impl SqliteRuntime {
             return Ok(());
         }
         if let Some(fired) = store::run_config(&self.conn, exec)?.fired_timeout(now) {
+            // No cycle ends this run, so this seal records its start and its
+            // terminal. A later drive reads the stored outcome and records
+            // nothing.
+            let workflow_name = store::workflow_name_of(&self.conn, exec)?;
+            self.record_first_cycle(exec, &workflow_name, true)?;
             self.seal_timed_out(exec, fired, now)?;
+            self.record_sealed_terminal(&workflow_name);
         }
         Ok(())
     }
