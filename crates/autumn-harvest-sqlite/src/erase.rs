@@ -219,3 +219,40 @@ pub fn scrub_external_inputs(conn: &Connection, exec: ExecutionId) -> SqliteResu
         )?
         .execute(params![exec.to_string(), tombstone_text()])?)
 }
+
+/// Delete each waiting completion-trigger start of `exec` from the outbox.
+/// Returns the number of rows deleted.
+///
+/// A full quota at the target keeps a start in the outbox. Its
+/// `target_input` holds a copy of the source output, so an erasure must not
+/// leave it. The erasure deletes the row and does not tombstone it. A
+/// tombstone would start the target with the tombstone as its input, and
+/// that input never met the target schema. Rerun, reset, fork and redrive
+/// refuse an erased input for the same reason.
+///
+/// Every row of the source goes. The row does not record its input
+/// mapping, so a static input cannot be told apart from a copy of the
+/// output. So a static start that waits when its source is erased never
+/// starts.
+///
+/// The fires row of each pair then records `source_erased`. A resolved
+/// outcome keeps a re-evaluation from a second start. It also keeps the
+/// backup verify scan from a false lost relay. A fire that resolved before
+/// keeps its outcome. The single writer keeps a relay pass out of the erase
+/// transaction, so no pass relays a row that this deletes.
+pub fn drop_trigger_starts(conn: &Connection, exec: ExecutionId) -> SqliteResult<usize> {
+    let source = exec.to_string();
+    conn.prepare_cached(
+        "UPDATE harvest_completion_trigger_fires SET outcome = ?2 \
+         WHERE source_exec_id = ?1 AND outcome IS NULL \
+           AND trigger_id IN (SELECT trigger_id FROM harvest_completion_trigger_outbox \
+                              WHERE source_exec_id = ?1)",
+    )?
+    .execute(params![
+        source,
+        autumn_harvest::completion_trigger::OUTCOME_SOURCE_ERASED
+    ])?;
+    Ok(conn
+        .prepare_cached("DELETE FROM harvest_completion_trigger_outbox WHERE source_exec_id = ?1")?
+        .execute(params![source])?)
+}

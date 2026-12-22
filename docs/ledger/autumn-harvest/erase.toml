@@ -16,6 +16,13 @@ tables = ["harvest_cross_shard_children"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest/erase.md"
 
+["db::drop_trigger_starts"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_completion_trigger_fires", "harvest_completion_trigger_outbox"]
+measured = "unmeasured"
+
 ["db::erase_execution_summary"]
 driver = "per_request"
 backend = ["postgres"]

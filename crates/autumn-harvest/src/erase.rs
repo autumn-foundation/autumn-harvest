@@ -57,6 +57,11 @@
 //!   `harvest_task_queue` row of the execution and of each erased child. A
 //!   NULL checkpoint or output stays NULL. The terminal-task sweep deletes
 //!   these rows later, and never when that sweep is off.
+//! - Each `harvest_completion_trigger_outbox` row of the execution. A full
+//!   quota at a trigger target keeps such a waiting start, with a copy of the
+//!   source output. The row is deleted, not tombstoned, so the target never
+//!   starts. Its fires row records `source_erased`. A target that started
+//!   before the erasure keeps its input.
 //! - The write ledger digest key of the execution (issue #3075). It is
 //!   destroyed, not tombstoned, and a marker row with no key material stays.
 //!   Each `harvest_write_ledger` row stays as it is, so the keyed chain still
@@ -431,7 +436,12 @@ pub struct EraseOutcome {
     /// this scrub, the same PII stays in the DLQ until retention or redrive.
     pub dead_letters_scrubbed: usize,
     /// Number of waiting completion-trigger starts of the run that the
-    /// erasure deleted from the outbox.
+    /// erasure deleted from `harvest_completion_trigger_outbox`. A full quota
+    /// at the target keeps such a start, with a copy of the source output.
+    /// The target of a deleted start never starts, and its fires row records
+    /// `source_erased`. A target that started before the erasure keeps its
+    /// input.
+    #[serde(default)]
     pub trigger_outbox_rows_deleted: usize,
     /// Outcomes for terminal child executions that were recursively erased.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -970,6 +980,9 @@ mod db {
             // redrivable PII survives.
             let (completion_deliveries_scrubbed, dead_letters_scrubbed) =
                 scrub_payload_copies(conn, exec_id).await?;
+            // No foreign key and no purge removes an outbox row. So a waiting
+            // trigger start still holds a copy of the erased output.
+            let trigger_outbox_rows_deleted = drop_trigger_starts(conn, exec_id).await?;
             // Issue #3075: a live key is data to erase, even with no row
             // left. Retention deletes the key with the run, so a key here
             // is rare. The run row is gone, so no later attempt can add a
@@ -983,6 +996,7 @@ mod db {
                 && !key_destroyed
                 && completion_deliveries_scrubbed == 0
                 && dead_letters_scrubbed == 0
+                && trigger_outbox_rows_deleted == 0
                 && children.is_empty()
                 && skipped_children.is_empty()
                 && failures.is_empty()
@@ -1008,7 +1022,7 @@ mod db {
                 entity_states_scrubbed: 0,
                 completion_deliveries_scrubbed,
                 dead_letters_scrubbed,
-                trigger_outbox_rows_deleted: 0,
+                trigger_outbox_rows_deleted,
                 children,
                 skipped_children,
                 failures,
@@ -1583,6 +1597,68 @@ mod db {
         Ok((completion_deliveries_scrubbed, dead_letters_scrubbed))
     }
 
+    /// The row count of `drop_trigger_starts`.
+    #[derive(diesel::QueryableByName)]
+    struct DroppedStarts {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        n: i64,
+    }
+
+    /// Delete each waiting completion-trigger start of `exec_id` from the
+    /// outbox. Returns the number of rows deleted.
+    ///
+    /// A full quota at the target keeps a start in the outbox. Its
+    /// `target_input` holds a copy of the source output, so an erasure must
+    /// not leave it. The erasure deletes the row and does not tombstone it.
+    /// A tombstone would start the target with the tombstone as its input,
+    /// and that input never met the target schema. Rerun, reset, fork and
+    /// redrive refuse an erased input for the same reason.
+    ///
+    /// Every row of the source goes. The row does not record its input
+    /// mapping, so a static input cannot be told apart from a copy of the
+    /// output. So a static start that waits when its source is erased never
+    /// starts.
+    ///
+    /// The fires row of each deleted pair records `source_erased`. A
+    /// resolved outcome keeps a re-evaluation from a second start. It also
+    /// keeps the backup verify scan from a false lost relay. A fire that
+    /// resolved before keeps its outcome.
+    ///
+    /// The `DELETE` blocks and never skips a locked row. A relay claims its
+    /// row `FOR UPDATE SKIP LOCKED`, so the erasure waits for a relay that
+    /// holds the claim. A relay that started or blocked the target deleted
+    /// the row, and the erasure then finds none. A relay that backed off on
+    /// a full quota keeps the row, and the erasure deletes it. A claim after
+    /// the erasure finds no row and starts nothing, whatever input its
+    /// caller holds in memory. This transaction holds the source run row.
+    /// The relay never locks that terminal row, so the wait cannot close a
+    /// lock cycle.
+    async fn drop_trigger_starts(
+        conn: &mut AsyncPgConnection,
+        exec_id: ExecutionId,
+    ) -> HarvestResult<usize> {
+        let dropped = diesel::sql_query(
+            "WITH dropped AS ( \
+                 DELETE FROM harvest_completion_trigger_outbox \
+                 WHERE source_exec_id = $1 \
+                 RETURNING trigger_id \
+             ), resolved AS ( \
+                 UPDATE harvest_completion_trigger_fires f SET outcome = $2 \
+                 FROM (SELECT DISTINCT trigger_id FROM dropped) d \
+                 WHERE f.source_exec_id = $1 AND f.trigger_id = d.trigger_id \
+                   AND f.outcome IS NULL \
+                 RETURNING 1 \
+             ) \
+             SELECT count(*) AS n FROM dropped",
+        )
+        .bind::<diesel::sql_types::Uuid, _>(exec_id.as_uuid())
+        .bind::<diesel::sql_types::Text, _>(crate::completion_trigger::OUTCOME_SOURCE_ERASED)
+        .get_result::<DroppedStarts>(conn)
+        .await
+        .map_err(database_error)?;
+        Ok(usize::try_from(dropped.n).unwrap_or(usize::MAX))
+    }
+
     /// Tombstone the input, the heartbeat checkpoint and the output of each
     /// task row of `exec_id`. Returns the number of rows that changed.
     ///
@@ -1668,10 +1744,10 @@ mod db {
     }
 
     /// Scrub a single execution node's own data (events, row columns, signals,
-    /// task rows, completion deliveries, dead letters) and cascade to
-    /// its children. Does NOT check the terminal/hold gate — the caller
-    /// (`erase_top_level` for the top node, `cascade_children` for a child) has
-    /// already gated. `summary_scrubbed` is left `false`; the caller sets it.
+    /// task rows, completion deliveries, dead letters, waiting trigger
+    /// starts) and cascade to its children. Does NOT check the terminal/hold
+    /// gate — the caller (`erase_top_level` for the top node,
+    /// `cascade_children` for a child) has already gated. `summary_scrubbed` is left `false`; the caller sets it.
     async fn scrub_execution_node(
         conn: &mut AsyncPgConnection,
         exec_id: ExecutionId,
@@ -1733,6 +1809,8 @@ mod db {
         // DLQ rows behind.
         let (completion_deliveries_scrubbed, dead_letters_scrubbed) =
             scrub_payload_copies(conn, exec_id).await?;
+        // A waiting completion-trigger start copies the output of the run.
+        let trigger_outbox_rows_deleted = drop_trigger_starts(conn, exec_id).await?;
 
         // ── Cascade to child executions, child summaries, AND cross-shard children ──
         let (children, skipped_children, mut failures) =
@@ -1754,7 +1832,7 @@ mod db {
             entity_states_scrubbed,
             completion_deliveries_scrubbed,
             dead_letters_scrubbed,
-            trigger_outbox_rows_deleted: 0,
+            trigger_outbox_rows_deleted,
             children,
             skipped_children,
             failures,

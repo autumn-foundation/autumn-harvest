@@ -53,7 +53,7 @@ const ERASE_PAGE_SIZE: i64 = 200;
 const ERASE_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The counts of an erase outcome that the report sums.
-const ERASE_COUNTS: [&str; 9] = [
+const ERASE_COUNTS: [&str; 10] = [
     "events_scrubbed",
     "fields_tombstoned",
     "signals_scrubbed",
@@ -63,6 +63,7 @@ const ERASE_COUNTS: [&str; 9] = [
     "entity_states_scrubbed",
     "completion_deliveries_scrubbed",
     "dead_letters_scrubbed",
+    "trigger_outbox_rows_deleted",
 ];
 
 /// The `harvest agents` subcommands.

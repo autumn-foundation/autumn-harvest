@@ -504,6 +504,14 @@ pub const OUTCOME_ADMISSION_BLOCKED: &str = "admission_blocked";
 /// The `outcome` of a fires row whose target input is over the size cap.
 pub const OUTCOME_PAYLOAD_TOO_LARGE: &str = "payload_too_large";
 
+/// The `outcome` of a fires row whose waiting start an erasure of its source
+/// dropped.
+///
+/// The erasure deletes the outbox row, so the target never starts from the
+/// erased output. A resolved outcome keeps a re-evaluation from a second
+/// start. It also keeps the backup verify scan from a false lost relay.
+pub const OUTCOME_SOURCE_ERASED: &str = "source_erased";
+
 /// Decode the raw `condition` JSON of a trigger request, then validate it.
 ///
 /// `Ok(None)` means no guard. The error text names the reason: an unknown

@@ -532,11 +532,11 @@ impl Fixture {
 }
 
 /// The fires row of a start that an erasure dropped.
-fn source_erased() -> Option<(Option<String>, Option<String>)> {
-    Some((
+fn source_erased() -> (Option<String>, Option<String>) {
+    (
         Some("source_erased".to_string()),
         Some("ct_quota_target".to_string()),
-    ))
+    )
 }
 
 /// Mirrors `erase_drops_the_waiting_trigger_start_of_the_run`.
@@ -554,11 +554,11 @@ async fn an_erasure_drops_the_waiting_trigger_start_of_the_source() {
     assert_eq!(outcome.trigger_outbox_rows_deleted, 1, "{outcome:?}");
     assert!(f.outbox_of(source).is_empty(), "the erasure drops the row");
     assert_eq!(f.outbox_rows_with_pii(), 0, "no outbox row keeps the PII");
-    assert_eq!(f.fire(trigger, source), source_erased());
+    assert_eq!(f.fire(trigger, source), Some(source_erased()));
 
     let again = f.rt.erase_workflow_payloads(source, "gdpr").unwrap();
     assert_eq!(again.trigger_outbox_rows_deleted, 0, "{again:?}");
-    assert_eq!(f.fire(trigger, source), source_erased());
+    assert_eq!(f.fire(trigger, source), Some(source_erased()));
 }
 
 /// Mirrors `the_outbox_sweep_starts_no_target_after_an_erasure`.
@@ -581,7 +581,7 @@ async fn the_relay_starts_no_target_after_the_source_is_erased() {
     );
     assert_eq!(f.runs_of("ct_quota_target"), 1, "only the blocker ran");
     assert_eq!(f.metrics.take_bypassed(), Vec::<String>::new());
-    assert_eq!(f.fire(trigger, source), source_erased());
+    assert_eq!(f.fire(trigger, source), Some(source_erased()));
 }
 
 /// Mirrors `erase_keeps_the_waiting_trigger_start_of_another_run`.
@@ -662,7 +662,7 @@ async fn an_erasure_of_a_purged_source_drops_its_waiting_trigger_start() {
     let mut f = Fixture::new();
     let (trigger, source, _blocker) = f.deferred_pii_start().await;
     let policy = autumn_harvest_sqlite::PurgePolicy::new()
-        .max_age(Duration::from_secs(86_400))
+        .max_age(Duration::from_hours(24))
         .summary(autumn_harvest::retention::SummaryPolicy::for_days(30));
     // The close time of a run is on the real clock, as in the retention
     // tests.
@@ -686,5 +686,5 @@ async fn an_erasure_of_a_purged_source_drops_its_waiting_trigger_start() {
     assert!(outcome.summary_scrubbed, "{outcome:?}");
     assert_eq!(outcome.trigger_outbox_rows_deleted, 1, "{outcome:?}");
     assert!(f.outbox_of(source).is_empty(), "the erasure drops the row");
-    assert_eq!(f.fire(trigger, source), source_erased());
+    assert_eq!(f.fire(trigger, source), Some(source_erased()));
 }
