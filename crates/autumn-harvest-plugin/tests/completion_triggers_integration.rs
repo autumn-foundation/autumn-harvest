@@ -1,8 +1,8 @@
 //! Integration tests for Declarative Completion Triggers (issue #517).
 //!
-//! Set `HARVEST_TEST_DATABASE_URL` to a Postgres admin URL to run the
-//! single-database tests on that cluster. The sharded tests start a
-//! testcontainers Postgres.
+//! Set `HARVEST_TEST_DATABASE_URL` to a Postgres admin URL to run each
+//! test in fresh databases on that cluster. Otherwise each test starts a
+//! testcontainers Postgres 16.
 
 #![allow(
     clippy::similar_names,
@@ -77,7 +77,7 @@ fn with_db(base: &str, db: &str) -> String {
 ///
 /// Set `HARVEST_TEST_DATABASE_URL` to a Postgres admin URL to create the
 /// database on that cluster. Otherwise the test starts a testcontainers
-/// Postgres 16. The sharded tests always start a container.
+/// Postgres 16.
 async fn setup_database() -> (String, DbGuard) {
     if let Ok(admin_url) = std::env::var("HARVEST_TEST_DATABASE_URL") {
         let db_name = format!("harvest_ctrig_{}", uuid::Uuid::new_v4().simple());
@@ -114,18 +114,32 @@ async fn setup_database() -> (String, DbGuard) {
     )
 }
 
-async fn setup_sharded_databases() -> ((String, String), ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_tag("16")
-        .start()
-        .await
-        .expect("postgres container should start");
-    let host = container.get_host().await.unwrap();
-    let port = container.get_host_port_ipv4(5432).await.unwrap();
-    let admin_url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
+/// Two fresh shard databases on one cluster.
+///
+/// With `HARVEST_TEST_DATABASE_URL` set, both databases are on that
+/// cluster. Otherwise the test starts a testcontainers Postgres 16.
+async fn setup_sharded_databases() -> ((String, String), DbGuard) {
+    let (admin_url, guard, suffix) =
+        if let Ok(admin_url) = std::env::var("HARVEST_TEST_DATABASE_URL") {
+            let suffix = format!("_{}", uuid::Uuid::new_v4().simple());
+            (admin_url, DbGuard { _container: None }, suffix)
+        } else {
+            let container = Postgres::default()
+                .with_tag("16")
+                .start()
+                .await
+                .expect("postgres container should start");
+            let host = container.get_host().await.unwrap();
+            let port = container.get_host_port_ipv4(5432).await.unwrap();
+            let admin_url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
+            let guard = DbGuard {
+                _container: Some(Box::new(container)),
+            };
+            (admin_url, guard, String::new())
+        };
 
-    let shard0_db = "shard_zero";
-    let shard1_db = "shard_one";
+    let shard0_db = format!("shard_zero{suffix}");
+    let shard1_db = format!("shard_one{suffix}");
 
     let mut admin_conn = AsyncPgConnection::establish(&admin_url).await.unwrap();
     diesel::sql_query(format!("CREATE DATABASE {shard0_db}"))
@@ -137,8 +151,8 @@ async fn setup_sharded_databases() -> ((String, String), ContainerAsync<Postgres
         .await
         .unwrap();
 
-    let shard0_url = format!("postgres://postgres:postgres@{host}:{port}/{shard0_db}");
-    let shard1_url = format!("postgres://postgres:postgres@{host}:{port}/{shard1_db}");
+    let shard0_url = with_db(&admin_url, &shard0_db);
+    let shard1_url = with_db(&admin_url, &shard1_db);
 
     for url in [&shard0_url, &shard1_url] {
         let mut conn = AsyncPgConnection::establish(url).await.unwrap();
@@ -147,7 +161,7 @@ async fn setup_sharded_databases() -> ((String, String), ContainerAsync<Postgres
             .unwrap();
     }
 
-    ((shard0_url, shard1_url), container)
+    ((shard0_url, shard1_url), guard)
 }
 
 /// Wait until `pool` holds a run with `workflow_id`, and return it.
