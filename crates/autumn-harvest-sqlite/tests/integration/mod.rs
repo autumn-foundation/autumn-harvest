@@ -118,6 +118,7 @@ mod signal_with_start;
 mod single_writer_lock;
 mod sla_breach;
 mod statement_reuse;
+mod store_open_wal;
 mod subsecond_timer;
 mod terminal_drain;
 mod tls_policy;
