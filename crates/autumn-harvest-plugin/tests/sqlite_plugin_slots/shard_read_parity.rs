@@ -375,3 +375,65 @@ async fn history_exports_read_each_slot_and_name_its_shard() {
     assert_eq!(body["status"], "complete", "{body}");
     host.close_all().await;
 }
+
+/// The `shard_id` of each entry of `rows`.
+fn row_shards(rows: &Value) -> BTreeSet<i64> {
+    rows.as_array()
+        .expect("an array")
+        .iter()
+        .map(|row| row["shard_id"].as_i64().expect("a shard id"))
+        .collect()
+}
+
+/// The admin reports read every file and name it by its shard. Twin of the
+/// Postgres reports that inspect each shard.
+#[tokio::test(flavor = "multi_thread")]
+async fn admin_reports_read_each_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    let on_half = start(
+        &host.client,
+        "slot_flow",
+        &id_on(4, "slot_flow", slot(8192), "report"),
+        json!(false),
+    )
+    .await;
+    completed(&host, &on_half).await;
+    let all = BTreeSet::from([0, 4096, 8192, 12288, CONTROL]);
+
+    let response = host
+        .client
+        .get("/harvest/admin/external-handoffs")
+        .send()
+        .await;
+    response.assert_ok();
+    let body: Value = response.json();
+    assert_eq!(
+        body["shard_coverage"]["inspected_shards"],
+        json!([0, 4096, 8192, 12288, CONTROL]),
+        "{body}"
+    );
+
+    let response = host
+        .client
+        .get("/harvest/admin/version-gates/usage")
+        .send()
+        .await;
+    response.assert_ok();
+    let body: Value = response.json();
+    assert_eq!(row_shards(&body["shards"]), all, "{body}");
+
+    let response = host
+        .client
+        .get("/harvest/admin/codec/rotation")
+        .send()
+        .await;
+    response.assert_ok();
+    let body: Value = response.json();
+    let shards = row_shards(&body["shards"]);
+    assert!(
+        shards.contains(&8192) && shards.contains(&CONTROL),
+        "{body}"
+    );
+    host.close_all().await;
+}
