@@ -279,3 +279,21 @@ and `an_overdue_run_sealed_by_a_cancel_records_its_terminal_once` in the
 SQLite `engine_metrics` suite, and
 `a_signal_seal_records_the_chain_counter_and_the_terminal_once` in the
 SQLite `chain_timeout` suite.
+
+**SQLite slot mode names the shard of each row and fans out its reads
+(#2949).** Each Harvest file is one shard. A slot file is the shard of its
+slot, and the control file of slot mode is shard `65535`, the shard of
+`UNENCODED` ids. A single file and a tenant file stay shard `0`. The run
+list, the count, the summaries, the schedule and DAG lists, the admission
+views, the paused queues, the activity list, the handoff list, the history
+exports, the version gate reports, the reachability report, the usage
+report, the codec rotation report and the schedule overrides read every
+file. A slot of another host makes a soft read `partial`, never empty. A
+slot-mode run list pages with a cursor that holds the position of each
+file. A queue or activity hold reaches every file, and a write that misses
+a file answers `207`, as on Postgres. The dead-letter routes, the batch
+operations, the canary probes, the preflight checks and the start throttle
+override stay on the file of the request. Tests: the `shard_read_parity`
+module of the `sqlite_plugin_slots` suite, and
+`a_single_file_still_reports_shard_zero_and_complete` in the SQLite
+`read_parity` suite.

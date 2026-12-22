@@ -9,15 +9,17 @@
 //!
 //! The writes need harvest admin, as on Postgres. The list does not.
 //!
-//! One file is one shard. So a hold answer names shard `0` and is always
-//! complete. The provenance and audit helpers of the Postgres routes build
-//! each answer, so the two backends cannot drift on a field that an
-//! operator reads.
+//! Each file is one shard, as `super::fanout` names it. A queue or
+//! activity hold reaches each file, so a slot-mode hold names each slot and
+//! the control file. A write that misses a file answers `207`, as a Postgres
+//! hold that misses a shard does. The provenance and audit helpers of the
+//! Postgres routes build each answer, so the two backends cannot drift on a
+//! field that an operator reads.
 //!
-//! Two rules differ, because this backend has one shard and no run queue:
+//! Two rules differ, because a file stores no shard scope and no run queue:
 //!
-//! - A queue pause with `shard_id: 0` holds the queue and stores no scope.
-//!   The hold covers the whole file, so `scope_shard_id` reads `null`.
+//! - A queue pause with a `shard_id` holds the queue in the file of that
+//!   shard and stores no scope. So `scope_shard_id` reads `null`.
 //! - A queue hold holds activity tasks only. A run has no task queue here,
 //!   so its decision cycles keep going.
 

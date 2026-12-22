@@ -11,9 +11,10 @@
 //! The activity reads, retry-now and fail-now need harvest admin, as on
 //! Postgres. The token routes and the handoff reads do not.
 //!
-//! One file is one shard. So each read names shard `0` and is always
-//! complete. The Postgres helpers build each body, so the two backends
-//! cannot drift on a field that an operator reads.
+//! Each file is one shard, as `super::fanout` names it. The activity list
+//! and the handoff reads read every file and name the shard of each row.
+//! The Postgres helpers build each body, so the two backends cannot drift
+//! on a field that an operator reads.
 //!
 //! The driver runs one command or one activity body at a time. So a
 //! fail-now waits until a body in flight returns. It cannot stop a hung

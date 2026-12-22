@@ -4,9 +4,9 @@
 //! runs of the control file, and the pure merge of the Postgres route builds
 //! the report. So the two backends cannot drift on a field.
 //!
-//! A SQLite file has one writer and no shard. The probe schedules run on
-//! the control file only, so the route reads that file, as shard `0`. Each
-//! configured queue has one probe, on shard `0`. One writer drains every
+//! A SQLite file has one writer. The probe schedules run on the control
+//! file only, so the route reads that file, as the shard of that file. Each
+//! configured queue has one probe, on that shard. One writer drains every
 //! queue, so a probe of any queue completes while the writer runs.
 //!
 //! The file stores no queue on a run. The probe queue is the part of the

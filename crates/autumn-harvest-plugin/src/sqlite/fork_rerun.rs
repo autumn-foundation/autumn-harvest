@@ -512,11 +512,11 @@ async fn rerun_workflow(
     match on_driver(&handle, move |rt| rt.rerun(exec, rerun)).await {
         Ok(outcome) => {
             let detail = format!("reran from state {}", outcome.source_prior_state);
-            // One file is one shard, so the row names shard `0`.
+            // The row names the shard of the file of the source run.
             let row = AuditOutcome {
                 status: autumn_harvest::audit::STATUS_SUCCEEDED,
                 summary: Some(&detail),
-                shard_id: Some(0),
+                shard_id: Some(super::fanout::request_shard(&state)),
                 ..AuditOutcome::default()
             };
             trail.record(&target, row).await;

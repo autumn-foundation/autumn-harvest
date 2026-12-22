@@ -12,9 +12,10 @@
 //! - `POST /dead-letters/{id}/replay` replays one row.
 //! - `POST /dlq/redrive` reopens the `FAILED` runs of the matched rows.
 //!
-//! One Harvest file is one shard, shard `0`. A route reads and changes the
-//! file of its request: the control file, or the file of the tenant on a
-//! tenant route. A `shard_id` other than `0` selects no row.
+//! Each Harvest file is one shard, as `super::fanout` names it. A route
+//! reads and changes the file of its request: the control file, or the
+//! file of the tenant on a tenant route. A `shard_id` of another file
+//! selects no row.
 //!
 //! A run here has no task row. So a replay schedules nothing: the drive
 //! pass drives each running run already. The single replay answers the run

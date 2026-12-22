@@ -3,8 +3,8 @@
 //! A Postgres read that spans the shards reads each shard and names each
 //! row by its shard. A shard that it cannot read makes the answer
 //! `partial`, never empty. A hold with no shard scope reaches each shard.
-//! Slot mode keeps these rules over its files: each slot file is the shard
-//! of its slot, and the control file is the shard of the `UNENCODED` ids.
+//! Slot mode keeps these rules over its files. Each slot file is the shard
+//! of its slot. The control file is the shard of the `UNENCODED` ids.
 
 use std::collections::BTreeSet;
 

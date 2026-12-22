@@ -3,8 +3,8 @@
 //! Each row keeps the Postgres action, status, target, route, summary,
 //! shard and key. The Postgres handlers of `api/start.rs`,
 //! `api/signal_query.rs`, `api/by_id.rs`, `api/signal_with_start.rs` and
-//! `api/update_with_start.rs` write them. One file is one shard, so a
-//! Postgres row on a shard names shard `0` here.
+//! `api/update_with_start.rs` write them. Each file is one shard, so a
+//! Postgres row on a shard names the shard of the request file here.
 //!
 //! Each row is best effort, as the other rows of this backend are. A
 //! failed write logs a warning and leaves the answer of the route as it

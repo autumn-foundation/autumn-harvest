@@ -9,9 +9,10 @@
 //!
 //! The writes need harvest admin, as on Postgres. The reads do not.
 //!
-//! One file is one shard. So a batch answer is always `complete`, and a
-//! preview names shard `0` only. The driver runs a batch job one bounded
-//! chunk per pass, so a large job cannot hold the single writer.
+//! A batch runs on the file of its request. So a batch answer is always
+//! `complete`, and a preview names the shard of that file only. The driver
+//! runs a batch job one bounded chunk per pass, so a large job cannot hold
+//! the single writer.
 
 // An audit route label such as `POST /batch-operations` sits next to path
 // labels with axum parameters, not format arguments.

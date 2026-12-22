@@ -20,8 +20,10 @@
 //!
 //! So a change to one of these shapes changes both backends.
 //!
-//! One file is one shard. A fan-out field reads `complete`, and a row
-//! carries `shard_id: 0`.
+//! Each file is one shard, as `super::fanout` names it. The count, the
+//! summaries and the exports read every file, and a row carries the shard
+//! of its file. A child starts in the file of its parent, so a tree read is
+//! complete on one file.
 
 use std::collections::{HashMap, HashSet};
 
