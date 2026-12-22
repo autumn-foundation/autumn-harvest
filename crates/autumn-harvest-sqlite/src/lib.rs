@@ -1055,6 +1055,7 @@ mod llm_ledger;
 mod lock;
 mod mutex;
 mod operator;
+mod outbox;
 mod overlay_log;
 mod pause;
 mod payload_refs;
@@ -1132,6 +1133,9 @@ pub use crate::lock::FileWriterLock;
 pub use crate::operator::{
     BufferedSignal, ChildRun, CountFilter, ExecutionCount, PendingTask, PendingTimer, PendingWork,
     QueueTaskCounts, TimedEvent,
+};
+pub use crate::outbox::{
+    AwaitAnswer, CancelAnswer, ExternalRequest, ExternalRequestKind, SignalAnswer, grace_expired,
 };
 pub use crate::overlay_log::SqliteConnector;
 #[doc(hidden)]

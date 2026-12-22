@@ -40,6 +40,9 @@ use serde_json::{Value, json};
 #[path = "sqlite_plugin_slots/shard_read_parity.rs"]
 mod shard_read_parity;
 
+#[path = "sqlite_plugin_slots/delivery.rs"]
+mod delivery;
+
 /// Names the slot whose driver runs it.
 /// Capped at 2 under its own key. No test runs it.
 #[activity(max_concurrent = 2)]
@@ -159,6 +162,7 @@ fn plugin(shard_count: u32, harvest_file: &Path) -> HarvestPlugin {
             slot_debounced_long,
             into_slot_flow
         ])
+        .workflows(delivery::workflows())
         .activities(activities![whereami, hold, slot_step, slot_capped])
         .updates(updates![poke])
         .dags(dags![slot_dag])

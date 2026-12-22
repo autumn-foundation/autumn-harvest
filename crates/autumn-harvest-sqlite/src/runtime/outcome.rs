@@ -51,6 +51,13 @@ pub enum RunState {
     /// that run itself. The run can also wait on a timer, such as a child
     /// deadline. Drive it again after the deadline.
     WaitingWorkflow(ExecutionId),
+    /// Blocked awaiting the outcome of an external signal, cancel or await
+    /// that the caller file cannot resolve itself.
+    ///
+    /// In slot mode, a request to a run in another file stays pending in the
+    /// outbox of the caller file. The plugin relay delivers it and records
+    /// the outcome. Drive the run again after that.
+    WaitingDelivery,
     /// The run is `PAUSED`. The drive ran no cycle.
     ///
     /// Signals stay staged, and the activities and timers of the run wait,
