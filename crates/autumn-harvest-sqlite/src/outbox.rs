@@ -543,7 +543,132 @@ pub fn grace_expired(requested_at_us: i64, now_us: i64, grace: std::time::Durati
 mod tests {
     use std::time::Duration;
 
-    use super::grace_expired;
+    use rusqlite::{Connection, StatementStatus, params};
+
+    use super::{grace_expired, install};
+
+    /// The outcome lookup of the request trigger, with the request type in
+    /// `?2` and the correlation id in `?3`.
+    const OUTCOME_LOOKUP: &str = concat!(
+        "SELECT 1 FROM harvest_events AS o WHERE o.exec_id = ?1 \
+         AND json_extract(o.event_json, '$.type') IN ",
+        outcome_types!(),
+        " AND ",
+        request_of!("o"),
+        " = ?2 AND ",
+        correlation_of!("o"),
+        " = ?3"
+    );
+
+    /// A file with the event table and the outbox.
+    fn outbox_file() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE harvest_events (exec_id TEXT NOT NULL, seq INTEGER NOT NULL, \
+             event_json TEXT NOT NULL, recorded_at INTEGER, PRIMARY KEY (exec_id, seq));",
+        )
+        .unwrap();
+        install(&conn).unwrap();
+        conn
+    }
+
+    /// Append `count` events to `exec`. Each second event is the outcome of
+    /// an earlier signal, as in a run that signals often.
+    fn append_history(conn: &Connection, exec: &str, count: i64) {
+        let mut stmt = conn
+            .prepare(
+                "INSERT INTO harvest_events (exec_id, seq, event_json, recorded_at) \
+                 VALUES (?1, ?2, ?3, 0)",
+            )
+            .unwrap();
+        for seq in 0..count {
+            let json = if seq % 2 == 0 {
+                serde_json::json!({ "type": "TimerFired", "data": { "timer_id": seq } })
+            } else {
+                serde_json::json!({
+                    "type": "ExternalSignalDelivered",
+                    "data": { "signal_id": format!("old-{seq}") },
+                })
+            };
+            stmt.execute(params![exec, seq, json.to_string()]).unwrap();
+        }
+    }
+
+    /// The VM steps of one request append after `prior` events.
+    fn request_steps(conn: &Connection, exec: &str, prior: i64) -> i32 {
+        append_history(conn, exec, prior);
+        let json = serde_json::json!({
+            "type": "ExternalSignalRequested",
+            "data": { "signal_id": "new" },
+        });
+        let mut stmt = conn
+            .prepare(
+                "INSERT INTO harvest_events (exec_id, seq, event_json, recorded_at) \
+                 VALUES (?1, ?2, ?3, 0)",
+            )
+            .unwrap();
+        stmt.execute(params![exec, prior, json.to_string()])
+            .unwrap();
+        stmt.get_status(StatementStatus::VmStep)
+    }
+
+    #[test]
+    fn the_outcome_lookup_seeks_the_outcome_index() {
+        let conn = outbox_file();
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {OUTCOME_LOOKUP}"))
+            .unwrap()
+            .query_map(params!["run", "ExternalSignalRequested", "id"], |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.iter().any(|detail| detail.contains(
+                "USING INDEX harvest_events_external_outcome_idx (exec_id=? AND <expr>=?)"
+            )),
+            "the lookup scans the history of the run: {plan:?}"
+        );
+    }
+
+    #[test]
+    fn a_request_append_does_not_read_the_whole_history() {
+        let conn = outbox_file();
+        let short = request_steps(&conn, "short", 2_000);
+        let long = request_steps(&conn, "long", 8_000);
+        let pending: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM harvest_external_outbox_pending",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending, 2, "each request waits for its outcome");
+        let answered = serde_json::json!({
+            "type": "ExternalSignalRequested",
+            "data": { "signal_id": "old-1" },
+        });
+        conn.execute(
+            "INSERT INTO harvest_events (exec_id, seq, event_json, recorded_at) \
+             VALUES ('short', 2001, ?1, 0)",
+            params![answered.to_string()],
+        )
+        .unwrap();
+        let pending_after: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM harvest_external_outbox_pending",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending_after, 2, "a request with an outcome adds no row");
+        assert!(
+            long < short * 2,
+            "the request trigger reads the history: {short} steps after 2,000 events, \
+             {long} steps after 8,000"
+        );
+    }
 
     #[test]
     fn the_grace_window_holds_until_the_age_passes_it() {
