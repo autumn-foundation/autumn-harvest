@@ -375,6 +375,14 @@ pub struct PendingRow {
     pub requested_at_us: i64,
 }
 
+impl PendingRow {
+    /// The key of the outbox order, as the queries compare it: the request
+    /// time, the text of the caller id and the `seq`.
+    fn order_key(&self) -> (i64, String, i64) {
+        (self.requested_at_us, self.caller.to_string(), self.seq)
+    }
+}
+
 /// The oldest pending rows of `RUNNING` callers, at most `limit`.
 ///
 /// A paused caller keeps its rows, as the Postgres claim reads only
@@ -391,24 +399,85 @@ pub fn pending(conn: &Connection, limit: usize) -> SqliteResult<Vec<PendingRow>>
          WHERE e.state = 'RUNNING' \
          ORDER BY o.requested_at, o.exec_id, o.seq LIMIT ?1",
     )?;
-    let rows = stmt.query_map(params![limit], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, i64>(2)?,
-        ))
-    })?;
-    rows.map(|row| {
-        let (caller, seq, requested_at_us) = row?;
-        Ok(PendingRow {
-            caller: caller
-                .parse()
-                .map_err(|_| SqliteError::corrupt("exec_id"))?,
-            seq,
-            requested_at_us,
-        })
+    let rows = stmt.query_map(params![limit], pending_columns)?;
+    rows.map(|row| pending_row(row?)).collect()
+}
+
+/// The pending rows of `RUNNING` callers after `after`, in the order of
+/// [`pending`], at most `limit`.
+///
+/// # Errors
+///
+/// Returns a persistence error if the query fails.
+pub fn pending_after(
+    conn: &Connection,
+    after: &PendingRow,
+    limit: usize,
+) -> SqliteResult<Vec<PendingRow>> {
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare_cached(
+        "SELECT o.exec_id, o.seq, o.requested_at FROM harvest_external_outbox_pending AS o \
+         JOIN harvest_executions AS e ON e.exec_id = o.exec_id \
+         WHERE e.state = 'RUNNING' \
+         AND (o.requested_at, o.exec_id, o.seq) > (?2, ?3, ?4) \
+         ORDER BY o.requested_at, o.exec_id, o.seq LIMIT ?1",
+    )?;
+    let rows = stmt.query_map(
+        params![
+            limit,
+            after.requested_at_us,
+            after.caller.to_string(),
+            after.seq
+        ],
+        pending_columns,
+    )?;
+    rows.map(|row| pending_row(row?)).collect()
+}
+
+/// The next page of at most `limit` pending rows after `cursor`.
+///
+/// The page resumes after the cursor. A short page then wraps to the
+/// oldest rows, up to the cursor. So each pending row comes up once in each
+/// cycle of pages, and a set of long-pending rows never hides a later row.
+/// Each Postgres outbox sweep skips the rows that it has seen, to the same
+/// end. No cursor reads the oldest rows.
+///
+/// # Errors
+///
+/// Returns a persistence error if a query fails.
+pub fn pending_page(
+    conn: &Connection,
+    cursor: Option<&PendingRow>,
+    limit: usize,
+) -> SqliteResult<Vec<PendingRow>> {
+    let Some(cursor) = cursor else {
+        return pending(conn, limit);
+    };
+    let mut rows = pending_after(conn, cursor, limit)?;
+    let room = limit.saturating_sub(rows.len());
+    if room > 0 {
+        let bound = cursor.order_key();
+        let head = pending(conn, room)?;
+        rows.extend(head.into_iter().take_while(|row| row.order_key() <= bound));
+    }
+    Ok(rows)
+}
+
+/// The columns of one pending row: the caller, the `seq` and the request
+/// time.
+fn pending_columns(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, i64, i64)> {
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+}
+
+/// The pending row of the columns that [`pending_columns`] reads.
+fn pending_row((caller, seq, requested_at_us): (String, i64, i64)) -> SqliteResult<PendingRow> {
+    Ok(PendingRow {
+        caller: caller
+            .parse()
+            .map_err(|_| SqliteError::corrupt("exec_id"))?,
+        seq,
+        requested_at_us,
     })
-    .collect()
 }
 
 /// Whether `caller` has a pending row.

@@ -2398,6 +2398,10 @@ of a driver hands the pending rows to the relay of the plugin:
 - A signal dedups on its own key in each file of the chain. With no key, it
   dedups on the delivery id: the caller run and the `seq` of its request
   event. So a retry never stages a signal twice in one target run.
+- Each pass reads a bounded page of the outbox after the page of the pass
+  before, and wraps to the oldest row at the end. Each Postgres sweep skips
+  the rows that it has seen. So awaits of runs that never end cannot hide
+  a newer signal, cancel or await of the same file.
 
 The relay runs in each process for the files that the process drives. A
 slot file with a pending request wakes about once a second for it.

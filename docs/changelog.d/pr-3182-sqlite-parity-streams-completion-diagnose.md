@@ -407,3 +407,14 @@ request pending, and a by-id cancel reports only after a complete fan-out.
 A single file keeps inline delivery and the immediate `target_unknown`.
 Tests: the `cross_slot_outbox` module of the SQLite suite, and the
 `delivery` module of the `sqlite_plugin_slots` suite.
+
+**The SQLite slot relay no longer starves a request behind a full batch.**
+Each pass of the relay read the same oldest page of the caller outbox.
+More pending awaits of live runs than one page then hid each newer
+signal, cancel and await of that file. Each pass now reads the page after
+the page of the pass before, and wraps to the oldest row at the end.
+Each Postgres outbox sweep skips the rows that it has seen, to the same
+end. Tests: `a_full_batch_of_pending_awaits_never_starves_a_newer_signal`
+in the `sqlite_plugin_slots` suite, and
+`each_relay_page_resumes_after_the_last_and_wraps_to_the_oldest` in the
+`cross_slot_outbox` module.
