@@ -329,6 +329,16 @@ A durable re-evaluation queue for `condition_invalid` pairs is a named follow-up
 PR #972 review thread); it is deliberately not built here to keep the guard slice
 self-contained ahead of issue #748.
 
+### Fail-closed on invalid stored terminal states
+
+A stored `terminal_states` value can name a state that this binary does not know, or it
+can be damaged. The list then does not decode, so no state can match. The trigger skips
+with the reason `terminal_states_invalid`, and a warning names the `trigger_id` and the
+`source_exec_id`. No fires row is written, so a later re-entry can still fire the pair.
+The recovery contract above applies: alert on the reason and start the target by hand.
+Repair the row with a `POST` of the trigger, or with the builder sync for a static
+trigger. Both backends follow this rule.
+
 ### Rollout ordering — guards are enforced by workers, not at registration
 
 A guard is evaluated by whichever **worker binary** commits the source workflow's
@@ -383,6 +393,14 @@ semantics: re-POSTing an existing trigger `id` overwrites every field — **omit
 `condition` clears a previously registered guard**, silently reverting the trigger to
 unconditional. Always include the current `condition` when updating any other field of a
 guarded trigger.
+
+### A static trigger belongs to the builder
+
+A trigger that the builder declares is static (`is_static: true`). The builder sync writes
+it at each boot, and it deletes a static row that the builder no longer declares. So
+`POST /admin/completion-triggers` refuses the id of a static trigger with `409` and
+changes nothing. Change a static trigger in the builder, or create a new trigger with
+another id. Both backends follow this rule.
 
 ---
 
@@ -439,6 +457,16 @@ The optional `condition` output guard is validated at registration (`400` on an 
 operator, over-cap tree, or malformed path — see Conditional Triggers above). Upserts are
 full-replacement: omitting `condition` on a re-POST clears any previously stored guard.
 
+The checks run in this order:
+
+* a reserved target workflow type is a `403` with the error code `reserved_workflow_type`;
+* an unregistered source, then an unregistered target, is a `404`;
+* a guard that does not decode or keep its bounds is a `400`;
+* the id of a static trigger is a `409`, and the stored row stays.
+
+The route needs harvest admin. The list route has no admin layer. Neither route writes an
+audit row. The SQLite plugin serves both routes with the same status codes and body.
+
 **Response (201 Created)**:
 ```json
 {
@@ -468,7 +496,7 @@ Completion triggers emit the `harvest.completion_trigger.fires` metric counter t
 | Metric | Instrument | Labels | Description |
 |--------|------------|--------|-------------|
 | `harvest.completion_trigger.fires` | Counter | `trigger`, `outcome` | Emitted on every completion-trigger evaluation. See the `outcome` values below. |
-| `harvest.completion_trigger.skipped` | Counter | `trigger`, `reason` | Emitted on output-guard skips (issue #810). `reason` is `condition_unmet` (guard evaluated false; emitted once per fresh skip — a redelivered, already-resolved skip records `deduped` on the fires counter instead) or `condition_invalid` (stored condition unparseable/over-cap — fail-closed, no fires row; the fire is lost for that terminal unless evaluation re-enters, so treat each occurrence as an alert to re-trigger the target by hand — see "Fail-closed on invalid stored conditions"). |
+| `harvest.completion_trigger.skipped` | Counter | `trigger`, `reason` | Emitted on output-guard skips (issue #810). `reason` is `condition_unmet` (guard evaluated false; emitted once per fresh skip — a redelivered, already-resolved skip records `deduped` on the fires counter instead) or `condition_invalid` (stored condition unparseable/over-cap — fail-closed, no fires row; the fire is lost for that terminal unless evaluation re-enters, so treat each occurrence as an alert to re-trigger the target by hand — see "Fail-closed on invalid stored conditions"), or `terminal_states_invalid` (stored terminal states unparseable — fail-closed, no fires row; see "Fail-closed on invalid stored terminal states"). |
 
 The `outcome` label takes one of:
 

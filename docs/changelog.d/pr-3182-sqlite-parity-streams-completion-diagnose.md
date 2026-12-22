@@ -100,3 +100,15 @@ nothing. Each latest-wins start on SQLite now counts it. `next_wake_at`
 reports a due outbox row, and the codec rotation sweep converts its input.
 Tests: `completion_trigger::admission` and `completion_trigger::outbox`
 in the SQLite integration suite, and `next_wake_at`.
+
+**The SQLite plugin serves the completion trigger routes.** `GET` and
+`POST /admin/completion-triggers` answered `501` on SQLite before. They
+now list and store the triggers of the Harvest file with the Postgres
+checks, status codes and body. On both backends a `POST` with the id of
+a static trigger now answers `409` and changes nothing, because the
+builder sync owns that row. On both backends stored terminal states that
+do not decode now skip the trigger with a warning and the
+`terminal_states_invalid` skip metric. Before, they matched no state and
+nothing was logged. Tests: `completion_trigger_parity` and `route_parity`
+in the SQLite plugin suite, `completion_trigger` in the SQLite
+integration suite, and `completion_triggers_integration` on Postgres.

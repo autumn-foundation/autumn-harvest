@@ -2381,6 +2381,13 @@ rt.sync_completion_triggers(&[trigger])?;
   `put_completion_trigger` stays. The plugin syncs
   `HarvestPlugin::completion_triggers` at each open, and a failed sync
   fails the open.
+- `put_completion_trigger` stores the trigger of a route and returns the
+  stored row. A static row belongs to the builder, so its id is refused
+  with `SqliteError::StaticCompletionTrigger`. Postgres answers that
+  refusal with `409`.
+- Stored terminal states that do not decode skip the trigger with a
+  warning and the `terminal_states_invalid` skip metric, as on Postgres.
+  No fires row is written.
 - A complete, a failure, a cancel, a terminate and a timeout fire. Each
   detached child that a parent close ends fires too. A `terminate` policy
   ends the child `FAILED`, so it fires `Failed`, as on Postgres.
@@ -2424,8 +2431,9 @@ input too.
 One file holds every run, so a trigger never crosses a shard. The
 Postgres cross-shard tests have no twin. One writer holds the file, so
 two relay tests have no twin either. No row targets a shard with no pool,
-and no peer claims a row while its backoff is stamped. The routes of
-`/admin/completion-triggers` answer `501` until their slice (#2941). See
+and no peer claims a row while its backoff is stamped. The SQLite plugin
+serves `GET` and `POST /admin/completion-triggers` with the Postgres
+status codes and body. See
 [§12](#12-gaps-and-follow-ups) for the queue gap.
 
 ---

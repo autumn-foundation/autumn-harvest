@@ -891,9 +891,23 @@ HarvestPlugin::new()
 The terminal transaction of a source run starts each target, so the
 target commits with its source. See
 [Completion triggers](sqlite-backend.md#completion-triggers) for the
-terminal paths that fire and the gaps. The routes of
-`/admin/completion-triggers` come in a later slice. Until then, triggers
-come from code only.
+terminal paths that fire and the gaps.
+
+`GET /admin/completion-triggers` lists the triggers of the Harvest file,
+the oldest first. It has no admin layer, as on Postgres.
+`POST /admin/completion-triggers` needs harvest admin. It stores a trigger
+with the Postgres checks, in the Postgres order:
+
+- a reserved target type is a `403`;
+- an unregistered source or target is a `404`;
+- a guard that does not decode is a `400`;
+- the id of a code trigger is a `409`. The builder owns that row.
+
+A new or replaced row is a `201` with the stored row. A re-POST replaces
+each field, so a missing `condition` clears the guard. Neither route
+writes an audit row, as on Postgres. With a Harvest per tenant, each
+tenant route reads and writes the file of its tenant. In slot mode the
+routes use the control file.
 
 ## The management API
 
@@ -972,6 +986,8 @@ stores, so it can be a subset of the Postgres body.
 | `GET`, `POST`, `DELETE /admin/start-throttle/{workflow_name}/override` | admin only. Each write adds one audit row |
 | `GET /admin/gates` | the gates and the producer contract. See [Admission gates](#admission-gates) |
 | `POST /admin/gates`, `DELETE /admin/gates/{id}` | admin only. A create or a lift adds one audit row |
+| `GET /admin/completion-triggers` | the triggers of the file. See [Completion triggers](#completion-triggers) |
+| `POST /admin/completion-triggers` | admin only. Adds no audit row. The id of a code trigger is a `409` |
 | `GET /admin/circuits`, `GET /admin/circuits/{activity_name}` | admin only. See [Circuit and rate-limit routes](#circuit-and-rate-limit-routes) |
 | `POST /admin/circuits/{activity_name}/force-open`, `/force-close` | admin only. Each force adds one audit row |
 | `GET /admin/rate-limits`, `POST /admin/rate-limits/{key}` | admin only. The list holds the start throttle buckets too |
@@ -1030,7 +1046,7 @@ links the epic. These are the routes of these groups:
 - the queue, worker, build routing and task eligibility routes, and
   `PATCH /tasks/{id}` (#2948);
 - `GET /admin/status` and `GET /admin/shards/health` (#2949);
-- the completion triggers and deliveries, and the diagnosis (#2941).
+- the completion deliveries and the diagnosis (#2941).
 
 The test `route_parity` in the SQLite plugin suite holds this list. It fails
 when a listed route is served, or when a route answers `501` and is not
