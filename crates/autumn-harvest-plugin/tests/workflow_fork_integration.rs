@@ -8,6 +8,9 @@
 //! Set `HARVEST_TEST_DATABASE_URL` to use a migrated Postgres. Otherwise the
 //! suite starts a testcontainers Postgres 16.
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 use autumn_harvest::schema::harvest_workflow_executions_ext;
 use autumn_harvest::table_split::SetExt;
 use jiff_diesel::ToDiesel;
@@ -400,6 +403,15 @@ async fn a_live_fork_refuses_a_callback_target_the_policy_rejects() {
     assert_eq!(
         body["url"].as_str(),
         Some("https://stale-receiver.example.com/hook")
+    );
+    wire_contract::callback_target_rejected_shape(
+        &wire_contract::Reply {
+            status: status.as_u16(),
+            retry_after: None,
+            execution_id: None,
+            body,
+        },
+        "https://stale-receiver.example.com/hook",
     );
 
     let (status, body) = post_fork(&app, &source, json!({}), true).await;

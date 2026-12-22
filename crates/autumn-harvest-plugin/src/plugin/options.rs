@@ -198,6 +198,21 @@ impl HarvestPlugin {
         self
     }
 
+    /// Set the completion-callback config: the host allowlist, the secret,
+    /// the default targets, the retry policy and the deliverer.
+    ///
+    /// It calls `HarvestBuilder::completion_callback_settings`, so it works
+    /// on both backends. The start route checks each per-run target against
+    /// its allowlist. See `docs/completion-callbacks.md`.
+    #[must_use]
+    pub fn completion_callbacks(
+        mut self,
+        config: autumn_harvest::completion_callback::CompletionCallbackBuilderConfig,
+    ) -> Self {
+        self.builder = self.builder.completion_callback_settings(config);
+        self
+    }
+
     /// Turn on automatic load shedding for the queues in `config` (issue #1794).
     ///
     /// A queue with an old backlog then refuses new starts with `429` and

@@ -9,6 +9,7 @@ mod batch_reset;
 mod batch_start;
 mod block;
 mod calendars;
+mod callbacks;
 mod cancel;
 mod cancel_seal;
 mod checks;
@@ -270,6 +271,11 @@ pub struct SqliteRuntime {
     /// Whether the connection records the run changes. See
     /// [`record_change_notes`](Self::record_change_notes).
     change_notes: crate::change_notes::Recording,
+    /// The completion-callback config of this runtime. `None` writes no
+    /// delivery row. See
+    /// [`set_completion_callback_config`](Self::set_completion_callback_config).
+    callback_config:
+        Option<std::sync::Arc<autumn_harvest::completion_callback::CallbackRuntimeConfig>>,
 }
 
 impl Drop for SqliteRuntime {

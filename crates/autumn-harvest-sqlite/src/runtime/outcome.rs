@@ -129,6 +129,10 @@ pub struct StartOptions {
     /// accept it, or the start fails. A start with a tenant never attaches
     /// to, replaces or seals a run of another tenant.
     pub tenant: Option<String>,
+    /// The per-run completion-callback targets, as the JSON list of the
+    /// start request. The run stores the value as given. `None` leaves only
+    /// the default targets of the runtime.
+    pub completion_callbacks: Option<Value>,
 }
 
 impl StartOptions {
@@ -172,6 +176,14 @@ impl StartOptions {
     #[must_use]
     pub fn tenant(mut self, tenant: impl Into<String>) -> Self {
         self.tenant = Some(tenant.into());
+        self
+    }
+
+    /// Set the per-run completion-callback targets, as the
+    /// `completion_callbacks` field documents them.
+    #[must_use]
+    pub fn completion_callbacks(mut self, targets: Value) -> Self {
+        self.completion_callbacks = Some(targets);
         self
     }
 }
