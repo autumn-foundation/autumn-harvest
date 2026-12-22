@@ -124,6 +124,8 @@ fn scrub_node(
         children,
         skipped_children,
         failures,
+        trigger_targets: Vec::new(),
+        skipped_trigger_targets: Vec::new(),
         // A file has one residence.
         prior_residences: Vec::new(),
         retired_residences: Vec::new(),
@@ -196,6 +198,8 @@ fn summary_only_node(
         children,
         skipped_children,
         failures,
+        trigger_targets: Vec::new(),
+        skipped_trigger_targets: Vec::new(),
         prior_residences: Vec::new(),
         retired_residences: Vec::new(),
     }))

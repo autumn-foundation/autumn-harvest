@@ -891,6 +891,41 @@ mod tests {
         assert_eq!(report["failures"].as_array().unwrap().len(), 1);
     }
 
+    /// A trigger target of an erased run is erased too. The report sums its
+    /// counts, and lists its skipped trigger targets.
+    #[test]
+    fn erase_report_counts_trigger_targets() {
+        let nested = json!({
+            "events_scrubbed": 2,
+            "skipped_trigger_targets": [{"trigger_id": "t2", "execution_id": "live"}],
+        });
+        let target = json!({
+            "events_scrubbed": 4,
+            "trigger_targets": [{"trigger_id": "t2", "outcome": nested}],
+        });
+        let outcomes = [json!({
+            "events_scrubbed": 1,
+            "trigger_targets": [{"trigger_id": "t1", "outcome": target}],
+        })];
+        let stores = StoresOutcome {
+            reset: true,
+            error: None,
+            episodes_erased: 0,
+            facts_erased: 0,
+            lessons_removed: 0,
+            memory_entries_erased: None,
+            transcripts_erased: None,
+        };
+        let report = erase_report("support/ada", &stores, &outcomes);
+        assert_eq!(report["runs_erased"], 3, "{report}");
+        assert_eq!(report["events_scrubbed"], 7, "{report}");
+        assert_eq!(
+            report["skipped_trigger_targets"],
+            json!([{"trigger_id": "t2", "execution_id": "live"}]),
+            "{report}"
+        );
+    }
+
     #[test]
     fn the_report_counts_the_erased_episodes_and_facts() {
         // Issue #2454: the final state holds the counts of the episode reset.

@@ -559,12 +559,55 @@ impl HarvestFleet {
         &self,
         key: &FleetDbKey,
     ) -> Result<HarvestSqlite, HarvestSqliteError> {
+        self.open_existing_tracked(key)
+            .await
+            .map(|(handle, _)| handle)
+    }
+
+    /// As [`open_existing`](Self::open_existing), and whether this call
+    /// opened the database.
+    ///
+    /// A caller that opened it gives the key to
+    /// [`close_background`](Self::close_background) after it drops the
+    /// handle. A fan-out does so, so it never holds more than one file of
+    /// its own. A failed start closes a database that this call opened.
+    ///
+    /// # Errors
+    ///
+    /// As [`open_existing`](Self::open_existing).
+    pub(crate) async fn open_existing_tracked(
+        &self,
+        key: &FleetDbKey,
+    ) -> Result<(HarvestSqlite, bool), HarvestSqliteError> {
         let Some(background) = self.shared.fleet.open_background(key).await? else {
             return Err(HarvestSqliteError::Tenant(format!(
                 "the fleet has no room to open {key} now (max_open)"
             )));
         };
-        self.handle_for(background.db).await
+        let opened = background.opened;
+        let handle = self.handle_for(background.db).await;
+        if opened && handle.is_err() {
+            self.release_background(key);
+        }
+        handle.map(|handle| (handle, opened))
+    }
+
+    /// Close the database `key` that a background open of this process
+    /// opened, when no lease holds it now. Use or a lease keeps it open.
+    ///
+    /// The close waits for the drain. A closing database counts against a
+    /// hard `max_open`, so the next background open then has room.
+    pub(crate) async fn close_background(&self, key: &FleetDbKey) {
+        if self.shared.fleet.close_if_unused(key) {
+            // The drain began above. This close waits for its end.
+            self.shared.fleet.close(key).await;
+        }
+    }
+
+    /// As [`close_background`](Self::close_background), but it does not
+    /// wait for the drain. A drop calls it.
+    pub(crate) fn release_background(&self, key: &FleetDbKey) {
+        let _ = self.shared.fleet.close_if_unused(key);
     }
 
     /// Whether `key` has a driver that runs or starts now.

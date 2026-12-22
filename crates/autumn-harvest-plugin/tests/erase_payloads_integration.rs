@@ -845,3 +845,76 @@ async fn erase_returns_404_for_unknown_execution() {
         "unknown execution must return 404"
     );
 }
+
+/// A completion trigger copied the output of the source into a target run.
+/// The erase answer lists that target under `trigger_targets`, and the
+/// target keeps no PII. The `SQLite` twins are
+/// `erase_answer_lists_the_erased_trigger_target` in `erase_parity.rs` and
+/// `a_tenant_erasure_reaches_the_trigger_target_in_the_tenant_file`.
+#[tokio::test]
+async fn erase_answer_lists_the_erased_trigger_target() {
+    let (url, _container) = setup_database().await;
+    let pool = build_pool(&url);
+    let app = build_app(&pool);
+    let mut conn = AsyncPgConnection::establish(&url).await.unwrap();
+
+    let pii = "alice@example.com";
+    let source = seed_execution_with_pii(&mut conn, "erase-trigger-source", pii).await;
+    mark_completed(&mut conn, source).await;
+    let trigger = uuid::Uuid::new_v4();
+    let key = autumn_harvest::completion_trigger::target_workflow_id(trigger, source);
+    let target = seed_execution_with_pii(&mut conn, &key, pii).await;
+    mark_completed(&mut conn, target).await;
+    diesel::sql_query(
+        "UPDATE harvest_workflow_executions
+            SET start_source = 'completion_trigger', start_source_ref = $2
+          WHERE id = $1",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(target.as_uuid())
+    .bind::<diesel::sql_types::Text, _>(source.to_string())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    diesel::sql_query(
+        "INSERT INTO harvest_completion_trigger_fires
+            (source_exec_id, trigger_id, fired_at, outcome, target_shard, target_workflow_name)
+         VALUES ($1, $2, NOW(), NULL, 0, 'erasable')",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(source.as_uuid())
+    .bind::<diesel::sql_types::Uuid, _>(trigger)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    let (status, body) = post_json(
+        &app,
+        &format!("/workflows/{source}/erase-payloads"),
+        json!({ "reason": "GDPR Art. 17 DSR-trigger" }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(
+        body["trigger_targets"][0]["trigger_id"],
+        json!(trigger.to_string()),
+        "body: {body}"
+    );
+    assert_eq!(
+        body["trigger_targets"][0]["outcome"]["execution_id"],
+        json!(target.to_string()),
+        "body: {body}"
+    );
+    assert_eq!(
+        body["trigger_targets"][0]["outcome"]["execution_row_scrubbed"],
+        json!(true),
+        "body: {body}"
+    );
+    assert!(
+        !pii_survives_in_events(&mut conn, target, pii).await,
+        "PII must not survive in the events of the trigger target"
+    );
+    assert!(
+        !pii_survives_in_execution_row(&mut conn, target, pii).await,
+        "PII must not survive in the row of the trigger target"
+    );
+}

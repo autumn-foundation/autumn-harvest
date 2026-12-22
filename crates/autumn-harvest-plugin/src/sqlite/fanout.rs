@@ -106,33 +106,49 @@ fn slot_key(fleet: &HarvestFleet, shard: i32) -> Option<FleetDbKey> {
     super::slots::key_of(slots, ShardId::new(shard))
 }
 
+/// The open of one fan-out file, and the slot key to close after its
+/// read. The key is set only when this open opened the file.
+type Opened = (
+    Result<Option<HarvestSqlite>, HarvestSqliteError>,
+    Option<FleetDbKey>,
+);
+
 /// Open the file of `shard`. `create` opens a slot with a request open,
 /// which creates a missing file. Otherwise a missing slot file is `None`.
-async fn open(
-    state: &ApiState,
-    shard: i32,
-    create: bool,
-) -> Option<Result<Option<HarvestSqlite>, HarvestSqliteError>> {
+async fn open(state: &ApiState, shard: i32, create: bool) -> Option<Opened> {
     if let Some(handle) = super::api::request_file() {
-        return (shard_of(state, &handle) == shard).then_some(Ok(Some(handle)));
+        return (shard_of(state, &handle) == shard).then_some((Ok(Some(handle)), None));
     }
     let Some(fleet) = slot_fleet(state) else {
-        return (shard == FILE_SHARD).then(|| control(state));
+        return (shard == FILE_SHARD).then(|| (control(state), None));
     };
     if shard == CONTROL_SHARD {
-        return Some(control(state));
+        return Some((control(state), None));
     }
     let key = slot_key(fleet, shard)?;
-    let opened = if create {
-        fleet.open(&key).await.map(Some)
-    } else {
-        match fleet.open_existing(&key).await {
-            Ok(handle) => Ok(Some(handle)),
-            Err(HarvestSqliteError::Fleet(FleetError::NotFound { .. })) => Ok(None),
-            Err(error) => Err(error),
-        }
-    };
-    Some(opened)
+    if create {
+        return Some((fleet.open(&key).await.map(Some), None));
+    }
+    Some(match fleet.open_existing_tracked(&key).await {
+        Ok((handle, opened)) => (Ok(Some(handle)), opened.then_some(key)),
+        Err(HarvestSqliteError::Fleet(FleetError::NotFound { .. })) => (Ok(None), None),
+        Err(error) => (Err(error), None),
+    })
+}
+
+/// Close the slot file `opened` that a fan-out opened, and wait for the
+/// close. A request that uses the file meanwhile keeps it open.
+async fn close(state: &ApiState, opened: Option<FleetDbKey>) {
+    if let (Some(key), Some(fleet)) = (opened, slot_fleet(state)) {
+        fleet.close_background(&key).await;
+    }
+}
+
+/// As [`close`], but it does not wait. A drop calls it.
+fn release(state: &ApiState, opened: Option<FleetDbKey>) {
+    if let (Some(key), Some(fleet)) = (opened, slot_fleet(state)) {
+        fleet.release_background(&key);
+    }
 }
 
 /// The control file, as a fan-out sees it.
@@ -145,24 +161,51 @@ fn control(state: &ApiState) -> Result<Option<HarvestSqlite>, HarvestSqliteError
         .ok_or(HarvestSqliteError::Stopped)
 }
 
-/// Every file of a fan-out of the request, in ascending shard order.
-pub(super) async fn files(state: &ApiState, create: bool) -> Vec<ShardFile> {
-    let mut files = Vec::new();
-    for shard_id in expected(state) {
-        if let Some(file) = open(state, shard_id, create).await {
-            files.push(ShardFile { shard_id, file });
-        }
-    }
-    files
+/// The files of a fan-out, one at a time, in ascending shard order.
+///
+/// Each step opens the next file only. It first closes the file that the
+/// last step opened, so drop each [`ShardFile`] before the next step. A
+/// fan-out then never holds more than one file of its own. So a deployment
+/// with more slot files than `max_open` reads in full. A file that was
+/// open before the fan-out stays open.
+pub(super) struct FanOut<'a> {
+    state: &'a ApiState,
+    shards: std::vec::IntoIter<i32>,
+    create: bool,
+    /// The slot file that the last step opened, to close at the next step.
+    opened: Option<FleetDbKey>,
 }
 
-/// The file of the shard scope `shard`, or `None` for a shard that no file
-/// of the request serves.
-pub(super) async fn file_of(state: &ApiState, shard: i32, create: bool) -> Option<ShardFile> {
-    open(state, shard, create).await.map(|file| ShardFile {
-        shard_id: shard,
-        file,
-    })
+impl FanOut<'_> {
+    /// The next file, or `None` after the last one.
+    pub(super) async fn next(&mut self) -> Option<ShardFile> {
+        close(self.state, self.opened.take()).await;
+        for shard_id in self.shards.by_ref() {
+            if let Some((file, opened)) = open(self.state, shard_id, self.create).await {
+                self.opened = opened;
+                return Some(ShardFile { shard_id, file });
+            }
+        }
+        None
+    }
+}
+
+impl Drop for FanOut<'_> {
+    /// A fan-out that stops early still closes the file that it opened.
+    fn drop(&mut self) {
+        release(self.state, self.opened.take());
+    }
+}
+
+/// Every file of a fan-out of the request, in ascending shard order. See
+/// [`FanOut`].
+pub(super) fn files(state: &ApiState, create: bool) -> FanOut<'_> {
+    FanOut {
+        state,
+        shards: expected(state).into_iter(),
+        create,
+        opened: None,
+    }
 }
 
 /// The files of an admin write: the file of `scope`, or every file. A
@@ -171,16 +214,86 @@ pub(super) async fn file_of(state: &ApiState, shard: i32, create: bool) -> Optio
 /// # Errors
 ///
 /// Returns the `400` of an unknown shard.
-pub(super) async fn write_targets(
+pub(super) fn write_targets(
     state: &ApiState,
     scope: Option<i32>,
-) -> Result<Vec<ShardFile>, AutumnError> {
-    match scope {
-        None => Ok(files(state, true).await),
-        Some(shard) => file_of(state, shard, true)
-            .await
-            .map(|file| vec![file])
-            .ok_or_else(|| AutumnError::bad_request_msg(format!("unknown shard_id {shard}"))),
+) -> Result<FanOut<'_>, AutumnError> {
+    let mut targets = files(state, true);
+    if let Some(shard) = scope {
+        if !expected(state).contains(&shard) {
+            return Err(AutumnError::bad_request_msg(format!(
+                "unknown shard_id {shard}"
+            )));
+        }
+        targets.shards = vec![shard].into_iter();
+    }
+    Ok(targets)
+}
+
+/// The one open file of a reader that visits the shards in any order.
+///
+/// It keeps the last file open. A read of another shard closes that file
+/// first, so the reader never holds more than one file of its own.
+pub(super) struct OneFile<'a> {
+    state: &'a ApiState,
+    held: tokio::sync::Mutex<Option<(i32, HarvestSqlite, Option<FleetDbKey>)>>,
+}
+
+impl<'a> OneFile<'a> {
+    /// A reader of the files of the request, with no file open.
+    pub(super) fn new(state: &'a ApiState) -> Self {
+        Self {
+            state,
+            held: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    /// The file of `shard`. `None` is a slot with no file. Drop the handle
+    /// before the next call, so the reader can close the file.
+    ///
+    /// # Errors
+    ///
+    /// Returns the text of a failed open, or of a shard that no file of
+    /// the request serves.
+    pub(super) async fn get(&self, shard: i32) -> Result<Option<HarvestSqlite>, String> {
+        let mut held = self.held.lock().await;
+        if let Some((_, handle, _)) = held.as_ref().filter(|(open, ..)| *open == shard) {
+            return Ok(Some(handle.clone()));
+        }
+        if let Some((_, handle, opened)) = held.take() {
+            drop(handle);
+            close(self.state, opened).await;
+        }
+        let file = open(self.state, shard, false).await;
+        if let Some((Ok(Some(handle)), opened)) = &file {
+            *held = Some((shard, handle.clone(), opened.clone()));
+        }
+        drop(held);
+        match file {
+            Some((Ok(file), _)) => Ok(file),
+            Some((Err(error), _)) => Err(error.to_string()),
+            None => Err(format!("shard {shard} holds no Harvest file here")),
+        }
+    }
+
+    /// Close the file that the reader holds, and wait for the close.
+    pub(super) async fn close(self) {
+        let held = self.held.lock().await.take();
+        if let Some((_, handle, opened)) = held {
+            drop(handle);
+            close(self.state, opened).await;
+        }
+    }
+}
+
+impl Drop for OneFile<'_> {
+    /// A reader that ends with no call to [`OneFile::close`] still closes
+    /// the file that it opened.
+    fn drop(&mut self) {
+        if let Some((_, handle, opened)) = self.held.get_mut().take() {
+            drop(handle);
+            release(self.state, opened);
+        }
     }
 }
 
@@ -195,7 +308,8 @@ where
     E: Display,
 {
     let mut observations = Vec::new();
-    for ShardFile { shard_id, file } in files(state, false).await {
+    let mut files = files(state, false);
+    while let Some(ShardFile { shard_id, file }) = files.next().await {
         let (rows, error) = match file {
             Ok(Some(handle)) => match read(shard_id, handle).await {
                 Ok(rows) => (rows, None),
@@ -226,7 +340,8 @@ where
     Fut: Future<Output = Result<Vec<R>, AutumnError>>,
 {
     let mut rows = Vec::new();
-    for ShardFile { shard_id, file } in files(state, false).await {
+    let mut files = files(state, false);
+    while let Some(ShardFile { shard_id, file }) = files.next().await {
         if let Some(handle) = file.map_err(map_error)? {
             rows.extend(read(shard_id, handle).await?);
         }
