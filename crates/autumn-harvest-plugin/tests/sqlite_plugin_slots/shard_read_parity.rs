@@ -299,3 +299,77 @@ async fn a_queue_pause_reaches_every_slot() {
     .await;
     host.close_all().await;
 }
+
+/// The shard ids of the `exports` of a batch export body.
+fn exported_shards(body: &Value) -> BTreeSet<i64> {
+    body["exports"]
+        .as_array()
+        .expect("exports")
+        .iter()
+        .map(|export| export["shard_id"].as_i64().expect("a shard id"))
+        .collect()
+}
+
+/// A history export names the shard of its run, and the batch export and
+/// the sample read every file. Twin of the Postgres batch export that reads
+/// each shard.
+#[tokio::test(flavor = "multi_thread")]
+async fn history_exports_read_each_slot_and_name_its_shard() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    let on_zero = start(
+        &host.client,
+        "slot_flow",
+        &id_on(4, "slot_flow", slot(0), "zero"),
+        json!(false),
+    )
+    .await;
+    let on_half = start(
+        &host.client,
+        "slot_flow",
+        &id_on(4, "slot_flow", slot(8192), "half"),
+        json!(false),
+    )
+    .await;
+    let legacy = legacy_run(&host, "legacy-export").await;
+    for exec in [&on_zero, &on_half, &legacy] {
+        completed(&host, exec).await;
+    }
+
+    let response = host
+        .client
+        .get(&format!("/harvest/workflows/{on_half}/history/export"))
+        .send()
+        .await;
+    response.assert_ok();
+    let document: Value = response.json();
+    assert_eq!(document["shard_id"], 8192, "{document}");
+
+    let response = host
+        .client
+        .get("/harvest/admin/history/exports?workflow_name=slot_flow")
+        .send()
+        .await;
+    response.assert_ok();
+    let body: Value = response.json();
+    assert_eq!(body["status"], "complete", "{body}");
+    assert_eq!(
+        exported_shards(&body),
+        BTreeSet::from([0, 8192, CONTROL]),
+        "{body}"
+    );
+
+    let response = host
+        .client
+        .get("/harvest/admin/history/export-sample?workflow_name=slot_flow")
+        .send()
+        .await;
+    response.assert_ok();
+    let body: Value = response.json();
+    assert_eq!(
+        exported_shards(&body),
+        BTreeSet::from([0, 8192, CONTROL]),
+        "{body}"
+    );
+    host.close_all().await;
+}
