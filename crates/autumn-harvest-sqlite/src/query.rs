@@ -130,7 +130,9 @@ impl ReplayInput {
             // A child sees its parent here, as on a drive (issue #2026).
             parent: store::parent_link(conn, exec)?.map(|(parent, _)| parent),
             deadline: store::run_config(conn, exec)?.context_deadline(),
-            context_headers: None,
+            // The drive gives the stored headers to its context, so the
+            // replay sees them too.
+            context_headers: store::context_headers(conn, exec)?,
         })
     }
 
@@ -186,8 +188,8 @@ impl ReplayInput {
     /// A replay context and the run input.
     ///
     /// The drive builds its context with the same name, id, parent, history
-    /// policy, pending cancel and deadline. A handler that reads them then
-    /// replays the same path.
+    /// policy, pending cancel, deadline and context headers. A handler that
+    /// reads them then replays the same path.
     #[must_use]
     pub fn into_context(
         self,
@@ -205,7 +207,8 @@ impl ReplayInput {
         .with_parent_execution_id(self.parent)
         .with_pending_cancellation(self.pending_cancel)
         .with_execution_timeout(self.deadline.0)
-        .with_deadline(self.deadline.1);
+        .with_deadline(self.deadline.1)
+        .with_context_headers(self.context_headers.unwrap_or_default());
         (ctx, self.input)
     }
 }

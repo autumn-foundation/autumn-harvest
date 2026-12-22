@@ -480,6 +480,8 @@ impl SqliteRuntime {
         // The drive's deadline, so `ctx.deadline()` replays the same branch
         // (issue #2029).
         let (timeout, deadline) = store::run_config(&self.conn, exec)?.context_deadline();
+        // The drive's headers, so a header branch replays the same path.
+        let headers = store::context_headers(&self.conn, exec)?.unwrap_or_default();
         // The same policy as the drive, so `should_continue_as_new` replays the
         // same branch (issue #2023).
         let ctx = WorkflowContext::for_replay_with_state_and_history_policy(
@@ -494,6 +496,7 @@ impl SqliteRuntime {
         .with_pending_cancellation(cancel_reason)
         .with_execution_timeout(timeout)
         .with_deadline(deadline)
+        .with_context_headers(headers)
         // The same shard and router as the drive, so a child spawn replays
         // the same id and the same refusal.
         .with_current_shard_id(Some(self.id_mint().context_shard_id()))

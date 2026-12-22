@@ -252,8 +252,12 @@ impl SqliteRuntime {
             workflow_name,
             workflow_id,
             parent,
+            context_headers,
             ..
         } = row;
+        // The drive gives the stored headers to the context on each cycle,
+        // as the Postgres worker loads them from the run row.
+        let context_headers = context_headers.unwrap_or_default();
         // The stored history before this cycle. The cap check reads the rows
         // after it, so it counts the stored, encoded ingest rows.
         let base = loaded.mark();
@@ -343,8 +347,7 @@ impl SqliteRuntime {
         }) = residence.filter(|_| keep)
         {
             let mut history = std::mem::take(&mut loaded.events);
-            // The cold drive passes no context headers, so the key has none.
-            let headers = std::collections::HashMap::new();
+            // The key holds the headers that the cold drive passes.
             let kept = workflow.counted_prefix(parked_seen);
             let resumed = boxed(|| {
                 workflow.resume_lending_cycle(
@@ -352,7 +355,7 @@ impl SqliteRuntime {
                     parked_seen,
                     handler,
                     Some(&span_meta),
-                    &headers,
+                    &context_headers,
                 )
             })
             .await;
@@ -413,7 +416,7 @@ impl SqliteRuntime {
                     // Issue #2468: the durable log sink. `None` keeps `ctx.logger()`
                     // tracing only.
                     self.log_policy,
-                    std::collections::HashMap::new(), // context headers (none)
+                    context_headers.clone(),
                     // With a store, the writer check of a fan-out passes. No
                     // payload exceeds the threshold, so nothing offloads inline.
                     self.payload_offloader
@@ -785,6 +788,7 @@ impl SqliteRuntime {
                     workflow_id: &workflow_id,
                     workflow_type: &workflow_name,
                     tenant: config.tenant.as_deref(),
+                    context_headers: &context_headers,
                     state: &shared_state,
                     sessions: crate::session::SessionHost {
                         worker_id: &worker_id,

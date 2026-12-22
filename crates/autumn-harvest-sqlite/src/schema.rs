@@ -564,8 +564,12 @@ CREATE TABLE IF NOT EXISTS harvest_executions (
                                            -- that blocked the run, in epoch
                                            -- microseconds. NULL = not blocked.
     nd_block_reason TEXT,                  -- the divergence error of that block.
-    nd_block_count INTEGER NOT NULL DEFAULT 0 -- the blocks since the last clean
+    nd_block_count INTEGER NOT NULL DEFAULT 0, -- the blocks since the last clean
                                            -- cycle. It sets the backoff.
+    context_headers TEXT                   -- the ambient context headers as a JSON
+                                           -- object of strings. NULL = no headers.
+                                           -- A child and each successor copy it. An
+                                           -- erasure clears it.
 );
 
 -- Non-unique lookup index for the (workflow_name, workflow_id) reuse-policy probe
@@ -1730,6 +1734,8 @@ use crate::error::SqliteResult;
 /// - **replay-divergence block** — `harvest_executions.nd_blocked_at`,
 ///   `nd_block_reason` and `nd_block_count`. Each is nullable or defaults to
 ///   0, so an old row is not blocked.
+/// - **context headers** — `harvest_executions.context_headers`. It is
+///   nullable, so an old run has no headers.
 ///
 /// # Errors
 ///
@@ -1843,7 +1849,20 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
     add_chain_columns(conn)?;
     add_completion_callbacks(conn)?;
     add_nd_block_columns(conn)?;
+    add_context_headers(conn)?;
     widen_ledger_model_check(conn)
+}
+
+/// Add the ambient context headers of a run to an older file. An old run
+/// has no headers.
+fn add_context_headers(conn: &Connection) -> SqliteResult<()> {
+    add_column_if_absent(
+        conn,
+        "harvest_executions",
+        "context_headers",
+        "ALTER TABLE harvest_executions ADD COLUMN context_headers TEXT",
+    )?;
+    Ok(())
 }
 
 /// Add the replay-divergence block of a run to an older file. An old row

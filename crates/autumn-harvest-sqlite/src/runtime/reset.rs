@@ -164,7 +164,7 @@ impl SqliteRuntime {
     ///    The seal releases what the source holds and applies the
     ///    parent-close policy of each detached child.
     /// 3. It inserts the new run with the same workflow id, input, memo,
-    ///    search attributes and keys. The run starts at attempt 1, with no
+    ///    search attributes, keys and context headers. The run starts at attempt 1, with no
     ///    retry policy and no schedule. Its deadline counts from now.
     /// 4. It copies the source events up to the point and appends
     ///    `WorkflowResetFork`. A reset of a fork also appends

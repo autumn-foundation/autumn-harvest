@@ -634,6 +634,9 @@ pub struct RunOwner<'a> {
     /// The verified tenant of the run (issue #1977). `ActivityContext::run_tenant`
     /// reads it. `None` = no tenant.
     pub tenant: Option<&'a str>,
+    /// The ambient context headers of the run. `ActivityContext::header`
+    /// reads them in each activity and local activity, as on Postgres.
+    pub context_headers: &'a HashMap<String, String>,
     /// The app state that `ctx.state::<T>()` reads (issue #2467).
     pub state: &'a SharedState,
     /// The worker that hosts the sessions of the run.
@@ -722,6 +725,7 @@ fn activity_context(
         task.heartbeat_details.clone(),
     )
     .with_embedded_run_tenant(owner.tenant.map(str::to_owned))
+    .with_context_headers(std::sync::Arc::new(owner.context_headers.clone()))
     .with_queue_name(task.queue.clone())
     .with_task_id(task_id)
     .with_deadline(attempt_deadline(
@@ -2607,6 +2611,7 @@ pub async fn run_local_attempt(
                 .ok()
                 .and_then(|span| Timestamp::now().checked_add(span).ok());
             let ctx = ActivityContext::new_embedded_local(owner.state.clone(), identity)
+                .with_context_headers(std::sync::Arc::new(owner.context_headers.clone()))
                 .with_attempt(attempt)
                 .with_max_attempts(run.max_attempts())
                 .with_deadline(deadline)
@@ -2984,7 +2989,7 @@ mod tests {
     static TEST_STATE: std::sync::LazyLock<autumn_harvest::context::SharedState> =
         std::sync::LazyLock::new(autumn_harvest::context::empty_shared_state);
 
-    /// The labels the drain tests pass. There are none.
+    /// The labels and the context headers the drain tests pass. There are none.
     static TEST_LABELS: std::sync::LazyLock<HashMap<String, String>> =
         std::sync::LazyLock::new(HashMap::new);
 
@@ -3007,6 +3012,7 @@ mod tests {
             workflow_id: "wf-test",
             workflow_type: "test_workflow",
             tenant: None,
+            context_headers: &TEST_LABELS,
             state: &TEST_STATE,
             sessions: crate::session::SessionHost {
                 worker_id: "worker-test",

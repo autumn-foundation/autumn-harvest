@@ -239,6 +239,8 @@ pub fn start_child(
         started_at.as_microsecond(),
         store::StartFields::default(),
     )?;
+    // A child inherits the context headers of its parent, as on Postgres.
+    store::copy_context_headers(conn, parent, child_id)?;
     store::append_event(
         conn,
         child_id,

@@ -117,11 +117,13 @@ pub fn scrub_events(conn: &Connection, exec: ExecutionId) -> SqliteResult<(usize
 /// Tombstone the payload columns of the run row of `exec`.
 ///
 /// `input_json`, `output_json`, `memo` and `search_attrs` take the
-/// tombstone, as the Postgres row scrub writes it.
+/// tombstone, as the Postgres row scrub writes it. The scrub clears
+/// `context_headers` to NULL, as on Postgres. A run with no headers reads
+/// as an empty map, so a later read needs no tombstone check.
 pub fn scrub_execution_row(conn: &Connection, exec: ExecutionId) -> SqliteResult<()> {
     conn.prepare_cached(
         "UPDATE harvest_executions SET input_json = ?2, output_json = ?2, memo = ?2, \
-           search_attrs = ?2 \
+           search_attrs = ?2, context_headers = NULL \
          WHERE exec_id = ?1",
     )?
     .execute(params![exec.to_string(), tombstone_text()])?;

@@ -52,6 +52,22 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 |---|---|---|
 | 1 | `UPDATE harvest_executions SET nd_blocked_at = NULL, nd_block_reason = NULL, nd_block_count = 0 WH...` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
 
+## `context_headers`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT context_headers FROM harvest_executions WHERE exec_id = ?1` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
+
+## `copy_context_headers`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `UPDATE harvest_executions SET context_headers = (SELECT context_headers FROM harvest_executions W...` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
+
 ## `copy_inherited_fields`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: none.
