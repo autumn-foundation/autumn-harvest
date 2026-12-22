@@ -977,3 +977,308 @@ async fn an_archiving_retention_pass_reclaims_an_orphaned_delivered_delivery() {
         0
     );
 }
+
+// ── GET /workflows/{id}/completion-deliveries and the redrive ────────────────
+
+/// An app with no callback config, so no pump changes a seeded row.
+fn plain_app(dir: &std::path::Path) -> TestClient {
+    TestApp::new()
+        .config(super::config(dir))
+        .profile("dev")
+        .plugin(
+            HarvestPlugin::new()
+                .workflows(vec![cbp_wf_info()])
+                .api("/harvest"),
+        )
+        .build()
+}
+
+/// One seeded delivery row for the route tests.
+#[derive(Clone, Copy)]
+struct RouteSeed<'a> {
+    exec: &'a str,
+    index: i64,
+    url: &'a str,
+    state: &'a str,
+    attempt: i64,
+    max_attempts: i64,
+    last_status: Option<i64>,
+    last_error: Option<&'a str>,
+}
+
+/// Insert the delivery row of `seed`. Returns its id.
+fn seed_route_delivery(dir: &std::path::Path, seed: &RouteSeed<'_>) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    raw(dir)
+        .execute(
+            "INSERT INTO harvest_completion_deliveries \
+               (id, exec_id, callback_index, workflow_name, workflow_id, target_url, \
+                event_filter, terminal_state, payload, state, attempt, max_attempts, \
+                retry_policy, next_attempt_at, last_status, last_error, created_at_us, \
+                updated_at_us) \
+             VALUES (?1, ?2, ?3, 'cbp_wf', 'cbp', ?4, '{\"type\":\"AnyTerminal\"}', \
+                     'COMPLETED', '{}', ?5, ?6, ?7, '{}', 1767225600000, ?8, ?9, \
+                     1767225600000000, 1767225600000000)",
+            rusqlite::params![
+                id,
+                seed.exec,
+                seed.index,
+                seed.url,
+                seed.state,
+                seed.attempt,
+                seed.max_attempts,
+                seed.last_status,
+                seed.last_error
+            ],
+        )
+        .unwrap();
+    id
+}
+
+/// A `FAILED` row of `exec` with one attempt of one, and its `CALLBACK`
+/// dead letter. Returns the delivery id.
+fn seed_failed_delivery(dir: &std::path::Path, exec: &str) -> String {
+    let id = seed_route_delivery(
+        dir,
+        &RouteSeed {
+            exec,
+            index: 0,
+            url: "https://hook.example/done",
+            state: "FAILED",
+            attempt: 1,
+            max_attempts: 1,
+            last_status: Some(503),
+            last_error: Some("HTTP 503"),
+        },
+    );
+    raw(dir)
+        .execute(
+            "INSERT INTO harvest_dead_letters \
+               (id, original_task_id, queue_name, task_type, exec_id, input_json, error, \
+                attempts, failed_at) \
+             VALUES (?1, ?2, 'completion-callback', 'CALLBACK', ?3, '{}', 'exhausted', 1, 0)",
+            rusqlite::params![uuid::Uuid::new_v4().to_string(), id, exec],
+        )
+        .unwrap();
+    id
+}
+
+/// The dead letters of the delivery `delivery`.
+fn callback_dead_letters(dir: &std::path::Path, delivery: &str) -> i64 {
+    raw(dir)
+        .query_row(
+            "SELECT COUNT(*) FROM harvest_dead_letters WHERE original_task_id = ?1",
+            [delivery],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn deliveries_path(exec: &str) -> String {
+    format!("/workflows/{exec}/completion-deliveries")
+}
+
+fn redrive_path(exec: &str, delivery: &str) -> String {
+    format!("/workflows/{exec}/completion-deliveries/{delivery}/redrive")
+}
+
+/// Mirrors `the_list_holds_the_rows_in_callback_index_order` of
+/// `completion_deliveries_integration.rs`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_list_holds_the_rows_in_callback_index_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = plain_app(dir.path());
+    let exec = completed(&client, &json!({ "input": {} })).await;
+    let base = RouteSeed {
+        exec: &exec,
+        index: 1,
+        url: "https://hook.example/other",
+        state: "DELIVERED",
+        attempt: 1,
+        max_attempts: 3,
+        last_status: Some(200),
+        last_error: None,
+    };
+    let second = seed_route_delivery(dir.path(), &base);
+    let first = seed_route_delivery(
+        dir.path(),
+        &RouteSeed {
+            index: 0,
+            url: "https://hook.example/done",
+            state: "PENDING",
+            attempt: 0,
+            last_status: None,
+            ..base
+        },
+    );
+
+    let listed = get(&client, &deliveries_path(&exec)).await;
+    assert_eq!(listed.status, 200, "{listed:?}");
+    let rows = listed.body.as_array().expect("a bare array");
+    assert_eq!(rows.len(), 2, "{listed:?}");
+    assert_eq!(wire_contract::completion_delivery_shape(&rows[0]), first);
+    assert_eq!(wire_contract::completion_delivery_shape(&rows[1]), second);
+    assert_eq!(rows[0]["callback_index"], 0);
+    assert_eq!(rows[0]["target_url"], "https://hook.example/done");
+    assert_eq!(rows[0]["next_attempt_at"], "2026-01-01T00:00:00Z");
+    assert_eq!(rows[0]["created_at"], "2026-01-01T00:00:00Z");
+    assert!(rows[0].get("last_status").is_none(), "{listed:?}");
+    assert_eq!(rows[1]["last_status"], 200);
+    assert_replays(&client, &exec).await;
+}
+
+/// Mirrors `the_list_of_an_unknown_run_is_an_empty_200`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_list_of_an_unknown_run_is_an_empty_200() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = plain_app(dir.path());
+    let unknown = uuid::Uuid::new_v4().to_string();
+    let listed = get(&client, &deliveries_path(&unknown)).await;
+    assert_eq!(listed.status, 200, "{listed:?}");
+    assert_eq!(listed.body, json!([]));
+    let bad = get(&client, &deliveries_path("not-a-uuid")).await;
+    assert_eq!(bad.status, 400, "{bad:?}");
+}
+
+/// Mirrors `a_redrive_resets_a_failed_row_and_clears_its_dead_letter`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redrive_resets_a_failed_row_and_clears_its_dead_letter() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = plain_app(dir.path());
+    let exec = completed(&client, &json!({ "input": {} })).await;
+    let delivery = seed_failed_delivery(dir.path(), &exec);
+    assert_eq!(callback_dead_letters(dir.path(), &delivery), 1);
+
+    let redriven = post(&client, &redrive_path(&exec, &delivery), &json!({})).await;
+    wire_contract::redrive_response_shape(&redriven, &exec, &delivery, "redriven");
+
+    let listed = get(&client, &deliveries_path(&exec)).await;
+    let row = &listed.body[0];
+    wire_contract::completion_delivery_shape(row);
+    assert_eq!(row["state"], "PENDING", "{row}");
+    assert_eq!(row["attempt"], 1, "{row}");
+    assert_eq!(row["max_attempts"], 2, "{row}");
+    assert!(row.get("last_status").is_none(), "{row}");
+    assert!(row.get("last_error").is_none(), "{row}");
+    assert_eq!(callback_dead_letters(dir.path(), &delivery), 0);
+
+    let rows = audit_rows(&client, "completion_callback.redrive", &delivery).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["status"], "succeeded", "{rows:?}");
+    assert_eq!(rows[0]["actor"], ACTOR, "{rows:?}");
+    assert_replays(&client, &exec).await;
+}
+
+/// Mirrors `a_redrive_of_an_unknown_delivery_is_a_404_with_a_failed_audit_row`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redrive_of_an_unknown_delivery_is_a_404_with_a_failed_audit_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = plain_app(dir.path());
+    let exec = uuid::Uuid::new_v4().to_string();
+    let delivery = uuid::Uuid::new_v4().to_string();
+    let answer = post(&client, &redrive_path(&exec, &delivery), &json!({})).await;
+    wire_contract::redrive_unknown_delivery_shape(&answer, &delivery);
+    let rows = audit_rows(&client, "completion_callback.redrive", &delivery).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["status"], "failed", "{rows:?}");
+    assert_eq!(
+        rows[0]["error_summary"],
+        format!("unknown delivery_id: {delivery}"),
+        "{rows:?}"
+    );
+}
+
+/// Mirrors `a_redrive_of_the_delivery_of_another_run_is_a_404`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redrive_of_the_delivery_of_another_run_is_a_404() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = plain_app(dir.path());
+    let exec = completed(&client, &json!({ "input": {} })).await;
+    let delivery = seed_failed_delivery(dir.path(), &exec);
+    let other = uuid::Uuid::new_v4().to_string();
+    let answer = post(&client, &redrive_path(&other, &delivery), &json!({})).await;
+    wire_contract::redrive_unknown_delivery_shape(&answer, &delivery);
+    let listed = get(&client, &deliveries_path(&exec)).await;
+    assert_eq!(listed.body[0]["state"], "FAILED", "{listed:?}");
+    assert_eq!(callback_dead_letters(dir.path(), &delivery), 1);
+    let rows = audit_rows(&client, "completion_callback.redrive", &delivery).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["status"], "failed", "{rows:?}");
+}
+
+/// Mirrors `a_redrive_of_a_delivery_that_is_not_failed_is_refused`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redrive_of_a_delivery_that_is_not_failed_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = plain_app(dir.path());
+    let exec = completed(&client, &json!({ "input": {} })).await;
+    let delivery = seed_route_delivery(
+        dir.path(),
+        &RouteSeed {
+            exec: &exec,
+            index: 0,
+            url: "https://hook.example/done",
+            state: "DELIVERED",
+            attempt: 1,
+            max_attempts: 3,
+            last_status: Some(200),
+            last_error: None,
+        },
+    );
+    let answer = post(&client, &redrive_path(&exec, &delivery), &json!({})).await;
+    wire_contract::redrive_response_shape(&answer, &exec, &delivery, "not_failed");
+    assert_eq!(answer.body["current_state"], "DELIVERED");
+    let rows = audit_rows(&client, "completion_callback.redrive", &delivery).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["status"], "failed", "{rows:?}");
+    assert_eq!(
+        rows[0]["error_summary"],
+        format!("completion delivery {delivery} is DELIVERED, not FAILED"),
+        "{rows:?}"
+    );
+}
+
+/// Mirrors `an_unparseable_delivery_id_is_a_404_with_no_audit_row`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unparseable_delivery_id_is_a_404_with_no_audit_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = plain_app(dir.path());
+    let exec = uuid::Uuid::new_v4().to_string();
+    let answer = post(&client, &redrive_path(&exec, "not-a-uuid"), &json!({})).await;
+    wire_contract::redrive_unknown_delivery_shape(&answer, "not-a-uuid");
+    assert_eq!(
+        audit_rows(&client, "completion_callback.redrive", "not-a-uuid").await,
+        Vec::<Value>::new()
+    );
+    let delivery = uuid::Uuid::new_v4().to_string();
+    let bad = post(&client, &redrive_path("not-a-uuid", &delivery), &json!({})).await;
+    assert_eq!(bad.status, 400, "{bad:?}");
+}
+
+/// The single DLQ replay of a `CALLBACK` dead letter redrives its delivery,
+/// as on Postgres. It answers the delivery id as the task id.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_dlq_replay_of_a_callback_dead_letter_redrives_its_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = plain_app(dir.path());
+    let exec = completed(&client, &json!({ "input": {} })).await;
+    let delivery = seed_failed_delivery(dir.path(), &exec);
+    let letter: String = raw(dir.path())
+        .query_row(
+            "SELECT id FROM harvest_dead_letters WHERE original_task_id = ?1",
+            [&delivery],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let answer = post(
+        &client,
+        &format!("/dead-letters/{letter}/replay"),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(answer.status, 202, "{answer:?}");
+    assert_eq!(answer.body["task_id"], delivery.as_str(), "{answer:?}");
+    let listed = get(&client, &deliveries_path(&exec)).await;
+    assert_eq!(listed.body[0]["state"], "PENDING", "{listed:?}");
+    assert_eq!(callback_dead_letters(dir.path(), &delivery), 0);
+}

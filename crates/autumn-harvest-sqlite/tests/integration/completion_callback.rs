@@ -7,8 +7,9 @@
 //! These tests mirror the enqueue tests of `completion_callback_tests.rs`
 //! of the core crate. They also pin the per-run targets of a retry, a
 //! continue-as-new, a reset, a fork and a rerun. They pin the merge of the
-//! targets of a held start too. Each history here replays on the core
-//! `WorkflowReplayer`.
+//! targets of a held start too. The list, the redrive and the replay of a
+//! `CALLBACK` dead letter mirror their core tests too. Each history here
+//! replays on the core `WorkflowReplayer`.
 
 // The `#[workflow]` macro references its input param through expansion.
 #![allow(clippy::used_underscore_binding)]
@@ -22,9 +23,10 @@ use std::time::Duration;
 
 use autumn_harvest::completion_callback::{
     CallbackRuntimeConfig, CallbackSecret, CallbackTarget, CompletionCallbackDeliverer,
-    DeliverFuture, DeliveryAttempt, EventFilter, HostAllowlist, SsrfPolicy,
+    DeliverFuture, DeliveryAttempt, DeliveryRedriveOutcome, EventFilter, HostAllowlist, SsrfPolicy,
 };
 use autumn_harvest::completion_trigger::TerminalState;
+use autumn_harvest::dlq_model::{BulkDlqFilter, RedriveOutcome};
 use autumn_harvest::event::ForkEffects;
 use autumn_harvest::fork_plan::WorkflowForkRequest;
 use autumn_harvest::payload_codec::{CodecError, PayloadCodec, PayloadCodecs};
@@ -33,7 +35,8 @@ use autumn_harvest::prelude::*;
 use autumn_harvest::reset_plan::{ResetSignalReapplyPolicy, WorkflowResetRequest};
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest_sqlite::{
-    ActivitySpec, Admission, ExecutionId, RunState, SqliteRerunRequest, SqliteRuntime, StartOptions,
+    ActivitySpec, Admission, DeadLetterSelection, ExecutionId, RunState, SqliteError,
+    SqliteRerunRequest, SqliteRuntime, StartOptions,
 };
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -1684,4 +1687,264 @@ async fn the_due_time_of_a_delivery_is_the_wake_of_the_pump() {
         None,
         "a runtime with no config sends nothing, so it needs no wake"
     );
+}
+
+// ── The list, the redrive and the dead-letter replay ────────────────────────
+
+impl Fixture {
+    /// Complete one run with one target, then exhaust its delivery with a
+    /// `503`. Returns the run, the delivery id and the dead-letter id.
+    async fn exhausted(&mut self) -> (ExecutionId, uuid::Uuid, uuid::Uuid) {
+        let exec = self
+            .complete(json!({ "error": "card declined" }), "hook")
+            .await;
+        assert_eq!(self.fire().await, 1);
+        assert_eq!(self.row(exec).0, "FAILED");
+        let delivery: uuid::Uuid = self.delivery_id(exec).parse().unwrap();
+        let dead_letter: String = self
+            .raw()
+            .query_row(
+                "SELECT id FROM harvest_dead_letters \
+                 WHERE original_task_id = ?1 AND task_type = 'CALLBACK'",
+                [delivery.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (exec, delivery, dead_letter.parse().unwrap())
+    }
+
+    /// The dead letters of the delivery `delivery`.
+    fn dead_letters_of(&self, delivery: uuid::Uuid) -> i64 {
+        self.raw()
+            .query_row(
+                "SELECT COUNT(*) FROM harvest_dead_letters WHERE original_task_id = ?1",
+                [delivery.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+}
+
+/// Mirrors `list_deliveries_for_execution_returns_rows_in_callback_index_order`.
+#[tokio::test]
+async fn list_deliveries_for_execution_returns_rows_in_callback_index_order() {
+    let mut f = Fixture::new();
+    let (exec, _) = f
+        .run(
+            "cb_order",
+            json!({}),
+            Some(targets(&[
+                ("hook", "AnyTerminal"),
+                ("other", "AnyTerminal"),
+            ])),
+        )
+        .await;
+    let rows = f.rt.completion_deliveries(exec).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].target_url, url("hook"));
+    assert_eq!(rows[1].target_url, url("other"));
+    assert_eq!(rows[0].callback_index, 0);
+    assert_eq!(rows[1].callback_index, 1);
+    assert_eq!(rows[0].state, "PENDING");
+    assert_eq!(rows[0].next_attempt_at.as_millisecond(), T0);
+    assert_eq!(rows[0].created_at.as_millisecond(), T0);
+    assert_eq!(rows[0].delivered_at, None);
+    let reader = autumn_harvest_sqlite::SqliteReader::open(&f.path).unwrap();
+    assert_eq!(
+        reader.completion_deliveries(exec).unwrap(),
+        rows,
+        "the reader reads the same rows"
+    );
+    assert!(
+        f.rt.completion_deliveries(ExecutionId::new())
+            .unwrap()
+            .is_empty(),
+        "an unknown run has no rows"
+    );
+    f.assert_replays(exec).await;
+}
+
+/// Mirrors `redrive_delivery_resets_a_failed_row_and_clears_its_dlq_entry`.
+#[tokio::test]
+async fn redrive_delivery_resets_a_failed_row_and_clears_its_dlq_entry() {
+    let deliverer = Scripted::new(vec![DeliveryAttempt::success(503)]);
+    let mut f = Fixture::sending(deliverer.clone(), exact(1, Duration::from_millis(1)));
+    let (exec, delivery, _) = f.exhausted().await;
+    let rows = f.rt.completion_deliveries(exec).unwrap();
+    assert_eq!(rows[0].attempt, 1);
+    assert_eq!(rows[0].max_attempts, 1);
+    assert_eq!(rows[0].last_status, Some(503));
+    assert_eq!(f.dead_letters_of(delivery), 1);
+
+    f.advance(5_000);
+    let outcome = f.rt.redrive_completion_delivery(exec, delivery).unwrap();
+    assert_eq!(outcome, DeliveryRedriveOutcome::Redriven);
+
+    let rows = f.rt.completion_deliveries(exec).unwrap();
+    assert_eq!(rows[0].state, "PENDING");
+    assert_eq!(rows[0].attempt, 1, "a redrive never resets the attempt");
+    assert_eq!(rows[0].max_attempts, 2, "the cap grows by its own value");
+    assert_eq!(rows[0].last_status, None);
+    assert_eq!(rows[0].last_error, None);
+    assert_eq!(rows[0].next_attempt_at.as_millisecond(), f.now());
+    assert_eq!(f.dead_letters_of(delivery), 0, "the redrive clears the DLQ");
+
+    assert_eq!(f.fire().await, 1, "the pump takes the row again");
+    assert_eq!(deliverer.call_count(), 2);
+    f.assert_replays(exec).await;
+}
+
+/// Mirrors `redrive_delivery_is_a_no_op_on_an_unknown_id`.
+#[tokio::test]
+async fn redrive_delivery_is_a_no_op_on_an_unknown_id() {
+    let mut f = Fixture::new();
+    let outcome =
+        f.rt.redrive_completion_delivery(ExecutionId::new(), uuid::Uuid::new_v4())
+            .unwrap();
+    assert_eq!(outcome, DeliveryRedriveOutcome::NotFound);
+}
+
+/// Mirrors `redrive_delivery_is_a_no_op_when_delivery_belongs_to_a_different_execution`.
+#[tokio::test]
+async fn redrive_delivery_is_a_no_op_when_delivery_belongs_to_a_different_execution() {
+    let deliverer = Scripted::new(vec![DeliveryAttempt::success(500)]);
+    let mut f = Fixture::sending(deliverer, exact(1, Duration::from_millis(1)));
+    let (exec, delivery, _) = f.exhausted().await;
+    let outcome =
+        f.rt.redrive_completion_delivery(ExecutionId::new(), delivery)
+            .unwrap();
+    assert_eq!(outcome, DeliveryRedriveOutcome::NotFound);
+    assert_eq!(f.row(exec).0, "FAILED", "the row stays as it is");
+    assert_eq!(f.dead_letters_of(delivery), 1);
+}
+
+/// Mirrors `redrive_delivery_rejects_a_non_failed_delivery`.
+#[tokio::test]
+async fn redrive_delivery_rejects_a_non_failed_delivery() {
+    let mut f = Fixture::new();
+    let exec = f.complete(json!({}), "hook").await;
+    let delivery: uuid::Uuid = f.delivery_id(exec).parse().unwrap();
+    let outcome = f.rt.redrive_completion_delivery(exec, delivery).unwrap();
+    assert_eq!(
+        outcome,
+        DeliveryRedriveOutcome::NotFailed {
+            current_state: "PENDING".to_string()
+        }
+    );
+    assert_eq!(f.row(exec).0, "PENDING");
+}
+
+/// Mirrors `replay_dead_letter_delegates_a_callback_row_to_completion_delivery_redrive`.
+#[tokio::test]
+async fn replay_dead_letter_delegates_a_callback_row_to_completion_delivery_redrive() {
+    let deliverer = Scripted::new(vec![DeliveryAttempt::success(503)]);
+    let mut f = Fixture::sending(deliverer, exact(1, Duration::from_millis(1)));
+    let (exec, delivery, dead_letter) = f.exhausted().await;
+
+    let replayed =
+        f.rt.replay_dead_letter(dead_letter)
+            .expect("the replay delegates to the delivery redrive");
+    assert_eq!(replayed, delivery, "the replay returns the delivery id");
+    assert_eq!(f.row(exec).0, "PENDING", "the delivery is redriven");
+    assert_eq!(f.dead_letters_of(delivery), 0, "the redrive clears the DLQ");
+
+    let again = f.rt.replay_dead_letter(dead_letter).unwrap_err();
+    assert!(
+        matches!(again, SqliteError::DeadLetterNotFound(id) if id == dead_letter),
+        "{again:?}"
+    );
+    f.assert_replays(exec).await;
+}
+
+/// A replay of a dead letter whose delivery is not `FAILED` is refused
+/// with the Postgres text, and the row stays.
+#[tokio::test]
+async fn replay_dead_letter_refuses_a_callback_row_whose_delivery_is_not_failed() {
+    let deliverer = Scripted::new(vec![DeliveryAttempt::success(503)]);
+    let mut f = Fixture::sending(deliverer, exact(1, Duration::from_millis(1)));
+    let (exec, delivery, dead_letter) = f.exhausted().await;
+    f.raw()
+        .execute(
+            "UPDATE harvest_completion_deliveries SET state = 'DELIVERED' WHERE id = ?1",
+            [delivery.to_string()],
+        )
+        .unwrap();
+    let refused = f.rt.replay_dead_letter(dead_letter).unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        format!(
+            "cannot replay dead-letter {dead_letter}: completion delivery {delivery} \
+             is DELIVERED, not FAILED"
+        )
+    );
+    assert_eq!(f.dead_letters_of(delivery), 1, "the row stays");
+    assert_eq!(f.row(exec).0, "DELIVERED");
+}
+
+/// Mirrors `redrive_dead_letter_delegates_a_callback_row_to_completion_delivery_redrive`.
+#[tokio::test]
+async fn redrive_dead_letter_delegates_a_callback_row_to_completion_delivery_redrive() {
+    let deliverer = Scripted::new(vec![DeliveryAttempt::success(503)]);
+    let mut f = Fixture::sending(deliverer, exact(1, Duration::from_millis(1)));
+    let (exec, delivery, dead_letter) = f.exhausted().await;
+
+    let outcome =
+        f.rt.redrive_dead_letter(dead_letter, None)
+            .expect("the redrive delegates instead of erroring");
+    assert_eq!(outcome, RedriveOutcome::Redriven(delivery));
+    assert_eq!(f.row(exec).0, "PENDING", "the delivery is redriven");
+    assert_eq!(
+        f.rt.describe(exec).unwrap().summary.state.value(),
+        Some(&"COMPLETED".to_string()),
+        "a callback redrive never reopens the run"
+    );
+
+    let again = f.rt.redrive_dead_letter(dead_letter, None).unwrap();
+    assert_eq!(
+        again,
+        RedriveOutcome::Skipped,
+        "a second redrive is a no-op"
+    );
+    f.assert_replays(exec).await;
+}
+
+/// Mirrors `bulk_replay_spreads_callback_dead_letters`.
+#[tokio::test]
+async fn bulk_replay_spreads_callback_dead_letters() {
+    let deliverer = Scripted::new(vec![DeliveryAttempt::success(400)]);
+    let mut f = Fixture::sending(deliverer, exact(5, Duration::from_millis(1)));
+    let mut execs = Vec::new();
+    for n in 0..3 {
+        execs.push(f.complete(json!({ "n": n }), "hook").await);
+    }
+    f.fire().await;
+    for exec in &execs {
+        assert_eq!(f.dead_letters(*exec).len(), 1);
+    }
+
+    let before = f.now();
+    let selection = DeadLetterSelection::from(BulkDlqFilter {
+        queue_name: Some("completion-callback".to_string()),
+        limit: Some(10),
+        spread_secs: Some(60),
+        ..BulkDlqFilter::default()
+    });
+    let result = f.rt.bulk_replay_dead_letters(&selection).unwrap();
+    assert_eq!(result.acted_on, 3, "{:?}", result.failures);
+
+    // Three rows get the slots [0, 20), [20, 40) and [40, 60) seconds.
+    let mut latest = before;
+    for exec in &execs {
+        let (state, _, next, ..) = f.row(*exec);
+        assert_eq!(state, "PENDING");
+        assert!((before..before + 60_000).contains(&next), "{next}");
+        latest = latest.max(next);
+    }
+    assert!(
+        latest >= before + 30_000,
+        "the last delivery must wait in the last slot, got {latest} after {before}"
+    );
+    for exec in &execs {
+        f.assert_replays(*exec).await;
+    }
 }

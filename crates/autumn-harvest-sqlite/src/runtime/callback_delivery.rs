@@ -20,12 +20,13 @@
 use std::sync::Arc;
 
 use autumn_harvest::completion_callback::{
-    CallbackRuntimeConfig, DeliveryAttempt, OutcomeAction, classify_outcome, delivery_headers,
-    delivery_stream_seed, validate_target_url,
+    CallbackRuntimeConfig, DeliveryAttempt, DeliveryRedriveOutcome, DeliveryView, OutcomeAction,
+    classify_outcome, delivery_headers, delivery_stream_seed, validate_target_url,
 };
 use autumn_harvest::payload_codec::PayloadCodecs;
 use autumn_harvest::policy::RetryPolicy;
 use autumn_harvest::time::Timestamp;
+use autumn_harvest::types::ExecutionId;
 
 use super::SqliteRuntime;
 use crate::completion_callback::{self as stored, BackoffRow, ClaimedDelivery};
@@ -307,6 +308,39 @@ impl SqliteRuntime {
             return Ok(None);
         }
         stored::next_due_at(&self.conn)
+    }
+
+    /// The delivery rows of `exec`, in `callback_index` order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub fn completion_deliveries(&self, _exec: ExecutionId) -> SqliteResult<Vec<DeliveryView>> {
+        Err(crate::error::SqliteError::corrupt("not built"))
+    }
+
+    /// Redrive the `FAILED` delivery `delivery_id` of `exec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub fn redrive_completion_delivery(
+        &mut self,
+        _exec: ExecutionId,
+        _delivery_id: uuid::Uuid,
+    ) -> SqliteResult<DeliveryRedriveOutcome> {
+        Err(crate::error::SqliteError::corrupt("not built"))
+    }
+}
+
+impl crate::visibility::SqliteReader {
+    /// The delivery rows of `exec`, in `callback_index` order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub fn completion_deliveries(&self, _exec: ExecutionId) -> SqliteResult<Vec<DeliveryView>> {
+        Err(crate::error::SqliteError::corrupt("not built"))
     }
 }
 

@@ -206,3 +206,25 @@ async fn the_completion_trigger_routes_answer_the_probe() {
         created.status
     );
 }
+
+/// The probe of each completion-delivery route reaches its handler. The
+/// list of an unknown run is an empty `200`, and the redrive of an unknown
+/// delivery is a `404`, as on Postgres.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_completion_delivery_routes_answer_the_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = super::app(dir.path(), "dev");
+    let listed = probe(&client, "GET", "/workflows/{id}/completion-deliveries")
+        .await
+        .expect("the list ends");
+    assert_eq!(listed.status.as_u16(), 200);
+    assert_eq!(&listed.body[..], b"[]");
+    let redriven = probe(
+        &client,
+        "POST",
+        "/workflows/{id}/completion-deliveries/{delivery_id}/redrive",
+    )
+    .await
+    .expect("the redrive ends");
+    assert_eq!(redriven.status.as_u16(), 404);
+}

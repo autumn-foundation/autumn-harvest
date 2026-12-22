@@ -2117,3 +2117,113 @@ pub fn unparseable_stored_callbacks_shape(reply: &Reply) {
         "{reply:?}"
     );
 }
+
+// ── GET /workflows/{id}/completion-deliveries and the redrive ────────────────
+
+/// One completion delivery, as the list holds it.
+///
+/// `last_status`, `last_error` and `delivered_at` are absent, not `null`,
+/// when the row has none. Returns the delivery id.
+pub fn completion_delivery_shape(body: &Value) -> String {
+    let required = [
+        "delivery_id",
+        "callback_index",
+        "target_url",
+        "terminal_state",
+        "state",
+        "attempt",
+        "max_attempts",
+        "next_attempt_at",
+        "created_at",
+    ];
+    let optional = ["last_status", "last_error", "delivered_at"];
+    has_fields(body, &required);
+    for key in keys(body) {
+        assert!(
+            required.contains(&key) || optional.contains(&key),
+            "an unknown field {key}: {body}"
+        );
+    }
+    for field in optional {
+        assert!(
+            body.get(field).is_none_or(|value| !value.is_null()),
+            "{field} is absent, not null: {body}"
+        );
+    }
+    let id = body["delivery_id"].as_str().unwrap_or_default();
+    assert!(uuid::Uuid::parse_str(id).is_ok(), "a UUID id: {body}");
+    for field in ["callback_index", "attempt", "max_attempts"] {
+        assert!(body[field].is_i64(), "{field} is an integer: {body}");
+    }
+    for field in ["target_url", "terminal_state"] {
+        assert!(body[field].is_string(), "{field} is a string: {body}");
+    }
+    let state = body["state"].as_str().unwrap_or_default();
+    assert!(
+        ["PENDING", "INFLIGHT", "DELIVERED", "FAILED"].contains(&state),
+        "a delivery state: {body}"
+    );
+    for field in ["next_attempt_at", "created_at", "delivered_at"] {
+        if let Some(time) = body.get(field) {
+            assert!(
+                time.as_str()
+                    .unwrap_or_default()
+                    .parse::<jiff::Timestamp>()
+                    .is_ok(),
+                "{field} is an RFC 3339 time: {body}"
+            );
+        }
+    }
+    if let Some(status) = body.get("last_status") {
+        assert!(status.is_i64(), "{body}");
+    }
+    if let Some(error) = body.get("last_error") {
+        assert!(error.is_string(), "{body}");
+    }
+    id.to_owned()
+}
+
+/// A redrive answer. `outcome` is `redriven` with `202`, or `not_failed`
+/// with `200` and the current state of the row.
+pub fn redrive_response_shape(reply: &Reply, exec: &str, delivery_id: &str, outcome: &str) {
+    let body = &reply.body;
+    match outcome {
+        "redriven" => {
+            assert_eq!(reply.status, 202, "{reply:?}");
+            has_exactly(body, &["ok", "execution_id", "delivery_id", "outcome"]);
+            assert_eq!(body["ok"], true, "{body}");
+        }
+        "not_failed" => {
+            assert_eq!(reply.status, 200, "{reply:?}");
+            has_exactly(
+                body,
+                &[
+                    "ok",
+                    "execution_id",
+                    "delivery_id",
+                    "outcome",
+                    "current_state",
+                ],
+            );
+            assert_eq!(body["ok"], false, "{body}");
+            assert!(body["current_state"].is_string(), "{body}");
+        }
+        other => panic!("no redrive answer has the outcome {other}"),
+    }
+    assert_eq!(body["outcome"], outcome, "{body}");
+    assert_eq!(body["execution_id"], exec, "{body}");
+    assert_eq!(body["delivery_id"], delivery_id, "{body}");
+}
+
+/// A redrive of a delivery that the run does not have: `404`, with the
+/// Postgres text.
+pub fn redrive_unknown_delivery_shape(reply: &Reply, delivery_id: &str) {
+    assert_eq!(reply.status, 404, "{reply:?}");
+    assert!(
+        reply
+            .body
+            .to_string()
+            .contains(&format!("unknown delivery_id: {delivery_id}")),
+        "{reply:?}"
+    );
+}

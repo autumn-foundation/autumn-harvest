@@ -375,6 +375,7 @@ linux        autumn-harvest-plugin  build_routing_ui_integration     -          
 linux        autumn-harvest-plugin  by_id_integration                -                          -
 linux        autumn-harvest-plugin  canary_integration               -                          -
 linux        autumn-harvest-plugin  codec_rotation_admin_integration  -                          -
+linux        autumn-harvest-plugin  completion_deliveries_integration  -                          -
 linux        autumn-harvest-plugin  completion_triggers_integration  -                          -
 linux        autumn-harvest-plugin  concurrency_admin_integration    -                          -
 linux        autumn-harvest-plugin  concurrency_override_integration -                          -
