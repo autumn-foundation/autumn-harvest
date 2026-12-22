@@ -1571,6 +1571,9 @@ offloaded result becomes the `offloaded` marker. A dry run writes no row.
 - `purge_expired_summaries` removes the rows that closed before the summary
   age, and records `harvest.retention.summary_deleted` for each type. An
   unbounded policy keeps every row.
+- The same call then deletes each completion trigger fires row older than
+  the summary age, as the Postgres summary GC does. A fire stays while its
+  source run row or its outbox row exists. A dry run deletes no fire.
 - `SqliteReader::list_summaries` lists the rows with the Postgres
   `SummaryQuery`: the filters, the order and the keyset cursor.
 - A file has one residence, so a row has no residence history. Postgres

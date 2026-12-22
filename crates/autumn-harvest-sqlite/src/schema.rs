@@ -1460,7 +1460,7 @@ CREATE TABLE IF NOT EXISTS harvest_completion_trigger_fires (
     target_workflow_name TEXT,
     PRIMARY KEY (source_exec_id, trigger_id)
 );
--- Retention reads the fires rows by age.
+-- The summary GC deletes the fires rows by age, as on Postgres.
 CREATE INDEX IF NOT EXISTS idx_harvest_completion_trigger_fires_fired_at
     ON harvest_completion_trigger_fires (fired_at_us);
 
@@ -1489,6 +1489,10 @@ CREATE TABLE IF NOT EXISTS harvest_completion_trigger_outbox (
 -- The relay reads the due rows, the oldest first.
 CREATE INDEX IF NOT EXISTS idx_harvest_completion_trigger_outbox_next_attempt
     ON harvest_completion_trigger_outbox (next_attempt_at, created_at_us);
+-- The fire GC keeps a fire with an outbox row. It probes this index, as on
+-- Postgres.
+CREATE INDEX IF NOT EXISTS idx_harvest_completion_trigger_outbox_source_trigger
+    ON harvest_completion_trigger_outbox (source_exec_id, trigger_id);
 
 -- The completion callback deliveries of this file, as on Postgres. A
 -- terminal writes one row for each matching target. The unique key keeps

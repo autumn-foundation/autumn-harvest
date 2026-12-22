@@ -3,8 +3,8 @@
 //!
 //! Each test mirrors a Postgres test of `retention_summary_tests.rs`. A fire
 //! row expires with the summary of its target, at the summary age. A fire
-//! stays while its outbox row waits for the relay, and while its source run
-//! row exists, because the row stops a second fire of that run.
+//! stays while its outbox row waits for the relay. It also stays while its
+//! source run row exists, because it stops a second fire of that run.
 
 // A `#[workflow]` must be `async`, even when its body has no `.await`.
 #![allow(clippy::unused_async)]
@@ -36,7 +36,7 @@ fn raw(path: &Path) -> rusqlite::Connection {
 }
 
 /// The summary age of the tests: one hour.
-fn hourly() -> SummaryPolicy {
+const fn hourly() -> SummaryPolicy {
     SummaryPolicy::for_duration(Duration::from_secs(3_600))
 }
 

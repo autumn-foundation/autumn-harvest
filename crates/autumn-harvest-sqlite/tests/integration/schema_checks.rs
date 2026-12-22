@@ -258,7 +258,10 @@ fn assert_completion_schema(conn: &rusqlite::Connection) {
     );
     assert_eq!(
         indexes(conn, "harvest_completion_trigger_outbox"),
-        ["idx_harvest_completion_trigger_outbox_next_attempt"]
+        [
+            "idx_harvest_completion_trigger_outbox_next_attempt",
+            "idx_harvest_completion_trigger_outbox_source_trigger"
+        ]
     );
     assert_eq!(
         indexes(conn, "harvest_completion_deliveries"),
