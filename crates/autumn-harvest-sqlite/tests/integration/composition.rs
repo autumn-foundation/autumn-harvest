@@ -1355,6 +1355,46 @@ async fn a_signal_reports_unknown_and_terminal_targets() {
     assert_replays(&rt, terminal, "signal_reports").await;
 }
 
+/// A single file is the whole deployment. So a request resolves in the
+/// caller transaction, and an unknown target fails `target_unknown` at
+/// once. No request stays in the outbox. This is the single-shard case of
+/// the Postgres `inline_delivery_allowed`.
+#[tokio::test]
+async fn a_single_file_keeps_inline_delivery_and_immediate_target_unknown() {
+    let mut rt = runtime();
+    let target = rt.start_workflow("waits_for_go", json!(0)).unwrap();
+    rt.run_until_blocked(target).await.unwrap();
+    let live = rt.start_workflow("signal_reports", json!(target)).unwrap();
+    let unknown = rt
+        .start_workflow("signal_reports", json!(ExecutionId::new()))
+        .unwrap();
+    let cancel = rt
+        .start_workflow("cancel_reports", json!(ExecutionId::new()))
+        .unwrap();
+
+    let state = rt.run_until_blocked(live).await.unwrap();
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == &json!("delivered")),
+        "{state:?}"
+    );
+    for caller in [unknown, cancel] {
+        let state = rt.run_until_blocked(caller).await.unwrap();
+        assert!(
+            matches!(state, RunState::Completed(ref v) if v == &json!("target_unknown")),
+            "{state:?}"
+        );
+    }
+    assert!(
+        rt.external_requests(100).unwrap().is_empty(),
+        "a single file leaves no pending request"
+    );
+    rt.run_until_idle().await.unwrap();
+    assert_replays(&rt, live, "signal_reports").await;
+    assert_replays(&rt, unknown, "signal_reports").await;
+    assert_replays(&rt, cancel, "cancel_reports").await;
+    assert_replays(&rt, target, "waits_for_go").await;
+}
+
 #[tokio::test]
 async fn a_signal_by_workflow_id_reaches_the_current_run() {
     let mut rt = runtime();

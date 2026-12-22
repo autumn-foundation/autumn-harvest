@@ -21,6 +21,11 @@ use crate::{lock, queue, schema};
 use super::outcome::{STATEMENT_CACHE_CAPACITY, UPDATE_TIMEOUT};
 use super::{Checkpointer, SqliteRuntime};
 
+/// How often a slot file with a pending external request wakes for its
+/// relay, in milliseconds. The Postgres outbox sweeps on each tick of its
+/// timeout scanner, which follows the poll interval of the worker.
+const OUTBOX_RECHECK_MS: i64 = 1_000;
+
 impl SqliteRuntime {
     /// Open (creating if absent) the `SQLite` database at `path`.
     ///
@@ -316,6 +321,9 @@ impl SqliteRuntime {
         // introduced since the file was created (e.g. `harvest_tasks`'s freeze
         // columns) before any read or insert touches it. A no-op on a fresh file.
         schema::migrate(conn)?;
+        // The outbox of the pending external requests, as on Postgres. Its
+        // trigger reads `recorded_at`, so it follows the migration.
+        crate::outbox::install(conn)?;
         // Record each run that this connection seals, so the history cache
         // can drop it. The objects are `TEMP`, so the file never holds them.
         conn.execute_batch(super::sealed_runs::INSTALL)?;
@@ -493,7 +501,9 @@ impl SqliteRuntime {
             pause_ceiling_ms: self.pause_ceiling_ms(),
             cost_held: self.cost_held_now(),
         };
-        self.with_cost_hold_wake(crate::wake::next_wake_after(&self.conn, &wake)?, &wake)
+        let deadline =
+            self.with_cost_hold_wake(crate::wake::next_wake_after(&self.conn, &wake)?, &wake)?;
+        self.with_outbox_wake(deadline, &wake)
     }
 
     /// As [`next_wake_since`](Self::next_wake_since), but only the deadlines
@@ -516,7 +526,32 @@ impl SqliteRuntime {
             pause_ceiling_ms: self.pause_ceiling_ms(),
             cost_held: self.cost_held_now(),
         };
-        self.with_cost_hold_wake(crate::wake::next_wake_after(&self.conn, &wake)?, &wake)
+        let deadline =
+            self.with_cost_hold_wake(crate::wake::next_wake_after(&self.conn, &wake)?, &wake)?;
+        self.with_outbox_wake(deadline, &wake)
+    }
+
+    /// `deadline`, or the recheck of a pending external request when that
+    /// comes first.
+    ///
+    /// In slot mode, a request to a run in another file waits in the outbox
+    /// for the relay of the plugin. The relay runs after each drive. So a
+    /// pending request of a running caller is due at the recheck time, as
+    /// each sweep of the Postgres outbox is. A single file never relays, so
+    /// its pending await adds no deadline.
+    fn with_outbox_wake(
+        &self,
+        deadline: Option<i64>,
+        wake: &crate::wake::Wake<'_>,
+    ) -> SqliteResult<Option<i64>> {
+        if self.fleet_occupancy.is_none() || crate::outbox::pending(&self.conn, 1)?.is_empty() {
+            return Ok(deadline);
+        }
+        let recheck = wake.now.saturating_add(OUTBOX_RECHECK_MS);
+        if recheck <= wake.after {
+            return Ok(deadline);
+        }
+        Ok(Some(deadline.map_or(recheck, |at| at.min(recheck))))
     }
 
     /// The activity types that the cost hold holds now. The last claim

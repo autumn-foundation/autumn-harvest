@@ -106,49 +106,69 @@ fn slot_key(fleet: &HarvestFleet, shard: i32) -> Option<FleetDbKey> {
     super::slots::key_of(slots, ShardId::new(shard))
 }
 
-/// The open of one fan-out file, and the slot key to close after its
-/// read. The key is set only when this open opened the file.
-type Opened = (
-    Result<Option<HarvestSqlite>, HarvestSqliteError>,
-    Option<FleetDbKey>,
-);
+/// What the open of one fan-out file gives.
+enum Open {
+    /// The file, and its slot key when this open opened it.
+    File(
+        Result<Option<HarvestSqlite>, HarvestSqliteError>,
+        Option<FleetDbKey>,
+    ),
+    /// The background open of the slot file `key` found no room under
+    /// `max_open`.
+    NoRoom(FleetDbKey),
+}
 
 /// Open the file of `shard`. `create` opens a slot with a request open,
 /// which creates a missing file. Otherwise a missing slot file is `None`.
-async fn open(state: &ApiState, shard: i32, create: bool) -> Option<Opened> {
+async fn open(state: &ApiState, shard: i32, create: bool) -> Option<Open> {
     if let Some(handle) = super::api::request_file() {
-        return (shard_of(state, &handle) == shard).then_some((Ok(Some(handle)), None));
+        return (shard_of(state, &handle) == shard).then_some(Open::File(Ok(Some(handle)), None));
     }
     let Some(fleet) = slot_fleet(state) else {
-        return (shard == FILE_SHARD).then(|| (control(state), None));
+        return (shard == FILE_SHARD).then(|| Open::File(control(state), None));
     };
     if shard == CONTROL_SHARD {
-        return Some((control(state), None));
+        return Some(Open::File(control(state), None));
     }
     let key = slot_key(fleet, shard)?;
     if create {
-        return Some((fleet.open(&key).await.map(Some), None));
+        return Some(Open::File(fleet.open(&key).await.map(Some), None));
     }
     Some(match fleet.open_existing_tracked(&key).await {
-        Ok((handle, opened)) => (Ok(Some(handle)), opened.then_some(key)),
-        Err(HarvestSqliteError::Fleet(FleetError::NotFound { .. })) => (Ok(None), None),
-        Err(error) => (Err(error), None),
+        Ok(Some((handle, opened))) => Open::File(Ok(Some(handle)), opened.then_some(key)),
+        Ok(None) => Open::NoRoom(key),
+        Err(HarvestSqliteError::Fleet(FleetError::NotFound { .. })) => Open::File(Ok(None), None),
+        Err(error) => Open::File(Err(error), None),
     })
 }
 
-/// Close the slot file `opened` that a fan-out opened, and wait for the
-/// close. A request that uses the file meanwhile keeps it open.
-async fn close(state: &ApiState, opened: Option<FleetDbKey>) {
-    if let (Some(key), Some(fleet)) = (opened, slot_fleet(state)) {
-        fleet.close_background(&key).await;
-    }
-}
+/// The tries of one background open that finds no room. Another open can
+/// take the room that a close freed. A bound keeps a busy fleet from
+/// holding the request.
+const ROOM_TRIES: usize = 4;
 
-/// As [`close`], but it does not wait. A drop calls it.
-fn release(state: &ApiState, opened: Option<FleetDbKey>) {
-    if let (Some(key), Some(fleet)) = (opened, slot_fleet(state)) {
-        fleet.release_background(&key);
+/// Close one slot file so that a background open has room, and wait for
+/// the close. Returns whether a close began.
+///
+/// It tries the files in `own` first, oldest first. These are the files
+/// that the caller opened. `forget` drops the handle of a file of `own`
+/// before its close. Then it tries each file that only a background open
+/// used. A file that a request used stays open.
+async fn make_room(
+    state: &ApiState,
+    own: &mut VecDeque<(i32, FleetDbKey)>,
+    mut forget: impl FnMut(i32),
+) -> bool {
+    let Some(fleet) = slot_fleet(state) else {
+        return false;
+    };
+    while let Some((shard, key)) = own.pop_front() {
+        forget(shard);
+        if fleet.close_background(&key).await {
+            return true;
+        }
     }
+    fleet.close_any_background().await
 }
 
 /// The control file, as a fan-out sees it.
@@ -163,37 +183,50 @@ fn control(state: &ApiState) -> Result<Option<HarvestSqlite>, HarvestSqliteError
 
 /// The files of a fan-out, one at a time, in ascending shard order.
 ///
-/// Each step opens the next file only. It first closes the file that the
-/// last step opened, so drop each [`ShardFile`] before the next step. A
-/// fan-out then never holds more than one file of its own. So a deployment
-/// with more slot files than `max_open` reads in full. A file that was
-/// open before the fan-out stays open.
+/// Each step opens the next file only, so drop each [`ShardFile`] before
+/// the next step. The files that the fan-out opened stay open after it,
+/// as the file of a request does, until the idle close. A read that comes
+/// soon after then opens no file again.
+///
+/// A background open never goes past `max_open`. When it finds no room,
+/// the fan-out closes the oldest file that it opened, and tries again. So
+/// a deployment with more slot files than `max_open` reads in full, and a
+/// fan-out closes no file while the fleet has room.
 pub(super) struct FanOut<'a> {
     state: &'a ApiState,
     shards: std::vec::IntoIter<i32>,
     create: bool,
-    /// The slot file that the last step opened, to close at the next step.
-    opened: Option<FleetDbKey>,
+    /// The slot files that this fan-out opened, oldest first.
+    own: VecDeque<(i32, FleetDbKey)>,
 }
 
 impl FanOut<'_> {
     /// The next file, or `None` after the last one.
     pub(super) async fn next(&mut self) -> Option<ShardFile> {
-        close(self.state, self.opened.take()).await;
         for shard_id in self.shards.by_ref() {
-            if let Some((file, opened)) = open(self.state, shard_id, self.create).await {
-                self.opened = opened;
-                return Some(ShardFile { shard_id, file });
+            let mut tries = 0;
+            loop {
+                match open(self.state, shard_id, self.create).await {
+                    None => break,
+                    Some(Open::File(file, opened)) => {
+                        if let Some(key) = opened {
+                            self.own.push_back((shard_id, key));
+                        }
+                        return Some(ShardFile { shard_id, file });
+                    }
+                    Some(Open::NoRoom(key)) => {
+                        tries += 1;
+                        if tries >= ROOM_TRIES
+                            || !make_room(self.state, &mut self.own, |_| {}).await
+                        {
+                            let file = Err(super::fleet::no_room(&key));
+                            return Some(ShardFile { shard_id, file });
+                        }
+                    }
+                }
             }
         }
         None
-    }
-}
-
-impl Drop for FanOut<'_> {
-    /// A fan-out that stops early still closes the file that it opened.
-    fn drop(&mut self) {
-        release(self.state, self.opened.take());
     }
 }
 
@@ -204,7 +237,7 @@ pub(super) fn files(state: &ApiState, create: bool) -> FanOut<'_> {
         state,
         shards: expected(state).into_iter(),
         create,
-        opened: None,
+        own: VecDeque::new(),
     }
 }
 
@@ -230,69 +263,87 @@ pub(super) fn write_targets(
     Ok(targets)
 }
 
-/// The one open file of a reader that visits the shards in any order.
-///
-/// It keeps the last file open. A read of another shard closes that file
-/// first, so the reader never holds more than one file of its own.
-pub(super) struct OneFile<'a> {
-    state: &'a ApiState,
-    held: tokio::sync::Mutex<Option<(i32, HarvestSqlite, Option<FleetDbKey>)>>,
+/// The open files of a reader that visits the shards in any order.
+#[derive(Default)]
+struct Held {
+    /// The handle of each open file, by its shard.
+    files: BTreeMap<i32, HarvestSqlite>,
+    /// The slot files that the reader opened, oldest first.
+    own: VecDeque<(i32, FleetDbKey)>,
 }
 
-impl<'a> OneFile<'a> {
+/// The open files of a reader that visits the shards in any order, such
+/// as a history export.
+///
+/// It holds each file that it opened until its end. So a load reads the
+/// file that its candidate read opened, and never opens it again. Only an
+/// open that finds no room under `max_open` closes the oldest file that
+/// the reader opened. The files stay open after the reader, as for
+/// [`FanOut`].
+pub(super) struct HeldFiles<'a> {
+    state: &'a ApiState,
+    held: tokio::sync::Mutex<Held>,
+}
+
+impl<'a> HeldFiles<'a> {
     /// A reader of the files of the request, with no file open.
     pub(super) fn new(state: &'a ApiState) -> Self {
         Self {
             state,
-            held: tokio::sync::Mutex::new(None),
+            held: tokio::sync::Mutex::new(Held::default()),
         }
     }
 
-    /// The file of `shard`. `None` is a slot with no file. Drop the handle
-    /// before the next call, so the reader can close the file.
+    /// The file of `shard`. `None` is a slot with no file.
     ///
     /// # Errors
     ///
     /// Returns the text of a failed open, or of a shard that no file of
     /// the request serves.
     pub(super) async fn get(&self, shard: i32) -> Result<Option<HarvestSqlite>, String> {
+        // The lock spans the open, so two loads of one shard open it once.
         let mut held = self.held.lock().await;
-        if let Some((_, handle, _)) = held.as_ref().filter(|(open, ..)| *open == shard) {
-            return Ok(Some(handle.clone()));
-        }
-        if let Some((_, handle, opened)) = held.take() {
-            drop(handle);
-            close(self.state, opened).await;
-        }
-        let file = open(self.state, shard, false).await;
-        if let Some((Ok(Some(handle)), opened)) = &file {
-            *held = Some((shard, handle.clone(), opened.clone()));
-        }
+        let file = held_open(self.state, &mut held, shard).await;
         drop(held);
-        match file {
-            Some((Ok(file), _)) => Ok(file),
-            Some((Err(error), _)) => Err(error.to_string()),
-            None => Err(format!("shard {shard} holds no Harvest file here")),
-        }
-    }
-
-    /// Close the file that the reader holds, and wait for the close.
-    pub(super) async fn close(self) {
-        let held = self.held.lock().await.take();
-        if let Some((_, handle, opened)) = held {
-            drop(handle);
-            close(self.state, opened).await;
-        }
+        file
     }
 }
 
-impl Drop for OneFile<'_> {
-    /// A reader that ends with no call to [`OneFile::close`] still closes
-    /// the file that it opened.
-    fn drop(&mut self) {
-        if let Some((_, handle, opened)) = self.held.get_mut().take() {
-            drop(handle);
-            release(self.state, opened);
+/// The file of `shard` for [`HeldFiles::get`], from `held` or from a new
+/// open that `held` then keeps.
+async fn held_open(
+    state: &ApiState,
+    held: &mut Held,
+    shard: i32,
+) -> Result<Option<HarvestSqlite>, String> {
+    if let Some(handle) = held.files.get(&shard) {
+        return Ok(Some(handle.clone()));
+    }
+    let mut tries = 0;
+    loop {
+        match open(state, shard, false).await {
+            None => return Err(format!("shard {shard} holds no Harvest file here")),
+            Some(Open::File(Ok(Some(handle)), opened)) => {
+                held.files.insert(shard, handle.clone());
+                if let Some(key) = opened {
+                    held.own.push_back((shard, key));
+                }
+                return Ok(Some(handle));
+            }
+            Some(Open::File(Ok(None), _)) => return Ok(None),
+            Some(Open::File(Err(error), _)) => return Err(error.to_string()),
+            Some(Open::NoRoom(key)) => {
+                tries += 1;
+                let Held { files, own } = held;
+                if tries >= ROOM_TRIES
+                    || !make_room(state, own, |shard| {
+                        files.remove(&shard);
+                    })
+                    .await
+                {
+                    return Err(super::fleet::no_room(&key).to_string());
+                }
+            }
         }
     }
 }

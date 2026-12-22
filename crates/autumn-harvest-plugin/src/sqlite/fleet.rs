@@ -560,54 +560,61 @@ impl HarvestFleet {
         key: &FleetDbKey,
     ) -> Result<HarvestSqlite, HarvestSqliteError> {
         self.open_existing_tracked(key)
-            .await
+            .await?
             .map(|(handle, _)| handle)
+            .ok_or_else(|| no_room(key))
     }
 
     /// As [`open_existing`](Self::open_existing), and whether this call
-    /// opened the database.
+    /// opened the database. `None` is no room under `max_open`.
     ///
-    /// A caller that opened it gives the key to
-    /// [`close_background`](Self::close_background) after it drops the
-    /// handle. A fan-out does so, so it never holds more than one file of
-    /// its own. A failed start closes a database that this call opened.
+    /// A fan-out keeps the keys that it opened. It closes one of them with
+    /// [`close_background`](Self::close_background) only when a later open
+    /// has no room. A failed start closes a database that this call opened.
     ///
     /// # Errors
     ///
-    /// As [`open_existing`](Self::open_existing).
+    /// As [`open_existing`](Self::open_existing), but no room is `None`.
     pub(crate) async fn open_existing_tracked(
         &self,
         key: &FleetDbKey,
-    ) -> Result<(HarvestSqlite, bool), HarvestSqliteError> {
+    ) -> Result<Option<(HarvestSqlite, bool)>, HarvestSqliteError> {
         let Some(background) = self.shared.fleet.open_background(key).await? else {
-            return Err(HarvestSqliteError::Tenant(format!(
-                "the fleet has no room to open {key} now (max_open)"
-            )));
+            return Ok(None);
         };
         let opened = background.opened;
         let handle = self.handle_for(background.db).await;
         if opened && handle.is_err() {
-            self.release_background(key);
+            let _ = self.shared.fleet.close_if_unused(key);
         }
-        handle.map(|handle| (handle, opened))
+        handle.map(|handle| Some((handle, opened)))
     }
 
     /// Close the database `key` that a background open of this process
     /// opened, when no lease holds it now. Use or a lease keeps it open.
+    /// Returns whether the close began.
     ///
     /// The close waits for the drain. A closing database counts against a
     /// hard `max_open`, so the next background open then has room.
-    pub(crate) async fn close_background(&self, key: &FleetDbKey) {
-        if self.shared.fleet.close_if_unused(key) {
+    pub(crate) async fn close_background(&self, key: &FleetDbKey) -> bool {
+        let begun = self.shared.fleet.close_if_unused(key);
+        if begun {
             // The drain began above. This close waits for its end.
             self.shared.fleet.close(key).await;
         }
+        begun
     }
 
-    /// As [`close_background`](Self::close_background), but it does not
-    /// wait for the drain. A drop calls it.
-    pub(crate) fn release_background(&self, key: &FleetDbKey) {
-        let _ = self.shared.fleet.close_if_unused(key);
+    /// Close one open database that only background opens used and that
+    /// nothing holds now, and wait for the close. Returns whether a close
+    /// began. A file that a request used stays open.
+    pub(crate) async fn close_any_background(&self) -> bool {
+        for key in self.shared.fleet.open_keys() {
+            if self.close_background(&key).await {
+                return true;
+            }
+        }
+        false
     }
 
     /// Whether `key` has a driver that runs or starts now.
@@ -818,6 +825,7 @@ impl Shared {
         );
         let reader = super::open_reader(&path, &registry);
         let callbacks = registry.completion_callbacks.is_some();
+        let relay = registry.relay.clone();
         drop(registry);
         let reader = reader.map_err(HarvestSqliteError::Tenant)?;
         if let Some(replicas) = &self.replicas {
@@ -853,6 +861,7 @@ impl Shared {
             stop.clone(),
             on_exit,
             wake,
+            relay,
         );
         // The fleet stops the driver before it closes the database.
         db.register_worker(stop.clone(), task);
@@ -1076,6 +1085,13 @@ pub fn scoped<F: std::future::Future>(
     future: F,
 ) -> impl std::future::Future<Output = F::Output> {
     CURRENT.scope(key, future)
+}
+
+/// The error of a background open of `key` with no room under `max_open`.
+pub fn no_room(key: &FleetDbKey) -> HarvestSqliteError {
+    HarvestSqliteError::Tenant(format!(
+        "the fleet has no room to open {key} now (max_open)"
+    ))
 }
 
 #[cfg(test)]

@@ -68,6 +68,7 @@ mod payload_scope;
 mod queue_metrics;
 mod rate_limits;
 mod reads;
+mod relay;
 mod replica;
 mod reset;
 mod run_tenants;
@@ -1014,6 +1015,21 @@ pub(crate) fn slots_refusal(per_tenant: bool, slots: Option<u32>) -> Option<Stri
     })
 }
 
+/// The path of the control file of a boot, as [`resolve_path`] picks it.
+/// A boot with no path answers `503`.
+fn start_path(
+    state: &AppState,
+    configured: Option<&str>,
+    code: Option<&Path>,
+) -> autumn_web::AutumnResult<PathBuf> {
+    resolve_path(
+        configured,
+        code,
+        state.config().database.effective_primary_url(),
+    )
+    .map_err(AutumnError::service_unavailable_msg)
+}
+
 /// Where the Harvest file goes (issue #2467).
 ///
 /// `harvest.sqlite.path` wins, then the path the app set in code with
@@ -1206,12 +1222,7 @@ async fn start(
     parts.worker_config.cost_hold = parts
         .cost_deferral
         .resolve(parts.worker_config.cost_hold.take(), state);
-    let path = resolve_path(
-        sqlite_config.path.as_deref(),
-        code_path.as_deref(),
-        state.config().database.effective_primary_url(),
-    )
-    .map_err(AutumnError::service_unavailable_msg)?;
+    let path = start_path(state, sqlite_config.path.as_deref(), code_path.as_deref())?;
     let choice = FileChoice {
         per_tenant,
         replica_set: tenant_replica.is_some(),
@@ -1250,13 +1261,15 @@ async fn start(
         codec_rotation_batch_size: parts.worker_config.codec_rotation_batch_size,
         completion_triggers: parts.completion_triggers,
         completion_callbacks: parts.completion_callbacks,
+        relay: relay::Relay::of_slots(&files, handles, &parts.worker_config),
     });
     let catalog = Arc::new(handle::Catalog::of(&registry));
     let spread = ControlSpread::of(&files);
     let (runtime, stores) =
         open_control(path.clone(), Arc::clone(&registry), audit, spread).await?;
     let retention = Arc::new(Retention::new(&registry.retention).with_archiver(&registry));
-    let driver = Driver::start(runtime, tick, Arc::clone(&retention));
+    let relay = registry.relay.clone();
+    let driver = Driver::start(runtime, tick, Arc::clone(&retention), relay);
     let reader = match open_reader(&path, &registry) {
         Ok(reader) => reader,
         Err(error) => {

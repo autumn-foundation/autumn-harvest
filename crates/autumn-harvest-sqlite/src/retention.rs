@@ -34,8 +34,11 @@ pub const PURGE_BATCH: u32 = 256;
 
 /// The tables that hold rows of a run. Each has an index that leads with
 /// `exec_id`. The execution row goes last.
-const RUN_TABLES: [&str; 14] = [
+const RUN_TABLES: [&str; 15] = [
     "harvest_events",
+    // The pending external requests of a run go with it, as the Postgres
+    // foreign key removes them.
+    "harvest_external_outbox_pending",
     // The projection row of a key goes with its run, as the Postgres
     // foreign key removes it (issue #2259).
     "harvest_entity_state",
@@ -765,6 +768,7 @@ mod tests {
         conn.execute_batch(schema::SCHEMA).unwrap();
         schema::migrate(&conn).unwrap();
         conn.execute_batch(crate::entity_state::PROJECTION).unwrap();
+        crate::outbox::install(&conn).unwrap();
 
         let candidates = plan(
             &conn,

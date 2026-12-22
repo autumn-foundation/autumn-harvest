@@ -278,6 +278,7 @@ impl SqliteRuntime {
                         ceilings: self.run_ceilings,
                         fire: Fire::All(&effects),
                         metrics: effects.metrics,
+                        delivery: super::delivery_of(self.shard_identity.as_ref(), self.fleet_occupancy.is_some()),
                     };
                     if composition::apply_command(&tx, &registry, exec, history, cmd, at)? {
                         produced = true;

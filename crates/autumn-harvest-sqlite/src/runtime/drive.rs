@@ -304,6 +304,7 @@ impl SqliteRuntime {
                     | RunState::WaitingTimer
                     | RunState::WaitingExternal(_)
                     | RunState::WaitingWorkflow(_)
+                    | RunState::WaitingDelivery
                     | RunState::WaitingMutex(_)
                     | RunState::Paused,
                 ) => {}
@@ -363,6 +364,7 @@ impl SqliteRuntime {
                     | RunState::WaitingTimer
                     | RunState::WaitingExternal(_)
                     | RunState::WaitingWorkflow(_)
+                    | RunState::WaitingDelivery
                     | RunState::WaitingMutex(_)
                     | RunState::Paused,
                 ) => {}

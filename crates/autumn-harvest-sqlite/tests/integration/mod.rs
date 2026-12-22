@@ -31,6 +31,7 @@ mod context_headers;
 mod continue_as_new;
 mod cost_hold;
 mod cross_backend;
+mod cross_slot_outbox;
 mod dag_workflows;
 mod dead_letters;
 mod diagnose;

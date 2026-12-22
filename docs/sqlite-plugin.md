@@ -483,10 +483,12 @@ directory `app.harvest-slots`.
   background work. It never goes past `max_open` and never evicts a slot
   that a request uses.
 - **A fan-out read reads every file.** See
-  [Shard ids in slot mode](#shard-ids-in-slot-mode). It holds one slot
-  file at a time and closes a file that it opened before it opens the
-  next. So a deployment with more slot files than `max_open` reads in
-  full. A fan-out admin write does the same. A batch operation and
+  [Shard ids in slot mode](#shard-ids-in-slot-mode). It opens one slot
+  file at a time. The files that it opened stay open until the idle close.
+  When an open finds no room, the fan-out closes the oldest file that it
+  opened, or another file that only background work used. So a deployment
+  with more slot files than `max_open` reads in full. A fan-out admin
+  write does the same. A batch operation and
   a search see the runs of the control file only. The DAG run list reads
   the home slot and the control file. A runtime schedule stays on the
   control file. A route of one schedule, `{api}/admin/schedules/{id}/..`,
@@ -499,6 +501,24 @@ directory `app.harvest-slots`.
 - **A closed slot wakes.** A slot file with a due timer, retry or schedule
   slot writes a wake row on the control database, as a tenant file does.
   See [Waking a closed tenant](#waking-a-closed-tenant).
+
+### Signal, cancel and await between slot files
+
+A run can signal, cancel or await a run in another slot file, or in the
+control file. The caller records the request, and the outbox of its file
+keeps it, as a Postgres caller defers a request to a run on another shard.
+After each pass, a driver hands the pending requests of its file to the
+relay of the process. The relay delivers each one through the driver of the
+target file, then records the outcome in the caller file. A request by
+workflow id reads every file and picks the live run of the key, as the
+Postgres fan-out does.
+
+A request to a run that no file holds fails `target_unknown` after
+`unknown_target_grace_window`, five seconds by default. A slot of another
+host cannot be read here, so a request that needs it stays pending. A cancel
+by workflow id reports `ExternalCancelDelivered` only after a complete
+read of the files. [Requests between files](sqlite-backend.md#requests-between-files)
+has the rules.
 
 ### Schedules in slot mode
 

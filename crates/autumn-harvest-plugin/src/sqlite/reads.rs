@@ -1334,7 +1334,6 @@ pub(super) async fn history_exports(
     let mut outcome = autumn_harvest::payload_codec::LossyDecodeOutcome::default();
     let response =
         history_bundle::export_batch(&source, &query, decoder.as_ref(), &mut outcome).await;
-    source.files.close().await;
     super::decode::audit_decoded_request(&state, &headers, BATCH_EXPORT_ROUTE, outcome).await;
     Ok(Json(response).into_response())
 }
@@ -1367,7 +1366,6 @@ pub(super) async fn history_sample(
     let mut outcome = autumn_harvest::payload_codec::LossyDecodeOutcome::default();
     let response =
         history_bundle::export_sample(&source, &query, decoder.as_ref(), &mut outcome).await;
-    source.files.close().await;
     super::decode::audit_decoded_request(&state, &headers, SAMPLE_EXPORT_ROUTE, outcome).await;
     Ok(Json(response).into_response())
 }
@@ -1375,12 +1373,12 @@ pub(super) async fn history_sample(
 /// The candidate reads and history loads of the Harvest files, by shard.
 ///
 /// A slot with no file holds no candidate. A file that this process cannot
-/// open keeps its error, so the export names its shard as unavailable. The
-/// source holds one file open at a time, so an export never holds more
-/// slot files than one.
+/// open keeps its error, so the export names its shard as unavailable. A
+/// load reads the file that its candidate read opened. See
+/// [`HeldFiles`](super::fanout::HeldFiles).
 struct SqliteHistorySource<'a> {
     shards: Vec<i32>,
-    files: super::fanout::OneFile<'a>,
+    files: super::fanout::HeldFiles<'a>,
 }
 
 impl<'a> SqliteHistorySource<'a> {
@@ -1388,7 +1386,7 @@ impl<'a> SqliteHistorySource<'a> {
     fn of(state: &'a ApiState) -> Self {
         Self {
             shards: super::fanout::expected(state),
-            files: super::fanout::OneFile::new(state),
+            files: super::fanout::HeldFiles::new(state),
         }
     }
 

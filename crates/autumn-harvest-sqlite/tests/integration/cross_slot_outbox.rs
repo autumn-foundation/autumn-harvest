@@ -1,0 +1,447 @@
+//! The outbox of a request to a run in another slot file.
+//!
+//! In slot mode, a Postgres caller defers a request to a run on another
+//! shard to its outbox. A sweep delivers it, and `target_unknown` waits a
+//! grace window. Each test here drives two slot files of one fleet. A
+//! test plays the plugin relay with the runtime calls that the relay uses.
+//! Each history replays on the core `WorkflowReplayer`.
+
+// The `#[workflow]` macro references its input param through expansion.
+#![allow(clippy::used_underscore_binding)]
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::Duration;
+
+use autumn_harvest::prelude::*;
+use autumn_harvest::shard::ShardRouter;
+use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+use autumn_harvest::types::{ExternalTarget, ShardId};
+use autumn_harvest::{WorkflowHandlerFn, WorkflowInfo};
+use autumn_harvest_sqlite::{
+    AwaitAnswer, ExecutionOutcome, ExternalRequest, ExternalRequestKind, FleetOccupancy, RunState,
+    SignalAnswer, SlotFileOccupancy, SqliteRuntime,
+};
+use jiff::{SignedDuration, Timestamp};
+use serde_json::{Value, json};
+
+const OWN: ShardId = ShardId::new(0);
+const OTHER: ShardId = ShardId::new(8192);
+
+#[workflow]
+async fn waits_for_go(ctx: &WorkflowContext, _n: i64) -> Result<Value, String> {
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())
+}
+
+#[workflow]
+async fn signal_reports(ctx: &WorkflowContext, target: ExecutionId) -> Result<String, String> {
+    match ctx
+        .signal_external_workflow(target, "go", json!({ "from": "signaller" }))
+        .await
+    {
+        Ok(()) => Ok("delivered".to_string()),
+        Err(HarvestError::ExternalSignalFailed { reason_code, .. }) => Ok(reason_code),
+        Err(other) => Err(other.to_string()),
+    }
+}
+
+#[workflow]
+async fn cancel_reports(ctx: &WorkflowContext, target: ExecutionId) -> Result<String, String> {
+    match ctx.request_cancel_external_workflow(target).await {
+        Ok(()) => Ok("delivered".to_string()),
+        Err(HarvestError::ExternalCancelFailed { reason_code, .. }) => Ok(reason_code),
+        Err(other) => Err(other.to_string()),
+    }
+}
+
+#[workflow]
+async fn await_reports(ctx: &WorkflowContext, target: ExecutionId) -> Result<Value, String> {
+    match ctx.await_external_workflow_value(target).await {
+        Ok(v) => Ok(json!({ "ok": v })),
+        Err(HarvestError::WorkflowFailed { error_type, .. }) => Ok(json!({ "failed": error_type })),
+        Err(HarvestError::ExternalAwaitFailed { reason_code, .. }) => {
+            Ok(json!({ "await_failed": reason_code }))
+        }
+        Err(other) => Err(other.to_string()),
+    }
+}
+
+fn fixtures() -> Vec<WorkflowInfo> {
+    vec![
+        waits_for_go_info(),
+        signal_reports_info(),
+        cancel_reports_info(),
+        await_reports_info(),
+    ]
+}
+
+fn handler_of(name: &str) -> WorkflowHandlerFn {
+    fixtures()
+        .into_iter()
+        .find(|info| info.name == name)
+        .map_or_else(|| panic!("no fixture named {name}"), |info| info.handler)
+}
+
+fn router() -> ShardRouter {
+    let slots = vec![OWN, OTHER];
+    ShardRouter::new(slots.clone(), slots, OWN)
+}
+
+/// The two slot files of a fleet, each with its runtime.
+struct Fleet {
+    own: SqliteRuntime,
+    other: SqliteRuntime,
+    /// The clock offset of `own`, in seconds.
+    skew: Arc<AtomicI64>,
+    _dir: tempfile::TempDir,
+}
+
+/// A runtime on the file of `slot`, in slot mode beside the other file.
+fn slot_runtime(path: &PathBuf, slot: ShardId, files: Vec<(ShardId, PathBuf)>) -> SqliteRuntime {
+    let mut rt = SqliteRuntime::open(path).unwrap();
+    for info in fixtures() {
+        rt.register_workflow(&info);
+    }
+    rt.claim_shard(slot, &format!("slot-{:05}", slot.as_i32()))
+        .unwrap();
+    rt.set_shard_router(Some(router()));
+    let probe = SlotFileOccupancy::new(router(), files, |_| true);
+    rt.set_fleet_occupancy(Some(Arc::new(probe) as Arc<dyn FleetOccupancy>));
+    rt
+}
+
+fn fleet() -> Fleet {
+    let dir = tempfile::tempdir().unwrap();
+    let own_path = dir.path().join("own.db");
+    let other_path = dir.path().join("other.db");
+    let files = vec![(OWN, own_path.clone()), (OTHER, other_path.clone())];
+    let mut own = slot_runtime(&own_path, OWN, files.clone());
+    let other = slot_runtime(&other_path, OTHER, files);
+    let skew = Arc::new(AtomicI64::new(0));
+    let clock = Arc::clone(&skew);
+    own.set_clock(move || {
+        Timestamp::now() + SignedDuration::from_secs(clock.load(Ordering::SeqCst))
+    });
+    Fleet {
+        own,
+        other,
+        skew,
+        _dir: dir,
+    }
+}
+
+fn kinds(rt: &SqliteRuntime, exec: ExecutionId) -> Vec<&'static str> {
+    rt.load_history(exec)
+        .unwrap()
+        .iter()
+        .map(WorkflowEvent::type_name)
+        .collect()
+}
+
+fn completed(rt: &SqliteRuntime, exec: ExecutionId) -> Value {
+    match rt.outcome(exec).unwrap() {
+        ExecutionOutcome::Completed(v) => v,
+        other => panic!("expected a completed run, got {other:?}"),
+    }
+}
+
+/// The count of rows in the outbox of the file of `rt`.
+fn outbox_rows(rt: &SqliteRuntime) -> usize {
+    rt.external_requests(100).unwrap().len()
+}
+
+/// The one pending request of `caller`.
+fn request_of(rt: &SqliteRuntime, caller: ExecutionId) -> ExternalRequest {
+    let requests: Vec<ExternalRequest> = rt
+        .external_requests(100)
+        .unwrap()
+        .into_iter()
+        .filter(|request| request.caller == caller)
+        .collect();
+    assert_eq!(requests.len(), 1, "one pending request: {requests:?}");
+    requests.into_iter().next().unwrap()
+}
+
+/// Replay `history`, the stored history of `exec`, on the core.
+async fn assert_replays(history: Vec<WorkflowEvent>, exec: ExecutionId, workflow: &str) {
+    let replayer = WorkflowReplayer::new().register_fn(workflow, handler_of(workflow));
+    let snapshot = serde_json::from_value(json!({
+        "workflow_name": workflow,
+        "execution_id": exec,
+        "events": history,
+        "workflow_id": exec.to_string(),
+    }))
+    .unwrap();
+    let report = replayer.replay_from_snapshot(snapshot).await;
+    assert!(
+        matches!(report.status, ReplayStatus::ReplaySucceeded),
+        "`{workflow}` history must replay on the core:\n{report}"
+    );
+}
+
+/// Play the relay for each pending request of `fleet.own`, so each
+/// history ends and replays. `awaiting` is the caller of the await.
+fn play_the_relay(fleet: &mut Fleet, target: ExecutionId, awaiting: ExecutionId) {
+    for request in fleet.own.external_requests(100).unwrap() {
+        let outcome = match &request.kind {
+            ExternalRequestKind::Signal {
+                signal_id,
+                signal_name,
+                payload,
+                ..
+            } => {
+                let key = request.signal_dedup_key().unwrap();
+                let answer = fleet
+                    .other
+                    .deliver_external_signal(target, false, signal_name, payload, &key)
+                    .unwrap();
+                assert_eq!(answer, SignalAnswer::Delivered);
+                WorkflowEvent::ExternalSignalDelivered {
+                    signal_id: *signal_id,
+                }
+            }
+            ExternalRequestKind::Cancel { cancel_id, .. } => {
+                fleet.other.cancel_external_target(target).unwrap();
+                WorkflowEvent::ExternalCancelDelivered {
+                    cancel_id: *cancel_id,
+                }
+            }
+            _ => continue,
+        };
+        assert!(
+            fleet
+                .own
+                .resolve_external_request(&request, &outcome)
+                .unwrap()
+        );
+    }
+    let request = request_of(&fleet.own, awaiting);
+    let ExternalRequestKind::Await { await_id, .. } = request.kind else {
+        panic!("an await request: {request:?}");
+    };
+    let AwaitAnswer::Outcome(outcome) =
+        fleet.other.external_await_answer(await_id, target).unwrap()
+    else {
+        panic!("the cancelled target answers the await");
+    };
+    assert!(
+        fleet
+            .own
+            .resolve_external_request(&request, &outcome)
+            .unwrap()
+    );
+}
+
+/// A signal, a cancel and an await to a run in another file each record
+/// their request only. Each leaves one pending row, and the caller waits
+/// for the relay. Twin of the Postgres multi-shard rule of
+/// `inline_delivery_allowed`.
+#[tokio::test]
+async fn a_signal_to_another_slot_appends_requested_and_one_pending_row_only() {
+    let mut fleet = fleet();
+    let target = fleet
+        .other
+        .start_workflow("waits_for_go", json!(0))
+        .unwrap();
+    fleet.other.run_until_blocked(target).await.unwrap();
+    assert_eq!(target.shard(), OTHER);
+
+    let cases = [
+        ("signal_reports", "ExternalSignalRequested"),
+        ("cancel_reports", "ExternalCancelRequested"),
+        ("await_reports", "ExternalAwaitRequested"),
+    ];
+    let mut callers = Vec::new();
+    for (workflow, request) in cases {
+        let caller = fleet.own.start_workflow(workflow, json!(target)).unwrap();
+        let state = fleet.own.run_until_blocked(caller).await.unwrap();
+        assert!(
+            matches!(state, RunState::WaitingDelivery),
+            "{workflow}: {state:?}"
+        );
+        assert_eq!(kinds(&fleet.own, caller), ["WorkflowStarted", request]);
+        let pending = request_of(&fleet.own, caller);
+        assert_eq!(pending.seq, 1, "the delivery id names the request event");
+        assert_eq!(
+            pending.delivery_id(),
+            format!("relay:{caller}:1"),
+            "the source history fixes the delivery id"
+        );
+        let named = match &pending.kind {
+            ExternalRequestKind::Signal { target, .. }
+            | ExternalRequestKind::Cancel { target, .. } => target.clone(),
+            ExternalRequestKind::Await { target, .. } => ExternalTarget::ExecutionId(*target),
+            other => panic!("unexpected request {other:?}"),
+        };
+        assert_eq!(named, ExternalTarget::ExecutionId(target));
+        // A second pass appends nothing and keeps one row.
+        fleet.own.run_until_idle().await.unwrap();
+        assert_eq!(kinds(&fleet.own, caller), ["WorkflowStarted", request]);
+        callers.push((caller, workflow));
+    }
+    assert_eq!(outbox_rows(&fleet.own), 3);
+    assert_eq!(
+        fleet.other.load_history(target).unwrap().len(),
+        1,
+        "nothing reached the target"
+    );
+
+    play_the_relay(&mut fleet, target, callers[2].0);
+    fleet.own.run_until_idle().await.unwrap();
+    assert_eq!(outbox_rows(&fleet.own), 0);
+    assert_eq!(completed(&fleet.own, callers[0].0), json!("delivered"));
+    assert_eq!(completed(&fleet.own, callers[1].0), json!("delivered"));
+    assert_eq!(
+        completed(&fleet.own, callers[2].0),
+        json!({ "failed": "target_cancelled" })
+    );
+    for (caller, workflow) in callers {
+        assert_replays(fleet.own.load_history(caller).unwrap(), caller, workflow).await;
+    }
+}
+
+/// The relay delivers in the target file. The caller file then records the
+/// outcome in one transaction, which deletes the row. A second resolve of
+/// the same request appends nothing. Twin of the Postgres signal outbox
+/// sweep, which locks the caller, appends and wakes it.
+#[tokio::test]
+async fn an_outcome_resolves_the_row_in_one_source_transaction() {
+    let mut fleet = fleet();
+    let target = fleet
+        .other
+        .start_workflow("waits_for_go", json!(0))
+        .unwrap();
+    fleet.other.run_until_blocked(target).await.unwrap();
+    let caller = fleet
+        .own
+        .start_workflow("signal_reports", json!(target))
+        .unwrap();
+    fleet.own.run_until_blocked(caller).await.unwrap();
+    let request = request_of(&fleet.own, caller);
+    let ExternalRequestKind::Signal {
+        signal_id,
+        signal_name,
+        payload,
+        ..
+    } = request.kind.clone()
+    else {
+        panic!("a signal request: {request:?}");
+    };
+
+    let key = request.signal_dedup_key().unwrap();
+    let answer = fleet
+        .other
+        .deliver_external_signal(target, false, &signal_name, &payload, &key)
+        .unwrap();
+    assert_eq!(answer, SignalAnswer::Delivered);
+    // A retry of the same delivery stages nothing more.
+    let retry = fleet
+        .other
+        .deliver_external_signal(target, false, &signal_name, &payload, &key)
+        .unwrap();
+    assert_eq!(retry, SignalAnswer::Delivered);
+
+    let delivered = WorkflowEvent::ExternalSignalDelivered { signal_id };
+    let other_id = WorkflowEvent::ExternalSignalDelivered {
+        signal_id: autumn_harvest::types::ExternalSignalId::new(),
+    };
+    assert!(
+        !fleet
+            .own
+            .resolve_external_request(&request, &other_id)
+            .unwrap(),
+        "an outcome of another request appends nothing"
+    );
+    assert!(
+        fleet
+            .own
+            .resolve_external_request(&request, &delivered)
+            .unwrap()
+    );
+    assert_eq!(outbox_rows(&fleet.own), 0, "the append deletes the row");
+    assert!(
+        !fleet
+            .own
+            .resolve_external_request(&request, &delivered)
+            .unwrap(),
+        "a resolved request appends nothing"
+    );
+    assert_eq!(
+        kinds(&fleet.own, caller),
+        [
+            "WorkflowStarted",
+            "ExternalSignalRequested",
+            "ExternalSignalDelivered"
+        ]
+    );
+
+    fleet.own.run_until_idle().await.unwrap();
+    fleet.other.run_until_idle().await.unwrap();
+    assert_eq!(completed(&fleet.own, caller), json!("delivered"));
+    assert_eq!(
+        completed(&fleet.other, target),
+        json!({ "from": "signaller" }),
+        "the target got the signal once"
+    );
+    assert_replays(
+        fleet.own.load_history(caller).unwrap(),
+        caller,
+        "signal_reports",
+    )
+    .await;
+    assert_replays(
+        fleet.other.load_history(target).unwrap(),
+        target,
+        "waits_for_go",
+    )
+    .await;
+}
+
+/// With more than one file, no target in hand is not yet `target_unknown`.
+/// The request waits for the grace window, as the Postgres outbox does,
+/// because another file can still create the run. A target id of the own
+/// slot that the file does not hold waits too.
+#[tokio::test]
+async fn target_unknown_waits_for_the_grace_window_with_more_than_one_slot() {
+    let mut fleet = fleet();
+    let grace = Duration::from_secs(5);
+    let far = ExecutionId::new_for_shard(OTHER);
+    let near = ExecutionId::new_for_shard(OWN);
+    let mut callers = Vec::new();
+    for target in [far, near] {
+        let caller = fleet
+            .own
+            .start_workflow("signal_reports", json!(target))
+            .unwrap();
+        let state = fleet.own.run_until_blocked(caller).await.unwrap();
+        assert!(matches!(state, RunState::WaitingDelivery), "{state:?}");
+        callers.push(caller);
+    }
+
+    for caller in &callers {
+        let request = request_of(&fleet.own, *caller);
+        assert!(
+            !fleet.own.fail_unknown_target(&request, grace).unwrap(),
+            "inside the grace window the request stays pending"
+        );
+    }
+    assert_eq!(outbox_rows(&fleet.own), 2);
+
+    fleet.skew.store(6, Ordering::SeqCst);
+    for caller in &callers {
+        let request = request_of(&fleet.own, *caller);
+        assert!(fleet.own.fail_unknown_target(&request, grace).unwrap());
+    }
+    fleet.own.run_until_idle().await.unwrap();
+    for caller in callers {
+        assert_eq!(completed(&fleet.own, caller), json!("target_unknown"));
+        assert_replays(
+            fleet.own.load_history(caller).unwrap(),
+            caller,
+            "signal_reports",
+        )
+        .await;
+    }
+    assert_eq!(outbox_rows(&fleet.own), 0);
+}

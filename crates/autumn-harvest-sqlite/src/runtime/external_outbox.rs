@@ -1,0 +1,167 @@
+//! The two ends of a relayed external request.
+//!
+//! In slot mode, a signal, a cancel or an await to a run in another file
+//! stays pending in the outbox of the caller file. The plugin relay reads
+//! it with [`SqliteRuntime::external_requests`]. It delivers it in the
+//! target file through the target-side calls here. It then records the
+//! outcome with [`SqliteRuntime::resolve_external_request`], in one
+//! transaction of the caller file.
+
+use std::time::Duration;
+
+use autumn_harvest::types::ExternalAwaitId;
+use autumn_harvest::{ExecutionId, WorkflowEvent};
+use serde_json::Value;
+
+use super::{Fire, SqliteRuntime};
+use crate::composition;
+use crate::error::SqliteResult;
+use crate::outbox::{self, AwaitAnswer, CancelAnswer, ExternalRequest, SignalAnswer};
+use crate::store;
+
+impl SqliteRuntime {
+    /// The pending external requests of the `RUNNING` runs of this file,
+    /// oldest first, at most `limit`.
+    ///
+    /// A request whose outcome is recorded is not pending. A single file
+    /// resolves each request in the caller transaction, except an await of
+    /// a live run, which each cycle checks again.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error if a read fails.
+    pub fn external_requests(&self, limit: usize) -> SqliteResult<Vec<ExternalRequest>> {
+        let mut requests = Vec::new();
+        for row in outbox::pending(&self.conn, limit)? {
+            if let Some(event) = outbox::request_event(&self.conn, row.caller, row.seq)?
+                && let Some(request) = ExternalRequest::from_event(row, event)
+            {
+                requests.push(request);
+            }
+        }
+        Ok(requests)
+    }
+
+    /// Record `outcome` for `request` in one transaction of this file.
+    ///
+    /// The transaction checks that the request is still pending and that
+    /// its caller is `RUNNING`. It then appends `outcome`, and the outbox
+    /// trigger deletes the row in the same transaction. A later call for
+    /// the same request appends nothing. The next pass drives the caller.
+    ///
+    /// Returns `true` when it appended the outcome. An outcome of another
+    /// request appends nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error if the transaction fails.
+    pub fn resolve_external_request(
+        &mut self,
+        request: &ExternalRequest,
+        outcome: &WorkflowEvent,
+    ) -> SqliteResult<bool> {
+        if !request.is_outcome(outcome) {
+            return Ok(false);
+        }
+        let tx = self.conn.transaction()?;
+        if !outbox::is_pending(&tx, request.caller, request.seq)?
+            || composition::state_of(&tx, request.caller)?.as_deref() != Some("RUNNING")
+        {
+            return Ok(false);
+        }
+        store::append_event(&tx, request.caller, outcome)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Fail `request` with `target_unknown` once its age passes `grace`.
+    ///
+    /// The relay calls this when no file holds the target and every file
+    /// answered. A run that another file creates in the window still gets
+    /// the request, as on Postgres. The clock of the runtime gives the age.
+    ///
+    /// Returns `true` when it appended the failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error if the transaction fails.
+    pub fn fail_unknown_target(
+        &mut self,
+        request: &ExternalRequest,
+        grace: Duration,
+    ) -> SqliteResult<bool> {
+        let now_us = (self.now_fn)().as_microsecond();
+        if !outbox::grace_expired(request.requested_at_us, now_us, grace) {
+            return Ok(false);
+        }
+        self.resolve_external_request(request, &request.target_unknown())
+    }
+
+    /// Deliver a relayed signal to `target`, a run of this file.
+    ///
+    /// `key` dedups the delivery. See
+    /// [`ExternalRequest::signal_dedup_key`]. `by_id` names a target that a
+    /// `(workflow_name, workflow_id)` key resolved, so a terminal target
+    /// fails `not_running`, not `target_terminal`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error if the transaction fails.
+    pub fn deliver_external_signal(
+        &mut self,
+        target: ExecutionId,
+        by_id: bool,
+        signal_name: &str,
+        payload: &Value,
+        key: &str,
+    ) -> SqliteResult<SignalAnswer> {
+        let now = (self.now_fn)().as_millisecond();
+        let tx = self.conn.transaction()?;
+        let answer =
+            composition::deliver_signal(&tx, target, by_id, (signal_name, payload), key, now)?;
+        tx.commit()?;
+        Ok(answer)
+    }
+
+    /// Deliver a relayed cancel to `target`, a run of this file.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error if the transaction fails.
+    pub fn cancel_external_target(&mut self, target: ExecutionId) -> SqliteResult<CancelAnswer> {
+        let now = (self.now_fn)().as_millisecond();
+        let tx = self.conn.transaction()?;
+        let effects = super::completion::terminal_effects!(self);
+        let answer = composition::cancel_target(&tx, target, now, Fire::All(&effects))?;
+        tx.commit()?;
+        Ok(answer)
+    }
+
+    /// The answer of this file to the await `await_id` of `target`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error if a read fails.
+    pub fn external_await_answer(
+        &self,
+        await_id: ExternalAwaitId,
+        target: ExecutionId,
+    ) -> SqliteResult<AwaitAnswer> {
+        composition::await_answer(&self.conn, await_id, target)
+    }
+
+    /// The run of the `(workflow_name, workflow_id)` chain in this file that
+    /// holds the signal key `key`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error if the read fails.
+    pub fn signal_key_holder(
+        &self,
+        workflow_name: &str,
+        workflow_id: &str,
+        key: &str,
+    ) -> SqliteResult<Option<ExecutionId>> {
+        store::find_signal_key_in_chain(&self.conn, workflow_name, workflow_id, key)
+    }
+}

@@ -82,6 +82,11 @@ impl SqliteRuntime {
         if queue::has_pending_activity(&self.conn, exec)? {
             return Ok(RunState::WaitingTimer);
         }
+        // In slot mode, a request to a run in another file waits for the
+        // relay. Its pending outbox row proves the wait.
+        if crate::outbox::has_pending(&self.conn, exec)? {
+            return Ok(RunState::WaitingDelivery);
+        }
         Err(SqliteError::Stuck(exec))
     }
 

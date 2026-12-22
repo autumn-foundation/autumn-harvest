@@ -121,6 +121,10 @@ impl SqliteRuntime {
                 ceilings: self.run_ceilings,
                 fire: Fire::All(&effects),
                 metrics: effects.metrics,
+                delivery: super::delivery_of(
+                    self.shard_identity.as_ref(),
+                    self.fleet_occupancy.is_some(),
+                ),
             },
             history: failure.history,
             cycle: TerminalCycle::Failing,
@@ -533,6 +537,10 @@ impl SqliteRuntime {
                 ceilings: self.run_ceilings,
                 fire: Fire::All(&effects),
                 metrics: effects.metrics,
+                delivery: super::delivery_of(
+                    self.shard_identity.as_ref(),
+                    self.fleet_occupancy.is_some(),
+                ),
             },
             history: &history,
             cycle: TerminalCycle::Completing,

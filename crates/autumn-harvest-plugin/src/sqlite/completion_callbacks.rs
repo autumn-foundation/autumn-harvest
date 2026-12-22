@@ -263,7 +263,12 @@ mod tests {
         let path = dir.path().join("callbacks.harvest.db");
         let runtime = Driver::open(&path, &registry).expect("open");
         let retention = Arc::new(Retention::new(&registry.retention));
-        let driver = Driver::start(runtime, Duration::from_millis(20), Arc::clone(&retention));
+        let driver = Driver::start(
+            runtime,
+            Duration::from_millis(20),
+            Arc::clone(&retention),
+            None,
+        );
         let reader = autumn_harvest_sqlite::SqliteReader::open(&path).expect("a reader");
         let harvest = HarvestSqlite::new(
             driver.sender.clone(),
