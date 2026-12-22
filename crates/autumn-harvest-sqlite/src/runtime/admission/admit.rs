@@ -59,6 +59,7 @@ impl From<StartOptions> for StoredOptions {
             schedule_origin: None,
             scheduled_for: None,
             completion_callbacks: options.completion_callbacks,
+            context_headers: options.context_headers,
         }
     }
 }
@@ -106,6 +107,7 @@ fn start_held(
         search_attrs: (!options.search_attributes.is_empty()).then_some(&options.search_attributes),
         tenant: None,
         completion_callbacks: options.completion_callbacks.as_ref(),
+        context_headers: options.context_headers.as_ref(),
     };
     let outcome = start_in_tx(
         tx,
@@ -340,12 +342,14 @@ impl SqliteRuntime {
             search_attributes,
             tenant,
             completion_callbacks,
+            context_headers,
         } = options;
         let fields = RunFields {
             memo: memo.as_ref(),
             search_attrs: (!search_attributes.is_empty()).then_some(&search_attributes),
             tenant: tenant.as_deref(),
             completion_callbacks: completion_callbacks.as_ref(),
+            context_headers: context_headers.as_ref(),
         };
         self.start_checked(
             workflow_name,

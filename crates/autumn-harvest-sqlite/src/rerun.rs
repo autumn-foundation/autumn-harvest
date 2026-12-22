@@ -32,6 +32,8 @@ pub struct RerunSource {
     /// The per-run completion-callback targets as stored JSON text. A
     /// rerun checks them again, then copies them.
     pub completion_callbacks: Option<String>,
+    /// The ambient context headers. A rerun copies them.
+    pub context_headers: Option<std::collections::HashMap<String, String>>,
 }
 
 /// The [`RerunSource`] of `exec`, or `None` for an unknown id.
@@ -39,12 +41,13 @@ pub struct RerunSource {
 /// # Errors
 ///
 /// Returns a persistence error, or [`SqliteError::Corrupt`] for an
-/// unreadable input or memo.
+/// unreadable input, memo or header cell. A rerun then fails loudly, as on
+/// Postgres, and never drops the headers.
 pub fn source_row(conn: &Connection, exec: ExecutionId) -> SqliteResult<Option<RerunSource>> {
     let row = conn
         .prepare_cached(
             "SELECT state, workflow_name, workflow_id, input_json, memo, search_attrs, \
-               schedule_name, scheduled_for, completion_callbacks \
+               schedule_name, scheduled_for, completion_callbacks, context_headers \
              FROM harvest_executions WHERE exec_id = ?1",
         )?
         .query_row(params![exec.to_string()], |r| {
@@ -58,6 +61,7 @@ pub fn source_row(conn: &Connection, exec: ExecutionId) -> SqliteResult<Option<R
                 r.get::<_, Option<String>>(6)?,
                 r.get::<_, Option<i64>>(7)?,
                 r.get::<_, Option<String>>(8)?,
+                r.get::<_, Option<String>>(9)?,
             ))
         })
         .optional()?;
@@ -71,6 +75,7 @@ pub fn source_row(conn: &Connection, exec: ExecutionId) -> SqliteResult<Option<R
         schedule_name,
         slot,
         callbacks,
+        headers,
     )) = row
     else {
         return Ok(None);
@@ -94,6 +99,7 @@ pub fn source_row(conn: &Connection, exec: ExecutionId) -> SqliteResult<Option<R
         schedule_name,
         scheduled_for: slot,
         completion_callbacks: callbacks,
+        context_headers: crate::store::parse_context_headers(headers.as_deref())?,
     }))
 }
 

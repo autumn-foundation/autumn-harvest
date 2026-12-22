@@ -1,5 +1,7 @@
 //! The public result and option types of the runtime.
 
+use std::collections::HashMap;
+
 use autumn_harvest::{ExecutionId, ExternalActivityToken, UpdateId, WorkflowIdReusePolicy};
 use serde_json::Value;
 
@@ -133,6 +135,10 @@ pub struct StartOptions {
     /// start request. The run stores the value as given. `None` leaves only
     /// the default targets of the runtime.
     pub completion_callbacks: Option<Value>,
+    /// The ambient context headers of the run. The workflow and each of its
+    /// activities read them. A child and each successor run inherit them.
+    /// `None` gives the run an empty map.
+    pub context_headers: Option<HashMap<String, String>>,
 }
 
 impl StartOptions {
@@ -184,6 +190,14 @@ impl StartOptions {
     #[must_use]
     pub fn completion_callbacks(mut self, targets: Value) -> Self {
         self.completion_callbacks = Some(targets);
+        self
+    }
+
+    /// Set the ambient context headers, as the `context_headers` field
+    /// documents them.
+    #[must_use]
+    pub fn context_headers(mut self, headers: HashMap<String, String>) -> Self {
+        self.context_headers = Some(headers);
         self
     }
 }

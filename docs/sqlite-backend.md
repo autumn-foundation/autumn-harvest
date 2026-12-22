@@ -1117,8 +1117,9 @@ creates records `batch` as its start source.
 
 An atomic batch starts its items in one transaction, so a failure starts
 nothing. Postgres commits the items before the failure, and reports them.
-An item that sets `priority`, `fairness_key` or `context_headers` is
-rejected, as the start route refuses the same fields.
+An item that sets `priority` or `fairness_key` is rejected, as the start
+route refuses the same fields. The run of an item keeps its
+`context_headers`, as on Postgres.
 
 The plugin serves the management routes of the three operations, with the
 Postgres bodies and audit rows. See the route table in
@@ -2197,9 +2198,10 @@ codec function. `ReplayInput::load` decodes under the default codecs, as the
 Postgres `load_history` does. `ReplayInput::load_with_codecs` takes the
 codecs of the app.
 
-The run columns hold plain values. `encode_payload_columns` is not ported
-yet. An erasure replaces an envelope with the tombstone as a whole, so it
-needs no key. See [Gaps and follow-ups](#12-gaps-and-follow-ups).
+The run columns hold plain values, the context headers of a run included.
+`encode_payload_columns` is not ported yet. An erasure replaces an envelope
+with the tombstone as a whole, so it needs no key. It clears the context
+headers of the run, as on Postgres. See [Gaps and follow-ups](#12-gaps-and-follow-ups).
 
 ### Codec key rotation
 
@@ -2563,6 +2565,33 @@ Retention keeps a delivery that still needs a retry or a redrive, and its
 `CALLBACK` dead letter. An erasure tombstones the payload of each
 delivery, and the codec rotation sweeps it. See the retention, erasure and
 codec rotation sections.
+
+### Context headers
+
+A run can carry ambient context headers, such as a trace id or a tenant
+tier. The workflow reads them with `ctx.header(..)`, and each activity and
+local activity reads them too.
+
+```rust
+use std::collections::HashMap;
+use autumn_harvest_sqlite::StartOptions;
+
+let headers = HashMap::from([("tier".to_owned(), "gold".to_owned())]);
+let options = StartOptions::new().context_headers(headers);
+```
+
+- `harvest_executions.context_headers` holds the map as plain JSON. An
+  older file gains the column on open, and its runs carry no headers.
+- A child copies the headers of its parent. A retry, a continue-as-new, a
+  reset, a fork and a rerun keep the headers of their source.
+- A debounce keeps the headers of its last admission, and a batch those of
+  its first, as on Postgres. A batch start item keeps its own headers.
+- A query, an update, the replay canary and the replay diagnosis replay
+  with the headers. The history exports, the replay sample and the
+  retention archive carry them, so each replay sees what the run saw.
+- An erasure clears the column, as the Postgres row scrub does.
+- The run columns of this backend hold plain values, so no codec encodes
+  the headers and the rotation sweep has nothing to rotate.
 
 ---
 

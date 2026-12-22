@@ -46,6 +46,10 @@ pub(super) struct StoredOptions {
     /// keep the targets of each admission. See [`merge_callbacks`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) completion_callbacks: Option<Value>,
+    /// The ambient context headers of the start. A debounce keeps those of
+    /// the last admission, and a batch those of the first, as on Postgres.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) context_headers: Option<std::collections::HashMap<String, String>>,
 }
 
 /// The callback targets of two admissions of one held start: the targets
