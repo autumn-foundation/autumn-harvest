@@ -1118,3 +1118,44 @@ async fn erase_of_a_purged_run_scrubs_its_lingering_callback_pii() {
     assert!(!pii_in(&path, "harvest_completion_deliveries", exec));
     assert!(!pii_in(&path, "harvest_dead_letters", exec));
 }
+
+/// Mirrors `erasing_a_source_without_a_pool_reports_a_cross_shard_trigger_target_as_a_failure`.
+///
+/// A slot file can hold a fires row that names a target in another slot.
+/// A runtime with no fleet cannot open that file. The erasure reports a
+/// failure that names the source, and the source still erases.
+#[tokio::test]
+async fn a_trigger_target_in_another_slot_without_a_fleet_is_a_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("slot.harvest.db");
+    let mut rt = runtime(&path);
+    rt.claim_shard(autumn_harvest::types::ShardId::new(4096), "slot-04096")
+        .unwrap();
+    let source = completed(&mut rt, "child_wf").await;
+    let trigger = uuid::Uuid::new_v4();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "INSERT INTO harvest_completion_trigger_fires (source_exec_id, trigger_id, \
+               fired_at_us, target_shard, target_workflow_name) \
+             VALUES (?1, ?2, 0, 8192, 'child_wf')",
+            [source.to_string(), trigger.to_string()],
+        )
+        .unwrap();
+
+    let outcome = rt.erase_workflow_payloads(source, "gdpr").unwrap();
+
+    assert!(outcome.execution_row_scrubbed, "{outcome:?}");
+    let failure = outcome
+        .failures
+        .iter()
+        .find(|failure| failure.execution_id == source.to_string())
+        .unwrap_or_else(|| panic!("a failure names the source: {outcome:?}"));
+    for part in [
+        format!("'completion-trigger-{trigger}-{source}'"),
+        "on shard 8192".to_string(),
+        "Its payloads were not erased".to_string(),
+    ] {
+        assert!(failure.reason.contains(&part), "{part}: {}", failure.reason);
+    }
+}

@@ -2360,3 +2360,106 @@ async fn the_activity_cap_rewrite_reaches_each_tenant_file() {
     );
     fx.fleet.close_all().await;
 }
+
+/// The source of the trigger of the erasure test. It returns its input.
+#[workflow]
+async fn fleet_trig_src(_ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    Ok(input)
+}
+
+/// The target of the trigger of the erasure test. It returns its input.
+#[workflow]
+async fn fleet_trig_copy(_ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    Ok(input)
+}
+
+/// Mirrors `erase_answer_lists_the_erased_trigger_target`. A tenant file
+/// has no slot, so the trigger target of a tenant run starts in the same
+/// tenant file. The tenant erase route reaches that target.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_erasure_reaches_the_trigger_target_in_the_tenant_file() {
+    const PII: &str = "alice@example.com";
+    let trigger = autumn_harvest::completion_trigger::CompletionTrigger::new(
+        "fleet_trig_src",
+        "fleet_trig_copy",
+    );
+    let fx = boot_plugin(
+        "dev",
+        "tenant",
+        &[],
+        HarvestPlugin::new()
+            .workflows(workflows![tenant_flow, fleet_trig_src, fleet_trig_copy])
+            .activities(activities![whoami])
+            .completion_triggers(vec![trigger.clone()])
+            .sqlite_per_tenant()
+            .api("/harvest"),
+    );
+    provision(&fx.fleet, &["acme"]).await;
+    let response = fx
+        .client
+        .post("/harvest/tenants/acme/workflows/fleet_trig_src/start")
+        .json(&json!({ "input": { "email": PII } }))
+        .send()
+        .await;
+    response.assert_status(201);
+    let source = response.json::<Value>()["execution_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    completed(&fx.client, "acme", &source).await;
+    let key = format!("completion-trigger-{}-{source}", trigger.id);
+    let file = harvest_file(&fx.fleet, "acme");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let target = loop {
+        let conn = rusqlite::Connection::open(&file).unwrap();
+        conn.busy_timeout(Duration::from_secs(5)).unwrap();
+        let found: Option<String> = conn
+            .query_row(
+                "SELECT exec_id FROM harvest_executions WHERE workflow_id = ?1",
+                [&key],
+                |row| row.get(0),
+            )
+            .ok();
+        if let Some(found) = found {
+            break found;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no trigger target in the tenant file"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    completed(&fx.client, "acme", &target).await;
+
+    let response = fx
+        .client
+        .post(&format!(
+            "/harvest/tenants/acme/workflows/{source}/erase-payloads"
+        ))
+        .json(&json!({ "reason": "gdpr" }))
+        .send()
+        .await;
+
+    response.assert_ok();
+    let body: Value = response.json();
+    assert_eq!(
+        body["trigger_targets"][0]["trigger_id"],
+        json!(trigger.id.to_string()),
+        "{body}"
+    );
+    assert_eq!(
+        body["trigger_targets"][0]["outcome"]["execution_id"],
+        json!(target),
+        "{body}"
+    );
+    let conn = rusqlite::Connection::open(&file).unwrap();
+    conn.busy_timeout(Duration::from_secs(5)).unwrap();
+    let input: String = conn
+        .query_row(
+            "SELECT input_json FROM harvest_executions WHERE exec_id = ?1",
+            [&target],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!input.contains(PII), "the target keeps no PII: {input}");
+}

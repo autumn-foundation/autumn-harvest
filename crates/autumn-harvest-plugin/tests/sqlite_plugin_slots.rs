@@ -2451,6 +2451,92 @@ fn a_plain_all_writable_shards_schedule_is_refused_at_build() {
     );
 }
 
+/// Mirrors `erasing_a_source_reaches_a_trigger_target_on_another_shard`.
+///
+/// A fires row in the file of slot A names a target in slot B. The erasure
+/// of the source opens the file of slot B and erases the target there.
+/// Today each trigger target starts in the file of its source, so the test
+/// writes the fires row by hand.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_erasure_reaches_a_trigger_target_in_another_slot_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    let (home, away) = (slot(4096), slot(8192));
+    let source = start(
+        &host.client,
+        "slot_flow",
+        &id_on(4, "slot_flow", home, "erase-src"),
+        json!(false),
+    )
+    .await;
+    let router = router(4);
+    let (trigger, key) = (0..10_000)
+        .map(|_| {
+            let trigger = uuid::Uuid::new_v4();
+            (trigger, format!("completion-trigger-{trigger}-{source}"))
+        })
+        .find(|(_, key)| router.pick_for_new_workflow("slot_flow", key) == away)
+        .expect("a trigger whose target key routes to the away slot");
+    let target = start(&host.client, "slot_flow", &key, json!(false)).await;
+    for exec in [&source, &target] {
+        wait_for(
+            &host.client,
+            &format!("/harvest/workflows/{exec}"),
+            |body| body["execution"]["state"] == "COMPLETED",
+        )
+        .await;
+    }
+    assert_eq!(
+        runs_in(&host.slot_file(away), "slot_flow"),
+        vec![target.clone()]
+    );
+    let fires = rusqlite::Connection::open(host.slot_file(home)).unwrap();
+    fires.busy_timeout(Duration::from_secs(5)).unwrap();
+    fires
+        .execute(
+            "INSERT INTO harvest_completion_trigger_fires (source_exec_id, trigger_id, \
+               fired_at_us, target_shard, target_workflow_name) \
+             VALUES (?1, ?2, 0, ?3, 'slot_flow')",
+            rusqlite::params![source, trigger.to_string(), away.as_i32()],
+        )
+        .unwrap();
+
+    let response = host
+        .client
+        .post(&format!("/harvest/workflows/{source}/erase-payloads"))
+        .json(&json!({ "reason": "gdpr" }))
+        .send()
+        .await;
+
+    response.assert_ok();
+    let body: Value = response.json();
+    assert_eq!(
+        body["trigger_targets"][0]["trigger_id"],
+        json!(trigger.to_string()),
+        "{body}"
+    );
+    assert_eq!(
+        body["trigger_targets"][0]["outcome"]["execution_id"],
+        json!(target),
+        "{body}"
+    );
+    let away_file = rusqlite::Connection::open(host.slot_file(away)).unwrap();
+    away_file.busy_timeout(Duration::from_secs(5)).unwrap();
+    let input: String = away_file
+        .query_row(
+            "SELECT input_json FROM harvest_executions WHERE exec_id = ?1",
+            [&target],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&input).unwrap(),
+        json!({ "_harvest_erased": true }),
+        "the target in the away slot file is a tombstone"
+    );
+    host.close_all().await;
+}
+
 /// The path under `dir` of the Harvest file of `slot`, for a deployment of
 /// `shard_count` slots on the control file `{name}.harvest.db`. A boot on a
 /// scratch directory shows the layout, so no boot on `dir` is needed.

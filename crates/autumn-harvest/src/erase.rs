@@ -453,6 +453,13 @@ pub struct EraseOutcome {
     /// succeeded but one or more children could not be erased).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failures: Vec<EraseFailure>,
+    /// The completion-trigger targets of this run that the cascade erased.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trigger_targets: Vec<ErasedTriggerTarget>,
+    /// The completion-trigger targets of this run that the cascade skipped.
+    /// A target is skipped when it is not terminal or under an active hold.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_trigger_targets: Vec<SkippedTriggerTarget>,
     /// Erase outcomes for the **sealed source copies** a shard rebalance
     /// (issue #964) left behind on shards that previously hosted this run.
     ///
@@ -484,6 +491,31 @@ pub struct EraseOutcome {
     pub retired_residences: Vec<i32>,
 }
 
+/// One completion-trigger target that the cascade erased.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ErasedTriggerTarget {
+    /// The trigger that started the target.
+    pub trigger_id: String,
+    /// What the erasure of the target run found and tombstoned.
+    pub outcome: EraseOutcome,
+}
+
+/// One completion-trigger target that the cascade skipped. The target is
+/// not terminal, or it is under an active legal hold.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SkippedTriggerTarget {
+    /// The trigger that started the target.
+    pub trigger_id: String,
+    /// Execution ID of the skipped target.
+    pub execution_id: String,
+    /// Current state of the skipped target.
+    pub state: String,
+    /// Why the target was skipped, when more specific than "not yet
+    /// terminal". `None` for the ordinary non-terminal skip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// One previously-hosting shard's contribution to a cross-residence erase
 /// (issue #964).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -492,6 +524,71 @@ pub struct ErasedResidence {
     pub shard_id: i32,
     /// What the erase found and tombstoned there.
     pub outcome: EraseOutcome,
+}
+
+// ── Trigger targets ───────────────────────────────────────────────────────────
+
+/// One started fire of an erased run, as its fires row records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartedFire {
+    /// The trigger that fired.
+    pub trigger_id: uuid::Uuid,
+    /// The type of the target run.
+    pub target_workflow_name: String,
+    /// The shard of the target run at fire time.
+    pub target_shard: Option<i32>,
+}
+
+/// One run of a target key, as an erasure reads it.
+#[derive(Debug, Clone)]
+pub struct KeyRun {
+    /// The id of the run.
+    pub execution_id: uuid::Uuid,
+    /// The tenant of the run.
+    pub tenant: Option<String>,
+    /// The stored start source of the run.
+    pub start_source: Option<String>,
+    /// The stored start source reference of the run.
+    pub start_source_ref: Option<String>,
+}
+
+/// The tenant that a trigger target cascade keeps to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TargetTenant {
+    /// The source run row gives the tenant.
+    Known(Option<String>),
+    /// The source run row is gone, so a linked target run gives the tenant.
+    Unknown,
+}
+
+/// The ids of the runs of a target key that the cascade erases.
+///
+/// This stub returns no id. The cascade is not built yet.
+#[must_use]
+pub fn trigger_target_candidates(
+    _source: crate::types::ExecutionId,
+    _tenant: &TargetTenant,
+    _runs: &[KeyRun],
+    _summaries: &[uuid::Uuid],
+) -> Vec<uuid::Uuid> {
+    Vec::new()
+}
+
+/// The shard of a fire target when it is not the shard `own`.
+///
+/// This stub returns `None`. The cascade is not built yet.
+#[must_use]
+pub const fn target_shard_elsewhere(_own: Option<i32>, _fire: &StartedFire) -> Option<i32> {
+    None
+}
+
+impl EraseOutcome {
+    /// The node of this outcome tree whose execution id is `execution_id`.
+    ///
+    /// This stub finds no node. The cascade is not built yet.
+    pub const fn node_mut(&mut self, _execution_id: &str) -> Option<&mut Self> {
+        None
+    }
 }
 
 // ── DB-gated core function ────────────────────────────────────────────────────
@@ -1026,6 +1123,8 @@ mod db {
                 children,
                 skipped_children,
                 failures,
+                trigger_targets: Vec::new(),
+                skipped_trigger_targets: Vec::new(),
                 prior_residences: Vec::new(),
                 retired_residences: Vec::new(),
             }))
@@ -1836,6 +1935,8 @@ mod db {
             children,
             skipped_children,
             failures,
+            trigger_targets: Vec::new(),
+            skipped_trigger_targets: Vec::new(),
             prior_residences: Vec::new(),
             retired_residences: Vec::new(),
         })
@@ -2130,6 +2231,8 @@ mod tests {
             children: vec![],
             skipped_children: vec![],
             failures: vec![],
+            trigger_targets: vec![],
+            skipped_trigger_targets: vec![],
             prior_residences: vec![],
             retired_residences: vec![],
         };
@@ -2138,6 +2241,8 @@ mod tests {
         assert!(v.get("children").is_none());
         assert!(v.get("skipped_children").is_none());
         assert!(v.get("failures").is_none());
+        assert!(v.get("trigger_targets").is_none());
+        assert!(v.get("skipped_trigger_targets").is_none());
         assert_eq!(v["events_scrubbed"], 5);
         assert_eq!(v["execution_row_scrubbed"], true);
         // A false summary_scrubbed is omitted (issue #752).
@@ -2188,11 +2293,180 @@ mod tests {
             children: vec![],
             skipped_children: vec![],
             failures: vec![],
+            trigger_targets: vec![],
+            skipped_trigger_targets: vec![],
             prior_residences: vec![],
             retired_residences: vec![],
         };
         let v = serde_json::to_value(&outcome).unwrap();
         assert_eq!(v["summary_scrubbed"], true);
         assert_eq!(v["execution_row_scrubbed"], false);
+        assert!(v.get("trigger_targets").is_none());
+        assert!(v.get("skipped_trigger_targets").is_none());
+    }
+
+    // ── Trigger targets ───────────────────────────────────────────────────────
+
+    fn empty_outcome(exec: &str) -> EraseOutcome {
+        EraseOutcome {
+            execution_id: exec.into(),
+            events_scrubbed: 0,
+            fields_tombstoned: 0,
+            execution_row_scrubbed: true,
+            summary_scrubbed: false,
+            signals_scrubbed: 0,
+            logs_deleted: 0,
+            stream_chunks_deleted: 0,
+            ledger_rows_deleted: 0,
+            entity_states_scrubbed: 0,
+            completion_deliveries_scrubbed: 0,
+            dead_letters_scrubbed: 0,
+            trigger_outbox_rows_deleted: 0,
+            children: vec![],
+            skipped_children: vec![],
+            failures: vec![],
+            trigger_targets: vec![],
+            skipped_trigger_targets: vec![],
+            prior_residences: vec![],
+            retired_residences: vec![],
+        }
+    }
+
+    /// A run of a target key. A linked run names `source` as its start.
+    fn key_run(tenant: Option<&str>, linked_to: Option<crate::types::ExecutionId>) -> KeyRun {
+        KeyRun {
+            execution_id: uuid::Uuid::new_v4(),
+            tenant: tenant.map(str::to_string),
+            start_source: linked_to.map(|_| "completion_trigger".to_string()),
+            start_source_ref: linked_to.map(|source| source.to_string()),
+        }
+    }
+
+    #[test]
+    fn candidates_keep_only_the_source_tenant() {
+        let source = crate::types::ExecutionId::new();
+        let acme = key_run(Some("acme"), Some(source));
+        let globex = key_run(Some("globex"), None);
+        let untenanted = key_run(None, None);
+        let runs = [acme.clone(), globex, untenanted];
+        let got = trigger_target_candidates(
+            source,
+            &TargetTenant::Known(Some("acme".to_string())),
+            &runs,
+            &[],
+        );
+        assert_eq!(got, vec![acme.execution_id]);
+    }
+
+    #[test]
+    fn candidates_of_an_unknown_tenant_follow_the_linked_run() {
+        let source = crate::types::ExecutionId::new();
+        let linked = key_run(Some("acme"), Some(source));
+        let successor = key_run(Some("acme"), None);
+        let foreign = key_run(Some("globex"), None);
+        let summary = uuid::Uuid::new_v4();
+        let runs = [linked.clone(), successor.clone(), foreign.clone()];
+        let got = trigger_target_candidates(source, &TargetTenant::Unknown, &runs, &[summary]);
+        assert_eq!(
+            got,
+            vec![linked.execution_id, successor.execution_id, summary],
+            "the linked run names the tenant"
+        );
+
+        let got = trigger_target_candidates(
+            source,
+            &TargetTenant::Unknown,
+            &[successor, foreign],
+            &[summary],
+        );
+        assert_eq!(got, vec![summary], "no linked run keeps only the summaries");
+    }
+
+    #[test]
+    fn candidates_dedupe_a_summary_that_is_also_a_run() {
+        let source = crate::types::ExecutionId::new();
+        let run = key_run(None, Some(source));
+        let other = uuid::Uuid::new_v4();
+        let got = trigger_target_candidates(
+            source,
+            &TargetTenant::Known(None),
+            std::slice::from_ref(&run),
+            &[run.execution_id, other],
+        );
+        assert_eq!(got, vec![run.execution_id, other]);
+    }
+
+    #[test]
+    fn target_shard_elsewhere_only_for_another_known_shard() {
+        let fire = |shard: Option<i32>| StartedFire {
+            trigger_id: uuid::Uuid::new_v4(),
+            target_workflow_name: "target".to_string(),
+            target_shard: shard,
+        };
+        assert_eq!(target_shard_elsewhere(Some(0), &fire(Some(1))), Some(1));
+        assert_eq!(target_shard_elsewhere(Some(1), &fire(Some(1))), None);
+        assert_eq!(target_shard_elsewhere(None, &fire(Some(1))), None);
+        assert_eq!(target_shard_elsewhere(Some(0), &fire(None)), None);
+    }
+
+    #[test]
+    fn node_mut_finds_a_nested_trigger_target() {
+        let mut child = empty_outcome("child");
+        child.trigger_targets.push(ErasedTriggerTarget {
+            trigger_id: "t2".to_string(),
+            outcome: empty_outcome("deep"),
+        });
+        let mut root = empty_outcome("root");
+        root.trigger_targets.push(ErasedTriggerTarget {
+            trigger_id: "t1".to_string(),
+            outcome: empty_outcome("target"),
+        });
+        root.children.push(child);
+
+        assert_eq!(
+            root.node_mut("root").map(|node| node.execution_id.clone()),
+            Some("root".to_string())
+        );
+        assert_eq!(
+            root.node_mut("target")
+                .map(|node| node.execution_id.clone()),
+            Some("target".to_string())
+        );
+        let deep = root.node_mut("deep").expect("a target under a child");
+        deep.events_scrubbed = 3;
+        assert_eq!(
+            root.children[0].trigger_targets[0].outcome.events_scrubbed,
+            3
+        );
+        assert!(root.node_mut("missing").is_none());
+    }
+
+    #[test]
+    fn erase_outcome_serialises_trigger_targets() {
+        let mut outcome = empty_outcome("source");
+        outcome.trigger_targets.push(ErasedTriggerTarget {
+            trigger_id: "t1".to_string(),
+            outcome: empty_outcome("target"),
+        });
+        outcome.skipped_trigger_targets.push(SkippedTriggerTarget {
+            trigger_id: "t2".to_string(),
+            execution_id: "live".to_string(),
+            state: "RUNNING".to_string(),
+            reason: None,
+        });
+        let v = serde_json::to_value(&outcome).unwrap();
+        assert_eq!(v["trigger_targets"][0]["trigger_id"], "t1");
+        assert_eq!(v["trigger_targets"][0]["outcome"]["execution_id"], "target");
+        assert_eq!(v["skipped_trigger_targets"][0]["execution_id"], "live");
+        assert_eq!(v["skipped_trigger_targets"][0]["state"], "RUNNING");
+        assert!(v["skipped_trigger_targets"][0].get("reason").is_none());
+
+        let mut older = serde_json::to_value(empty_outcome("old")).unwrap();
+        let object = older.as_object_mut().expect("an object");
+        object.remove("trigger_targets");
+        object.remove("skipped_trigger_targets");
+        let read: EraseOutcome = serde_json::from_value(older).expect("an older outcome reads");
+        assert!(read.trigger_targets.is_empty());
+        assert!(read.skipped_trigger_targets.is_empty());
     }
 }
