@@ -26,7 +26,9 @@ use autumn_harvest::WorkflowInfo;
 use autumn_harvest::prelude::*;
 use autumn_harvest::telemetry::{MetricsRecorder, WorkflowStatus};
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
-use autumn_harvest_sqlite::{ActivitySpec, RunState, SqliteError, SqliteRuntime};
+use autumn_harvest_sqlite::{
+    ActivitySpec, ExecutionFilter, ExecutionSummary, RunState, SqliteError, SqliteRuntime, Stored,
+};
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 
@@ -752,4 +754,49 @@ async fn a_cancel_and_a_terminate_keep_the_stale_marker() {
     rt.terminate(terminated, "operator").unwrap();
     assert_eq!(stored_state(&path, terminated), "TERMINATED");
     assert_eq!(block_row(&path, terminated).count, 1);
+}
+
+/// The list filter `nd_blocked` keeps the `RUNNING` runs that a divergence
+/// blocks, as the Postgres list filter does. A healthy run and an ended run
+/// with a stale marker stay out. The summary and the describe carry the three
+/// block columns.
+#[tokio::test]
+async fn the_list_filter_keeps_only_the_live_blocked_runs() {
+    let (_dir, path) = temp_db();
+    let spy = Arc::new(Spy::default());
+    let blocked = start_on_v1(&path, &spy).await;
+    let stale = start_on_v1(&path, &spy).await;
+    let healthy = start_on_v1(&path, &spy).await;
+    let mut rt = v2(&path, &spy);
+    expect_divergence(&mut rt, blocked, at(3601)).await;
+    expect_divergence(&mut rt, stale, at(3601)).await;
+    rt.terminate(stale, "operator").unwrap();
+
+    let page = rt
+        .list_executions(&ExecutionFilter::new().nd_blocked())
+        .unwrap();
+    let ids: Vec<_> = page
+        .executions
+        .iter()
+        .filter_map(ExecutionSummary::execution_id)
+        .collect();
+    assert_eq!(ids, vec![blocked]);
+    let row = &page.executions[0];
+    assert_eq!(row.nd_blocked_at, Stored::Value(at(3601)));
+    assert_eq!(row.nd_block_count, Stored::Value(1));
+    assert!(
+        row.nd_block_reason
+            .value()
+            .is_some_and(|r| r.contains("non-deterministic replay")),
+        "{row:?}"
+    );
+
+    let all = rt.list_executions(&ExecutionFilter::new()).unwrap();
+    assert_eq!(all.executions.len(), 3);
+    let clean = rt.describe(healthy).unwrap();
+    assert_eq!(clean.summary.nd_blocked_at, Stored::Null);
+    assert_eq!(clean.summary.nd_block_reason, Stored::Null);
+    assert_eq!(clean.summary.nd_block_count, Stored::Value(0));
+    let ended = rt.describe(stale).unwrap();
+    assert_eq!(ended.summary.nd_block_count, Stored::Value(1));
 }

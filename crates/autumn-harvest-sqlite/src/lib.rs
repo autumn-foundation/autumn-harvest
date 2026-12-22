@@ -935,8 +935,9 @@
 //!
 //! [`SqliteRuntime::list_executions`] returns one page of runs, newest first.
 //! [`ExecutionFilter`] filters by workflow name, execution id, workflow id
-//! prefix, state, start time and search-attribute equality. A page carries no
-//! payload. [`SqliteRuntime::visit_executions`] passes the same rows with
+//! prefix, state, start time and search-attribute equality. It also keeps
+//! only the live runs that a replay divergence blocks, as on Postgres. A page
+//! carries no payload. [`SqliteRuntime::visit_executions`] passes the same rows with
 //! their payloads, one row at a time. [`SqliteRuntime::describe`] reads one
 //! run.
 //!

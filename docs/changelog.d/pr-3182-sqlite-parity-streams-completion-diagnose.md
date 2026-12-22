@@ -258,3 +258,12 @@ gives the steps. The SQLite plugin now refuses a plain workflow schedule
 with `all_writable_shards` at build, as `try_build` does. Tests:
 `sqlite_plugin_slots`, and `schedule_fields` and `schedules` in the SQLite
 integration suite.
+
+**The SQLite list and describe show the replay-divergence block.** The
+SQLite list refused `nd_blocked=true` with a `400`, and the describe had no
+block fields. The list now keeps only the `RUNNING` runs that a divergence
+blocks, as on Postgres. Each list row and the describe carry
+`nd_blocked_at`, `nd_block_reason` and `nd_block_count`. Tests:
+`nd_block_parity` in the SQLite plugin suite, and
+`the_list_filter_keeps_only_the_live_blocked_runs` in the SQLite
+integration suite.
