@@ -11,8 +11,9 @@
 //! `two_logical_shards_sharing_one_database_do_not_double_count`, the two
 //! router tests, `unreachable_shard_degrades_the_manifest_to_partial` and
 //! `a_shard_whose_query_fails_is_not_counted_as_inspected`. They wait for
-//! the shard fan-out of the fleet. `exported_fixture_carries_context_headers_for_replay`
-//! has no twin either, because this backend stores no context headers.
+//! the shard fan-out of the fleet. The twin of
+//! `exported_fixture_carries_context_headers_for_replay` is in
+//! `context_headers_parity.rs`.
 
 // The `#[workflow]` macro reads the unused `_input` through its expansion.
 #![allow(clippy::used_underscore_binding)]

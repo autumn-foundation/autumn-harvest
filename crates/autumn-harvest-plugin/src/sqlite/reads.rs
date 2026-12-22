@@ -1227,6 +1227,7 @@ pub(super) async fn history_export(
         parent_execution_id: replay.parent(),
         execution_timeout,
         deadline_at,
+        context_headers: replay.context_headers().map(headers_value),
         ..export_run_defaults(exec)
     };
     let mut outcome = autumn_harvest::payload_codec::LossyDecodeOutcome::default();
@@ -1246,11 +1247,13 @@ pub(super) async fn history_export(
     })
 }
 
-/// The export fields that this backend never stores.
+/// The export fields that this backend never stores, and no context
+/// headers.
 ///
-/// The drive of a run feeds no queue name, no context headers and no start
-/// provenance to the workflow context. An export that carried one would
-/// make a replay diverge from the run, so each one stays `None`.
+/// The drive of a run feeds no queue name and no start provenance to the
+/// workflow context. An export that carried one would make a replay diverge
+/// from the run, so each one stays `None`. Each caller sets the stored
+/// context headers of the run with [`headers_value`].
 const fn export_run_defaults(exec: ExecutionId) -> HistoryExportRun {
     HistoryExportRun {
         workflow_name: String::new(),
@@ -1265,6 +1268,17 @@ const fn export_run_defaults(exec: ExecutionId) -> HistoryExportRun {
         parent_execution_id: None,
         start_provenance: None,
     }
+}
+
+/// The export cell of the stored context headers: a clear JSON map. This
+/// backend stores its run columns in the clear, so no codec decodes it.
+fn headers_value(headers: &std::collections::HashMap<String, String>) -> serde_json::Value {
+    serde_json::Value::Object(
+        headers
+            .iter()
+            .map(|(name, value)| (name.clone(), serde_json::Value::String(value.clone())))
+            .collect(),
+    )
 }
 
 /// The route template of the batch export, for its decode audit row.
@@ -1369,6 +1383,7 @@ impl HistoryBundleSource for SqliteHistorySource {
                     workflow_id: Some(row.workflow_id),
                     state: row.state,
                     parent_execution_id: row.parent,
+                    context_headers: row.context_headers.as_ref().map(headers_value),
                     ..export_run_defaults(row.exec_id)
                 },
                 last_history_event_at: row.last_history_event_at,
@@ -1409,6 +1424,7 @@ impl HistoryBundleSource for SqliteHistorySource {
                     workflow_id: Some(row.workflow_id),
                     state: row.state,
                     parent_execution_id: row.parent,
+                    context_headers: row.context_headers.as_ref().map(headers_value),
                     ..export_run_defaults(row.exec_id)
                 },
                 started_at: row.started_at,

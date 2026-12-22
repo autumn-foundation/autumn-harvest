@@ -289,3 +289,15 @@ attempt now gets the runtime recorder. So `ctx.metrics()` in an activity
 and an LLM budget refusal record too. Tests: the `quota_metric` tests of
 the SQLite `admission` and `completion_trigger` suites, and
 `a_run_budget_stops_further_llm_steps_once_exceeded`.
+
+**SQLite runs carry context headers.** The SQLite start route refused
+`context_headers`, and the runtime stored none. A SQLite run now stores its
+headers, and the workflow, each activity and each local activity read them,
+as on Postgres. A child, a retry, a continue-as-new, a reset, a fork, a
+rerun, a debounce, a batch and a batch start item keep them. A query, an
+update, the replay canary and the replay diagnosis replay with them. The
+history exports, the replay sample and the retention archive carry them. An
+erasure clears them. The run columns of this backend hold plain values, so
+no codec encodes the headers. Tests: the `context_headers` suite of the
+SQLite integration tests, `context_headers_parity` in the SQLite plugin
+suite, and `retention_archive_carries_the_context_headers`.

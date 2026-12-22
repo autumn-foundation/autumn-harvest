@@ -1020,7 +1020,7 @@ stores, so it can be a subset of the Postgres body.
 | `GET /workflows/{id}` | the run and the first 100 events |
 | `GET /workflows/{id}/history` | `after`, `limit`, `event_type` |
 | `GET /workflows/{id}/result` | `wait` |
-| `POST /workflows/{workflow_name}/start` | `workflow_id`, `input`, `memo`, `search_attrs`, `reuse_policy`, `completion_callbacks`. A value of `completion_callbacks` that does not decode answers `400`, and a target that the allowlist refuses answers `422`, as on Postgres. A start that a debounce, a batch or a throttle holds answers `202` with the Postgres body. A quota refusal answers `429`. A DAG answers `400`. Each call adds the Postgres audit row |
+| `POST /workflows/{workflow_name}/start` | `workflow_id`, `input`, `memo`, `search_attrs`, `reuse_policy`, `completion_callbacks`, `context_headers`. A value of `completion_callbacks` that does not decode answers `400`, and a target that the allowlist refuses answers `422`, as on Postgres. A start that a debounce, a batch or a throttle holds answers `202` with the Postgres body. A quota refusal answers `429`. A DAG answers `400`. Each call adds the Postgres audit row |
 | `POST /workflows/{workflow_name}/signal-with-start` | A DAG answers `400`. Each call adds the Postgres audit row |
 | `POST /workflows/{id}/signal/{signal_name}` | `Idempotency-Key` header or `idempotency_key` query. Each call adds one audit row on the run that took the signal. A malformed id or an unknown run adds one failed row |
 | `POST /workflows/{id}/cancel`, `/terminate` | optional `reason`. Each call adds one audit row on the run that it stopped. A malformed id or an unknown run adds one failed row |
@@ -1480,9 +1480,12 @@ coverage. So the body has the Postgres shape.
 - This backend has one shard, `0`. Another `shard_id` reads no run. The
   shard is unavailable with the reason `shard pool is not configured`, and
   the status is `partial`, as on Postgres.
-- `queue_name` and `context_headers` are `null`, and no start provenance
-  is exported. The drive of a run feeds none of them to the workflow, so
-  an export that carried one would make a replay diverge.
+- `queue_name` is `null`, and no start provenance is exported. The drive
+  of a run feeds neither to the workflow, so an export that carried one
+  would make a replay diverge.
+- `context_headers` holds the stored headers of the run, as on Postgres. A
+  run with no headers exports `null`. This backend stores the headers in
+  the clear, so no codec decodes them.
 - A run over `max_bytes` is a failure in the body. The request still
   answers `200`.
 
@@ -1501,8 +1504,8 @@ reads it unchanged.
   keeps its whole in-flight count in the manifest.
 - A canary run never enters the sample. The read compares the core canary
   prefix as a prefix, never as a `LIKE` pattern.
-- A fixture carries no context headers, no queue name and no start
-  provenance, as on the batch export.
+- A fixture carries the context headers of the run, but no queue name and
+  no start provenance, as on the batch export.
 - This backend has one shard, `0`. Another `shard_id` reads as unavailable.
   The body status is then `partial`, and the manifest status is
   `unavailable`.

@@ -173,7 +173,9 @@ fn exported_tier(document: &Value) -> &Value {
     &document["context_headers"]["tier"]
 }
 
-/// Replay an exported document on the core, as the determinism gate does.
+/// Replay an exported document of a parked run on the core, as the
+/// determinism gate does. The run waits for `go`, so the replay takes the
+/// in-flight path of the canary.
 async fn assert_document_replays(document: &Value) {
     let snapshot: HistorySnapshot =
         serde_json::from_value(document.clone()).expect("the document parses as a snapshot");
@@ -188,9 +190,8 @@ async fn assert_document_replays(document: &Value) {
     );
     let report = WorkflowReplayer::new()
         .register(vec![hdr_branch_info()])
-        .replay_from_json(&document.to_string())
-        .await
-        .unwrap();
+        .replay_canary_snapshot(snapshot)
+        .await;
     assert!(
         matches!(report.status, ReplayStatus::ReplaySucceeded),
         "{report}"
@@ -250,6 +251,7 @@ async fn a_batch_start_item_keeps_its_context_headers() {
         &client,
         "/workflows/batch_start",
         &json!({
+            "atomic": false,
             "items": [{
                 "workflow_name": "hdr_echo",
                 "workflow_id": "b-1",
