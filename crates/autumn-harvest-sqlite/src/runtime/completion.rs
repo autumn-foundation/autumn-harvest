@@ -11,16 +11,16 @@
 //! 1. A recorded fork and a quiet live fork fire nothing.
 //! 2. The shared plan of `autumn_harvest::completion_trigger` decides each
 //!    trigger: skip, record a resolved skip, or start the target.
-//! 3. A start first inserts its fires row. A row that exists is a dedupe.
-//! 4. The target starts with the run defaults, the fleet ceilings and the
+//! 3. An active admission gate on the target drops the start. Its fires
+//!    row records `admission_blocked`, and the block counts once.
+//! 4. A start then inserts its fires row. A row that exists is a dedupe.
+//! 5. The target starts with the run defaults, the fleet ceilings and the
 //!    tenant of its source. An oversized input records
-//!    `payload_too_large`. Any other start error aborts the terminal
-//!    transaction.
-//!
-//! A quota refusal at the target aborts the terminal transaction too. The
-//! Postgres outbox defers such a start instead. The SQLite outbox comes
-//! with the admission gate in a later slice, and it must land before a
-//! release.
+//!    `payload_too_large`.
+//! 6. A full quota at the target defers the start. The start rolls back to
+//!    its savepoint, and an outbox row keeps the encoded input and the
+//!    tenant. [`super::completion_outbox`] relays the row on a later pass.
+//!    Any other start error aborts the terminal transaction.
 //!
 //! Each metric goes through the shared helpers, on every terminal path.
 //!
@@ -30,18 +30,19 @@ use std::collections::HashMap;
 
 use autumn_harvest::WorkflowIdReusePolicy;
 use autumn_harvest::completion_trigger::{
-    CompletionTrigger, CompletionTriggerView, FirePlan, FireSource, OUTCOME_PAYLOAD_TOO_LARGE,
-    TerminalState, plan_trigger_fire,
+    CompletionTrigger, CompletionTriggerView, FirePlan, FireSource, OUTCOME_ADMISSION_BLOCKED,
+    OUTCOME_PAYLOAD_TOO_LARGE, TerminalState, plan_trigger_fire,
 };
 use autumn_harvest::event::ForkEffects;
 use autumn_harvest::info::WorkflowInfo;
+use autumn_harvest::payload_codec::PayloadCodecs;
 use autumn_harvest::telemetry::MetricsRecorder;
 use autumn_harvest::types::{ExecutionId, StartSource};
 use rusqlite::Connection;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::completion_trigger::{self as stored, SourceRun, TriggerFire};
+use crate::completion_trigger::{self as stored, NewOutboxRow, SourceRun, TriggerFire};
 use crate::error::{SqliteError, SqliteResult};
 use crate::shard_identity::IdMint;
 use crate::store;
@@ -70,6 +71,8 @@ pub struct TerminalEffects<'a> {
     pub metrics: &'a (dyn MetricsRecorder + Send + Sync),
     /// The id mint of a target run.
     pub mint: IdMint<'a>,
+    /// The codecs of the column form of an outbox input.
+    pub codecs: &'a PayloadCodecs,
 }
 
 /// Build the [`TerminalEffects`] of the runtime `$rt`.
@@ -87,6 +90,7 @@ macro_rules! terminal_effects {
                 $rt.shard_identity.as_ref(),
                 $rt.shard_router.as_ref(),
             ),
+            codecs: &$rt.payload_codecs,
         }
     };
 }
@@ -230,7 +234,7 @@ fn evaluate(
                     workflow_id: &target_workflow_id,
                     input,
                 };
-                start_target(conn, effects, exec, source, target, now)?;
+                start_target(conn, effects, exec, source, &target, now)?;
             }
         }
     }
@@ -261,6 +265,198 @@ struct Target<'a> {
     input: Value,
 }
 
+/// The shard of a target run: the slot of the mint, or 0.
+fn target_shard(effects: &TerminalEffects<'_>) -> i32 {
+    effects
+        .mint
+        .slot
+        .map_or(0, autumn_harvest::types::ShardId::as_i32)
+}
+
+/// Run `body` inside a savepoint of `conn`. An error rolls back each write
+/// of `body`, and the outer transaction goes on.
+///
+/// # Errors
+///
+/// Returns the error of `body`, or a persistence error of the savepoint.
+pub(super) fn in_savepoint<T>(
+    conn: &Connection,
+    body: impl FnOnce() -> SqliteResult<T>,
+) -> SqliteResult<T> {
+    conn.execute_batch("SAVEPOINT harvest_trigger_start")?;
+    match body() {
+        Ok(value) => {
+            conn.execute_batch("RELEASE harvest_trigger_start")?;
+            Ok(value)
+        }
+        Err(error) => {
+            conn.execute_batch("ROLLBACK TO harvest_trigger_start; RELEASE harvest_trigger_start")?;
+            Err(error)
+        }
+    }
+}
+
+/// One fresh target run of a trigger.
+pub(super) struct TargetStart<'a> {
+    /// The target type.
+    pub name: &'a str,
+    /// The workflow id of the target run.
+    pub workflow_id: &'a str,
+    /// The target input, as plaintext.
+    pub input: Value,
+    /// The tenant of the source run.
+    pub tenant: Option<&'a str>,
+    /// The source run. The target records it as its start source.
+    pub source: ExecutionId,
+}
+
+/// Start the target run in a savepoint, with the run defaults, the fleet
+/// ceilings and the tenant of its source.
+///
+/// A refusal rolls back each write of the start, so the caller can defer
+/// it. The caller checks the input cap and the gate first.
+///
+/// # Errors
+///
+/// Returns the start error, such as [`SqliteError::QuotaExceeded`].
+pub(super) fn start_target_run(
+    conn: &Connection,
+    effects: &TerminalEffects<'_>,
+    target: TargetStart<'_>,
+    now: i64,
+) -> SqliteResult<super::StartOutcome> {
+    let policy = effects.policies.get(target.name);
+    let admission = policy.as_ref().map(WorkflowPolicy::admission);
+    let mut config = fresh_run_config(policy.as_ref(), effects.ceilings, now)?;
+    config.tenant = target.tenant.map(str::to_string);
+    in_savepoint(conn, || {
+        let outcome = start_in_tx(
+            conn,
+            target.name,
+            Some(target.workflow_id),
+            target.input,
+            WorkflowIdReusePolicy::default(),
+            StartMatrix::Plain,
+            FreshRun {
+                config: &config,
+                started_at: now,
+                fields: RunFields {
+                    tenant: target.tenant,
+                    ..RunFields::default()
+                },
+                input_check: None,
+                admission,
+                gated: false,
+                mint: effects.mint,
+                superseded: Fire::All(effects),
+            },
+        )?;
+        if outcome.created {
+            store::stamp_start_source(
+                conn,
+                outcome.exec_id,
+                StartSource::CompletionTrigger.as_str(),
+                Some(&target.source.to_string()),
+            )?;
+        }
+        Ok(outcome)
+    })
+}
+
+/// Drop a target start that an active gate matches, as the Postgres
+/// evaluation does before its fires insert.
+///
+/// The fires row of the pair records `admission_blocked`. Its insert counts
+/// the block. A pair that resolved before counts a dedupe. Returns `true`
+/// when a gate matched.
+fn gate_blocks(
+    conn: &Connection,
+    effects: &TerminalEffects<'_>,
+    exec: ExecutionId,
+    trigger: Uuid,
+    target_name: &str,
+    now: i64,
+) -> SqliteResult<bool> {
+    let owner = effects
+        .policies
+        .get(target_name)
+        .and_then(|policy| policy.admission().owner);
+    let Some(gate) = super::admission::gate::blocking_gate(conn, target_name, owner)? else {
+        return Ok(false);
+    };
+    let inserted = stored::insert_fire(
+        conn,
+        exec,
+        trigger,
+        Some(OUTCOME_ADMISSION_BLOCKED),
+        Some((target_shard(effects), target_name)),
+        now * 1000,
+    )?;
+    tracing::info!(
+        trigger_id = %trigger,
+        target_workflow_name = %target_name,
+        reason = %gate.reason,
+        "completion trigger target blocked by an admission gate; dropped"
+    );
+    record_resolution(effects, trigger, inserted, |metrics, _| {
+        metrics.record_admission_blocked(gate.scope.kind_str(), &gate.reason);
+    });
+    Ok(true)
+}
+
+/// Defer a target start that the quota of its target refused.
+///
+/// The outbox row keeps the column form of the input, the tenant of the
+/// source and the start limits of the fire. The fire counts `started`, as
+/// on Postgres.
+fn defer_to_outbox(
+    conn: &Connection,
+    effects: &TerminalEffects<'_>,
+    exec: ExecutionId,
+    source: &SourceRun,
+    target: &Target<'_>,
+    now: i64,
+) -> SqliteResult<()> {
+    let target_name = target.trigger.target_workflow_name.as_str();
+    let admission = effects
+        .policies
+        .get(target_name)
+        .map(|policy| policy.admission().clone())
+        .unwrap_or_default();
+    let keys = admission.run_keys(&target.input)?;
+    let encoded = effects
+        .codecs
+        .encode_column(&target.input)
+        .map_err(crate::codec::user_error)?;
+    let priority = serde_json::to_string(&autumn_harvest::types::Priority::default())?;
+    stored::insert_outbox(
+        conn,
+        &NewOutboxRow {
+            source: exec,
+            trigger: target.trigger.id,
+            target_shard: target_shard(effects),
+            target_workflow_name: target_name,
+            target_workflow_id: target.workflow_id,
+            target_input: &encoded,
+            concurrency_key: keys.concurrency.as_deref(),
+            concurrency_limit: admission.concurrency.map(|c| c.limit),
+            priority: &priority,
+            max_workflow_input_bytes: admission.input_cap(),
+            tenant: source.tenant.as_deref(),
+        },
+        now * 1000,
+    )?;
+    tracing::debug!(
+        trigger_id = %target.trigger.id,
+        target_workflow_name = %target_name,
+        "completion trigger target quota is full; the start waits in the outbox"
+    );
+    effects
+        .metrics
+        .record_completion_trigger_fired(&target.trigger.id.to_string(), "started");
+    Ok(())
+}
+
 /// Insert the fires row of the pair, then start the target run.
 ///
 /// This backend has one queue (issue #2948). So a target runs on it,
@@ -270,74 +466,49 @@ fn start_target(
     effects: &TerminalEffects<'_>,
     exec: ExecutionId,
     source: &SourceRun,
-    target: Target<'_>,
+    target: &Target<'_>,
     now: i64,
 ) -> SqliteResult<()> {
     let trigger = target.trigger;
     let target_name = trigger.target_workflow_name.as_str();
-    let shard = effects
-        .mint
-        .slot
-        .map_or(0, autumn_harvest::types::ShardId::as_i32);
+    if gate_blocks(conn, effects, exec, trigger.id, target_name, now)? {
+        return Ok(());
+    }
     let inserted = stored::insert_fire(
         conn,
         exec,
         trigger.id,
         None,
-        Some((shard, target_name)),
+        Some((target_shard(effects), target_name)),
         now * 1000,
     )?;
     if !inserted {
         record_resolution(effects, trigger.id, false, |_, _| {});
         return Ok(());
     }
-    let policy = effects.policies.get(target_name);
-    let admission = policy.as_ref().map(WorkflowPolicy::admission);
-    let started = check_input_cap(
-        &target.input,
-        admission.map_or_else(
-            || AdmissionPolicy::default().input_cap(),
-            AdmissionPolicy::input_cap,
-        ),
-    )
-    .and_then(|()| {
-        let mut config = fresh_run_config(policy.as_ref(), effects.ceilings, now)?;
-        config.tenant.clone_from(&source.tenant);
-        start_in_tx(
+    let cap = effects.policies.get(target_name).map_or_else(
+        || AdmissionPolicy::default().input_cap(),
+        |policy| policy.admission().input_cap(),
+    );
+    let started = check_input_cap(&target.input, cap).and_then(|()| {
+        start_target_run(
             conn,
-            target_name,
-            Some(target.workflow_id),
-            target.input,
-            WorkflowIdReusePolicy::default(),
-            StartMatrix::Plain,
-            FreshRun {
-                config: &config,
-                started_at: now,
-                fields: RunFields {
-                    tenant: source.tenant.as_deref(),
-                    ..RunFields::default()
-                },
-                input_check: None,
-                admission,
-                gated: false,
-                mint: effects.mint,
-                superseded: Fire::All(effects),
+            effects,
+            TargetStart {
+                name: target_name,
+                workflow_id: target.workflow_id,
+                input: target.input.clone(),
+                tenant: source.tenant.as_deref(),
+                source: exec,
             },
+            now,
         )
     });
     let name = trigger.id.to_string();
     match started {
-        Ok(outcome) if outcome.created => {
-            store::stamp_start_source(
-                conn,
-                outcome.exec_id,
-                StartSource::CompletionTrigger.as_str(),
-                Some(&exec.to_string()),
-            )?;
-            effects
-                .metrics
-                .record_completion_trigger_fired(&name, "started");
-        }
+        Ok(outcome) if outcome.created => effects
+            .metrics
+            .record_completion_trigger_fired(&name, "started"),
         Ok(_) => effects
             .metrics
             .record_completion_trigger_fired(&name, "skipped"),
@@ -351,6 +522,9 @@ fn start_target(
             effects
                 .metrics
                 .record_completion_trigger_fired(&name, OUTCOME_PAYLOAD_TOO_LARGE);
+        }
+        Err(SqliteError::QuotaExceeded { .. }) => {
+            defer_to_outbox(conn, effects, exec, source, target, now)?;
         }
         Err(error) => return Err(error),
     }
@@ -431,6 +605,6 @@ impl super::SqliteRuntime {
         let effects = terminal_effects!(self);
         evaluate(&tx, &effects, exec, &source, state, now)?;
         tx.commit()?;
-        Ok(())
+        self.forget_sealed_strikes()
     }
 }

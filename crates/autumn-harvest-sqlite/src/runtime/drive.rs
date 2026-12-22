@@ -285,6 +285,9 @@ impl SqliteRuntime {
         // so a later pass drains the rest. Each fire removes its row, so the
         // loop still ends.
         let mut progress = self.fire_due_admissions(now, &mut first_error)?;
+        // A deferred trigger start is due work too. One scan relays a
+        // bounded batch, and a refused row backs off.
+        progress |= self.relay_completion_trigger_outbox(now)?;
         progress |= self.auto_resume_expired(now)?;
         // Each open batch job dispatches one bounded chunk per pass.
         progress |= self.drive_batch_jobs()?;
@@ -349,6 +352,7 @@ impl SqliteRuntime {
         let failure_now = move || now;
         let mut first_error = None;
         let mut progress = self.fire_due_admissions(now, &mut first_error)?;
+        progress |= self.relay_completion_trigger_outbox(now)?;
         progress |= self.auto_resume_expired(now)?;
         progress |= self.drive_batch_jobs()?;
         progress |= self.schedules_enabled && self.fire_due_schedules(now, &mut first_error)?;

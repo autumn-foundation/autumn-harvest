@@ -183,11 +183,13 @@ impl SqliteRuntime {
     /// #2026). The map holds only runs with a recent panic, so it stays small.
     ///
     /// The cache entry of each run that this connection sealed goes too. A
-    /// parked workflow of an ended run must not stay in memory.
+    /// parked workflow of an ended run must not stay in memory. Each run that
+    /// a committed start superseded is counted here, after the commit.
     pub(super) fn forget_sealed_strikes(&mut self) -> SqliteResult<()> {
         for exec in super::sealed_runs::drain(&self.conn)? {
             self.history_cache.forget(exec);
         }
+        self.count_superseded()?;
         if self.workflow_panic_strikes.is_empty() {
             return Ok(());
         }
@@ -200,6 +202,29 @@ impl SqliteRuntime {
         }
         for exec in sealed {
             self.workflow_panic_strikes.remove(&exec);
+        }
+        Ok(())
+    }
+
+    /// Count each run that a committed start superseded, as the Postgres
+    /// `emit_start_cancel_metrics` does after its commit.
+    ///
+    /// A run that the supersede ended at once counts its cancelled end here.
+    /// A running run counts its end at its next cycle.
+    fn count_superseded(&self) -> SqliteResult<()> {
+        for run in super::superseded_runs::drain(&self.conn)? {
+            if run.ended {
+                autumn_harvest::telemetry::emit_workflow_terminal(
+                    self.metrics.as_ref(),
+                    &run.workflow_name,
+                    super::engine_metrics::QUEUE,
+                    autumn_harvest::telemetry::WorkflowStatus::Cancelled,
+                );
+            }
+            autumn_harvest::telemetry::emit_concurrency_superseded(
+                self.metrics.as_ref(),
+                std::slice::from_ref(&run.workflow_name),
+            );
         }
         Ok(())
     }

@@ -81,7 +81,8 @@ fn event_text<'a>(ctx: &'a Context<'_>) -> rusqlite::Result<&'a str> {
     })
 }
 
-fn user_error(error: autumn_harvest::error::HarvestError) -> rusqlite::Error {
+/// A codec error as the `SQLite` error of a user function.
+pub fn user_error(error: autumn_harvest::error::HarvestError) -> rusqlite::Error {
     rusqlite::Error::UserFunctionError(Box::new(error))
 }
 

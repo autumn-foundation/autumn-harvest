@@ -85,9 +85,18 @@ shared fire plan. It writes the fires row and starts the target, with its
 run defaults, the fleet ceilings and the tenant of the source. A
 complete, a failure, a cancel, a terminate, a timeout and a parent-close
 cascade fire. A retry, a continue-as-new, a replaced prior, a reset source
-and a recorded or quiet fork do not. A trigger start does not check an
-admission gate yet, and a quota refusal at its target rolls back the
-terminal of the source. The next slice adds the gate check and the
-outbox, and it must land before a release. Tests: `completion_trigger` in
+and a recorded or quiet fork do not. Tests: `completion_trigger` in
 the SQLite integration suite, `completion_trigger_parity` in the SQLite
 plugin suite, and the driver tests of the plugin.
+
+**Completion trigger starts take the gate and the quota outbox on
+SQLite.** An active admission gate on the target now drops the start and
+records `admission_blocked`, as on Postgres. A full quota at the target
+defers the start to an outbox row with the encoded input and the tenant,
+and each drive pass relays the due rows with the Postgres batch, retry
+slots and 5 s backoff. A target start that supersedes a run counts
+`harvest.concurrency.superseded` after the commit, and a rollback counts
+nothing. Each latest-wins start on SQLite now counts it. `next_wake_at`
+reports a due outbox row, and the codec rotation sweep converts its input.
+Tests: `completion_trigger::admission` and `completion_trigger::outbox`
+in the SQLite integration suite, and `next_wake_at`.

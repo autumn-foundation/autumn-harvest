@@ -336,7 +336,8 @@ fn supersede_oldest(
     let plan = concurrency::supersede_plan(others.len(), 0, limit);
     for (id, state) in others.iter().take(plan.shed) {
         let id: ExecutionId = id.parse().map_err(|_| SqliteError::corrupt("exec_id"))?;
-        if state == crate::pause::PAUSED_STATE {
+        let ended = state == crate::pause::PAUSED_STATE;
+        if ended {
             crate::composition::cancel_execution(
                 conn,
                 id,
@@ -347,6 +348,7 @@ fn supersede_oldest(
         } else {
             crate::store::request_cancel(conn, id, concurrency::SUPERSEDE_CANCEL_REASON)?;
         }
+        super::superseded_runs::record(conn, workflow_name, ended)?;
     }
     Ok(())
 }

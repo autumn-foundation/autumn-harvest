@@ -1617,9 +1617,9 @@ gate binds each process on the file, and it survives a restart.
 
 - `GET /admin/gates` lists each gate that is not lifted, expired gates too.
   Its `producers` block holds the Postgres contract entry of each start
-  producer of this backend. A completion trigger start does not check a
-  gate yet, and this backend has no transactional start. So the block
-  leaves them out.
+  producer of this backend, the completion trigger and its outbox relay
+  included. This backend has no transactional start, so the block leaves
+  it out.
 - `POST /admin/gates` answers `201` with the gate. A blank reason is a
   `400`, and a full cap is a `429`. Each refusal adds one failed audit row.
 - `DELETE /admin/gates/{id}` answers `{"lifted": true}`. A lift of an

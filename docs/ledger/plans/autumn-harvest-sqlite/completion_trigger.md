@@ -81,3 +81,37 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 | # | Statement | Access |
 |---|---|---|
 | 1 | `SELECT workflow_name, workflow_id, state, error, output_json, tenant, start_source FROM harvest_exec...` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
+
+## `insert_outbox`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `INSERT INTO harvest_completion_trigger_outbox (id, source_exec_id, trigger_id, target_shard, target_...` | no table |
+
+## `query_outbox`
+
+Statements: 3. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT id, source_exec_id, trigger_id, target_workflow_name, target_workflow_id, target_input, max_w...` (`next_attempt_at IS NULL`) | `harvest_completion_trigger_outbox`: Search on `idx_harvest_completion_trigger_outbox_next_attempt` |
+| 2 | `SELECT id, source_exec_id, trigger_id, target_workflow_name, target_workflow_id, target_input, max_w...` (`next_attempt_at <= ?1`) | `harvest_completion_trigger_outbox`: Search on `idx_harvest_completion_trigger_outbox_next_attempt` |
+| 3 | `SELECT id, source_exec_id, trigger_id, target_workflow_name, target_workflow_id, target_input, max_w...` (`next_attempt_at IS NULL`, `OFFSET`) | `harvest_completion_trigger_outbox`: Search on `idx_harvest_completion_trigger_outbox_next_attempt` |
+
+## `delete_outbox`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `DELETE FROM harvest_completion_trigger_outbox WHERE id = ?1` | `harvest_completion_trigger_outbox`: Search on `sqlite_autoindex_harvest_completion_trigger_outbox_1` |
+
+## `stamp_outbox_backoff`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `UPDATE harvest_completion_trigger_outbox SET next_attempt_at = ?2 WHERE id = ?1` | `harvest_completion_trigger_outbox`: Search on `sqlite_autoindex_harvest_completion_trigger_outbox_1` |

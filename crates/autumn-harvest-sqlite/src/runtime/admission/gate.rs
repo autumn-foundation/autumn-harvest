@@ -34,19 +34,22 @@ const SHARD: i32 = 0;
 
 /// The start producers of this backend, in the Postgres contract.
 ///
-/// This backend has no completion trigger and no cross-shard relay. A
-/// transactional start on a caller connection is a Postgres feature. So the
-/// list leaves out those producers.
+/// A completion trigger checks the gate in the terminal transaction of its
+/// source. The outbox relay of a deferred trigger start checks it again at
+/// relay time. A transactional start on a caller connection is a Postgres
+/// feature, so the list leaves out that producer.
 #[must_use]
 pub fn producer_contract() -> Vec<ProducerContractEntry> {
     let served = [
         StartProducer::Api,
         StartProducer::BatchStart,
+        StartProducer::CompletionTrigger,
         StartProducer::WebhookDelegate,
         StartProducer::Scheduler,
         StartProducer::Debounce,
         StartProducer::Throttle,
         StartProducer::EventBatch,
+        StartProducer::CompletionTriggerOutbox,
         StartProducer::Outbox,
     ]
     .map(StartProducer::as_str);

@@ -23,6 +23,10 @@
 //! - an open batch job. Each drive dispatches a chunk of it, so the job is
 //!   due again at once. Its wake is its last write, and never before the
 //!   bound of the read;
+//! - a deferred completion trigger start. An untried row is due at its
+//!   write, and a refused row at the end of its backoff. Neither is due
+//!   before the bound of the read, because the relay of a drive moves the
+//!   backoff of each row that it refuses;
 //! - the recheck of a cost hold, while its signal is high and a task of a
 //!   held type is ready. The runtime adds it with [`has_ready_task_of`],
 //!   because the hold lives in memory.
@@ -129,6 +133,12 @@ SELECT MIN(at) FROM (
     UNION ALL
     SELECT MAX(MAX(updated_at) / 1000, ?3 + 1) FROM harvest_batch_jobs
      WHERE status IN ('Pending', 'Running')
+    UNION ALL
+    SELECT MAX(MIN(created_at_us) / 1000, ?3 + 1) FROM harvest_completion_trigger_outbox
+     WHERE next_attempt_at IS NULL
+    UNION ALL
+    SELECT MAX(MIN(next_attempt_at), ?3 + 1) FROM harvest_completion_trigger_outbox
+     WHERE next_attempt_at IS NOT NULL
 ) WHERE at > ?3"
 );
 

@@ -56,11 +56,19 @@ pub(crate) struct CodecColumn {
 ///
 /// The run columns of this backend hold plain values, so they are not
 /// listed. The entity state trigger copies the value field of a stored
-/// event, so its snapshot holds the ciphertext of that event.
-pub(crate) const CODEC_COLUMNS: &[CodecColumn] = &[CodecColumn {
-    table: "harvest_entity_state",
-    column: "snapshot",
-}];
+/// event, so its snapshot holds the ciphertext of that event. A deferred
+/// completion trigger start keeps the column form of its input, as on
+/// Postgres.
+pub(crate) const CODEC_COLUMNS: &[CodecColumn] = &[
+    CodecColumn {
+        table: "harvest_entity_state",
+        column: "snapshot",
+    },
+    CodecColumn {
+        table: "harvest_completion_trigger_outbox",
+        column: "target_input",
+    },
+];
 
 /// Where the column pass of one key stopped. The runtime keeps it in
 /// memory, as the Postgres codecs keep theirs.

@@ -243,8 +243,12 @@ async fn a_full_target_quota_defers_the_start_to_the_outbox() {
         f.metrics.take_bypassed(),
         vec!["completion_trigger_outbox".to_string()]
     );
+    f.rt.send_signal(target.exec, "go", json!(null)).unwrap();
+    let state = f.rt.run_until_blocked(target.exec).await.unwrap();
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
     f.assert_replays(source).await;
     f.assert_replays(target.exec).await;
+    f.assert_replays(blocker).await;
 }
 
 /// Mirrors `quota_blocked_outbox_row_gets_backoff_and_does_not_starve_a_sibling_row`.

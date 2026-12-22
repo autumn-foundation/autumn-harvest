@@ -1,0 +1,218 @@
+//! The relay of the completion trigger outbox.
+//!
+//! A full quota at a trigger target defers the start to an outbox row. Each
+//! drive pass relays the due rows, as the Postgres timeout pass does with
+//! `enforce_completion_triggers_outbox_with_codecs`. The rules follow it:
+//!
+//! - One pass reads at most [`CLAIM_BATCH_LIMIT`] rows. [`RETRY_SLOTS`] of
+//!   them go to rows whose backoff ended, so neither backlog starves the
+//!   other. A retry slot that no retry needs goes to an untried row.
+//! - A target that exists in any state is a delivery. The row goes, and the
+//!   relay counts a bypass.
+//! - An active gate drops the start. The row goes, its fires row records
+//!   `admission_blocked`, and the relay counts the block.
+//! - An input over the cap of the fire never fits. The row goes, and its
+//!   fires row records `payload_too_large`.
+//! - A full quota, an input that does not decode and any other start error
+//!   keep the row. Its next attempt moves [`BACKOFF_MS`] past the runtime
+//!   clock.
+//! - The start takes the run defaults, the fleet ceilings and the
+//!   concurrency policy that hold at relay time, and the tenant of the row.
+//!
+//! One writer holds the file, so a relay needs no claim lock. Each row
+//! commits in its own transaction, and the counters follow the commit.
+
+use autumn_harvest::admission_gate::StartProducer;
+use autumn_harvest::completion_trigger::{OUTCOME_ADMISSION_BLOCKED, OUTCOME_PAYLOAD_TOO_LARGE};
+use rusqlite::{Connection, TransactionBehavior};
+
+use crate::completion_trigger::{self as stored, OutboxRow};
+use crate::error::{SqliteError, SqliteResult};
+use crate::store;
+
+use super::SqliteRuntime;
+use super::checks::check_input_cap;
+use super::completion::{TargetStart, TerminalEffects, start_target_run, terminal_effects};
+
+/// The rows that one pass reads, as on Postgres.
+const CLAIM_BATCH_LIMIT: usize = 50;
+
+/// The slots of a batch that go to rows whose backoff ended, as on Postgres.
+const RETRY_SLOTS: usize = 10;
+
+/// The backoff of a refused relay, in milliseconds. Postgres uses 5 s for a
+/// full quota and for each other refusal.
+const BACKOFF_MS: i64 = 5_000;
+
+/// The longest gate reason that a block counter carries, in characters, as
+/// the Postgres start primitive cuts it.
+const REASON_LABEL_CHARS: usize = 64;
+
+/// What the relay did with one row.
+enum Relayed {
+    /// The target runs. The row is gone.
+    Delivered,
+    /// A gate dropped the start. The row is gone.
+    Blocked { scope_kind: String, reason: String },
+    /// The input never fits. The row is gone.
+    TooLarge,
+    /// The row waits for its next attempt.
+    BackedOff,
+}
+
+/// `reason` cut to [`REASON_LABEL_CHARS`] characters, so the label of a
+/// block counter stays bounded.
+fn reason_label(reason: &str) -> &str {
+    reason
+        .char_indices()
+        .nth(REASON_LABEL_CHARS)
+        .map_or(reason, |(at, _)| &reason[..at])
+}
+
+/// Relay one outbox row in the open transaction `conn`.
+fn relay_row(
+    conn: &Connection,
+    effects: &TerminalEffects<'_>,
+    row: &OutboxRow,
+    now: i64,
+) -> SqliteResult<Relayed> {
+    let backoff = |conn: &Connection| {
+        stored::stamp_outbox_backoff(conn, &row.id, now + BACKOFF_MS).map(|()| Relayed::BackedOff)
+    };
+    let input = match effects.codecs.decode_column(&row.target_input) {
+        Ok(input) => input,
+        Err(error) => {
+            tracing::warn!(
+                outbox_id = %row.id,
+                error = %error,
+                "outbox input could not be decoded; the row stays pending"
+            );
+            return backoff(conn);
+        }
+    };
+    let name = row.target_workflow_name.as_str();
+    if store::newest_execution_by_key(conn, name, &row.target_workflow_id)?.is_some() {
+        stored::delete_outbox(conn, &row.id)?;
+        return Ok(Relayed::Delivered);
+    }
+    let owner = effects
+        .policies
+        .get(name)
+        .and_then(|policy| policy.admission().owner);
+    if let Some(gate) = super::admission::gate::blocking_gate(conn, name, owner)? {
+        stored::delete_outbox(conn, &row.id)?;
+        stored::set_fire_outcome(
+            conn,
+            row.source_exec_id,
+            row.trigger_id,
+            OUTCOME_ADMISSION_BLOCKED,
+        )?;
+        return Ok(Relayed::Blocked {
+            scope_kind: gate.scope.kind_str().to_string(),
+            reason: gate.reason,
+        });
+    }
+    if let Err(error) = check_input_cap(&input, row.max_workflow_input_bytes) {
+        if !matches!(error, SqliteError::PayloadTooLarge { .. }) {
+            return Err(error);
+        }
+        tracing::error!(
+            target_workflow = %name,
+            error = %error,
+            "completion trigger outbox: oversized input payload; deleting outbox row"
+        );
+        stored::delete_outbox(conn, &row.id)?;
+        stored::set_fire_outcome(
+            conn,
+            row.source_exec_id,
+            row.trigger_id,
+            OUTCOME_PAYLOAD_TOO_LARGE,
+        )?;
+        return Ok(Relayed::TooLarge);
+    }
+    let started = start_target_run(
+        conn,
+        effects,
+        TargetStart {
+            name,
+            workflow_id: &row.target_workflow_id,
+            input,
+            tenant: row.tenant.as_deref(),
+            source: row.source_exec_id,
+        },
+        now,
+    );
+    match started {
+        Ok(_) => {
+            stored::delete_outbox(conn, &row.id)?;
+            Ok(Relayed::Delivered)
+        }
+        Err(SqliteError::QuotaExceeded { key, .. }) => {
+            tracing::debug!(
+                outbox_id = %row.id,
+                quota_key = %key,
+                "completion trigger outbox: the target quota is still full; the row backs off"
+            );
+            backoff(conn)
+        }
+        Err(error) => {
+            tracing::error!(
+                outbox_id = %row.id,
+                error = %error,
+                "completion trigger outbox: the target start failed; the row backs off"
+            );
+            backoff(conn)
+        }
+    }
+}
+
+impl SqliteRuntime {
+    /// Relay the due rows of the completion trigger outbox at `now`, in
+    /// epoch milliseconds. Returns `true` when a row left the outbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error. A refused start is no error: its row
+    /// backs off.
+    pub(super) fn relay_completion_trigger_outbox(&mut self, now: i64) -> SqliteResult<bool> {
+        let rows = stored::due_outbox(&self.conn, now, CLAIM_BATCH_LIMIT, RETRY_SLOTS)?;
+        let mut progress = false;
+        for row in rows {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let effects = terminal_effects!(self);
+            let relayed = relay_row(&tx, &effects, &row, now)?;
+            tx.commit()?;
+            progress |= !matches!(relayed, Relayed::BackedOff);
+            match relayed {
+                Relayed::Delivered => self
+                    .metrics
+                    .record_admission_bypassed(StartProducer::CompletionTriggerOutbox.as_str()),
+                Relayed::Blocked { scope_kind, reason } => {
+                    tracing::info!(
+                        reason = %reason,
+                        "completion trigger outbox: an admission gate blocked the target; dropped the row"
+                    );
+                    self.metrics
+                        .record_admission_blocked(&scope_kind, reason_label(&reason));
+                }
+                Relayed::TooLarge | Relayed::BackedOff => {}
+            }
+        }
+        self.forget_sealed_strikes()?;
+        Ok(progress)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_reason_label_keeps_64_characters() {
+        let reason = "é".repeat(70);
+        assert_eq!(reason_label(&reason).chars().count(), REASON_LABEL_CHARS);
+        assert_eq!(reason_label("short"), "short");
+    }
+}

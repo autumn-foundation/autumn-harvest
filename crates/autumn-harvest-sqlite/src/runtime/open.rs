@@ -320,6 +320,9 @@ impl SqliteRuntime {
         // Record each run that this connection seals, so the history cache
         // can drop it. The objects are `TEMP`, so the file never holds them.
         conn.execute_batch(super::sealed_runs::INSTALL)?;
+        // Record each run that a start supersedes, so the runtime counts it
+        // after the commit.
+        conn.execute_batch(super::superseded_runs::INSTALL)?;
         // Each append and each replay load goes through the codec functions.
         crate::codec::install_identity(conn)?;
         // Single-server crash recovery. A process that exited without finalizing

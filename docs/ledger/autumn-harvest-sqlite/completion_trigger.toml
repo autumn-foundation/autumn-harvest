@@ -63,3 +63,35 @@ kind = ["read"]
 tables = ["harvest_executions"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/completion_trigger.md"
+
+["insert_outbox"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_completion_trigger_outbox"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/completion_trigger.md"
+
+["query_outbox"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_completion_trigger_outbox"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/completion_trigger.md"
+
+["delete_outbox"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_completion_trigger_outbox"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/completion_trigger.md"
+
+["stamp_outbox_backoff"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_completion_trigger_outbox"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/completion_trigger.md"

@@ -326,3 +326,225 @@ pub(crate) fn load_source(conn: &Connection, exec: ExecutionId) -> SqliteResult<
     run.output = output.map(|text| serde_json::from_str(&text)).transpose()?;
     Ok(Some(run))
 }
+
+/// One target start that waits in the outbox, as on Postgres.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OutboxRow {
+    /// The row id.
+    pub(crate) id: String,
+    /// The source run of the fire.
+    pub(crate) source_exec_id: ExecutionId,
+    /// The trigger of the fire.
+    pub(crate) trigger_id: Uuid,
+    /// The target type.
+    pub(crate) target_workflow_name: String,
+    /// The workflow id of the target run.
+    pub(crate) target_workflow_id: String,
+    /// The column form of the target input.
+    pub(crate) target_input: Value,
+    /// The input cap of the fire. Zero means no cap.
+    pub(crate) max_workflow_input_bytes: u64,
+    /// The tenant of the source run. The target run gets it.
+    pub(crate) tenant: Option<String>,
+}
+
+/// The values of a new outbox row.
+pub(crate) struct NewOutboxRow<'a> {
+    /// The source run of the fire.
+    pub(crate) source: ExecutionId,
+    /// The trigger of the fire.
+    pub(crate) trigger: Uuid,
+    /// The shard of the target.
+    pub(crate) target_shard: i32,
+    /// The target type.
+    pub(crate) target_workflow_name: &'a str,
+    /// The workflow id of the target run.
+    pub(crate) target_workflow_id: &'a str,
+    /// The column form of the target input.
+    pub(crate) target_input: &'a Value,
+    /// The concurrency key of the target input, if its type has one.
+    pub(crate) concurrency_key: Option<&'a str>,
+    /// The concurrency limit of the target type, if it has one.
+    pub(crate) concurrency_limit: Option<u32>,
+    /// The JSON of the start priority.
+    pub(crate) priority: &'a str,
+    /// The input cap of the fire.
+    pub(crate) max_workflow_input_bytes: u64,
+    /// The tenant of the source run.
+    pub(crate) tenant: Option<&'a str>,
+}
+
+/// Write one outbox row. The row is due at once.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub(crate) fn insert_outbox(
+    conn: &Connection,
+    row: &NewOutboxRow<'_>,
+    now_us: i64,
+) -> SqliteResult<()> {
+    conn.prepare_cached(
+        "INSERT INTO harvest_completion_trigger_outbox (id, source_exec_id, trigger_id, \
+           target_shard, target_workflow_name, target_workflow_id, target_input, queue_name, \
+           concurrency_key, concurrency_limit, priority, max_workflow_input_bytes, \
+           created_at_us, tenant) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, ?11, ?12, ?13)",
+    )?
+    .execute(params![
+        Uuid::new_v4().to_string(),
+        row.source.to_string(),
+        row.trigger.to_string(),
+        row.target_shard,
+        row.target_workflow_name,
+        row.target_workflow_id,
+        serde_json::to_string(row.target_input)?,
+        row.concurrency_key,
+        row.concurrency_limit,
+        row.priority,
+        i64::try_from(row.max_workflow_input_bytes).unwrap_or(i64::MAX),
+        now_us,
+        row.tenant,
+    ])?;
+    Ok(())
+}
+
+/// The columns of an outbox row, in the order of [`RawOutbox::read`].
+const OUTBOX_COLUMNS: &str = "id, source_exec_id, trigger_id, target_workflow_name, \
+     target_workflow_id, target_input, max_workflow_input_bytes, tenant \
+     FROM harvest_completion_trigger_outbox";
+
+/// The text columns of one outbox row, before the parse.
+struct RawOutbox {
+    id: String,
+    source_exec_id: String,
+    trigger_id: String,
+    target_workflow_name: String,
+    target_workflow_id: String,
+    target_input: String,
+    max_workflow_input_bytes: i64,
+    tenant: Option<String>,
+}
+
+impl RawOutbox {
+    fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            source_exec_id: row.get(1)?,
+            trigger_id: row.get(2)?,
+            target_workflow_name: row.get(3)?,
+            target_workflow_id: row.get(4)?,
+            target_input: row.get(5)?,
+            max_workflow_input_bytes: row.get(6)?,
+            tenant: row.get(7)?,
+        })
+    }
+
+    fn parse(self) -> SqliteResult<OutboxRow> {
+        Ok(OutboxRow {
+            id: self.id,
+            source_exec_id: self
+                .source_exec_id
+                .parse()
+                .map_err(|_| SqliteError::corrupt("outbox source_exec_id"))?,
+            trigger_id: Uuid::parse_str(&self.trigger_id)
+                .map_err(|_| SqliteError::corrupt("outbox trigger_id"))?,
+            target_workflow_name: self.target_workflow_name,
+            target_workflow_id: self.target_workflow_id,
+            target_input: serde_json::from_str(&self.target_input)?,
+            max_workflow_input_bytes: u64::try_from(self.max_workflow_input_bytes).unwrap_or(0),
+            tenant: self.tenant,
+        })
+    }
+}
+
+/// Run `sql` with `args` and parse each outbox row that it reads.
+fn query_outbox(
+    conn: &Connection,
+    sql: &str,
+    args: impl rusqlite::Params,
+) -> SqliteResult<Vec<OutboxRow>> {
+    let raw: Vec<RawOutbox> = conn
+        .prepare_cached(sql)?
+        .query_map(args, RawOutbox::read)?
+        .collect::<Result<_, _>>()?;
+    raw.into_iter().map(RawOutbox::parse).collect()
+}
+
+/// The outbox rows of one relay pass, as the Postgres relay claims them.
+///
+/// The pass reads three tiers, so neither backlog starves the other:
+///
+/// 1. The oldest rows that no relay tried, up to `batch - reserved`.
+/// 2. The rows whose backoff ended at or before `now_ms`, the earliest
+///    first, up to the rest of the batch.
+/// 3. More untried rows, up to the retry slots that tier 2 left.
+///
+/// # Errors
+///
+/// Returns a persistence error, or [`SqliteError::Corrupt`] for a damaged
+/// row.
+pub(crate) fn due_outbox(
+    conn: &Connection,
+    now_ms: i64,
+    batch: usize,
+    reserved: usize,
+) -> SqliteResult<Vec<OutboxRow>> {
+    let limit = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+    let mut rows = query_outbox(
+        conn,
+        &format!(
+            "SELECT {OUTBOX_COLUMNS} WHERE next_attempt_at IS NULL \
+             ORDER BY created_at_us, rowid LIMIT ?1"
+        ),
+        [limit(batch.saturating_sub(reserved))],
+    )?;
+    let fresh = rows.len();
+    let retry_limit = batch.saturating_sub(fresh);
+    let retries = query_outbox(
+        conn,
+        &format!(
+            "SELECT {OUTBOX_COLUMNS} WHERE next_attempt_at <= ?1 \
+             ORDER BY next_attempt_at, created_at_us, rowid LIMIT ?2"
+        ),
+        params![now_ms, limit(retry_limit)],
+    )?;
+    let unused = retry_limit.saturating_sub(retries.len());
+    rows.extend(retries);
+    if unused > 0 {
+        rows.extend(query_outbox(
+            conn,
+            &format!(
+                "SELECT {OUTBOX_COLUMNS} WHERE next_attempt_at IS NULL \
+                 ORDER BY created_at_us, rowid LIMIT ?1 OFFSET ?2"
+            ),
+            [limit(unused), limit(fresh)],
+        )?);
+    }
+    Ok(rows)
+}
+
+/// Delete the outbox row `id`. Returns `false` when no row was deleted.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub(crate) fn delete_outbox(conn: &Connection, id: &str) -> SqliteResult<bool> {
+    let deleted = conn
+        .prepare_cached("DELETE FROM harvest_completion_trigger_outbox WHERE id = ?1")?
+        .execute([id])?;
+    Ok(deleted > 0)
+}
+
+/// Move the next attempt of the outbox row `id` to `at_ms`.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub(crate) fn stamp_outbox_backoff(conn: &Connection, id: &str, at_ms: i64) -> SqliteResult<()> {
+    conn.prepare_cached(
+        "UPDATE harvest_completion_trigger_outbox SET next_attempt_at = ?2 WHERE id = ?1",
+    )?
+    .execute(params![id, at_ms])?;
+    Ok(())
+}

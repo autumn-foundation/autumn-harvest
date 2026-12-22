@@ -499,6 +499,8 @@ Each producer follows the Postgres contract:
 | Manual trigger, DAG trigger | Refused before the run budget or the run limit. |
 | Backfill | Each slot fails with the gate text. |
 | `start_workflow_undeferred` (the outbox relay) | Exempt: the start was accepted before the gate. |
+| Completion trigger | The start is dropped. The fires row records `admission_blocked`. |
+| Completion trigger outbox relay | The row is dropped. The fires row records `admission_blocked`. |
 
 A continue-as-new, a retry and a child admit no new start, so no gate
 applies. `admission_producer_contract` lists the producers of this
@@ -2381,15 +2383,44 @@ rt.sync_completion_triggers(&[trigger])?;
 - The target takes its run defaults, the operator override, the fleet
   ceilings and the tenant of its source. It records `start_source =
   completion_trigger` and the source exec id.
+- An active admission gate on the target drops the start. The fires row
+  records `admission_blocked`, and `harvest.admission.blocked` counts the
+  block once.
 - An oversized target input records `payload_too_large` and starts
-  nothing. Any other start error rolls back the terminal transaction.
+  nothing.
+- A full quota at the target defers the start to
+  `harvest_completion_trigger_outbox`. The row keeps the column form of
+  the input and the tenant of the source. Any other start error rolls back
+  the terminal transaction.
+- A latest-wins target counts `harvest.concurrency.superseded` for each
+  run that it sheds, after the commit. A rollback counts nothing.
 - `evaluate_completion_triggers` delivers a terminal again. A resolved
   pair dedupes, so a repeat starts no second target.
 
+Each drive pass relays the due outbox rows, as the Postgres timeout pass
+does. A pass reads at most 50 rows, and 10 of them go to rows whose
+backoff ended. A retry slot that no retry needs goes to an untried row.
+
+- A target that exists in any state is a delivery. The row goes, and
+  `harvest.admission.bypassed` counts `completion_trigger_outbox`.
+- An active gate drops the row and records `admission_blocked`.
+- An input over the cap of the fire drops the row and records
+  `payload_too_large`.
+- A full quota, an input that does not decode and any other start error
+  keep the row. Its next attempt moves 5 s past the runtime clock.
+- The start takes the run defaults, the fleet ceilings and the
+  concurrency policy at relay time, and the tenant of the row.
+
+`next_wake_at` reports an untried row at its write, and a refused row at
+the end of its backoff. The codec rotation sweep converts the outbox
+input too.
+
 One file holds every run, so a trigger never crosses a shard. The
-Postgres cross-shard tests have no twin. The routes of
+Postgres cross-shard tests have no twin. One writer holds the file, so
+two relay tests have no twin either. No row targets a shard with no pool,
+and no peer claims a row while its backoff is stamped. The routes of
 `/admin/completion-triggers` answer `501` until their slice (#2941). See
-[§12](#12-gaps-and-follow-ups) for the gate and quota gaps.
+[§12](#12-gaps-and-follow-ups) for the queue gap.
 
 ---
 
@@ -2863,11 +2894,7 @@ a subset of the Postgres checks. These gaps have no child issue yet, so they
 cite the epic. The offload threshold of a payload store is accepted and
 ignored too. The store holds fan-out writer results only (#2945).
 
-A completion trigger start does not check an admission gate yet, and its
-`queue_name` is accepted and ignored. A quota refusal at its target rolls
-back the terminal transaction of the source. Postgres defers such a start
-to its outbox instead. The gate check and the outbox are the next slice of
-#2941, and they must land before a release.
+The `queue_name` of a completion trigger is accepted and ignored (#2948).
 
 ### The parity guard (issue #2942)
 
