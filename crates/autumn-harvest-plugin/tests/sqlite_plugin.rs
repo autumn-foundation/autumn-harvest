@@ -148,6 +148,9 @@ mod canary_parity;
 #[path = "sqlite_plugin/history_export_parity.rs"]
 mod history_export_parity;
 
+#[path = "sqlite_plugin/context_headers_parity.rs"]
+mod context_headers_parity;
+
 #[path = "sqlite_plugin/replay_sample_parity.rs"]
 mod replay_sample_parity;
 

@@ -7,6 +7,8 @@
 //!
 //! [`SqliteReader::stored_replay_input`]: crate::SqliteReader::stored_replay_input
 
+use std::collections::HashMap;
+
 use jiff::Timestamp;
 use rusqlite::{Connection, params};
 
@@ -40,6 +42,8 @@ pub struct HistoryExportRow {
     pub state: String,
     /// The parent run, for a child run.
     pub parent: Option<autumn_harvest::ExecutionId>,
+    /// The ambient context headers of the run.
+    pub context_headers: Option<HashMap<String, String>>,
     /// The time of the newest event. A run with no event time takes its
     /// close time, then its start time, then the Unix epoch.
     pub last_history_event_at: Timestamp,
@@ -52,9 +56,10 @@ pub struct HistoryExportRow {
 /// Postgres keys a run the same way, with its row creation time last. The
 /// updated window and the order both read that key, as on Postgres.
 const ROWS_SQL: &str = "\
-    SELECT exec_id, workflow_name, workflow_id, state, parent_exec_id, last_at \
+    SELECT exec_id, workflow_name, workflow_id, state, parent_exec_id, last_at, \
+           context_headers \
       FROM (SELECT x.exec_id, x.workflow_name, x.workflow_id, x.state, \
-                   x.parent_exec_id, \
+                   x.parent_exec_id, x.context_headers, \
                    COALESCE((SELECT MAX(e.recorded_at) FROM harvest_events e \
                               WHERE e.exec_id = x.exec_id), \
                             x.closed_at, x.started_at, 0) AS last_at \
@@ -92,13 +97,14 @@ pub fn history_export_rows(
                     row.get::<_, String>(3)?,
                     row.get::<_, Option<String>>(4)?,
                     row.get::<_, i64>(5)?,
+                    row.get::<_, Option<String>>(6)?,
                 ))
             },
         )?
         .collect::<Result<Vec<_>, _>>()?;
     rows.into_iter()
         .map(
-            |(exec_id, workflow_name, workflow_id, state, parent, last_at)| {
+            |(exec_id, workflow_name, workflow_id, state, parent, last_at, headers)| {
                 Ok(HistoryExportRow {
                     exec_id: parse_exec(&exec_id, "exec_id")?,
                     workflow_name,
@@ -107,6 +113,7 @@ pub fn history_export_rows(
                     parent: parent
                         .map(|parent| parse_exec(&parent, "parent_exec_id"))
                         .transpose()?,
+                    context_headers: crate::store::parse_context_headers(headers.as_deref())?,
                     last_history_event_at: autumn_harvest::time::from_microsecond_clamped(last_at),
                 })
             },
@@ -149,6 +156,8 @@ pub struct HistorySampleRow {
     pub state: String,
     /// The parent run, for a child run.
     pub parent: Option<autumn_harvest::ExecutionId>,
+    /// The ambient context headers of the run.
+    pub context_headers: Option<HashMap<String, String>>,
     /// The start time of the run. A run with no start time takes the Unix
     /// epoch.
     pub started_at: Timestamp,
@@ -172,7 +181,8 @@ macro_rules! sample_sql {
         concat!(
             "WITH ranked AS ( \
                 SELECT x.exec_id, x.workflow_name, x.workflow_id, x.state, \
-                       x.parent_exec_id, COALESCE(x.started_at, 0) AS started_at, \
+                       x.parent_exec_id, x.context_headers, \
+                       COALESCE(x.started_at, 0) AS started_at, \
                        ROW_NUMBER() OVER ( \
                            PARTITION BY x.workflow_name \
                            ORDER BY COALESCE(x.started_at, 0) ",
@@ -187,7 +197,7 @@ macro_rules! sample_sql {
                    AND substr(x.workflow_name, 1, length(?5)) <> ?5), \
              type_count AS (SELECT COUNT(DISTINCT workflow_name) AS types FROM ranked) \
              SELECT exec_id, workflow_name, workflow_id, state, parent_exec_id, \
-                    started_at, in_flight_total \
+                    started_at, in_flight_total, context_headers \
                FROM ranked, type_count \
               WHERE rn <= MIN(?3, MAX(?4 / MAX(type_count.types, 1), 1)) \
               ORDER BY workflow_name, rn"
@@ -233,13 +243,14 @@ pub fn history_sample_rows(
                     row.get::<_, Option<String>>(4)?,
                     row.get::<_, i64>(5)?,
                     row.get::<_, i64>(6)?,
+                    row.get::<_, Option<String>>(7)?,
                 ))
             },
         )?
         .collect::<Result<Vec<_>, _>>()?;
     rows.into_iter()
         .map(
-            |(exec_id, workflow_name, workflow_id, state, parent, started_at, total)| {
+            |(exec_id, workflow_name, workflow_id, state, parent, started_at, total, headers)| {
                 Ok(HistorySampleRow {
                     exec_id: parse_exec(&exec_id, "exec_id")?,
                     workflow_name,
@@ -248,6 +259,7 @@ pub fn history_sample_rows(
                     parent: parent
                         .map(|parent| parse_exec(&parent, "parent_exec_id"))
                         .transpose()?,
+                    context_headers: crate::store::parse_context_headers(headers.as_deref())?,
                     started_at: autumn_harvest::time::from_microsecond_clamped(started_at),
                     in_flight_total: u64::try_from(total).unwrap_or(0),
                 })

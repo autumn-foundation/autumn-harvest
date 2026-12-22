@@ -18,6 +18,7 @@ use super::checks::{capped, capped_pair, refuse_unless_running};
 use super::completion::Fire;
 use super::outcome::{AdmittedUpdate, UpdateWithStart, UpdateWithStartOutcome};
 use super::run_rows::RunFields;
+use super::spec::WorkflowPolicy;
 use super::start::{check_tenant, refuse_crossed_replay};
 use super::start_tx::{FreshRun, StartMatrix, start_in_tx};
 use super::terminal::settle_update_context;
@@ -338,6 +339,7 @@ impl SqliteRuntime {
         let mut scope = StartScope::begin(self)?;
         let effects = super::completion::terminal_effects!(scope);
         let policy = effects.policies.get(workflow_name);
+        let admission = policy.as_ref().map(WorkflowPolicy::admission);
         let started = start_in_tx(
             &scope.conn,
             workflow_name,
@@ -350,12 +352,11 @@ impl SqliteRuntime {
                 started_at: now,
                 fields: RunFields::default(),
                 input_check: None,
-                admission: policy
-                    .as_ref()
-                    .map(crate::runtime::WorkflowPolicy::admission),
+                admission,
                 gated: false,
                 mint: effects.mint,
                 superseded: Fire::All(&effects),
+                metrics: effects.metrics,
             },
         )
         .and_then(|started| {
@@ -479,6 +480,8 @@ impl SqliteRuntime {
         // The drive's deadline, so `ctx.deadline()` replays the same branch
         // (issue #2029).
         let (timeout, deadline) = store::run_config(&self.conn, exec)?.context_deadline();
+        // The drive's headers, so a header branch replays the same path.
+        let headers = store::context_headers(&self.conn, exec)?.unwrap_or_default();
         // The same policy as the drive, so `should_continue_as_new` replays the
         // same branch (issue #2023).
         let ctx = WorkflowContext::for_replay_with_state_and_history_policy(
@@ -493,6 +496,7 @@ impl SqliteRuntime {
         .with_pending_cancellation(cancel_reason)
         .with_execution_timeout(timeout)
         .with_deadline(deadline)
+        .with_context_headers(headers)
         // The same shard and router as the drive, so a child spawn replays
         // the same id and the same refusal.
         .with_current_shard_id(Some(self.id_mint().context_shard_id()))

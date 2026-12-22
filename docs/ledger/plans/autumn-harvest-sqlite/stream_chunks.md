@@ -20,14 +20,13 @@ The full statement text is in `docs/perf-artifacts/ledger-census/statements.json
 
 ## `append_in_tx`
 
-Statements: 4. Backend: SQLite. Tables with no usable index: none.
+Statements: 3. Backend: SQLite. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
 | 1 | `INSERT OR IGNORE INTO harvest_stream_chunks (exec_id, stream_offset, chunk_json, created_at) VALUES ...` | no table |
 | 2 | `SELECT 1 FROM harvest_stream_chunks WHERE exec_id = ?1 AND stream_offset = ?2` | `harvest_stream_chunks`: Search on `sqlite_autoindex_harvest_stream_chunks_1` |
-| 3 | `SELECT min(stream_offset), max(stream_offset) FROM harvest_stream_chunks WHERE exec_id = ?1 AND stre...` | `harvest_stream_chunks`: Search on `sqlite_autoindex_harvest_stream_chunks_1` |
-| 4 | `SELECT state, input_json FROM harvest_executions WHERE exec_id = ?1` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
+| 3 | `SELECT state, input_json FROM harvest_executions WHERE exec_id = ?1` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
 
 ## `delete`
 
@@ -44,6 +43,14 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 | # | Statement | Access |
 |---|---|---|
 | 1 | `SELECT stream_offset, chunk_json, created_at FROM harvest_stream_chunks WHERE exec_id = ?1 AND strea...` | `harvest_stream_chunks`: Search on `sqlite_autoindex_harvest_stream_chunks_1` |
+
+## `stored_bounds`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT (SELECT min(stream_offset) FROM harvest_stream_chunks WHERE exec_id = ?1 AND stream_offset < ...` | `harvest_stream_chunks`: Search on `sqlite_autoindex_harvest_stream_chunks_1` |
 
 ## `stored_count`
 

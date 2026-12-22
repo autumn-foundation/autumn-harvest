@@ -10,7 +10,7 @@ use autumn_harvest_sqlite::{
 };
 use serde_json::{Value, json};
 
-use super::{T0, assert_replays, runtime};
+use super::{Rejected, T0, assert_replays, rejected, runtime};
 
 #[workflow(debounce(key = "input.k", window = "2s"))]
 async fn debounced(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
@@ -323,6 +323,7 @@ async fn signal_with_start_refuses_a_fresh_debounced_run_but_attaches() {
 #[tokio::test]
 async fn a_quota_refusal_at_the_fire_holds_the_start_and_retries() {
     let (mut rt, clock) = runtime(&[debounced_quota_info()]);
+    let metrics = Rejected::install(&mut rt);
     let admit = |rt: &mut SqliteRuntime| {
         rt.admit_start("debounced_quota", json!({ "k": "a" }), StartOptions::new())
             .unwrap()
@@ -345,6 +346,11 @@ async fn a_quota_refusal_at_the_fire_holds_the_start_and_retries() {
     let held = rt.pending_starts().unwrap();
     assert_eq!(held.len(), 1, "the quota keeps the start held");
     assert_eq!(
+        metrics.take(),
+        rejected("debounced_quota", "active_executions"),
+        "the refused fire counts once"
+    );
+    assert_eq!(
         held[0].fire_at.map(jiff::Timestamp::as_millisecond),
         Some(T0 + 7_000),
         "the start waits the Postgres backoff of 5 s"
@@ -364,6 +370,11 @@ async fn a_quota_refusal_at_the_fire_holds_the_start_and_retries() {
         .newest_run_of_key("debounced_quota", &second.workflow_id)
         .unwrap()
         .expect("the retry starts the run once the slot is free");
+    assert_eq!(
+        metrics.take(),
+        Vec::new(),
+        "the admitted retry counts nothing"
+    );
     rt.send_signal(exec, "go", json!(null)).unwrap();
     rt.run_until_blocked(exec).await.unwrap();
     assert_replays(&rt, incumbent, &[debounced_quota_info()]).await;

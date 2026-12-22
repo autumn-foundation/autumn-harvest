@@ -112,6 +112,7 @@ fn duplicate(index: usize, workflow_id: &str, exec: ExecutionId) -> BatchStartIt
 /// The start options of `item` under `workflow_id`.
 fn item_options(item: &BatchStartItem, workflow_id: &str) -> SqliteResult<StartOptions> {
     let mut options = StartOptions::new().workflow_id(workflow_id);
+    options.context_headers.clone_from(&item.context_headers);
     match &item.search_attributes {
         None | Some(Value::Null) => {}
         Some(Value::Object(attrs)) => options.search_attributes.clone_from(attrs),
@@ -151,6 +152,7 @@ fn start_item_in_tx(
             fields: RunFields {
                 memo: None,
                 search_attrs: (!attrs.is_empty()).then_some(attrs),
+                context_headers: item.options.context_headers.as_ref(),
                 ..RunFields::default()
             },
             input_check: None,
@@ -158,6 +160,7 @@ fn start_item_in_tx(
             gated: true,
             mint: effects.mint,
             superseded: Fire::All(effects),
+            metrics: effects.metrics,
         },
     )?;
     if outcome.created {
@@ -196,10 +199,11 @@ impl BatchStartReport {
 impl SqliteRuntime {
     /// Start each item of `request`. See the module documentation.
     ///
-    /// The item fields `priority`, `fairness_key` and `context_headers` have
-    /// no meaning on this backend, so an item that sets one is rejected. An
-    /// item `idempotency_key` is not read, as on Postgres. A workflow id
-    /// makes a retry idempotent.
+    /// The item fields `priority` and `fairness_key` have no meaning on this
+    /// backend, so an item that sets one is rejected. The run of an item
+    /// keeps its `context_headers`, as on Postgres. An item
+    /// `idempotency_key` is not read, as on Postgres. A workflow id makes a
+    /// retry idempotent.
     ///
     /// # Errors
     ///
@@ -363,7 +367,6 @@ impl SqliteRuntime {
             ));
         }
         let unsupported: Vec<&str> = [
-            ("context_headers", item.context_headers.is_some()),
             ("priority", item.priority.is_some()),
             ("fairness_key", item.fairness_key.is_some()),
         ]

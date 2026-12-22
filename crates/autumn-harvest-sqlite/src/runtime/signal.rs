@@ -296,6 +296,7 @@ impl SqliteRuntime {
                 gated: false,
                 mint: effects.mint,
                 superseded: Fire::All(&effects),
+                metrics: effects.metrics,
             },
         )?;
         if started.created {

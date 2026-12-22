@@ -287,8 +287,9 @@ pub fn append_raw_events(
 /// Copy the fields that a reset keeps from `from` to the new run `to`, and
 /// stamp its start time and provenance.
 ///
-/// The memo, the search attributes, the concurrency and quota keys, and the
-/// completion-callback targets come from the source, as on Postgres. The
+/// The memo, the search attributes, the concurrency and quota keys, the
+/// completion-callback targets and the context headers come from the
+/// source, as on Postgres. The
 /// schedule does not, because a reset is an operator action, not a
 /// schedule fire.
 ///
@@ -304,8 +305,10 @@ pub fn stamp_fork_row(
 ) -> SqliteResult<()> {
     conn.prepare_cached(
         "UPDATE harvest_executions SET \
-           (memo, search_attrs, concurrency_key, quota_key, completion_callbacks) = \
-           (SELECT memo, search_attrs, concurrency_key, quota_key, completion_callbacks \
+           (memo, search_attrs, concurrency_key, quota_key, completion_callbacks, \
+            context_headers) = \
+           (SELECT memo, search_attrs, concurrency_key, quota_key, completion_callbacks, \
+                   context_headers \
               FROM harvest_executions WHERE exec_id = ?1), \
            started_at = ?3, start_source = ?4, start_source_ref = ?1 \
          WHERE exec_id = ?2",

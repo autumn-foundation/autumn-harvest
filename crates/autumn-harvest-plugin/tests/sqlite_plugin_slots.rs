@@ -2322,6 +2322,49 @@ async fn a_code_schedule_moves_off_the_control_file_without_a_double_fire() {
     host.close_all().await;
 }
 
+/// A PATCH of a code schedule on a slot file sets an override, as on the
+/// control file. So the edit outlives the next open of the slot file, which
+/// registers the code value again. A delete is refused, as on the control
+/// file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_patch_of_a_code_schedule_on_a_slot_file_outlives_a_restart() {
+    const N: u32 = 4;
+    let dir = tempfile::tempdir().unwrap();
+    let control = dir.path().join("a.harvest.db");
+    let slots = || {
+        HarvestPlugin::new()
+            .workflows(workflows![napper])
+            .workflow_schedule(
+                WorkflowSchedule::new("napper", Schedule::Interval(Duration::from_secs(3600)))
+                    .with_input(json!(0)),
+            )
+            .sqlite_path(&control)
+            .api("/harvest")
+            .sqlite_slots(N)
+    };
+    let id = autumn_harvest_sqlite::schedule_id("napper");
+    let path = format!("/harvest/admin/schedules/{id}");
+
+    let host = boot_plugin(dir.path(), "a", slots());
+    let patched = host
+        .client
+        .patch(&path)
+        .json(&json!({ "schedule_expr": "interval:7200", "reason": "slow down" }))
+        .send()
+        .await;
+    patched.assert_ok();
+    assert_eq!(patched.json::<Value>()["schedule_expr"], "interval:7200");
+    let deleted = host.client.delete(&path).send().await;
+    deleted.assert_status(400);
+    deleted.assert_body_contains("workflow_schedule");
+    stop(host).await;
+
+    let host = boot_plugin(dir.path(), "a", slots());
+    let entry: Value = host.client.get(&path).send().await.json();
+    assert_eq!(entry["schedule_expr"], "interval:7200", "{entry}");
+    host.close_all().await;
+}
+
 /// A plain workflow schedule with `all_writable_shards` fails the build,
 /// as `try_build` fails it on Postgres. Only a DAG schedule and the
 /// liveness canary may set it.

@@ -290,6 +290,46 @@ async fn a_quota_blocked_row_backs_off_and_does_not_starve_a_sibling() {
     assert!(f.run_of(&held[0].workflow_id).is_some());
 }
 
+/// A refused trigger start counts once on `harvest.quota.rejected`, under
+/// the target type. Each refused relay counts once more, as each Postgres
+/// relay start does. The delivered relay counts nothing.
+#[tokio::test]
+async fn a_refused_trigger_start_counts_on_the_quota_metric() {
+    let mut f = Fixture::new();
+    f.trigger(
+        "ct_source",
+        "ct_quota_target",
+        COMPLETED,
+        InputMapping::Static(json!({ "tenant": "acme" })),
+    );
+    let blocker = f.blocker().await;
+    assert_eq!(f.metrics.take_rejected(), Vec::new());
+
+    let (source, _) = f.run("ct_source", json!({})).await;
+    let target_rejected = vec![(
+        "ct_quota_target".to_string(),
+        "active_executions".to_string(),
+    )];
+    assert_eq!(
+        f.outbox_of(source).len(),
+        1,
+        "the start waits in the outbox"
+    );
+    assert_eq!(f.metrics.take_rejected(), target_rejected);
+
+    f.clock.store(T0 + BACKOFF_MS, Ordering::SeqCst);
+    f.pass().await;
+    assert_eq!(f.outbox_of(source).len(), 1, "the relay is refused too");
+    assert_eq!(f.metrics.take_rejected(), target_rejected);
+
+    f.rt.cancel(blocker, "free the slot").unwrap();
+    f.rt.run_until_blocked(blocker).await.unwrap();
+    f.clock.store(T0 + 2 * BACKOFF_MS, Ordering::SeqCst);
+    f.pass().await;
+    assert!(f.outbox_of(source).is_empty(), "the relay starts it");
+    assert_eq!(f.metrics.take_rejected(), Vec::new());
+}
+
 /// Mirrors `quota_blocked_outbox_backoff_lands_on_the_database_clock`. The
 /// backoff counts from the runtime clock, the one clock of the file.
 #[tokio::test]

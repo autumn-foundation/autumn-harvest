@@ -13,6 +13,8 @@
 //! [`runtime`](crate::runtime) module does exactly this — see the atomicity
 //! discussion there).
 
+use std::collections::HashMap;
+
 use autumn_harvest::timeout_rules::{TimeoutKind, classify_workflow_timeout};
 use autumn_harvest::{ExecutionId, WorkflowEvent};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -225,6 +227,8 @@ pub struct CycleRow {
     /// The `WorkflowStarted` time in epoch microseconds. A canary probe
     /// measures its round trip from it. An old row has none.
     pub started_at: Option<i64>,
+    /// The ambient context headers of the run. `None` = the run has none.
+    pub context_headers: Option<HashMap<String, String>>,
 }
 
 /// Read the [`CycleRow`] of `exec_id`.
@@ -237,7 +241,7 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
              retry_policy_json, retry_of_exec_id, local_retry_at, cancel_reason, \
              cancel_from_seq, input_json, workflow_name, workflow_id, parent_exec_id, \
              sla_ms, sla_deadline_at, start_pending, tenant, chain_execution_timeout_ms, \
-             chain_deadline_at, started_at \
+             chain_deadline_at, started_at, context_headers \
              FROM harvest_executions WHERE exec_id = ?1",
         )?
         .query_row(params![exec_id.to_string()], |r| {
@@ -265,6 +269,7 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
                 r.get::<_, Option<String>>(13)?,
                 r.get::<_, bool>(16)?,
                 r.get::<_, Option<i64>>(20)?,
+                r.get::<_, Option<String>>(21)?,
             ))
         })
         .optional()?
@@ -280,6 +285,7 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
         parent,
         start_pending,
         started_at,
+        context_headers,
     ) = row;
     let parent = parent
         .map(|id| {
@@ -297,7 +303,58 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
         parent,
         start_pending,
         started_at,
+        context_headers: parse_context_headers(context_headers.as_deref())?,
     })
+}
+
+/// The header map of the stored cell `text`. `None` = the run has none.
+///
+/// # Errors
+///
+/// Returns a corrupt-row error when the cell is not a JSON object of
+/// strings.
+pub fn parse_context_headers(text: Option<&str>) -> SqliteResult<Option<HashMap<String, String>>> {
+    text.map(|text| serde_json::from_str(text).map_err(|_| SqliteError::corrupt("context_headers")))
+        .transpose()
+}
+
+/// The ambient context headers of `exec_id`. `None` = the run has none.
+///
+/// An unknown id is [`SqliteError::ExecutionNotFound`].
+///
+/// # Errors
+///
+/// Returns a corrupt-row error for a cell that does not parse.
+pub fn context_headers(
+    conn: &Connection,
+    exec_id: ExecutionId,
+) -> SqliteResult<Option<HashMap<String, String>>> {
+    let text: Option<String> = conn
+        .prepare_cached("SELECT context_headers FROM harvest_executions WHERE exec_id = ?1")?
+        .query_row(params![exec_id.to_string()], |r| r.get(0))
+        .optional()?
+        .ok_or(SqliteError::ExecutionNotFound(exec_id))?;
+    parse_context_headers(text.as_deref())
+}
+
+/// Copy the ambient context headers of `from` to `to`. A child inherits the
+/// headers of its parent this way, as on Postgres.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::Sqlite`] if the update fails.
+pub fn copy_context_headers(
+    conn: &Connection,
+    from: ExecutionId,
+    to: ExecutionId,
+) -> SqliteResult<()> {
+    conn.prepare_cached(
+        "UPDATE harvest_executions SET context_headers = \
+           (SELECT context_headers FROM harvest_executions WHERE exec_id = ?1) \
+         WHERE exec_id = ?2",
+    )?
+    .execute(params![from.to_string(), to.to_string()])?;
+    Ok(())
 }
 
 /// Clear the start marker of `exec_id`. Returns `true` when this call
@@ -950,6 +1007,8 @@ pub struct StartFields<'a> {
     /// The per-run completion-callback targets, as the start request gave
     /// them.
     pub completion_callbacks: Option<&'a Value>,
+    /// The ambient context headers. `None` stores no headers.
+    pub context_headers: Option<&'a HashMap<String, String>>,
 }
 
 /// Store the start time and the caller fields of a new run.
@@ -961,7 +1020,7 @@ pub fn set_start_fields(
 ) -> SqliteResult<()> {
     conn.prepare_cached(
         "UPDATE harvest_executions SET started_at = ?2, memo = ?3, search_attrs = ?4, \
-         completion_callbacks = ?5 WHERE exec_id = ?1",
+         completion_callbacks = ?5, context_headers = ?6 WHERE exec_id = ?1",
     )?
     .execute(params![
         exec_id.to_string(),
@@ -970,6 +1029,10 @@ pub fn set_start_fields(
         fields.search_attrs.map(serde_json::to_string).transpose()?,
         fields
             .completion_callbacks
+            .map(serde_json::to_string)
+            .transpose()?,
+        fields
+            .context_headers
             .map(serde_json::to_string)
             .transpose()?
     ])?;
@@ -980,8 +1043,8 @@ pub fn set_start_fields(
 ///
 /// They are the memo and the search attributes (issue #2027), and the
 /// schedule (issue #2031) with its origin and slot. They are also the
-/// concurrency and quota keys and the completion-callback targets. A
-/// continue-as-new and a workflow
+/// concurrency and quota keys, the completion-callback targets and the
+/// context headers. A continue-as-new and a workflow
 /// retry are the same logical run, as on Postgres.
 pub fn copy_inherited_fields(
     conn: &Connection,
@@ -991,9 +1054,9 @@ pub fn copy_inherited_fields(
     conn.prepare_cached(
         "UPDATE harvest_executions SET \
            (memo, search_attrs, schedule_name, concurrency_key, quota_key, \
-            schedule_origin, scheduled_for, completion_callbacks) = \
+            schedule_origin, scheduled_for, completion_callbacks, context_headers) = \
            (SELECT memo, search_attrs, schedule_name, concurrency_key, quota_key, \
-                   schedule_origin, scheduled_for, completion_callbacks \
+                   schedule_origin, scheduled_for, completion_callbacks, context_headers \
               FROM harvest_executions WHERE exec_id = ?1) \
          WHERE exec_id = ?2",
     )?

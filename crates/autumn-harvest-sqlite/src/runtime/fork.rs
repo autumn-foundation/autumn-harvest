@@ -125,7 +125,8 @@ impl SqliteRuntime {
     ///    history, as [`validate_fork`] does.
     /// 3. It inserts the new run `RUNNING` with the caller's workflow id or a
     ///    derived one. The run keeps the timeout, the memo, the search
-    ///    attributes and the callback targets of its source. It starts at attempt 1, with no retry
+    ///    attributes, the callback targets and the context headers of its
+    ///    source. It starts at attempt 1, with no retry
     ///    policy and no schedule. Its admission keys resolve from its input
     ///    under the current policy of its type.
     /// 4. It copies the source events up to the point and appends
@@ -249,6 +250,7 @@ impl SqliteRuntime {
         record_keys(&tx, new_exec, &keys)?;
         admit_run(
             &tx,
+            &*self.metrics,
             new_exec,
             &source.workflow_name,
             &admission,

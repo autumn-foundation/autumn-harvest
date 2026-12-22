@@ -476,10 +476,12 @@ pub(super) fn tenant_route(route: &str, tenant: Option<&str>) -> String {
 
 /// Whether `workflow_name` is a code schedule of this Harvest.
 ///
-/// Only the control Harvest upserts the code schedules. A tenant schedule of
-/// the same name is an API schedule.
+/// The control file and each slot file upsert the code schedules on open. A
+/// tenant file upserts none, so a tenant schedule of the same name is an API
+/// schedule. A slot key has no tenant.
 fn is_code_schedule(handle: &HarvestSqlite, workflow_name: &str) -> bool {
-    handle.tenant().is_none() && handle.catalog().code_schedules.contains(workflow_name)
+    let tenant_file = handle.tenant().is_some_and(|key| key.tenant().is_some());
+    !tenant_file && handle.catalog().code_schedules.contains(workflow_name)
 }
 
 /// The error text of a failed route, for its audit row.

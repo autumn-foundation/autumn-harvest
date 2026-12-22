@@ -21,6 +21,7 @@ use autumn_harvest::concurrency::ConcurrencyPolicy;
 use autumn_harvest::debounce::DebouncePolicy;
 use autumn_harvest::event_batch::BatchPolicy;
 use autumn_harvest::quota::QuotaPolicy;
+use autumn_harvest::telemetry::MetricsRecorder;
 use autumn_harvest::throttle::ThrottlePolicy;
 use autumn_harvest::{ExecutionId, concurrency};
 use jiff::Timestamp;
@@ -228,12 +229,16 @@ pub(super) struct RunKeys {
 /// creates a run passes `supersede`. It says how a cancel of a paused run
 /// fires the completion triggers of that run.
 ///
+/// A quota refusal counts on `metrics`. The count stays after the rollback,
+/// as on Postgres.
+///
 /// # Errors
 ///
 /// Returns [`SqliteError::QuotaExceeded`] when a cap is reached, or a
 /// persistence error.
 pub(super) fn admit_run(
     conn: &Connection,
+    metrics: &dyn MetricsRecorder,
     exec: ExecutionId,
     workflow_name: &str,
     policy: &AdmissionPolicy,
@@ -252,7 +257,7 @@ pub(super) fn admit_run(
     if let (Some(quota), Some(key)) = (&policy.quota, &keys.quota)
         && quota.has_any_cap()
     {
-        quota::enforce(conn, exec, workflow_name, key, quota)?;
+        quota::enforce(conn, metrics, exec, workflow_name, key, quota)?;
     }
     Ok(())
 }
@@ -281,7 +286,7 @@ pub(super) fn record_keys(
 /// run `exec`, inside the cycle transaction of its parent.
 ///
 /// A child counts toward the quota and the concurrency limit of its key. It
-/// never supersedes a run.
+/// never supersedes a run. A quota refusal counts on `metrics`.
 ///
 /// # Errors
 ///
@@ -290,6 +295,7 @@ pub(super) fn record_keys(
 /// error. The caller then drops the cycle transaction.
 pub fn admit_child(
     conn: &Connection,
+    metrics: &dyn MetricsRecorder,
     policy: Option<&WorkflowPolicy>,
     exec: ExecutionId,
     workflow_name: &str,
@@ -299,7 +305,7 @@ pub fn admit_child(
         return Ok(());
     };
     let keys = policy.run_keys(input)?;
-    admit_run(conn, exec, workflow_name, policy, &keys, None)
+    admit_run(conn, metrics, exec, workflow_name, policy, &keys, None)
 }
 
 /// The open runs of a key, oldest first, with their states. A run with a

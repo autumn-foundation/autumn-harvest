@@ -468,11 +468,11 @@ struct IdParams {
 ///   of that prefix would read as clean.
 /// - `408` when the replay runs past the query time limit of the runtime.
 ///
-/// The replay uses the history policy and the app state of the drive. This
-/// backend stores no context headers and no start source, so the snapshot
-/// carries none, as the drive does. The drive sets no build id, so the
-/// replay sets none. The history decodes under the read-path gate, as on
-/// Postgres. See [`diagnosis_history`].
+/// The replay uses the history policy and the app state of the drive. The
+/// snapshot carries the stored context headers, as the drive does. This
+/// backend stores no start source, so the snapshot carries none. The drive
+/// sets no build id, so the replay sets none. The history decodes under the
+/// read-path gate, as on Postgres. See [`diagnosis_history`].
 async fn replay_diagnosis(
     State(state): State<ApiState>,
     Path(IdParams { id }): Path<IdParams>,
@@ -728,7 +728,7 @@ fn snapshot(
         execution_timeout,
         deadline_at,
         events,
-        context_headers: None,
+        context_headers: replay.context_headers().cloned(),
         start_provenance: None,
         workflow_id: Some(workflow_id),
         queue_name: None,

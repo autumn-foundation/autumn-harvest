@@ -58,6 +58,7 @@ pub(super) fn insert_fresh_execution(
     if let (Some(policy), Some(keys)) = (fresh.admission, &keys) {
         admission::admit_run(
             conn,
+            fresh.metrics,
             exec,
             workflow_name,
             policy,
@@ -72,8 +73,8 @@ pub(super) fn insert_fresh_execution(
 }
 
 /// The fields that a new run starts with. These are the memo and the search
-/// attributes (issue #2027), the tenant of a caller start (issue #1977) and
-/// the callback targets.
+/// attributes (issue #2027), the tenant of a caller start (issue #1977), the
+/// callback targets and the context headers.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct RunFields<'a> {
     pub(super) memo: Option<&'a Value>,
@@ -83,6 +84,8 @@ pub(super) struct RunFields<'a> {
     pub(super) tenant: Option<&'a str>,
     /// The per-run completion-callback targets of a caller start.
     pub(super) completion_callbacks: Option<&'a Value>,
+    /// The ambient context headers of a caller start.
+    pub(super) context_headers: Option<&'a std::collections::HashMap<String, String>>,
 }
 
 /// Insert a `RUNNING` row for `exec` and its `WorkflowStarted` event. A
@@ -119,6 +122,7 @@ pub(super) fn insert_run(
             memo: fresh.fields.memo,
             search_attrs: fresh.fields.search_attrs,
             completion_callbacks: fresh.fields.completion_callbacks,
+            context_headers: fresh.fields.context_headers,
         },
     )?;
     store::append_event(
@@ -314,6 +318,7 @@ pub(super) fn start_retry(
     config: store::RunConfig,
     plan: &RetryPlan,
     mint: IdMint<'_>,
+    metrics: &dyn autumn_harvest::telemetry::MetricsRecorder,
 ) -> SqliteResult<()> {
     let successor = mint.exec_id();
     let input = store::execution_input(conn, exec)?;
@@ -340,6 +345,7 @@ pub(super) fn start_retry(
             gated: false,
             mint,
             superseded: super::completion::Fire::Off,
+            metrics,
         },
     )?;
     // A retry is the same logical run. It keeps the memo, the search

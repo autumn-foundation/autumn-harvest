@@ -1543,7 +1543,8 @@ struct SqliteStartBody {
     batch_max_size: Option<usize>,
     batch_max_wait: Option<String>,
     completion_callbacks: Option<Value>,
-    context_headers: Option<Value>,
+    /// The ambient headers of the run, as the Postgres body takes them.
+    context_headers: Option<std::collections::HashMap<String, String>>,
     priority: Option<Value>,
     fairness_key: Option<String>,
     idempotency_key: Option<String>,
@@ -1566,7 +1567,6 @@ impl SqliteStartBody {
             ("batch_key", self.batch_key.is_some()),
             ("batch_max_size", self.batch_max_size.is_some()),
             ("batch_max_wait", self.batch_max_wait.is_some()),
-            ("context_headers", self.context_headers.is_some()),
             ("priority", self.priority.is_some()),
             ("fairness_key", self.fairness_key.is_some()),
             ("idempotency_key", self.idempotency_key.is_some()),
@@ -1816,6 +1816,7 @@ pub(super) async fn start(
     options.memo = request.memo;
     options.search_attributes = request.search_attrs.unwrap_or_default();
     options.completion_callbacks = request.completion_callbacks;
+    options.context_headers = request.context_headers;
     // The binding layer sets the verified tenant, and the new run keeps it.
     // The body cannot set a tenant (issue #1977).
     options.tenant = verified.map(|axum::Extension(tenant)| tenant.as_str().to_owned());
