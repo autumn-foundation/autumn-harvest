@@ -116,7 +116,7 @@ pub fn blocks(text: &str) -> Result<Vec<(String, String)>> {
 }
 
 /// Reads a chapter with universal newlines, as Python `open()` does.
-fn read_chapter(path: &Path) -> Result<String> {
+pub fn read_chapter(path: &Path) -> Result<String> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
     Ok(text.replace("\r\n", "\n").replace('\r', "\n"))
