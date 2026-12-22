@@ -2909,6 +2909,37 @@ mod tests {
         }
     }
 
+    // An old `harvest_executions` gets the three block columns. The old row
+    // is not blocked.
+    #[test]
+    fn migrate_adds_the_nd_block_columns() {
+        let conn = old_database();
+        conn.execute(
+            "INSERT INTO harvest_executions (exec_id, workflow_name, input_json, state) \
+             VALUES ('e1', 'wf', '{}', 'RUNNING')",
+            [],
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+
+        let row: (Option<i64>, Option<String>, i64) = conn
+            .query_row(
+                "SELECT nd_blocked_at, nd_block_reason, nd_block_count \
+                 FROM harvest_executions WHERE exec_id = 'e1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (None, None, 0));
+        let fresh = Connection::open_in_memory().unwrap();
+        fresh.execute_batch(SCHEMA).unwrap();
+        for column in ["nd_blocked_at", "nd_block_reason", "nd_block_count"] {
+            assert!(column_exists(&fresh, "harvest_executions", column).unwrap());
+        }
+    }
+
     // An old `harvest_executions` gets the two start provenance columns. The
     // old row reads NULL in both, so it is an ordinary start.
     #[test]

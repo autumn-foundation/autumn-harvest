@@ -62,6 +62,7 @@ mod legal_hold;
 mod llm_ledger;
 mod local_activities;
 mod next_wake_at;
+mod nondeterminism;
 mod operator_reads;
 mod overlay_log;
 mod overlay_log_connector;
