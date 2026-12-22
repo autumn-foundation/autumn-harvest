@@ -1,8 +1,9 @@
 //! The facts of one run that `GET /workflows/{id}/diagnose` reads.
 //!
-//! The Postgres builder reads its facts from the execution row, the task
-//! queue, the external tasks, the child runs, the timers, the operator holds,
-//! the rate buckets and the running counts. [`SqliteReader::diagnose_facts`]
+//! The Postgres builder reads its facts from many tables. They are the
+//! execution row, the task queue, the external tasks, the child runs and the
+//! timers. They also include the operator holds, the rate buckets and the
+//! running counts. [`SqliteReader::diagnose_facts`]
 //! reads the same facts from one file, in one read transaction. The plugin
 //! maps them into the shared snapshot, and the shared finish gives the
 //! verdict. So this module only reads.
