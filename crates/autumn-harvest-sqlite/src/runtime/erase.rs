@@ -10,6 +10,10 @@
 //! input of each dead letter. It deletes the log lines and the cost ledger
 //! rows.
 //!
+//! An erasure also deletes each completion-trigger start of the run that
+//! waits in the outbox, as on Postgres. Its fires row records
+//! `source_erased`, so the target never starts from the erased output.
+//!
 //! A purge with a summary policy keeps only a summary of a run. An erasure
 //! of that run tombstones the result and the search attributes of the
 //! summary, as on Postgres. The cascade reaches a summarized child too.
@@ -96,6 +100,7 @@ fn scrub_node(
     // ledger row changes, so the keyed chain still verifies.
     crate::write_ledger::destroy_key(conn, exec)?;
     let entity_states_scrubbed = stored::scrub_entity_state(conn, exec)?;
+    let trigger_outbox_rows_deleted = stored::drop_trigger_starts(conn, exec)?;
     // A run and its summary do not exist together. The scrub is harmless and
     // idempotent, as on Postgres.
     let summary_scrubbed = stored::scrub_summary(conn, exec)?;
@@ -114,6 +119,7 @@ fn scrub_node(
         // This backend keeps no completion delivery.
         completion_deliveries_scrubbed: 0,
         dead_letters_scrubbed,
+        trigger_outbox_rows_deleted,
         children,
         skipped_children,
         failures,
@@ -126,8 +132,9 @@ fn scrub_node(
 /// Scrub the summary of a purged run, then cascade to its children, as the
 /// Postgres `erase_summary_only_node` does.
 ///
-/// The purge removed every other row of the run, so only the summary holds
-/// its data. Returns `None` when `exec` has no summary and no child.
+/// The purge removed every other row of the run except a waiting trigger
+/// start. So only the summary and that start hold its data. Returns `None`
+/// when `exec` has no summary, no waiting start and no child.
 fn summary_only_node(
     conn: &Connection,
     exec: ExecutionId,
@@ -138,8 +145,16 @@ fn summary_only_node(
     // A live key is data to erase, even with no run row. The run is gone, so
     // no attempt can add a key, and this path leaves no marker.
     let key_destroyed = crate::write_ledger::delete_keys_of_run(conn, exec)?;
+    // The purge keeps the outbox rows of the run, so a waiting start still
+    // holds a copy of the erased output.
+    let trigger_outbox_rows_deleted = stored::drop_trigger_starts(conn, exec)?;
     let (children, skipped_children, failures) = cascade(conn, exec, now, visited)?;
-    if !summary_scrubbed && !key_destroyed && children.is_empty() && skipped_children.is_empty() {
+    if !summary_scrubbed
+        && !key_destroyed
+        && trigger_outbox_rows_deleted == 0
+        && children.is_empty()
+        && skipped_children.is_empty()
+    {
         return Ok(None);
     }
     Ok(Some(EraseOutcome {
@@ -157,6 +172,7 @@ fn summary_only_node(
         entity_states_scrubbed: 0,
         completion_deliveries_scrubbed: 0,
         dead_letters_scrubbed: 0,
+        trigger_outbox_rows_deleted,
         children,
         skipped_children,
         failures,

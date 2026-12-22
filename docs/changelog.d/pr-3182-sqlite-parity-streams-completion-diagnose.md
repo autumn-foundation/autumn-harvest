@@ -126,6 +126,21 @@ callback and logged nothing. Tests:
 `completion_callback_parity` in the SQLite plugin suite, and
 `completion_callback_tests` on Postgres.
 
+**An erasure drops the waiting trigger starts of its run.** A full quota
+at a trigger target keeps the start in the outbox, with a copy of the
+source output. Before, an erasure of the source left that row on both
+backends, and a later relay started the target from the erased output.
+Now `erase_workflow_payloads` deletes each outbox row of the erased run in
+its own transaction, on Postgres and on SQLite. The summary-only path does
+the same. The fires row of the pair records the new resolved outcome
+`source_erased`, so a re-evaluation starts nothing and backup verify
+reports no lost relay. `EraseOutcome` reports the new count
+`trigger_outbox_rows_deleted`. A static start that waits when its source
+is erased now never starts, because the row does not record its mapping.
+Erasure still does not reach a target that started before it. Tests:
+`completion_trigger::outbox` in the SQLite integration suite, and
+`erasure_dead_letter_db_tests` on Postgres.
+
 **SQLite sends completion callbacks.** A delivery pump now sends the
 delivery rows of each SQLite file, with the Postgres claim, lease, retry,
 SSRF re-check and `CALLBACK` dead letter. The claim and the apply run on

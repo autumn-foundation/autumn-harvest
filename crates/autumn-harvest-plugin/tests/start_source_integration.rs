@@ -622,7 +622,7 @@ async fn start_audit_rows(pool: &DbPool, wf: &str) -> Vec<StartAuditRow> {
     .expect("load audit rows")
 }
 
-fn reply(status: StatusCode, body: Value) -> wire_contract::Reply {
+const fn reply(status: StatusCode, body: Value) -> wire_contract::Reply {
     wire_contract::Reply {
         status: status.as_u16(),
         retry_after: None,

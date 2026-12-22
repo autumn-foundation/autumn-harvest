@@ -24,6 +24,13 @@ tables = ["harvest_workflow_logs"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/erase.md"
 
+["drop_trigger_starts"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_completion_trigger_fires", "harvest_completion_trigger_outbox"]
+measured = "unmeasured"
+
 ["gate_row"]
 driver = "per_request"
 backend = ["sqlite"]

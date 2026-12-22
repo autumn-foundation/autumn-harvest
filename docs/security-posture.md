@@ -1810,10 +1810,11 @@ again.
 **Erasure.** Erasure (issue #495) tombstones the input, the heartbeat
 checkpoint and the output of each task row of the run and of each erased
 child. A NULL checkpoint or output stays NULL. A stored-result reference in
-the output takes the tombstone too. Erasure does not reach the outbox. Its
-rows stay until the relay removes them. Their ciphertext is not readable
-without the key. Erasure replaces an encoded cross-shard child
-spec with a tombstone, and it needs no key.
+the output takes the tombstone too. Erasure replaces an encoded cross-shard
+child spec with a tombstone, and it needs no key. Erasure deletes each
+completion-trigger start of the run that waits in
+`harvest_completion_trigger_outbox`, so that outbox keeps no copy of the
+output.
 
 **Behavior change for API clients.** Before column encoding, the output
 column was always plaintext, so every caller of `GET /workflows/{id}/result`
@@ -1873,7 +1874,7 @@ a `JSONB` column has no row here. Each clear column has a reason.
 | `harvest_completion_triggers.terminal_states` | Clear | Trigger configuration, not payload. |
 | `harvest_completion_triggers.input_mapping` | Clear | Trigger configuration, not payload. |
 | `harvest_completion_triggers.condition` | Clear | Trigger configuration, not payload. |
-| `harvest_completion_trigger_outbox.target_input` | Covered | The input of a deferred trigger start. The relay decodes it before the target start. |
+| `harvest_completion_trigger_outbox.target_input` | Covered | The input of a deferred trigger start. The relay decodes it before the target start. PII erasure of the source deletes the row, so the target never starts. |
 | `harvest_completion_trigger_outbox.priority` | Clear | Scheduling, not payload. |
 | `harvest_cross_shard_children.child_spec` | Covered | The whole spec is one envelope. It holds the child input and its headers. The relay decodes it before it starts the child. Erasure replaces an encoded cell with a tombstone and needs no key. |
 | `harvest_debounce.last_input` | Covered | The buffered start input. The fire path decodes it before the start. |

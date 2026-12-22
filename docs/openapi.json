@@ -14502,7 +14502,8 @@
                     "signals_scrubbed": {},
                     "skipped_children": {},
                     "stream_chunks_deleted": {},
-                    "summary_scrubbed": {}
+                    "summary_scrubbed": {},
+                    "trigger_outbox_rows_deleted": {}
                   },
                   "type": "object"
                 }

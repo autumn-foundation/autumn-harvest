@@ -1333,6 +1333,7 @@ pub const fn management_api_response_fields()
                 "entity_states_scrubbed",
                 "completion_deliveries_scrubbed",
                 "dead_letters_scrubbed",
+                "trigger_outbox_rows_deleted",
                 "children",
                 "skipped_children",
                 "failures",

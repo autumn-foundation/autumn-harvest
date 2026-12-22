@@ -1628,6 +1628,9 @@ tombstones the input of each external activity handoff, in every state. It
 destroys the write ledger digest key of each erased run and leaves a marker.
 It tombstones the input of each dead letter of the run. A history cap writes
 that row with a copy of the run input.
+It deletes each completion-trigger start of the run that waits in the
+outbox, and the fires row of that pair records `source_erased`, as on
+Postgres. So the relay never starts the target from the erased output.
 A summarized run keeps no marker, as on Postgres. `list_external_handoffs` then serves the tombstone.
 The Postgres handoff row holds no input, so its event scrub covers it. A run
 that is not terminal, or that is under an active legal hold, is refused with

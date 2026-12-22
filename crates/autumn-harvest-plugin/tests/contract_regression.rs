@@ -600,6 +600,7 @@ fn erase_outcome_serialized_fields_are_all_declared() {
         entity_states_scrubbed: 1,
         completion_deliveries_scrubbed: 1,
         dead_letters_scrubbed: 1,
+        trigger_outbox_rows_deleted: 1,
         children: vec![],
         skipped_children: vec![autumn_harvest::erase::SkippedChild {
             execution_id: "c".to_string(),
