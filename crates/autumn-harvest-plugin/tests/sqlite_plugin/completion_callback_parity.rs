@@ -453,3 +453,203 @@ async fn rerun_with_no_completion_callbacks_is_unaffected() {
     assert_eq!(delivery_urls(dir.path(), &rerun), vec![hook("done")]);
     assert_replays(&client, &rerun).await;
 }
+
+// ── The delivery pump ────────────────────────────────────────────────────────
+
+/// One request to a local target: the body and the signature header.
+type Request = (Vec<u8>, Option<String>);
+
+/// What a local target received.
+#[derive(Clone, Default)]
+struct Received(std::sync::Arc<std::sync::Mutex<Vec<Request>>>);
+
+impl Received {
+    fn count(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+}
+
+/// Serve a target on loopback that answers `status` to each POST of
+/// `/hook`. Returns its URL.
+async fn local_target(status: u16, received: Received) -> String {
+    use autumn_web::reexports::axum;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the target");
+    let port = listener.local_addr().expect("an address").port();
+    let app = axum::Router::new().route(
+        "/hook",
+        axum::routing::post(
+            move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+                let received = received.clone();
+                async move {
+                    let signature = headers
+                        .get("x-harvest-signature")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    received.0.lock().unwrap().push((body.to_vec(), signature));
+                    axum::http::StatusCode::from_u16(status).expect("a status")
+                }
+            },
+        ),
+    );
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("the target serves");
+    });
+    format!("http://localhost:{port}/hook")
+}
+
+/// A config that allows plain HTTP to `localhost`, signs with `secret` and
+/// sends with the HTTP deliverer of the plugin.
+fn loopback(secret: &[u8]) -> CompletionCallbackBuilderConfig {
+    CompletionCallbackBuilderConfig {
+        allowlist: HostAllowlist::new().with_pattern("localhost"),
+        allow_http: true,
+        secret: Some(autumn_harvest::completion_callback::CallbackSecret::new(
+            secret.to_vec(),
+        )),
+        retry_policy: autumn_harvest::policy::RetryPolicy::exponential(3, Duration::from_secs(60)),
+        ..CompletionCallbackBuilderConfig::default()
+    }
+}
+
+/// The state of the one delivery row of `exec`.
+fn delivery_state(dir: &std::path::Path, exec: &str) -> Option<String> {
+    raw(dir)
+        .query_row(
+            "SELECT state FROM harvest_completion_deliveries WHERE exec_id = ?1",
+            [exec],
+            |row| row.get(0),
+        )
+        .ok()
+}
+
+/// Wait until the delivery row of `exec` reaches `state`, or fail after
+/// 10 s.
+async fn wait_delivery(dir: &std::path::Path, exec: &str, state: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while delivery_state(dir, exec).as_deref() != Some(state) {
+        assert!(
+            Instant::now() < deadline,
+            "the delivery of {exec} never reached {state}: {:?}",
+            delivery_state(dir, exec)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The pump of the plugin posts a signed callback to a local target with
+/// the HTTP deliverer, then marks the row `DELIVERED`, as the Postgres
+/// scanner does.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_pump_posts_a_signed_callback_to_a_local_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let received = Received::default();
+    let target = local_target(204, received.clone()).await;
+    let client = app_with(dir.path(), loopback(b"pump-secret"));
+    let exec = completed(
+        &client,
+        &json!({
+            "input": { "order": 7 },
+            "completion_callbacks": [{ "url": target, "filter": { "type": "AnyTerminal" } }]
+        }),
+    )
+    .await;
+    wait_delivery(dir.path(), &exec, "DELIVERED").await;
+
+    let requests = received.0.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1, "one POST");
+    let (body, signature) = &requests[0];
+    let envelope: Value = serde_json::from_slice(body).expect("a JSON body");
+    assert_eq!(envelope["execution_id"], json!(exec));
+    assert_eq!(envelope["state"], json!("COMPLETED"));
+    assert_eq!(envelope["result"], json!({ "order": 7 }));
+    let expected = autumn_harvest::completion_callback::sign(
+        &autumn_harvest::completion_callback::CallbackSecret::new(b"pump-secret".to_vec()),
+        body,
+    );
+    assert_eq!(signature.as_deref(), Some(expected.as_str()));
+    assert_replays(&client, &exec).await;
+}
+
+/// A target that answers 400 dead-letters the delivery at once, with a
+/// `CALLBACK` dead letter, as on Postgres.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_permanent_4xx_from_the_target_dead_letters_the_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let received = Received::default();
+    let target = local_target(400, received.clone()).await;
+    let client = app_with(dir.path(), loopback(b"pump-secret"));
+    let exec = completed(
+        &client,
+        &json!({
+            "input": {},
+            "completion_callbacks": [{ "url": target, "filter": { "type": "AnyTerminal" } }]
+        }),
+    )
+    .await;
+    wait_delivery(dir.path(), &exec, "FAILED").await;
+    assert_eq!(received.count(), 1, "a 400 goes out once");
+    let (task_type, queue): (String, String) = raw(dir.path())
+        .query_row(
+            "SELECT task_type, queue_name FROM harvest_dead_letters WHERE exec_id = ?1",
+            [&exec],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("a dead letter");
+    assert_eq!(task_type, "CALLBACK");
+    assert_eq!(queue, "completion-callback");
+}
+
+/// A deliverer that never answers. It counts its calls.
+#[derive(Default)]
+struct Hang(std::sync::atomic::AtomicUsize);
+
+impl CompletionCallbackDeliverer for Hang {
+    fn deliver<'a>(
+        &'a self,
+        _target_url: &'a str,
+        _body: &'a [u8],
+        _headers: &'a [(&'static str, String)],
+    ) -> DeliverFuture<'a> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(std::future::pending())
+    }
+}
+
+/// The pump sends off the driver. A target that never answers holds the
+/// pump, and the driver keeps driving other runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_driver_keeps_driving_while_a_target_hangs() {
+    let dir = tempfile::tempdir().unwrap();
+    let hang = std::sync::Arc::new(Hang::default());
+    let config = CompletionCallbackBuilderConfig {
+        deliverer: Some(hang.clone()),
+        ..callbacks()
+    };
+    let client = app_with(dir.path(), config);
+    let targets = json!([{ "url": hook("slow"), "filter": { "type": "AnyTerminal" } }]);
+    let held = completed(
+        &client,
+        &json!({ "input": {}, "completion_callbacks": targets }),
+    )
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while hang.0.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "the pump never sent");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        delivery_state(dir.path(), &held).as_deref(),
+        Some("INFLIGHT")
+    );
+
+    for n in 0..3 {
+        completed(&client, &json!({ "input": { "n": n } })).await;
+    }
+    assert_eq!(
+        delivery_state(dir.path(), &held).as_deref(),
+        Some("INFLIGHT")
+    );
+}
