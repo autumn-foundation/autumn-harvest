@@ -152,6 +152,12 @@ impl SqliteRuntime {
     /// removes none. A real pass records
     /// `harvest.retention.summary_deleted` for each type, as on Postgres.
     ///
+    /// A real pass then deletes each completion trigger fire past the same
+    /// age, as the Postgres summary GC pass does. A fire stays while its
+    /// outbox row or its source run row exists. The count goes to the log
+    /// only, as on Postgres. A failed summary GC still runs the fire GC, and
+    /// the call returns the first error.
+    ///
     /// # Errors
     ///
     /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) if a read or a delete fails.
@@ -180,12 +186,27 @@ impl SqliteRuntime {
         let Some(age) = policy.retention_age() else {
             return Ok(BTreeMap::new());
         };
-        let counts =
-            crate::summaries::purge_expired(&mut self.conn, now.as_microsecond(), age, dry_run)?;
-        if !dry_run {
-            for (workflow, count) in &counts {
+        let now = now.as_microsecond();
+        let counts = crate::summaries::purge_expired(&mut self.conn, now, age, dry_run);
+        if dry_run {
+            return counts;
+        }
+        if let Ok(counts) = &counts {
+            for (workflow, count) in counts {
                 self.metrics.record_summary_deleted(workflow, *count);
             }
+        }
+        let fires = crate::summaries::cutoff(now, age).map_or(Ok(0), |cutoff| {
+            crate::completion_trigger::purge_expired_fires(
+                &mut self.conn,
+                cutoff,
+                crate::summaries::GC_BATCH,
+            )
+        });
+        let counts = counts?;
+        let deleted = fires?;
+        if deleted > 0 {
+            tracing::debug!(deleted, "harvest-sqlite completion-trigger fire GC");
         }
         Ok(counts)
     }

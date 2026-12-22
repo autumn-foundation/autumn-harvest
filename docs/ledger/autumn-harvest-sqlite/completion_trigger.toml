@@ -56,6 +56,13 @@ tables = ["harvest_completion_trigger_fires"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/completion_trigger.md"
 
+["purge_expired_fires"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_completion_trigger_fires", "harvest_completion_trigger_outbox", "harvest_executions"]
+measured = "unmeasured"
+
 ["load_source"]
 driver = "per_task"
 backend = ["sqlite"]

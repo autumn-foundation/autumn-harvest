@@ -21,8 +21,9 @@ use serde_json::Value;
 use crate::error::{SqliteError, SqliteResult};
 use crate::visibility::{MAX_FILTER_TERMS, Param, bind, search_attr_term};
 
-/// The summary rows that one GC transaction removes.
-const GC_BATCH: i64 = 256;
+/// The rows that one GC transaction removes. The fire GC of the summary
+/// tier takes the same bound.
+pub const GC_BATCH: i64 = 256;
 
 /// One row of `harvest_execution_summaries`: a run that a purge removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,6 +149,16 @@ const DELETE_EXPIRED: &str = "\
                         ORDER BY completed_at, exec_id LIMIT ?2) \
     RETURNING workflow_name";
 
+/// The summary horizon: `age` before `now_micros`, in epoch microseconds.
+///
+/// `None` for an age past the range of a timestamp. Then the GC removes
+/// nothing, as on Postgres, because a zero cutoff would remove every row.
+pub fn cutoff(now_micros: i64, age: Duration) -> Option<i64> {
+    i64::try_from(age.as_micros())
+        .ok()
+        .and_then(|window| now_micros.checked_sub(window))
+}
+
 /// Remove the summaries that completed more than `age` before `now_micros`,
 /// as the Postgres `purge_expired_summaries` does. Returns the rows by
 /// workflow type.
@@ -163,10 +174,7 @@ pub fn purge_expired(
     dry_run: bool,
 ) -> SqliteResult<BTreeMap<String, u64>> {
     let mut counts = BTreeMap::new();
-    let Some(cutoff) = i64::try_from(age.as_micros())
-        .ok()
-        .and_then(|window| now_micros.checked_sub(window))
-    else {
+    let Some(cutoff) = cutoff(now_micros, age) else {
         return Ok(counts);
     };
     if dry_run {

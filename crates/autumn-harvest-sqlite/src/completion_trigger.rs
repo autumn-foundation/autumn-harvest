@@ -1,7 +1,8 @@
 //! The completion triggers of this file and their fires rows.
 //!
 //! A trigger starts a run of its target type when a run of its source type
-//! ends in one of its states. This module only stores, reads and records.
+//! ends in one of its states. This module only stores, reads, records and
+//! deletes expired fires.
 //! The fire plan of each trigger is `autumn_harvest::completion_trigger`,
 //! so both backends decide a trigger the same way. The runtime runs the
 //! plan in the terminal transaction of the source.
@@ -12,7 +13,8 @@
 
 use autumn_harvest::completion_trigger::{CompletionTrigger, CompletionTriggerView};
 use autumn_harvest::types::ExecutionId;
-use rusqlite::{Connection, OptionalExtension as _, Row, params};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{Connection, OptionalExtension as _, Row, TransactionBehavior, params};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -272,6 +274,82 @@ pub fn load_fire(
             })
         })
         .optional()?)
+}
+
+/// One batch of the fire GC: the expired fires after the keyset cursor
+/// `(?2, ?3, ?4)`, oldest first.
+///
+/// The keep rules are the Postgres ones. A fire with an outbox row stays,
+/// because the relay has not delivered it. A fire whose source run has a
+/// row stays, because it stops a second fire of that run.
+///
+/// The cursor moves past each kept fire of an older batch. The index seeks
+/// on `fired_at_us` only, so a batch reads again the kept fires that share
+/// the last `fired_at_us` of the batch before.
+/// The query names the age index, so the planner never sorts the table.
+const EXPIRED_FIRES: &str = "\
+    SELECT f.fired_at_us, f.source_exec_id, f.trigger_id \
+      FROM harvest_completion_trigger_fires f \
+    INDEXED BY idx_harvest_completion_trigger_fires_fired_at \
+     WHERE f.fired_at_us < ?1 \
+       AND (f.fired_at_us, f.source_exec_id, f.trigger_id) > (?2, ?3, ?4) \
+       AND NOT EXISTS ( \
+           SELECT 1 FROM harvest_completion_trigger_outbox o \
+            WHERE o.source_exec_id = f.source_exec_id AND o.trigger_id = f.trigger_id) \
+       AND NOT EXISTS ( \
+           SELECT 1 FROM harvest_executions e WHERE e.exec_id = f.source_exec_id) \
+     ORDER BY f.fired_at_us, f.source_exec_id, f.trigger_id \
+     LIMIT ?5";
+
+/// Delete one fire row by its key.
+const DELETE_FIRE: &str = "\
+    DELETE FROM harvest_completion_trigger_fires WHERE source_exec_id = ?1 AND trigger_id = ?2";
+
+/// Delete each fire row older than `cutoff_us` that no rule keeps, as the
+/// Postgres `purge_expired_trigger_fires` does. Returns the rows deleted.
+///
+/// The summary GC calls it with the cutoff of the summary age. `backup
+/// verify` proves a fire by the summary of its target, so a fire expires
+/// with that summary. The keep rules are on [`EXPIRED_FIRES`].
+///
+/// Each batch of at most `batch` rows is one short write transaction. A
+/// `batch` under one counts as one. The read and the delete of a batch are
+/// in one transaction, so no fire gains an outbox row between them.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub fn purge_expired_fires(conn: &mut Connection, cutoff_us: i64, batch: i64) -> SqliteResult<u64> {
+    let batch = batch.max(1);
+    let mut cursor = (
+        i64::MIN,
+        SqlValue::Text(String::new()),
+        SqlValue::Text(String::new()),
+    );
+    let mut total = 0;
+    loop {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let rows: Vec<(i64, SqlValue, SqlValue)> = tx
+            .prepare_cached(EXPIRED_FIRES)?
+            .query_map(
+                params![cutoff_us, cursor.0, cursor.1, cursor.2, batch],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?
+            .collect::<Result<_, _>>()?;
+        let mut delete = tx.prepare_cached(DELETE_FIRE)?;
+        for (_, source, trigger) in &rows {
+            total += delete.execute(params![source, trigger])? as u64;
+        }
+        drop(delete);
+        tx.commit()?;
+        // A short or empty batch ends the GC, as on Postgres.
+        if i64::try_from(rows.len()).unwrap_or(i64::MAX) < batch {
+            return Ok(total);
+        }
+        if let Some(last) = rows.into_iter().last() {
+            cursor = last;
+        }
+    }
 }
 
 /// The facts of a closed run that its triggers read.
@@ -547,4 +625,129 @@ pub(crate) fn stamp_outbox_backoff(conn: &Connection, id: &str, at_ms: i64) -> S
     )?
     .execute(params![id, at_ms])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::Connection;
+
+    use super::{DELETE_FIRE, EXPIRED_FIRES, purge_expired_fires};
+    use crate::schema;
+
+    fn open() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(schema::SCHEMA).unwrap();
+        schema::migrate(&conn).unwrap();
+        conn
+    }
+
+    fn plan(conn: &Connection, sql: &str) -> String {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>();
+        rows.join("\n")
+    }
+
+    fn fires(conn: &Connection) -> i64 {
+        conn.query_row(
+            "SELECT count(*) FROM harvest_completion_trigger_fires",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    // Each batch reads the age index and probes one key of each keep rule.
+    // A scan of a table would make a large GC quadratic.
+    #[test]
+    fn the_fire_gc_uses_an_index_for_every_table() {
+        let conn = open();
+        let read = plan(
+            &conn,
+            &EXPIRED_FIRES
+                .replace("?1", "0")
+                .replace("?2", "0")
+                .replace("?3", "''")
+                .replace("?4", "''")
+                .replace("?5", "256"),
+        );
+        assert!(
+            read.contains("idx_harvest_completion_trigger_fires_fired_at"),
+            "{read}"
+        );
+        assert!(
+            read.contains("idx_harvest_completion_trigger_outbox_source_trigger"),
+            "{read}"
+        );
+        for table in ["harvest_completion_trigger_outbox", "harvest_executions"] {
+            assert!(!read.contains(&format!("SCAN {table}")), "{table}: {read}");
+        }
+        assert!(!read.contains("SCAN o"), "{read}");
+        assert!(!read.contains("SCAN e"), "{read}");
+        let delete = plan(&conn, &DELETE_FIRE.replace("?1", "''").replace("?2", "''"));
+        assert!(!delete.contains("SCAN"), "{delete}");
+    }
+
+    // A batch bound under the row count still deletes each expired fire.
+    // Five rows end on a short batch, four rows on an empty batch, as in the
+    // Postgres test. A zero bound counts as one.
+    #[test]
+    fn the_fire_gc_drains_several_batches() {
+        for (rows, batch) in [(5_u64, 2_i64), (4, 2), (3, 0)] {
+            let mut conn = open();
+            for n in 0..rows {
+                conn.execute(
+                    "INSERT INTO harvest_completion_trigger_fires \
+                       (source_exec_id, trigger_id, fired_at_us) VALUES (?1, 't', 10)",
+                    [format!("gone-{n}")],
+                )
+                .unwrap();
+            }
+            let deleted = purge_expired_fires(&mut conn, 11, batch).unwrap();
+            assert_eq!(deleted, rows, "{rows} rows, batch {batch}");
+            assert_eq!(fires(&conn), 0, "{rows} rows, batch {batch}");
+        }
+    }
+
+    // A kept fire at the head of the age order does not stop the GC. The
+    // cursor moves past it, so each later expired fire still goes.
+    #[test]
+    fn kept_fires_do_not_stall_the_gc() {
+        let mut conn = open();
+        for n in 0..4 {
+            conn.execute(
+                "INSERT INTO harvest_completion_trigger_outbox (id, source_exec_id, trigger_id, \
+                   target_shard, target_workflow_name, target_workflow_id, target_input, \
+                   priority, max_workflow_input_bytes, created_at_us) \
+                 VALUES (?1, ?1, 't', 0, 'w', 'id', '{}', '\"Normal\"', 1024, 0)",
+                [format!("kept-{n}")],
+            )
+            .unwrap();
+        }
+        for (source, at) in [
+            ("kept-0", 1),
+            ("kept-1", 1),
+            ("kept-2", 2),
+            ("kept-3", 2),
+            ("gone-0", 3),
+            ("gone-1", 4),
+        ] {
+            conn.execute(
+                "INSERT INTO harvest_completion_trigger_fires \
+                   (source_exec_id, trigger_id, fired_at_us) VALUES (?1, 't', ?2)",
+                rusqlite::params![source, at],
+            )
+            .unwrap();
+        }
+        assert_eq!(purge_expired_fires(&mut conn, 100, 2).unwrap(), 2);
+        assert_eq!(fires(&conn), 4, "each fire with an outbox row stays");
+        assert_eq!(
+            purge_expired_fires(&mut conn, 0, 2).unwrap(),
+            0,
+            "no fire is older"
+        );
+    }
 }
