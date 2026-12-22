@@ -157,8 +157,8 @@ pub fn schedule_id(workflow_name: &str) -> uuid::Uuid {
 /// `slot` is `None` on the default slot and on a file with no slot. The key
 /// is then the workflow name. Each other slot of an `all_writable_shards`
 /// schedule holds its own row. Its key names the slot, as `name@slot`. So
-/// the schedule id and the workflow ids of its fires differ from those of
-/// each other slot, as each Postgres shard row has its own id.
+/// each slot row has its own schedule id and its own fire workflow ids. Each
+/// Postgres shard row also has its own id.
 #[must_use]
 pub fn schedule_key(
     workflow_name: &str,
