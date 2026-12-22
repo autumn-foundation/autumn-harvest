@@ -19,10 +19,12 @@ use autumn_harvest::policy::{
     WorkflowSchedule, compute_jitter_offset,
 };
 use autumn_harvest::prelude::*;
+use autumn_harvest::shard::ShardRouter;
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+use autumn_harvest::types::ShardId;
 use autumn_harvest_sqlite::{
     ExecutionFilter, ExecutionSummary, ScheduleDecision, ScheduleSummary, ScheduleTrigger,
-    SqliteError, SqliteRuntime, Stored, schedule_id,
+    SqliteError, SqliteRuntime, Stored, schedule_id, schedule_id_on,
 };
 use jiff::Timestamp;
 use serde_json::json;
@@ -184,8 +186,8 @@ async fn assert_replays(history: Vec<WorkflowEvent>, name: &str) {
     );
 }
 
-// Each field that Postgres accepts is stored and reported. Only the shard
-// and queue fields stay refused.
+// Each field that Postgres accepts is stored and reported. Only the queue
+// field stays refused.
 #[tokio::test]
 async fn every_field_that_postgres_accepts_is_stored() {
     let mut rt = SqliteRuntime::open_in_memory().unwrap();
@@ -218,19 +220,85 @@ async fn every_field_that_postgres_accepts_is_stored() {
     assert_eq!(row.retry_policy.map(|p| p.max_attempts), Some(3));
     assert_eq!(row.runs_started, 0);
 
-    for (field, refused) in [
-        ("queue_name", every_minute("tick").with_queue_name("other")),
-        (
-            "all_writable_shards",
-            every_minute("tick").with_all_writable_shards(),
-        ),
-    ] {
-        let err = rt.upsert_schedule(&refused).unwrap_err();
-        assert!(
-            matches!(&err, SqliteError::Unsupported(m) if m.starts_with(&format!("WorkflowSchedule.{field} —"))),
-            "{field}: {err}"
-        );
+    let refused = every_minute("tick").with_queue_name("other");
+    let err = rt.upsert_schedule(&refused).unwrap_err();
+    assert!(
+        matches!(&err, SqliteError::Unsupported(m) if m.starts_with("WorkflowSchedule.queue_name —")),
+        "{err}"
+    );
+    rt.upsert_schedule(&every_minute("tick").with_all_writable_shards())
+        .expect("all_writable_shards is honored");
+}
+
+// One file is one writable shard. So an `all_writable_shards` schedule fires
+// once, as on a Postgres deployment with one shard. The history replays.
+#[tokio::test]
+async fn all_writable_shards_fires_once_on_one_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicI64::new(T0));
+    let mut rt = runtime_at(&dir.path().join("h.db"), &clock);
+    rt.upsert_schedule(&every_minute("tick").with_all_writable_shards())
+        .unwrap();
+    poll_at(&mut rt, &clock, T0 + MINUTE).await;
+
+    let rows = runs(&rt, "tick");
+    assert_eq!(rows.len(), 1, "one run for the one file");
+    assert_eq!(workflow_id(&rows[0]), slot_id("tick", T0 + MINUTE));
+    assert!(rows[0].execution_id().unwrap().shard().is_unencoded());
+    assert_replays(history(&rt, &rows[0]), "tick").await;
+}
+
+/// The router of the slot set `{0, 8192}`.
+fn two_slot_router() -> ShardRouter {
+    let slots = vec![ShardId::new(0), ShardId::new(8192)];
+    ShardRouter::new(slots.clone(), slots, ShardId::new(0))
+}
+
+/// A runtime at `clock` on a file claimed as `slot` of [`two_slot_router`].
+fn slot_runtime_at(path: &std::path::Path, clock: &Arc<AtomicI64>, slot: i32) -> SqliteRuntime {
+    let mut rt = runtime_at(path, clock);
+    rt.claim_shard(ShardId::new(slot), &format!("slot-{slot:05}"))
+        .unwrap();
+    rt.set_shard_router(Some(two_slot_router()));
+    rt
+}
+
+// Each slot file holds its own row of an `all_writable_shards` schedule.
+// A fire mints an id of its slot. Off the default slot, the schedule key
+// names the slot, so two slots never share a workflow id. Each history
+// replays.
+#[tokio::test]
+async fn each_slot_fires_its_own_row_under_a_key_of_its_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicI64::new(T0));
+    for (slot, key) in [(0, "tick".to_string()), (8192, "tick@8192".to_string())] {
+        let path = dir.path().join(format!("slot-{slot}.db"));
+        let mut rt = slot_runtime_at(&path, &clock, slot);
+        clock.store(T0, Ordering::SeqCst);
+        rt.upsert_schedule(&every_minute("tick").with_all_writable_shards())
+            .unwrap();
+        poll_at(&mut rt, &clock, T0 + MINUTE).await;
+
+        let rows = runs(&rt, "tick");
+        assert_eq!(rows.len(), 1, "slot {slot}");
+        assert_eq!(workflow_id(&rows[0]), slot_id(&key, T0 + MINUTE));
+        let exec = rows[0].execution_id().unwrap();
+        assert_eq!(exec.shard(), ShardId::new(slot), "slot {slot}");
+        assert_replays(history(&rt, &rows[0]), "tick").await;
     }
+}
+
+// The schedule id of a row names its slot off the default slot, as the
+// workflow ids of its fires do. On the default slot and on a file with no
+// slot it is the id of the name.
+#[test]
+fn a_schedule_id_names_its_slot_off_the_default_slot() {
+    assert_eq!(schedule_id_on("tick", None), schedule_id("tick"));
+    let off = schedule_id_on("tick", Some(ShardId::new(8192)));
+    assert_ne!(off, schedule_id("tick"));
+    assert_eq!(off, schedule_id_on("tick", Some(ShardId::new(8192))));
+    assert_ne!(off, schedule_id_on("tick", Some(ShardId::new(4096))));
+    assert_eq!(off.get_version_num(), 5);
 }
 
 // `catchup = true` fires every missed slot, as Postgres `Unbounded` does.

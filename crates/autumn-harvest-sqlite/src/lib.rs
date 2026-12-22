@@ -1156,7 +1156,7 @@ pub use crate::runtime::{
 };
 pub use crate::schedule::{
     DecisionFilter, ScheduleDecision, ScheduleOverride, ScheduleSummary, ScheduleTrigger,
-    schedule_id,
+    schedule_id, schedule_id_on,
 };
 pub use crate::schedule_backfill::{BackfillLog, BackfillReport, BackfillRequest, ORIGIN_BACKFILL};
 pub use crate::schedule_runs::{ScheduleRun, ScheduleRunCount, ScheduleRunFilter};

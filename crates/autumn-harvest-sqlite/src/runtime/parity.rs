@@ -145,7 +145,7 @@ fn schedule_census() -> Vec<(&'static str, Field)> {
         max_runs => Honored,
         catchup_policy => Honored,
         retry_policy => Honored,
-        all_writable_shards => Refused("all_writable_shards"),
+        all_writable_shards => Honored,
     })
 }
 

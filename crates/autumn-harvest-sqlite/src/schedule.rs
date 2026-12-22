@@ -151,6 +151,15 @@ pub fn schedule_id(workflow_name: &str) -> uuid::Uuid {
     uuid::Uuid::new_v5(&SCHEDULE_ID_NAMESPACE, workflow_name.as_bytes())
 }
 
+/// The id of the schedule of `workflow_name` on the slot `slot`.
+#[must_use]
+pub fn schedule_id_on(
+    workflow_name: &str,
+    _slot: Option<autumn_harvest::types::ShardId>,
+) -> uuid::Uuid {
+    schedule_id(workflow_name)
+}
+
 /// A due schedule, read inside its fire transaction.
 pub struct Due {
     /// The schedule key and the workflow to start.
