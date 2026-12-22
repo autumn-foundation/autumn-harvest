@@ -11,8 +11,8 @@
 //! - A second app on the same file is a restart. It changes the worker id,
 //!   the labels and the registered code.
 //!
-//! An update of a row stands in for a fact that no real run makes fast,
-//! such as an old event, an overdue timer or a replay divergence. Every
+//! Some facts take a real run too long to make: an old event, an overdue
+//! timer or a replay divergence. An update of a row makes each of them. Every
 //! answer runs the shared check of `support/wire_contract.rs`.
 
 // The `#[workflow]` macro reads the unused `_n` input through its expansion.
