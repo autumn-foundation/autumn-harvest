@@ -26,7 +26,9 @@ use std::time::Duration;
 use autumn_harvest::completion_trigger::{CompletionTrigger, InputMapping, TerminalState};
 use autumn_harvest::event::ForkEffects;
 use autumn_harvest::fork_plan::WorkflowForkRequest;
-use autumn_harvest::policy::{JitterPolicy, RetryPolicy};
+use autumn_harvest::policy::{
+    JitterPolicy, OverlapPolicy, RetryPolicy, Schedule, WorkflowSchedule,
+};
 use autumn_harvest::prelude::*;
 use autumn_harvest::reset_plan::{ResetSignalReapplyPolicy, WorkflowResetRequest};
 use autumn_harvest::run_default_rules::RunDefaultChange;
@@ -1237,6 +1239,61 @@ async fn a_superseded_paused_run_fires_its_cancelled_trigger() {
         vec![(id.to_string(), "started".to_string())]
     );
     f.assert_replays(old).await;
+}
+
+/// A start closes the paused run that it supersedes at the runtime clock.
+/// The fire of its trigger then carries the time of the start.
+#[tokio::test]
+async fn a_superseded_paused_run_closes_at_the_runtime_clock() {
+    let mut f = Fixture::new();
+    let id = f.trigger(
+        "ct_latest",
+        "ct_target",
+        &[TerminalState::Cancelled],
+        InputMapping::Passthrough,
+    );
+    let (old, _) = f.run("ct_latest", json!({ "doc": "d" })).await;
+    f.rt.pause_workflow(old, None, "ops").unwrap();
+    let at = T0 + millis(MINUTE).unwrap();
+    f.clock.store(at, Ordering::SeqCst);
+    f.rt.start_workflow("ct_latest", json!({ "doc": "d" }))
+        .unwrap();
+
+    let fire =
+        f.rt.completion_trigger_fire(old, id)
+            .unwrap()
+            .expect("the superseded run fires");
+    assert_eq!(fire.fired_at_us, at * 1000);
+}
+
+/// A schedule fire of an as-of drive closes the paused run that it
+/// supersedes at the as-of time, not at the wall clock.
+#[tokio::test]
+async fn a_scheduled_supersede_closes_at_the_as_of_time() {
+    let mut f = Fixture::new();
+    let id = f.trigger(
+        "ct_latest",
+        "ct_target",
+        &[TerminalState::Cancelled],
+        InputMapping::Passthrough,
+    );
+    let (old, _) = f.run("ct_latest", json!({ "doc": "d" })).await;
+    f.rt.pause_workflow(old, None, "ops").unwrap();
+    let schedule = WorkflowSchedule::new("ct_latest", Schedule::Interval(MINUTE))
+        .with_input(json!({ "doc": "d" }))
+        .with_overlap_policy(OverlapPolicy::AllowAll);
+    f.rt.upsert_schedule(&schedule).unwrap();
+    let at = T0 + millis(MINUTE).unwrap();
+    f.rt.poll_once_as_of(Timestamp::from_millisecond(at).unwrap())
+        .await
+        .unwrap();
+
+    assert_eq!(f.row_state(old).0, "CANCELLED");
+    let fire =
+        f.rt.completion_trigger_fire(old, id)
+            .unwrap()
+            .expect("the superseded run fires");
+    assert_eq!(fire.fired_at_us, at * 1000);
 }
 
 // ── Core twins ──────────────────────────────────────────────────────────────
