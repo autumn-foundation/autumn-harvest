@@ -94,7 +94,9 @@ A complete, runnable version is in
   Postgres's `SELECT … FOR UPDATE SKIP LOCKED`. `open` enforces the contract
   (issue #1834): it locks `<database>.lock`, and a second runtime on the same
   file fails fast with `SqliteError::DatabaseLocked`. The lock dies with its
-  process, so a crash leaves no stale lock.
+  process, so a crash leaves no stale lock. `held_by_another_process(path)`
+  probes the lock with no wait. The plugin uses it to share one volume of
+  Harvest files between several processes (#2948).
 - **Write fence of a fleet file.** `SqliteRuntime::open_fenced(path, fence)`
   installs a commit hook before the first write, migration included. A closed
   `WriteFence` rolls each commit back with `SqliteError::Fenced`, and the first
@@ -222,7 +224,7 @@ Every feature is meant to run on both backends. Each gap has an issue under
 epic #2019, and `docs/sqlite-backend.md` §12 lists them. Until its issue
 ships, a gap is rejected by name:
 
-- Distributed / multi-writer workers; multi-server crash recovery (#2948).
+- Distributed / multi-writer workers; crash recovery across hosts (#2948).
 - `LISTEN`/`NOTIFY` push wake-ups (#2948).
 - Sharding (#2949). `HarvestPlugin` serves the management API of
   Postgres since issue #2941. Slot mode places runs and code schedules on

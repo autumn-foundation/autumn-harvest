@@ -437,8 +437,17 @@ async fn two_processes_never_drive_one_slot() {
         assert_eq!(held, n < 2, "{slot:?}");
     }
 
+    // A refusal marks the file for one tick, so the survivor serves it from
+    // the next tick on.
     sibling.kill();
-    let (status, body) = start(&client, "park_flow", &id_on("park_flow", slots[0], "c")).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (status, body) = loop {
+        let (status, body) = start(&client, "park_flow", &id_on("park_flow", slots[0], "c")).await;
+        if status != 503 || Instant::now() > deadline {
+            break (status, body);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
     assert_eq!(status, 201, "the survivor drives the file now: {body}");
     assert!(driven(&client).contains(&key_of(slots[0]).name()));
     fleet_of(&client).database_fleet().close_all().await;
@@ -587,9 +596,11 @@ async fn a_sibling_probe_does_not_block_a_request() {
         let body = String::from_utf8_lossy(&response.body).to_string();
         assert!(body.contains("another process"), "{body}");
     }
+    // An open that waits for the lock retry sleeps four times 25 ms. So a
+    // request that waited takes 100 ms at least, on any load.
     elapsed.sort();
     assert!(
-        elapsed[elapsed.len() / 2] < Duration::from_millis(50),
+        elapsed[elapsed.len() / 2] < Duration::from_millis(100),
         "{elapsed:?}"
     );
     fleet_of(&client).database_fleet().close_all().await;

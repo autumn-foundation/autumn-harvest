@@ -20,6 +20,12 @@
 //! The lock file stays on disk after the runtime drops. Deleting it while a
 //! runtime runs lets a second process lock a new file, so do not delete it.
 //!
+//! A fleet host on a shared volume asks [`held_by_another_process`] before
+//! it opens a file (issue #2948). The probe never waits. `flock` conflicts
+//! inside one process too, so the module keeps the lock files of this
+//! process in a map. The probe reads that map first, and a lock of this
+//! process never counts as the lock of a sibling.
+//!
 //! On Unix the lock file takes the database file's read and write bits. `flock`
 //! needs only an open file, so a user who can open the lock file can hold it.
 //! Matching the database keeps that set to the users who can reach the data.
@@ -31,8 +37,10 @@
 //! empty, so it never conflicts. The whole database dies with its process, so
 //! a crash leaves no stale row.
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use rusqlite::Connection;
 
@@ -54,13 +62,47 @@ const LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(2
 /// The table that holds the owner row of an in-memory database.
 const MEMORY_LOCK_TABLE: &str = "harvest_memory_writer_lock";
 
+/// The lock files that this process holds, by path, with a count.
+///
+/// A take and its entry change under one turn of this lock, and so does a
+/// probe. So a probe never sees a lock of this process half taken. A count
+/// covers a release that ends after the next take of the same file.
+static HELD: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Mutex::default);
+
+fn held() -> MutexGuard<'static, HashMap<PathBuf, usize>> {
+    HELD.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// An OS lock on a sidecar file that this process holds. Its drop
+/// releases the OS lock, then its entry in [`HELD`].
+#[derive(Debug)]
+pub struct HeldFile {
+    file: Option<File>,
+    path: PathBuf,
+}
+
+impl Drop for HeldFile {
+    fn drop(&mut self) {
+        // The OS lock goes first. A probe that runs in between sees the
+        // entry, so it never names this process a sibling.
+        drop(self.file.take());
+        let mut held = held();
+        if let Some(count) = held.get_mut(&self.path) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                held.remove(&self.path);
+            }
+        }
+    }
+}
+
 /// An acquired single-writer lock.
 #[derive(Debug)]
 pub enum WriterLock {
     /// An OS lock on the sidecar file. Dropping the file releases it.
     // Held only for its drop, which releases the OS lock.
     #[allow(dead_code)]
-    File(File),
+    File(HeldFile),
     /// The owner row of an in-memory database, by its token.
     /// [`release`](Self::release) deletes it.
     Memory(String),
@@ -108,7 +150,7 @@ pub fn acquire(conn: &Connection, requested: &Path) -> SqliteResult<Option<Write
 /// the runtime opens the file.
 #[derive(Debug)]
 pub struct FileWriterLock {
-    _file: File,
+    _file: HeldFile,
 }
 
 impl FileWriterLock {
@@ -128,20 +170,54 @@ impl FileWriterLock {
 /// file at `path`.
 ///
 /// The probe never waits. A fleet host calls it before it opens a file, so
-/// a request never waits for the lock retry of an open.
+/// a request never waits for the lock retry of an open. A lock of this
+/// process is no sibling, so the answer is then `false`. A missing database
+/// or lock file has no holder. The probe creates no file.
+///
+/// The probe takes a free lock for a moment, then lets it go. A sibling
+/// that tries the lock in that moment retries, as its open does after a
+/// drop.
 ///
 /// # Errors
 ///
 /// Returns [`SqliteError::Io`] when the lock file cannot be opened or
 /// probed.
-#[expect(clippy::missing_const_for_fn, reason = "the probe is a stub here")]
 pub fn held_by_another_process(path: &Path) -> SqliteResult<bool> {
-    let _ = path;
-    Ok(false)
+    let canonical = match std::fs::canonicalize(path) {
+        Ok(canonical) => canonical,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => {
+            return Err(SqliteError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let lock = lock_path(&canonical);
+    let file = match OpenOptions::new().read(true).open(&lock) {
+        Ok(file) => file,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => return Err(SqliteError::Io { path: lock, source }),
+    };
+    // The map lock stays held through the try. No thread of this process
+    // takes the lock between the check and the try.
+    let held = held();
+    if held.contains_key(&lock) {
+        return Ok(false);
+    }
+    let probed = match file.try_lock() {
+        Ok(()) => Ok(false),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+        Err(std::fs::TryLockError::Error(source)) => Err(SqliteError::Io { path: lock, source }),
+    };
+    // The drop of the file releases a lock that the try took.
+    drop(file);
+    drop(held);
+    probed
 }
 
 /// Take the OS lock on `<canonical db_path>.lock`.
-fn lock_file(db_path: &Path) -> SqliteResult<File> {
+fn lock_file(db_path: &Path) -> SqliteResult<HeldFile> {
     let canonical = canonicalize(db_path)?;
     let path = lock_path(&canonical);
     let mut options = OpenOptions::new();
@@ -161,20 +237,37 @@ fn lock_file(db_path: &Path) -> SqliteResult<File> {
     })?;
     let mut attempt = 1;
     loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(std::fs::TryLockError::WouldBlock) if attempt < LOCK_ATTEMPTS => {
+        match try_lock_held(&file, &path) {
+            Ok(true) => {
+                return Ok(HeldFile {
+                    file: Some(file),
+                    path,
+                });
+            }
+            Ok(false) if attempt < LOCK_ATTEMPTS => {
                 attempt += 1;
                 std::thread::sleep(LOCK_RETRY_DELAY);
             }
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(SqliteError::DatabaseLocked { path });
-            }
-            Err(std::fs::TryLockError::Error(source)) => {
-                return Err(SqliteError::Io { path, source });
-            }
+            Ok(false) => return Err(SqliteError::DatabaseLocked { path }),
+            Err(source) => return Err(SqliteError::Io { path, source }),
         }
     }
+}
+
+/// One try of the lock of `file` at `path`. A taken lock enters [`HELD`]
+/// under the same turn of the map lock.
+fn try_lock_held(file: &File, path: &Path) -> std::io::Result<bool> {
+    let mut held = held();
+    let taken = match file.try_lock() {
+        Ok(()) => true,
+        Err(std::fs::TryLockError::WouldBlock) => false,
+        Err(std::fs::TryLockError::Error(source)) => return Err(source),
+    };
+    if taken {
+        *held.entry(path.to_path_buf()).or_default() += 1;
+    }
+    drop(held);
+    Ok(taken)
 }
 
 /// Take the owner row of an in-memory database. A second runtime that reaches

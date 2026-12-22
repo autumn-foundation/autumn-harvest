@@ -407,3 +407,16 @@ request pending, and a by-id cancel reports only after a complete fan-out.
 A single file keeps inline delivery and the immediate `target_unknown`.
 Tests: the `cross_slot_outbox` module of the SQLite suite, and the
 `delivery` module of the `sqlite_plugin_slots` suite.
+
+**Two SQLite processes share one volume (#2948).** A second process on one
+slot fleet root used to fail its boot with `DatabaseLocked`. The `flock` of
+each Harvest file now elects its driver. The second process boots as a
+standby of the control file, tries its lock on each tick, and takes it over
+when the first process exits. A request for a slot file that a sibling
+drives answers `503` at once, after a lock probe that never waits. The
+fleet keeps that answer for one tick. A driver that the fleet aborts
+records a due wake, so a crash hands each slot file to the survivor on its
+next sweep. Each slot fires its schedule once. The new
+`held_by_another_process` in `autumn-harvest-sqlite` does the probe.
+Tests: the `sqlite_plugin_processes` suite, and the
+`a_probe_*` cases of `single_writer_lock`.

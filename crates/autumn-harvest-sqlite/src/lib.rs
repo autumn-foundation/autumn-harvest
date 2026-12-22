@@ -29,7 +29,9 @@
 //!   fails fast with [`SqliteError::DatabaseLocked`], before it changes the file.
 //!   The lock dies with its process, so a crash leaves no stale lock. A read-only
 //!   inspector connection still works. Do not delete the lock file while a
-//!   runtime runs.
+//!   runtime runs. [`held_by_another_process`] probes the lock with no wait,
+//!   so a fleet host on a shared volume can refuse a file that a sibling
+//!   process drives (issue #2948).
 //! - **A fleet file fences each commit.** [`SqliteRuntime::open_fenced`] puts
 //!   a commit hook in front of each write, migration included. A closed
 //!   [`fence::WriteFence`] rolls the commit back with [`SqliteError::Fenced`].
@@ -179,8 +181,9 @@
 //! The only residual crash window is **mid activity body**. A crash while a body
 //! executes leaves the task `RUNNING`. The orphan reclaim on the next
 //! [`open`](SqliteRuntime::open) recovers it and re-runs the body, at-least-once.
-//! A single-process design has no heartbeat-timeout / poison-pill reclaimer for a
-//! *live* peer, by design; multi-writer / multi-server recovery is out of scope.
+//! A runtime has no heartbeat-timeout / poison-pill reclaimer for a *live* peer.
+//! The plugin hands the files of a peer process that exits to a survivor on the
+//! same volume. Recovery across hosts is a gap (#2948).
 //!
 //! # Usage sketch
 //!
@@ -338,7 +341,7 @@
 //! This backend has no non-goals. Some features do not run here yet, and
 //! each has an issue:
 //!
-//! - multi-writer workers, push wake-ups and multi-server crash recovery
+//! - multi-writer workers, push wake-ups and crash recovery across hosts
 //!   (#2948);
 //! - sharding (#2949). Slot mode places runs and code schedules on slot
 //!   files, and an `all_writable_shards` schedule fires on each one.

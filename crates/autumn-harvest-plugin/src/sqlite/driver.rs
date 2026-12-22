@@ -1087,7 +1087,10 @@ impl Driver {
         } else {
             SqliteRuntime::open_fenced(path, fence)
         };
-        if let Err(error @ SqliteError::Fenced { .. }) = opened {
+        // A held lock keeps its type, so the fleet can name the sibling.
+        if let Err(error @ (SqliteError::Fenced { .. } | SqliteError::DatabaseLocked { .. })) =
+            opened
+        {
             return Err(super::HarvestSqliteError::Sqlite(error));
         }
         Self::prepare(path, registry, opened).map_err(super::HarvestSqliteError::Tenant)
@@ -1431,7 +1434,7 @@ async fn drive(
         relay.as_ref(),
     )
     .await;
-    if let Some(wake) = &wake {
+    if let Some(wake) = &mut wake {
         wake.exit(&runtime);
     }
     drop(runtime);

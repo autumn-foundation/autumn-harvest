@@ -537,6 +537,19 @@ impl SqliteReader {
         Ok(history)
     }
 
+    /// Every schedule that moved off this file, by workflow name. See
+    /// [`SqliteRuntime::schedule_handoffs`](crate::SqliteRuntime::schedule_handoffs).
+    ///
+    /// A standby process reads them, because a sibling drives the file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Corrupt`] for a stored value that does not
+    /// parse, and [`SqliteError::Sqlite`] if the query fails.
+    pub fn schedule_handoffs(&self) -> SqliteResult<Vec<crate::ScheduleHandoff>> {
+        crate::schedule_handoff::list(&self.conn)
+    }
+
     /// One page of the event history of `exec`, oldest first (issue #2489).
     ///
     /// It follows the Postgres cursor contract. See

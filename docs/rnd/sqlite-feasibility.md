@@ -527,11 +527,13 @@ Phase 5.1). Rationale, in priority order:
 SQLite file. This is not an implementation gap to close later; it is the
 assumption that makes `BEGIN IMMEDIATE` a valid substitute for SKIP LOCKED. If
 multi-writer edge deployment ever becomes a requirement, this decision must be
-re-opened, not extended.
+re-opened, not extended. Issue #2948 keeps the constraint for each file.
+Several plugin processes on one volume elect one writer for each file with
+the `flock` of its lock file.
 
 ### Known capability losses
 
-Multi-worker/multi-process; push wakeups (polling latency floor); per-key fleet
+Multi-worker, and several writer processes on one file; push wakeups (polling latency floor); per-key fleet
 concurrency (#247); sticky routing (#235); poison-pill peer reclaim (#367);
 sharding; the Vantage write pages; and a cross-type
 continue-as-new (same-type `continue_as_new` shipped in #2023) — each

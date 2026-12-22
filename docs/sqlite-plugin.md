@@ -501,6 +501,12 @@ directory `app.harvest-slots`.
 - **A closed slot wakes.** A slot file with a due timer, retry or schedule
   slot writes a wake row on the control database, as a tenant file does.
   See [Waking a closed tenant](#waking-a-closed-tenant).
+- **Several processes can share one slot fleet root.** The `flock` of each
+  Harvest file elects its driver. A second process boots as a standby of
+  the control file, and takes it over when the first process exits. A
+  request for a slot file that a sibling drives answers `503` at once. A
+  crash hands each slot file to the survivor on its next wake sweep. See
+  [Two processes on one volume](sqlite-backend.md#two-processes-on-one-volume-issue-2948).
 
 ### Signal, cancel and await between slot files
 
@@ -2319,6 +2325,10 @@ the tenant routes, a close, a reopen and a delete.
 The slots suite, `sqlite_plugin_slots`, boots slot mode. It covers start
 placement on each start surface, exec-id and by-id routing, `421`, `503`,
 the layout row and a wake.
+The processes suite, `sqlite_plugin_processes`, runs two real processes on
+one slot fleet root. It covers the standby boot, one driver for each file,
+the crash takeover of a slot file and of the control file, and one
+schedule fire for each slot.
 The agent suite runs the overlay read suite of the agent crate on the
 plugin, as a third backend. It covers ops, approvals and overlay reads
 through the handle.

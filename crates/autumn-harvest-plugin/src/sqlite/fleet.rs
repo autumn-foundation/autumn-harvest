@@ -11,6 +11,18 @@
 //! fleet delete ► the fleet aborts the worker ─► on_delete removes the file
 //! ```
 //!
+//! Two processes can share one fleet root on one volume (issue #2948). The
+//! flock on `<file>.lock` elects the one process that drives each Harvest
+//! file. A process that meets the lock of a sibling refuses the open, and
+//! keeps that answer for one tick:
+//!
+//! ```text
+//! open ──► a driver here? ──► serve it
+//!      └─► the sibling mark of the last tick? ──► refuse (503)
+//!      └─► probe <file>.lock, no wait ──► held by a sibling ──► mark, refuse
+//!                                     └─► free ──► open and drive it here
+//! ```
+//!
 //! The fleet decides when a tenant is open. A closed tenant runs nothing.
 //! Each driver reports when its file next has due work, and a sweep opens the
 //! tenant then. See [`super::wake`]. The registry copy of each handle holds no
@@ -38,6 +50,7 @@ use super::handle::Catalog;
 use super::handle::{HarvestSqlite, HarvestSqliteError};
 use super::replica::{IDENTITY_SUFFIX, Replicas, TARGET_SUFFIX};
 use super::wake::{WakeBook, WakeReport};
+use autumn_harvest_sqlite::SqliteError;
 
 /// How long a caller waits for a tenant driver that another task starts.
 const START_WAIT: Duration = Duration::from_secs(10);
@@ -215,6 +228,9 @@ struct Shared {
     /// The wake times of the tenants. `None` when the app has no control
     /// database: a closed tenant then waits for its next open.
     wakes: Option<Arc<WakeBook>>,
+    /// The files that a sibling process drives, each until the end of the
+    /// tick of its probe. A refusal in that tick sends no probe.
+    siblings: Mutex<HashMap<FleetDbKey, Instant>>,
 }
 
 /// The per-tenant Harvests of a fleet app.
@@ -264,6 +280,7 @@ impl HarvestFleet {
                 replicas,
                 restore_turn: tokio::sync::Mutex::new(()),
                 wakes,
+                siblings: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -337,7 +354,14 @@ impl HarvestFleet {
             .collect();
         drop(registry);
         for key in targeted {
-            self.open(&key).await?;
+            match self.open(&key).await {
+                Ok(_) => {}
+                // The sibling that drives the file fires its schedules.
+                Err(HarvestSqliteError::DrivenElsewhere { .. }) => {
+                    tracing::info!(slot = %key, "a sibling process drives the slot file");
+                }
+                Err(error) => return Err(error),
+            }
         }
         Ok(())
     }
@@ -386,8 +410,31 @@ impl HarvestFleet {
     ///
     /// As [`open_for`](Self::open_for).
     pub async fn open(&self, key: &FleetDbKey) -> Result<HarvestSqlite, HarvestSqliteError> {
-        let db = self.shared.fleet.open(key).await?;
+        self.refuse_sibling(key)?;
+        let db = self
+            .shared
+            .fleet
+            .open(key)
+            .await
+            .map_err(|error| self.shared.typed(key, error))?;
         self.handle_for(db).await
+    }
+
+    /// Whether a sibling process on this volume drives the Harvest file of
+    /// `key` now. A file with a driver here is never a sibling's.
+    ///
+    /// A probe that finds the sibling marks the key until the end of the
+    /// tick, so the next refusals send no probe. The probe never waits.
+    pub(crate) fn sibling_driven(&self, key: &FleetDbKey) -> bool {
+        !self.has_driver(key) && self.shared.sibling_driven(key)
+    }
+
+    /// Refuse an open of `key` that a sibling process drives.
+    fn refuse_sibling(&self, key: &FleetDbKey) -> Result<(), HarvestSqliteError> {
+        if self.sibling_driven(key) {
+            return Err(driven_elsewhere(key));
+        }
+        Ok(())
     }
 
     /// Release the shared registry at shutdown. Later starts refuse.
@@ -579,7 +626,14 @@ impl HarvestFleet {
         &self,
         key: &FleetDbKey,
     ) -> Result<Option<(HarvestSqlite, bool)>, HarvestSqliteError> {
-        let Some(background) = self.shared.fleet.open_background(key).await? else {
+        self.refuse_sibling(key)?;
+        let background = self
+            .shared
+            .fleet
+            .open_background(key)
+            .await
+            .map_err(|error| self.shared.typed(key, error))?;
+        let Some(background) = background else {
             return Ok(None);
         };
         let opened = background.opened;
@@ -698,6 +752,56 @@ impl Shared {
         self.tenants.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn lock_siblings(&self) -> std::sync::MutexGuard<'_, HashMap<FleetDbKey, Instant>> {
+        self.siblings.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the mark of this tick, or else a probe of the lock file,
+    /// names a sibling process as the driver of `key`. A failed probe
+    /// names none, so the open reports its own error.
+    fn sibling_driven(&self, key: &FleetDbKey) -> bool {
+        let now = Instant::now();
+        {
+            let mut siblings = self.lock_siblings();
+            match siblings.get(key) {
+                Some(until) if *until > now => return true,
+                Some(_) => {
+                    siblings.remove(key);
+                }
+                None => {}
+            }
+        }
+        let path = tenant_harvest_file(&self.fleet.path_of(key));
+        let held = autumn_harvest_sqlite::held_by_another_process(&path).unwrap_or(false);
+        if held {
+            self.mark_sibling(key);
+        }
+        held
+    }
+
+    /// Mark `key` as driven by a sibling until the end of this tick.
+    fn mark_sibling(&self, key: &FleetDbKey) {
+        self.lock_siblings()
+            .insert(key.clone(), Instant::now() + self.tick);
+    }
+
+    /// The error of a fleet open of `key`. A refusal of the open hook for
+    /// a sibling keeps its type.
+    fn typed(
+        &self,
+        key: &FleetDbKey,
+        error: autumn_web::db::fleet::FleetError,
+    ) -> HarvestSqliteError {
+        let marked = self
+            .lock_siblings()
+            .get(key)
+            .is_some_and(|until| *until > Instant::now());
+        if marked && matches!(error, autumn_web::db::fleet::FleetError::Unavailable { .. }) {
+            return driven_elsewhere(key);
+        }
+        HarvestSqliteError::Fleet(error)
+    }
+
     /// Ask the next sweep to open `key`.
     fn wake_now(&self, key: &FleetDbKey) {
         if let Some(wakes) = &self.wakes {
@@ -733,7 +837,19 @@ impl Shared {
             generation,
             armed: true,
         };
-        let handle = self.open_driver(db, generation)?;
+        // A sibling process that drives the file keeps it. The probe goes
+        // before the replica step, which could replace the file.
+        if self.sibling_driven(&key) {
+            return Err(driven_elsewhere(&key));
+        }
+        let handle = match self.open_driver(db, generation) {
+            Err(HarvestSqliteError::Sqlite(SqliteError::DatabaseLocked { .. }))
+                if self.sibling_driven(&key) =>
+            {
+                return Err(driven_elsewhere(&key));
+            }
+            opened => opened?,
+        };
         guard.armed = false;
         let mut tenants = self.lock();
         if !matches!(tenants.get(&key), Some(Slot::Starting(slot)) if *slot == generation) {
@@ -1085,6 +1201,12 @@ pub fn scoped<F: std::future::Future>(
     future: F,
 ) -> impl std::future::Future<Output = F::Output> {
     CURRENT.scope(key, future)
+}
+
+/// The refusal of an open of `key` whose Harvest file a sibling process
+/// drives. The sibling serves it. Retry after a tick, or on the sibling.
+pub fn driven_elsewhere(key: &FleetDbKey) -> HarvestSqliteError {
+    HarvestSqliteError::DrivenElsewhere { key: key.name() }
 }
 
 /// The error of a background open of `key` with no room under `max_open`.

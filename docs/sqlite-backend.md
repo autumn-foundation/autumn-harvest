@@ -53,7 +53,9 @@ would write, so it replays unchanged on the core `WorkflowReplayer`.
 
 - You want a durable workflow engine **embedded in your binary** — edge devices,
   desktop/CLI apps, local-first tools — with nothing external to deploy.
-- You run a **single server** (one writer process, one database file).
+- You run a **single server** (one writer process for each database file).
+  Plugin processes on one volume elect that writer for each file. See
+  [Two processes on one volume](#two-processes-on-one-volume-issue-2948).
 - You want a full runtime in **tests and demos** with zero setup (in-memory).
 
 **Reach for the Postgres core ([`autumn-harvest`](../crates/autumn-harvest)) today
@@ -175,6 +177,8 @@ let mut rt = SqliteRuntime::open_in_memory()?;
   previous crash (see [§10](#10-durability-and-crash-recovery)). It first takes the
   single-writer lock, so a second open of a held file fails with
   `SqliteError::DatabaseLocked` (see [§11](#11-the-single-writer--single-server-contract)).
+  `held_by_another_process(path)` asks, with no wait, whether another
+  process holds that lock.
 - Use **`open_in_memory()`** for tests, demos, and throwaway runs. Each call is a
   brand-new database and is **not** reopen-safe — dropping the runtime discards
   all state.
@@ -2944,6 +2948,9 @@ second runtime in the same process.
   mount gives a second path, and so a second lock. Open the database through
   one path.
 - A read-only inspector connection still works. It never touches the lock.
+- `held_by_another_process(path)` probes the lock with no wait. It answers
+  `true` only for a lock of another process. A lock of this process, a
+  missing file and a free lock answer `false`. The probe creates no file.
 - An in-memory database has no file, so its lock is an owner row inside the
   database (`harvest_memory_writer_lock`). Several URI forms share one such
   database, such as `cache=shared` or `vfs=memdb`. `SQLite` decides which
@@ -2960,8 +2967,50 @@ advisory lock on the local file system. A network file system may not honour
 it. The only residual crash window is *mid
 activity body* — a crash while a body is executing leaves the task `RUNNING` and
 is recovered (re-running the body, at-least-once) by the orphan reclaim on the
-next `open`. A single-process design has no heartbeat-timeout reclaimer for a
-*live* peer, by design; multi-writer / multi-server recovery is out of scope.
+next `open`. A runtime has no heartbeat-timeout reclaimer for a *live* peer.
+A plugin process on the same volume takes over the files of a peer that
+exits, as the next section describes. Recovery across hosts is a gap (#2948).
+
+### Two processes on one volume (issue #2948)
+
+Several processes of the SQLite plugin can share one slot fleet root and one
+control database on one volume. The `flock` on `<file>.lock` elects the one
+process that drives each Harvest file.
+
+```text
+process A                         process B
+──────────                        ──────────
+drives fleet.harvest.db           probe: held by A ──► stands by
+drives slot 0 and slot 1          start on slot 0 ──► 503 at once
+                                  start on slot 2 ──► opens and drives it
+A exits or crashes ──► the kernel frees each lock of A
+                                  next tick: takes fleet.harvest.db over
+                                  next sweep: opens slot 0 and slot 1
+```
+
+- **A boot never fails on a held control file.** A process that finds the
+  control file held by a sibling stands by. Each tick, it tries the lock
+  with no wait. The first tick that finds it free starts the control driver,
+  its outbox relay, its pumps and its connectors. Until then, the control
+  routes and `GET {api}/health` answer `503`. The token check, a start on a
+  slot file and a route of a run in a slot file still work.
+- **A sibling file answers `503` at once.** Before an open, the fleet probes
+  the lock of the file with no wait. A file that a sibling drives answers
+  `503`, and the fleet keeps that answer for one tick, with no new probe.
+  So a request never waits for the lock retry of an open. A forward of the
+  request to the sibling is a gap (#2948).
+- **A crash hands each file over.** A driver records the time now when
+  work starts, and a driver that the fleet aborts does the same. A crash
+  leaves a due wake row. The wake sweep of the survivor skips the row while
+  the sibling holds the lock, and opens the file on the first tick after.
+  The open reclaims a `RUNNING` task, so an activity body runs again,
+  at-least-once.
+- **A schedule fires once.** Only the process that drives a slot file fires
+  the schedules of that file. A boot skips the schedule slots that a sibling
+  drives.
+
+`crates/autumn-harvest-plugin/tests/sqlite_plugin_processes.rs` drives two
+real processes against one fleet root and proves each rule above.
 
 ### The write fence of a fleet file
 
@@ -3100,8 +3149,9 @@ implementation does not ship. The silent gaps follow the list.
   it, and retention honours the tenant ages. The cost hold runs, and each
   workflow write route writes its Postgres audit rows. Each agent option
   runs, also with a Harvest per tenant.
-- Queues, several workers and several processes on one database,
-  multi-server crash recovery and push wake-ups: #2948.
+- Queues, several workers on one database, the forward of a request to
+  the process that drives its file, crash recovery across hosts and push
+  wake-ups: #2948.
 - Sharding and the Vantage write pages: #2949. The runtime stores,
   replays and redrives dead letters, and the plugin serves their routes.
   Slot mode places each start on a slot file, from each start surface. It
