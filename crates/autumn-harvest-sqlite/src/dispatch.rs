@@ -376,6 +376,12 @@ pub enum Token {
 /// then be one ulp under a token, and the claim must still take it.
 const TOKEN_EPSILON: f64 = 1e-9;
 
+/// Whether a balance of `available` covers one token. A claim and a
+/// diagnosis decide it by this one rule.
+fn holds_token(available: f64) -> bool {
+    available >= 1.0 - TOKEN_EPSILON
+}
+
 /// The stored state of one bucket, as [`BUCKET_COLUMNS`] reads it.
 #[derive(Debug, Clone, Copy)]
 pub struct StoredBucket {
@@ -416,7 +422,7 @@ impl StoredBucket {
 
     /// Whether the bucket holds one token at `now`, as a claim decides it.
     pub fn has_token(&self, now: i64) -> bool {
-        self.available(now) >= 1.0 - TOKEN_EPSILON
+        holds_token(self.available(now))
     }
 
     /// The epoch millisecond at which a balance of `available` at `now`
@@ -499,7 +505,7 @@ pub fn take_token(
         };
     };
     let available = bucket.available(now);
-    if available >= 1.0 - TOKEN_EPSILON {
+    if holds_token(available) {
         conn.prepare_cached(
             "UPDATE harvest_rate_limit_buckets SET tokens = ?2, last_refilled_at = ?3 \
              WHERE bucket_key = ?1",

@@ -181,30 +181,30 @@ fn read_facts(conn: &Connection, exec: ExecutionId, now: Timestamp) -> SqliteRes
     let now_ms = now.as_millisecond();
     // The claim takes a token only from a `PENDING` row, so a `RUNNING` row
     // has no rate gate left.
-    let rate_keys: BTreeSet<&str> = facts
-        .tasks
-        .iter()
-        .filter(|task| task.state == "PENDING")
-        .filter_map(|task| task.rate_limit_key.as_deref())
-        .collect();
-    for key in rate_keys {
+    for key in pending_keys(&facts.tasks, |task| task.rate_limit_key.as_deref()) {
         if dispatch::stored_bucket(conn, key)?.is_some_and(|bucket| !bucket.has_token(now_ms)) {
             facts.saturated_rate_limit_keys.insert(key.to_owned());
         }
     }
-    let concurrency_keys: BTreeSet<&str> = facts
-        .tasks
-        .iter()
-        .filter(|task| task.state == "PENDING")
-        .filter_map(|task| task.concurrency_key.as_deref())
-        .collect();
-    for key in concurrency_keys {
+    for key in pending_keys(&facts.tasks, |task| task.concurrency_key.as_deref()) {
         let running = dispatch::running_with_key(conn, key)?;
         facts
             .running_by_concurrency_key
             .insert(key.to_owned(), running);
     }
     Ok(facts)
+}
+
+/// Each distinct key that `key` reads from a `PENDING` row.
+fn pending_keys<'a>(
+    tasks: &'a [DiagnoseTaskRow],
+    key: impl Fn(&'a DiagnoseTaskRow) -> Option<&'a str>,
+) -> BTreeSet<&'a str> {
+    tasks
+        .iter()
+        .filter(|task| task.state == "PENDING")
+        .filter_map(key)
+        .collect()
 }
 
 /// When a drive has work for an open run, or `None`.
