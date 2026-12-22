@@ -118,13 +118,14 @@ impl SqliteRuntime {
     ///
     /// One transaction does each step, so a refused fork writes nothing:
     ///
-    /// 1. It checks the source: an erased source or fork lineage, an
-    ///    unregistered type, and the input and activity overrides.
+    /// 1. It checks the source. A live fork checks its callback targets.
+    ///    Each fork checks an erased source or fork lineage, an unregistered
+    ///    type, and the input and activity overrides.
     /// 2. It resolves the fork point and checks it against the source
     ///    history, as [`validate_fork`] does.
     /// 3. It inserts the new run `RUNNING` with the caller's workflow id or a
-    ///    derived one. The run keeps the timeout, the memo and the search
-    ///    attributes of its source. It starts at attempt 1, with no retry
+    ///    derived one. The run keeps the timeout, the memo, the search
+    ///    attributes and the callback targets of its source. It starts at attempt 1, with no retry
     ///    policy and no schedule. Its admission keys resolve from its input
     ///    under the current policy of its type.
     /// 4. It copies the source events up to the point and appends
@@ -135,6 +136,8 @@ impl SqliteRuntime {
     /// # Errors
     ///
     /// - [`SqliteError::ExecutionNotFound`] for an unknown id.
+    /// - [`SqliteError::StoredCallbackTargets`] for a live fork whose stored
+    ///   callback target does not decode, or fails the live SSRF policy.
     /// - [`SqliteError::Fork`] for a refusal, with the Postgres error.
     /// - [`SqliteError::QuotaExceeded`] when the tenant quota refuses the
     ///   new run.
@@ -174,6 +177,15 @@ impl SqliteRuntime {
         let new_exec = self.id_mint().exec_id();
         let tx = self.conn.transaction()?;
         let source = stored::source_row(&tx, exec)?.ok_or(SqliteError::ExecutionNotFound(exec))?;
+        // A live fork sends the targets that it copies, so it checks them
+        // first, as the Postgres route does. A recorded fork sends none.
+        if request.effects == ForkEffects::Live {
+            super::callbacks::checked_stored_targets(
+                self.callback_config.as_deref(),
+                exec,
+                source.completion_callbacks.as_deref(),
+            )?;
+        }
         if autumn_harvest::erase::execution_input_is_erased(&source.input) {
             return Err(WorkflowForkError::ErasedSource { exec_id: exec }.into());
         }

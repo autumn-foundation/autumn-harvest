@@ -22,6 +22,7 @@
 
 use autumn_harvest::ExecutionId;
 use autumn_harvest::audit::{OP_WORKFLOW_FORK, OP_WORKFLOW_RERUN, TARGET_WORKFLOW};
+use autumn_harvest::completion_callback::CallbackTargetsError;
 use autumn_harvest::error::HarvestError;
 use autumn_harvest::fork_plan::request::WorkflowForkRequest;
 use autumn_harvest::fork_plan::{ForkResult, WorkflowForkError, unchecked_key_refusal};
@@ -42,7 +43,7 @@ use axum::routing::post;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::api::{ApiState, map_error, parse_exec, write_error};
+use super::api::{ApiState, map_error, parse_exec, rejected_callback_target, write_error};
 use super::fleet::HarvestFleet;
 use super::ops::{Audit, AuditOutcome, audit_outcome};
 use super::slots::OtherHolder;
@@ -131,6 +132,9 @@ impl Trail<'_> {
 /// Postgres `NotFound` error.
 fn fork_failure(exec: ExecutionId, error: HarvestSqliteError) -> (String, Response) {
     let refusal = match error {
+        HarvestSqliteError::Sqlite(SqliteError::StoredCallbackTargets { exec_id, error }) => {
+            return stored_targets_refusal(exec_id, error, "a live fork cannot send them");
+        }
         HarvestSqliteError::Sqlite(SqliteError::Fork(refusal)) => *refusal,
         HarvestSqliteError::Sqlite(SqliteError::ExecutionNotFound(_)) => {
             WorkflowForkError::Harvest(not_found(exec))
@@ -142,6 +146,32 @@ fn fork_failure(exec: ExecutionId, error: HarvestSqliteError) -> (String, Respon
         other => return (other.to_string(), map_error(other).into_response()),
     };
     (refusal.to_string(), fork_error_response(refusal))
+}
+
+/// The audit summary and the Postgres answer of a live fork or a rerun
+/// that refused the stored callback targets of its source.
+///
+/// A value that does not decode is `400`, and `consequence` ends its text,
+/// as on Postgres. A refused target is the `422` of the start route.
+fn stored_targets_refusal(
+    exec: ExecutionId,
+    error: CallbackTargetsError,
+    consequence: &str,
+) -> (String, Response) {
+    match error {
+        CallbackTargetsError::Malformed(message) => (
+            "malformed stored completion_callbacks".to_owned(),
+            AutumnError::bad_request_msg(format!(
+                "source execution {exec} has an unparseable stored completion_callbacks \
+                 value ({message}); {consequence}"
+            ))
+            .into_response(),
+        ),
+        CallbackTargetsError::Rejected { url, rejection } => (
+            "completion callback target no longer admissible".to_owned(),
+            rejected_callback_target(&url, &rejection),
+        ),
+    }
 }
 
 /// What the other slot files hold for the caller-chosen key `key` of a new
@@ -184,8 +214,9 @@ fn hash_slot(state: &ApiState, exec: ExecutionId, workflow_name: &str, key: &str
 ///
 /// The fork defaults to recorded effects, so it never runs an effect again
 /// unless the body sets `"effects": "live"`. Each outcome writes one
-/// `workflow.fork` audit row. This backend stores no completion callbacks,
-/// so a live fork has no callback target to check.
+/// `workflow.fork` audit row. A live fork sends the completion callbacks of
+/// its source, so the runtime checks them first, as the Postgres route
+/// does.
 async fn fork_workflow(
     State(state): State<ApiState>,
     Path(IdParams { id }): Path<IdParams>,
@@ -289,6 +320,9 @@ async fn fork_workflow(
 /// start route, as Postgres does.
 fn rerun_failure(exec: ExecutionId, error: HarvestSqliteError) -> (String, Response) {
     match error {
+        HarvestSqliteError::Sqlite(SqliteError::StoredCallbackTargets { exec_id, error }) => {
+            stored_targets_refusal(exec_id, error, "re-run cannot faithfully clone it")
+        }
         // Postgres raises a refusal as a configuration error. So its audit
         // row carries the display text of that error.
         HarvestSqliteError::Sqlite(SqliteError::Rerun(text)) => {

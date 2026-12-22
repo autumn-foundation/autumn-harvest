@@ -234,7 +234,7 @@ async fn a_start_with_callback_targets_enqueues_a_delivery() {
     let client = app(dir.path());
     let targets = json!([
         { "url": hook("done"), "filter": { "type": "AnyTerminal" } },
-        { "url": hook("failed"), "filter": { "type": "FailedOnly" } },
+        { "url": hook("failed"), "filter": { "type": "States", "states": ["Failed"] } },
     ]);
     let exec = completed(
         &client,
@@ -326,7 +326,7 @@ async fn the_default_targets_join_each_run() {
 /// A default target that the allowlist refuses stops the build, as
 /// `HarvestBuilder::try_build` refuses it on Postgres.
 #[test]
-#[should_panic(expected = "completion callback")]
+#[should_panic(expected = "completion-callback default target")]
 fn a_refused_default_target_stops_the_build() {
     let dir = tempfile::tempdir().unwrap();
     let config = CompletionCallbackBuilderConfig {

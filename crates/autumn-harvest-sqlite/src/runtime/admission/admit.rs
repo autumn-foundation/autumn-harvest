@@ -58,6 +58,7 @@ impl From<StartOptions> for StoredOptions {
             retry_policy: None,
             schedule_origin: None,
             scheduled_for: None,
+            completion_callbacks: options.completion_callbacks,
         }
     }
 }
@@ -104,6 +105,7 @@ fn start_held(
         memo: options.memo.as_ref(),
         search_attrs: (!options.search_attributes.is_empty()).then_some(&options.search_attributes),
         tenant: None,
+        completion_callbacks: options.completion_callbacks.as_ref(),
     };
     let outcome = start_in_tx(
         tx,
@@ -336,12 +338,13 @@ impl SqliteRuntime {
             memo,
             search_attributes,
             tenant,
-            completion_callbacks: _,
+            completion_callbacks,
         } = options;
         let fields = RunFields {
             memo: memo.as_ref(),
             search_attrs: (!search_attributes.is_empty()).then_some(&search_attributes),
             tenant: tenant.as_deref(),
+            completion_callbacks: completion_callbacks.as_ref(),
         };
         self.start_checked(
             workflow_name,
@@ -417,7 +420,18 @@ impl SqliteRuntime {
         let cap = self.input_cap(workflow_name);
         let tx = self.conn.transaction()?;
         let mut batch = match deferred::open_batch(&tx, workflow_name, &key)? {
-            Some(batch) => batch,
+            // The first admission wins each option but the callback targets.
+            Some(mut batch) => {
+                if options.completion_callbacks.is_some() {
+                    let mut held: StoredOptions = serde_json::from_str(&batch.options)?;
+                    held.completion_callbacks = deferred::merge_callbacks(
+                        held.completion_callbacks.take(),
+                        options.completion_callbacks,
+                    );
+                    batch.options = serde_json::to_string(&held)?;
+                }
+                batch
+            }
             None => OpenBatch {
                 workflow_id: held_workflow_id(
                     &options,

@@ -225,6 +225,22 @@ pub enum SqliteError {
     #[error("{0}")]
     Rerun(String),
 
+    /// A live fork or a rerun refused the stored completion-callback
+    /// targets of its source.
+    ///
+    /// The new run sends the targets that it copies. So the copy checks
+    /// them against the live SSRF policy first, as the Postgres routes do.
+    /// A value that does not decode is `Malformed`, and Postgres answers it
+    /// with `400`. A refused target is `Rejected`, and Postgres answers it
+    /// with `422`. The refusal writes nothing.
+    #[error("the stored completion callbacks of {exec_id} fail the check: {error}")]
+    StoredCallbackTargets {
+        /// The source run.
+        exec_id: ExecutionId,
+        /// The refusal of the targets.
+        error: autumn_harvest::completion_callback::CallbackTargetsError,
+    },
+
     /// An erasure refused its target run.
     ///
     /// The run is not terminal, or it is under an active legal hold. The

@@ -5,9 +5,9 @@
 //! `harvest_completion_deliveries` for the delivery pump.
 //!
 //! These tests mirror the enqueue tests of `completion_callback_tests.rs`
-//! of the core crate. They also pin the copy of the per-run targets to a
-//! retry, a continue-as-new, a reset, a fork and a rerun, and the merge of
-//! the targets of a held start. Each history here replays on the core
+//! of the core crate. They also pin the per-run targets of a retry, a
+//! continue-as-new, a reset, a fork and a rerun. They pin the merge of the
+//! targets of a held start too. Each history here replays on the core
 //! `WorkflowReplayer`.
 
 // The `#[workflow]` macro references its input param through expansion.
@@ -624,6 +624,7 @@ async fn the_payload_takes_the_column_form_of_the_codec() {
     let mut f = Fixture::new();
     let mut codecs = PayloadCodecs::default();
     codecs.set_default(Arc::new(Reverse));
+    codecs.set_column_encoding(true);
     f.rt.set_payload_codecs(codecs.clone()).unwrap();
     let (exec, _) = f
         .run(

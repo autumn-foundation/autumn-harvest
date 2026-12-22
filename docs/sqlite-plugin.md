@@ -923,7 +923,7 @@ stores, so it can be a subset of the Postgres body.
 | `GET /workflows/{id}` | the run and the first 100 events |
 | `GET /workflows/{id}/history` | `after`, `limit`, `event_type` |
 | `GET /workflows/{id}/result` | `wait` |
-| `POST /workflows/{workflow_name}/start` | `workflow_id`, `input`, `memo`, `search_attrs`, `reuse_policy`. A start that a debounce, a batch or a throttle holds answers `202` with the Postgres body. A quota refusal answers `429`. A DAG answers `400`. Each call adds the Postgres audit row |
+| `POST /workflows/{workflow_name}/start` | `workflow_id`, `input`, `memo`, `search_attrs`, `reuse_policy`, `completion_callbacks`. A value of `completion_callbacks` that does not decode answers `400`, and a target that the allowlist refuses answers `422`, as on Postgres. A start that a debounce, a batch or a throttle holds answers `202` with the Postgres body. A quota refusal answers `429`. A DAG answers `400`. Each call adds the Postgres audit row |
 | `POST /workflows/{workflow_name}/signal-with-start` | A DAG answers `400`. Each call adds the Postgres audit row |
 | `POST /workflows/{id}/signal/{signal_name}` | `Idempotency-Key` header or `idempotency_key` query. Each call adds one audit row on the run that took the signal. A malformed id or an unknown run adds one failed row |
 | `POST /workflows/{id}/cancel`, `/terminate` | optional `reason`. Each call adds one audit row on the run that it stopped. A malformed id or an unknown run adds one failed row |
@@ -1524,11 +1524,14 @@ types and helpers, so the field set cannot drift.
   names shard `0`, as each hold row of this backend does.
 - A fork answers `201` with the new run. It defaults to recorded effects,
   so it runs no effect again. A refusal answers the Postgres fork error.
-  This backend stores no completion callbacks, so a live fork has no
-  callback target to check. See [Fork a run](sqlite-backend.md#fork-a-run).
+  A live fork checks the stored completion callbacks of its source against
+  the allowlist, as on Postgres. A value that does not decode answers
+  `400`, and a refused target answers `422`. See
+  [Fork a run](sqlite-backend.md#fork-a-run).
 - A rerun answers `201` with the new run, and never echoes the input. An
   empty body clones the source input. A source that the gates refuse
-  answers `409` with the Postgres text. A reserved source type answers
+  answers `409` with the Postgres text. A stored callback target that the
+  allowlist now refuses answers `422`, as on Postgres. A reserved source type answers
   `403`, a DAG `400` and an unregistered type `404`. See
   [Rerun a run](sqlite-backend.md#rerun-a-run).
 - Fork and rerun need harvest admin. The describe body of a run names how

@@ -2569,6 +2569,46 @@ pub fn parse_and_validate_callback_targets(
     Ok(targets)
 }
 
+/// Decode the per-run targets that a run stores in `completion_callbacks`.
+///
+/// No stored value gives no target. A value that does not decode gives no
+/// target too, and logs a warning, so a lost callback leaves a trace. The
+/// warning names the run and the kind of the decode error only. A serde
+/// message can quote the stored value, and a target URL can hold a token.
+#[must_use]
+pub fn stored_callback_targets(
+    exec_id: Uuid,
+    stored: Option<serde_json::Value>,
+) -> Vec<CallbackTarget> {
+    stored.map_or_else(Vec::new, |value| {
+        serde_json::from_value(value).unwrap_or_else(|e| {
+            warn_unparseable_targets(exec_id, &e);
+            Vec::new()
+        })
+    })
+}
+
+/// [`stored_callback_targets`] for a backend that stores the value as JSON
+/// text.
+#[must_use]
+pub fn stored_callback_targets_text(exec_id: Uuid, stored: Option<&str>) -> Vec<CallbackTarget> {
+    stored.map_or_else(Vec::new, |text| {
+        serde_json::from_str(text).unwrap_or_else(|e| {
+            warn_unparseable_targets(exec_id, &e);
+            Vec::new()
+        })
+    })
+}
+
+fn warn_unparseable_targets(exec_id: Uuid, error: &serde_json::Error) {
+    tracing::warn!(
+        execution_id = %exec_id,
+        error_kind = ?error.classify(),
+        "the stored completion_callbacks value does not decode as a list of targets; \
+         the run sends no per-run completion callback"
+    );
+}
+
 /// The facts of a terminal run that [`plan_deliveries`] reads.
 #[derive(Debug, Clone, Copy)]
 pub struct DeliveryFacts<'a> {
@@ -2904,11 +2944,9 @@ pub async fn enqueue_completion_deliveries(
         return Ok(());
     };
 
-    let per_exec: Vec<CallbackTarget> = execution
-        .completion_callbacks
-        .clone()
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
+    // A stored value that does not decode logs a warning, never in silence.
+    let per_exec =
+        stored_callback_targets(exec_id.as_uuid(), execution.completion_callbacks.clone());
 
     let facts = DeliveryFacts {
         exec_id: exec_id.as_uuid(),

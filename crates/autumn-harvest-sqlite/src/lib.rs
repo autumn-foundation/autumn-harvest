@@ -1019,6 +1019,7 @@ mod calendar;
 pub mod change_notes;
 mod codec;
 pub mod codec_rotation;
+mod completion_callback;
 pub mod completion_trigger;
 mod composition;
 mod dead_letter;

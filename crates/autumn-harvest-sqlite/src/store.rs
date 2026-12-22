@@ -848,24 +848,38 @@ fn now_micros() -> i64 {
     jiff::Timestamp::now().as_microsecond()
 }
 
-/// Store the start time, the memo and the search attributes of a new run
-/// (issue #2027).
+/// The caller fields that a new run stores beside its start time.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StartFields<'a> {
+    /// The memo (issue #2027).
+    pub memo: Option<&'a Value>,
+    /// The search attributes (issue #2027).
+    pub search_attrs: Option<&'a serde_json::Map<String, Value>>,
+    /// The per-run completion-callback targets, as the start request gave
+    /// them.
+    pub completion_callbacks: Option<&'a Value>,
+}
+
+/// Store the start time and the caller fields of a new run.
 pub fn set_start_fields(
     conn: &Connection,
     exec_id: ExecutionId,
     started_at: i64,
-    memo: Option<&Value>,
-    search_attrs: Option<&serde_json::Map<String, Value>>,
+    fields: StartFields<'_>,
 ) -> SqliteResult<()> {
     conn.prepare_cached(
-        "UPDATE harvest_executions SET started_at = ?2, memo = ?3, search_attrs = ?4 \
-         WHERE exec_id = ?1",
+        "UPDATE harvest_executions SET started_at = ?2, memo = ?3, search_attrs = ?4, \
+         completion_callbacks = ?5 WHERE exec_id = ?1",
     )?
     .execute(params![
         exec_id.to_string(),
         started_at,
-        memo.map(serde_json::to_string).transpose()?,
-        search_attrs.map(serde_json::to_string).transpose()?
+        fields.memo.map(serde_json::to_string).transpose()?,
+        fields.search_attrs.map(serde_json::to_string).transpose()?,
+        fields
+            .completion_callbacks
+            .map(serde_json::to_string)
+            .transpose()?
     ])?;
     Ok(())
 }
@@ -873,9 +887,9 @@ pub fn set_start_fields(
 /// Copy the fields a successor inherits from `from` to `to`.
 ///
 /// They are the memo and the search attributes (issue #2027), the schedule
-/// (issue #2031) with its origin and slot, and the concurrency and quota
-/// keys. A continue-as-new and a workflow retry are the same logical run,
-/// as on Postgres.
+/// (issue #2031) with its origin and slot, the concurrency and quota keys,
+/// and the completion-callback targets. A continue-as-new and a workflow
+/// retry are the same logical run, as on Postgres.
 pub fn copy_inherited_fields(
     conn: &Connection,
     from: ExecutionId,
@@ -884,9 +898,9 @@ pub fn copy_inherited_fields(
     conn.prepare_cached(
         "UPDATE harvest_executions SET \
            (memo, search_attrs, schedule_name, concurrency_key, quota_key, \
-            schedule_origin, scheduled_for) = \
+            schedule_origin, scheduled_for, completion_callbacks) = \
            (SELECT memo, search_attrs, schedule_name, concurrency_key, quota_key, \
-                   schedule_origin, scheduled_for \
+                   schedule_origin, scheduled_for, completion_callbacks \
               FROM harvest_executions WHERE exec_id = ?1) \
          WHERE exec_id = ?2",
     )?
