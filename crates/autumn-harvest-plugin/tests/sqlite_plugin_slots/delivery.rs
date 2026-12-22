@@ -336,3 +336,40 @@ async fn an_await_of_a_run_in_another_slot_resolves() {
     replays(&host, &caller, await_run_info()).await;
     host.close_all().await;
 }
+
+/// A by-id request reads a deployment with more slot files than
+/// `max_open`. The relay opens one slot file at a time and lets it close
+/// before the next. So the fan-out is complete, and a key that no file
+/// holds fails `target_unknown` after the grace window.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_fan_out_reads_more_slot_files_than_max_open() {
+    const SLOTS: u32 = 128;
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", SLOTS, None);
+    let max_open = host.harvest().database_fleet().max_open();
+    let slots = fleet_slot_shards(SLOTS).expect("a slot count");
+    let with_files = max_open + 4;
+    assert!(
+        slots.len() >= with_files,
+        "the test needs more slots than max_open"
+    );
+    for shard in &slots[..with_files] {
+        drop(slot_harvest(&host, *shard).await);
+    }
+    host.close_open().await;
+
+    let caller = start(
+        &host.client,
+        "signal_key",
+        "wide",
+        json!({ "id": "nowhere" }),
+    )
+    .await;
+    assert_eq!(
+        output_of(&host.client, &caller).await,
+        json!("target_unknown"),
+        "every slot file answers, so no file holds the key"
+    );
+    replays(&host, &caller, signal_key_info()).await;
+    host.close_all().await;
+}
