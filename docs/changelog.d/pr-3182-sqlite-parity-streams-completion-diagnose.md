@@ -242,6 +242,23 @@ with `diagnose_response_shape`. Tests: `diagnose_parity` in the SQLite
 plugin suite, `stall_diagnosis_integration`, and the new rows of
 `sqlite::diagnose` and of the SQLite `diagnose` suite.
 
+**Code schedules run on the slot files of SQLite slot mode.** Each slot
+file registers the code schedules that the Postgres shard rules give its
+slot when it opens: a workflow schedule on the default slot, a DAG schedule
+on its home slot and an `all_writable_shards` DAG schedule on every slot.
+SQLite refused `all_writable_shards` before. One file now fires it once, as
+one writable shard. Each fire mints an exec id of its slot. Off the default
+slot, the schedule id and the workflow id of a fire name the slot, and a
+route of one schedule reads every file to find its id. A widening moves a
+DAG only onto a new slot, and the old home deletes its stale row when it
+opens. The first boot in slot mode moves each code schedule off the control
+file with its pause and override. The delete commits first, so a crash can
+miss a fire but never doubles one. `docs/upgrading/sqlite-slot-schedules.md`
+gives the steps. The SQLite plugin now refuses a plain workflow schedule
+with `all_writable_shards` at build, as `try_build` does. Tests:
+`sqlite_plugin_slots`, and `schedule_fields` and `schedules` in the SQLite
+integration suite.
+
 **The SQLite list and describe show the replay-divergence block.** The
 SQLite list refused `nd_blocked=true` with a `400`, and the describe had no
 block fields. The list now keeps only the `RUNNING` runs that a divergence

@@ -17,8 +17,8 @@ use axum::routing::get;
 use serde::Deserialize;
 
 use super::api::{ApiState, map_error};
-use super::ops::schedule_id;
 use super::reads::IdParams;
+use autumn_harvest_sqlite::schedule_id_on;
 
 /// The decision and run history routes. The run history needs harvest
 /// admin, as on Postgres.
@@ -78,10 +78,13 @@ fn filter_of(
 ///
 /// The SQLite row id is an integer. Its UUID carries that integer in the
 /// low 64 bits, so the ids keep their order.
-fn decision_of(row: autumn_harvest_sqlite::ScheduleDecision) -> ScheduleDecision {
+fn decision_of(
+    row: autumn_harvest_sqlite::ScheduleDecision,
+    slot: Option<autumn_harvest::types::ShardId>,
+) -> ScheduleDecision {
     ScheduleDecision {
         id: uuid::Uuid::from_u64_pair(0, row.id.cast_unsigned()),
-        schedule_id: Some(schedule_id(&row.schedule_name)),
+        schedule_id: Some(schedule_id_on(&row.schedule_name, slot)),
         schedule_name: row.schedule_name,
         target_kind: row.target_kind,
         decision: row.decision,
@@ -98,12 +101,13 @@ async fn read(
     state: &ApiState,
     filter: DecisionFilter,
 ) -> Result<Vec<ScheduleDecision>, AutumnError> {
-    let rows = state
-        .handle()?
+    let handle = state.handle()?;
+    let slot = handle.schedule_slot();
+    let rows = handle
         .read(move |reader| reader.list_schedule_decisions(&filter))
         .await
         .map_err(map_error)?;
-    Ok(rows.into_iter().map(decision_of).collect())
+    Ok(rows.into_iter().map(|row| decision_of(row, slot)).collect())
 }
 
 /// `GET /admin/schedules/decisions`: the decisions of every schedule.
@@ -138,15 +142,15 @@ async fn schedule_decisions(
         query.reason,
         query.limit,
     )?;
-    let schedules = state
-        .handle()?
+    let handle = state.handle()?;
+    let schedules = handle
         .read(autumn_harvest_sqlite::SqliteReader::list_schedules)
         .await
         .map_err(map_error)?;
     let Some(name) = schedules
         .into_iter()
         .map(|row| row.workflow_name)
-        .find(|name| schedule_id(name) == id)
+        .find(|name| handle.schedule_id(name) == id)
     else {
         return Ok(Json(Vec::new()));
     };
@@ -188,7 +192,7 @@ async fn schedule_runs(
         .await
         .map_err(map_error)?
         .into_iter()
-        .find(|row| schedule_id(&row.workflow_name) == id)
+        .find(|row| handle.schedule_id(&row.workflow_name) == id)
         .ok_or_else(|| AutumnError::not_found_msg(format!("schedule {id}")))?;
     let name = row.dag_name.clone().unwrap_or(row.workflow_name);
     // The page asks for one more row, as the Postgres fan-out does.

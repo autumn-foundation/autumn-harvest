@@ -185,6 +185,9 @@ pub enum Placement {
         /// cross-type continue-as-new asks it who holds the target key. Each
         /// runtime of the fleet and the control runtime share it.
         occupancy: Arc<autumn_harvest_sqlite::SlotFileOccupancy>,
+        /// The code schedules that this boot moved off the control file.
+        /// The home slot of each one takes its state when it opens.
+        carried: Arc<super::slot_schedules::CarriedSchedules>,
     },
 }
 
@@ -289,6 +292,53 @@ impl HarvestFleet {
                 let _ = fleet.close_if_unused(&key);
             }
         }
+    }
+
+    /// Open each slot file that a code schedule targets, so its driver
+    /// registers and fires the schedule. Each open records the next wake of
+    /// the slot, so a closed slot wakes for its next fire.
+    ///
+    /// A slot that another host owns is left to its owner. Tenant mode
+    /// opens none: the control file holds its code schedules.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of an open, such as a schedule that the slot file
+    /// refuses.
+    pub(crate) async fn open_schedule_slots(&self) -> Result<(), HarvestSqliteError> {
+        let Placement::Slot { router, slots, .. } = &self.shared.placement else {
+            return Ok(());
+        };
+        let Some(registry) = self
+            .shared
+            .registry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return Ok(());
+        };
+        if !registry.scheduler_enabled {
+            return Ok(());
+        }
+        let targeted: Vec<FleetDbKey> = slots
+            .iter()
+            .filter(|slot| {
+                registry.schedules.iter().any(|schedule| {
+                    super::slot_schedules::on_slots(schedule)
+                        && autumn_harvest::shard_rules::schedule_targets_shard(
+                            schedule, router, **slot,
+                        )
+                })
+            })
+            .filter_map(|slot| super::slots::key_of(slots, *slot))
+            .filter(|key| self.shared.fleet.owns(key))
+            .collect();
+        drop(registry);
+        for key in targeted {
+            self.open(&key).await?;
+        }
+        Ok(())
     }
 
     /// The Harvest of the tenant that `routing_key` routes to. It opens the
@@ -647,6 +697,31 @@ impl Shared {
         Ok(())
     }
 
+    /// Give the runtime of a slot file its router, the occupancy probe and
+    /// its code schedules, before its driver runs. Returns the slot that the
+    /// schedule ids of the file name. A tenant file is left as it is.
+    fn place_on_slot(
+        &self,
+        runtime: &mut autumn_harvest_sqlite::SqliteRuntime,
+        registry: &Registry,
+        slot: ShardId,
+    ) -> Result<Option<ShardId>, HarvestSqliteError> {
+        let Placement::Slot {
+            router,
+            occupancy,
+            carried,
+            ..
+        } = &self.placement
+        else {
+            return Ok(None);
+        };
+        runtime.set_shard_router(Some(router.clone()));
+        runtime.set_fleet_occupancy(Some(Arc::clone(occupancy) as _));
+        super::slot_schedules::sync_slot_schedules(runtime, registry, router, slot, carried)
+            .map_err(HarvestSqliteError::Tenant)?;
+        Ok((slot != router.default_shard()).then_some(slot))
+    }
+
     fn open_driver(
         self: &Arc<Self>,
         db: &FleetDatabase,
@@ -686,14 +761,9 @@ impl Shared {
         // Each id that the file mints encodes its slot. A tenant file claims
         // the routing slot of its tenant, which many tenants share. So the
         // claim names the key too.
-        runtime.claim_shard(ShardId::new(i32::from(key.routing_slot())), &key.name())?;
-        if let Placement::Slot {
-            router, occupancy, ..
-        } = &self.placement
-        {
-            runtime.set_shard_router(Some(router.clone()));
-            runtime.set_fleet_occupancy(Some(Arc::clone(occupancy) as _));
-        }
+        let slot = ShardId::new(i32::from(key.routing_slot()));
+        runtime.claim_shard(slot, &key.name())?;
+        let schedule_slot = self.place_on_slot(&mut runtime, &registry, slot)?;
         let export = tenant_export(&mut runtime, &registry, &key);
         // Each tenant file has its own retention status (issue #2471). The
         // control file sweeps the shared payload store for each tenant.
@@ -756,6 +826,7 @@ impl Shared {
         let catalog = Arc::clone(&self.catalog);
         let handle = HarvestSqlite::new(sender, reader, path, catalog, retention, hub)
             .for_tenant(key)
+            .with_schedule_slot(schedule_slot)
             .fenced_by(fence);
         self.spawn_pumps(db, &handle, &stop, export, callbacks);
         Ok(handle)

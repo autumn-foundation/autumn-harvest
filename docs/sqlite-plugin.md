@@ -484,10 +484,10 @@ directory `app.harvest-slots`.
   that a request uses.
 - **The other routes read the control file.** A list, a search and a
   batch operation see the runs of the control file only. The DAG run list
-  reads the home slot and the control file. A schedule, its fires and the
-  pause of a DAG schedule stay on the control file. So in slot mode a DAG
-  trigger does not read the pause or the run limit of the code schedule.
-  App code that calls `HarvestSqlite` runs in the control file too.
+  reads the home slot and the control file. A runtime schedule stays on the
+  control file. A route of one schedule, `{api}/admin/schedules/{id}/..`,
+  reads the file that holds the id. App code that calls `HarvestSqlite`
+  runs in the control file too.
   `HarvestFleet` opens a slot file by its `FleetDbKey`.
 - **No tenant routes.** `{api}/tenants/{key}/..` answers `404` in slot
   mode. The run tenant of a verified caller is still stamped on each run,
@@ -495,6 +495,50 @@ directory `app.harvest-slots`.
 - **A closed slot wakes.** A slot file with a due timer, retry or schedule
   slot writes a wake row on the control database, as a tenant file does.
   See [Waking a closed tenant](#waking-a-closed-tenant).
+
+### Schedules in slot mode
+
+Each slot file holds the code schedules that the Postgres shard rules give
+its slot:
+
+| Schedule | Slot file |
+| --- | --- |
+| A workflow schedule | the default slot, `S[0]` |
+| A DAG schedule | the home slot of the DAG, `pick_for_dag` |
+| An `all_writable_shards` DAG schedule | every slot |
+
+- **A slot file registers its schedules when it opens.** The boot opens each
+  slot file that a code schedule targets, on the slots of this host. A
+  closed slot file wakes for its next fire, as for a due timer.
+- **Each fire is a run of its slot file.** Its exec id names the slot, as
+  each slot run does.
+- **The ids of a slot file name the slot.** On `S[0]` a schedule id is
+  `schedule_id(name)`, as on a single file. On each other slot it is
+  `schedule_id_on(name, Some(slot))`, and the workflow id of a fire is
+  `sched:{name}@{slot}:{secs}`. So each row has its own id, and a route of
+  one schedule reads every file to find it. The jitter of each fire still
+  seeds from `schedule_id(name)`.
+- **A widening moves a DAG schedule only onto a new slot.** The home slot
+  hashes the DAG name over the slot set, as on Postgres. When the old home
+  opens next, it deletes its stale row, as the Postgres scheduler collects
+  a stale DAG row.
+- **The canary probes stay on the control file.** `GET {api}/admin/canary`
+  reads that file. See [Synthetic liveness canary](#synthetic-liveness-canary).
+- **The build refuses `all_writable_shards` on a workflow schedule.** Only a
+  DAG schedule takes it, as on Postgres.
+- **The list routes read the control file.** `GET {api}/admin/schedules`,
+  the herd forecast and the fleet decision log do not show the code
+  schedules of the slot files yet.
+
+**The first boot in slot mode moves each code schedule off the control
+file.** The delete on the control file commits first. The slot file then
+registers the schedule, and takes the pause and the override of the old row.
+A crash between the two can miss a fire, but never fires one slot twice. The
+next fire comes from the slot file. The run counters, the last fire and an
+exhausted run limit start again on the slot file. Old fires stay in the
+control file, and their history and decisions stay there.
+[Code schedules in slot mode](upgrading/sqlite-slot-schedules.md) gives the
+steps.
 
 ### Ownership
 

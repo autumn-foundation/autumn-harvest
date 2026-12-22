@@ -328,7 +328,8 @@
 //!
 //! - multi-writer workers, push wake-ups and multi-server crash recovery
 //!   (#2948);
-//! - sharding (#2949).
+//! - sharding (#2949). Slot mode places runs and code schedules on slot
+//!   files, and an `all_writable_shards` schedule fires on each one.
 //!
 //! Schedules, retention and worker sessions run here. See
 //! [`SqliteRuntime::set_worker_id`]. The audit export runs here too. See
@@ -1157,7 +1158,7 @@ pub use crate::runtime::{
 };
 pub use crate::schedule::{
     DecisionFilter, ScheduleDecision, ScheduleOverride, ScheduleSummary, ScheduleTrigger,
-    schedule_id,
+    schedule_id, schedule_id_on, schedule_key,
 };
 pub use crate::schedule_backfill::{BackfillLog, BackfillReport, BackfillRequest, ORIGIN_BACKFILL};
 pub use crate::schedule_runs::{ScheduleRun, ScheduleRunCount, ScheduleRunFilter};

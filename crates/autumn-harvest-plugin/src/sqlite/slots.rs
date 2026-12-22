@@ -152,6 +152,7 @@ pub fn build_fleet(
             router,
             slots,
             occupancy,
+            carried: Arc::default(),
         },
     ))
 }
@@ -292,6 +293,8 @@ pub enum SlotRoute {
         /// The business id.
         workflow_id: String,
     },
+    /// A route of the schedule `id`.
+    Schedule(uuid::Uuid),
 }
 
 /// The route of a request to the core path `path`.
@@ -316,6 +319,9 @@ pub fn route_of(method: &axum::http::Method, path: &str) -> SlotRoute {
         ["dags", name, "trigger"] if method == axum::http::Method::POST => {
             SlotRoute::DagStart(decode(name))
         }
+        ["admin", "schedules", id, ..] => id
+            .parse::<uuid::Uuid>()
+            .map_or(SlotRoute::Control, SlotRoute::Schedule),
         _ => SlotRoute::Control,
     }
 }
@@ -391,6 +397,69 @@ pub async fn locate(
     Ok(find_run(fleet, control, workflow_name, workflow_id)
         .await?
         .map_or(ByIdTarget::Absent, |(_, handle)| ByIdTarget::Found(handle)))
+}
+
+/// Find the file that holds the schedule `id`.
+///
+/// The control file goes first, then each slot file. The ids of a slot
+/// file name its slot off the default slot, so one file at most holds the
+/// id. A slot with no file holds no schedule. A slot that cannot be read
+/// leaves the answer open, so the route answers `503`, never a false `404`.
+/// With no hit, the control file serves the route, and its handler answers
+/// the `404`.
+///
+/// # Errors
+///
+/// Returns the `503` of an uninspected file.
+pub async fn locate_schedule(
+    fleet: &HarvestFleet,
+    control: &HarvestSqlite,
+    id: uuid::Uuid,
+) -> Result<HarvestSqlite, AutumnError> {
+    let Some((_, slots)) = fleet.slot_placement() else {
+        return Ok(control.clone());
+    };
+    let mut uninspected: Vec<String> = Vec::new();
+    match holds_schedule(control, id).await {
+        Ok(true) => return Ok(control.clone()),
+        Ok(false) => {}
+        Err(error) => uninspected.push(format!("control: {error}")),
+    }
+    for slot in slots {
+        let Some(key) = key_of(slots, *slot) else {
+            continue;
+        };
+        match fleet.open_existing(&key).await {
+            Ok(handle) => match holds_schedule(&handle, id).await {
+                Ok(true) => return Ok(handle),
+                Ok(false) => {}
+                Err(error) => uninspected.push(format!("{key}: {error}")),
+            },
+            Err(HarvestSqliteError::Fleet(FleetError::NotFound { .. })) => {}
+            Err(error) => uninspected.push(format!("{key}: {error}")),
+        }
+    }
+    if uninspected.is_empty() {
+        return Ok(control.clone());
+    }
+    Err(AutumnError::service_unavailable_msg(format!(
+        "cannot resolve schedule {id} without risking a false 404: these files cannot be \
+         read here: {}",
+        uninspected.join("; ")
+    )))
+}
+
+/// Whether the file of `handle` holds the schedule `id`.
+async fn holds_schedule(
+    handle: &HarvestSqlite,
+    id: uuid::Uuid,
+) -> Result<bool, HarvestSqliteError> {
+    let rows = handle
+        .read(autumn_harvest_sqlite::SqliteReader::list_schedules)
+        .await?;
+    Ok(rows
+        .iter()
+        .any(|row| handle.schedule_id(&row.workflow_name) == id))
 }
 
 /// The winning run of a by-id key and its file, after the fan-out of

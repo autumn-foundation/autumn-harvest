@@ -28,7 +28,9 @@ use axum::{Json, Router};
 use jiff::Timestamp;
 
 use super::api::{ApiState, map_error};
-use super::ops::{Audit, audit_row, schedule_id};
+use autumn_harvest_sqlite::schedule_id_on;
+
+use super::ops::{Audit, audit_row};
 use super::reads::IdParams;
 use crate::api::{
     BackfillShardFailure, ScheduleBackfillRequest, ScheduleBackfillResponse, ScheduleKind,
@@ -72,9 +74,10 @@ async fn backfill(
     }
     let (actor, source, _) = crate::api::audit_context(&headers, &state.flags);
     let (from, to) = (request.from, request.to);
-    let done = state
-        .handle()?
-        .run(move |runtime| run(runtime, schedule, &request, actor, source))
+    let handle = state.handle()?;
+    let slot = handle.schedule_slot();
+    let done = handle
+        .run(move |runtime| run(runtime, (schedule, slot), &request, actor, source))
         .await
         .map_err(map_error)??;
     let complete = done.report.status != "partial";
@@ -130,18 +133,21 @@ fn response(done: Backfilled, from: Timestamp, to: Timestamp) -> ScheduleBackfil
 
 /// Check, plan and dispatch one backfill inside the driver job, in the
 /// Postgres order.
+///
+/// `target` is the schedule id and the slot that the ids of the file name.
 fn run(
     runtime: &mut SqliteRuntime,
-    schedule: uuid::Uuid,
+    target: (uuid::Uuid, Option<autumn_harvest::types::ShardId>),
     request: &ScheduleBackfillRequest,
     actor: String,
     source: String,
 ) -> Result<Backfilled, AutumnError> {
+    let (schedule, slot) = target;
     let row = runtime
         .list_schedules()
         .map_err(|error| map_error(error.into()))?
         .into_iter()
-        .find(|row| schedule_id(&row.workflow_name) == schedule)
+        .find(|row| schedule_id_on(&row.workflow_name, slot) == schedule)
         .ok_or_else(|| AutumnError::not_found_msg(format!("schedule {schedule}")))?;
     if row.paused && !request.include_paused {
         return Err(AutumnError::bad_request_msg(format!(

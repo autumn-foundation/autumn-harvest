@@ -24,7 +24,6 @@ use crate::schedule::{OVERRIDE_REFUSALS, SCHEDULE_REFUSALS};
 /// it. Remove an entry when its gap closes. Never add one.
 const RUNTIME_GAPS: &[(&str, u32)] = &[
     ("ActivityInfo.default_queue", 2948),
-    ("WorkflowSchedule.all_writable_shards", 2949),
     ("WorkflowSchedule.queue_name", 2948),
     ("WorkflowSchedulePatch.queue_name", 2948),
 ];
@@ -145,7 +144,7 @@ fn schedule_census() -> Vec<(&'static str, Field)> {
         max_runs => Honored,
         catchup_policy => Honored,
         retry_policy => Honored,
-        all_writable_shards => Refused("all_writable_shards"),
+        all_writable_shards => Honored,
     })
 }
 

@@ -122,7 +122,8 @@ impl SqliteRuntime {
             return Err(SqliteError::UnknownWorkflow(workflow_name.to_string()));
         }
         let report = if request.dry_run {
-            dry_run(&tx, &row, request, now)?
+            let key = schedule::schedule_key(workflow_name, dispatch.effects.mint.schedule_slot());
+            dry_run(&tx, &row, &key, request, now)?
         } else {
             dispatch_slots(&mut tx, &dispatch, request)?
         };
@@ -167,16 +168,19 @@ fn budget_left(row: &ScheduleSummary) -> Option<usize> {
 }
 
 /// Project the counts of a backfill, as the Postgres dry run does.
+///
+/// `key` is the schedule key of the file. See [`schedule::schedule_key`].
 fn dry_run(
     conn: &Connection,
     row: &ScheduleSummary,
+    key: &str,
     request: &BackfillRequest,
     now: i64,
 ) -> SqliteResult<BackfillReport> {
     let name = &row.workflow_name;
     let mut existing = 0usize;
     for (slot, _) in &request.slots {
-        let id = schedule::slot_workflow_id(name, slot.as_millisecond());
+        let id = schedule::slot_workflow_id(key, slot.as_millisecond());
         let runs = schedule_backfill::slot_runs(conn, name, &id)?;
         existing += usize::try_from(runs).unwrap_or(0);
     }
@@ -213,6 +217,7 @@ fn dispatch_slots(
 ) -> SqliteResult<BackfillReport> {
     let row = dispatch.row;
     let name = &row.workflow_name;
+    let key = schedule::schedule_key(name, dispatch.effects.mint.schedule_slot());
     let cap = max_active(row);
     let running = if cap == i64::MAX {
         0
@@ -237,7 +242,7 @@ fn dispatch_slots(
             report.skip(MAX_ACTIVE_RUNS);
             continue;
         }
-        let id = schedule::slot_workflow_id(name, slot.as_millisecond());
+        let id = schedule::slot_workflow_id(&key, slot.as_millisecond());
         if schedule_backfill::slot_runs(tx, name, &id)? > 0
             || admission::slot_is_held(tx, name, &id, dispatch.now)?
         {

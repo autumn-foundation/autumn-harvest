@@ -444,14 +444,8 @@ async fn unsupported_fields_are_rejected_by_name() {
     let mut rt = SqliteRuntime::open_in_memory().unwrap();
     rt.register_workflow(&tick_info());
     let base = || every_minute("tick");
-    let cases: Vec<(&str, WorkflowSchedule)> = vec![
-        ("queue_name", base().with_queue_name("other")),
-        ("all_writable_shards", {
-            let mut s = base();
-            s.all_writable_shards = true;
-            s
-        }),
-    ];
+    let cases: Vec<(&str, WorkflowSchedule)> =
+        vec![("queue_name", base().with_queue_name("other"))];
     for (field, schedule) in cases {
         let err = rt.upsert_schedule(&schedule).unwrap_err();
         assert!(

@@ -21,7 +21,7 @@ use jiff::Timestamp;
 
 use super::HarvestSqlite;
 use super::api::{ApiState, map_error};
-use super::ops::{expr_of, schedule_id};
+use super::ops::expr_of;
 
 /// The preview and herd routes.
 pub fn routes() -> Router<ApiState> {
@@ -49,15 +49,15 @@ fn saturating_i32(count: u32) -> i32 {
 /// This backend keeps no row times and no fire claim, so `created_at` and
 /// `updated_at` hold the epoch and the claim is empty. No projection reads
 /// them. The answer of `PATCH /dags/{dag_name}` is this row, so it shows the
-/// epoch in both times.
-pub(super) fn harvest_row(row: &ScheduleSummary) -> HarvestSchedule {
+/// epoch in both times. `id` is the schedule id of the row in its file.
+pub(super) fn harvest_row(row: &ScheduleSummary, id: uuid::Uuid) -> HarvestSchedule {
     let (schedule_expr, timezone) = expr_of(&row.schedule);
     let (catchup_policy, catchup_window_secs) = row
         .config
         .catchup_policy
         .map_or((None, None), autumn_harvest::CatchupPolicy::to_db_columns);
     HarvestSchedule {
-        id: schedule_id(&row.workflow_name),
+        id,
         dag_name: row.dag_name.clone(),
         schedule_expr: Some(schedule_expr),
         timezone,
@@ -135,9 +135,9 @@ async fn preview(
         .await
         .map_err(map_error)?
         .into_iter()
-        .find(|row| schedule_id(&row.workflow_name) == id)
+        .find(|row| handle.schedule_id(&row.workflow_name) == id)
         .ok_or_else(|| AutumnError::not_found_msg(format!("schedule {id}")))?;
-    let row = harvest_row(&row);
+    let row = harvest_row(&row, id);
     let excluded = exclusions(&handle, crate::api::preview_calendar(&row)).await?;
     let preview = crate::api::schedule_preview_from_row(row, count, from, &excluded);
     Ok((StatusCode::OK, Json(preview)).into_response())
@@ -177,13 +177,13 @@ async fn herd(
 ) -> Result<Response, AutumnError> {
     let from = crate::api::parse_from_param(params.from.as_deref())
         .map_err(AutumnError::bad_request_msg)?;
-    let rows: Vec<HarvestSchedule> = state
-        .handle()?
+    let handle = state.handle()?;
+    let rows: Vec<HarvestSchedule> = handle
         .read(autumn_harvest_sqlite::SqliteReader::list_schedules)
         .await
         .map_err(map_error)?
         .iter()
-        .map(harvest_row)
+        .map(|row| harvest_row(row, handle.schedule_id(&row.workflow_name)))
         .collect();
     // The forecast is CPU work with no await point, as on Postgres.
     let report = tokio::task::spawn_blocking(move || {

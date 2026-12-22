@@ -322,7 +322,8 @@ async fn probe_start(
 /// A route that names an exec id opens only the slot of that id, with a
 /// background open, so a read never creates a file. A start opens its
 /// router slot with a request open, which creates the file. A by-id route
-/// fans out over the files. Every other route reads the control file.
+/// and a route of one schedule fan out over the files. Every other route
+/// reads the control file.
 async fn slot_scope(
     state: &ApiState,
     fleet: &HarvestFleet,
@@ -390,6 +391,10 @@ async fn slot_scope(
         } => match super::slots::locate(fleet, &control, &workflow_name, &workflow_id).await {
             Ok(ByIdTarget::Found(handle)) => (request, Ok(handle)),
             Ok(ByIdTarget::Absent) => return next.run(request).await,
+            Err(error) => return error.into_response(),
+        },
+        SlotRoute::Schedule(id) => match super::slots::locate_schedule(fleet, &control, id).await {
+            Ok(handle) => (request, Ok(handle)),
             Err(error) => return error.into_response(),
         },
     };

@@ -12,8 +12,9 @@
 //! The backend honors each field of the core [`WorkflowSchedule`] that
 //! Postgres honors. These include catch-up, every overlap policy, jitter,
 //! calendars, the run bounds, the failure limit and the retry policy. It
-//! rejects, by name, `queue_name` other than `default` and
-//! `all_writable_shards`.
+//! rejects, by name, `queue_name` other than `default`. One file is one
+//! writable shard, so it stores one row of an `all_writable_shards`
+//! schedule. In slot mode, the plugin upserts that row on each slot file.
 //! `execution_timeout` and `chain_execution_timeout` are inert, as on
 //! Postgres: a run takes the deadlines of its type.
 
@@ -149,6 +150,39 @@ const SCHEDULE_ID_NAMESPACE: uuid::Uuid =
 #[must_use]
 pub fn schedule_id(workflow_name: &str) -> uuid::Uuid {
     uuid::Uuid::new_v5(&SCHEDULE_ID_NAMESPACE, workflow_name.as_bytes())
+}
+
+/// The key of the schedule of `workflow_name` on a slot file.
+///
+/// `slot` is `None` on the default slot and on a file with no slot. The key
+/// is then the workflow name. Each other slot of an `all_writable_shards`
+/// schedule holds its own row. Its key names the slot, as `name@slot`. So
+/// each slot row has its own schedule id and its own fire workflow ids. Each
+/// Postgres shard row also has its own id.
+#[must_use]
+pub fn schedule_key(
+    workflow_name: &str,
+    slot: Option<autumn_harvest::types::ShardId>,
+) -> std::borrow::Cow<'_, str> {
+    slot.map_or(std::borrow::Cow::Borrowed(workflow_name), |slot| {
+        std::borrow::Cow::Owned(format!("{workflow_name}@{}", slot.as_i32()))
+    })
+}
+
+/// The id of the schedule of `workflow_name` on the slot `slot`. See
+/// [`schedule_key`]. With no slot it is [`schedule_id`].
+///
+/// The jitter of a fire takes [`schedule_id`] on each slot file. So each
+/// slot file fires a due time at the same offset.
+#[must_use]
+pub fn schedule_id_on(
+    workflow_name: &str,
+    slot: Option<autumn_harvest::types::ShardId>,
+) -> uuid::Uuid {
+    uuid::Uuid::new_v5(
+        &SCHEDULE_ID_NAMESPACE,
+        schedule_key(workflow_name, slot).as_bytes(),
+    )
 }
 
 /// A due schedule, read inside its fire transaction.
@@ -1684,13 +1718,13 @@ pub fn manual_workflow_id(workflow_name: &str, now: i64) -> String {
 }
 
 /// The `workflow_id` of the run of one slot. It mirrors the Postgres form
-/// `sched:<schedule id>:<workflow>:<seconds>`. The workflow name is the key
-/// here, so it stands for the schedule id.
-pub fn slot_workflow_id(workflow_name: &str, slot: i64) -> String {
+/// `sched:<schedule id>:<workflow>:<seconds>`. The schedule key stands for
+/// the schedule id. See [`schedule_key`].
+pub fn slot_workflow_id(key: &str, slot: i64) -> String {
     let secs = slot.div_euclid(1000);
     match slot.rem_euclid(1000) {
-        0 => format!("sched:{workflow_name}:{secs}"),
-        millis => format!("sched:{workflow_name}:{secs}.{:06}", millis * 1000),
+        0 => format!("sched:{key}:{secs}"),
+        millis => format!("sched:{key}:{secs}.{:06}", millis * 1000),
     }
 }
 
@@ -1706,10 +1740,8 @@ fn check_supported(schedule: &WorkflowSchedule) -> SqliteResult<()> {
 }
 
 /// The `WorkflowSchedule` fields that this backend refuses, in report order.
-pub const SCHEDULE_REFUSALS: &[Refusal<WorkflowSchedule>] = &[
-    Refusal::new("all_writable_shards", |s| s.all_writable_shards),
-    Refusal::new("queue_name", |s| s.queue_name != "default"),
-];
+pub const SCHEDULE_REFUSALS: &[Refusal<WorkflowSchedule>] =
+    &[Refusal::new("queue_name", |s| s.queue_name != "default")];
 
 /// The first slot of `schedule` after `now`, in epoch milliseconds.
 fn first_slot(schedule: &Schedule, now: i64) -> Option<i64> {

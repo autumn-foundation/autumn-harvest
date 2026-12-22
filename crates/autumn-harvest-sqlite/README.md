@@ -225,7 +225,8 @@ ships, a gap is rejected by name:
 - Distributed / multi-writer workers; multi-server crash recovery (#2948).
 - `LISTEN`/`NOTIFY` push wake-ups (#2948).
 - Sharding (#2949). `HarvestPlugin` serves the management API of
-  Postgres since issue #2941.
+  Postgres since issue #2941. Slot mode places runs and code schedules on
+  slot files. An `all_writable_shards` schedule fires on each slot file.
 
 A batch that breaks a solo rule is not a gap. Postgres refuses it too: a
 mutex acquire or an external activity beside another awaitable, or a local

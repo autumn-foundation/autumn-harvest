@@ -1977,3 +1977,355 @@ async fn the_activity_cap_rewrite_names_each_slot_as_unavailable() {
     assert_eq!(named, slots);
     host.close_all().await;
 }
+
+// ── Schedules on slots ───────────────────────────────────────────────────────
+
+/// A schedule of `name` every second, with no jitter.
+fn every_second(name: &str) -> WorkflowSchedule {
+    WorkflowSchedule::new(name, Schedule::Interval(Duration::from_secs(1)))
+        .with_jitter(Duration::ZERO)
+}
+
+/// A schedule of the DAG `slot_dag`. `interval` sets its cadence.
+fn dag_schedule(interval: Duration) -> WorkflowSchedule {
+    let mut schedule =
+        WorkflowSchedule::new("slot_dag", Schedule::Interval(interval)).with_jitter(Duration::ZERO);
+    schedule.dag_name = Some("slot_dag".to_owned());
+    schedule
+}
+
+/// The stored schedules of the file at `path`, read only. A missing file
+/// holds none.
+fn schedules_in(path: &Path) -> Vec<autumn_harvest_sqlite::ScheduleSummary> {
+    if !path.exists() {
+        return Vec::new();
+    }
+    SqliteReader::open(path)
+        .expect("reader")
+        .list_schedules()
+        .expect("list")
+}
+
+/// The stored schedule names of the file at `path`.
+fn schedule_names(path: &Path) -> Vec<String> {
+    schedules_in(path)
+        .into_iter()
+        .map(|row| row.workflow_name)
+        .collect()
+}
+
+/// The workflow ids of the runs of `workflow_name` in the file at `path`. A
+/// missing file holds none.
+fn workflow_ids_in(path: &Path, workflow_name: &str) -> Vec<String> {
+    if !path.exists() {
+        return Vec::new();
+    }
+    SqliteReader::open(path)
+        .expect("reader")
+        .list_executions(&ExecutionFilter::new().workflow_name(workflow_name))
+        .expect("list")
+        .executions
+        .iter()
+        .filter_map(|run| run.workflow_id.clone().into_value())
+        .collect()
+}
+
+/// Boot a host of `plugin` on `dir`, with no slot owners.
+fn boot_plugin(dir: &Path, name: &str, plugin: HarvestPlugin) -> Host {
+    boot_with(dir, name, plugin, None, |_config| {})
+}
+
+/// Stop the control driver and every slot file of `host`, so a later boot
+/// on the same files is a restart.
+async fn stop(host: Host) {
+    if let Some(fleet) = host.client.state().extension::<HarvestFleet>() {
+        fleet.database_fleet().close_all().await;
+    }
+    host.control_harvest()
+        .shutdown()
+        .await
+        .expect("the control driver stops");
+}
+
+/// An `all_writable_shards` schedule fires on every slot. Each slot holds
+/// its own row, and each fire mints an id of its slot. The id of the row on
+/// the first slot is the id of the name. Each other slot names its slot in
+/// the id and in the workflow ids of its fires, so no two slots share a
+/// key. The by-id schedule route finds each row. Twin of the Postgres
+/// per-writable-shard registration.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_all_writable_shards_schedule_fires_once_per_slot_with_encoded_ids() {
+    const N: u32 = 4;
+    let dir = tempfile::tempdir().unwrap();
+    let control = dir.path().join("a.harvest.db");
+    let schedule = dag_schedule(Duration::from_secs(1)).with_all_writable_shards();
+    let host = boot_plugin(
+        dir.path(),
+        "a",
+        plugin(N, &control).workflow_schedule(schedule),
+    );
+    let slots = fleet_slot_shards(N).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while slots
+        .iter()
+        .any(|slot| workflow_ids_in(&host.slot_file(*slot), "slot_dag").is_empty())
+    {
+        assert!(Instant::now() < deadline, "a slot never fired");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        !schedule_names(&host.control).contains(&"slot_dag".to_owned()),
+        "the control file holds no code schedule"
+    );
+    let mut every_id = Vec::new();
+    for slot in &slots {
+        let file = host.slot_file(*slot);
+        assert_eq!(
+            schedule_names(&file),
+            vec!["slot_dag".to_owned()],
+            "{slot:?}"
+        );
+        let off_default = (*slot != slots[0]).then_some(*slot);
+        let key = off_default.map_or_else(
+            || "slot_dag".to_owned(),
+            |slot| format!("slot_dag@{}", slot.as_i32()),
+        );
+        for workflow_id in workflow_ids_in(&file, "slot_dag") {
+            assert!(
+                workflow_id.starts_with(&format!("sched:{key}:")),
+                "{slot:?}: {workflow_id}"
+            );
+            every_id.push(workflow_id);
+        }
+        for exec in runs_in(&file, "slot_dag") {
+            assert_eq!(exec.parse::<ExecutionId>().unwrap().shard(), *slot);
+        }
+        let id = autumn_harvest_sqlite::schedule_id_on("slot_dag", off_default);
+        let response = host
+            .client
+            .get(&format!("/harvest/admin/schedules/{id}"))
+            .send()
+            .await;
+        response.assert_ok();
+        let entry: Value = response.json();
+        assert_eq!(entry["id"], id.to_string(), "{entry}");
+        assert_eq!(entry["name"], "slot_dag", "{entry}");
+    }
+    let count = every_id.len();
+    every_id.sort();
+    every_id.dedup();
+    assert_eq!(every_id.len(), count, "no two fires share a workflow id");
+    for slot in &slots {
+        let harvest = slot_harvest(&host, *slot).await;
+        let exec = runs_in(&host.slot_file(*slot), "slot_dag")
+            .pop()
+            .expect("a run");
+        wait_for(
+            &host.client,
+            &format!("/harvest/workflows/{exec}"),
+            |body| body["execution"]["state"] == "COMPLETED",
+        )
+        .await;
+        assert_replays(&harvest, &exec, slot_dag_workflow_info()).await;
+    }
+    host.close_all().await;
+}
+
+/// A slot count `n` and its doubling where the home slot of `slot_dag`
+/// moves onto a new slot.
+fn a_widening_that_moves_slot_dag() -> (u32, ShardId, ShardId) {
+    (0..14)
+        .map(|power| 1_u32 << power)
+        .find_map(|n| {
+            let before = router(n).pick_for_dag("slot_dag");
+            let after = router(n * 2).pick_for_dag("slot_dag");
+            (before != after).then_some((n, before, after))
+        })
+        .expect("a widening moves the DAG")
+}
+
+/// The home slot of a DAG schedule survives a restart, and a widening moves
+/// it onto the new slot only. The open of the old home collects its stale
+/// row before its driver runs, so the DAG never holds two rows. Twin of the
+/// Postgres `dag_home_shard_is_stable_across_restart_and_widening`.
+#[tokio::test(flavor = "multi_thread")]
+async fn dag_home_shard_is_stable_across_restart_and_widening() {
+    let (n, home, moved) = a_widening_that_moves_slot_dag();
+    let dir = tempfile::tempdir().unwrap();
+    let control = dir.path().join("a.harvest.db");
+    let schedule = dag_schedule(Duration::from_secs(3600));
+    let with = |count: u32| plugin(count, &control).workflow_schedule(schedule.clone());
+    let rows_on = |host: &Host, count: u32| -> Vec<(ShardId, usize)> {
+        fleet_slot_shards(count)
+            .unwrap()
+            .into_iter()
+            .map(|slot| (slot, schedule_names(&host.slot_file(slot)).len()))
+            .filter(|(_, rows)| *rows > 0)
+            .collect()
+    };
+
+    // Pinned to exactly one slot.
+    let host = boot_plugin(dir.path(), "a", with(n));
+    assert_eq!(rows_on(&host, n), vec![(home, 1)], "the first boot");
+    assert_eq!(schedule_names(&host.control), Vec::<String>::new());
+    stop(host).await;
+
+    // A restart keeps the same home, with one row.
+    let host = boot_plugin(dir.path(), "a", with(n));
+    assert_eq!(rows_on(&host, n), vec![(home, 1)], "the restart");
+    stop(host).await;
+
+    // The widening moves the DAG onto the new slot. The old home collects
+    // its stale row when it opens.
+    let host = boot_plugin(dir.path(), "a", with(n * 2));
+    assert!(!fleet_slot_shards(n).unwrap().contains(&moved));
+    assert_eq!(
+        schedule_names(&host.slot_file(moved)),
+        vec!["slot_dag".to_owned()]
+    );
+    let _old = slot_harvest(&host, home).await;
+    assert_eq!(rows_on(&host, n * 2), vec![(moved, 1)], "the widening");
+    host.close_all().await;
+}
+
+/// A doubling of the slot set moves a DAG name only onto a new slot,
+/// never between two old slots. So the collection on the old home is
+/// enough. Twin of the Postgres `dag_widening_only_moves_names_onto_the_new_shard`.
+#[test]
+fn dag_widening_only_moves_names_onto_the_new_slot() {
+    let names: Vec<String> = (0..200).map(|i| format!("dag-{i}")).collect();
+    for power in 0..10 {
+        let n = 1_u32 << power;
+        let before = router(n);
+        let after = router(n * 2);
+        let old = fleet_slot_shards(n).unwrap();
+        let mut moved = 0usize;
+        for name in &names {
+            let from = before.pick_for_dag(name);
+            let to = after.pick_for_dag(name);
+            if from != to {
+                moved += 1;
+                assert!(
+                    !old.contains(&to),
+                    "{name} moved from {from:?} to the old slot {to:?} at n = {n}"
+                );
+            }
+        }
+        assert!(moved > 0, "a doubling to {} moves some names", n * 2);
+    }
+}
+
+/// The first boot in slot mode moves each code schedule off the control
+/// file. The delete on the control file comes first, so the control file
+/// fires no slot that the slot file fires too. A pause and its reason move
+/// with the row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_schedule_moves_off_the_control_file_without_a_double_fire() {
+    const N: u32 = 4;
+    let dir = tempfile::tempdir().unwrap();
+    let control = dir.path().join("a.harvest.db");
+    let single = || {
+        HarvestPlugin::new()
+            .workflows(workflows![slot_flow, napper])
+            .activities(activities![whereami])
+            .workflow_schedule(every_second("slot_flow").with_input(json!(false)))
+            .workflow_schedule(every_second("napper").with_input(json!(0)))
+            .sqlite_path(&control)
+            .api("/harvest")
+    };
+
+    // One file: the control file fires the schedule.
+    let host = boot_plugin(dir.path(), "a", single());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while workflow_ids_in(&control, "slot_flow").is_empty() {
+        assert!(Instant::now() < deadline, "the control file never fired");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let napper_id = autumn_harvest_sqlite::schedule_id("napper");
+    host.client
+        .post(&format!("/harvest/admin/schedules/{napper_id}/pause"))
+        .json(&json!({ "reason": "incident 7" }))
+        .send()
+        .await
+        .assert_ok();
+    stop(host).await;
+
+    // Slot mode: the first slot fires the schedule, and the control file
+    // keeps no row of it.
+    let host = boot_plugin(dir.path(), "a", single().sqlite_slots(N));
+    let first = host.slot_file(fleet_slot_shards(N).unwrap()[0]);
+    assert_eq!(
+        schedule_names(&host.control),
+        Vec::<String>::new(),
+        "the control file"
+    );
+    let before = workflow_ids_in(&control, "slot_flow");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while workflow_ids_in(&first, "slot_flow").len() < 2 {
+        assert!(Instant::now() < deadline, "the first slot never fired");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        workflow_ids_in(&control, "slot_flow"),
+        before,
+        "the control file fires no more"
+    );
+    let on_slot = workflow_ids_in(&first, "slot_flow");
+    assert!(
+        on_slot.iter().all(|id| !before.contains(id)),
+        "no slot fires twice: {before:?} {on_slot:?}"
+    );
+    let paused = schedules_in(&first)
+        .into_iter()
+        .find(|row| row.workflow_name == "napper")
+        .expect("the paused schedule moved");
+    assert!(paused.paused);
+    assert_eq!(paused.pause_reason.as_deref(), Some("incident 7"));
+    assert!(workflow_ids_in(&first, "napper").is_empty(), "paused");
+    let entry: Value = host
+        .client
+        .get(&format!("/harvest/admin/schedules/{napper_id}"))
+        .send()
+        .await
+        .json();
+    assert_eq!(entry["is_paused"], true, "{entry}");
+    for exec in runs_in(&first, "slot_flow") {
+        assert_eq!(
+            exec.parse::<ExecutionId>().unwrap().shard(),
+            fleet_slot_shards(N).unwrap()[0]
+        );
+    }
+    let exec = runs_in(&first, "slot_flow").pop().expect("a run");
+    wait_for(
+        &host.client,
+        &format!("/harvest/workflows/{exec}"),
+        |body| body["execution"]["state"] == "COMPLETED",
+    )
+    .await;
+    assert_replays(
+        &slot_harvest(&host, fleet_slot_shards(N).unwrap()[0]).await,
+        &exec,
+        slot_flow_info(),
+    )
+    .await;
+    host.close_all().await;
+}
+
+/// A plain workflow schedule with `all_writable_shards` fails the build,
+/// as `try_build` fails it on Postgres. Only a DAG schedule and the
+/// liveness canary may set it.
+#[test]
+fn a_plain_all_writable_shards_schedule_is_refused_at_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = HarvestPlugin::new()
+        .workflows(workflows![slot_flow])
+        .activities(activities![whereami])
+        .workflow_schedule(every_second("slot_flow").with_all_writable_shards())
+        .sqlite_slots(4)
+        .sqlite_path(dir.path().join("one.harvest.db"));
+    let refused = boot_refusal(dir.path(), plugin, false).expect("the build is refused");
+    assert!(
+        refused.contains("only supported for DAG schedules"),
+        "{refused}"
+    );
+}
