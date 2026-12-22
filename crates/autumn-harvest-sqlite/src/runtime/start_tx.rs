@@ -3,7 +3,6 @@
 use autumn_harvest::{
     ExecutionId, WorkflowCommand, WorkflowEvent, WorkflowIdReusePolicy, WorkflowInfo,
 };
-use jiff::Timestamp;
 use rusqlite::Connection;
 use serde_json::Value;
 
@@ -47,11 +46,15 @@ pub(super) const SEALED_STATE: &str = "CONTINUED_AS_NEW";
 /// the `TerminateIfRunning` arm can loop it over EVERY active row for the key
 /// ([`store::find_active_executions_by_key`]). That reconciles a pre-#1068
 /// database that already holds multiple RUNNING duplicates.
+///
+/// `now` is the epoch-millisecond time of the start. A live prior closes at
+/// that time, so an injected clock or an as-of drive applies.
 fn cancel_and_seal_prior(
     conn: &Connection,
     prior_exec: ExecutionId,
     prior_state: &str,
     reason: &str,
+    now: i64,
 ) -> SqliteResult<()> {
     let cancelled = crate::pause::is_live(prior_state).then(|| WorkflowEvent::WorkflowCancelled {
         reason: reason.to_string(),
@@ -70,7 +73,6 @@ fn cancel_and_seal_prior(
     // The new run replaces the prior, so no completion trigger fires, as in
     // the Postgres replace.
     if let Some(event) = &cancelled {
-        let now = Timestamp::now().as_millisecond();
         composition::close_execution(conn, prior_exec, event, now, super::completion::Fire::Off)?;
     }
     Ok(())
@@ -310,7 +312,13 @@ pub(super) fn start_in_tx(
         WorkflowIdReusePolicy::AllowDuplicate | WorkflowIdReusePolicy::AllowDuplicateFailedOnly
             if !replace_terminal =>
         {
-            cancel_and_seal_prior(conn, prior_exec, &prior_state, matrix.cancel_reason())?;
+            cancel_and_seal_prior(
+                conn,
+                prior_exec,
+                &prior_state,
+                matrix.cancel_reason(),
+                fresh.started_at,
+            )?;
             matrix.insert_fresh(conn, workflow_name, Some(id), input, fresh)
         }
         // Cancel and seal EVERY active prior for the key, then start fresh.
@@ -332,7 +340,13 @@ pub(super) fn start_in_tx(
             for (prior_exec, prior_state) in
                 store::find_active_executions_by_key(conn, workflow_name, id)?
             {
-                cancel_and_seal_prior(conn, prior_exec, &prior_state, matrix.cancel_reason())?;
+                cancel_and_seal_prior(
+                    conn,
+                    prior_exec,
+                    &prior_state,
+                    matrix.cancel_reason(),
+                    fresh.started_at,
+                )?;
             }
             matrix.insert_fresh(conn, workflow_name, Some(id), input, fresh)
         }

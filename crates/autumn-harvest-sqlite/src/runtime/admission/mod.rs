@@ -227,7 +227,9 @@ pub(super) struct RunKeys {
 ///
 /// A child, a successor and an attach never supersede. Only a start that
 /// creates a run passes `supersede`. It says how a cancel of a paused run
-/// fires the completion triggers of that run.
+/// fires the completion triggers of that run. It also gives the
+/// epoch-millisecond time of the start. The cancel closes the run at that
+/// time, so an injected clock or an as-of drive applies.
 ///
 /// A quota refusal counts on `metrics`. The count stays after the rollback,
 /// as on Postgres.
@@ -243,16 +245,17 @@ pub(super) fn admit_run(
     workflow_name: &str,
     policy: &AdmissionPolicy,
     keys: &RunKeys,
-    supersede: Option<Fire<'_>>,
+    supersede: Option<(Fire<'_>, i64)>,
 ) -> SqliteResult<()> {
     if keys.concurrency.is_none() && keys.quota.is_none() {
         return Ok(());
     }
     record_keys(conn, exec, keys)?;
-    if let (Some(limit), Some(key), Some(fire)) = (policy.concurrency, &keys.concurrency, supersede)
+    if let (Some(limit), Some(key), Some((fire, now))) =
+        (policy.concurrency, &keys.concurrency, supersede)
         && limit.on_conflict.is_cancel_running()
     {
-        supersede_oldest(conn, (exec, workflow_name), key, limit.limit, fire)?;
+        supersede_oldest(conn, (exec, workflow_name), key, limit.limit, (fire, now))?;
     }
     if let (Some(quota), Some(key)) = (&policy.quota, &keys.quota)
         && quota.has_any_cap()
@@ -329,12 +332,15 @@ SELECT exec_id, state FROM harvest_executions \
 ///
 /// Each shed run gets a row in the superseded table of the connection. The
 /// runtime counts the row after the commit, so a rollback counts nothing.
+///
+/// `now` is the epoch-millisecond time of the start. A paused run closes at
+/// that time.
 fn supersede_oldest(
     conn: &Connection,
     (exec, workflow_name): (ExecutionId, &str),
     key: &str,
     limit: u32,
-    fire: Fire<'_>,
+    (fire, now): (Fire<'_>, i64),
 ) -> SqliteResult<()> {
     let others: Vec<(String, String)> = conn
         .prepare_cached(OPEN_RUNS_OF_KEY_SQL)?
@@ -351,7 +357,7 @@ fn supersede_oldest(
                 conn,
                 id,
                 concurrency::SUPERSEDE_CANCEL_REASON,
-                jiff::Timestamp::now().as_millisecond(),
+                now,
                 fire,
             )?;
         } else {

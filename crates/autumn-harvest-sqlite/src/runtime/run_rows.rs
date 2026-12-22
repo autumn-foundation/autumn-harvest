@@ -63,7 +63,7 @@ pub(super) fn insert_fresh_execution(
             workflow_name,
             policy,
             keys,
-            Some(fresh.superseded),
+            Some((fresh.superseded, fresh.started_at)),
         )?;
     }
     Ok(StartOutcome {

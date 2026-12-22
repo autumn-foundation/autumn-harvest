@@ -338,3 +338,15 @@ The error body names the unrestored shards, and the status does not change.
 The SQLite store writes a trigger in one transaction, so it has no restore.
 Test: `test_trigger_failed_restore_names_the_unrestored_shard` in
 `completion_triggers_integration`.
+
+**A SQLite start closes a run at its own time.** A `cancel_running` start
+cancels a paused run of its key at once. A `TerminateIfRunning` start
+cancels each live run of its id. Before, these cancels read the wall clock.
+Under an injected clock or an as-of drive, a completion trigger fire then
+had the wrong time, and a child timeout could fire too early. Now each
+cancel uses the time of the start. Tests:
+`a_superseded_paused_run_closes_at_the_runtime_clock` and
+`a_scheduled_supersede_closes_at_the_as_of_time` in the SQLite
+`completion_trigger` suite, and
+`a_reuse_seal_closes_an_awaited_child_at_the_runtime_clock` in its
+`composition` suite.
