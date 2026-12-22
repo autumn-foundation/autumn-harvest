@@ -100,8 +100,9 @@ rule.
   `{"_harvest_erased": true}` as its input. The target never starts. Rerun,
   reset, fork and redrive refuse an erased input for the same reason.
 * The fires row of each deleted pair records the outcome `source_erased`. A
-  re-evaluation then dedupes and starts nothing. The backup verify scan
-  excludes a resolved fire, so it reports no lost relay.
+  re-evaluation then dedupes and starts nothing. On Postgres, the backup
+  verify scan excludes a resolved fire, so it reports no lost relay. SQLite
+  has no backup verify scan.
 * Every outbox row of the source goes, whatever its input mapping. The row
   does not record its mapping. So a `Static` start that waits on a full quota
   when its source is erased never starts.

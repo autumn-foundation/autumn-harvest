@@ -236,10 +236,9 @@ pub fn scrub_external_inputs(conn: &Connection, exec: ExecutionId) -> SqliteResu
 /// starts.
 ///
 /// The fires row of each pair then records `source_erased`. A resolved
-/// outcome keeps a re-evaluation from a second start. It also keeps the
-/// backup verify scan from a false lost relay. A fire that resolved before
-/// keeps its outcome. The single writer keeps a relay pass out of the erase
-/// transaction, so no pass relays a row that this deletes.
+/// outcome keeps a re-evaluation from a second start. A fire that resolved
+/// before keeps its outcome. The single writer keeps a relay pass out of the
+/// erase transaction, so no pass relays a row that this deletes.
 pub fn drop_trigger_starts(conn: &Connection, exec: ExecutionId) -> SqliteResult<usize> {
     let source = exec.to_string();
     conn.prepare_cached(

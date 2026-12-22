@@ -1810,12 +1810,11 @@ again.
 **Erasure.** Erasure (issue #495) tombstones the input, the heartbeat
 checkpoint and the output of each task row of the run and of each erased
 child. A NULL checkpoint or output stays NULL. A stored-result reference in
-the output takes the tombstone too. Erasure does not reach the outbox. Its
-rows stay until the relay removes them. Their ciphertext is not readable
-without the key. Erasure replaces an encoded cross-shard child
-spec with a tombstone, and it needs no key. Erasure deletes each
+the output takes the tombstone too. Erasure replaces an encoded cross-shard
+child spec with a tombstone, and it needs no key. Erasure deletes each
 completion-trigger start of the run that waits in
-`harvest_completion_trigger_outbox`, so that outbox keeps no copy.
+`harvest_completion_trigger_outbox`, so that outbox keeps no copy of the
+output.
 
 **Behavior change for API clients.** Before column encoding, the output
 column was always plaintext, so every caller of `GET /workflows/{id}/result`
