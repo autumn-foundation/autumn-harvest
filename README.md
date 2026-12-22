@@ -448,8 +448,10 @@ plain text; do not send `Accept: application/json` to either.
 ### Migrating a dedicated Harvest database
 
 In the default `harvest.mode = "embedded"`, Harvest's migrations are Autumn's:
-they are registered with the framework and applied by `autumn migrate` (or
-automatically under the `dev` profile). Under `harvest.mode = "split"` or
+they are registered with the framework and applied by one run of your app binary
+with `AUTUMN_MIGRATE=1` (or automatically under the `dev` profile). The
+`autumn migrate` command cannot see them. See
+[Migrations](docs/getting-started/10-operations.md#migrations). Under `harvest.mode = "split"` or
 `"external"`, Harvest storage is a database Autumn has no handle on — that one
 is `harvest migrate`'s job:
 

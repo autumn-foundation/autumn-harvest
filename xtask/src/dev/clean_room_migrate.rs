@@ -253,8 +253,11 @@ mod tests {
     }
 
     #[test]
-    fn this_checkout_documents_a_command() {
+    fn this_checkout_documents_the_one_shot_run_of_the_app() {
         let chapter = read_chapter(&repo_root().join(CH10)).unwrap();
-        assert!(!documented_command(&chapter).unwrap().is_empty());
+        assert_eq!(
+            documented_command(&chapter).unwrap(),
+            format!("AUTUMN_MIGRATE=1 ./{APP}")
+        );
     }
 }

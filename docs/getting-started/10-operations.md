@@ -132,8 +132,25 @@ against an already-migrated schema.
 
 - **`dev` profile** — pending migrations are applied automatically at startup.
 - **Every other profile** — pending migrations are *reported as warnings and not
-  applied*. Run a one-shot `autumn migrate` in your deploy pipeline **before**
-  rolling web replicas.
+  applied*. Run the new app binary once with `AUTUMN_MIGRATE=1` in your deploy
+  pipeline, **before** rolling web replicas:
+
+  ```bash
+  AUTUMN_MIGRATE=1 ./harvest-tutorial
+  ```
+
+  `harvest-tutorial` is the binary of [Chapter 1](01-project-skeleton.md). Use
+  your own, with the environment and the `autumn.toml` that the app runs with.
+  It applies every registered set, prints
+  `autumn migrate: applied N pending migration(s)` and exits. It never binds a
+  port. It exits 1 when a migration fails.
+
+  **`autumn migrate` does not replace this step.** That command applies the
+  tables of Autumn itself and your own `migrations/` directory. The Harvest
+  migrations live inside your compiled app, so it cannot see them. It can print
+  `Framework migrations applied successfully` with no Harvest table created.
+  The startup warning `Pending migrations detected. Run autumn migrate` comes
+  from Autumn, and names that command for a Harvest migration too.
 
 Registering rather than applying is also what lets Autumn resolve version
 collisions between plugins: Diesel's `__diesel_schema_migrations` is keyed by
@@ -145,15 +162,15 @@ it at `INFO`.
 Two cases need a separate migration procedure because Autumn has no handle on
 the target database:
 
-- **`harvest.mode = "split"` / `"external"`** — `autumn migrate` applies only
+- **`harvest.mode = "split"` / `"external"`** — `AUTUMN_MIGRATE=1` applies only
   the application-database set (the workflow-start outbox). In non-`dev`
   profiles, the plugin only checks the dedicated Harvest database and warns
   about pending migrations; it does **not** apply them. Before rolling replicas,
-  run `autumn migrate` for the application database and `harvest migrate run`
-  for the one configured as `harvest.database.url`:
+  run the `AUTUMN_MIGRATE=1` step for the application database and `harvest
+  migrate run` for the one configured as `harvest.database.url`:
 
   ```bash
-  autumn migrate
+  AUTUMN_MIGRATE=1 ./harvest-tutorial
 
   export HARVEST_DATABASE_URL=postgres://…   # == harvest.database.url
   harvest migrate run

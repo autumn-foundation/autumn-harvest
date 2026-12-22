@@ -29,8 +29,9 @@ const PLUGIN_HARVEST_MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrati
 /// Autumn applies every registered set inside `setup_database`, i.e. *before*
 /// any `on_startup` hook runs, so `start_harvest_runtime` always observes an
 /// already-migrated database. The dev/prod policy stays the same. The `dev`
-/// profile auto-applies, and other profiles only warn. Run a one-shot
-/// `autumn migrate` before you roll prod replicas. `autumn migrate` cannot
+/// profile auto-applies, and other profiles only warn. Run the
+/// app binary once with `AUTUMN_MIGRATE=1` before you roll prod replicas. The
+/// `autumn migrate` command cannot see these sets. The one-shot run cannot
 /// reach the dedicated Harvest database under `Split`/`External`, so run
 /// `harvest migrate run` for it (see [`ensure_runtime_migrations_blocking`]).
 ///
@@ -108,7 +109,8 @@ pub(super) const fn embedded_harvest_mode_violated(
 }
 
 /// Resolve the topology before migration registration, and fail fast.
-/// `autumn migrate` builds plugins but does not execute their startup hooks.
+/// An `AUTUMN_MIGRATE=1` run builds plugins but does not execute their
+/// startup hooks.
 /// A deferred configuration error would let that command report success after
 /// it registers only the application outbox migrations.
 pub(super) fn migration_registration_mode(

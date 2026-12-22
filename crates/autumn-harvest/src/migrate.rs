@@ -4,8 +4,8 @@
 //! # Why this exists
 //!
 //! Since 0.6.0 `HarvestPlugin` *registers* its migration sets with Autumn
-//! instead of applying them, so `autumn migrate` covers everything that lives
-//! in the application's primary database. Under `harvest.mode = "embedded"`
+//! instead of applying them, so an `AUTUMN_MIGRATE=1` run covers everything
+//! that lives in the application's primary database. Under `harvest.mode = "embedded"`
 //! that is the whole story — the application database *is* the Harvest
 //! database.
 //!

@@ -1233,7 +1233,7 @@ CREATE INDEX IF NOT EXISTS idx_harvest_we_created_id
     ON harvest_workflow_executions (created_at DESC, id DESC);
 ```
 
-This index must be present on every shard for deep-page performance to remain flat. The migration is idempotent (`IF NOT EXISTS`) and is applied by the normal migration step (`autumn migrate`, or `harvest migrate run` against a dedicated Harvest database).
+This index must be present on every shard for deep-page performance to remain flat. The migration is idempotent (`IF NOT EXISTS`) and is applied by the normal migration step (an `AUTUMN_MIGRATE=1` run of the app, or `harvest migrate run` against a dedicated Harvest database).
 
 ## Cross-shard typed search-attribute predicates (`search_attr_filter`, issue #506)
 
