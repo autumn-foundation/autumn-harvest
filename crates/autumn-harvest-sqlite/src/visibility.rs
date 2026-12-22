@@ -31,12 +31,15 @@ const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 ///
 /// `exec_id`, `workflow_name` and `state` are not here. Every file has them,
 /// so a query fails on a table without them.
-const OPTIONAL_COLUMNS: [&str; 22] = [
+const OPTIONAL_COLUMNS: [&str; 25] = [
     "workflow_id",
     "started_at",
     "closed_at",
     "search_attrs",
     "memo",
+    "nd_blocked_at",
+    "nd_block_reason",
+    "nd_block_count",
     "input_json",
     "output_json",
     "error",
@@ -170,6 +173,9 @@ pub struct ExecutionFilter {
     pub legal_hold_at: Option<Timestamp>,
     /// Only runs that breached their SLA. `false` matches every run.
     pub sla_breached: bool,
+    /// Only `RUNNING` runs that a replay divergence blocks. `false` matches
+    /// every run.
+    pub nd_blocked: bool,
     /// Leave out the runs of the synthetic liveness canary, as the Postgres
     /// run list does. `false` keeps them.
     pub exclude_canaries: bool,
@@ -272,6 +278,15 @@ impl ExecutionFilter {
         self
     }
 
+    /// Only `RUNNING` runs that a replay divergence blocks, as the Postgres
+    /// list filter `nd_blocked=true` keeps them. A cancel or a terminate
+    /// keeps a stale marker on the ended run, so the filter leaves it out.
+    #[must_use]
+    pub const fn nd_blocked(mut self) -> Self {
+        self.nd_blocked = true;
+        self
+    }
+
     /// Leave out the runs of the synthetic liveness canary.
     #[must_use]
     pub const fn exclude_canaries(mut self) -> Self {
@@ -316,6 +331,13 @@ pub struct ExecutionSummary {
     pub search_attributes: Stored<Map<String, Value>>,
     /// The memo that the start set.
     pub memo: Stored<Value>,
+    /// The time of the last replay divergence that blocked the run. A run
+    /// that is not blocked has none.
+    pub nd_blocked_at: Stored<Timestamp>,
+    /// The divergence error of that block.
+    pub nd_block_reason: Stored<String>,
+    /// The blocks since the last clean cycle. An older file has none.
+    pub nd_block_count: Stored<i64>,
 }
 
 impl ExecutionSummary {
@@ -1316,6 +1338,9 @@ fn build_query(
         column("closed_at"),
         column("search_attrs"),
         column("memo"),
+        column("nd_blocked_at"),
+        column("nd_block_reason"),
+        column("nd_block_count"),
     ];
     if payloads {
         select.extend(PAYLOAD_COLUMNS.map(column));
@@ -1430,6 +1455,15 @@ fn triage_terms(
     if filter.sla_breached {
         terms.push(format!("{} = 1", column("sla_breached")));
     }
+    if filter.nd_blocked {
+        // A closed run keeps a stale marker, so the term also asks for
+        // `RUNNING`, as the Postgres list does. The state compares as bytes,
+        // as the state filter does.
+        terms.push(format!(
+            "{} IS NOT NULL AND cast(state as blob) = cast('RUNNING' as blob)",
+            column("nd_blocked_at")
+        ));
+    }
 }
 
 /// The term that matches rows whose search attribute `key` equals `value`.
@@ -1508,6 +1542,9 @@ fn summary(row: &Row<'_>) -> SqliteResult<ExecutionSummary> {
             Stored::Null => Stored::Null,
         },
         memo: json(row.get_ref(8)?),
+        nd_blocked_at: time(row.get_ref(9)?),
+        nd_block_reason: text(row.get_ref(10)?),
+        nd_block_count: integer(row.get_ref(11)?),
     })
 }
 
@@ -1515,27 +1552,27 @@ fn summary(row: &Row<'_>) -> SqliteResult<ExecutionSummary> {
 fn description(row: &Row<'_>) -> SqliteResult<ExecutionDescription> {
     Ok(ExecutionDescription {
         summary: summary(row)?,
-        input_json: text(row.get_ref(9)?),
-        output_json: text(row.get_ref(10)?),
-        error: text(row.get_ref(11)?),
-        start_source: text(row.get_ref(12)?),
-        start_source_ref: text(row.get_ref(13)?),
-        owner: text(row.get_ref(14)?),
-        severity: text(row.get_ref(15)?),
-        triage_note: text(row.get_ref(16)?),
-        legal_hold_set_at: time(row.get_ref(17)?),
-        legal_hold_until: time(row.get_ref(18)?),
-        legal_hold_reason: text(row.get_ref(19)?),
-        legal_hold_actor: text(row.get_ref(20)?),
-        sla_ms: integer(row.get_ref(21)?),
-        sla_deadline_at: millis_time(row.get_ref(22)?),
-        sla_breached: match integer(row.get_ref(23)?) {
+        input_json: text(row.get_ref(12)?),
+        output_json: text(row.get_ref(13)?),
+        error: text(row.get_ref(14)?),
+        start_source: text(row.get_ref(15)?),
+        start_source_ref: text(row.get_ref(16)?),
+        owner: text(row.get_ref(17)?),
+        severity: text(row.get_ref(18)?),
+        triage_note: text(row.get_ref(19)?),
+        legal_hold_set_at: time(row.get_ref(20)?),
+        legal_hold_until: time(row.get_ref(21)?),
+        legal_hold_reason: text(row.get_ref(22)?),
+        legal_hold_actor: text(row.get_ref(23)?),
+        sla_ms: integer(row.get_ref(24)?),
+        sla_deadline_at: millis_time(row.get_ref(25)?),
+        sla_breached: match integer(row.get_ref(26)?) {
             Stored::Value(flag) => Stored::Value(flag != 0),
             Stored::Null => Stored::Null,
             Stored::Unreadable => Stored::Unreadable,
         },
-        sla_breached_at: time(row.get_ref(24)?),
-        tenant: text(row.get_ref(25)?),
+        sla_breached_at: time(row.get_ref(27)?),
+        tenant: text(row.get_ref(28)?),
     })
 }
 
@@ -1610,7 +1647,8 @@ mod tests {
             .search_attribute("stage", serde_json::json!("done"))
             .owner("alice")
             .severity("sev1")
-            .legal_hold_at(jiff::Timestamp::now());
+            .legal_hold_at(jiff::Timestamp::now())
+            .nd_blocked();
         for payloads in [false, true] {
             let (sql, params) =
                 build_query(&present_columns(&conn).unwrap(), &filter, payloads).unwrap();

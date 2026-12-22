@@ -881,6 +881,11 @@ pub(super) fn summary_json(summary: &ExecutionSummary) -> Value {
         "completed_at": stored_json(&summary.closed_at),
         "search_attrs": stored_json(&summary.search_attributes),
         "memo": stored_json(&summary.memo),
+        "nd_blocked_at": stored_json(&summary.nd_blocked_at),
+        "nd_block_reason": stored_json(&summary.nd_block_reason),
+        // The Postgres column is `NOT NULL DEFAULT 0`. An older file has no
+        // column, so it reads `0` too.
+        "nd_block_count": summary.nd_block_count.value().copied().unwrap_or(0),
     })
 }
 
@@ -972,6 +977,9 @@ fn legal_hold_now(description: &ExecutionDescription) -> bool {
 }
 
 /// Query parameters of `GET /workflows`. Unknown keys are refused.
+// Each bool is one opt-in query flag, as in the Postgres `WorkflowFilters`.
+// An enum would hide the one-to-one map from a query key to a field.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Default)]
 struct ListQuery {
     workflow_name: Option<String>,
@@ -985,6 +993,8 @@ struct ListQuery {
     legal_hold: bool,
     /// Only runs that breached their SLA, as on Postgres.
     sla_breached: bool,
+    /// Only `RUNNING` runs that a replay divergence blocks, as on Postgres.
+    nd_blocked: bool,
     limit: Option<i64>,
     page_size: Option<i64>,
     cursor: Option<ListCursor>,
@@ -1018,6 +1028,7 @@ impl ListQuery {
                 "severity" => query.severity = non_blank(&value),
                 "legal_hold" => query.legal_hold = value.trim().eq_ignore_ascii_case("true"),
                 "sla_breached" => query.sla_breached = value.trim().eq_ignore_ascii_case("true"),
+                "nd_blocked" => query.nd_blocked = value.trim().eq_ignore_ascii_case("true"),
                 "state" => {
                     // The check is case sensitive, as on Postgres. A state that
                     // no run can have would otherwise list nothing with a `200`.
@@ -1082,6 +1093,7 @@ impl ListQuery {
         filter.severity = self.severity;
         filter.legal_hold_at = self.legal_hold.then(jiff::Timestamp::now);
         filter.sla_breached = self.sla_breached;
+        filter.nd_blocked = self.nd_blocked;
         filter.before = self.cursor;
         filter
     }
