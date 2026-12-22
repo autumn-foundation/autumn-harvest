@@ -25,8 +25,10 @@ The first boot in slot mode moves each code schedule off the control file:
 
 1. The boot deletes the row on the control file. That delete commits first.
 2. The slot file registers the schedule when it opens.
-3. The slot file takes the pause, its reason and the override of the old
-   row.
+3. Each slot file that the schedule targets takes the pause, its reason and
+   the override of the old row. An `all_writable_shards` schedule targets
+   every slot, so each slot takes them. A slot takes them once, so a slot
+   that opens again keeps a later operator change.
 
 A crash between step 1 and step 2 can miss one fire. It never fires one
 slot twice. The run counters, the last fire time and an exhausted run limit
