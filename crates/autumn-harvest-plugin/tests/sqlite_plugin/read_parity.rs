@@ -206,6 +206,40 @@ async fn count_groups_the_runs_as_on_postgres() {
     );
 }
 
+/// One file is one shard. A fan-out read names shard `0` and is complete,
+/// and a list cursor stays the row position of the file. A hold with no
+/// shard scope holds shard `0` only.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_single_file_still_reports_shard_zero_and_complete() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path(), "dev");
+    family_run(&client).await;
+
+    let page = get(&client, "/workflows?page_size=1").await;
+    assert_eq!(page.status, 200, "{page:?}");
+    assert_eq!(page.body["status"], "complete", "{page:?}");
+    assert_eq!(page.body["unavailable_shards"], json!([]), "{page:?}");
+    let cursor = page.body["next_cursor"].as_str().expect("a next page");
+    assert!(cursor.parse::<i64>().is_ok(), "{cursor}");
+    let count = get(&client, "/workflows/count").await;
+    assert_eq!(count.body["status"], "complete", "{count:?}");
+
+    let paused = client
+        .post("/harvest/admin/queues/default/pause")
+        .json(&json!({ "reason": "drill" }))
+        .send()
+        .await;
+    paused.assert_ok();
+    let paused: Value = paused.json();
+    assert_eq!(paused["shards"][0]["shard_id"], 0, "{paused}");
+    assert_eq!(paused["shards"].as_array().map(Vec::len), Some(1));
+    let list = get(&client, "/admin/queues/paused").await;
+    assert_eq!(list.body["status"], "complete", "{list:?}");
+    let shards = &list.body["paused_queues"][0]["shards"];
+    assert_eq!(shards.as_array().map(Vec::len), Some(1), "{list:?}");
+    assert_eq!(shards[0]["shard_id"], 0, "{list:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn summaries_answer_a_page_and_check_the_filters() {
     let dir = tempfile::tempdir().unwrap();

@@ -1,0 +1,301 @@
+//! Fan-out reads and admin writes in slot mode.
+//!
+//! A Postgres read that spans the shards reads each shard and names each
+//! row by its shard. A shard that it cannot read makes the answer
+//! `partial`, never empty. A hold with no shard scope reaches each shard.
+//! Slot mode keeps these rules over its files: each slot file is the shard
+//! of its slot, and the control file is the shard of the `UNENCODED` ids.
+
+use std::collections::BTreeSet;
+
+use super::*;
+
+/// The shard id of the control file in slot mode.
+const CONTROL: i64 = 0xFFFF;
+
+/// The workflow ids of `body`, a list as a bare array or in its envelope.
+fn listed(body: &Value) -> Vec<String> {
+    body.as_array()
+        .or_else(|| body["workflows"].as_array())
+        .expect("a workflow list")
+        .iter()
+        .map(|row| row["id"].as_str().expect("an id").to_owned())
+        .collect()
+}
+
+/// A legacy run with an `UNENCODED` id in the control file.
+async fn legacy_run(host: &Host, workflow_id: &str) -> String {
+    let outcome = host
+        .control_harvest()
+        .start(
+            "slot_flow",
+            json!(false),
+            StartOptions::new().workflow_id(workflow_id),
+        )
+        .await
+        .expect("a control start");
+    assert_eq!(outcome.exec_id.shard(), ShardId::UNENCODED);
+    outcome.exec_id.to_string()
+}
+
+async fn completed(host: &Host, exec: &str) {
+    wait_for(
+        &host.client,
+        &format!("/harvest/workflows/{exec}"),
+        |body| body["execution"]["state"] == "COMPLETED",
+    )
+    .await;
+}
+
+/// The list and the count read every file. A page walk over the merged
+/// list returns each run once. Twin of the Postgres
+/// `ui_lists_workflows_across_shards`.
+#[tokio::test(flavor = "multi_thread")]
+async fn list_and_count_report_each_shard_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    let on_zero = start(
+        &host.client,
+        "slot_flow",
+        &id_on(4, "slot_flow", slot(0), "zero"),
+        json!(false),
+    )
+    .await;
+    let on_half = start(
+        &host.client,
+        "slot_flow",
+        &id_on(4, "slot_flow", slot(8192), "half"),
+        json!(false),
+    )
+    .await;
+    let legacy = legacy_run(&host, "legacy-list").await;
+    for exec in [&on_zero, &on_half, &legacy] {
+        completed(&host, exec).await;
+    }
+    let every: BTreeSet<String> = [&on_zero, &on_half, &legacy].into_iter().cloned().collect();
+
+    let response = host
+        .client
+        .get("/harvest/workflows?workflow_name=slot_flow")
+        .send()
+        .await;
+    response.assert_ok();
+    let body: Value = response.json();
+    assert!(body.is_array(), "a complete list is a bare array: {body}");
+    assert_eq!(listed(&body).into_iter().collect::<BTreeSet<_>>(), every);
+
+    let mut walked = Vec::new();
+    let mut path = "/harvest/workflows?workflow_name=slot_flow&page_size=1".to_owned();
+    for _ in 0..10 {
+        let response = host.client.get(&path).send().await;
+        response.assert_ok();
+        let page: Value = response.json();
+        assert_eq!(page["status"], "complete", "{page}");
+        walked.extend(listed(&page));
+        let Some(cursor) = page["next_cursor"].as_str() else {
+            break;
+        };
+        path = format!("/harvest/workflows?workflow_name=slot_flow&page_size=1&cursor={cursor}");
+    }
+    assert_eq!(walked.len(), 3, "each run once: {walked:?}");
+    assert_eq!(walked.into_iter().collect::<BTreeSet<_>>(), every);
+
+    let response = host
+        .client
+        .get("/harvest/workflows/count?workflow_name=slot_flow")
+        .send()
+        .await;
+    response.assert_ok();
+    let count: Value = response.json();
+    assert_eq!(count["total"], 3, "{count}");
+    assert_eq!(count["status"], "complete", "{count}");
+    host.close_all().await;
+}
+
+/// A slot that another host owns makes a fan-out read `partial`. It names
+/// the slot, and the rows of the other files still show. Twin of the
+/// Postgres fan-out degradation tests.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slot_of_another_host_is_partial_not_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = boot(dir.path(), "a", 2, Some(("host-a", "0-8191")));
+    let b = boot(dir.path(), "b", 2, Some(("host-b", "8192-16383")));
+    let here = start(
+        &a.client,
+        "slot_flow",
+        &id_on(2, "slot_flow", slot(0), "near"),
+        json!(false),
+    )
+    .await;
+    start(
+        &b.client,
+        "slot_flow",
+        &id_on(2, "slot_flow", slot(8192), "far"),
+        json!(false),
+    )
+    .await;
+    completed(&a, &here).await;
+
+    let response = a.client.get("/harvest/workflows").send().await;
+    response.assert_ok();
+    let body: Value = response.json();
+    assert_eq!(body["status"], "partial", "{body}");
+    assert_eq!(listed(&body), vec![here.clone()], "{body}");
+    assert_eq!(body["unavailable_shards"][0]["shard_id"], 8192, "{body}");
+
+    let response = a.client.get("/harvest/workflows/count").send().await;
+    response.assert_ok();
+    let count: Value = response.json();
+    assert_eq!(count["status"], "partial", "{count}");
+    assert_eq!(count["total"], 1, "{count}");
+    assert_eq!(count["unavailable_shards"][0]["shard_id"], 8192, "{count}");
+
+    for path in ["/harvest/admin/schedules", "/harvest/dags"] {
+        let response = a.client.get(path).send().await;
+        response.assert_ok();
+        let body: Value = response.json();
+        assert_eq!(body["status"], "partial", "{path}: {body}");
+        assert_eq!(
+            body["unavailable_shards"][0]["shard_id"], 8192,
+            "{path}: {body}"
+        );
+    }
+    a.close_all().await;
+    b.close_all().await;
+}
+
+/// The schedule list, the DAG list and the held starts read the slot that
+/// holds each row. A held start names its slot. Twin of the Postgres
+/// schedule and admission fan-out reads.
+#[tokio::test(flavor = "multi_thread")]
+async fn schedules_dags_batch_and_admission_views_report_each_shard() {
+    const N: u32 = 4;
+    let dir = tempfile::tempdir().unwrap();
+    let control = dir.path().join("a.harvest.db");
+    let host = boot_plugin(
+        dir.path(),
+        "a",
+        plugin(N, &control).workflow_schedule(dag_schedule(Duration::from_secs(3600))),
+    );
+    let home = router(N).pick_for_dag("slot_dag");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while schedule_names(&host.slot_file(home)).is_empty() {
+        assert!(Instant::now() < deadline, "the home slot holds no schedule");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let response = host.client.get("/harvest/admin/schedules").send().await;
+    response.assert_ok();
+    let schedules: Value = response.json();
+    let names: Vec<&str> = schedules
+        .as_array()
+        .expect("a complete list is a bare array")
+        .iter()
+        .filter_map(|entry| entry["name"].as_str())
+        .collect();
+    assert_eq!(names, vec!["slot_dag"], "{schedules}");
+
+    let off_default = (home != router(N).default_shard()).then_some(home);
+    let id = autumn_harvest_sqlite::schedule_id_on("slot_dag", off_default);
+    host.client
+        .post(&format!("/harvest/admin/schedules/{id}/pause"))
+        .json(&json!({ "reason": "drill" }))
+        .send()
+        .await
+        .assert_ok();
+    let response = host.client.get("/harvest/dags").send().await;
+    response.assert_ok();
+    let dags: Value = response.json();
+    let dag = dags
+        .as_array()
+        .expect("a complete list is a bare array")
+        .iter()
+        .find(|dag| dag["name"] == "slot_dag")
+        .expect("the DAG")
+        .clone();
+    assert_eq!(dag["is_paused"], true, "{dags}");
+
+    let key = "held-key";
+    let response = host
+        .client
+        .post("/harvest/workflows/slot_debounced_long/start")
+        .json(&json!({ "input": { "k": key } }))
+        .send()
+        .await;
+    assert!(response.status.is_success(), "{}", response.status);
+    let held_on = router(N).pick_for_new_workflow("slot_debounced_long", key);
+    let response = host.client.get("/harvest/admin/debounce").send().await;
+    response.assert_ok();
+    let held: Value = response.json();
+    let rows = held.as_array().expect("a list");
+    assert_eq!(rows.len(), 1, "{held}");
+    assert_eq!(rows[0]["debounce_key"], key, "{held}");
+    assert_eq!(rows[0]["shard_id"], i64::from(held_on.as_i32()), "{held}");
+    host.close_all().await;
+}
+
+/// The shard ids of the `shards` entries of `body`.
+fn shard_ids(body: &Value) -> BTreeSet<i64> {
+    body["shards"]
+        .as_array()
+        .expect("shards")
+        .iter()
+        .map(|shard| shard["shard_id"].as_i64().expect("a shard id"))
+        .collect()
+}
+
+/// A queue pause with no shard scope holds the queue on every slot and on
+/// the control file, a slot with no file yet included. A run that lands on
+/// such a slot later waits for the resume. Twin of the Postgres fleet-wide
+/// queue pause.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queue_pause_reaches_every_slot() {
+    const N: u32 = 4;
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", N, None);
+    let every: BTreeSet<i64> = fleet_slot_shards(N)
+        .unwrap()
+        .iter()
+        .map(|slot| i64::from(slot.as_i32()))
+        .chain([CONTROL])
+        .collect();
+
+    let response = host
+        .client
+        .post("/harvest/admin/queues/default/pause")
+        .json(&json!({ "reason": "drill" }))
+        .send()
+        .await;
+    response.assert_ok();
+    let body: Value = response.json();
+    assert_eq!(body["status"], "complete", "{body}");
+    assert_eq!(shard_ids(&body), every, "{body}");
+
+    let response = host.client.get("/harvest/admin/queues/paused").send().await;
+    response.assert_ok();
+    let paused: Value = response.json();
+    assert_eq!(paused["status"], "complete", "{paused}");
+    assert_eq!(shard_ids(&paused["paused_queues"][0]), every, "{paused}");
+
+    let workflow_id = id_on(N, "slot_flow", slot(12288), "late");
+    let exec = start(&host.client, "slot_flow", &workflow_id, json!(false)).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(state_of(&host.client, &exec).await, "RUNNING");
+
+    let response = host
+        .client
+        .post("/harvest/admin/queues/default/resume")
+        .send()
+        .await;
+    response.assert_ok();
+    let body: Value = response.json();
+    assert_eq!(shard_ids(&body), every, "{body}");
+    completed(&host, &exec).await;
+    assert_replays(
+        &slot_harvest(&host, slot(12288)).await,
+        &exec,
+        slot_flow_info(),
+    )
+    .await;
+    host.close_all().await;
+}
