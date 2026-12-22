@@ -3161,7 +3161,9 @@ standalone note rather than part of the claim-path attribution table above:
 * [`docs/performance-entity-replayed-checkpoint.md`](performance-entity-replayed-checkpoint.md)
   — a replay serialized the whole entity history to compute a checkpoint
   decision that it then read from the history. That was 25.68% of a cart
-  query at N=800 and 39.57% of a counter query.
+  query at N=800 and 39.57% of a counter query. Only a live decision counts
+  the bytes now, and it builds no text: -25.74% `Ir` for the cart query,
+  -39.54% for the counter query, -6.25% for a live cart decision.
 * [`docs/performance-entity-history-bytes.md`](performance-entity-history-bytes.md)
   — a keyed entity on `SqliteRuntime`, one drive per op. Each cycle
   serialized the whole history to count its bytes: 53.13% of all `Ir` at

@@ -184,6 +184,21 @@ impl HistoryMatcher {
         bytes
     }
 
+    /// Whether a later match can make [`Self::loaded_bytes`] smaller.
+    ///
+    /// An owned matcher moves the output of a matched activity out of its
+    /// event. A count after that match misses the output. So a caller that
+    /// needs the stored size counts before the match. A lent matcher never
+    /// changes an event, so its caller can count later, or not at all.
+    #[must_use]
+    pub(crate) fn loaded_bytes_can_shrink(&self) -> bool {
+        self.lent_len.is_none()
+            && self
+                .events
+                .iter()
+                .any(|event| matches!(event, WorkflowEvent::ActivityCompleted { .. }))
+    }
+
     /// The kept byte count of a history that this matcher gave back.
     ///
     /// Returns `(count, bytes)` only while the matcher holds none of its
@@ -546,11 +561,7 @@ impl HistoryMatcher {
     }
 }
 
-/// The sum of the serialized JSON bytes of `events`. An event that does not
-/// serialize counts as zero.
+/// The sum of the serialized JSON bytes of `events`.
 fn json_bytes(events: &[WorkflowEvent]) -> u64 {
-    events
-        .iter()
-        .map(|event| serde_json::to_vec(event).map_or(0, |json| json.len() as u64))
-        .sum()
+    events.iter().map(crate::cache::json_len).sum()
 }

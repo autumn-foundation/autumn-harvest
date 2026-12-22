@@ -373,6 +373,23 @@ fn an_owned_matcher_counts_its_events_as_they_are_now() {
     assert!(matcher.lent_prefix_bytes.is_none());
 }
 
+/// Only an owned matcher with an activity output can count fewer bytes
+/// later. A caller can delay every other count.
+#[test]
+fn only_an_owned_activity_output_can_shrink_the_loaded_bytes() {
+    let (_id, events) = activity_completed_events("send_email", serde_json::json!("a"));
+    let without_output = HistoryMatcher::new(events[..1].to_vec());
+    assert!(!without_output.loaded_bytes_can_shrink());
+
+    let mut matcher = HistoryMatcher::new(events);
+    assert!(matcher.loaded_bytes_can_shrink());
+    matcher.lend_events();
+    assert!(!matcher.loaded_bytes_can_shrink());
+    let before = matcher.loaded_bytes();
+    let _ = matcher.match_activity("send_email");
+    assert_eq!(matcher.loaded_bytes(), before, "a lent output stays");
+}
+
 /// A view cut drops the kept count. The count after the cut and after its
 /// restore matches a fresh count of the same events.
 #[test]
