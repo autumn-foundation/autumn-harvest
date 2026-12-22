@@ -483,10 +483,12 @@ directory `app.harvest-slots`.
   background work. It never goes past `max_open` and never evicts a slot
   that a request uses.
 - **A fan-out read reads every file.** See
-  [Shard ids in slot mode](#shard-ids-in-slot-mode). It holds one slot
-  file at a time and closes a file that it opened before it opens the
-  next. So a deployment with more slot files than `max_open` reads in
-  full. A fan-out admin write does the same. A batch operation and
+  [Shard ids in slot mode](#shard-ids-in-slot-mode). It opens one slot
+  file at a time. The files that it opened stay open until the idle close.
+  When an open finds no room, the fan-out closes the oldest file that it
+  opened, or another file that only background work used. So a deployment
+  with more slot files than `max_open` reads in full. A fan-out admin
+  write does the same. A batch operation and
   a search see the runs of the control file only. The DAG run list reads
   the home slot and the control file. A runtime schedule stays on the
   control file. A route of one schedule, `{api}/admin/schedules/{id}/..`,

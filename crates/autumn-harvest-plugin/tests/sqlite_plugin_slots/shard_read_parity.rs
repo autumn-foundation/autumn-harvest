@@ -492,3 +492,97 @@ async fn a_fan_out_reads_more_slot_files_than_max_open() {
     );
     host.close_all().await;
 }
+
+/// The count of engine opens of each fleet file, by its path.
+#[derive(Default)]
+struct OpenCount(std::sync::Mutex<std::collections::BTreeMap<PathBuf, usize>>);
+
+impl autumn_web::db::fleet::FleetLifecycle for OpenCount {
+    fn on_open(&self, db: &autumn_web::db::fleet::FleetDatabase) -> Result<(), String> {
+        *self
+            .0
+            .lock()
+            .unwrap()
+            .entry(db.path().to_path_buf())
+            .or_default() += 1;
+        Ok(())
+    }
+}
+
+impl OpenCount {
+    /// Count the opens of the fleet of `host` from now on.
+    fn install(host: &Host) -> std::sync::Arc<Self> {
+        let count = std::sync::Arc::new(Self::default());
+        host.harvest()
+            .database_fleet()
+            .add_lifecycle(std::sync::Arc::clone(&count) as _);
+        count
+    }
+
+    /// The opens of the file of `slot`.
+    fn of(&self, host: &Host, slot: ShardId) -> usize {
+        let key = FleetDbKey::slot(u16::try_from(slot.as_i32()).unwrap()).unwrap();
+        let path = host.harvest().database_fleet().path_of(&key);
+        self.0.lock().unwrap().get(&path).copied().unwrap_or(0)
+    }
+}
+
+/// A fan-out keeps the files that it opened while the fleet has room. A
+/// second read then opens no file again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fan_out_keeps_its_files_open_while_the_fleet_has_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    let slots = fleet_slot_shards(4).expect("a slot count");
+    for shard in &slots {
+        drop(slot_harvest(&host, *shard).await);
+    }
+    host.close_open().await;
+    let opens = OpenCount::install(&host);
+
+    for _ in 0..3 {
+        let response = host.client.get("/harvest/workflows/count").send().await;
+        response.assert_ok();
+        let count: Value = response.json();
+        assert_eq!(count["status"], "complete", "{count}");
+    }
+    for shard in &slots {
+        assert_eq!(opens.of(&host, *shard), 1, "slot {shard:?} opened once");
+    }
+    host.close_all().await;
+}
+
+/// A batch export loads its candidates in time order over two slot files.
+/// It opens each file once, so a load never needs a second open of a file
+/// that its candidate read already opened.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_history_export_opens_each_slot_file_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    let (x, y) = (slot(0), slot(8192));
+    for (index, target) in [x, y, x, y].into_iter().enumerate() {
+        let exec = start(
+            &host.client,
+            "slot_flow",
+            &id_on(4, "slot_flow", target, &format!("turn{index}")),
+            json!(false),
+        )
+        .await;
+        completed(&host, &exec).await;
+    }
+    host.close_open().await;
+    let opens = OpenCount::install(&host);
+
+    let response = host
+        .client
+        .get("/harvest/admin/history/exports?workflow_name=slot_flow")
+        .send()
+        .await;
+    response.assert_ok();
+    let body: Value = response.json();
+    assert_eq!(body["status"], "complete", "{body}");
+    assert_eq!(body["exports"].as_array().map(Vec::len), Some(4), "{body}");
+    assert_eq!(opens.of(&host, x), 1, "{body}");
+    assert_eq!(opens.of(&host, y), 1, "{body}");
+    host.close_all().await;
+}

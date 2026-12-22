@@ -478,14 +478,19 @@ impl Relay {
             let Some(file_key) = key_of(slots, *slot) else {
                 continue;
             };
-            match fleet.open_existing_tracked(&file_key).await {
-                Ok((file, opened)) => {
+            match open_tracked(fleet, &file_key).await {
+                Ok(Some((file, opened))) => {
                     fanout.read(*slot, &file, wanted).await;
                     drop(file);
                     if opened {
                         fleet.close_background(&file_key).await;
                     }
                 }
+                Ok(None) => fanout.uninspected.push(UninspectedShard::new(
+                    *slot,
+                    format!("the fleet has no room to open {file_key} now (max_open)"),
+                    UninspectedReasonKind::AcquireTimeout,
+                )),
                 Err(HarvestSqliteError::Fleet(FleetError::NotFound { .. })) => {}
                 Err(error) => fanout.uninspected.push(UninspectedShard::new(
                     *slot,
@@ -498,10 +503,35 @@ impl Relay {
     }
 }
 
+/// The tries of one background open that finds no room.
+const ROOM_TRIES: usize = 4;
+
+/// Open the slot file `key` with a background open, only when it exists,
+/// and whether this open opened it. `None` is no room under `max_open`.
+///
+/// An open that finds no room closes one file that only background work
+/// used, and tries again. A bound keeps a busy fleet from holding the
+/// relay.
+async fn open_tracked(
+    fleet: &HarvestFleet,
+    key: &FleetDbKey,
+) -> Result<Option<(HarvestSqlite, bool)>, HarvestSqliteError> {
+    for _ in 0..ROOM_TRIES {
+        if let Some(found) = fleet.open_existing_tracked(key).await? {
+            return Ok(Some(found));
+        }
+        if !fleet.close_any_background().await {
+            break;
+        }
+    }
+    Ok(None)
+}
+
 /// Open the slot file `key` with a background open, only when it exists.
 async fn open_slot(fleet: &HarvestFleet, key: &FleetDbKey) -> Located {
-    match fleet.open_existing_tracked(key).await {
-        Ok((file, opened)) => Located::File(file, opened.then(|| key.clone())),
+    match open_tracked(fleet, key).await {
+        Ok(Some((file, opened))) => Located::File(file, opened.then(|| key.clone())),
+        Ok(None) => Located::Uninspected,
         Err(HarvestSqliteError::Fleet(FleetError::NotFound { .. })) => Located::Absent,
         Err(error) => {
             tracing::debug!(%error, %key, "the relay cannot read a slot file");
