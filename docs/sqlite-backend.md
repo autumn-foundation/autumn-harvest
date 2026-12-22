@@ -2384,6 +2384,8 @@ of a driver hands the pending rows to the relay of the plugin:
 - The relay finds the target. An execution id names its file. A key fans out
   over the control file and every slot file, and the Postgres
   `merge_locations` ranks the runs. A live run wins over a terminal one.
+  The fan-out opens one slot file at a time, so more slot files than
+  `max_open` still give a complete read.
 - It delivers through the driver of the target file, and records the
   outcome in one transaction of the caller file.
 - No run anywhere fails `target_unknown` only after

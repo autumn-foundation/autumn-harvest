@@ -39,6 +39,7 @@ use autumn_harvest_sqlite::{
     AwaitAnswer, CancelAnswer, ExternalRequest, ExternalRequestKind, SignalAnswer, SqliteRuntime,
 };
 use autumn_web::db::fleet::FleetError;
+use autumn_web::fleet_layout::FleetDbKey;
 use tokio::sync::mpsc;
 
 use super::HarvestSqliteError;
@@ -88,8 +89,9 @@ enum Decision {
 
 /// Where the run of an exec id lives.
 enum Located {
-    /// The file that holds the run.
-    File(HarvestSqlite),
+    /// The file that holds the run, and the key to close after the step
+    /// when the relay opened the file.
+    File(HarvestSqlite, Option<FleetDbKey>),
     /// No file of the deployment can hold the run.
     Absent,
     /// The file cannot be read here.
@@ -258,7 +260,11 @@ impl Relay {
         };
         let answer = match target {
             ExternalTarget::ExecutionId(exec) => match self.file_of(*exec).await {
-                Located::File(file) => deliver(file, *exec, false).await,
+                Located::File(file, opened) => {
+                    let answer = deliver(file, *exec, false).await;
+                    self.close(opened).await;
+                    answer
+                }
                 Located::Absent => return Decision::Unknown,
                 Located::Uninspected => return Decision::Pending,
             },
@@ -269,23 +275,24 @@ impl Relay {
                 let keyed = idempotency_key
                     .as_deref()
                     .is_some_and(|key| !key.is_empty());
-                let mut fanout = self.fan_out(workflow_name, workflow_id, Some(&key)).await;
+                let fanout = self.fan_out(workflow_name, workflow_id, Some(&key)).await;
                 if fanout.key_held {
                     return delivered_signal(signal_id);
                 }
-                let uninspected = std::mem::take(&mut fanout.uninspected);
-                let location = merge_locations(fanout.candidates(), uninspected, keyed);
+                let location = merge_locations(fanout.runs, fanout.uninspected, keyed);
                 let TargetLocation::Found { shard, run, .. } = location else {
                     return match location {
                         TargetLocation::NotFound => Decision::Unknown,
                         _ => Decision::Pending,
                     };
                 };
-                let Some(file) = fanout.file_of(shard) else {
+                let Located::File(file, opened) = self.file_of_shard(shard).await else {
                     return Decision::Pending;
                 };
                 let live = !autumn_harvest::erase::is_terminal_state(&run.state);
-                match deliver(file, run.exec_id, true).await {
+                let answer = deliver(file, run.exec_id, true).await;
+                self.close(opened).await;
+                match answer {
                     // The run moved after the fan-out. A later sweep finds it
                     // again, as the Postgres by-id verdict leaves it pending.
                     Ok(Ok(SignalAnswer::Failed(_) | SignalAnswer::NotFound)) if live => {
@@ -326,11 +333,17 @@ impl Relay {
         };
         match target {
             ExternalTarget::ExecutionId(exec) => match self.file_of(*exec).await {
-                Located::File(file) => match cancel(file, *exec).await {
-                    Ok(Ok(CancelAnswer::Cancelled | CancelAnswer::AlreadyTerminal)) => delivered(),
-                    Ok(Ok(CancelAnswer::NotFound)) => Decision::Unknown,
-                    _ => Decision::Pending,
-                },
+                Located::File(file, opened) => {
+                    let answer = cancel(file, *exec).await;
+                    self.close(opened).await;
+                    match answer {
+                        Ok(Ok(CancelAnswer::Cancelled | CancelAnswer::AlreadyTerminal)) => {
+                            delivered()
+                        }
+                        Ok(Ok(CancelAnswer::NotFound)) => Decision::Unknown,
+                        _ => Decision::Pending,
+                    }
+                }
                 Located::Absent => Decision::Unknown,
                 Located::Uninspected => Decision::Pending,
             },
@@ -338,9 +351,8 @@ impl Relay {
                 workflow_name,
                 workflow_id,
             } => {
-                let mut fanout = self.fan_out(workflow_name, workflow_id, None).await;
-                let uninspected = std::mem::take(&mut fanout.uninspected);
-                let location = merge_locations(fanout.candidates(), uninspected, false);
+                let fanout = self.fan_out(workflow_name, workflow_id, None).await;
+                let location = merge_locations(fanout.runs, fanout.uninspected, false);
                 match location {
                     TargetLocation::Found {
                         shard,
@@ -351,8 +363,9 @@ impl Relay {
                     } => {
                         let live = !autumn_harvest::erase::is_terminal_state(&run.state);
                         if live {
-                            if let Some(file) = fanout.file_of(shard) {
+                            if let Located::File(file, opened) = self.file_of_shard(shard).await {
                                 let _ = cancel(file, run.exec_id).await;
+                                self.close(opened).await;
                             }
                             // The cancel stands. A later complete fan-out
                             // makes the assertion.
@@ -380,14 +393,16 @@ impl Relay {
     ) -> Decision {
         let mut run = target;
         for _ in 0..MAX_AWAIT_HOPS {
-            let file = match self.file_of(run).await {
-                Located::File(file) => file,
+            let (file, opened) = match self.file_of(run).await {
+                Located::File(file, opened) => (file, opened),
                 Located::Absent if run == target => return Decision::Unknown,
                 Located::Absent | Located::Uninspected => return Decision::Pending,
             };
             let answer = file
                 .run(move |runtime| runtime.external_await_answer(await_id, run))
                 .await;
+            drop(file);
+            self.close(opened).await;
             match answer {
                 Ok(Ok(AwaitAnswer::Outcome(event))) => return Decision::Record(event),
                 Ok(Ok(AwaitAnswer::NotFound)) if run == target => return Decision::Unknown,
@@ -404,24 +419,46 @@ impl Relay {
             return Located::Uninspected;
         };
         let Some((_, slots)) = fleet.slot_placement() else {
-            return Located::File(control.clone());
+            return Located::File(control.clone(), None);
         };
         match exec_target(slots, exec) {
-            ExecTarget::Control => Located::File(control.clone()),
-            ExecTarget::Slot(key) => match fleet.open_existing(&key).await {
-                Ok(file) => Located::File(file),
-                Err(HarvestSqliteError::Fleet(FleetError::NotFound { .. })) => Located::Absent,
-                Err(error) => {
-                    tracing::debug!(%error, %key, "the relay cannot read a slot file");
-                    Located::Uninspected
-                }
-            },
+            ExecTarget::Control => Located::File(control.clone(), None),
+            ExecTarget::Slot(key) => open_slot(fleet, &key).await,
             ExecTarget::Unknown(_) => Located::Absent,
+        }
+    }
+
+    /// The file of the shard `shard`: the control file, or a slot file.
+    async fn file_of_shard(&self, shard: ShardId) -> Located {
+        let (Some(fleet), Some(control)) = (self.fleet.get(), self.control.get()) else {
+            return Located::Uninspected;
+        };
+        if shard == ShardId::UNENCODED {
+            return Located::File(control.clone(), None);
+        }
+        let key = fleet
+            .slot_placement()
+            .and_then(|(_, slots)| key_of(slots, shard));
+        match key {
+            Some(key) => open_slot(fleet, &key).await,
+            None => Located::Absent,
+        }
+    }
+
+    /// Close the slot file `opened` that a step of the relay opened, and
+    /// wait for the close. A file in use stays open.
+    async fn close(&self, opened: Option<FleetDbKey>) {
+        if let (Some(key), Some(fleet)) = (opened, self.fleet.get()) {
+            fleet.close_background(&key).await;
         }
     }
 
     /// Read the run of a by-id key in the control file and each slot file.
     /// With `key`, also check each file for a signal of that key.
+    ///
+    /// It reads one file at a time, and closes each file that it opened
+    /// before it opens the next. So more slot files than `max_open` still
+    /// give a complete read, as the fan-out of a request does.
     async fn fan_out(&self, workflow_name: &str, workflow_id: &str, key: Option<&str>) -> Fanout {
         let mut fanout = Fanout::default();
         let (Some(fleet), Some(control)) = (self.fleet.get(), self.control.get()) else {
@@ -432,42 +469,28 @@ impl Relay {
             ));
             return fanout;
         };
-        let mut files = vec![(ShardId::UNENCODED, Ok(control.clone()))];
-        if let Some((_, slots)) = fleet.slot_placement() {
-            for slot in slots {
-                let Some(file_key) = key_of(slots, *slot) else {
-                    continue;
-                };
-                match fleet.open_existing(&file_key).await {
-                    Ok(file) => files.push((*slot, Ok(file))),
-                    Err(HarvestSqliteError::Fleet(FleetError::NotFound { .. })) => {}
-                    Err(error) => files.push((*slot, Err(error.to_string()))),
-                }
-            }
-        }
-        for (shard, file) in files {
-            let file = match file {
-                Ok(file) => file,
-                Err(reason) => {
-                    fanout.uninspected.push(UninspectedShard::new(
-                        shard,
-                        reason,
-                        UninspectedReasonKind::AcquireTimeout,
-                    ));
-                    continue;
-                }
+        let wanted = (workflow_name, workflow_id, key);
+        fanout.read(ShardId::UNENCODED, control, wanted).await;
+        let Some((_, slots)) = fleet.slot_placement() else {
+            return fanout;
+        };
+        for slot in slots {
+            let Some(file_key) = key_of(slots, *slot) else {
+                continue;
             };
-            match fanout_read(&file, workflow_name, workflow_id, key).await {
-                Ok((run, held)) => {
-                    fanout.key_held |= held;
-                    if let Some(run) = run {
-                        fanout.runs.push((shard, run, file));
+            match fleet.open_existing_tracked(&file_key).await {
+                Ok((file, opened)) => {
+                    fanout.read(*slot, &file, wanted).await;
+                    drop(file);
+                    if opened {
+                        fleet.close_background(&file_key).await;
                     }
                 }
+                Err(HarvestSqliteError::Fleet(FleetError::NotFound { .. })) => {}
                 Err(error) => fanout.uninspected.push(UninspectedShard::new(
-                    shard,
+                    *slot,
                     error.to_string(),
-                    UninspectedReasonKind::QueryError,
+                    UninspectedReasonKind::AcquireTimeout,
                 )),
             }
         }
@@ -475,11 +498,23 @@ impl Relay {
     }
 }
 
+/// Open the slot file `key` with a background open, only when it exists.
+async fn open_slot(fleet: &HarvestFleet, key: &FleetDbKey) -> Located {
+    match fleet.open_existing_tracked(key).await {
+        Ok((file, opened)) => Located::File(file, opened.then(|| key.clone())),
+        Err(HarvestSqliteError::Fleet(FleetError::NotFound { .. })) => Located::Absent,
+        Err(error) => {
+            tracing::debug!(%error, %key, "the relay cannot read a slot file");
+            Located::Uninspected
+        }
+    }
+}
+
 /// What a by-id fan-out found.
 #[derive(Default)]
 struct Fanout {
-    /// The run of the key in each file that holds one, with that file.
-    runs: Vec<(ShardId, ResolvedRun, HarvestSqlite)>,
+    /// The run of the key in each file that holds one.
+    runs: Vec<(ShardId, ResolvedRun)>,
     /// The files that could not be read.
     uninspected: Vec<UninspectedShard>,
     /// A file holds a signal of the dedup key in the chain of the key.
@@ -487,18 +522,26 @@ struct Fanout {
 }
 
 impl Fanout {
-    fn candidates(&self) -> Vec<(ShardId, ResolvedRun)> {
-        self.runs
-            .iter()
-            .map(|(shard, run, _)| (*shard, run.clone()))
-            .collect()
-    }
-
-    fn file_of(&self, shard: ShardId) -> Option<HarvestSqlite> {
-        self.runs
-            .iter()
-            .find(|(at, _, _)| *at == shard)
-            .map(|(_, _, file)| file.clone())
+    /// Read the file of `shard` for the key `(name, id, dedup key)`.
+    async fn read(
+        &mut self,
+        shard: ShardId,
+        file: &HarvestSqlite,
+        (workflow_name, workflow_id, key): (&str, &str, Option<&str>),
+    ) {
+        match fanout_read(file, workflow_name, workflow_id, key).await {
+            Ok((run, held)) => {
+                self.key_held |= held;
+                if let Some(run) = run {
+                    self.runs.push((shard, run));
+                }
+            }
+            Err(error) => self.uninspected.push(UninspectedShard::new(
+                shard,
+                error.to_string(),
+                UninspectedReasonKind::QueryError,
+            )),
+        }
     }
 }
 
