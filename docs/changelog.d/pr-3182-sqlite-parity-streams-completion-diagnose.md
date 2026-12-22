@@ -302,6 +302,15 @@ no codec encodes the headers. Tests: the `context_headers` suite of the
 SQLite integration tests, `context_headers_parity` in the SQLite plugin
 suite, and `retention_archive_carries_the_context_headers`.
 
+**A refused archive read writes a deny row.** A tenant-bound read of the
+archive of another tenant, or of an archive with no tenant, answered `404`
+and wrote no audit row on either backend. The handler now marks that
+refusal, and the tenant binding layer writes one `authz.deny` row for it,
+as it does for a live run. The `404` body does not change. A missing
+archive writes no row. Tests: `a_refused_archive_writes_one_deny_row` and
+`a_missing_archive_writes_no_deny_row` in `tenant_binding_integration` and
+in the SQLite plugin suite.
+
 **SQLite slot mode names the shard of each row and fans out its reads
 (#2949).** Each Harvest file is one shard. A slot file is the shard of its
 slot, and the control file of slot mode is shard `65535`, the shard of

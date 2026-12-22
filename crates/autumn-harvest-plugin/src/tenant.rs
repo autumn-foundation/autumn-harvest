@@ -18,7 +18,8 @@
 //! 4. On a route with an execution id, the live run must have tenant `T`.
 //!    Otherwise the answer is `404`, the same as for an unknown id. The
 //!    archived-history route reads no live run. Its handler checks the
-//!    tenant that the archive keeps, with the same `404`.
+//!    tenant that the archive keeps, with the same `404`. The handler marks
+//!    that refusal, and this layer audits it.
 //! 5. A start that meets a run of another tenant gets `409`. The engine
 //!    refuses it before it attaches, cancels or replaces anything (see
 //!    [`autumn_harvest::HarvestError::TenantConflict`]). Every `409` answer
@@ -451,7 +452,22 @@ pub(crate) async fn enforce_tenant_binding(
 
     // The archive handler reads `VerifiedTenant` and serves only an archive
     // of that tenant. Any other archive is the same `404` as a missing one.
-    if matches!(scope, Scope::Run | Scope::Archive) {
+    // The handler marks that `404`, so this layer writes its deny row.
+    if scope == Scope::Archive {
+        let mut response = next.run(request).await;
+        if let Some(refusal) = response
+            .extensions_mut()
+            .remove::<crate::archived_history::ArchiveTenantRefusal>()
+        {
+            let summary = format!(
+                "archive belongs to another tenant (tenant={tenant:?}, owner={:?})",
+                refusal.owner
+            );
+            audit_refusal(&api_state, &fields, &summary).await;
+        }
+        return response;
+    }
+    if scope == Scope::Run {
         return next.run(request).await;
     }
 
