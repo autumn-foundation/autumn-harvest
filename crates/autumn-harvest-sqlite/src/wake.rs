@@ -67,6 +67,13 @@ use crate::error::SqliteResult;
 /// to fall. `?6` names those types. Only its deadlines count here, as for a
 /// parked task. The runtime adds the recheck of the hold.
 ///
+/// A drive of a run in its `local_retry_at` backoff runs no cycle. So a
+/// timer or a task of that run is due no earlier than the end of the
+/// backoff, as `gate`. A replay-divergence block and a quota refusal wait
+/// there too. Without the gate, a past timer of a blocked run would wake the
+/// host again at once, with no work to do. `MAX` with a `NULL` argument is
+/// `NULL`, so a task with no deadline stays no deadline.
+///
 /// A held task waits for a resume, not for a time. Its start budget does not
 /// apply while it is held. So only its close deadline counts, and a held
 /// task with none is no deadline. Its due time is in the past, so a read
@@ -75,23 +82,23 @@ const NEXT_WAKE_AT_SQL: &str = concat!(
     "\
 WITH running AS MATERIALIZED (
     SELECT exec_id, deadline_at, chain_deadline_at, start_at, local_retry_at, sla_deadline_at,
-           sla_breached
+           sla_breached, COALESCE(local_retry_at, 0) AS gate
       FROM harvest_executions
      WHERE cast(state as blob) = cast('RUNNING' as blob)
 )
 SELECT MIN(at) FROM (
-    SELECT t.fire_at AS at
+    SELECT MAX(t.fire_at, r.gate) AS at
       FROM running r CROSS JOIN harvest_timers t ON t.exec_id = r.exec_id
      WHERE t.fired = 0
     UNION ALL
-    SELECT CASE WHEN ",
+    SELECT MAX(r.gate, CASE WHEN ",
     crate::dispatch_pause::held_task_sql!("k"),
     " THEN k.schedule_to_close_at
                 WHEN k.parked = 0
                  AND NOT (k.run_at <= ?4 AND k.name IN (SELECT value FROM json_each(?6)))
                 THEN k.run_at
                 ELSE MIN(COALESCE(k.schedule_to_start_at, k.schedule_to_close_at),
-                         COALESCE(k.schedule_to_close_at, k.schedule_to_start_at)) END
+                         COALESCE(k.schedule_to_close_at, k.schedule_to_start_at)) END)
       FROM running r CROSS JOIN harvest_tasks k ON k.exec_id = r.exec_id
      WHERE k.state = 'PENDING'
     UNION ALL

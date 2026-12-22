@@ -161,6 +161,62 @@ impl SqliteRuntime {
         Ok(RunState::Failed(failure.message.clone()))
     }
 
+    /// Block `exec` on a replay divergence, and return the divergence.
+    ///
+    /// One transaction records the block on the run row. The caller has
+    /// discarded the cycle, so no event and no command of the cycle persist.
+    /// The detection counter records each divergence. The block counter
+    /// records only a block that the row stored, as on Postgres.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::NonDeterministic`] after the block commits, or
+    /// a persistence error.
+    pub(super) fn block_for_non_determinism(
+        &mut self,
+        exec: ExecutionId,
+        workflow_name: &str,
+        error: String,
+        details: &autumn_harvest::error::NonDeterministicDetails,
+        at_ms: i64,
+    ) -> SqliteResult<RunState> {
+        let tx = self.conn.transaction()?;
+        let block = store::NdBlock {
+            reason: &error,
+            details,
+            at_ms,
+        };
+        let backoff = store::block_for_non_determinism(&tx, exec, block)?;
+        tx.commit()?;
+        // This runtime has no build id, so each counter names no build.
+        let build = autumn_harvest::telemetry::build_id_label("");
+        self.metrics
+            .record_workflow_non_determinism(workflow_name, &build);
+        if let Some(backoff) = backoff {
+            self.metrics
+                .record_workflow_nondeterministic_block_for_build(
+                    workflow_name,
+                    super::engine_metrics::QUEUE,
+                    &build,
+                );
+            tracing::warn!(
+                execution_id = %exec,
+                workflow = workflow_name,
+                backoff_ms = backoff.as_millis(),
+                event_index = ?details.event_index,
+                expected = ?details.expected,
+                actual = ?details.actual,
+                "harvest: replay non-determinism detected; execution blocked \
+                 non-terminally; roll back or fix the offending build to resume \
+                 (see docs/runbooks/nondeterminism-block.md)"
+            );
+        }
+        Err(SqliteError::NonDeterministic {
+            execution_id: exec,
+            details: error,
+        })
+    }
+
     /// End `exec` at a history cap outside a drive cycle.
     ///
     /// A pending cancel wins over the cap (issue #2021). The close can cascade,
@@ -305,6 +361,9 @@ impl SqliteRuntime {
         };
         store::append_event(&tx, exec, &event)?;
         store::set_terminal_with_reason(&tx, exec, TIMED_OUT_STATE, &error)?;
+        // A timed-out run keeps no block, as on Postgres. A cancel and a
+        // terminate keep it, and a reader of the marker filters on a live state.
+        store::clear_nd_block(&tx, exec)?;
         // A late signal or update seals without a drive, so no reclaim ran.
         // A drive dropped mid-body can leave a `RUNNING` row with no owner.
         queue::reclaim_running_for_execution(&tx, exec)?;
@@ -507,6 +566,9 @@ impl SqliteRuntime {
             },
             None => successor_config(prior, now, None, 1, None, ChainMode::Continue),
         };
+        // The recovered cycle clears the block before the successor copies
+        // the search attributes, so the successor gets no stale diagnostic.
+        store::clear_nd_block(&tx, exec)?;
         store::seal_execution(&tx, exec, SEALED_STATE)?;
         insert_run(
             &tx,

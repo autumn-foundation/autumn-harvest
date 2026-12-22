@@ -58,6 +58,9 @@ impl SqliteRuntime {
         // The planned signals come first. Replay read them ahead of this
         // cycle's commands (issue #2020).
         let mut produced = ingest.apply(&tx, exec)?;
+        // A cycle that replays cleanly ends a block in its own write, as the
+        // Postgres persistence transaction does.
+        store::clear_nd_block(&tx, exec)?;
         let mut local = None;
         // Timer ids armed within THIS batch, so a (pathological) duplicate
         // `StartTimer` for the same id in one cycle cannot double-append.

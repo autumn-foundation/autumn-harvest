@@ -453,6 +453,95 @@ pub fn set_local_retry_at(conn: &Connection, exec_id: ExecutionId, at: i64) -> S
     Ok(())
 }
 
+/// One replay divergence that blocks a run, as the Postgres worker records it.
+#[derive(Debug, Clone, Copy)]
+pub struct NdBlock<'a> {
+    /// The divergence error of the cycle. The row stores it as the reason.
+    pub reason: &'a str,
+    /// The diagnostic that the search attributes get.
+    pub details: &'a autumn_harvest::error::NonDeterministicDetails,
+    /// The end of the cycle in epoch milliseconds.
+    pub at_ms: i64,
+}
+
+/// Block the `RUNNING` run `exec_id` on a replay divergence.
+///
+/// One write stamps `nd_blocked_at`, stores the reason and adds one to
+/// `nd_block_count`. It sets `local_retry_at` to the end of the backoff, so
+/// no cycle runs before it. The shared backoff rule reads the count before
+/// this block. The search attributes get the diagnostic. The state and the
+/// history do not change.
+///
+/// Returns the backoff, or `None` when the run is not `RUNNING`.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub fn block_for_non_determinism(
+    conn: &Connection,
+    exec_id: ExecutionId,
+    block: NdBlock<'_>,
+) -> SqliteResult<Option<std::time::Duration>> {
+    let count: Option<i32> = conn
+        .prepare_cached(
+            "SELECT nd_block_count FROM harvest_executions \
+             WHERE exec_id = ?1 AND state = 'RUNNING'",
+        )?
+        .query_row(params![exec_id.to_string()], |row| row.get(0))
+        .optional()?;
+    let Some(count) = count else {
+        return Ok(None);
+    };
+    let backoff = autumn_harvest::nd_block::backoff_jittered(
+        count,
+        autumn_harvest::nd_block::execution_stream_seed(exec_id.as_uuid()),
+    );
+    let backoff_ms = i64::try_from(backoff.as_millis()).unwrap_or(i64::MAX);
+    conn.prepare_cached(
+        "UPDATE harvest_executions SET nd_blocked_at = ?2, nd_block_reason = ?3, \
+           nd_block_count = nd_block_count + 1, local_retry_at = ?4 \
+         WHERE exec_id = ?1 AND state = 'RUNNING'",
+    )?
+    .execute(params![
+        exec_id.to_string(),
+        block.at_ms.saturating_mul(1_000),
+        block.reason,
+        block.at_ms.saturating_add(backoff_ms)
+    ])?;
+    upsert_search_attrs(
+        conn,
+        exec_id,
+        &autumn_harvest::nd_block::search_attrs_patch(block.details),
+    )?;
+    Ok(Some(backoff))
+}
+
+/// Clear the block of `exec_id` and its search-attrs diagnostic.
+///
+/// A row that is not blocked keeps its search attributes. An old row can
+/// hold a business attribute under a key that the diagnostic now uses.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub fn clear_nd_block(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<()> {
+    let cleared = conn
+        .prepare_cached(
+            "UPDATE harvest_executions SET nd_blocked_at = NULL, nd_block_reason = NULL, \
+               nd_block_count = 0 \
+             WHERE exec_id = ?1 AND nd_blocked_at IS NOT NULL",
+        )?
+        .execute(params![exec_id.to_string()])?;
+    if cleared > 0 {
+        upsert_search_attrs(
+            conn,
+            exec_id,
+            &autumn_harvest::nd_block::search_attrs_clear_patch(),
+        )?;
+    }
+    Ok(())
+}
+
 /// The parent of `exec_id` and the stored close policy, if `exec_id` is a child.
 pub fn parent_link(
     conn: &Connection,
@@ -801,6 +890,8 @@ pub fn set_completed(conn: &Connection, exec_id: ExecutionId, output: &Value) ->
         serde_json::to_string(output)?,
         now_micros()
     ])?;
+    // A completed or failed run keeps no block, as on Postgres.
+    clear_nd_block(conn, exec_id)?;
     release_run(conn, exec_id)
 }
 
@@ -824,6 +915,7 @@ pub fn set_failed(conn: &Connection, exec_id: ExecutionId, error: &str) -> Sqlit
          WHERE exec_id = ?1",
     )?
     .execute(params![exec_id.to_string(), error, now_micros()])?;
+    clear_nd_block(conn, exec_id)?;
     release_run(conn, exec_id)
 }
 

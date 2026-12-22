@@ -643,14 +643,16 @@ impl SqliteRuntime {
             // of the drive also ends the decision loop. So `run_until_blocked` /
             // `poll_once` / `run_until_idle` cannot spin on it. The operator fixes
             // or rolls back the code and re-drives.
+            //
+            // The run row records the block, as the Postgres block path does. It
+            // stores the marker, the diagnostic and the end of a backoff. A drive
+            // before the end of the backoff runs no cycle, so a diverging run
+            // costs one cycle per backoff. The history does not change.
             WorkflowOutcome::Failed {
                 error,
-                non_deterministic_details: Some(_),
+                non_deterministic_details: Some(details),
                 ..
-            } => Err(SqliteError::NonDeterministic {
-                execution_id: exec,
-                details: error,
-            }),
+            } => self.block_for_non_determinism(exec, &workflow_name, error, &details, decided_at),
             // A genuine author `Err(...)` carries `non_deterministic_details:
             // None` and fails terminally, exactly as before.
             WorkflowOutcome::Failed { error, .. } => {

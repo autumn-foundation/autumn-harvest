@@ -892,8 +892,14 @@
 //!   resumable, and surfaces [`SqliteError::NonDeterministic`]. A fixed or
 //!   rolled-back build then re-drives the UNCHANGED history to completion.
 //!   This mirrors the Postgres engine's issue #603 semantics ("a workflow-task
-//!   failure must never fail the workflow"); the full automatic
-//!   block-with-backoff is a documented follow-up.
+//!   failure must never fail the workflow").
+//!   The run row records the block, as on Postgres. It stamps
+//!   `nd_blocked_at`, stores `nd_block_reason` and adds one to
+//!   `nd_block_count`. The search attributes get the divergence diagnostic.
+//!   The run then waits a jittered backoff of `5s * 2^count`, capped at 300s.
+//!   A drive in the backoff runs no cycle. The next clean cycle clears the
+//!   block, and so does a completed, failed or timed-out end. A cancel and a
+//!   terminate keep the stale marker, as on Postgres.
 //!   A genuine author `Err(...)` still fails terminally, unchanged.
 //! - **An unregistered activity leaves its task re-claimable.** A workflow can
 //!   schedule an activity whose body is not registered. The backend then

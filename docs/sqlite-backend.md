@@ -1962,7 +1962,7 @@ The future resolves to one of these errors:
 | `QueryFailed` | The handler returned `Err`. |
 | `QueryPanicked` | The handler panicked, or the workflow panicked during the replay of a running run. |
 | `QueryTimedOut` | The replay passed the query timeout. The default is 5 s. Set it with `set_query_timeout`. The timeout holds only while the replay yields. |
-| `NonDeterministic` | The workflow code changed, so the replay of a running run diverges. A drive returns the same error. |
+| `NonDeterministic` | The workflow code changed, so the replay of a running run diverges. The drive blocks the run with a backoff and returns this error. |
 | `QueryUnavailable` | A terminal run cannot give a stable answer. The workflow code changed, the replay panicked, or a seal for an unsupported feature or a history cap left side effects unrecorded. |
 | Other variants | A row cannot be read. |
 
@@ -2968,6 +2968,19 @@ the run `RUNNING`:
 an unregistered workflow or activity, a replay divergence, a contained panic
 under its budget, or a failed task. A fix in the same runtime can then resume
 the run.
+
+A replay divergence blocks the run, as on Postgres. The run row stamps
+`nd_blocked_at`, stores `nd_block_reason` and adds one to `nd_block_count`.
+The search attributes get the divergence diagnostic. Its keys are
+`failure_cause`, `event_index`, `expected`, `actual` and `workflow_type`. This
+backend has no build id, so the diagnostic has no `build_id`. The run waits a
+jittered backoff of `5s * 2^count`, capped at 300s. Both backends share the
+rule in `autumn_harvest::nd_block`. A drive in the backoff runs no cycle, and
+`next_wake_at` names the end of the backoff. The drive that blocks records
+`harvest.workflow.non_determinism` and
+`harvest.workflow.nondeterministic_block`. The next clean cycle clears the
+block. A completed, failed or timed-out end clears it too. A cancel and a
+terminate keep the stale marker, as on Postgres.
 
 A failing execution does not block unrelated executions. `poll_once` still
 drives the rest of the fleet in the same pass (issue #1530). `run_until_idle`

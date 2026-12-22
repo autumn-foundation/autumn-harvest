@@ -461,6 +461,9 @@ pub mod metrics_rs_adapter;
 pub mod migrate;
 /// Durable mutual-exclusion locks for workflow code (`ctx.mutex`, issue #691).
 pub mod mutex;
+/// Pure rules of the non-terminal replay-divergence block: the backoff and
+/// the search-attrs diagnostic. Every backend shares them.
+pub mod nd_block;
 /// The log of agent profile overlays (issue #2371).
 pub mod overlay_log;
 /// The owner-local disk cache of decided histories (issue #2258).

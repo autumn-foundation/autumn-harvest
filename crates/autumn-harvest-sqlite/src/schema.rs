@@ -557,9 +557,15 @@ CREATE TABLE IF NOT EXISTS harvest_executions (
                                            -- anchored at the first run of the chain.
                                            -- NULL = no chain deadline. A pause never
                                            -- moves it.
-    completion_callbacks TEXT              -- the per-run callback targets as a JSON
+    completion_callbacks TEXT,             -- the per-run callback targets as a JSON
                                            -- list, as the start request gave them.
                                            -- NULL = only the builder defaults apply.
+    nd_blocked_at INTEGER,                 -- the time of the last replay divergence
+                                           -- that blocked the run, in epoch
+                                           -- microseconds. NULL = not blocked.
+    nd_block_reason TEXT,                  -- the divergence error of that block.
+    nd_block_count INTEGER NOT NULL DEFAULT 0 -- the blocks since the last clean
+                                           -- cycle. It sets the backoff.
 );
 
 -- Non-unique lookup index for the (workflow_name, workflow_id) reuse-policy probe
@@ -1721,6 +1727,9 @@ use crate::error::SqliteResult;
 ///   the per-run callback targets. It is nullable, so an old run has only the
 ///   builder defaults. The four completion tables are new, so the base
 ///   [`SCHEMA`] adds them.
+/// - **replay-divergence block** — `harvest_executions.nd_blocked_at`,
+///   `nd_block_reason` and `nd_block_count`. Each is nullable or defaults to
+///   0, so an old row is not blocked.
 ///
 /// # Errors
 ///
@@ -1833,7 +1842,26 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
     )?;
     add_chain_columns(conn)?;
     add_completion_callbacks(conn)?;
+    add_nd_block_columns(conn)?;
     widen_ledger_model_check(conn)
+}
+
+/// Add the replay-divergence block of a run to an older file. An old row
+/// is not blocked.
+fn add_nd_block_columns(conn: &Connection) -> SqliteResult<()> {
+    for (column, ddl) in [
+        ("nd_blocked_at", "INTEGER"),
+        ("nd_block_reason", "TEXT"),
+        ("nd_block_count", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        add_column_if_absent(
+            conn,
+            "harvest_executions",
+            column,
+            &format!("ALTER TABLE harvest_executions ADD COLUMN {column} {ddl}"),
+        )?;
+    }
+    Ok(())
 }
 
 /// Add the per-run callback targets to an older file. An old run has only

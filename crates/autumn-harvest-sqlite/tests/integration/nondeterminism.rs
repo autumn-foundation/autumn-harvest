@@ -92,6 +92,13 @@ async fn timer_then_continue(ctx: &WorkflowContext, n: i64) -> Result<Value, Str
     Ok(json!("unreachable"))
 }
 
+/// v1 with a two-hour run timeout.
+#[workflow(execution_timeout = "7200s")]
+async fn timer_v1_bounded(ctx: &WorkflowContext, _n: i64) -> Result<Value, String> {
+    ctx.timer("t", 3600).await.map_err(|e| e.to_string())?;
+    Ok(json!("v1-completed"))
+}
+
 /// An author failure.
 #[workflow]
 async fn author_fail(ctx: &WorkflowContext, _n: i64) -> Result<Value, String> {
@@ -689,10 +696,38 @@ async fn trailing_activity_drift_blocks_instead_of_completing() {
     assert_eq!(spy.blocks().len(), 1);
 }
 
-/// A terminal seal clears the block: a cancel and a terminate each end a
-/// blocked run with no block left on its row.
+/// A run timeout seals a blocked run `TIMED_OUT` and clears the block, as
+/// the Postgres timeout writer does.
 #[tokio::test]
-async fn a_terminal_seal_clears_the_block() {
+async fn a_timed_out_seal_clears_the_block() {
+    let (_dir, path) = temp_db();
+    let spy = Arc::new(Spy::default());
+    let bounded = named(ND_WF, timer_v1_bounded_info());
+    let exec = {
+        let mut rt = build(&path, std::slice::from_ref(&bounded), &spy);
+        let exec = rt.start_workflow(ND_WF, json!(0)).unwrap();
+        rt.run_until_blocked_as_of(exec, t0()).await.unwrap();
+        exec
+    };
+    let mut rt = v2(&path, &spy);
+    expect_divergence(&mut rt, exec, at(3601)).await;
+    assert_eq!(block_row(&path, exec).count, 1);
+
+    // The start anchors the deadline at the wall clock.
+    let past_deadline = Timestamp::now() + SignedDuration::from_secs(7201);
+    let state = rt
+        .run_until_blocked_as_of(exec, past_deadline)
+        .await
+        .unwrap();
+    assert!(matches!(state, RunState::TimedOut(_)), "{state:?}");
+    assert_unblocked(&block_row(&path, exec));
+}
+
+/// A cancel and a terminate end a blocked run and keep its block columns.
+/// The Postgres cancel and terminate keep them too. Each read of the marker
+/// filters on a live state, so a stale marker on an ended run is not seen.
+#[tokio::test]
+async fn a_cancel_and_a_terminate_keep_the_stale_marker() {
     let (_dir, path) = temp_db();
     let spy = Arc::new(Spy::default());
 
@@ -706,7 +741,8 @@ async fn a_terminal_seal_clears_the_block() {
         .await
         .unwrap();
     assert!(matches!(state, RunState::Cancelled(_)), "{state:?}");
-    assert_unblocked(&block_row(&path, cancelled));
+    assert_eq!(block_row(&path, cancelled).count, 1);
+    assert!(!has_workflow_failed(&rt.load_history(cancelled).unwrap()));
     drop(rt);
 
     // A terminate ends the run at once.
@@ -715,5 +751,5 @@ async fn a_terminal_seal_clears_the_block() {
     expect_divergence(&mut rt, terminated, at(3601)).await;
     rt.terminate(terminated, "operator").unwrap();
     assert_eq!(stored_state(&path, terminated), "TERMINATED");
-    assert_unblocked(&block_row(&path, terminated));
+    assert_eq!(block_row(&path, terminated).count, 1);
 }

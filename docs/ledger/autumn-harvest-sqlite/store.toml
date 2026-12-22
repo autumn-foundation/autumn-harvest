@@ -8,6 +8,14 @@ tables = ["harvest_events"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
 
+["block_for_non_determinism"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
+
 ["cancel_request"]
 driver = "per_task"
 backend = ["sqlite"]
@@ -22,6 +30,14 @@ backend = ["sqlite"]
 kind = ["read"]
 tables = ["harvest_executions"]
 measured = "docs/performance-sqlite-hot-path.md"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
+
+["clear_nd_block"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
 
 ["copy_inherited_fields"]

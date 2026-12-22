@@ -351,9 +351,10 @@ async fn a_non_deterministic_cycle_consumes_no_signal() {
     assert_eq!(rt.load_history(exec).unwrap().len(), before.len());
     assert_eq!(undelivered(&path, exec), 1, "the signal stays staged");
 
-    // The fixed build ingests the signal on its next drive.
+    // The fixed build ingests the signal on its next drive, after the
+    // backoff of the block.
     DRIFT_PHASE.store(1, Ordering::SeqCst);
-    let state = rt.run_until_blocked_as_of(exec, at(2)).await.unwrap();
+    let state = rt.run_until_blocked_as_of(exec, at(10)).await.unwrap();
     assert!(matches!(state, RunState::WaitingTimer), "{state:?}");
     assert_eq!(undelivered(&path, exec), 0);
 }

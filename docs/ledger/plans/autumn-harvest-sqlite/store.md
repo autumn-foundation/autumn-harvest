@@ -27,6 +27,15 @@ Statements: 2. Backend: SQLite. Tables with no usable index: none.
 | 1 | `INSERT INTO harvest_events (exec_id, seq, event_json) VALUES (?1, ?2, ?3)` | no table |
 | 2 | `INSERT INTO harvest_events (exec_id, seq, event_json, recorded_at) VALUES (?1, ?2, ?3, ?4)` | no table |
 
+## `block_for_non_determinism`
+
+Statements: 2. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT nd_block_count FROM harvest_executions WHERE exec_id = ?1 AND state = 'RUNNING'` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
+| 2 | `UPDATE harvest_executions SET nd_blocked_at = ?2, nd_block_reason = ?3, nd_block_count = nd_block...` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
+
 ## `cancel_request`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: none.
@@ -34,6 +43,14 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 | # | Statement | Access |
 |---|---|---|
 | 1 | `SELECT cancel_reason, cancel_from_seq FROM harvest_executions WHERE exec_id = ?1` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
+
+## `clear_nd_block`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `UPDATE harvest_executions SET nd_blocked_at = NULL, nd_block_reason = NULL, nd_block_count = 0 WH...` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
 
 ## `copy_inherited_fields`
 

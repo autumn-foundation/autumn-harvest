@@ -180,3 +180,20 @@ backends, a redrive of an unknown delivery or of a delivery that is not
 `succeeded` before. Tests: `completion_callback` in the SQLite integration
 suite, `completion_callback_parity` in the SQLite plugin suite, and
 `completion_deliveries_integration` on Postgres.
+
+**A replay divergence blocks a SQLite run with a durable marker and a
+backoff.** Before, a divergent drive left the run `RUNNING` with no
+record, and the next drive replayed it again at once. Now the run row
+stamps `nd_blocked_at`, stores `nd_block_reason` and adds one to
+`nd_block_count`, as on Postgres. `migrate()` adds the three columns to an
+old file. The search attributes get the divergence diagnostic, and the
+run waits a jittered backoff of `5s * 2^count`, capped at 300s. Both
+backends now share the backoff rule and the diagnostic keys in
+`autumn_harvest::nd_block`. `next_wake_at` names the end of the backoff,
+not a timer of the blocked run that is already due. The drive records
+`harvest.workflow.non_determinism` and
+`harvest.workflow.nondeterministic_block`. The next clean cycle clears
+the block, and so does a completed, failed or timed-out end. A
+continue-as-new successor does not inherit the diagnostic. The history
+does not change, so each blocked history replays. Tests: `nondeterminism`
+in the SQLite integration suite, the twin of `nd_block_tests`.
