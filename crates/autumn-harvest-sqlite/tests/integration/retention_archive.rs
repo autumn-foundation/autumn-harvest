@@ -72,8 +72,22 @@ async fn archive_parent_wf(ctx: &WorkflowContext, input: Value) -> Result<Value,
         .map_err(|e| e.to_string())
 }
 
+/// Starts a child only when the `tier` header is `gold`. A replay with no
+/// headers takes the other branch and diverges.
+#[workflow]
+async fn archive_header_wf(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    if ctx.header("tier") == Some("gold") {
+        return ctx
+            .spawn_child_workflow_raw("archive_child_wf", input)
+            .await
+            .map_err(|e| e.to_string());
+    }
+    Ok(input)
+}
+
 fn infos() -> Vec<WorkflowInfo> {
     vec![
+        archive_header_wf_info(),
         archive_wf_info(),
         archive_other_wf_info(),
         archive_deadline_wf_info(),
@@ -573,6 +587,41 @@ async fn retention_archive_carries_parent_execution_id() {
     for doc in &docs {
         assert_doc_replays(doc).await;
     }
+}
+
+/// Mirrors the `context_headers` field of the Postgres archive document.
+/// A run that branches on a header replays from its archive only with the
+/// headers of the run.
+#[tokio::test]
+async fn retention_archive_carries_the_context_headers() {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path);
+    let headers = HashMap::from([("tier".to_owned(), "gold".to_owned())]);
+    let options = autumn_harvest_sqlite::StartOptions::new().context_headers(headers);
+    let exec = rt
+        .start_workflow_with_options("archive_header_wf", json!({}), options)
+        .unwrap()
+        .exec_id;
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+    let archiver = TestArchiver::default();
+
+    let report = pass(&mut rt, &archiver).await;
+    assert_eq!(report.removed, 2, "{report:?}");
+    let docs = archiver.docs();
+    let doc = docs
+        .iter()
+        .find(|doc| doc.execution_id == exec)
+        .expect("the run is archived");
+    assert_eq!(
+        doc.context_headers
+            .as_ref()
+            .and_then(|headers| headers.get("tier"))
+            .map(String::as_str),
+        Some("gold"),
+        "the archive carries the headers of the run"
+    );
+    assert_doc_replays(doc).await;
 }
 
 // ── Tenancy ──────────────────────────────────────────────────────────────────
