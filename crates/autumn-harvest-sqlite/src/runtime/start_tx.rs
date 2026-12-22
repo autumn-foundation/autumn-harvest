@@ -152,7 +152,7 @@ pub(super) fn acquired_keys(commands: &[WorkflowCommand]) -> Vec<&str> {
 }
 
 /// The settings of a run that a start creates (issue #2029).
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub(super) struct FreshRun<'a> {
     /// The timeout and retry policy, frozen at start.
     pub(super) config: &'a store::RunConfig,
@@ -178,6 +178,8 @@ pub(super) struct FreshRun<'a> {
     /// paused run that the start cancels. A successor never supersedes, so
     /// it passes `Fire::Off`.
     pub(super) superseded: Fire<'a>,
+    /// The recorder of a quota refusal of the run.
+    pub(super) metrics: &'a dyn autumn_harvest::telemetry::MetricsRecorder,
 }
 
 /// The run of one schedule slot.

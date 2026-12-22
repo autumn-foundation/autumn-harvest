@@ -277,6 +277,7 @@ impl SqliteRuntime {
                         policies: &self.workflow_policies,
                         ceilings: self.run_ceilings,
                         fire: Fire::All(&effects),
+                        metrics: effects.metrics,
                     };
                     if composition::apply_command(&tx, &registry, exec, history, cmd, at)? {
                         produced = true;

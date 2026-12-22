@@ -18,6 +18,7 @@ use super::checks::{capped, capped_pair, refuse_unless_running};
 use super::completion::Fire;
 use super::outcome::{AdmittedUpdate, UpdateWithStart, UpdateWithStartOutcome};
 use super::run_rows::RunFields;
+use super::spec::WorkflowPolicy;
 use super::start::{check_tenant, refuse_crossed_replay};
 use super::start_tx::{FreshRun, StartMatrix, start_in_tx};
 use super::terminal::settle_update_context;
@@ -338,6 +339,7 @@ impl SqliteRuntime {
         let mut scope = StartScope::begin(self)?;
         let effects = super::completion::terminal_effects!(scope);
         let policy = effects.policies.get(workflow_name);
+        let admission = policy.as_ref().map(WorkflowPolicy::admission);
         let started = start_in_tx(
             &scope.conn,
             workflow_name,
@@ -350,12 +352,11 @@ impl SqliteRuntime {
                 started_at: now,
                 fields: RunFields::default(),
                 input_check: None,
-                admission: policy
-                    .as_ref()
-                    .map(crate::runtime::WorkflowPolicy::admission),
+                admission,
                 gated: false,
                 mint: effects.mint,
                 superseded: Fire::All(&effects),
+                metrics: effects.metrics,
             },
         )
         .and_then(|started| {

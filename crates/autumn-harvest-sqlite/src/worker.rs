@@ -219,7 +219,7 @@ pub async fn drain_ready(
             }
             continue;
         }
-        record_attempt(owner.metrics, &task.name, elapsed, &result);
+        record_attempt(owner.metrics.as_ref(), &task.name, elapsed, &result);
 
         // Enforce the start-to-close timeout (#1069) when the scheduling command
         // set one (`start_to_close_override`, stored on the task row). A
@@ -655,8 +655,10 @@ pub struct RunOwner<'a> {
     /// The payload store of the fan-out result writer. `None` has no store.
     pub result_store: Option<ResultStore<'a>>,
     /// The recorder of the catalogue metrics. Each attempt records its
-    /// duration and its outcome on it.
-    pub metrics: &'a dyn autumn_harvest::telemetry::MetricsRecorder,
+    /// duration and its outcome on it. The context of each attempt gets it
+    /// too, as on Postgres. So `ctx.metrics()` and an LLM budget refusal
+    /// record on it.
+    pub metrics: &'a std::sync::Arc<dyn autumn_harvest::telemetry::MetricsRecorder>,
     /// The run-default cache of the runtime. A late registration freezes
     /// the activity override of its map at the first claim.
     pub activity_defaults: &'a autumn_harvest::run_defaults::RunDefaultsCache,
@@ -731,6 +733,7 @@ fn activity_context(
     .with_earlier_starts(task.attempt.saturating_add(task.reclaims))
     .with_max_attempts(max_attempts)
     .with_write_ledger(owner.write_ledger.cloned())
+    .with_metrics(std::sync::Arc::clone(owner.metrics))
     .with_previous_failure(if attempt > 1 {
         task.last_error.clone()
     } else {
@@ -2608,7 +2611,8 @@ pub async fn run_local_attempt(
                 .with_max_attempts(run.max_attempts())
                 .with_deadline(deadline)
                 .with_previous_failure(previous_failure)
-                .with_write_ledger(owner.write_ledger.cloned());
+                .with_write_ledger(owner.write_ledger.cloned())
+                .with_metrics(std::sync::Arc::clone(owner.metrics));
             let body = run_local_handler(&spec.body, &ctx, run.input.clone());
             let Some(result) = within_budget(body, budget).await else {
                 return (Err(local_timeout_error(run, budget)), Vec::new(), None);
@@ -2988,6 +2992,11 @@ mod tests {
     static TEST_BREAKERS: std::sync::LazyLock<super::CircuitBreakerRegistry> =
         std::sync::LazyLock::new(super::CircuitBreakerRegistry::empty);
 
+    /// The recorder the drain tests pass. It drops each sample.
+    static TEST_METRICS: std::sync::LazyLock<
+        std::sync::Arc<dyn autumn_harvest::telemetry::MetricsRecorder>,
+    > = std::sync::LazyLock::new(|| std::sync::Arc::new(autumn_harvest::telemetry::NoOpMetrics));
+
     /// The run-default cache the drain tests pass. It holds no override.
     static TEST_RUN_DEFAULTS: std::sync::LazyLock<autumn_harvest::run_defaults::RunDefaultsCache> =
         std::sync::LazyLock::new(autumn_harvest::run_defaults::RunDefaultsCache::new);
@@ -3008,7 +3017,7 @@ mod tests {
             breakers: &TEST_BREAKERS,
             cost_hold: None,
             result_store: None,
-            metrics: &autumn_harvest::telemetry::NoOpMetrics,
+            metrics: &TEST_METRICS,
             activity_defaults: &TEST_RUN_DEFAULTS,
             shard_label: 0,
             write_ledger: None,

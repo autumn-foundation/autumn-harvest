@@ -597,6 +597,9 @@ impl SqliteRuntime {
     ///
     /// The engine lifecycle counters go to it too, as on Postgres. A run
     /// records its start, its end, each activity attempt and each timer.
+    /// Each quota refusal records `harvest.quota.rejected`. The context of
+    /// each activity attempt gets the recorder, so `ctx.metrics()` in an
+    /// activity records on it.
     /// A schedule records each run that it creates. Call it before the
     /// first drive, so that no start goes to the old recorder. A cost hold
     /// reports its gauge to the new recorder too.

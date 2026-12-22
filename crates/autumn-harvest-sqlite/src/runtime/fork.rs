@@ -249,6 +249,7 @@ impl SqliteRuntime {
         record_keys(&tx, new_exec, &keys)?;
         admit_run(
             &tx,
+            &*self.metrics,
             new_exec,
             &source.workflow_name,
             &admission,

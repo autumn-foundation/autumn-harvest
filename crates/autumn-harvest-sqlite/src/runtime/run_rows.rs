@@ -58,6 +58,7 @@ pub(super) fn insert_fresh_execution(
     if let (Some(policy), Some(keys)) = (fresh.admission, &keys) {
         admission::admit_run(
             conn,
+            fresh.metrics,
             exec,
             workflow_name,
             policy,
@@ -314,6 +315,7 @@ pub(super) fn start_retry(
     config: store::RunConfig,
     plan: &RetryPlan,
     mint: IdMint<'_>,
+    metrics: &dyn autumn_harvest::telemetry::MetricsRecorder,
 ) -> SqliteResult<()> {
     let successor = mint.exec_id();
     let input = store::execution_input(conn, exec)?;
@@ -340,6 +342,7 @@ pub(super) fn start_retry(
             gated: false,
             mint,
             superseded: super::completion::Fire::Off,
+            metrics,
         },
     )?;
     // A retry is the same logical run. It keeps the memo, the search
