@@ -437,3 +437,58 @@ async fn admin_reports_read_each_slot() {
     );
     host.close_all().await;
 }
+
+/// A fan-out reads a deployment with more slot files than `max_open`. Each
+/// read opens one slot file, reads it and lets it close before it opens the
+/// next. So every slot answers, and no slot is unavailable for room.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fan_out_reads_more_slot_files_than_max_open() {
+    const SLOTS: u32 = 128;
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", SLOTS, None);
+    let max_open = host.harvest().database_fleet().max_open();
+    let slots = fleet_slot_shards(SLOTS).expect("a slot count");
+    let with_files = max_open + 4;
+    assert!(
+        slots.len() >= with_files,
+        "the test needs more slots than max_open"
+    );
+    for shard in &slots[..with_files] {
+        drop(slot_harvest(&host, *shard).await);
+    }
+    host.close_open().await;
+    let all: BTreeSet<i64> = slots
+        .iter()
+        .map(|shard| i64::from(shard.as_i32()))
+        .chain([CONTROL])
+        .collect();
+
+    let response = host.client.get("/harvest/workflows/count").send().await;
+    response.assert_ok();
+    let count: Value = response.json();
+    assert_eq!(count["status"], "complete", "{count}");
+    assert_eq!(count["total"], 0, "{count}");
+
+    let response = host.client.get("/harvest/workflows").send().await;
+    response.assert_ok();
+    let body: Value = response.json();
+    assert!(body.is_array(), "a complete list is a bare array: {body}");
+
+    let response = host
+        .client
+        .get("/harvest/admin/version-gates/usage")
+        .send()
+        .await;
+    response.assert_ok();
+    let body: Value = response.json();
+    assert_eq!(row_shards(&body["shards"]), all, "{body}");
+    assert!(
+        body["shards"]
+            .as_array()
+            .expect("the shards")
+            .iter()
+            .all(|row| row["error"].is_null()),
+        "{body}"
+    );
+    host.close_all().await;
+}

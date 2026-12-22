@@ -1324,7 +1324,7 @@ pub(super) async fn history_exports(
 ) -> Result<Response, AutumnError> {
     let pairs = decode(raw.as_deref())?;
     let query = api::parse_history_batch_export_query(&pairs)?;
-    let source = SqliteHistorySource::of(&state).await;
+    let source = SqliteHistorySource::of(&state);
     // A decode only to redact would expose plaintext for nothing.
     let decoder = if query.payload_policy == HistoryPayloadPolicy::Full {
         super::decode::decoder(&state, session).await
@@ -1334,6 +1334,7 @@ pub(super) async fn history_exports(
     let mut outcome = autumn_harvest::payload_codec::LossyDecodeOutcome::default();
     let response =
         history_bundle::export_batch(&source, &query, decoder.as_ref(), &mut outcome).await;
+    source.files.close().await;
     super::decode::audit_decoded_request(&state, &headers, BATCH_EXPORT_ROUTE, outcome).await;
     Ok(Json(response).into_response())
 }
@@ -1356,7 +1357,7 @@ pub(super) async fn history_sample(
 ) -> Result<Response, AutumnError> {
     let pairs = decode(raw.as_deref())?;
     let query = api::parse_history_sample_export_query(&pairs)?;
-    let source = SqliteHistorySource::of(&state).await;
+    let source = SqliteHistorySource::of(&state);
     // A decode only to redact would expose plaintext for nothing.
     let decoder = if query.payload_policy == HistoryPayloadPolicy::Full {
         super::decode::decoder(&state, session).await
@@ -1366,6 +1367,7 @@ pub(super) async fn history_sample(
     let mut outcome = autumn_harvest::payload_codec::LossyDecodeOutcome::default();
     let response =
         history_bundle::export_sample(&source, &query, decoder.as_ref(), &mut outcome).await;
+    source.files.close().await;
     super::decode::audit_decoded_request(&state, &headers, SAMPLE_EXPORT_ROUTE, outcome).await;
     Ok(Json(response).into_response())
 }
@@ -1373,35 +1375,32 @@ pub(super) async fn history_sample(
 /// The candidate reads and history loads of the Harvest files, by shard.
 ///
 /// A slot with no file holds no candidate. A file that this process cannot
-/// open keeps its error, so the export names its shard as unavailable.
-struct SqliteHistorySource {
-    files: std::collections::BTreeMap<i32, Result<Option<super::HarvestSqlite>, String>>,
+/// open keeps its error, so the export names its shard as unavailable. The
+/// source holds one file open at a time, so an export never holds more
+/// slot files than one.
+struct SqliteHistorySource<'a> {
+    shards: Vec<i32>,
+    files: super::fanout::OneFile<'a>,
 }
 
-impl SqliteHistorySource {
+impl<'a> SqliteHistorySource<'a> {
     /// The files of the request.
-    async fn of(state: &ApiState) -> Self {
-        let files = super::fanout::files(state, false)
-            .await
-            .into_iter()
-            .map(|file| (file.shard_id, file.file.map_err(|error| error.to_string())))
-            .collect();
-        Self { files }
+    fn of(state: &'a ApiState) -> Self {
+        Self {
+            shards: super::fanout::expected(state),
+            files: super::fanout::OneFile::new(state),
+        }
     }
 
     /// The file of `shard_id`. `None` is a slot with no file.
-    fn file(&self, shard_id: i32) -> Result<Option<&super::HarvestSqlite>, String> {
-        match self.files.get(&shard_id) {
-            Some(Ok(file)) => Ok(file.as_ref()),
-            Some(Err(error)) => Err(error.clone()),
-            None => Err(format!("shard {shard_id} holds no Harvest file here")),
-        }
+    async fn file(&self, shard_id: i32) -> Result<Option<super::HarvestSqlite>, String> {
+        self.files.get(shard_id).await
     }
 }
 
-impl HistoryBundleSource for SqliteHistorySource {
+impl HistoryBundleSource for SqliteHistorySource<'_> {
     fn shards(&self) -> Vec<i32> {
-        self.files.keys().copied().collect()
+        self.shards.clone()
     }
 
     async fn candidates(
@@ -1416,7 +1415,7 @@ impl HistoryBundleSource for SqliteHistorySource {
             updated_before: query.updated_before,
             limit: query.limit,
         };
-        let Some(handle) = self.file(shard_id)? else {
+        let Some(handle) = self.file(shard_id).await? else {
             return Ok(Vec::new());
         };
         let rows = handle
@@ -1441,7 +1440,7 @@ impl HistoryBundleSource for SqliteHistorySource {
 
     async fn load(&self, candidate: &ExportCandidate) -> CandidateHistory {
         let exec = candidate.run.execution_id;
-        let handle = match self.file(candidate.run.shard_id) {
+        let handle = match self.file(candidate.run.shard_id).await {
             Ok(Some(handle)) => handle,
             Ok(None) => return CandidateHistory::Dropped(VANISHED_REASON.to_owned()),
             Err(error) => return CandidateHistory::Failed(error),
@@ -1464,7 +1463,7 @@ impl HistoryBundleSource for SqliteHistorySource {
             order: query.order,
             max_total: autumn_harvest::replay_sample::MAX_SAMPLE_TOTAL,
         };
-        let Some(handle) = self.file(shard_id)? else {
+        let Some(handle) = self.file(shard_id).await? else {
             return Ok(Vec::new());
         };
         let rows = handle

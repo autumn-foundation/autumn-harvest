@@ -259,6 +259,19 @@ with `all_writable_shards` at build, as `try_build` does. Tests:
 `sqlite_plugin_slots`, and `schedule_fields` and `schedules` in the SQLite
 integration suite.
 
+**A crash during the move to slot mode keeps the schedule state.** The
+first boot in slot mode kept the pause and the override of a moved code
+schedule in memory only. A boot that stopped after the control file deleted
+the row, but before the slot took the state, lost both. The next boot then
+fired a paused schedule. Now the control file keeps the state in a handoff
+row, in the transaction of the delete. Each boot reads the rows before any
+slot opens. Each slot applies the state and records the take in one
+transaction, so a restart does not restore an old pause over a later
+change. Tests:
+`a_boot_that_stops_before_the_slot_takes_a_schedule_keeps_its_pause` and
+`a_resume_on_a_slot_after_the_move_outlives_a_restart` in
+`sqlite_plugin_slots`, and the `schedule_handoff` suite of the SQLite crate.
+
 **The SQLite list and describe show the replay-divergence block.** The
 SQLite list refused `nd_blocked=true` with a `400`, and the describe had no
 block fields. The list now keeps only the `RUNNING` runs that a divergence
@@ -358,3 +371,12 @@ busy handler for that step. So an open failed with "database is locked"
 while another connection wrote to the file. Now `wal_mode::enter` tries
 the switch again until the busy timeout expires. Tests: the
 `store_open_wal` suite of the SQLite crate.
+
+**A SQLite fan-out holds one slot file at a time.** A fan-out read and an
+admin write in slot mode opened every slot file first and held each lease
+to the end. A background open never goes past `max_open`. So a deployment
+with more slot files than `max_open` answered `partial`, and the later
+slots reported no room. Now a fan-out opens one file, reads it, and closes
+a file that it opened before it opens the next. A history export keeps one
+file open at a time. Test: `a_fan_out_reads_more_slot_files_than_max_open`
+in the `sqlite_plugin_slots` suite.

@@ -612,7 +612,8 @@ async fn run_replay_canary(
     });
     let workflow_name = options.workflow_name;
     let mut rows = Vec::new();
-    for file in super::fanout::files(state, false).await {
+    let mut files = super::fanout::files(state, false);
+    while let Some(file) = files.next().await {
         let Some(file) = file.file? else {
             continue;
         };

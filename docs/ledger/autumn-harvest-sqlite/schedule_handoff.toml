@@ -1,0 +1,22 @@
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/schedule_handoff.rs`. See `docs/ledger/README.md`.
+
+["hand_off"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_backfill_log", "harvest_schedule_handoffs", "harvest_schedule_overrides", "harvest_schedules"]
+measured = "unmeasured"
+
+["list"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_schedule_handoffs"]
+measured = "unmeasured"
+
+["take"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_schedule_handoff_takes", "harvest_schedule_overrides", "harvest_schedules"]
+measured = "unmeasured"

@@ -2536,3 +2536,132 @@ async fn an_erasure_reaches_a_trigger_target_in_another_slot_file() {
     );
     host.close_all().await;
 }
+
+/// The path under `dir` of the Harvest file of `slot`, for a deployment of
+/// `shard_count` slots on the control file `{name}.harvest.db`. A boot on a
+/// scratch directory shows the layout, so no boot on `dir` is needed.
+async fn slot_file_under(dir: &Path, name: &str, shard_count: u32, slot: ShardId) -> PathBuf {
+    let scratch = tempfile::tempdir().unwrap();
+    let host = boot(scratch.path(), name, shard_count, None);
+    let file = host.slot_file(slot);
+    stop(host).await;
+    dir.join(
+        file.strip_prefix(scratch.path())
+            .expect("under the scratch directory"),
+    )
+}
+
+/// The plugin of a single-file app on `control`, with a `napper` schedule
+/// every second.
+fn napper_app(control: &Path) -> HarvestPlugin {
+    HarvestPlugin::new()
+        .workflows(workflows![napper])
+        .workflow_schedule(every_second("napper").with_input(json!(0)))
+        .sqlite_path(control)
+        .api("/harvest")
+}
+
+/// A boot that stops after the control file gave up a code schedule, and
+/// before its slot took it, loses no operator state. The control file keeps
+/// the state, so the next boot gives the slot the pause, its reason and the
+/// override. The schedule never fires in between.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boot_that_stops_before_the_slot_takes_a_schedule_keeps_its_pause() {
+    const N: u32 = 4;
+    let dir = tempfile::tempdir().unwrap();
+    let control = dir.path().join("a.harvest.db");
+    let id = autumn_harvest_sqlite::schedule_id("napper");
+
+    let host = boot_plugin(dir.path(), "a", napper_app(&control));
+    host.client
+        .patch(&format!("/harvest/admin/schedules/{id}"))
+        .json(&json!({ "input": 1, "reason": "shorter naps" }))
+        .send()
+        .await
+        .assert_ok();
+    host.client
+        .post(&format!("/harvest/admin/schedules/{id}/pause"))
+        .json(&json!({ "reason": "incident 7" }))
+        .send()
+        .await
+        .assert_ok();
+    stop(host).await;
+
+    // A directory in place of the first slot file fails its open. So the
+    // boot stops after the control file commits the move.
+    let first = fleet_slot_shards(N).unwrap()[0];
+    let file = slot_file_under(dir.path(), "a", N, first).await;
+    std::fs::create_dir_all(&file).unwrap();
+    let refused = boot_refusal(dir.path(), napper_app(&control).sqlite_slots(N), false);
+    assert!(refused.is_some(), "the boot opens the blocked slot file");
+    assert_eq!(
+        schedule_names(&control),
+        Vec::<String>::new(),
+        "the control file gave up the row"
+    );
+    std::fs::remove_dir(&file).unwrap();
+
+    let host = boot_plugin(dir.path(), "a", napper_app(&control).sqlite_slots(N));
+    // A fresh row fires within a second, so three seconds show a leak.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let row = schedules_in(&file)
+        .into_iter()
+        .find(|row| row.workflow_name == "napper")
+        .expect("the slot registers the schedule");
+    assert!(row.paused, "the slot lost the pause");
+    assert_eq!(row.pause_reason.as_deref(), Some("incident 7"));
+    let over = SqliteReader::open(&file)
+        .unwrap()
+        .schedule_override("napper")
+        .unwrap()
+        .expect("the override moved");
+    assert_eq!(over.reason.as_deref(), Some("shorter naps"));
+    assert!(
+        workflow_ids_in(&file, "napper").is_empty(),
+        "the slot fired a paused schedule"
+    );
+    host.close_all().await;
+}
+
+/// The slot takes the moved state once. An operator resume on the slot
+/// after the move outlives a restart, so the restart does not restore the
+/// old pause.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resume_on_a_slot_after_the_move_outlives_a_restart() {
+    const N: u32 = 4;
+    let dir = tempfile::tempdir().unwrap();
+    let control = dir.path().join("a.harvest.db");
+    let id = autumn_harvest_sqlite::schedule_id("napper");
+
+    let host = boot_plugin(dir.path(), "a", napper_app(&control));
+    host.client
+        .post(&format!("/harvest/admin/schedules/{id}/pause"))
+        .json(&json!({ "reason": "incident 7" }))
+        .send()
+        .await
+        .assert_ok();
+    stop(host).await;
+
+    let host = boot_plugin(dir.path(), "a", napper_app(&control).sqlite_slots(N));
+    let file = host.slot_file(fleet_slot_shards(N).unwrap()[0]);
+    let row = schedules_in(&file)
+        .into_iter()
+        .find(|row| row.workflow_name == "napper")
+        .expect("the row moved");
+    assert!(row.paused, "the pause moved");
+    host.client
+        .post(&format!("/harvest/admin/schedules/{id}/resume"))
+        .send()
+        .await
+        .assert_ok();
+    stop(host).await;
+
+    let host = boot_plugin(dir.path(), "a", napper_app(&control).sqlite_slots(N));
+    let row = schedules_in(&file)
+        .into_iter()
+        .find(|row| row.workflow_name == "napper")
+        .expect("the row");
+    assert!(!row.paused, "a restart restored the old pause");
+    assert_eq!(row.pause_reason, None);
+    host.close_all().await;
+}

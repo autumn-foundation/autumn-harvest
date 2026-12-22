@@ -48,7 +48,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::api::{ApiState, by_id_response, map_error, parse_exec, resolve_key};
-use super::fanout::ShardFile;
+use super::fanout::{FanOut, ShardFile};
 use super::ops::{Audit, audit, audit_row};
 use super::{HarvestSqlite, HarvestSqliteError};
 use crate::api::{
@@ -404,14 +404,14 @@ async fn checked_name(
 /// A shard that no file serves is the Postgres `400`, audited.
 // The refusal is a full response, as in the Postgres sibling helpers.
 #[allow(clippy::result_large_err)]
-async fn queue_targets(
-    state: &ApiState,
+async fn queue_targets<'a>(
+    state: &'a ApiState,
     headers: &HeaderMap,
     hold: &HoldRoute,
     raw: &str,
     shard_id: Option<i32>,
-) -> Result<Vec<ShardFile>, Response> {
-    match super::fanout::write_targets(state, shard_id).await {
+) -> Result<FanOut<'a>, Response> {
+    match super::fanout::write_targets(state, shard_id) {
         Ok(targets) => Ok(targets),
         Err(error) => {
             let summary = format!("{error:?}");
@@ -453,7 +453,7 @@ impl<T> Applied<T> {
 
 /// Run `write` on each target file. A failed file does not stop the
 /// others, as a failed Postgres shard does not.
-async fn apply_each<T, F, Fut>(targets: Vec<ShardFile>, mut write: F) -> Applied<T>
+async fn apply_each<T, F, Fut>(mut targets: FanOut<'_>, mut write: F) -> Applied<T>
 where
     F: FnMut(HarvestSqlite) -> Fut,
     Fut: std::future::Future<Output = Result<T, HarvestSqliteError>>,
@@ -462,9 +462,10 @@ where
         per_shard: Vec::new(),
         failures: Vec::new(),
         first_error: None,
-        targets: targets.len(),
+        targets: 0,
     };
-    for ShardFile { shard_id, file } in targets {
+    while let Some(ShardFile { shard_id, file }) = targets.next().await {
+        applied.targets += 1;
         let outcome = match file {
             Ok(Some(handle)) => write(handle).await,
             Ok(None) => continue,
@@ -772,7 +773,7 @@ async fn pause_activity(
     let (actor, _, _) = crate::api::audit_context(&headers, &state.flags);
     let (paused_by, on_behalf_of) =
         crate::api::resolve_pause_operator_label(request.actor.as_deref(), &actor);
-    let targets = super::fanout::files(&state, true).await;
+    let targets = super::fanout::files(&state, true);
     let (name, why, who) = (&canonical, &reason, &paused_by);
     let applied = apply_each(targets, |handle| async move {
         handle.pause_activity(name, why, who).await
@@ -856,7 +857,7 @@ async fn resume_activity(
         Ok(canonical) => canonical,
         Err(response) => return response,
     };
-    let targets = super::fanout::files(&state, true).await;
+    let targets = super::fanout::files(&state, true);
     let name = &canonical;
     let applied = apply_each(targets, |handle| async move {
         handle.resume_activity(name).await
