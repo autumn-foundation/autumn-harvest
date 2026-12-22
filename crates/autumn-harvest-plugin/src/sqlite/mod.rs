@@ -73,6 +73,7 @@ mod run_tenants;
 mod schedule_backfill;
 mod schedule_forecast;
 mod schedule_history;
+mod slot_schedules;
 mod slots;
 mod stream_hub;
 mod streams;
@@ -452,6 +453,10 @@ fn refuse_build(
     }
     // `try_build` refuses a trigger with an unknown workflow.
     if let Err(error) = builder.validate_completion_triggers() {
+        panic!("{error}");
+    }
+    // `try_build` refuses a plain workflow schedule on every writable shard.
+    if let Err(error) = builder.validate_all_writable_shards() {
         panic!("{error}");
     }
     // `try_build` refuses a default callback target that the allowlist
@@ -1229,9 +1234,9 @@ async fn start(
         completion_callbacks: parts.completion_callbacks,
     });
     let catalog = Arc::new(handle::Catalog::of(&registry));
-    let occupancy = files.occupancy();
+    let spread = ControlSpread::of(&files);
     let (runtime, stores) =
-        open_control(path.clone(), Arc::clone(&registry), audit, occupancy).await?;
+        open_control(path.clone(), Arc::clone(&registry), audit, spread).await?;
     let retention = Arc::new(Retention::new(&registry.retention).with_archiver(&registry));
     let driver = Driver::start(runtime, tick, Arc::clone(&retention));
     let reader = match open_reader(&path, &registry) {
@@ -1300,6 +1305,15 @@ impl Files {
         match self {
             Self::Single => None,
             Self::Tenant(fleet) | Self::Slots(fleet, _) => Some(fleet),
+        }
+    }
+
+    /// The code schedules that leave the control file in slot mode, else
+    /// `None`. See [`slot_schedules`].
+    fn carried(&self) -> Option<Arc<slot_schedules::CarriedSchedules>> {
+        match self {
+            Self::Slots(_, fleet::Placement::Slot { carried, .. }) => Some(Arc::clone(carried)),
+            _ => None,
         }
     }
 
@@ -1425,6 +1439,10 @@ async fn start_slots(
     }
     let harvest = HarvestFleet::new(fleet, registry, tick, None, wakes.clone(), placement);
     harvest.install().await;
+    harvest
+        .open_schedule_slots()
+        .await
+        .map_err(|error| AutumnError::service_unavailable_msg(error.to_string()))?;
     state.insert_extension(harvest.clone());
     tracing::info!("harvest runs one SQLite file per slot of the harvest fleet");
     let wake_sweep = wakes.map(|wakes| {
@@ -1540,6 +1558,25 @@ fn tenant_fleet(
     Ok(None)
 }
 
+/// What the control file takes from the slot files of slot mode.
+struct ControlSpread {
+    /// The probe over the slot files. A cross-type continue-as-new on the
+    /// control file reads it.
+    occupancy: Option<Arc<dyn autumn_harvest_sqlite::FleetOccupancy>>,
+    /// The code schedules that leave the control file. With `None`, the
+    /// control file registers them.
+    carried: Option<Arc<slot_schedules::CarriedSchedules>>,
+}
+
+impl ControlSpread {
+    fn of(files: &Files) -> Self {
+        Self {
+            occupancy: files.occupancy(),
+            carried: files.carried(),
+        }
+    }
+}
+
 /// The stores that the control file opens beside its runtime.
 struct ControlStores {
     /// The token and audit store.
@@ -1550,7 +1587,7 @@ struct ControlStores {
 
 /// Open the control file on a blocking thread: the runtime with its code
 /// schedules, then the token and audit store and the sampling policy
-/// store.
+/// store. In slot mode the code schedules leave the control file instead.
 ///
 /// Tokens and audit rows live in the Harvest file (issue #2469). So does
 /// the sampling policy of each agent kind. The stores open before the
@@ -1559,13 +1596,18 @@ async fn open_control(
     path: PathBuf,
     registry: Arc<Registry>,
     audit: AuditStore,
-    occupancy: Option<Arc<dyn autumn_harvest_sqlite::FleetOccupancy>>,
+    spread: ControlSpread,
 ) -> autumn_web::AutumnResult<(autumn_harvest_sqlite::SqliteRuntime, ControlStores)> {
     tokio::task::spawn_blocking(move || {
         let mut runtime = Driver::open(&path, &registry)?;
         // No router goes in: the control file mints its own ids.
-        runtime.set_fleet_occupancy(occupancy);
-        Driver::upsert_code_schedules(&mut runtime, &registry)?;
+        runtime.set_fleet_occupancy(spread.occupancy);
+        match &spread.carried {
+            Some(carried) => {
+                slot_schedules::sync_control_schedules(&mut runtime, &registry, carried)?;
+            }
+            None => Driver::upsert_code_schedules(&mut runtime, &registry)?,
+        }
         // The export gates go first: the retention purges on open.
         let auth_store = autumn_harvest_sqlite::SqliteAuthStore::open(&path)
             .map(|store| {

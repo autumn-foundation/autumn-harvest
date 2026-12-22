@@ -43,9 +43,8 @@ impl SqliteRuntime {
     /// - [`SqliteError::PayloadTooLarge`]: the input is over the workflow-input
     ///   cap.
     /// - [`SqliteError::InvalidSchedule`]: the spec does not validate.
-    /// - [`SqliteError::Unsupported`]: `queue_name` is not `default`, or
-    ///   `all_writable_shards` is set. The message starts with
-    ///   `WorkflowSchedule.<field>`.
+    /// - [`SqliteError::Unsupported`]: `queue_name` is not `default`. The
+    ///   message starts with `WorkflowSchedule.queue_name`.
     /// - [`SqliteError::Sqlite`]: the write fails.
     pub fn upsert_schedule(&mut self, schedule: &WorkflowSchedule) -> SqliteResult<()> {
         self.check_start(&schedule.workflow_name, &schedule.input)?;

@@ -394,7 +394,7 @@ async fn patch_inner(
         .map_err(refused)?
         .iter()
         .find(|row| row.workflow_name == dag_name)
-        .map(harvest_row)
+        .map(|row| harvest_row(row, handle.schedule_id(&row.workflow_name)))
         .ok_or_else(|| {
             let error = AutumnError::not_found_msg(format!("dag '{dag_name}'"));
             refusal("dag not found", error)

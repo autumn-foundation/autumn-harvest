@@ -45,10 +45,6 @@ use super::api::{ApiState, map_error};
 use super::{HarvestSqlite, HarvestSqliteError};
 use crate::api::HarvestApiState;
 
-/// The id of the schedule of `workflow_name`. The runtime seeds the jitter
-/// of each fire with it, so the routes and the fires agree.
-pub use autumn_harvest_sqlite::schedule_id;
-
 /// The schedule and retention routes. The #1802 gate of the caller covers
 /// the writes. Trigger and retention need harvest admin, as on Postgres.
 pub fn routes(flags: &HarvestApiState) -> Router<ApiState> {
@@ -158,8 +154,9 @@ impl LastBackfill {
 }
 
 impl Entry {
-    /// The entry of `row`, with the newest of the backfill rows `logs`.
-    fn of(row: &ScheduleSummary, logs: &[BackfillLog]) -> Self {
+    /// The entry of `row` with the id `id`, and with the newest of the
+    /// backfill rows `logs`.
+    fn of(row: &ScheduleSummary, logs: &[BackfillLog], id: uuid::Uuid) -> Self {
         let (schedule_expr, timezone) = expr_of(&row.schedule);
         // A DAG schedule reports its kind and the DAG name, as on Postgres.
         // The id keeps the workflow name, so it is the same in each read.
@@ -168,7 +165,7 @@ impl Entry {
             |dag| ("dag", dag.clone()),
         );
         Self {
-            id: schedule_id(&row.workflow_name),
+            id,
             kind,
             name,
             schedule_expr,
@@ -437,7 +434,7 @@ async fn load_one(handle: &HarvestSqlite, raw: &str) -> Result<ScheduleSummary, 
     load_all(handle)
         .await?
         .into_iter()
-        .find(|row| schedule_id(&row.workflow_name) == id)
+        .find(|row| handle.schedule_id(&row.workflow_name) == id)
         .ok_or_else(|| AutumnError::not_found_msg(format!("schedule {id}")))
 }
 
@@ -457,7 +454,8 @@ async fn entry_of(handle: &HarvestSqlite, workflow_name: &str) -> Result<Json<Va
         .find(|row| row.workflow_name == workflow_name)
         .ok_or_else(|| AutumnError::not_found_msg(format!("schedule {workflow_name}")))?;
     let logs = load_backfills(handle).await?;
-    Ok(Json(json!(Entry::of(&row, &logs))))
+    let id = handle.schedule_id(&row.workflow_name);
+    Ok(Json(json!(Entry::of(&row, &logs, id))))
 }
 
 /// The parts of one audit row.
@@ -599,7 +597,10 @@ async fn list(State(state): State<ApiState>) -> Result<Json<Value>, AutumnError>
     let handle = state.handle()?;
     let rows = load_all(&handle).await?;
     let logs = load_backfills(&handle).await?;
-    let entries: Vec<_> = rows.iter().map(|row| Entry::of(row, &logs)).collect();
+    let entries: Vec<_> = rows
+        .iter()
+        .map(|row| Entry::of(row, &logs, handle.schedule_id(&row.workflow_name)))
+        .collect();
     Ok(Json(json!(entries)))
 }
 
@@ -610,7 +611,8 @@ async fn get_one(
     let handle = state.handle()?;
     let row = load_one(&handle, &id).await?;
     let logs = load_backfills(&handle).await?;
-    Ok(Json(json!(Entry::of(&row, &logs))))
+    let id = handle.schedule_id(&row.workflow_name);
+    Ok(Json(json!(Entry::of(&row, &logs, id))))
 }
 
 /// The route template of the schedule create route.
@@ -792,38 +794,41 @@ async fn patch_inner(
     crate::api::check_override_fields(
         &request,
         is_code.then_some(&stored.config),
-        schedule_id(&name),
+        handle.schedule_id(&name),
     )
     .map_err(AutumnError::bad_request_msg)?;
     // Each field that derives from the stored row resolves inside the driver
     // job. Two overlapping requests then apply one after the other.
     let job_name = name.clone();
+    let id = handle.schedule_id(&name);
     if is_code {
         let actor = state.flags.extract_actor(headers);
         handle
-            .run(move |runtime| override_code(runtime, &job_name, &request, &actor))
+            .run(move |runtime| override_code(runtime, &job_name, id, &request, &actor))
             .await
             .map_err(schedule_error)??;
     } else {
         handle
-            .run(move |runtime| edit_in_place(runtime, &job_name, &request))
+            .run(move |runtime| edit_in_place(runtime, &job_name, id, &request))
             .await
             .map_err(schedule_error)??;
     }
     entry_of(&handle, &name).await
 }
 
-/// The stored row of `name`, read on the driver task.
+/// The stored row of `name`, read on the driver task. `id` names the
+/// schedule in a `404`.
 fn stored_row(
     runtime: &autumn_harvest_sqlite::SqliteRuntime,
     name: &str,
+    id: uuid::Uuid,
 ) -> Result<ScheduleSummary, AutumnError> {
     runtime
         .list_schedules()
         .map_err(|error| schedule_error(error.into()))?
         .into_iter()
         .find(|row| row.workflow_name == name)
-        .ok_or_else(|| AutumnError::not_found_msg(format!("schedule {}", schedule_id(name))))
+        .ok_or_else(|| AutumnError::not_found_msg(format!("schedule {id}")))
 }
 
 /// Edit an API schedule in place, on the driver task.
@@ -834,9 +839,10 @@ fn stored_row(
 fn edit_in_place(
     runtime: &mut autumn_harvest_sqlite::SqliteRuntime,
     name: &str,
+    id: uuid::Uuid,
     request: &PatchBody,
 ) -> Result<(), AutumnError> {
-    let stored = stored_row(runtime, name)?;
+    let stored = stored_row(runtime, name, id)?;
     let patch = patch_of(request, &stored)?;
     check_calendar(
         runtime,
@@ -859,6 +865,7 @@ fn edit_in_place(
 fn override_code(
     runtime: &mut autumn_harvest_sqlite::SqliteRuntime,
     name: &str,
+    id: uuid::Uuid,
     request: &PatchBody,
     actor: &str,
 ) -> Result<(), AutumnError> {
@@ -866,7 +873,7 @@ fn override_code(
     if request.clear_override {
         runtime.clear_schedule_override(name).map_err(to_http)?;
     }
-    let stored = stored_row(runtime, name)?;
+    let stored = stored_row(runtime, name, id)?;
     let patch = patch_of(request, &stored)?;
     if autumn_harvest::schedule_patch::workflow_fields_are_empty(&patch) {
         return Ok(());
@@ -1016,7 +1023,7 @@ async fn trigger_inner(
         .await
         .map_err(schedule_error)?
         .map_err(|error| schedule_error(error.into()))?;
-    let id = schedule_id(&stored.workflow_name);
+    let id = handle.schedule_id(&stored.workflow_name);
     match outcome {
         ScheduleTrigger::Fired {
             exec_id,
@@ -1107,6 +1114,8 @@ async fn run_now(
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
+
+    use autumn_harvest_sqlite::schedule_id;
 
     use super::*;
 

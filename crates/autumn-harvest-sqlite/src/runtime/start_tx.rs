@@ -203,7 +203,8 @@ pub(super) fn start_slot(
     input: &Value,
     fresh: FreshRun<'_>,
 ) -> SqliteResult<SlotStart> {
-    let workflow_id = schedule::slot_workflow_id(workflow_name, slot);
+    let key = schedule::schedule_key(workflow_name, fresh.mint.schedule_slot());
+    let workflow_id = schedule::slot_workflow_id(&key, slot);
     match start_in_tx(
         conn,
         workflow_name,

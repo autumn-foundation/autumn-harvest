@@ -86,7 +86,8 @@ impl Launcher<'_> {
     /// Start the slot `slot` of `due`, through the start throttle.
     fn start(&self, tx: &Connection, due: &Due, slot: i64) -> SqliteResult<Started> {
         let name = &due.workflow_name;
-        let slot_id = schedule::slot_workflow_id(name, slot);
+        let key = schedule::schedule_key(name, self.effects.mint.schedule_slot());
+        let slot_id = schedule::slot_workflow_id(&key, slot);
         let gate = admission::gate_slot(
             tx,
             self.admission,

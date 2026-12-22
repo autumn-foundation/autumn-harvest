@@ -21,9 +21,9 @@ use super::validate_dags::{
     validate_dag_workflow_name_collisions, validate_dags_do_not_use_local_activities,
 };
 use super::validate_workflows::{
-    validate_retention_overrides, validate_workflow_concurrency_limits,
-    validate_workflow_duration_fields, validate_workflow_schedules,
-    validate_workflow_throttle_policies,
+    validate_all_writable_shards, validate_retention_overrides,
+    validate_workflow_concurrency_limits, validate_workflow_duration_fields,
+    validate_workflow_schedules, validate_workflow_throttle_policies,
 };
 use super::{BuiltHarvest, HarvestBuilder};
 
@@ -104,6 +104,22 @@ impl HarvestBuilder {
     /// the first field past the ceiling.
     pub fn validate_workflow_durations(&self) -> Result<(), HarvestBuilderError> {
         validate_workflow_duration_fields(&self.workflows)
+    }
+
+    /// Refuse a plain workflow schedule with `all_writable_shards`, as
+    /// [`Self::try_build`] does.
+    ///
+    /// A backend that never calls `try_build` calls this instead. So the
+    /// same schedule fails its start on each backend.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HarvestBuilderError::AllWritableShardsUnsupported`] for the
+    /// first such schedule.
+    pub fn validate_all_writable_shards(&self) -> Result<(), HarvestBuilderError> {
+        self.workflow_schedules
+            .iter()
+            .try_for_each(validate_all_writable_shards)
     }
 
     /// Check that each completion trigger names registered workflows, as

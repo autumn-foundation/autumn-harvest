@@ -1520,11 +1520,14 @@ loop {
   returned after the pass, as a run's error is.
 - `execution_timeout` and `chain_execution_timeout` are accepted and
   inert, as on Postgres. A run takes the deadlines of its type.
-- Two fields are rejected with
-  `SqliteError::Unsupported("WorkflowSchedule.<field> — ...")`:
-  `all_writable_shards` and a `queue_name` other than `default`. Issue
-  #2949 ports `all_writable_shards`, and issue #2948 ports `queue_name`. A
-  `dag_name` fires a registered DAG ([§9b](#9b-dags)).
+- A `queue_name` other than `default` is rejected with
+  `SqliteError::Unsupported("WorkflowSchedule.queue_name — ...")`. Issue
+  #2948 ports it. A `dag_name` fires a registered DAG
+  ([§9b](#9b-dags)).
+- `all_writable_shards` is accepted. One file is one writable shard, so it
+  holds one row and fires once each slot. In slot mode the plugin puts a
+  row on each slot file. See
+  [Schedules in slot mode](sqlite-plugin.md#schedules-in-slot-mode).
 
 **Retention.** `purge_terminal(older_than)` removes each terminal run closed
 more than `older_than` ago, with its events, tasks, timers, signals,
@@ -3009,8 +3012,7 @@ backends, and each gap below has an issue under epic #2019. Most gaps are
 rejected by name until their issue ships. So a partial, silently-wrong
 implementation does not ship. The silent gaps follow the list.
 
-- A schedule `queue_name`: #2948. A schedule `all_writable_shards`:
-  #2949.
+- A schedule `queue_name`: #2948.
 - The offload of an over-threshold payload to the payload store, the codec
   column encoding, and the activation and retirement of a codec key with
   the key state table: #2945.

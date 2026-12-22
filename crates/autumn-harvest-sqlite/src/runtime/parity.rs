@@ -24,7 +24,6 @@ use crate::schedule::{OVERRIDE_REFUSALS, SCHEDULE_REFUSALS};
 /// it. Remove an entry when its gap closes. Never add one.
 const RUNTIME_GAPS: &[(&str, u32)] = &[
     ("ActivityInfo.default_queue", 2948),
-    ("WorkflowSchedule.all_writable_shards", 2949),
     ("WorkflowSchedule.queue_name", 2948),
     ("WorkflowSchedulePatch.queue_name", 2948),
 ];

@@ -117,6 +117,10 @@ struct Inner {
     catalog: Arc<Catalog>,
     /// The fleet tenant of this Harvest. `None` for the control Harvest.
     tenant: Option<FleetDbKey>,
+    /// The slot that the schedule ids of this file name. `None` on the
+    /// default slot, on a tenant file and on the control file. See
+    /// [`autumn_harvest_sqlite::schedule_key`].
+    schedule_slot: Option<autumn_harvest::types::ShardId>,
     /// The retention of this file, which its driver runs (issue #2471).
     retention: Arc<Retention>,
     /// The write fence of a tenant file. `None` for the control Harvest.
@@ -164,6 +168,7 @@ impl HarvestSqlite {
                 infos,
                 catalog,
                 tenant: None,
+                schedule_slot: None,
                 retention,
                 fence: None,
                 hub,
@@ -176,6 +181,18 @@ impl HarvestSqlite {
     pub(crate) fn for_tenant(mut self, key: FleetDbKey) -> Self {
         if let Some(inner) = Arc::get_mut(&mut self.inner) {
             inner.tenant = Some(key);
+        }
+        self
+    }
+
+    /// Mark a new handle as a slot file off the default slot. Its schedule
+    /// ids then name `slot`.
+    pub(crate) fn with_schedule_slot(
+        mut self,
+        slot: Option<autumn_harvest::types::ShardId>,
+    ) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.schedule_slot = slot;
         }
         self
     }
@@ -252,6 +269,21 @@ impl HarvestSqlite {
     #[must_use]
     pub fn tenant(&self) -> Option<&FleetDbKey> {
         self.inner.tenant.as_ref()
+    }
+
+    /// The slot that the schedule ids of this file name, if any.
+    pub(crate) fn schedule_slot(&self) -> Option<autumn_harvest::types::ShardId> {
+        self.inner.schedule_slot
+    }
+
+    /// The id of the schedule of `workflow_name` in this file.
+    ///
+    /// Each slot file of an `all_writable_shards` schedule holds its own
+    /// row. Off the default slot, its id names the slot, so a by-id route
+    /// reaches one row.
+    #[must_use]
+    pub fn schedule_id(&self, workflow_name: &str) -> uuid::Uuid {
+        autumn_harvest_sqlite::schedule_id_on(workflow_name, self.inner.schedule_slot)
     }
 
     /// The Harvest database file.
