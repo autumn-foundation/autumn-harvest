@@ -60,8 +60,17 @@
 //! - Each `harvest_completion_trigger_outbox` row of the execution. A full
 //!   quota at a trigger target keeps such a waiting start, with a copy of the
 //!   source output. The row is deleted, not tombstoned, so the target never
-//!   starts. Its fires row records `source_erased`. A target that started
-//!   before the erasure keeps its input.
+//!   starts. Its fires row records `source_erased`. The next bullet covers
+//!   a target that started before the erasure.
+//! - Each completion-trigger target that the execution started. A fires row
+//!   with a NULL outcome names the target type and shard, and the target
+//!   key is `completion-trigger-{trigger}-{source}`. Each run of that key in
+//!   the tenant of the source takes the gates and the cascade of a child.
+//!   A target that fired a trigger of its own is a source too, so the
+//!   cascade follows a chain. The `visited` set stops a cycle. A target on
+//!   another shard is erased there through the sharded pool. The erasure
+//!   locks the node row, its outbox rows, each child row and then each
+//!   target row. That order cannot close a lock cycle.
 //! - The write ledger digest key of the execution (issue #3075). It is
 //!   destroyed, not tombstoned, and a marker row with no key material stays.
 //!   Each `harvest_write_ledger` row stays as it is, so the keyed chain still
@@ -71,7 +80,11 @@
 //!
 //! Non-terminal child executions are skipped and reported in
 //! [`EraseOutcome::skipped_children`]; they must be erased separately once
-//! they reach a terminal state.
+//! they reach a terminal state. A trigger target that is not terminal, or
+//! held, is reported in [`EraseOutcome::skipped_trigger_targets`] in the
+//! same way. A trigger target whose erasure fails rolls back to its own
+//! savepoint. Its failure joins [`EraseOutcome::failures`], and the source
+//! erasure still succeeds.
 
 use serde_json::{Value, json};
 
@@ -439,8 +452,8 @@ pub struct EraseOutcome {
     /// erasure deleted from `harvest_completion_trigger_outbox`. A full quota
     /// at the target keeps such a start, with a copy of the source output.
     /// The target of a deleted start never starts, and its fires row records
-    /// `source_erased`. A target that started before the erasure keeps its
-    /// input.
+    /// `source_erased`. A target that started before the erasure is in
+    /// [`Self::trigger_targets`] or [`Self::skipped_trigger_targets`].
     #[serde(default)]
     pub trigger_outbox_rows_deleted: usize,
     /// Outcomes for terminal child executions that were recursively erased.
@@ -561,33 +574,206 @@ pub enum TargetTenant {
     Unknown,
 }
 
+impl TargetTenant {
+    /// The tenant scope of the cascade over `runs`, or `None` when no run
+    /// can be kept.
+    ///
+    /// A known tenant is the scope. An unknown tenant takes the tenant of
+    /// the run that names `source` as its start. With no such run, no run of
+    /// the key is in scope.
+    #[must_use]
+    pub fn scope<'a>(
+        &'a self,
+        source: crate::types::ExecutionId,
+        runs: &'a [KeyRun],
+    ) -> Option<Option<&'a str>> {
+        match self {
+            Self::Known(tenant) => Some(tenant.as_deref()),
+            Self::Unknown => runs
+                .iter()
+                .find(|run| run.is_linked_to(source))
+                .map(|run| run.tenant.as_deref()),
+        }
+    }
+}
+
+impl KeyRun {
+    /// `true` when a completion trigger started this run from `source`.
+    #[must_use]
+    pub fn is_linked_to(&self, source: crate::types::ExecutionId) -> bool {
+        self.start_source.as_deref() == Some(crate::types::StartSource::CompletionTrigger.as_str())
+            && self.start_source_ref.as_deref() == Some(source.to_string().as_str())
+    }
+}
+
 /// The ids of the runs of a target key that the cascade erases.
 ///
-/// This stub returns no id. The cascade is not built yet.
+/// This is the tenant rule of the cascade. A run is kept only when its
+/// tenant is the scope of [`TargetTenant::scope`]. A run of another tenant
+/// is never returned, so the answer never names it.
+///
+/// A summary keeps no tenant, so each summary id of the key is kept. The
+/// key holds the source id and the trigger id, and another tenant never
+/// sees that source id. The order is the order of `runs`, then the order
+/// of `summaries`. A summary id that is also a run id is kept once.
 #[must_use]
 pub fn trigger_target_candidates(
-    _source: crate::types::ExecutionId,
-    _tenant: &TargetTenant,
-    _runs: &[KeyRun],
-    _summaries: &[uuid::Uuid],
+    source: crate::types::ExecutionId,
+    tenant: &TargetTenant,
+    runs: &[KeyRun],
+    summaries: &[uuid::Uuid],
 ) -> Vec<uuid::Uuid> {
-    Vec::new()
+    let scope = tenant.scope(source, runs);
+    let mut ids: Vec<uuid::Uuid> = runs
+        .iter()
+        .filter(|run| scope.is_some() && Some(run.tenant.as_deref()) == scope)
+        .map(|run| run.execution_id)
+        .collect();
+    for id in summaries {
+        if !ids.contains(id) {
+            ids.push(*id);
+        }
+    }
+    ids
 }
 
 /// The shard of a fire target when it is not the shard `own`.
 ///
-/// This stub returns `None`. The cascade is not built yet.
+/// A store with no shard identity starts each target in itself, so it
+/// gives `None` for `own`. A fires row with no recorded shard gives `None`
+/// too. The local pass of the cascade covers both cases.
 #[must_use]
-pub const fn target_shard_elsewhere(_own: Option<i32>, _fire: &StartedFire) -> Option<i32> {
-    None
+pub const fn target_shard_elsewhere(own: Option<i32>, fire: &StartedFire) -> Option<i32> {
+    match (own, fire.target_shard) {
+        (Some(own), Some(target)) if target != own => Some(target),
+        _ => None,
+    }
+}
+
+/// The failure of a trigger target that the erasure could not reach.
+///
+/// The failure names the source run, because the target id is not known
+/// where the target is out of reach. Both backends use this text.
+#[must_use]
+pub fn unreached_target_failure(
+    source: &impl std::fmt::Display,
+    fire: &StartedFire,
+    workflow_id: &str,
+    shard: i32,
+    why: &str,
+) -> EraseFailure {
+    EraseFailure {
+        execution_id: source.to_string(),
+        reason: format!(
+            "trigger {} started {} '{workflow_id}' on shard {shard}: {why}. Its payloads \
+             were not erased. Retry the erasure where that shard is reachable",
+            fire.trigger_id, fire.target_workflow_name
+        ),
+    }
+}
+
+impl SkippedTriggerTarget {
+    /// The skip of a trigger target, from the child skip of its gate.
+    #[must_use]
+    pub fn from_child(trigger_id: uuid::Uuid, skip: SkippedChild) -> Self {
+        Self {
+            trigger_id: trigger_id.to_string(),
+            execution_id: skip.execution_id,
+            state: skip.state,
+            reason: skip.reason,
+        }
+    }
+}
+
+/// What the erasure of one target run gave.
+#[derive(Debug)]
+pub enum TargetResolution {
+    /// The cascade erased the run. The outcome is boxed, because it is
+    /// much larger than a skip.
+    Erased(Box<EraseOutcome>),
+    /// The gate skipped the run: it is not terminal, or it is held.
+    Skipped(SkippedChild),
+    /// The run and its summary are gone. Nothing is left to erase.
+    Gone,
+}
+
+/// The trigger target part of the outcome of one node.
+#[derive(Debug, Default)]
+pub struct TriggerTargetCascade {
+    /// The targets that the cascade erased.
+    pub erased: Vec<ErasedTriggerTarget>,
+    /// The targets that the cascade skipped.
+    pub skipped: Vec<SkippedTriggerTarget>,
+    /// The targets that the cascade could not erase or reach.
+    pub failures: Vec<EraseFailure>,
+}
+
+impl TriggerTargetCascade {
+    /// Record what the erasure of the run `target` of `trigger_id` gave.
+    ///
+    /// An error is a failure of that target only.
+    pub fn record(
+        &mut self,
+        trigger_id: uuid::Uuid,
+        target: uuid::Uuid,
+        result: Result<TargetResolution, String>,
+    ) {
+        match result {
+            Ok(TargetResolution::Erased(outcome)) => self.erased.push(ErasedTriggerTarget {
+                trigger_id: trigger_id.to_string(),
+                outcome: *outcome,
+            }),
+            Ok(TargetResolution::Skipped(skip)) => self
+                .skipped
+                .push(SkippedTriggerTarget::from_child(trigger_id, skip)),
+            Ok(TargetResolution::Gone) => {}
+            Err(reason) => self.failures.push(EraseFailure {
+                execution_id: target.to_string(),
+                reason,
+            }),
+        }
+    }
+
+    /// Add the targets, the skips and the failures to `outcome`.
+    pub fn attach(self, outcome: &mut EraseOutcome) {
+        outcome.trigger_targets.extend(self.erased);
+        outcome.skipped_trigger_targets.extend(self.skipped);
+        outcome.failures.extend(self.failures);
+    }
+
+    /// Move the targets, the skips and the failures of `other` into this
+    /// cascade.
+    pub fn extend(&mut self, other: Self) {
+        self.erased.extend(other.erased);
+        self.skipped.extend(other.skipped);
+        self.failures.extend(other.failures);
+    }
+
+    /// `true` when the cascade erased, skipped and failed nothing.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.erased.is_empty() && self.skipped.is_empty() && self.failures.is_empty()
+    }
 }
 
 impl EraseOutcome {
     /// The node of this outcome tree whose execution id is `execution_id`.
     ///
-    /// This stub finds no node. The cascade is not built yet.
-    pub const fn node_mut(&mut self, _execution_id: &str) -> Option<&mut Self> {
-        None
+    /// The search is depth first over this node, its children and its
+    /// trigger targets. A store that reaches a target in another file uses
+    /// it to add that result under the right source node.
+    pub fn node_mut(&mut self, execution_id: &str) -> Option<&mut Self> {
+        if self.execution_id == execution_id {
+            return Some(self);
+        }
+        self.children
+            .iter_mut()
+            .chain(
+                self.trigger_targets
+                    .iter_mut()
+                    .map(|target| &mut target.outcome),
+            )
+            .find_map(|node| node.node_mut(execution_id))
     }
 }
 
@@ -614,7 +800,9 @@ mod hook {
     //!   [`EraseOutcome::failures`](super::EraseOutcome::failures). So the
     //!   Harvest copies go, and the response names the copy that stays.
     //! - A hook error is a failure of the transaction, such as a failed read.
-    //!   The whole erasure then fails, and no Harvest row changes. A hook may
+    //!   On the source node or a child node, the whole erasure then fails,
+    //!   and no Harvest row changes. On a trigger target node, only that
+    //!   target fails, because its savepoint rolls back. A hook may
     //!   already have deleted a remote copy for an earlier node. That delete is
     //!   outside the transaction, so it stays. A later compensation of that
     //!   token then finds no before-image, so a hook deletes only a copy that
@@ -757,8 +945,10 @@ mod db {
     use crate::types::{ExecutionId, ShardId};
 
     use super::{
-        EraseFailure, EraseGate, EraseOutcome, ErasedResidence, SkippedChild, erasure_tombstone,
-        is_tombstone, tombstone_payload_fields,
+        EraseFailure, EraseGate, EraseOutcome, ErasedResidence, KeyRun, SkippedChild, StartedFire,
+        TargetResolution, TargetTenant, TriggerTargetCascade, erasure_tombstone, is_tombstone,
+        target_shard_elsewhere, tombstone_payload_fields, trigger_target_candidates,
+        unreached_target_failure,
     };
 
     type EraseFuture<'a> = Pin<Box<dyn Future<Output = HarvestResult<EraseOutcome>> + Send + 'a>>;
@@ -1089,6 +1279,18 @@ mod db {
             let (children, skipped_children, mut failures) =
                 cascade_children(conn, exec_id, now, visited, pool).await?;
             failures.splice(0..0, hooked);
+            // The run row is gone, so a linked target run names the tenant.
+            let own_shard = load_summary_shard(conn, exec_id).await?;
+            let targets = cascade_trigger_targets(
+                conn,
+                exec_id,
+                TargetTenant::Unknown,
+                own_shard,
+                now,
+                visited,
+                pool,
+            )
+            .await?;
             if !summary_scrubbed
                 && !key_destroyed
                 && completion_deliveries_scrubbed == 0
@@ -1098,10 +1300,11 @@ mod db {
                 && skipped_children.is_empty()
                 && failures.is_empty()
                 && events_scrubbed == 0
+                && targets.is_empty()
             {
                 return Ok(None);
             }
-            Ok(Some(EraseOutcome {
+            let mut outcome = EraseOutcome {
                 execution_id: exec_id.to_string(),
                 events_scrubbed,
                 fields_tombstoned,
@@ -1127,7 +1330,9 @@ mod db {
                 skipped_trigger_targets: Vec::new(),
                 prior_residences: Vec::new(),
                 retired_residences: Vec::new(),
-            }))
+            };
+            targets.attach(&mut outcome);
+            Ok(Some(outcome))
         })
     }
 
@@ -1328,50 +1533,12 @@ mod db {
         Option<SkippedChild>,
         Option<EraseFailure>,
     ) {
-        // Re-read state + hold under a FOR UPDATE row lock (issue #747). The
-        // parent's erase tx only locks the parent. A hold placed directly on
-        // this child after the unlocked list read above must still be caught.
-        // The lock here serializes against `set_legal_hold`.
-        match load_erase_gate_row(conn, child_exec_id).await {
-            Ok(gate) => {
-                // A child that is not terminal is a skip. A held child is a
-                // deliberate SKIP, not a failure (issue #747). Its events stay
-                // intact while the parent and other children erase normally.
-                if let Some(skip) = gate.child_skip(&child_exec_id, now) {
-                    return (None, Some(skip), None);
-                }
-                match erase_child_execution_node(conn, child_exec_id, now, visited, pool).await {
-                    Ok(outcome) => (Some(outcome), None, None),
-                    Err(e) => (
-                        None,
-                        None,
-                        Some(EraseFailure {
-                            execution_id: child_exec_id.to_string(),
-                            reason: e.to_string(),
-                        }),
-                    ),
-                }
-            }
-            // No execution row: a summary-only child (issue #752, AC6). Same
-            // treatment whether it is same-shard or cross-shard. A
-            // cross-shard child's summary row, if any, is on ITS OWN
-            // target shard — exactly where `conn` already is.
-            Err(HarvestError::NotFound(_)) => {
-                match erase_summary_only_node(conn, child_exec_id, now, visited, pool).await {
-                    // `None` = the summary vanished between the listing read
-                    // and here (a concurrent GC race): nothing to do.
-                    Ok(None) => (None, None, None),
-                    Ok(Some(outcome)) => (Some(outcome), None, None),
-                    Err(e) => (
-                        None,
-                        None,
-                        Some(EraseFailure {
-                            execution_id: child_exec_id.to_string(),
-                            reason: e.to_string(),
-                        }),
-                    ),
-                }
-            }
+        match resolve_node(conn, child_exec_id, now, visited, pool).await {
+            Ok(TargetResolution::Erased(outcome)) => (Some(*outcome), None, None),
+            Ok(TargetResolution::Skipped(skip)) => (None, Some(skip), None),
+            // `Gone` = the summary vanished between the listing read and
+            // here (a concurrent GC race): nothing to do.
+            Ok(TargetResolution::Gone) => (None, None, None),
             Err(e) => (
                 None,
                 None,
@@ -1381,6 +1548,102 @@ mod db {
                 }),
             ),
         }
+    }
+
+    /// Resolve one node of a cascade, already known to live on `conn`, into
+    /// erased, skipped or gone.
+    ///
+    /// The cascade of children and the cascade of trigger targets share it,
+    /// so both apply the same gates.
+    ///
+    /// - It re-reads the state and the hold under a `FOR UPDATE` row lock
+    ///   (issue #747). The erase transaction of the caller locks only the
+    ///   caller row. The lock here serializes against `set_legal_hold`, so a
+    ///   hold placed on this node after an unlocked list read is still seen.
+    /// - A node that is not terminal is a skip. A held node is a deliberate
+    ///   skip, not a failure (issue #747). Its events stay intact.
+    /// - A node with no execution row is a summary-only node (issue #752,
+    ///   AC6). A summary row of a node on another shard is on that shard,
+    ///   where `conn` already is.
+    ///
+    /// Every database error propagates to the caller.
+    async fn resolve_node(
+        conn: &mut AsyncPgConnection,
+        exec_id: ExecutionId,
+        now: Timestamp,
+        visited: &mut HashSet<Uuid>,
+        pool: Option<&ShardedDbPool>,
+    ) -> HarvestResult<TargetResolution> {
+        match load_erase_gate_row(conn, exec_id).await {
+            Ok(gate) => {
+                if let Some(skip) = gate.child_skip(&exec_id, now) {
+                    return Ok(TargetResolution::Skipped(skip));
+                }
+                erase_child_execution_node(conn, exec_id, now, visited, pool)
+                    .await
+                    .map(|outcome| TargetResolution::Erased(Box::new(outcome)))
+            }
+            Err(HarvestError::NotFound(_)) => {
+                Ok(erase_summary_only_node(conn, exec_id, now, visited, pool)
+                    .await?
+                    .map_or(TargetResolution::Gone, |outcome| {
+                        TargetResolution::Erased(Box::new(outcome))
+                    }))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Check out a connection to `shard` within a bound.
+    ///
+    /// A bare `pool.get().await` can wait forever (issue #1263 item 10
+    /// follow-up). The caller keeps its own connection checked out for the
+    /// whole recursive descent, and the top-level call keeps a transaction
+    /// open on it. Picture a node on shard A with a node on B, and a node
+    /// on B with a node back on A. Once a pool is small or busy, that
+    /// reciprocal chain can deadlock here. The bound turns that hang into a
+    /// reportable failure, as `worker::shard_acquire_bound` (issue #961)
+    /// does.
+    async fn checkout_bounded(
+        pool: &ShardedDbPool,
+        shard: i32,
+    ) -> HarvestResult<crate::replication::FencedConn> {
+        tokio::time::timeout(
+            crate::worker::MIN_SHARD_ACQUIRE_BOUND,
+            crate::shard_rebalance::conn_for_shard(pool, ShardId::new(shard)),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(HarvestError::ShardUnavailable {
+                shard_id: shard,
+                reason: format!(
+                    "pool checkout did not complete within {:?}",
+                    crate::worker::MIN_SHARD_ACQUIRE_BOUND
+                ),
+            })
+        })
+    }
+
+    /// `true` when the node `exec_id` on shard `own` and the shard `target`
+    /// share one physical database.
+    ///
+    /// A small deployment can map two logical shards onto the same pool
+    /// (issue #1146). A second checkout from a pool that this call already
+    /// holds one from can starve a `max_size = 1` pool. So a caller reuses
+    /// its own connection for an aliased shard. A node with no known shard
+    /// takes the shard that its id routes to.
+    fn same_database(
+        pool: &ShardedDbPool,
+        own: Option<i32>,
+        exec_id: ExecutionId,
+        target: i32,
+    ) -> bool {
+        own.and_then(|shard| pool.exact_pool_for(ShardId::new(shard)))
+            .or_else(|| pool.exact_pool_for_execution(exec_id))
+            .zip(pool.exact_pool_for(ShardId::new(target)))
+            .is_some_and(|(own_pool, target_pool)| {
+                crate::external_target_location::same_underlying_pool(own_pool, target_pool)
+            })
     }
 
     /// Cascade erasure to child executions, child summaries, AND cross-shard
@@ -1473,47 +1736,12 @@ mod db {
                 });
                 continue;
             };
-            // Bounded, not a bare `pool.get().await` (issue #1263 item 10
-            // follow-up). The caller's own parent-shard connection stays
-            // checked out for the whole recursive descent below. For the
-            // top-level call, it is also inside an open transaction.
-            // Picture shard A's child on B, with its own child back on A.
-            // Once a pool is small or busy, that reciprocal chain can
-            // deadlock right here. This is the same class of bug
-            // `worker::shard_acquire_bound` (issue #961) exists to convert
-            // from a permanent hang into a reportable failure.
-            // A small deployment can map two logical shards onto the SAME
-            // physical pool (issue #1146's aliasing). A second connection
-            // checkout from a pool this call already holds one from can
-            // starve a `max_size = 1` pool outright. The bound above only
-            // turns that into a reportable failure, five seconds later, on
-            // every retry. Detecting the alias and reusing `conn` directly
-            // avoids the wait entirely: it is
-            // already connected to the exact same database.
-            let aliased = pool
-                .exact_pool_for_execution(exec_id)
-                .zip(pool.exact_pool_for(ShardId::new(target_shard)))
-                .is_some_and(|(parent_pool, target_pool)| {
-                    crate::external_target_location::same_underlying_pool(parent_pool, target_pool)
-                });
-            let outcome = if aliased {
+            // The checkout is bounded, and an aliased shard reuses `conn`.
+            // See `checkout_bounded` and `same_database`.
+            let outcome = if same_database(pool, None, exec_id, target_shard) {
                 Ok(erase_one_child(conn, child_exec_id, now, visited, Some(pool)).await)
             } else {
-                let checkout = tokio::time::timeout(
-                    crate::worker::MIN_SHARD_ACQUIRE_BOUND,
-                    crate::shard_rebalance::conn_for_shard(pool, ShardId::new(target_shard)),
-                )
-                .await
-                .unwrap_or_else(|_| {
-                    Err(HarvestError::ShardUnavailable {
-                        shard_id: target_shard,
-                        reason: format!(
-                            "pool checkout did not complete within {:?}",
-                            crate::worker::MIN_SHARD_ACQUIRE_BOUND
-                        ),
-                    })
-                });
-                match checkout {
+                match checkout_bounded(pool, target_shard).await {
                     Ok(mut target_conn) => {
                         Box::pin(target_conn.transaction::<_, HarvestError, _>(
                             async |target_conn| {
@@ -1842,6 +2070,316 @@ mod db {
             .collect())
     }
 
+    // ── Trigger targets ──────────────────────────────────────────────────────
+
+    /// One fires row, as `started_trigger_fires` reads it.
+    #[derive(diesel::QueryableByName)]
+    struct FireRow {
+        #[diesel(sql_type = diesel::sql_types::Uuid)]
+        trigger_id: Uuid,
+        #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Integer>)]
+        target_shard: Option<i32>,
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        target_workflow_name: String,
+    }
+
+    /// The started fires of the run `exec_id`, in fire order.
+    ///
+    /// Only a NULL outcome is a started fire. Every other outcome means that
+    /// no target started. A row from before the target name column has no
+    /// name, so no target can be named for it, and the read skips it. The
+    /// primary key prefix serves the read.
+    async fn started_trigger_fires(
+        conn: &mut AsyncPgConnection,
+        exec_id: ExecutionId,
+    ) -> HarvestResult<Vec<StartedFire>> {
+        let rows = diesel::sql_query(
+            "SELECT trigger_id, target_shard, target_workflow_name \
+             FROM harvest_completion_trigger_fires \
+             WHERE source_exec_id = $1 AND outcome IS NULL \
+               AND target_workflow_name IS NOT NULL \
+             ORDER BY fired_at, trigger_id",
+        )
+        .bind::<diesel::sql_types::Uuid, _>(exec_id.as_uuid())
+        .load::<FireRow>(conn)
+        .await
+        .map_err(database_error)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| StartedFire {
+                trigger_id: row.trigger_id,
+                target_workflow_name: row.target_workflow_name,
+                target_shard: row.target_shard,
+            })
+            .collect())
+    }
+
+    /// The shard and the tenant of one run row.
+    #[derive(diesel::QueryableByName)]
+    struct ScopeRow {
+        #[diesel(sql_type = diesel::sql_types::Integer)]
+        shard_id: i32,
+        #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+        tenant: Option<String>,
+    }
+
+    /// The shard and the tenant of the run row `exec_id`, or `None` when
+    /// the row is gone.
+    async fn load_trigger_scope(
+        conn: &mut AsyncPgConnection,
+        exec_id: ExecutionId,
+    ) -> HarvestResult<Option<(i32, Option<String>)>> {
+        Ok(diesel::sql_query(
+            "SELECT shard_id, tenant FROM harvest_workflow_executions WHERE id = $1",
+        )
+        .bind::<diesel::sql_types::Uuid, _>(exec_id.as_uuid())
+        .get_result::<ScopeRow>(conn)
+        .await
+        .optional()
+        .map_err(database_error)?
+        .map(|row| (row.shard_id, row.tenant)))
+    }
+
+    /// The shard of one summary row.
+    #[derive(diesel::QueryableByName)]
+    struct ShardRow {
+        #[diesel(sql_type = diesel::sql_types::Integer)]
+        shard_id: i32,
+    }
+
+    /// The shard of the summary row `exec_id`, or `None` when it is gone.
+    async fn load_summary_shard(
+        conn: &mut AsyncPgConnection,
+        exec_id: ExecutionId,
+    ) -> HarvestResult<Option<i32>> {
+        Ok(diesel::sql_query(
+            "SELECT shard_id FROM harvest_execution_summaries WHERE execution_id = $1",
+        )
+        .bind::<diesel::sql_types::Uuid, _>(exec_id.as_uuid())
+        .get_result::<ShardRow>(conn)
+        .await
+        .optional()
+        .map_err(database_error)?
+        .map(|row| row.shard_id))
+    }
+
+    /// One run of a target key, as `trigger_key_runs` reads it.
+    #[derive(diesel::QueryableByName)]
+    struct KeyRunRow {
+        #[diesel(sql_type = diesel::sql_types::Uuid)]
+        id: Uuid,
+        #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+        tenant: Option<String>,
+        #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+        start_source: Option<String>,
+        #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+        start_source_ref: Option<String>,
+    }
+
+    /// Every run row of the key `(workflow_name, workflow_id)`, oldest
+    /// first.
+    ///
+    /// The read is raw SQL, because `start_source_ref` is in the extension
+    /// declaration of the table. The `(workflow_name, workflow_id)` index
+    /// serves it.
+    async fn trigger_key_runs(
+        conn: &mut AsyncPgConnection,
+        workflow_name: &str,
+        workflow_id: &str,
+    ) -> HarvestResult<Vec<KeyRun>> {
+        let rows = diesel::sql_query(
+            "SELECT id, tenant, start_source, start_source_ref \
+             FROM harvest_workflow_executions \
+             WHERE workflow_name = $1 AND workflow_id = $2 \
+             ORDER BY started_at, id",
+        )
+        .bind::<diesel::sql_types::Text, _>(workflow_name)
+        .bind::<diesel::sql_types::Text, _>(workflow_id)
+        .load::<KeyRunRow>(conn)
+        .await
+        .map_err(database_error)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| KeyRun {
+                execution_id: row.id,
+                tenant: row.tenant,
+                start_source: row.start_source,
+                start_source_ref: row.start_source_ref,
+            })
+            .collect())
+    }
+
+    /// One summary id of a target key.
+    #[derive(diesel::QueryableByName)]
+    struct SummaryIdRow {
+        #[diesel(sql_type = diesel::sql_types::Uuid)]
+        execution_id: Uuid,
+    }
+
+    /// The id of every summary row of the key `(workflow_name,
+    /// workflow_id)`, oldest first.
+    ///
+    /// The `idx_harvest_execution_summaries_wfid` index serves it.
+    async fn trigger_key_summaries(
+        conn: &mut AsyncPgConnection,
+        workflow_name: &str,
+        workflow_id: &str,
+    ) -> HarvestResult<Vec<Uuid>> {
+        let rows = diesel::sql_query(
+            "SELECT execution_id FROM harvest_execution_summaries \
+             WHERE workflow_id = $1 AND workflow_name = $2 \
+             ORDER BY completed_at, execution_id",
+        )
+        .bind::<diesel::sql_types::Text, _>(workflow_id)
+        .bind::<diesel::sql_types::Text, _>(workflow_name)
+        .load::<SummaryIdRow>(conn)
+        .await
+        .map_err(database_error)?;
+        Ok(rows.into_iter().map(|row| row.execution_id).collect())
+    }
+
+    /// One target key of a started fire, with the tenant scope of the
+    /// cascade.
+    struct TargetKey<'a> {
+        source: ExecutionId,
+        fire: &'a StartedFire,
+        workflow_id: &'a str,
+        tenant: &'a TargetTenant,
+    }
+
+    /// Erase each run of one target key that lives on `conn`.
+    ///
+    /// Returns the cascade of that key and `true` when the key has a run or
+    /// a summary on `conn` in the tenant scope.
+    ///
+    /// Each target runs in its own nested transaction, which is a
+    /// savepoint. An error rolls back only the writes of that target. It
+    /// becomes a failure of that target, and the source erasure goes on.
+    async fn erase_targets_on(
+        conn: &mut AsyncPgConnection,
+        key: &TargetKey<'_>,
+        now: Timestamp,
+        visited: &mut HashSet<Uuid>,
+        pool: Option<&ShardedDbPool>,
+    ) -> HarvestResult<(TriggerTargetCascade, bool)> {
+        let name = key.fire.target_workflow_name.as_str();
+        let runs = trigger_key_runs(conn, name, key.workflow_id).await?;
+        let summaries = trigger_key_summaries(conn, name, key.workflow_id).await?;
+        let candidates = trigger_target_candidates(key.source, key.tenant, &runs, &summaries);
+        let mut cascade = TriggerTargetCascade::default();
+        for id in &candidates {
+            // A target is erased once. The set also stops a cycle of
+            // triggers, and a target that is also a child.
+            if !visited.insert(*id) {
+                continue;
+            }
+            let target = ExecutionId::from_uuid(*id);
+            let result = Box::pin(conn.transaction::<_, HarvestError, _>(async |savepoint| {
+                resolve_node(savepoint, target, now, visited, pool).await
+            }))
+            .await;
+            cascade.record(key.fire.trigger_id, *id, result.map_err(|e| e.to_string()));
+        }
+        Ok((cascade, !candidates.is_empty()))
+    }
+
+    /// Erase each completion-trigger target that the run `source` started.
+    ///
+    /// A started fire names the target type and the target shard. The
+    /// target key is `completion-trigger-{trigger}-{source}`. Each run of
+    /// that key in `tenant` takes the gates and the cascade of a child. So a
+    /// target that is not terminal or held is a skip. A target that fired a
+    /// trigger of its own is a source too. The `visited` set of the child
+    /// cascade stops a cycle.
+    ///
+    /// The local pass reads `conn`. A target that the fires row places on
+    /// another shard is then erased there, in its own transaction, through
+    /// `pool`. A target that is out of reach is a failure that names the
+    /// source.
+    ///
+    /// # Lock order
+    ///
+    /// Per node, the erasure takes these locks in this order:
+    ///
+    /// 1. The node row `FOR UPDATE`, through the gate.
+    /// 2. The outbox rows of the node, through `drop_trigger_starts`.
+    /// 3. Each child row `FOR UPDATE`.
+    /// 4. Each target row `FOR UPDATE`.
+    ///
+    /// The cascade reads the fires rows after `drop_trigger_starts`. So a
+    /// start that the erasure deleted is not a target. A relay that held
+    /// the claim has committed its target already, so that target is
+    /// visible.
+    ///
+    /// A target always starts after the terminal commit of its source. The
+    /// relay locks only the outbox row and inserts the target. A decision
+    /// of a target never touches its source. So no writer takes a source
+    /// row while it holds a target row, and the order cannot close a cycle.
+    ///
+    /// A target on another shard commits in its own transaction before the
+    /// source does. A source failure after that leaves the target erased.
+    /// The erasure is idempotent, so a retry repairs it.
+    async fn cascade_trigger_targets(
+        conn: &mut AsyncPgConnection,
+        source: ExecutionId,
+        tenant: TargetTenant,
+        own_shard: Option<i32>,
+        now: Timestamp,
+        visited: &mut HashSet<Uuid>,
+        pool: Option<&ShardedDbPool>,
+    ) -> HarvestResult<TriggerTargetCascade> {
+        let mut cascade = TriggerTargetCascade::default();
+        for fire in started_trigger_fires(conn, source).await? {
+            let workflow_id =
+                crate::completion_trigger::target_workflow_id(fire.trigger_id, source);
+            let key = TargetKey {
+                source,
+                fire: &fire,
+                workflow_id: &workflow_id,
+                tenant: &tenant,
+            };
+            let (local, found_local) = erase_targets_on(conn, &key, now, visited, pool).await?;
+            cascade.extend(local);
+            let Some(shard) = target_shard_elsewhere(own_shard, &fire) else {
+                continue;
+            };
+            let unreached =
+                |why: &str| unreached_target_failure(&source, &fire, &workflow_id, shard, why);
+            let Some(pool) = pool else {
+                if !found_local {
+                    cascade
+                        .failures
+                        .push(unreached("this erase call was given no ShardedDbPool"));
+                }
+                continue;
+            };
+            // The local pass has read the database of an aliased shard.
+            if same_database(pool, own_shard, source, shard) {
+                continue;
+            }
+            let mut target_conn = match checkout_bounded(pool, shard).await {
+                Ok(target_conn) => target_conn,
+                Err(e) => {
+                    cascade.failures.push(unreached(&e.to_string()));
+                    continue;
+                }
+            };
+            let remote = Box::pin(target_conn.transaction::<_, HarvestError, _>(
+                async |target_conn| {
+                    erase_targets_on(target_conn, &key, now, visited, Some(pool))
+                        .await
+                        .map(|(remote, _)| remote)
+                },
+            ))
+            .await;
+            match remote {
+                Ok(remote) => cascade.extend(remote),
+                Err(e) => cascade.failures.push(unreached(&e.to_string())),
+            }
+        }
+        Ok(cascade)
+    }
+
     /// Scrub a single execution node's own data (events, row columns, signals,
     /// task rows, completion deliveries, dead letters, waiting trigger
     /// starts) and cascade to its children. Does NOT check the terminal/hold
@@ -1916,7 +2454,16 @@ mod db {
             cascade_children(conn, exec_id, now, visited, pool).await?;
         failures.splice(0..0, hooked);
 
-        Ok(EraseOutcome {
+        // ── Cascade to the completion-trigger targets of the run ──────────────
+        let (own_shard, tenant) = load_trigger_scope(conn, exec_id)
+            .await?
+            .map_or((None, TargetTenant::Unknown), |(shard, tenant)| {
+                (Some(shard), TargetTenant::Known(tenant))
+            });
+        let targets =
+            cascade_trigger_targets(conn, exec_id, tenant, own_shard, now, visited, pool).await?;
+
+        let mut outcome = EraseOutcome {
             execution_id: exec_id.to_string(),
             events_scrubbed,
             fields_tombstoned,
@@ -1939,7 +2486,9 @@ mod db {
             skipped_trigger_targets: Vec::new(),
             prior_residences: Vec::new(),
             retired_residences: Vec::new(),
-        })
+        };
+        targets.attach(&mut outcome);
+        Ok(outcome)
     }
 }
 
