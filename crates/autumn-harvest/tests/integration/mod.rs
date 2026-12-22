@@ -207,6 +207,7 @@ mod entity_tests;
 mod erasure_dead_letter_db_tests;
 mod erasure_hook_db_tests;
 mod erasure_task_queue_db_tests;
+mod erasure_trigger_target_db_tests;
 #[cfg(feature = "db")]
 mod event_batch_fire_scan_perf;
 mod event_batch_tests;

@@ -845,6 +845,15 @@ fn map_target_input(
     }
 }
 
+/// The business workflow id of the target run that `trigger_id` starts
+/// for `source`.
+///
+/// An erasure of `source` finds the target runs of the trigger by this key.
+#[must_use]
+pub fn target_workflow_id(trigger_id: Uuid, source: crate::types::ExecutionId) -> String {
+    format!("completion-trigger-{trigger_id}-{source}")
+}
+
 /// Plan the fire of one trigger at the terminal of its source run.
 ///
 /// The steps run in the order of the Postgres terminal commit:
@@ -4776,6 +4785,29 @@ mod plan_tests {
                 input: json!({"ok": true}),
             }
         );
+    }
+
+    /// The erasure finds a target by the key of the fire plan. So the two
+    /// keys must be one value.
+    #[test]
+    fn the_fire_plan_uses_the_shared_target_workflow_id() {
+        let exec = crate::types::ExecutionId::new();
+        let trigger = view(completed(), passthrough(), None);
+        let plan = plan_trigger_fire(
+            &trigger,
+            TerminalState::Completed,
+            Some(&json!({"ok": true})),
+            &source(exec),
+            no_schema,
+        );
+        let FirePlan::Start {
+            target_workflow_id: planned,
+            ..
+        } = plan
+        else {
+            panic!("a met trigger starts its target: {plan:?}");
+        };
+        assert_eq!(planned, target_workflow_id(trigger.id, exec));
     }
 
     #[test]

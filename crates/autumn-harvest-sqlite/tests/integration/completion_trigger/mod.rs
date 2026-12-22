@@ -12,6 +12,7 @@
 //!
 //! [`admission`] holds the twins of the admission gate and the supersede
 //! counters. [`outbox`] holds the twins of the quota outbox and its relay.
+//! [`erasure`] holds the twins of the erasure cascade to trigger targets.
 
 // The `#[workflow]` macro references its input param through expansion.
 #![allow(clippy::used_underscore_binding)]
@@ -1636,4 +1637,5 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
 }
 
 mod admission;
+mod erasure;
 mod outbox;

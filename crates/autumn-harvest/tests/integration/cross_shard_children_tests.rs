@@ -3251,3 +3251,162 @@ async fn erasing_a_parent_replaces_an_encoded_spec_with_a_tombstone() {
         "the whole encoded spec is tombstoned, got {stored}"
     );
 }
+
+// ── Completion-trigger targets on another shard ─────────────────────────────
+
+/// Insert a terminal run with a PII input and output on `shard`.
+async fn insert_trigger_run(
+    pool: &ShardedDbPool,
+    shard: i32,
+    exec: ExecutionId,
+    workflow_name: &str,
+    workflow_id: &str,
+    linked_to: Option<ExecutionId>,
+) {
+    let mut conn = shard_conn(pool, shard).await;
+    diesel::sql_query(
+        "INSERT INTO harvest_workflow_executions
+            (id, workflow_name, workflow_id, shard_id, state, input, output, started_at,
+             completed_at, start_source, start_source_ref)
+         VALUES ($1, $2, $3, $4, 'COMPLETED', $5, $5, NOW(), NOW(), $6, $7)",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(exec.as_uuid())
+    .bind::<diesel::sql_types::Text, _>(workflow_name)
+    .bind::<diesel::sql_types::Text, _>(workflow_id)
+    .bind::<diesel::sql_types::Integer, _>(shard)
+    .bind::<diesel::sql_types::Jsonb, _>(json!({ "secret": "trigger-pii" }))
+    .bind::<diesel::sql_types::Nullable<diesel::sql_types::Text>, _>(
+        linked_to.map(|_| "completion_trigger"),
+    )
+    .bind::<diesel::sql_types::Nullable<diesel::sql_types::Text>, _>(
+        linked_to.map(|source| source.to_string()),
+    )
+    .execute(&mut *conn)
+    .await
+    .expect("insert run");
+}
+
+/// A completed source on shard 0 whose trigger started a completed target
+/// on shard 1. Returns `(source, target, key)`.
+async fn source_with_target_on_shard_1(
+    sharded: &ShardedDbPool,
+) -> (ExecutionId, ExecutionId, String) {
+    let source = ExecutionId::new_for_shard(ShardId::new(PARENT_SHARD));
+    let target = ExecutionId::new_for_shard(ShardId::new(1));
+    let trigger = uuid::Uuid::new_v4();
+    let key = autumn_harvest::completion_trigger::target_workflow_id(trigger, source);
+    insert_trigger_run(
+        sharded,
+        PARENT_SHARD,
+        source,
+        "ct_xs_source",
+        "ct-xs-source",
+        None,
+    )
+    .await;
+    insert_trigger_run(sharded, 1, target, "ct_xs_target", &key, Some(source)).await;
+    let mut conn = shard_conn(sharded, PARENT_SHARD).await;
+    diesel::sql_query(
+        "INSERT INTO harvest_completion_trigger_fires
+            (source_exec_id, trigger_id, fired_at, outcome, target_shard, target_workflow_name)
+         VALUES ($1, $2, NOW(), NULL, 1, 'ct_xs_target')",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(source.as_uuid())
+    .bind::<diesel::sql_types::Uuid, _>(trigger)
+    .execute(&mut *conn)
+    .await
+    .expect("insert fire");
+    (source, target, key)
+}
+
+/// The input of `exec` on `shard`.
+async fn stored_input(pool: &ShardedDbPool, shard: i32, exec: ExecutionId) -> Value {
+    let mut conn = shard_conn(pool, shard).await;
+    harvest_workflow_executions::table
+        .find(exec.as_uuid())
+        .select(harvest_workflow_executions::input)
+        .first(&mut *conn)
+        .await
+        .expect("read input")
+}
+
+/// A completion trigger can start its target on another shard. The fires
+/// row on the source shard names that shard. An erasure of the source
+/// routes there and erases the target. The `SQLite` twin is
+/// `an_erasure_reaches_a_trigger_target_in_another_slot_file`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn erasing_a_source_reaches_a_trigger_target_on_another_shard() {
+    let (urls, _container) = setup_shard_databases(&SHARDS).await;
+    let sharded = build_sharded_pool(&urls);
+    install_globals(&router_for(&SHARDS), &sharded);
+    let (source, target, _key) = source_with_target_on_shard_1(&sharded).await;
+
+    let outcome = {
+        let mut conn = shard_conn(&sharded, PARENT_SHARD).await;
+        autumn_harvest::erase::erase_workflow_payloads_with_pool(
+            &mut conn,
+            source,
+            "gdpr",
+            Some(&sharded),
+        )
+        .await
+        .expect("erase must succeed")
+    };
+
+    assert!(outcome.failures.is_empty(), "{outcome:?}");
+    assert_eq!(
+        outcome
+            .trigger_targets
+            .iter()
+            .map(|t| t.outcome.execution_id.clone())
+            .collect::<Vec<_>>(),
+        vec![target.to_string()],
+        "{outcome:?}"
+    );
+    assert!(
+        autumn_harvest::erase::execution_input_is_erased(&stored_input(&sharded, 1, target).await),
+        "the target on shard 1 is tombstoned"
+    );
+}
+
+/// An erasure with no sharded pool cannot reach a target on another shard.
+/// It reports a failure that names the source, and the source still
+/// erases. The `SQLite` twin is
+/// `a_trigger_target_in_another_slot_without_a_fleet_is_a_failure`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn erasing_a_source_without_a_pool_reports_a_cross_shard_trigger_target_as_a_failure() {
+    let (urls, _container) = setup_shard_databases(&SHARDS).await;
+    let sharded = build_sharded_pool(&urls);
+    install_globals(&router_for(&SHARDS), &sharded);
+    let (source, target, key) = source_with_target_on_shard_1(&sharded).await;
+
+    let outcome = {
+        let mut conn = shard_conn(&sharded, PARENT_SHARD).await;
+        autumn_harvest::erase::erase_workflow_payloads(&mut conn, source, "gdpr")
+            .await
+            .expect("the source erasure succeeds")
+    };
+
+    assert!(
+        autumn_harvest::erase::execution_input_is_erased(
+            &stored_input(&sharded, PARENT_SHARD, source).await
+        ),
+        "the source is tombstoned"
+    );
+    let failure = outcome
+        .failures
+        .iter()
+        .find(|failure| failure.execution_id == source.to_string())
+        .unwrap_or_else(|| panic!("a failure names the source: {outcome:?}"));
+    for part in [
+        format!("'{key}'"),
+        "on shard 1".to_string(),
+        "Its payloads were not erased".to_string(),
+    ] {
+        assert!(failure.reason.contains(&part), "{part}: {}", failure.reason);
+    }
+    assert!(
+        !autumn_harvest::erase::execution_input_is_erased(&stored_input(&sharded, 1, target).await),
+        "the target is out of reach"
+    );
+}

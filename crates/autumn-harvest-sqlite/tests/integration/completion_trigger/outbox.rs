@@ -655,8 +655,8 @@ async fn an_erasure_keeps_the_waiting_trigger_start_of_another_run() {
 /// Mirrors `erase_with_no_waiting_trigger_start_reports_none`.
 ///
 /// The target starts inline, so no start waits. The erasure deletes no
-/// row and leaves the fire as it is. Erasure does not reach a trigger
-/// target, so the target keeps its input.
+/// row and leaves the fire as it is. The target is still live, so the
+/// cascade skips it and the target keeps its input.
 #[tokio::test]
 async fn an_erasure_with_no_waiting_trigger_start_reports_none() {
     let mut f = Fixture::new();
@@ -683,7 +683,20 @@ async fn an_erasure_with_no_waiting_trigger_start_reports_none() {
     let target = f
         .target(trigger, source)
         .expect("the target started inline");
-    assert_eq!(target.input, json!({ "email": PII }));
+    assert_eq!(
+        target.input,
+        json!({ "email": PII }),
+        "a live target is skipped"
+    );
+    assert_eq!(
+        serde_json::to_value(&outcome.skipped_trigger_targets).unwrap(),
+        json!([{
+            "trigger_id": trigger.to_string(),
+            "execution_id": target.exec.to_string(),
+            "state": "RUNNING",
+        }]),
+        "{outcome:?}"
+    );
     assert!(
         matches!(
             f.rt.erase_workflow_payloads(ExecutionId::new(), "gdpr"),
@@ -727,4 +740,50 @@ async fn an_erasure_of_a_purged_source_drops_its_waiting_trigger_start() {
     assert_eq!(outcome.trigger_outbox_rows_deleted, 1, "{outcome:?}");
     assert!(f.outbox_of(source).is_empty(), "the erasure drops the row");
     assert_eq!(f.fire(trigger, source), Some(source_erased()));
+}
+
+/// Mirrors `an_erasure_reaches_a_relayed_trigger_target`.
+///
+/// The quota frees, and the relay starts the target from the outbox row.
+/// An erasure of the source after that finds no waiting start. It still
+/// reaches the target, which holds a copy of the source output.
+#[tokio::test]
+async fn an_erasure_reaches_a_relayed_trigger_target() {
+    let mut f = Fixture::new();
+    let (trigger, source, blocker) = f.deferred_pii_start().await;
+    f.rt.cancel(blocker, "free the slot").unwrap();
+    f.rt.run_until_blocked(blocker).await.unwrap();
+    f.pass().await;
+    let target = f
+        .target(trigger, source)
+        .expect("the relay started the target")
+        .exec;
+    f.rt.send_signal(target, "go", json!(null)).unwrap();
+    let state = f.rt.run_until_blocked(target).await.unwrap();
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+
+    let outcome = f.rt.erase_workflow_payloads(source, "gdpr").unwrap();
+
+    assert_eq!(outcome.trigger_outbox_rows_deleted, 0, "{outcome:?}");
+    assert_eq!(
+        outcome
+            .trigger_targets
+            .iter()
+            .map(|t| t.outcome.execution_id.clone())
+            .collect::<Vec<_>>(),
+        vec![target.to_string()],
+        "{outcome:?}"
+    );
+    let input: String = f
+        .raw()
+        .query_row(
+            "SELECT input_json FROM harvest_executions WHERE exec_id = ?1",
+            [target.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        !input.contains(PII),
+        "the relayed target keeps no PII: {input}"
+    );
 }
