@@ -25,9 +25,9 @@ use autumn_harvest::types::StartSource;
 use autumn_harvest::{ExecutionId, WorkflowIdReusePolicy};
 use serde_json::Value;
 
+use super::completion::Fire;
 use crate::error::{SqliteError, SqliteResult};
 use crate::rerun::{self as stored, RerunSource};
-use crate::shard_identity::IdMint;
 use crate::store;
 
 use super::SqliteRuntime;
@@ -268,6 +268,7 @@ impl SqliteRuntime {
             .clone()
             .filter(|memo| !autumn_harvest::erase::is_erasure_tombstone(memo));
         let search_attrs = cloned_search_attrs(&source);
+        let effects = super::completion::terminal_effects!(self);
         let started = start_in_tx(
             &tx,
             &source.workflow_name,
@@ -286,15 +287,15 @@ impl SqliteRuntime {
                 input_check: None,
                 admission,
                 gated: true,
-                mint: IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
+                mint: effects.mint,
+                superseded: Fire::All(&effects),
             },
         )?;
-        let source_ref = exec.to_string();
         store::stamp_start_source(
             &tx,
             started.exec_id,
             StartSource::Rerun.as_str(),
-            Some(&source_ref),
+            Some(&exec.to_string()),
         )?;
         tx.commit()?;
         // The seal of the source ends its cache entry.

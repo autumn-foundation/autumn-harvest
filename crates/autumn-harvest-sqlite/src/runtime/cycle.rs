@@ -497,6 +497,7 @@ impl SqliteRuntime {
                 admission: None,
                 gated: false,
                 mint: IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
+                superseded: Fire::Off,
             },
         )?;
         // The successor keeps the admission keys. It is exempt from the quota.

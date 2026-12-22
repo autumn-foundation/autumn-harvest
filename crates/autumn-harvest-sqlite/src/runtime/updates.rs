@@ -15,6 +15,7 @@ use crate::{store, update};
 use super::SqliteRuntime;
 use super::cancel_seal::CANCEL_CLEANUP_EVENT_BUDGET;
 use super::checks::{capped, capped_pair, refuse_unless_running};
+use super::completion::Fire;
 use super::outcome::{AdmittedUpdate, UpdateWithStart, UpdateWithStartOutcome};
 use super::run_rows::RunFields;
 use super::start::{check_tenant, refuse_crossed_replay};
@@ -335,6 +336,8 @@ impl SqliteRuntime {
         config.tenant = tenant.map(str::to_owned);
         let deferrable = self.refuse_deferrable(workflow_name, &input);
         let mut scope = StartScope::begin(self)?;
+        let effects = super::completion::terminal_effects!(scope);
+        let policy = effects.policies.get(workflow_name);
         let started = start_in_tx(
             &scope.conn,
             workflow_name,
@@ -347,13 +350,12 @@ impl SqliteRuntime {
                 started_at: now,
                 fields: RunFields::default(),
                 input_check: None,
-                admission: scope
-                    .workflow_policies
-                    .get(workflow_name)
+                admission: policy
                     .as_ref()
                     .map(crate::runtime::WorkflowPolicy::admission),
                 gated: false,
-                mint: scope.id_mint(),
+                mint: effects.mint,
+                superseded: Fire::All(&effects),
             },
         )
         .and_then(|started| {

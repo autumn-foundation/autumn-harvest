@@ -241,7 +241,7 @@ impl SqliteRuntime {
             &source.workflow_name,
             &admission,
             &keys,
-            false,
+            None,
         )?;
 
         let mark = write_history(&tx, exec, new_exec, &events, fork_event_id, &request)?;

@@ -4,8 +4,8 @@ use autumn_harvest::ExecutionId;
 use jiff::Timestamp;
 use serde_json::Value;
 
+use super::completion::Fire;
 use crate::error::{SqliteError, SqliteResult};
-use crate::shard_identity::IdMint;
 use crate::store;
 
 use super::SqliteRuntime;
@@ -275,6 +275,7 @@ impl SqliteRuntime {
                 signal_delivered: false,
             });
         }
+        let effects = super::completion::terminal_effects!(self);
         let started = start_in_tx(
             &tx,
             workflow_name,
@@ -293,7 +294,8 @@ impl SqliteRuntime {
                     .as_ref()
                     .map(crate::runtime::WorkflowPolicy::admission),
                 gated: false,
-                mint: IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
+                mint: effects.mint,
+                superseded: Fire::All(&effects),
             },
         )?;
         if started.created {

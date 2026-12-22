@@ -19,9 +19,10 @@ use crate::store;
 use super::super::SqliteRuntime;
 use super::super::cancel_seal::CANCELLED_STATE;
 use super::super::checks::capped_start;
+use super::super::completion::{Fire, TerminalEffects};
 use super::super::outcome::{StartOptions, StartOutcome};
 use super::super::run_rows::RunFields;
-use super::super::spec::{RunCeilings, fresh_run_config, stored_retry_json};
+use super::super::spec::{fresh_run_config, stored_retry_json};
 use super::super::start::check_options;
 use super::super::start_tx::{FreshRun, StartMatrix, start_in_tx};
 use super::super::support::duration_to_millis_ceil;
@@ -81,16 +82,15 @@ fn held_workflow_id(
 #[allow(clippy::too_many_arguments)]
 fn start_held(
     tx: &Connection,
-    policies: &crate::runtime::WorkflowPolicies,
-    ceilings: RunCeilings,
+    effects: &TerminalEffects<'_>,
     workflow_name: &str,
     workflow_id: &str,
     input: Value,
     options: &StoredOptions,
     now: i64,
-    mint: IdMint<'_>,
 ) -> SqliteResult<StartOutcome> {
-    let policy = policies.get(workflow_name);
+    let ceilings = effects.ceilings;
+    let policy = effects.policies.get(workflow_name);
     let mut config = fresh_run_config(policy.as_ref(), ceilings, now)?;
     // The retry policy of a schedule wins over the type policy.
     if let Some(retry) = &options.retry_policy {
@@ -121,7 +121,8 @@ fn start_held(
                 .as_ref()
                 .map(crate::runtime::WorkflowPolicy::admission),
             gated: false,
-            mint,
+            mint: effects.mint,
+            superseded: Fire::All(effects),
         },
     )?;
     if outcome.created
@@ -443,14 +444,12 @@ impl SqliteRuntime {
             let payloads = Value::Array(std::mem::take(&mut batch.payloads));
             let outcome = start_held(
                 &tx,
-                &self.workflow_policies,
-                self.run_ceilings,
+                &super::super::completion::terminal_effects!(self),
                 workflow_name,
                 &batch.workflow_id,
                 payloads,
                 &options,
                 now,
-                IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
             )?;
             Some(outcome.exec_id)
         } else {
@@ -661,14 +660,12 @@ impl SqliteRuntime {
         let result = parse_held(&due.input, &due.options).and_then(|(input, options)| {
             start_held(
                 &tx,
-                &self.workflow_policies,
-                self.run_ceilings,
+                &super::super::completion::terminal_effects!(self),
                 &due.workflow_name,
                 &due.workflow_id,
                 input,
                 &options,
                 now,
-                IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
             )
         });
         let settled = settle(result, &due.workflow_name)?;
@@ -721,14 +718,12 @@ impl SqliteRuntime {
         let result = parse_held(&row.input, &row.options).and_then(|(input, options)| {
             start_held(
                 &tx,
-                &self.workflow_policies,
-                self.run_ceilings,
+                &super::super::completion::terminal_effects!(self),
                 &row.workflow_name,
                 &row.workflow_id,
                 input,
                 &options,
                 now,
-                IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
             )
         });
         let settled = settle(result, &row.workflow_name)?;

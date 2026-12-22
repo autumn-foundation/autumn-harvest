@@ -4,9 +4,9 @@ use autumn_harvest::WorkflowIdReusePolicy;
 use autumn_harvest::policy::{OverlapPolicy, WorkflowSchedule};
 use autumn_harvest::workflow_retry::RetryPolicySource;
 
+use super::completion::Fire;
 use crate::error::{SqliteError, SqliteResult};
 use crate::schedule::{ScheduleDecision, ScheduleOverride, ScheduleSummary, ScheduleTrigger};
-use crate::shard_identity::IdMint;
 use crate::{schedule, store};
 
 use super::SqliteRuntime;
@@ -345,6 +345,7 @@ impl SqliteRuntime {
             tx.commit()?;
             return Ok(ScheduleTrigger::Deferred { workflow_id });
         }
+        let effects = super::completion::terminal_effects!(self);
         let fresh = FreshRun {
             config: &config,
             started_at: now,
@@ -352,7 +353,8 @@ impl SqliteRuntime {
             input_check: None,
             admission,
             gated: false,
-            mint: IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
+            mint: effects.mint,
+            superseded: Fire::All(&effects),
         };
         let outcome = start_in_tx(
             &tx,

@@ -105,6 +105,16 @@ pub enum Fire<'a> {
     All(&'a TerminalEffects<'a>),
 }
 
+impl std::fmt::Debug for Fire<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Off => "Off",
+            Self::Children(_) => "Children",
+            Self::All(_) => "All",
+        })
+    }
+}
+
 impl<'a> Fire<'a> {
     /// The effects that fire for the closed run, if any.
     pub const fn root(self) -> Option<&'a TerminalEffects<'a>> {
@@ -311,6 +321,7 @@ fn start_target(
                 admission,
                 gated: false,
                 mint: effects.mint,
+                superseded: Fire::All(effects),
             },
         )
     });

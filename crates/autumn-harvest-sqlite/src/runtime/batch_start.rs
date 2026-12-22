@@ -29,12 +29,12 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::error::{SqliteError, SqliteResult};
-use crate::shard_identity::IdMint;
 use crate::store::RunConfig;
 
 use super::SqliteRuntime;
 use super::admission::Admission;
 use super::checks::too_deep;
+use super::completion::{Fire, TerminalEffects};
 use super::outcome::{StartOptions, StartOutcome};
 use super::run_rows::RunFields;
 use super::spec::WorkflowPolicy;
@@ -134,7 +134,7 @@ fn start_item_in_tx(
     workflow_name: &str,
     workflow_id: &str,
     item: Prepared,
-    mint: IdMint<'_>,
+    effects: &TerminalEffects<'_>,
 ) -> SqliteResult<StartOutcome> {
     let debounced = policy.is_some_and(|p| p.admission().resolves_debounce(&item.input));
     let attrs = &item.options.search_attributes;
@@ -156,7 +156,8 @@ fn start_item_in_tx(
             input_check: None,
             admission: policy.map(crate::runtime::WorkflowPolicy::admission),
             gated: true,
-            mint,
+            mint: effects.mint,
+            superseded: Fire::All(effects),
         },
     )?;
     if outcome.created {
@@ -419,7 +420,7 @@ impl SqliteRuntime {
             name,
             workflow_id,
             prepared,
-            IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
+            &super::completion::terminal_effects!(self),
         )?;
         tx.commit()?;
         // A start can seal an overdue prior, and its cascade can seal
@@ -489,7 +490,7 @@ impl SqliteRuntime {
                 name,
                 &workflow_id,
                 item,
-                IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
+                &super::completion::terminal_effects!(self),
             );
             // Each return before the commit drops `tx`, so it rolls back
             // each earlier item.

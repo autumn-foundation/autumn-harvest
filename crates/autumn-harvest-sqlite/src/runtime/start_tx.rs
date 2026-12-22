@@ -14,6 +14,7 @@ use crate::{composition, queue, schedule, store};
 use super::admission::AdmissionPolicy;
 use super::cancel_seal::CANCELLED_STATE;
 use super::checks::check_input_cap;
+use super::completion::Fire;
 use super::outcome::StartOutcome;
 use super::run_rows::{RunFields, insert_fresh_execution};
 
@@ -173,6 +174,10 @@ pub(super) struct FreshRun<'a> {
     /// How the start mints the exec id, and the workflow id of a start with
     /// no business id.
     pub(super) mint: IdMint<'a>,
+    /// How a `cancel_running` limit fires the completion triggers of a
+    /// paused run that the start cancels. A successor never supersedes, so
+    /// it passes `Fire::Off`.
+    pub(super) superseded: Fire<'a>,
 }
 
 /// The run of one schedule slot.

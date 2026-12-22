@@ -16,9 +16,9 @@ use autumn_harvest::schedule_patch::{
 use autumn_harvest::{DagInfo, WorkflowIdReusePolicy};
 use serde_json::Value;
 
+use super::completion::Fire;
 use crate::error::{SqliteError, SqliteResult};
 use crate::schedule::StoredCode;
-use crate::shard_identity::IdMint;
 use crate::{ExecutionId, schedule, store};
 
 use super::SqliteRuntime;
@@ -167,6 +167,7 @@ impl SqliteRuntime {
         }
         let policy = self.workflow_policies.get(dag_name);
         let workflow_id = format!("{dag_name}-{}", uuid::Uuid::new_v4());
+        let effects = super::completion::terminal_effects!(self);
         let fresh = FreshRun {
             config: &config,
             started_at: now,
@@ -176,7 +177,8 @@ impl SqliteRuntime {
                 .as_ref()
                 .map(crate::runtime::WorkflowPolicy::admission),
             gated: false,
-            mint: IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
+            mint: effects.mint,
+            superseded: Fire::All(&effects),
         };
         let outcome = start_in_tx(
             &tx,

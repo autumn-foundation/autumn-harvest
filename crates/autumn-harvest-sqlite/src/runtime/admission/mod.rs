@@ -29,6 +29,7 @@ use serde_json::Value;
 
 use crate::error::{SqliteError, SqliteResult};
 
+use super::completion::Fire;
 use super::outcome::StartOutcome;
 
 pub(in crate::runtime) use admit::{
@@ -224,7 +225,8 @@ pub(super) struct RunKeys {
 /// A refused run rolls back with the transaction, and so do its cancels.
 ///
 /// A child, a successor and an attach never supersede. Only a start that
-/// creates a run passes `supersede`.
+/// creates a run passes `supersede`. It says how a cancel of a paused run
+/// fires the completion triggers of that run.
 ///
 /// # Errors
 ///
@@ -236,17 +238,16 @@ pub(super) fn admit_run(
     workflow_name: &str,
     policy: &AdmissionPolicy,
     keys: &RunKeys,
-    supersede: bool,
+    supersede: Option<Fire<'_>>,
 ) -> SqliteResult<()> {
     if keys.concurrency.is_none() && keys.quota.is_none() {
         return Ok(());
     }
     record_keys(conn, exec, keys)?;
-    if let (Some(limit), Some(key)) = (policy.concurrency, &keys.concurrency)
-        && supersede
+    if let (Some(limit), Some(key), Some(fire)) = (policy.concurrency, &keys.concurrency, supersede)
         && limit.on_conflict.is_cancel_running()
     {
-        supersede_oldest(conn, exec, workflow_name, key, limit.limit)?;
+        supersede_oldest(conn, (exec, workflow_name), key, limit.limit, fire)?;
     }
     if let (Some(quota), Some(key)) = (&policy.quota, &keys.quota)
         && quota.has_any_cap()
@@ -298,7 +299,7 @@ pub fn admit_child(
         return Ok(());
     };
     let keys = policy.run_keys(input)?;
-    admit_run(conn, exec, workflow_name, policy, &keys, false)
+    admit_run(conn, exec, workflow_name, policy, &keys, None)
 }
 
 /// The open runs of a key, oldest first, with their states. A run with a
@@ -321,10 +322,10 @@ SELECT exec_id, state FROM harvest_executions \
 /// [`SUPERSEDE_SCAN_LIMIT`](concurrency::SUPERSEDE_SCAN_LIMIT) runs.
 fn supersede_oldest(
     conn: &Connection,
-    exec: ExecutionId,
-    workflow_name: &str,
+    (exec, workflow_name): (ExecutionId, &str),
     key: &str,
     limit: u32,
+    fire: Fire<'_>,
 ) -> SqliteResult<()> {
     let others: Vec<(String, String)> = conn
         .prepare_cached(OPEN_RUNS_OF_KEY_SQL)?
@@ -341,7 +342,7 @@ fn supersede_oldest(
                 id,
                 concurrency::SUPERSEDE_CANCEL_REASON,
                 jiff::Timestamp::now().as_millisecond(),
-                crate::runtime::Fire::Off,
+                fire,
             )?;
         } else {
             crate::store::request_cancel(conn, id, concurrency::SUPERSEDE_CANCEL_REASON)?;

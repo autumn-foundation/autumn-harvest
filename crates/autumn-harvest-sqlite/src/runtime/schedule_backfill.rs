@@ -7,12 +7,12 @@ use jiff::Timestamp;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
+use super::completion::{Fire, TerminalEffects};
 use crate::error::{SqliteError, SqliteResult};
 use crate::schedule::{self, ScheduleSummary};
 use crate::schedule_backfill::{
     self, BackfillLog, BackfillReport, BackfillRequest, ORIGIN_BACKFILL,
 };
-use crate::shard_identity::IdMint;
 use crate::store;
 
 use super::SqliteRuntime;
@@ -42,8 +42,9 @@ struct Dispatch<'a> {
     admission: Option<&'a AdmissionPolicy>,
     cap: u64,
     now: i64,
-    /// How each run mints its exec id.
-    mint: IdMint<'a>,
+    /// How each run mints its exec id, and how a supersede fires the
+    /// completion triggers of a run that it cancels.
+    effects: TerminalEffects<'a>,
 }
 
 /// What one slot start did.
@@ -115,7 +116,7 @@ impl SqliteRuntime {
                 .map(crate::runtime::WorkflowPolicy::admission),
             cap,
             now,
-            mint: IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
+            effects: super::completion::terminal_effects!(self),
         };
         if !request.dry_run && !self.workflows.contains_key(workflow_name) {
             return Err(SqliteError::UnknownWorkflow(workflow_name.to_string()));
@@ -314,7 +315,8 @@ fn start_one(
         input_check: None,
         admission: dispatch.admission,
         gated: false,
-        mint: dispatch.mint,
+        mint: dispatch.effects.mint,
+        superseded: Fire::All(&dispatch.effects),
     };
     let outcome = start_in_tx(
         conn,

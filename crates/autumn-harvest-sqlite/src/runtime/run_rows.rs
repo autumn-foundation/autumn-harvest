@@ -56,7 +56,14 @@ pub(super) fn insert_fresh_execution(
     let keys = fresh.admission.map(|p| p.run_keys(&input)).transpose()?;
     insert_run(conn, exec, workflow_name, &workflow_id, input, fresh)?;
     if let (Some(policy), Some(keys)) = (fresh.admission, &keys) {
-        admission::admit_run(conn, exec, workflow_name, policy, keys, true)?;
+        admission::admit_run(
+            conn,
+            exec,
+            workflow_name,
+            policy,
+            keys,
+            Some(fresh.superseded),
+        )?;
     }
     Ok(StartOutcome {
         exec_id: exec,
@@ -326,6 +333,7 @@ pub(super) fn start_retry(
             admission: None,
             gated: false,
             mint,
+            superseded: super::completion::Fire::Off,
         },
     )?;
     // A retry is the same logical run. It keeps the memo, the search

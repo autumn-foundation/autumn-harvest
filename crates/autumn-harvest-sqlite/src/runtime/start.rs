@@ -4,8 +4,8 @@ use autumn_harvest::builder::DEFAULT_MAX_WORKFLOW_INPUT_BYTES;
 use autumn_harvest::{ExecutionId, WorkflowIdReusePolicy};
 use serde_json::Value;
 
+use super::completion::Fire;
 use crate::error::{SqliteError, SqliteResult};
-use crate::shard_identity::IdMint;
 use crate::store;
 
 use super::SqliteRuntime;
@@ -280,6 +280,7 @@ impl SqliteRuntime {
         let mut config = self.start_config(workflow_name, now)?;
         config.tenant = fields.tenant.map(str::to_owned);
         let tx = self.conn.transaction()?;
+        let effects = super::completion::terminal_effects!(self);
         let outcome = start_in_tx(
             &tx,
             workflow_name,
@@ -298,7 +299,8 @@ impl SqliteRuntime {
                     .as_ref()
                     .map(crate::runtime::WorkflowPolicy::admission),
                 gated,
-                mint: IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
+                mint: effects.mint,
+                superseded: Fire::All(&effects),
             },
         )?;
         tx.commit()?;
