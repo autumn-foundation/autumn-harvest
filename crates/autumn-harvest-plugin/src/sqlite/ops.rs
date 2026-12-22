@@ -593,17 +593,34 @@ pub(super) async fn audit_outcome(
 
 // ── Schedule routes ──────────────────────────────────────────────────────────
 
-/// `GET /admin/schedules`. One file is one shard, so the list is complete
-/// and is a plain array, as on Postgres.
+/// `GET /admin/schedules`. It reads each file, as Postgres reads each
+/// shard, and sorts by name, then id. A complete list is a plain array. A
+/// file that cannot be read gives the `partial` envelope.
 async fn list(State(state): State<ApiState>) -> Result<Json<Value>, AutumnError> {
-    let handle = state.handle()?;
-    let rows = load_all(&handle).await?;
-    let logs = load_backfills(&handle).await?;
-    let entries: Vec<_> = rows
-        .iter()
-        .map(|row| Entry::of(row, &logs, handle.schedule_id(&row.workflow_name)))
-        .collect();
-    Ok(Json(json!(entries)))
+    let observations = super::fanout::observe(&state, |_, handle| async move {
+        let rows = handle
+            .read(autumn_harvest_sqlite::SqliteReader::list_schedules)
+            .await?;
+        let logs = handle
+            .read(autumn_harvest_sqlite::SqliteReader::last_backfills)
+            .await?;
+        Ok::<_, HarvestSqliteError>(
+            rows.iter()
+                .map(|row| Entry::of(row, &logs, handle.schedule_id(&row.workflow_name)))
+                .collect::<Vec<_>>(),
+        )
+    })
+    .await;
+    let mut collected = crate::shard_fanout::collect_fanout_rows(observations);
+    collected
+        .rows
+        .sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+    crate::api::fanout_list_json(
+        "schedules",
+        collected.rows,
+        collected.status,
+        &collected.unavailable_shards,
+    )
 }
 
 async fn get_one(

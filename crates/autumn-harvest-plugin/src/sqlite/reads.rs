@@ -20,8 +20,10 @@
 //!
 //! So a change to one of these shapes changes both backends.
 //!
-//! One file is one shard. A fan-out field reads `complete`, and a row
-//! carries `shard_id: 0`.
+//! Each file is one shard, as `super::fanout` names it. The count, the
+//! summaries and the exports read every file, and a row carries the shard
+//! of its file. A child starts in the file of its parent, so a tree read is
+//! complete on one file.
 
 use std::collections::{HashMap, HashSet};
 
@@ -53,10 +55,7 @@ use crate::history_bundle::{
     history_export_error_response,
 };
 use crate::lineage::{LineageWalk, lineage_root_node};
-use crate::shard_fanout::{FanoutStatus, ShardObservation};
-
-/// The shard id of every row. One file is one shard.
-const SHARD: i32 = 0;
+use crate::shard_fanout::FanoutStatus;
 
 /// A stored time, or the Unix epoch when the row has none.
 ///
@@ -140,34 +139,34 @@ pub(super) async fn count(
         started_after: params.started_after,
         started_before: params.started_before,
     };
-    let rows = state
-        .handle()?
-        .read(move |reader| reader.count_executions(&filter))
-        .await
-        .map_err(map_error)?;
     let by_state = params.group_by.contains(&WorkflowCountDimension::State);
     let by_name = params
         .group_by
         .contains(&WorkflowCountDimension::WorkflowName);
     // The merge sums the rows of one key, so a dimension that is not grouped
     // folds its groups together.
-    let rows = rows
-        .into_iter()
-        .map(|row| WorkflowCountRow {
-            state: by_state.then_some(row.state),
-            workflow_name: by_name.then_some(row.workflow_name),
-            count: row.count,
-        })
-        .collect();
-    let observation = ShardObservation {
-        shard_id: SHARD,
-        rows,
-        error: None,
-    };
+    let observations = super::fanout::observe(&state, |_, handle| {
+        let filter = filter.clone();
+        async move {
+            let rows = handle
+                .read(move |reader| reader.count_executions(&filter))
+                .await?;
+            Ok::<_, super::HarvestSqliteError>(
+                rows.into_iter()
+                    .map(|row| WorkflowCountRow {
+                        state: by_state.then_some(row.state),
+                        workflow_name: by_name.then_some(row.workflow_name),
+                        count: row.count,
+                    })
+                    .collect(),
+            )
+        }
+    })
+    .await;
     Ok(Json(crate::workflow_count::build_count_response(
         Timestamp::now(),
         usize::try_from(params.limit_groups).unwrap_or(usize::MAX),
-        vec![observation],
+        observations,
     )))
 }
 
@@ -191,25 +190,41 @@ pub(super) async fn summaries(
         cursor: filters.cursor,
         ascending: filters.order == api::WorkflowSortOrder::Asc,
     };
+    let ascending = query.ascending;
     let probe = u32::try_from(filters.limit.saturating_add(1)).unwrap_or(u32::MAX);
-    let mut rows = state
-        .handle()?
-        .read(move |reader| reader.list_summaries(&query, probe))
-        .await
-        .map_err(map_error)?;
+    // Each file gives one row past the page. A file that cannot be read
+    // fails the call, as an unreachable Postgres shard does.
+    let mut rows = super::fanout::gather(&state, |shard, handle| {
+        let query = query.clone();
+        async move {
+            handle
+                .read(move |reader| reader.list_summaries(&query, probe))
+                .await
+                .map_err(map_error)?
+                .into_iter()
+                .map(|row| execution_summary(row, shard))
+                .collect::<Result<Vec<_>, AutumnError>>()
+        }
+    })
+    .await?;
+    rows.sort_by(|left, right| {
+        let order = left
+            .completed_at
+            .cmp(&right.completed_at)
+            .then_with(|| left.execution_id.cmp(&right.execution_id));
+        if ascending { order } else { order.reverse() }
+    });
     let limit = usize::try_from(filters.limit).unwrap_or(usize::MAX);
     let more = rows.len() > limit;
     rows.truncate(limit);
     let summaries = rows
         .into_iter()
-        .map(|row| {
-            Ok(api::SummaryListItem {
-                summary: execution_summary(row)?,
-                summarized: true,
-                history_available: false,
-            })
+        .map(|summary| api::SummaryListItem {
+            summary,
+            summarized: true,
+            history_available: false,
         })
-        .collect::<Result<Vec<_>, AutumnError>>()?;
+        .collect::<Vec<_>>();
     let next_cursor = more.then(|| summaries.last()).flatten().map(|last| {
         api::encode_workflow_list_cursor_raw(&last.summary.completed_at, &last.summary.execution_id)
     });
@@ -219,9 +234,9 @@ pub(super) async fn summaries(
     }))
 }
 
-/// A stored summary in the Postgres shape, on shard 0. A file has one
-/// residence, so no summary names an earlier shard.
-fn execution_summary(row: SummaryRow) -> Result<ExecutionSummary, AutumnError> {
+/// A stored summary in the Postgres shape, on the shard of its file. A file
+/// has one residence, so no summary names an earlier shard.
+fn execution_summary(row: SummaryRow, shard_id: i32) -> Result<ExecutionSummary, AutumnError> {
     let id = |text: &str| {
         uuid::Uuid::parse_str(text).map_err(|_| {
             AutumnError::internal_server_error_msg(format!("summary id '{text}' is not a uuid"))
@@ -235,7 +250,7 @@ fn execution_summary(row: SummaryRow) -> Result<ExecutionSummary, AutumnError> {
         started_at: row.started_at,
         completed_at: row.completed_at,
         duration_ms: row.duration_ms,
-        shard_id: SHARD,
+        shard_id,
         search_attrs: row.search_attrs,
         result: row.result,
         error: row.error,
@@ -325,7 +340,7 @@ fn close_policy(child: &ChildRun) -> Option<autumn_harvest::ParentClosePolicy> {
         .and_then(|policy| policy.parse().ok())
 }
 
-fn child_row(child: ChildRun, depth: u8) -> WorkflowChildRow {
+fn child_row(child: ChildRun, depth: u8, shard_id: i32) -> WorkflowChildRow {
     WorkflowChildRow {
         exec_id: child.exec_id,
         await_mode: await_mode(&child),
@@ -335,7 +350,7 @@ fn child_row(child: ChildRun, depth: u8) -> WorkflowChildRow {
         started_at: or_epoch(child.started_at),
         completed_at: child.closed_at,
         error_summary: autumn_harvest::store::summarize_error(child.error),
-        shard_id: SHARD,
+        shard_id,
         depth,
     }
 }
@@ -346,6 +361,7 @@ fn descendants(
     reader: &SqliteReader,
     root: ExecutionId,
     max_depth: u8,
+    shard_id: i32,
 ) -> autumn_harvest_sqlite::SqliteResult<Vec<WorkflowChildRow>> {
     reader.describe(root)?;
     let mut rows = Vec::new();
@@ -360,7 +376,7 @@ fn descendants(
             // A corrupt parent link can form a cycle. Each run counts once.
             if seen.insert(child.exec_id) {
                 next.push(child.exec_id);
-                rows.push(child_row(child, depth));
+                rows.push(child_row(child, depth, shard_id));
             }
         }
         frontier = next;
@@ -369,14 +385,17 @@ fn descendants(
 }
 
 async fn children_page(
+    state: &ApiState,
     handle: &HarvestSqlite,
     exec: ExecutionId,
     pairs: &[(String, String)],
 ) -> Result<Json<api::WorkflowChildrenResponse>, AutumnError> {
     let filters = api::parse_workflow_children_filters(pairs)?;
     let max_depth = filters.max_depth;
+    // A child keeps the slot of its parent, so each row is on this file.
+    let shard = super::fanout::shard_of(state, handle);
     let mut rows: Vec<WorkflowChildRow> = handle
-        .read(move |reader| descendants(reader, exec, max_depth))
+        .read(move |reader| descendants(reader, exec, max_depth, shard))
         .await
         .map_err(map_error)?
         .into_iter()
@@ -397,7 +416,9 @@ async fn children_page(
             .map(api::WorkflowChildResponse::from)
             .collect(),
         next_cursor,
-        status: FanoutStatus::from_counts(1, 0),
+        // A child starts in the file of its parent, so one file holds the
+        // whole tree and the read is complete.
+        status: FanoutStatus::Complete,
         unavailable_shards: Vec::new(),
     }))
 }
@@ -410,7 +431,7 @@ pub(super) async fn children(
 ) -> Result<Json<api::WorkflowChildrenResponse>, AutumnError> {
     let pairs = decode(raw.as_deref())?;
     let exec = parse_exec(&id)?;
-    children_page(&state.handle()?, exec, &pairs).await
+    children_page(&state, &state.handle()?, exec, &pairs).await
 }
 
 /// `GET /workflows/by-id/{workflow_name}/{workflow_id}/children` (issue #805).
@@ -426,12 +447,12 @@ pub(super) async fn children_by_id(
     let handle = state.handle()?;
     let exec = resolve_key(&handle, &workflow_name, &workflow_id).await?;
     Ok(super::api::by_id_response(
-        children_page(&handle, exec, &pairs).await,
+        children_page(&state, &handle, exec, &pairs).await,
         exec,
     ))
 }
 
-fn lineage_row(child: ChildRun) -> LineageChildRow {
+fn lineage_row(child: ChildRun, shard_id: i32) -> LineageChildRow {
     LineageChildRow {
         exec_id: child.exec_id,
         parent_id: Some(child.parent),
@@ -442,7 +463,7 @@ fn lineage_row(child: ChildRun) -> LineageChildRow {
         state: child.state,
         started_at: or_epoch(child.started_at),
         completed_at: child.closed_at,
-        shard_id: SHARD,
+        shard_id,
     }
 }
 
@@ -451,6 +472,7 @@ fn lineage_report(
     reader: &SqliteReader,
     root: &Run,
     limits: crate::lineage::LineageLimits,
+    shard_id: i32,
 ) -> autumn_harvest_sqlite::SqliteResult<crate::lineage::LineageTreeReport> {
     let mut walk = LineageWalk::new(root.exec, limits);
     let mut frontier = vec![root.exec.as_uuid()];
@@ -468,7 +490,7 @@ fn lineage_report(
         let rows: Vec<LineageChildRow> = reader
             .children(&parents, Some(fetch))?
             .into_iter()
-            .map(lineage_row)
+            .map(|child| lineage_row(child, shard_id))
             .collect();
         let saturated = rows.len() >= usize::try_from(fetch).unwrap_or(usize::MAX);
         frontier = walk.admit_level(depth, rows);
@@ -496,7 +518,7 @@ fn lineage_report(
         state: root.state.clone(),
         started_at: or_epoch(root.started_at),
         completed_at: root.closed_at,
-        shard_id: SHARD,
+        shard_id,
         // A detached child as the root keeps its own mode, as on Postgres.
         await_mode: if policy.is_some() {
             AwaitMode::Detached
@@ -505,7 +527,8 @@ fn lineage_report(
         },
         parent_close_policy: policy.and_then(|policy| policy.parse().ok()),
     }));
-    report.status = FanoutStatus::from_counts(1, 0);
+    // One file holds the whole tree, as for the children page.
+    report.status = FanoutStatus::Complete;
     Ok(report)
 }
 
@@ -519,9 +542,10 @@ pub(super) async fn tree(
     let exec = parse_exec(&id)?;
     let params = api::parse_lineage_query(&pairs)?;
     let limits = params.limits;
-    let report = state
-        .handle()?
-        .read(move |reader| lineage_report(reader, &Run::read(reader, exec)?, limits))
+    let handle = state.handle()?;
+    let shard = super::fanout::shard_of(&state, &handle);
+    let report = handle
+        .read(move |reader| lineage_report(reader, &Run::read(reader, exec)?, limits, shard))
         .await
         .map_err(map_error)?;
     Ok(if params.summary {
@@ -1207,8 +1231,9 @@ pub(super) async fn history_export(
     let pairs = decode(raw.as_deref())?;
     let exec = parse_exec(&id)?;
     let query = api::parse_history_export_query(&pairs)?;
-    let (run, replay) = state
-        .handle()?
+    let handle = state.handle()?;
+    let shard = super::fanout::shard_of(&state, &handle);
+    let (run, replay) = handle
         .read(move |reader| Ok((Run::read(reader, exec)?, reader.stored_replay_input(exec)?)))
         .await
         .map_err(map_error)?;
@@ -1228,7 +1253,7 @@ pub(super) async fn history_export(
         execution_timeout,
         deadline_at,
         context_headers: replay.context_headers().map(headers_value),
-        ..export_run_defaults(exec)
+        ..export_run_defaults(exec, shard)
     };
     let mut outcome = autumn_harvest::payload_codec::LossyDecodeOutcome::default();
     let result = export_run.export(
@@ -1254,13 +1279,13 @@ pub(super) async fn history_export(
 /// workflow context. An export that carried one would make a replay diverge
 /// from the run, so each one stays `None`. Each caller sets the stored
 /// context headers of the run with [`headers_value`].
-const fn export_run_defaults(exec: ExecutionId) -> HistoryExportRun {
+const fn export_run_defaults(exec: ExecutionId, shard_id: i32) -> HistoryExportRun {
     HistoryExportRun {
         workflow_name: String::new(),
         workflow_id: None,
         queue_name: None,
         execution_id: exec,
-        shard_id: SHARD,
+        shard_id,
         state: String::new(),
         context_headers: None,
         execution_timeout: None,
@@ -1287,9 +1312,10 @@ const BATCH_EXPORT_ROUTE: &str = "GET /admin/history/exports";
 /// `GET /admin/history/exports`.
 ///
 /// The query, the order, the limit, the documents and the response are those
-/// of Postgres. The file is shard 0. A request for another shard reads it as
-/// unavailable, so the status reads `partial`. The `full` policy decodes under
-/// the read-path gate and writes one audit row for the whole request.
+/// of Postgres. Each file is the shard of `super::fanout`. A file that cannot
+/// be read is unavailable, so the status reads `partial`. The `full` policy
+/// decodes under the read-path gate and writes one audit row for the whole
+/// request.
 pub(super) async fn history_exports(
     State(state): State<ApiState>,
     RawQuery(raw): RawQuery,
@@ -1298,9 +1324,7 @@ pub(super) async fn history_exports(
 ) -> Result<Response, AutumnError> {
     let pairs = decode(raw.as_deref())?;
     let query = api::parse_history_batch_export_query(&pairs)?;
-    let source = SqliteHistorySource {
-        handle: state.handle()?,
-    };
+    let source = SqliteHistorySource::of(&state).await;
     // A decode only to redact would expose plaintext for nothing.
     let decoder = if query.payload_policy == HistoryPayloadPolicy::Full {
         super::decode::decoder(&state, session).await
@@ -1320,10 +1344,10 @@ const SAMPLE_EXPORT_ROUTE: &str = "GET /admin/history/export-sample";
 /// `GET /admin/history/export-sample`.
 ///
 /// The query, the stratification, the byte budget, the manifest and the
-/// response are those of Postgres. The file is shard 0. A request for
-/// another shard reads it as unavailable, so the status reads `partial`. The
-/// `full` policy decodes under the read-path gate and writes one audit row
-/// for the whole request.
+/// response are those of Postgres. Each file is the shard of
+/// `super::fanout`. A file that cannot be read is unavailable, so the status
+/// reads `partial`. The `full` policy decodes under the read-path gate and
+/// writes one audit row for the whole request.
 pub(super) async fn history_sample(
     State(state): State<ApiState>,
     RawQuery(raw): RawQuery,
@@ -1332,9 +1356,7 @@ pub(super) async fn history_sample(
 ) -> Result<Response, AutumnError> {
     let pairs = decode(raw.as_deref())?;
     let query = api::parse_history_sample_export_query(&pairs)?;
-    let source = SqliteHistorySource {
-        handle: state.handle()?,
-    };
+    let source = SqliteHistorySource::of(&state).await;
     // A decode only to redact would expose plaintext for nothing.
     let decoder = if query.payload_policy == HistoryPayloadPolicy::Full {
         super::decode::decoder(&state, session).await
@@ -1348,19 +1370,43 @@ pub(super) async fn history_sample(
     Ok(Json(response).into_response())
 }
 
-/// The candidate reads and history loads of the Harvest file.
+/// The candidate reads and history loads of the Harvest files, by shard.
+///
+/// A slot with no file holds no candidate. A file that this process cannot
+/// open keeps its error, so the export names its shard as unavailable.
 struct SqliteHistorySource {
-    handle: super::HarvestSqlite,
+    files: std::collections::BTreeMap<i32, Result<Option<super::HarvestSqlite>, String>>,
+}
+
+impl SqliteHistorySource {
+    /// The files of the request.
+    async fn of(state: &ApiState) -> Self {
+        let files = super::fanout::files(state, false)
+            .await
+            .into_iter()
+            .map(|file| (file.shard_id, file.file.map_err(|error| error.to_string())))
+            .collect();
+        Self { files }
+    }
+
+    /// The file of `shard_id`. `None` is a slot with no file.
+    fn file(&self, shard_id: i32) -> Result<Option<&super::HarvestSqlite>, String> {
+        match self.files.get(&shard_id) {
+            Some(Ok(file)) => Ok(file.as_ref()),
+            Some(Err(error)) => Err(error.clone()),
+            None => Err(format!("shard {shard_id} holds no Harvest file here")),
+        }
+    }
 }
 
 impl HistoryBundleSource for SqliteHistorySource {
     fn shards(&self) -> Vec<i32> {
-        vec![SHARD]
+        self.files.keys().copied().collect()
     }
 
     async fn candidates(
         &self,
-        _shard_id: i32,
+        shard_id: i32,
         query: &history_bundle::HistoryBatchExportQuery,
     ) -> Result<Vec<ExportCandidate>, String> {
         let filter = HistoryExportFilter {
@@ -1370,8 +1416,10 @@ impl HistoryBundleSource for SqliteHistorySource {
             updated_before: query.updated_before,
             limit: query.limit,
         };
-        let rows = self
-            .handle
+        let Some(handle) = self.file(shard_id)? else {
+            return Ok(Vec::new());
+        };
+        let rows = handle
             .read(move |reader| reader.history_export_rows(&filter))
             .await
             .map_err(|error| error.to_string())?;
@@ -1384,7 +1432,7 @@ impl HistoryBundleSource for SqliteHistorySource {
                     state: row.state,
                     parent_execution_id: row.parent,
                     context_headers: row.context_headers.as_ref().map(headers_value),
-                    ..export_run_defaults(row.exec_id)
+                    ..export_run_defaults(row.exec_id, shard_id)
                 },
                 last_history_event_at: row.last_history_event_at,
             })
@@ -1393,7 +1441,12 @@ impl HistoryBundleSource for SqliteHistorySource {
 
     async fn load(&self, candidate: &ExportCandidate) -> CandidateHistory {
         let exec = candidate.run.execution_id;
-        self.handle
+        let handle = match self.file(candidate.run.shard_id) {
+            Ok(Some(handle)) => handle,
+            Ok(None) => return CandidateHistory::Dropped(VANISHED_REASON.to_owned()),
+            Err(error) => return CandidateHistory::Failed(error),
+        };
+        handle
             .read(move |reader| Ok(load_export_candidate(reader, exec)))
             .await
             .unwrap_or_else(|error| CandidateHistory::Failed(error.to_string()))
@@ -1401,7 +1454,7 @@ impl HistoryBundleSource for SqliteHistorySource {
 
     async fn sample_candidates(
         &self,
-        _shard_id: i32,
+        shard_id: i32,
         query: &history_bundle::HistorySampleExportQuery,
     ) -> Result<Vec<SampleCandidate>, String> {
         let filter = HistorySampleFilter {
@@ -1411,8 +1464,10 @@ impl HistoryBundleSource for SqliteHistorySource {
             order: query.order,
             max_total: autumn_harvest::replay_sample::MAX_SAMPLE_TOTAL,
         };
-        let rows = self
-            .handle
+        let Some(handle) = self.file(shard_id)? else {
+            return Ok(Vec::new());
+        };
+        let rows = handle
             .read(move |reader| reader.history_sample_rows(&filter))
             .await
             .map_err(|error| error.to_string())?;
@@ -1425,7 +1480,7 @@ impl HistoryBundleSource for SqliteHistorySource {
                     state: row.state,
                     parent_execution_id: row.parent,
                     context_headers: row.context_headers.as_ref().map(headers_value),
-                    ..export_run_defaults(row.exec_id)
+                    ..export_run_defaults(row.exec_id, shard_id)
                 },
                 started_at: row.started_at,
                 in_flight_total: row.in_flight_total,

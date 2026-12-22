@@ -1,8 +1,8 @@
 //! The admin routes of the admission options on SQLite.
 //!
-//! Each route keeps its Postgres path, status codes and body. One file is
-//! one shard, so a row carries `shard_id: 0` and a view is always complete.
-//! Every route needs harvest admin, as on Postgres.
+//! Each route keeps its Postgres path, status codes and body. Each view
+//! reads every file of the request, and a row carries the shard of its file.
+//! See `super::fanout`. Every route needs harvest admin, as on Postgres.
 //!
 //! - `GET /admin/concurrency` counts the open runs of each key. A defer
 //!   holds no task on this backend, so `pending` is 0. Each type reports
@@ -49,9 +49,6 @@ use super::api::{ApiState, map_error};
 use super::ops::{Audit, audit};
 use crate::api::{HarvestApiState, PacingOverrideResponse};
 
-/// The shard id of every row. One file is one shard.
-const SHARD: i32 = 0;
-
 /// The queue of every held start. This backend has one queue.
 const QUEUE: &str = "default";
 
@@ -90,6 +87,27 @@ pub fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         .route("/batches/pending", get(pending_batches).route_layer(admin))
 }
 
+/// Run `read` on the read-only connection of each file, with the shard of
+/// each row. The first file that fails fails the route, as each Postgres
+/// shard does on these routes.
+async fn read_all<T: Send + 'static>(
+    state: &ApiState,
+    read: impl Fn(&SqliteReader) -> Result<Vec<T>, autumn_harvest_sqlite::SqliteError>
+    + Clone
+    + Send
+    + Sync
+    + 'static,
+) -> Result<Vec<(i32, T)>, AutumnError> {
+    super::fanout::gather(state, |shard, handle| {
+        let read = read.clone();
+        async move {
+            let rows = handle.read(read).await.map_err(map_error)?;
+            Ok(rows.into_iter().map(|row| (shard, row)).collect())
+        }
+    })
+    .await
+}
+
 /// Run `read` on the read-only connection of the Harvest of the request.
 async fn read<T: Send + 'static>(
     state: &ApiState,
@@ -107,10 +125,10 @@ fn narrow(n: i64) -> i32 {
 
 /// `GET /admin/debounce`, sorted by type, then key.
 async fn debounce(State(state): State<ApiState>) -> Result<Json<Value>, AutumnError> {
-    let rows = read(&state, SqliteReader::held_debounces).await?;
-    let records: Vec<PendingDebounceRecord> = rows
+    let rows = read_all(&state, SqliteReader::held_debounces).await?;
+    let mut records: Vec<PendingDebounceRecord> = rows
         .into_iter()
-        .map(|row| PendingDebounceRecord {
+        .map(|(shard, row)| PendingDebounceRecord {
             id: held_id("debounce", &row.workflow_name, &row.debounce_key),
             workflow_name: row.workflow_name,
             debounce_key: row.debounce_key,
@@ -119,20 +137,25 @@ async fn debounce(State(state): State<ApiState>) -> Result<Json<Value>, AutumnEr
             effective_fire_at: row.effective_fire_at,
             max_fire_at: row.max_fire_at,
             pending_count: narrow(row.pending_count),
-            shard_id: SHARD,
+            shard_id: shard,
             created_at: row.created_at,
             updated_at: row.updated_at,
         })
         .collect();
+    records.sort_by(|a, b| {
+        a.workflow_name
+            .cmp(&b.workflow_name)
+            .then(a.debounce_key.cmp(&b.debounce_key))
+    });
     Ok(Json(json!(records)))
 }
 
 /// `GET /batches/pending`, sorted by type, then key.
 async fn pending_batches(State(state): State<ApiState>) -> Result<Json<Value>, AutumnError> {
-    let rows = read(&state, SqliteReader::held_batches).await?;
-    let records: Vec<PendingEventBatchRecord> = rows
+    let rows = read_all(&state, SqliteReader::held_batches).await?;
+    let mut records: Vec<PendingEventBatchRecord> = rows
         .into_iter()
-        .map(|row| PendingEventBatchRecord {
+        .map(|(shard, row)| PendingEventBatchRecord {
             id: held_id("batch", &row.workflow_name, &row.batch_key),
             workflow_name: row.workflow_name,
             batch_key: row.batch_key,
@@ -141,28 +164,33 @@ async fn pending_batches(State(state): State<ApiState>) -> Result<Json<Value>, A
             current_size: narrow(row.current_size),
             max_size: narrow(row.max_size),
             fire_at: row.fire_at,
-            shard_id: SHARD,
+            shard_id: shard,
             created_at: row.created_at,
             updated_at: row.updated_at,
         })
         .collect();
+    records.sort_by(|a, b| {
+        a.workflow_name
+            .cmp(&b.workflow_name)
+            .then(a.batch_key.cmp(&b.batch_key))
+    });
     Ok(Json(json!(records)))
 }
 
 /// `GET /admin/start-throttle`, the largest backlog first.
 async fn throttle_backlog(State(state): State<ApiState>) -> Result<Json<Value>, AutumnError> {
     let now = Timestamp::now();
-    let rows = read(&state, move |reader| reader.throttle_backlog(now)).await?;
-    let entries: Vec<ThrottleBacklogEntry> = rows
+    let rows = read_all(&state, move |reader| reader.throttle_backlog(now)).await?;
+    let mut entries: Vec<ThrottleBacklogEntry> = rows
         .into_iter()
-        .map(|row| {
+        .map(|(shard, row)| {
             let bucket = row.bucket;
             ThrottleBacklogEntry {
                 workflow_name: row.workflow_name,
                 throttle_key: row.throttle_key,
                 deferred_count: row.deferred_count,
                 oldest_deferred_at: row.oldest_deferred_at,
-                shard_id: SHARD,
+                shard_id: shard,
                 declared_refill_rate: bucket.map(|b| b.refill_rate),
                 declared_burst: bucket.map(|b| b.burst),
                 override_refill_rate: bucket.and_then(|b| b.override_refill_rate),
@@ -174,6 +202,12 @@ async fn throttle_backlog(State(state): State<ApiState>) -> Result<Json<Value>, 
             }
         })
         .collect();
+    entries.sort_by(|a, b| {
+        b.deferred_count
+            .cmp(&a.deferred_count)
+            .then(a.workflow_name.cmp(&b.workflow_name))
+            .then(a.throttle_key.cmp(&b.throttle_key))
+    });
     Ok(Json(json!(entries)))
 }
 
@@ -190,9 +224,21 @@ async fn concurrency(State(state): State<ApiState>) -> Result<Json<Value>, Autum
             .await
             .map_err(crate::api::map_error)?,
     );
-    let rows = read(&state, SqliteReader::concurrency_usage).await?;
+    // Each file counts its own open runs of a key. The sum over the files
+    // is the count of the key, as the Postgres merge sums its shards.
+    let mut usage: BTreeMap<(String, String), i64> = BTreeMap::new();
+    for (_, row) in read_all(&state, SqliteReader::concurrency_usage).await? {
+        *usage
+            .entry((row.concurrency_key, row.workflow_name))
+            .or_insert(0) += row.open_runs;
+    }
     let mut groups: BTreeMap<String, ConcurrencyKeyStats> = BTreeMap::new();
-    for row in rows {
+    for ((concurrency_key, workflow_name), open_runs) in usage {
+        let row = autumn_harvest_sqlite::ConcurrencyUsage {
+            concurrency_key,
+            workflow_name,
+            open_runs,
+        };
         let code = handle
             .workflow_info(&row.workflow_name)
             .and_then(|info| info.concurrency);
@@ -229,12 +275,31 @@ async fn concurrency(State(state): State<ApiState>) -> Result<Json<Value>, Autum
 
 /// `GET /admin/quotas`, in the Postgres body.
 ///
-/// The shared steps of the Postgres route build each entry. The file is
-/// one shard, so each key lists shard `0`. Each `dead_letters` counts the
-/// stored dead letters of the key.
+/// The shared steps of the Postgres route build each entry. Each file
+/// reports its rows under its shard. Each `dead_letters` counts the stored
+/// dead letters of the key. A file that cannot be read makes the body
+/// `partial`, as on Postgres.
 async fn quotas(State(state): State<ApiState>) -> Result<Json<Value>, AutumnError> {
     let handle = state.handle()?;
-    let rows = read(&state, SqliteReader::quota_usage).await?;
+    let observations = super::fanout::observe(&state, |shard, handle| async move {
+        let rows = handle.read(SqliteReader::quota_usage).await?;
+        Ok::<_, super::HarvestSqliteError>(
+            rows.into_iter()
+                .map(|row| {
+                    let usage = QuotaKeyUsage {
+                        workflow_name: row.workflow_name,
+                        quota_key: row.quota_key,
+                        active_executions: row.active_executions,
+                        history_bytes: row.history_bytes,
+                        dead_letters: row.dead_letters,
+                    };
+                    (shard, usage)
+                })
+                .collect(),
+        )
+    })
+    .await;
+    let collected = crate::shard_fanout::collect_fanout_rows(observations);
     let stored = super::type_defaults::stored_overrides(&state)
         .await
         .map_err(|error| error.to_string());
@@ -243,25 +308,12 @@ async fn quotas(State(state): State<ApiState>) -> Result<Json<Value>, AutumnErro
         crate::api::cached_quota_overrides(names, &handle.catalog().run_defaults)
     });
     let policy_of = |name: &str| handle.workflow_info(name).and_then(|info| info.quota);
-    let rows: Vec<(i32, QuotaKeyUsage)> = rows
-        .into_iter()
-        .map(|row| {
-            let usage = QuotaKeyUsage {
-                workflow_name: row.workflow_name,
-                quota_key: row.quota_key,
-                active_executions: row.active_executions,
-                history_bytes: row.history_bytes,
-                dead_letters: row.dead_letters,
-            };
-            (SHARD, usage)
-        })
-        .collect();
     Ok(Json(json!({
-        "quotas": crate::api::merge_quota_rows(rows, &policy_of, &overrides),
+        "quotas": crate::api::merge_quota_rows(collected.rows, &policy_of, &overrides),
         "workflow_types": crate::api::quota_workflow_types(names, &policy_of, &overrides),
         "override_source": source,
-        "status": crate::shard_fanout::FanoutStatus::Complete,
-        "unavailable_shards": [],
+        "status": collected.status,
+        "unavailable_shards": collected.unavailable_shards,
     })))
 }
 

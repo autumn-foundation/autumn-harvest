@@ -538,7 +538,7 @@ where
 /// load-bearing. An `Unavailable` verdict can carry an *empty* `unavailable_shards` list, for
 /// example when no expected shard could be resolved. It must still surface as an envelope, not a
 /// silently-empty bare `[]`.
-pub(super) fn fanout_list_json<T: serde::Serialize>(
+pub fn fanout_list_json<T: serde::Serialize>(
     items_key: &'static str,
     rows: Vec<T>,
     status: FanoutStatus,

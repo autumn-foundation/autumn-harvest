@@ -37,6 +37,9 @@ use autumn_web::fleet_layout::FleetDbKey;
 use autumn_web::test::{TestApp, TestClient};
 use serde_json::{Value, json};
 
+#[path = "sqlite_plugin_slots/shard_read_parity.rs"]
+mod shard_read_parity;
+
 /// Names the slot whose driver runs it.
 /// Capped at 2 under its own key. No test runs it.
 #[activity(max_concurrent = 2)]
@@ -120,6 +123,13 @@ async fn slot_debounced(_ctx: &WorkflowContext, input: Value) -> Result<Value, S
     Ok(input)
 }
 
+/// A debounced type with a long window, so its held start stays held
+/// while a test reads it.
+#[workflow(debounce(key = "input.k", window = "1h"))]
+async fn slot_debounced_long(_ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    Ok(input)
+}
+
 /// The one step of [`slot_dag`].
 #[activity]
 async fn slot_step(_ctx: &ActivityContext) -> Result<Value, String> {
@@ -146,6 +156,7 @@ fn plugin(shard_count: u32, harvest_file: &Path) -> HarvestPlugin {
             held,
             napper,
             slot_debounced,
+            slot_debounced_long,
             into_slot_flow
         ])
         .activities(activities![whereami, hold, slot_step, slot_capped])

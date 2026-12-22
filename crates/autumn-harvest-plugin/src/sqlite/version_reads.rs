@@ -14,8 +14,9 @@
 //! - `POST /admin/workflows/replay-canary` replays a sample of the running
 //!   runs on the handlers of this app. It writes one audit row.
 //!
-//! The file is one shard. A `shard_id` filter that names another shard
-//! gives an unavailable shard, as a shard with no pool does on Postgres.
+//! Each file is one shard, as `super::fanout` names it. A `shard_id` filter
+//! that names no file gives an unavailable shard, as a shard with no pool
+//! does on Postgres.
 //! The pure steps of the Postgres routes build each body, so the two
 //! backends cannot drift on a field.
 
@@ -49,9 +50,6 @@ use crate::version_gate_retirement::{
 };
 use crate::version_usage::{VersionUsageQuery, VersionUsageReport, VersionUsageReportFilters};
 use crate::workflow_reachability::{WorkflowReachabilityQuery, WorkflowReachabilityReport};
-
-/// The one shard of a Harvest file.
-const SHARD: i32 = 0;
 
 /// The version gate, reachability and diagnosis routes. Each needs harvest
 /// admin, as on Postgres.
@@ -96,35 +94,42 @@ const fn in_group(group: VersionExecutionStateGroup, terminal: bool) -> bool {
     }
 }
 
-/// Run `read` on the file, unless the `shard_id` filter names another
-/// shard. The answer is the observation of the one shard the filter names.
-async fn observe<R: Send + 'static>(
-    handle: &HarvestSqlite,
+/// Run `read` on each file, by its shard. A `shard_id` filter keeps the
+/// observation of that shard only. A filter that names no file gives one
+/// unavailable shard, as a shard with no pool does on Postgres.
+async fn observe<R, F>(
+    state: &ApiState,
     shard_filter: Option<i32>,
-    read: impl FnOnce(&autumn_harvest_sqlite::SqliteReader) -> Result<Vec<R>, SqliteError>
-    + Send
-    + 'static,
-) -> ShardObservation<R> {
-    let shard_id = shard_filter.unwrap_or(SHARD);
-    if shard_id != SHARD {
-        return ShardObservation {
+    read: F,
+) -> Vec<ShardObservation<R>>
+where
+    R: Send + 'static,
+    F: Fn(&autumn_harvest_sqlite::SqliteReader, i32) -> Result<Vec<R>, SqliteError>
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+{
+    let observations = super::fanout::observe(state, |shard, handle| {
+        let read = read.clone();
+        async move { handle.read(move |reader| read(reader, shard)).await }
+    })
+    .await;
+    let Some(shard_id) = shard_filter else {
+        return observations;
+    };
+    let kept: Vec<_> = observations
+        .into_iter()
+        .filter(|observation| observation.shard_id == shard_id)
+        .collect();
+    if kept.is_empty() {
+        return vec![ShardObservation {
             shard_id,
             rows: Vec::new(),
             error: Some(format!("shard {shard_id} has no configured storage pool")),
-        };
+        }];
     }
-    match handle.read(read).await {
-        Ok(rows) => ShardObservation {
-            shard_id,
-            rows,
-            error: None,
-        },
-        Err(error) => ShardObservation {
-            shard_id,
-            rows: Vec::new(),
-            error: Some(error.to_string()),
-        },
-    }
+    kept
 }
 
 // ── Version usage ───────────────────────────────────────────────────────────
@@ -136,12 +141,11 @@ async fn version_usage(
 ) -> Result<Json<VersionUsageReport>, AutumnError> {
     let observed_at = Timestamp::now();
     let group = state_group(query.state_group.as_deref())?;
-    let handle = state.handle()?;
     let (workflow_name, change_id) = (query.workflow_name.clone(), query.change_id.clone());
     let recorded_version = query.recorded_version;
-    let observation = observe(&handle, query.shard_id, move |reader| {
+    let observations = observe(&state, query.shard_id, move |reader, shard| {
         let markers = reader.version_markers(workflow_name.as_deref(), change_id.as_deref())?;
-        Ok(usage_rows(&markers, recorded_version, group))
+        Ok(usage_rows(&markers, recorded_version, group, shard))
     })
     .await;
     Ok(Json(crate::version_usage::build_report_from_observations(
@@ -153,7 +157,7 @@ async fn version_usage(
             state_group: group,
             shard_id: query.shard_id,
         },
-        vec![observation],
+        observations,
     )))
 }
 
@@ -221,6 +225,7 @@ fn usage_rows(
     markers: &[VersionMarkerRow],
     recorded_version: Option<u32>,
     group: VersionExecutionStateGroup,
+    shard_id: i32,
 ) -> Vec<VersionUsageShardRow> {
     let runs = markers.iter().filter_map(|marker| {
         let MarkerVersion::Plain(version) = marker.version else {
@@ -253,7 +258,7 @@ fn usage_rows(
                 terminal_executions: counts.terminal,
                 oldest_matching_started_at: counts.oldest,
                 newest_matching_started_at: counts.newest,
-                shard_id: SHARD,
+                shard_id,
             },
         )
         .collect()
@@ -268,10 +273,9 @@ async fn retirement_check(
 ) -> Result<Json<RetirementCheckReport>, AutumnError> {
     let observed_at = Timestamp::now();
     let group = state_group(query.state_group.as_deref())?;
-    let handle = state.handle()?;
     let (workflow_name, change_id) = (query.workflow_name.clone(), query.change_id.clone());
     let min_safe_version = query.min_safe_version;
-    let observation = observe(&handle, query.shard_id, move |reader| {
+    let observations = observe(&state, query.shard_id, move |reader, shard| {
         let markers = reader.version_markers(workflow_name.as_deref(), Some(&change_id))?;
         let pre_gate = match workflow_name.as_deref() {
             Some(name) => reader.runs_without_marker(name, &change_id)?,
@@ -293,6 +297,7 @@ async fn retirement_check(
             &pre_gate,
             min_safe_version,
             group,
+            shard,
         ))
     })
     .await;
@@ -306,7 +311,7 @@ async fn retirement_check(
                 state_group: group,
                 shard_id: query.shard_id,
             },
-            vec![observation],
+            observations,
         ),
     ))
 }
@@ -320,6 +325,7 @@ fn retirement_rows(
     pre_gate: &[VersionMarkerRow],
     min_safe_version: u32,
     group: VersionExecutionStateGroup,
+    shard_id: i32,
 ) -> Vec<RetirementCheckShardRow> {
     let sample = usize::try_from(SAMPLE_BLOCKER_LIMIT).unwrap_or(usize::MAX);
     let markers = markers.iter().filter_map(|marker| {
@@ -366,7 +372,7 @@ fn retirement_rows(
                         .take(sample)
                         .map(|(_, id)| id)
                         .collect(),
-                    shard_id: SHARD,
+                    shard_id,
                 }
             },
         )
@@ -392,7 +398,7 @@ async fn reachability(
         .chain(catalog.dags.iter().map(|dag| dag.name.to_owned()))
         .collect();
     let filter = query.workflow_type.clone();
-    let observation = observe(&handle, None, move |reader| {
+    let observations = observe(&state, None, move |reader, _| {
         reader.open_runs_by_workflow(filter.as_deref(), REACHABILITY_SAMPLE_CAP)
     })
     .await;
@@ -401,7 +407,7 @@ async fn reachability(
             observed_at,
             query.workflow_type,
             &registered,
-            vec![non_terminal_counts(observation)],
+            observations.into_iter().map(non_terminal_counts).collect(),
         ),
     ))
 }
@@ -566,7 +572,7 @@ async fn replay_canary(
     Json(options): Json<autumn_harvest::testing::canary::ReplayCanaryOptions>,
 ) -> Result<Json<autumn_harvest::testing::ReplayCanaryReport>, AutumnError> {
     let handle = state.handle()?;
-    let result = run_replay_canary(&handle, options).await;
+    let result = run_replay_canary(&state, &handle, options).await;
     let (status, summary) = match &result {
         Ok(report) => crate::api::replay_canary_audit(Ok(report)),
         Err(error) => crate::api::replay_canary_audit(Err(&error.to_string())),
@@ -581,8 +587,11 @@ async fn replay_canary(
     result.map(Json).map_err(map_error)
 }
 
-/// The sample and the replays of one canary.
+/// The sample and the replays of one canary. The sample reads every file,
+/// so a slot-mode canary sees the runs of each slot. A file that cannot be
+/// read fails the canary, so a report never reads as clean over it.
 async fn run_replay_canary(
+    state: &ApiState,
     handle: &HarvestSqlite,
     options: autumn_harvest::testing::ReplayCanaryOptions,
 ) -> Result<autumn_harvest::testing::ReplayCanaryReport, super::HarvestSqliteError> {
@@ -602,15 +611,21 @@ async fn run_replay_canary(
         catalog.workflows.iter().any(|info| info.name == name)
     });
     let workflow_name = options.workflow_name;
-    let rows = handle
-        .read(move |reader| {
+    let mut rows = Vec::new();
+    for file in super::fanout::files(state, false).await {
+        let Some(file) = file.file? else {
+            continue;
+        };
+        let (workflow_name, skipped) = (workflow_name.clone(), skipped.clone());
+        let read = file.read(move |reader| {
             reader.canary_sample(
                 workflow_name.as_deref(),
                 &skipped,
                 sample_size.saturating_add(1),
             )
-        })
-        .await?;
+        });
+        rows.extend(read.await?);
+    }
     let (sample, truncated) =
         autumn_harvest::testing::select_canary_sample(rows, sample_size, |row| {
             (row.started_at, row.exec_id.as_uuid())

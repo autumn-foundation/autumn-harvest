@@ -9,15 +9,17 @@
 //!
 //! The writes need harvest admin, as on Postgres. The list does not.
 //!
-//! One file is one shard. So a hold answer names shard `0` and is always
-//! complete. The provenance and audit helpers of the Postgres routes build
-//! each answer, so the two backends cannot drift on a field that an
-//! operator reads.
+//! Each file is one shard, as `super::fanout` names it. A queue or
+//! activity hold reaches each file, so a slot-mode hold names each slot and
+//! the control file. A write that misses a file answers `207`, as a Postgres
+//! hold that misses a shard does. The provenance and audit helpers of the
+//! Postgres routes build each answer, so the two backends cannot drift on a
+//! field that an operator reads.
 //!
-//! Two rules differ, because this backend has one shard and no run queue:
+//! Two rules differ, because a file stores no shard scope and no run queue:
 //!
-//! - A queue pause with `shard_id: 0` holds the queue and stores no scope.
-//!   The hold covers the whole file, so `scope_shard_id` reads `null`.
+//! - A queue pause with a `shard_id` holds the queue in the file of that
+//!   shard and stores no scope. So `scope_shard_id` reads `null`.
 //! - A queue hold holds activity tasks only. A run has no task queue here,
 //!   so its decision cycles keep going.
 
@@ -45,16 +47,14 @@ use axum::routing::{get, post};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::HarvestSqliteError;
 use super::api::{ApiState, by_id_response, map_error, parse_exec, resolve_key};
+use super::fanout::ShardFile;
 use super::ops::{Audit, audit, audit_row};
+use super::{HarvestSqlite, HarvestSqliteError};
 use crate::api::{
     HarvestApiState, PauseActivityRequest, PauseQueueRequest, PauseWorkflowRequest,
     ResumeActivityRequest, ResumeQueueRequest,
 };
-
-/// The shard id of every hold. One file is one shard.
-const SHARD: i32 = 0;
 
 const PAUSE_ROUTE: &str = "POST /workflows/{id}/pause";
 const RESUME_ROUTE: &str = "POST /workflows/{id}/resume";
@@ -400,30 +400,117 @@ async fn checked_name(
     }
 }
 
-/// The shard of a queue call. The one shard `0` and an absent field pass.
-/// Any other shard is the Postgres `400`, audited.
+/// The files of a queue call: the file of its shard scope, or every file.
+/// A shard that no file serves is the Postgres `400`, audited.
 // The refusal is a full response, as in the Postgres sibling helpers.
 #[allow(clippy::result_large_err)]
-async fn checked_shard(
+async fn queue_targets(
     state: &ApiState,
     headers: &HeaderMap,
     hold: &HoldRoute,
     raw: &str,
     shard_id: Option<i32>,
-) -> Result<(), Response> {
-    match shard_id {
-        None | Some(SHARD) => Ok(()),
-        Some(other) => {
-            let error = AutumnError::bad_request_msg(format!("unknown shard_id {other}"));
+) -> Result<Vec<ShardFile>, Response> {
+    match super::fanout::write_targets(state, shard_id).await {
+        Ok(targets) => Ok(targets),
+        Err(error) => {
             let summary = format!("{error:?}");
             Err(hold.reject(state, headers, raw, error, &summary).await)
         }
     }
 }
 
-/// The text of a failed hold call, as one Postgres shard reports it.
-fn shard_failure(error: &HarvestSqliteError) -> String {
-    format!("shard {SHARD}: {error}")
+/// The outcome of one hold write on each target file.
+struct Applied<T> {
+    /// The answer of each file that took the write, by shard.
+    per_shard: Vec<(i32, T)>,
+    /// One line for each file that failed, as one Postgres shard reports it.
+    failures: Vec<String>,
+    /// The error of the first file that failed.
+    first_error: Option<HarvestSqliteError>,
+    /// How many files the write tried.
+    targets: usize,
+}
+
+impl<T> Applied<T> {
+    /// The failures, joined, when some file failed.
+    fn partial(&self) -> Option<String> {
+        (!self.failures.is_empty()).then(|| self.failures.join("; "))
+    }
+
+    /// The answer to a write that no file took.
+    ///
+    /// One file keeps the answer of its error. Several files give the
+    /// Postgres `500` of a write that failed on every shard.
+    fn failure(self, feature: &str, summary: &str) -> Response {
+        match self.first_error {
+            Some(error) if self.targets == 1 => hold_failure(feature, error, summary),
+            _ => AutumnError::internal_server_error_msg(format!("{feature} failed: {summary}"))
+                .into_response(),
+        }
+    }
+}
+
+/// Run `write` on each target file. A failed file does not stop the
+/// others, as a failed Postgres shard does not.
+async fn apply_each<T, F, Fut>(targets: Vec<ShardFile>, mut write: F) -> Applied<T>
+where
+    F: FnMut(HarvestSqlite) -> Fut,
+    Fut: std::future::Future<Output = Result<T, HarvestSqliteError>>,
+{
+    let mut applied = Applied {
+        per_shard: Vec::new(),
+        failures: Vec::new(),
+        first_error: None,
+        targets: targets.len(),
+    };
+    for ShardFile { shard_id, file } in targets {
+        let outcome = match file {
+            Ok(Some(handle)) => write(handle).await,
+            Ok(None) => continue,
+            Err(error) => Err(error),
+        };
+        match outcome {
+            Ok(outcome) => applied.per_shard.push((shard_id, outcome)),
+            Err(error) => {
+                applied.failures.push(format!("shard {shard_id}: {error}"));
+                applied.first_error.get_or_insert(error);
+            }
+        }
+    }
+    applied
+}
+
+/// The status, `ok` and `status` of a hold answer, as on Postgres. A write
+/// that missed a file is a `207`, so an operator never reads it as done.
+const fn hold_status(partial: Option<&str>) -> (StatusCode, bool, &'static str) {
+    if partial.is_some() {
+        (StatusCode::MULTI_STATUS, false, "partial")
+    } else {
+        (StatusCode::OK, true, "complete")
+    }
+}
+
+/// The answer of a hold write, with the failures of a partial write.
+fn hold_answer(mut body: Value, partial: Option<String>) -> Response {
+    let (status_code, ok, status) = hold_status(partial.as_deref());
+    if let Some(map) = body.as_object_mut() {
+        map.insert("ok".to_owned(), json!(ok));
+        map.insert("status".to_owned(), json!(status));
+        if let Some(partial) = partial {
+            map.insert("partial_failures".to_owned(), Value::String(partial));
+        }
+    }
+    (status_code, Json(body)).into_response()
+}
+
+/// The audit status of a hold write that some file took.
+const fn audit_status(partial: Option<&str>) -> &'static str {
+    if partial.is_some() {
+        STATUS_FAILED
+    } else {
+        STATUS_SUCCEEDED
+    }
 }
 
 /// The answer to a hold call that the backend could not run.
@@ -452,6 +539,8 @@ fn parse_body<T: Default + for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T,
 ///
 /// The body needs a reason and refuses an unknown field. A repeat pause is
 /// a `200` that keeps the first provenance. Each call writes one audit row.
+/// The hold reaches each file of its scope, as the Postgres hold reaches
+/// each shard.
 async fn pause_queue(
     State(state): State<ApiState>,
     Path(QueueParams { queue_name }): Path<QueueParams>,
@@ -482,73 +571,72 @@ async fn pause_queue(
         Ok(canonical) => canonical,
         Err(response) => return response,
     };
-    if let Err(response) =
-        checked_shard(&state, &headers, hold, &queue_name, request.shard_id).await
-    {
-        return response;
-    }
+    let targets = match queue_targets(&state, &headers, hold, &queue_name, request.shard_id).await {
+        Ok(targets) => targets,
+        Err(response) => return response,
+    };
     let (actor, _, _) = crate::api::audit_context(&headers, &state.flags);
-    let outcome = match state.handle() {
-        Ok(handle) => handle.pause_queue(&canonical, &reason, &actor).await,
-        Err(error) => return error.into_response(),
+    let (queue, why, who) = (&canonical, &reason, &actor);
+    let applied = apply_each(targets, |handle| async move {
+        handle.pause_queue(queue, why, who).await
+    })
+    .await;
+    let Some(provenance) = crate::api::summarise_pause_provenance(&applied.per_shard) else {
+        let summary = applied.failures.join("; ");
+        let context = crate::api::queue_pause_audit_context(Some(&reason), Some(&summary));
+        hold.audit(
+            &state,
+            &headers,
+            &canonical,
+            STATUS_FAILED,
+            context.as_deref(),
+            request.shard_id,
+        )
+        .await;
+        return applied.failure("queue pause", &summary);
     };
-    let outcome = match outcome {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            let summary = shard_failure(&error);
-            let context = crate::api::queue_pause_audit_context(Some(&reason), Some(&summary));
-            hold.audit(
-                &state,
-                &headers,
-                &canonical,
-                STATUS_FAILED,
-                context.as_deref(),
-                request.shard_id,
-            )
-            .await;
-            return hold_failure("queue pause", error, &summary);
-        }
-    };
-    let per_shard = [(SHARD, outcome)];
-    let Some(provenance) = crate::api::summarise_pause_provenance(&per_shard) else {
-        return AutumnError::internal_server_error_msg("queue pause wrote no hold").into_response();
-    };
+    let partial = applied.partial();
     // The audit row names the hold in effect, not the request. A repeat
     // pause keeps the first reason, so the request reason holds nothing.
     let context = crate::api::queue_pause_audit_context(
         crate::api::held_holds_audit_reason(&provenance.held_groups).as_deref(),
-        None,
+        partial.as_deref(),
     );
     hold.audit(
         &state,
         &headers,
         &canonical,
-        STATUS_SUCCEEDED,
+        audit_status(partial.as_deref()),
         context.as_deref(),
         request.shard_id,
     )
     .await;
+    let newly_paused = applied.per_shard.iter().any(|(_, o)| o.newly_paused);
+    let held_task_count: i64 = applied
+        .per_shard
+        .iter()
+        .map(|(_, o)| o.held_task_count)
+        .sum();
     let effective = provenance.effective;
     let body = json!({
-        "ok": true,
-        "status": "complete",
         "queue_name": canonical,
-        "newly_paused": effective.newly_paused,
+        "newly_paused": newly_paused,
         "reason": effective.reason,
         "paused_by": effective.paused_by,
         "paused_at": effective.paused_at,
         "scope_shard_id": effective.scope_shard_id,
-        "held_task_count": effective.held_task_count,
+        "held_task_count": held_task_count,
         "provenance_uniform": provenance.uniform,
         "shards": provenance.shards,
     });
-    (StatusCode::OK, Json(body)).into_response()
+    hold_answer(body, partial)
 }
 
 /// `POST /admin/queues/{queue_name}/resume`.
 ///
 /// The body is optional and refuses an unknown field, so a typo never
-/// releases a hold. A resume of a queue with no hold is a `200` no-op.
+/// releases a hold. A resume of a queue with no hold is a `200` no-op. The
+/// release reaches each file of its scope.
 async fn resume_queue(
     State(state): State<ApiState>,
     Path(QueueParams { queue_name }): Path<QueueParams>,
@@ -570,81 +658,74 @@ async fn resume_queue(
         Ok(canonical) => canonical,
         Err(response) => return response,
     };
-    if let Err(response) =
-        checked_shard(&state, &headers, hold, &queue_name, request.shard_id).await
-    {
-        return response;
-    }
+    let targets = match queue_targets(&state, &headers, hold, &queue_name, request.shard_id).await {
+        Ok(targets) => targets,
+        Err(response) => return response,
+    };
     let (actor, _, _) = crate::api::audit_context(&headers, &state.flags);
-    let outcome = match state.handle() {
-        Ok(handle) => handle.resume_queue(&canonical, &actor).await,
-        Err(error) => return error.into_response(),
-    };
-    let outcome = match outcome {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            let summary = shard_failure(&error);
-            let context = crate::api::queue_pause_audit_context(None, Some(&summary));
-            hold.audit(
-                &state,
-                &headers,
-                &canonical,
-                STATUS_FAILED,
-                context.as_deref(),
-                request.shard_id,
-            )
-            .await;
-            return hold_failure("queue resume", error, &summary);
-        }
-    };
-    let (newly_resumed, released_task_count, paused_duration_secs) = (
-        outcome.newly_resumed,
-        outcome.released_task_count,
-        outcome.paused_duration_secs,
-    );
-    let provenance = crate::api::summarise_resume_provenance(&[(SHARD, outcome)]);
+    let (queue, who) = (&canonical, &actor);
+    let applied = apply_each(targets, |handle| async move {
+        handle.resume_queue(queue, who).await
+    })
+    .await;
+    let provenance = crate::api::summarise_resume_provenance(&applied.per_shard);
+    if applied.per_shard.is_empty() {
+        let summary = applied.failures.join("; ");
+        let context = crate::api::queue_pause_audit_context(None, Some(&summary));
+        hold.audit(
+            &state,
+            &headers,
+            &canonical,
+            STATUS_FAILED,
+            context.as_deref(),
+            request.shard_id,
+        )
+        .await;
+        return applied.failure("queue resume", &summary);
+    }
+    let partial = applied.partial();
     // The resume deletes the hold, so this row keeps what it released.
     let context = crate::api::queue_pause_audit_context(
         crate::api::resume_released_audit_reason(&provenance).as_deref(),
-        None,
+        partial.as_deref(),
     );
     hold.audit(
         &state,
         &headers,
         &canonical,
-        STATUS_SUCCEEDED,
+        audit_status(partial.as_deref()),
         context.as_deref(),
         request.shard_id,
     )
     .await;
+    let outcomes = applied.per_shard.iter().map(|(_, outcome)| outcome);
     let body = json!({
-        "ok": true,
-        "status": "complete",
         "queue_name": canonical,
-        "newly_resumed": newly_resumed,
-        "released_task_count": released_task_count,
-        "paused_duration_secs": paused_duration_secs,
+        "newly_resumed": outcomes.clone().any(|o| o.newly_resumed),
+        "released_task_count": outcomes.clone().map(|o| o.released_task_count).sum::<i64>(),
+        "paused_duration_secs": outcomes.map(|o| o.paused_duration_secs).max().unwrap_or(0),
         "released_reason": provenance.released_reason,
         "released_paused_by": provenance.released_paused_by,
         "provenance_uniform": provenance.uniform(),
         "shards": provenance.shards,
     });
-    (StatusCode::OK, Json(body)).into_response()
+    hold_answer(body, partial)
 }
 
 /// `GET /admin/queues/paused`. The entries take the Postgres merge of the
-/// shard rows, so a hold reads `effective_scope: fleet`.
+/// rows of each file. A file that cannot be read makes the list `partial`.
 async fn list_paused_queues(State(state): State<ApiState>) -> Result<Json<Value>, AutumnError> {
-    let rows = state
-        .handle()?
-        .list_paused_queues()
-        .await
-        .map_err(map_error)?;
-    let rows = rows.into_iter().map(|row| (SHARD, row)).collect();
+    let observations = super::fanout::observe(&state, |shard, handle| async move {
+        let rows = handle.list_paused_queues().await?;
+        Ok::<_, HarvestSqliteError>(rows.into_iter().map(|row| (shard, row)).collect())
+    })
+    .await;
+    let collected = crate::shard_fanout::collect_fanout_rows(observations);
+    let expected = super::fanout::expected(&state);
     Ok(Json(json!({
-        "paused_queues": crate::api::merge_paused_queue_rows(rows, &[SHARD]),
-        "status": "complete",
-        "unavailable_shards": [],
+        "paused_queues": crate::api::merge_paused_queue_rows(collected.rows, &expected),
+        "status": collected.status,
+        "unavailable_shards": collected.unavailable_shards,
     })))
 }
 
@@ -652,7 +733,8 @@ async fn list_paused_queues(State(state): State<ApiState>) -> Result<Json<Value>
 ///
 /// The body is optional. A missing reason takes the Postgres default. A
 /// body `actor` labels the hold, and the audit row keeps the caller. A
-/// registered local activity takes no task, so its pause is a `400`.
+/// registered local activity takes no task, so its pause is a `400`. The
+/// hold reaches each file.
 async fn pause_activity(
     State(state): State<ApiState>,
     Path(ActivityParams { activity_name }): Path<ActivityParams>,
@@ -690,68 +772,72 @@ async fn pause_activity(
     let (actor, _, _) = crate::api::audit_context(&headers, &state.flags);
     let (paused_by, on_behalf_of) =
         crate::api::resolve_pause_operator_label(request.actor.as_deref(), &actor);
-    let outcome = match handle.pause_activity(&canonical, &reason, &paused_by).await {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            let summary = shard_failure(&error);
-            let context = crate::api::activity_pause_audit_context(
-                Some(&reason),
-                on_behalf_of.as_deref(),
-                Some(&summary),
-            );
-            hold.audit(
-                &state,
-                &headers,
-                &canonical,
-                STATUS_FAILED,
-                context.as_deref(),
-                None,
-            )
-            .await;
-            return hold_failure("activity pause", error, &summary);
-        }
+    let targets = super::fanout::files(&state, true).await;
+    let (name, why, who) = (&canonical, &reason, &paused_by);
+    let applied = apply_each(targets, |handle| async move {
+        handle.pause_activity(name, why, who).await
+    })
+    .await;
+    let Some(provenance) = crate::api::summarise_activity_pause_provenance(&applied.per_shard)
+    else {
+        let summary = applied.failures.join("; ");
+        let context = crate::api::activity_pause_audit_context(
+            Some(&reason),
+            on_behalf_of.as_deref(),
+            Some(&summary),
+        );
+        hold.audit(
+            &state,
+            &headers,
+            &canonical,
+            STATUS_FAILED,
+            context.as_deref(),
+            None,
+        )
+        .await;
+        return applied.failure("activity pause", &summary);
     };
-    let per_shard = [(SHARD, outcome)];
-    let Some(provenance) = crate::api::summarise_activity_pause_provenance(&per_shard) else {
-        return AutumnError::internal_server_error_msg("activity pause wrote no hold")
-            .into_response();
-    };
+    let partial = applied.partial();
     let context = crate::api::activity_pause_audit_context(
         crate::api::held_holds_audit_reason(&provenance.held_groups).as_deref(),
         on_behalf_of.as_deref(),
-        None,
+        partial.as_deref(),
     );
     hold.audit(
         &state,
         &headers,
         &canonical,
-        STATUS_SUCCEEDED,
+        audit_status(partial.as_deref()),
         context.as_deref(),
         None,
     )
     .await;
+    let newly_paused = applied.per_shard.iter().any(|(_, o)| o.newly_paused);
+    let held_task_count: i64 = applied
+        .per_shard
+        .iter()
+        .map(|(_, o)| o.held_task_count)
+        .sum();
     let effective = provenance.effective;
     let body = json!({
-        "ok": true,
-        "status": "complete",
         "activity_name": canonical,
-        "newly_paused": effective.newly_paused,
+        "newly_paused": newly_paused,
         "reason": effective.reason,
         "paused_by": effective.paused_by,
         "paused_at": effective.paused_at,
         "scope_shard_id": effective.scope_shard_id,
-        "held_task_count": effective.held_task_count,
+        "held_task_count": held_task_count,
         "provenance_uniform": provenance.uniform,
         "shards": provenance.shards,
     });
-    (StatusCode::OK, Json(body)).into_response()
+    hold_answer(body, partial)
 }
 
 /// `POST /activities/{activity_name}/resume`.
 ///
 /// The body must be empty or `{}`. A resume stores no provenance, so a
 /// field would be dropped. A resume of a type with no hold is a `200`
-/// no-op.
+/// no-op. The release reaches each file.
 async fn resume_activity(
     State(state): State<ApiState>,
     Path(ActivityParams { activity_name }): Path<ActivityParams>,
@@ -770,58 +856,52 @@ async fn resume_activity(
         Ok(canonical) => canonical,
         Err(response) => return response,
     };
-    let outcome = match state.handle() {
-        Ok(handle) => handle.resume_activity(&canonical).await,
-        Err(error) => return error.into_response(),
-    };
-    let outcome = match outcome {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            let summary = shard_failure(&error);
-            let context = crate::api::activity_pause_audit_context(None, None, Some(&summary));
-            hold.audit(
-                &state,
-                &headers,
-                &canonical,
-                STATUS_FAILED,
-                context.as_deref(),
-                None,
-            )
-            .await;
-            return hold_failure("activity resume", error, &summary);
-        }
-    };
-    let (newly_resumed, released_task_count, paused_duration_secs) = (
-        outcome.newly_resumed,
-        outcome.released_task_count,
-        outcome.paused_duration_secs,
-    );
-    let provenance = crate::api::summarise_activity_resume_provenance(&[(SHARD, outcome)]);
+    let targets = super::fanout::files(&state, true).await;
+    let name = &canonical;
+    let applied = apply_each(targets, |handle| async move {
+        handle.resume_activity(name).await
+    })
+    .await;
+    if applied.per_shard.is_empty() {
+        let summary = applied.failures.join("; ");
+        let context = crate::api::activity_pause_audit_context(None, None, Some(&summary));
+        hold.audit(
+            &state,
+            &headers,
+            &canonical,
+            STATUS_FAILED,
+            context.as_deref(),
+            None,
+        )
+        .await;
+        return applied.failure("activity resume", &summary);
+    }
+    let partial = applied.partial();
+    let provenance = crate::api::summarise_activity_resume_provenance(&applied.per_shard);
     let context = crate::api::activity_pause_audit_context(
         provenance.released_audit_reason().as_deref(),
         None,
-        None,
+        partial.as_deref(),
     );
     hold.audit(
         &state,
         &headers,
         &canonical,
-        STATUS_SUCCEEDED,
+        audit_status(partial.as_deref()),
         context.as_deref(),
         None,
     )
     .await;
+    let outcomes = applied.per_shard.iter().map(|(_, outcome)| outcome);
     let body = json!({
-        "ok": true,
-        "status": "complete",
         "activity_name": canonical,
-        "newly_resumed": newly_resumed,
-        "released_task_count": released_task_count,
-        "paused_duration_secs": paused_duration_secs,
+        "newly_resumed": outcomes.clone().any(|o| o.newly_resumed),
+        "released_task_count": outcomes.clone().map(|o| o.released_task_count).sum::<i64>(),
+        "paused_duration_secs": outcomes.map(|o| o.paused_duration_secs).max().unwrap_or(0),
         "released_reason": provenance.released_reason,
         "released_paused_by": provenance.released_paused_by,
         "provenance_uniform": provenance.uniform(),
         "shards": provenance.shards,
     });
-    (StatusCode::OK, Json(body)).into_response()
+    hold_answer(body, partial)
 }

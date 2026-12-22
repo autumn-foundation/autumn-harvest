@@ -12,9 +12,10 @@
 //! - `POST /dead-letters/{id}/replay` replays one row.
 //! - `POST /dlq/redrive` reopens the `FAILED` runs of the matched rows.
 //!
-//! One Harvest file is one shard, shard `0`. A route reads and changes the
-//! file of its request: the control file, or the file of the tenant on a
-//! tenant route. A `shard_id` other than `0` selects no row.
+//! Each Harvest file is one shard, as `super::fanout` names it. A route
+//! reads and changes the file of its request: the control file, or the
+//! file of the tenant on a tenant route. A `shard_id` of another file
+//! selects no row.
 //!
 //! A run here has no task row. So a replay schedules nothing: the drive
 //! pass drives each running run already. The single replay answers the run
@@ -55,9 +56,6 @@ use crate::api::{
     parse_bulk_dlq_request, parse_bulk_replay_request,
 };
 use crate::shard_fanout::FanoutStatus;
-
-/// The shard of the one Harvest file.
-const SHARD: i32 = 0;
 
 const LIST_ROUTE: &str = "GET /dead-letters";
 const REPLAY_ROUTE: &str = "POST /dead-letters/{id}/replay";
@@ -168,7 +166,7 @@ async fn list(
         if outcome.touched() {
             let decoded = AuditOutcome {
                 status: STATUS_SUCCEEDED,
-                shard_id: Some(SHARD),
+                shard_id: Some(super::fanout::request_shard(&state)),
                 ..AuditOutcome::default()
             };
             audit(
@@ -455,13 +453,14 @@ fn bulk_answer(
 /// Run one bulk call on the file of the request.
 ///
 /// A `shard_id` of another shard selects no row, as a Postgres pool with no
-/// such shard does.
+/// such shard does. The dead-letter routes do not fan out over slot files.
 async fn run_bulk(
     state: &ApiState,
     selector: &DlqBulkSelector,
     call: Bulk,
 ) -> Result<BulkDlqResult, AutumnError> {
-    if selector.shard_id.is_some_and(|shard| shard != SHARD) {
+    let own = super::fanout::request_shard(state);
+    if selector.shard_id.is_some_and(|shard| shard != own) {
         return Ok(BulkDlqResult {
             matched: 0,
             acted_on: 0,
@@ -518,7 +517,8 @@ async fn redrive(
         .into_response();
     }
     let dry_run = request.filter.dry_run;
-    let result = if request.shard_id.is_some_and(|shard| shard != SHARD) {
+    let own = super::fanout::request_shard(&state);
+    let result = if request.shard_id.is_some_and(|shard| shard != own) {
         Ok(autumn_harvest::dlq_model::RedriveResult {
             matched: 0,
             redriven: 0,

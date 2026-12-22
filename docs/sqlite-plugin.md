@@ -482,9 +482,10 @@ directory `app.harvest-slots`.
 - **A read never creates a slot file.** A route opens a slot as
   background work. It never goes past `max_open` and never evicts a slot
   that a request uses.
-- **The other routes read the control file.** A list, a search and a
-  batch operation see the runs of the control file only. The DAG run list
-  reads the home slot and the control file. A runtime schedule stays on the
+- **A fan-out read reads every file.** See
+  [Shard ids in slot mode](#shard-ids-in-slot-mode). A batch operation and
+  a search see the runs of the control file only. The DAG run list reads
+  the home slot and the control file. A runtime schedule stays on the
   control file. A route of one schedule, `{api}/admin/schedules/{id}/..`,
   reads the file that holds the id. App code that calls `HarvestSqlite`
   runs in the control file too.
@@ -539,6 +540,42 @@ exhausted run limit start again on the slot file. Old fires stay in the
 control file, and their history and decisions stay there.
 [Code schedules in slot mode](upgrading/sqlite-slot-schedules.md) gives the
 steps.
+
+### Shard ids in slot mode
+
+Each file is one shard, and each row names the shard of its file:
+
+| File | Shard id |
+| --- | --- |
+| A single Harvest file | `0` |
+| A tenant file | `0` |
+| A slot file | the shard of its slot |
+| The control file of slot mode | `65535` (`0xFFFF`), the shard of `UNENCODED` ids |
+
+- **A fan-out read reads every file.** The run list, the count, the
+  summaries, the schedule and DAG lists, the admission views, the paused
+  queues, the activity list, the handoff list, the history exports, the
+  version gate reports, the reachability report, the usage report, the
+  codec rotation report and the schedule overrides read each slot file and
+  the control file. Each row names its shard.
+- **A slot with no file holds no row.** A read never creates a slot file,
+  so the read counts that slot as read.
+- **A slot that this process cannot open is unavailable.** A slot of
+  another host is one. A soft read then answers `partial` and names the
+  slot in `unavailable_shards`, never an empty list. A hard read, such as
+  the summaries and the held starts, fails the request, as on Postgres.
+- **A slot-mode run list pages over every file.** Its cursor holds the
+  position of each file, `shard:rowid,shard:rowid`. A single file keeps its
+  rowid cursor.
+- **A queue or activity hold reaches every file.** It creates a missing
+  slot file, so a run that lands there later sees the hold. A queue hold
+  with a `shard_id` reaches that file only. A write that misses a file
+  answers `207` with `status: "partial"` and `partial_failures`, as on
+  Postgres.
+- **Some routes stay on one file.** The dead-letter routes, the batch
+  operations, the canary probes, the preflight checks and the start
+  throttle override read and write the file of the request. Each names the
+  shard of that file. Issue #2949 tracks the rest of the fan-out.
 
 ### Ownership
 
@@ -1036,7 +1073,7 @@ stores, so it can be a subset of the Postgres body.
 | `POST /workflows/by-id/{workflow_name}/{workflow_id}/cancel` | admin only. Optional `reason`. The row of the cancel names the execution route, as on Postgres |
 | `POST /workflows/{id}/agent-answers/approval/{signal_name}`, `.../authorization/{signal_name}` | admin or a role that names the route. Also by-id. See [Agent answers](#agent-answers) |
 | `GET /workflows/count` | `group_by`, `workflow_name`, `state`, `started_after`, `started_before`, `limit_groups` (#2468) |
-| `GET /workflows/summaries` | admin only. The Postgres filters, order and keyset cursor. Each row has `shard_id: 0` |
+| `GET /workflows/summaries` | admin only. The Postgres filters, order and keyset cursor. Each row names the shard of its file |
 | `GET /workflows/registered/{name}/schema`, `/interface` | |
 | `GET /workflows/{id}/children` | `status`, `workflow_name`, `limit`, `cursor`, `depth`. Also by-id |
 | `GET /workflows/{id}/tree` | `max_depth`, `max_nodes`, `summary` |
@@ -1126,8 +1163,9 @@ SQLite suite and the Postgres integration tests run them both.
 
 Each read route of #2468 reads the file through `SqliteReader`, never the
 driver. It then calls the same pure step as its Postgres route, so one
-function gives the shape on both backends. One file is one shard: a
-fan-out body reads `status: "complete"`, and a row carries `shard_id: 0`.
+function gives the shape on both backends. Each file is one shard, and a
+row carries the shard of its file. See
+[Shard ids in slot mode](#shard-ids-in-slot-mode).
 
 A declarative `queries![..]` handler answers `GET` and `POST
 /workflows/{id}/query/{name}`, as on Postgres. The drive, the query replay
@@ -1183,7 +1221,8 @@ the Postgres status codes. Both backends run `run_event_stream` of
 
 - The route is admin-gated, as on Postgres. It writes the
   `execution.stream.open` and `execution.stream.close` audit rows with
-  shard `0`. A decoder adds one `payload.decode_read` row at the open.
+  the shard of the file of the run. A decoder adds one
+  `payload.decode_read` row at the open.
 - A frame `id` is the 0-based `seq` of the event, which is the Postgres
   `event_id`. `Last-Event-ID: n` resumes after the event `n`.
 - A `Last-Event-ID` that is not a non-negative `i32` answers `400` with
@@ -1276,7 +1315,7 @@ status codes. Both backends run `run_change_stream` of `stream_core`. See
 ### Admin reads
 
 The admin reads answer with the Postgres bodies, built by the same pure
-steps. One file is one shard, so each body names shard `0`.
+steps. Each body names the shard of each file that it reads.
 
 - `GET /admin/config` reports the configuration that the plugin started
   with. The payload caps and the usage limits come from the builder, as on
@@ -1294,8 +1333,8 @@ steps. One file is one shard, so each body names shard `0`.
   on the control file and on each tenant. Each failure applies their retry
   fields. The control driver reloads them when they are older than
   `RUN_DEFAULTS_TTL`. So a change in the control file reaches each tenant
-  within one TTL. A failed read names shard `0` in `unavailable_shards`,
-  and `GET /admin/config` counts it. The activity default overrides live
+  within one TTL. A failed read names the shard of its file in
+  `unavailable_shards`, and `GET /admin/config` counts it. The activity default overrides live
   in the control file too, and each schedule applies them. See
   [Activity defaults](#activity-defaults).
 - `GET /admin/preflight` runs `api_reachability`, `migrations`,
@@ -1321,8 +1360,9 @@ A SQLite file has one writer and no shard, so three things differ:
 - Each probe schedule fires once per interval on the control file, on the
   `default` queue. Postgres fires one probe on each writable shard, on the
   probe queue. The probe input still names its queue.
-- The report has one probe for each configured queue, on shard `0`. Only
-  the control router serves the route, and it reads the control file. A
+- The report has one probe for each configured queue, on the shard of the
+  control file. Only the control router serves the route, and it reads the
+  control file. A
   tenant file and a slot file run no probe yet.
 - The writer drains every queue. So a probe of any queue completes while
   the driver runs. On Postgres a probe of a queue with no worker times out.
@@ -1477,9 +1517,10 @@ coverage. So the body has the Postgres shape.
 - The order is by the time of the newest event, newest first, then by the
   execution id. A run with no event takes its close time or its start time.
 - The `updated_after` and `updated_before` window uses that same time.
-- This backend has one shard, `0`. Another `shard_id` reads no run. The
-  shard is unavailable with the reason `shard pool is not configured`, and
-  the status is `partial`, as on Postgres.
+- Each file is one shard, and the export reads every file. A `shard_id`
+  that no file serves reads no run. The shard is unavailable with the
+  reason `shard pool is not configured`, and the status is `partial`, as on
+  Postgres.
 - `queue_name` is `null`, and no start provenance is exported. The drive
   of a run feeds neither to the workflow, so an export that carried one
   would make a replay diverge.
@@ -1506,9 +1547,9 @@ reads it unchanged.
   prefix as a prefix, never as a `LIKE` pattern.
 - A fixture carries the context headers of the run, but no queue name and
   no start provenance, as on the batch export.
-- This backend has one shard, `0`. Another `shard_id` reads as unavailable.
-  The body status is then `partial`, and the manifest status is
-  `unavailable`.
+- Each file is one shard, and the sample reads every file. A `shard_id`
+  that no file serves reads as unavailable. The body status is then
+  `partial`, and the manifest status is `unavailable`.
 - The cross-shard cases of Postgres wait for the shard fan-out of the
   fleet (#2949). These are the global cap across shards, two logical
   shards on one database, and a router shard with no pool.
@@ -1594,9 +1635,9 @@ off. Register the new key with the payload codecs of the builder and make
 it the active key. The sweep then moves each stored envelope onto it.
 
 `GET /admin/codec/rotation` keeps the Postgres body and needs harvest
-admin. It reports the rows under each key id and the sweep cursor of the
-file as shard `0`. A failed read reports the shard as unavailable, never as
-zero rows remaining. The activation and retirement of a key with the
+admin. It reports the rows under each key id and the sweep cursor of each
+file, by its shard. A failed read reports the shard as unavailable, never
+as zero rows remaining. The activation and retirement of a key with the
 Postgres key state table are not ported. Read this report before you
 retire a key.
 
@@ -1646,8 +1687,8 @@ the handoff bodies, so a field cannot drift.
   finds the task gone and writes no second result.
 - A heartbeat with no `extend_by_secs` extends the deadline by the window
   that the handoff recorded, as on Postgres.
-- A handoff read names shard `0`. A `shard_id` filter on another shard
-  answers `status: "unavailable"`.
+- A handoff read reads every file and names the shard of each row. A
+  `shard_id` filter that no file serves answers `status: "unavailable"`.
 
 The driver runs one activity body or one command at a time. A fail-now
 thus waits until a body in flight returns, and cannot stop a hung body.
@@ -1665,7 +1706,8 @@ types and helpers, so the field set cannot drift.
   plan and writes no audit row. An invalid reset point answers `400` with
   the unresolved side effects and the nearest valid points.
 - A batch reset and a batch operation preview read `status: "complete"`.
-  One file is one shard, so a preview names shard `0`.
+  A batch runs on the file of its request, so a preview names the shard of
+  that file.
 - A batch start answers `200` with each item result. An atomic batch with a
   bad item answers `409` and starts nothing. An atomic start that fails
   later also starts nothing, unlike Postgres. See
@@ -1673,8 +1715,7 @@ types and helpers, so the field set cannot drift.
 - A batch operation answers `202` with its job id. A drive pass then runs
   one chunk of each open job.
 - A DAG retry forks a `FAILED`, `CANCELLED` or `TIMED_OUT` run of the DAG
-  at its failed node. It answers `201` with the new run. Its audit row
-  names shard `0`, as each hold row of this backend does.
+  at its failed node. It answers `201` with the new run.
 - A fork answers `201` with the new run. It defaults to recorded effects,
   so it runs no effect again. A refusal answers the Postgres fork error.
   A live fork checks the stored completion callbacks of its source against
@@ -1699,8 +1740,9 @@ write its success row.
 
 Each pause route answers the Postgres body and writes the Postgres audit
 row. The answers come from the provenance and audit helpers of the
-Postgres routes, so the field set cannot drift. One file is one shard, so
-each hold answer reads `status: "complete"` and names shard `0`.
+Postgres routes, so the field set cannot drift. A queue or activity hold
+reaches every file and names the shard of each one. See
+[Shard ids in slot mode](#shard-ids-in-slot-mode).
 
 - A workflow pause returns `200` with the run state and its provenance. A
   repeat pause returns the first provenance with `newly_paused: false`. A
@@ -1713,8 +1755,9 @@ each hold answer reads `status: "complete"` and names shard `0`.
 - An activity pause without a reason stores the Postgres default reason.
   A body `actor` labels the hold, and the audit row keeps the caller. A
   registered local activity takes no task, so its pause is a `400`.
-- A queue pause with `shard_id: 0` holds the whole file, so
-  `scope_shard_id` reads `null`. Any other shard is the Postgres `400`.
+- A queue pause with a `shard_id` holds the file of that shard, and
+  `scope_shard_id` reads `null`. A shard that no file serves is the
+  Postgres `400`.
 - A queue hold holds activity tasks only. A run has no task queue on this
   backend, so its decision cycles keep going.
 
@@ -1743,8 +1786,8 @@ runtime methods are in
 - `POST /dlq/redrive` reopens each `FAILED` run of the matched rows.
 
 A route reads and changes the file of its request: the control file, or
-the file of the tenant on `/tenants/{tenant}`. One file is shard `0`, so
-a `shard_id` of another shard selects no row. Read the dead letters of
+the file of the tenant on `/tenants/{tenant}`. A `shard_id` of another
+file selects no row. Read the dead letters of
 each tenant through its own tenant route.
 
 A run here has no task row, and the drive pass drives each running run.
@@ -1760,9 +1803,9 @@ Postgres copies at the start.
 
 ### Admission views
 
-Each view reads the file through `SqliteReader` and answers the Postgres
-body. Each row carries `shard_id: 0`, and a held start names the queue
-`default`.
+Each view reads every file through `SqliteReader` and answers the
+Postgres body. Each row carries the shard of its file, and a held start
+names the queue `default`.
 
 - `GET /admin/concurrency` counts the open runs of each key, as a
   supersede counts them. A `defer` holds no task here, so `pending` is 0.

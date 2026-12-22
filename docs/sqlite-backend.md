@@ -3063,9 +3063,11 @@ implementation does not ship. The silent gaps follow the list.
 - Sharding and the Vantage write pages: #2949. The runtime stores,
   replays and redrives dead letters, and the plugin serves their routes.
   Slot mode places each start on a slot file, from each start surface. It
-  routes an exec id and a by-id lookup to their file. A list, a search, a
-  batch operation and a schedule still use the control file only. Slot
-  files have no replica.
+  routes an exec id and a by-id lookup to their file. A list, the count,
+  the admin views and the reports read every file, and each row names the
+  shard of its file. A queue or activity hold reaches every file. A
+  search, a batch operation, the dead-letter routes and a runtime schedule
+  still use the control file only. Slot files have no replica.
 
 The silent gaps have issues too. An activity's `default_queue` routing
 (#2948) is accepted and ignored. Two retry rules differ as well. Postgres retries
