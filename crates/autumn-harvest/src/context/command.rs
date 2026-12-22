@@ -580,13 +580,14 @@ impl WorkflowCommand {
     /// pre-suspension steps of the worker persist it on every path. So every
     /// suspension-shape predicate of the worker skips it.
     ///
-    /// The SQLite runtime keeps a copy of this set in its own
-    /// `is_batch_bookkeeping`. Change both together.
+    /// The SQLite runtime skips the same set, so its solo rule calls this
+    /// method too. It is public for that crate only, and hidden from the docs.
     ///
     /// The match is exhaustive on purpose: a new variant must decide whether
     /// it is bookkeeping.
-    #[cfg(feature = "db")]
-    pub(crate) const fn is_batch_bookkeeping(&self) -> bool {
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn is_batch_bookkeeping(&self) -> bool {
         match self {
             Self::RecordMarker { .. }
             | Self::RecordSideEffect { .. }
