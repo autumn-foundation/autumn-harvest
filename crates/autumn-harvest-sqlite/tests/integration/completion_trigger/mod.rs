@@ -719,14 +719,15 @@ async fn a_sync_stores_static_triggers_and_drops_removed_ones() {
     assert!(row.is_static);
     assert!(!stored.iter().find(|t| t.id == dynamic).unwrap().is_static);
 
-    // A route update of a static row keeps it static.
+    // The builder owns a static row, so a route write of its id is refused.
     let mut edited = fixed.clone();
     edited.target_workflow_name = "ct_other_target".to_string();
-    f.rt.put_completion_trigger(&edited).unwrap();
+    let refused = f.rt.put_completion_trigger(&edited).unwrap_err();
+    assert!(refused.to_string().contains("static"), "{refused}");
     let stored = f.rt.completion_triggers().unwrap();
     let row = stored.iter().find(|t| t.id == fixed.id).unwrap();
-    assert!(row.is_static, "an upsert keeps the static flag");
-    assert_eq!(row.target_workflow_name, "ct_other_target");
+    assert!(row.is_static);
+    assert_eq!(row.target_workflow_name, "ct_target", "the row stays");
 
     f.rt.sync_completion_triggers(&[]).unwrap();
     let stored = f.rt.completion_triggers().unwrap();
@@ -974,6 +975,43 @@ async fn an_invalid_stored_condition_fails_closed() {
         "a repaired guard fires"
     );
     assert_eq!(f.fire(trigger, source).unwrap().0, None);
+    assert_eq!(f.metrics.take_skips(), Vec::new());
+}
+
+/// Mirrors `test_unparseable_terminal_states_skips_with_a_metric`. Stored
+/// states that do not decode skip with the `terminal_states_invalid` metric
+/// and no fires row. A repaired row fires on a re-entry.
+#[tokio::test]
+async fn an_unparseable_terminal_states_skips_with_a_metric() {
+    let mut f = Fixture::new();
+    let trigger = f.trigger(
+        "ct_source",
+        "ct_target",
+        COMPLETED,
+        InputMapping::Passthrough,
+    );
+    let set_states = |f: &Fixture, states: Value| {
+        f.raw()
+            .execute(
+                "UPDATE harvest_completion_triggers SET terminal_states = ?1 WHERE id = ?2",
+                rusqlite::params![states.to_string(), trigger.to_string()],
+            )
+            .unwrap();
+    };
+    set_states(&f, json!(["Completed", "Exploded"]));
+    let (source, state) = f.run("ct_source", json!({ "amount": 5 })).await;
+    assert!(matches!(state, RunState::Completed(_)), "the source ends");
+    assert!(f.target(trigger, source).is_none());
+    assert_eq!(f.fire(trigger, source), None, "no fires row");
+    assert_eq!(
+        f.metrics.take_skips(),
+        vec![(trigger.to_string(), "terminal_states_invalid".to_string())]
+    );
+
+    set_states(&f, json!(["Completed"]));
+    f.rt.evaluate_completion_triggers(source, TerminalState::Completed)
+        .unwrap();
+    assert!(f.target(trigger, source).is_some(), "a repaired row fires");
     assert_eq!(f.metrics.take_skips(), Vec::new());
 }
 

@@ -28,7 +28,6 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
     ),
     ("GET /admin/build-routing", 2948),
     ("GET /admin/build-routing/compat", 2948),
-    ("GET /admin/completion-triggers", 2941),
     ("GET /admin/queue-coverage", 2948),
     ("GET /admin/queues/scaling", 2948),
     ("GET /admin/queues/{queue_name}/eligibility", 2948),
@@ -48,7 +47,6 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
     ("POST /admin/build-routing/policies", 2948),
     ("POST /admin/build-routing/ramp", 2948),
     ("POST /admin/build-routing/retire", 2948),
-    ("POST /admin/completion-triggers", 2941),
     (
         "POST /admin/queues/{queue_name}/fairness/{fairness_key}",
         2948,
@@ -187,4 +185,24 @@ fn a_probe_path_fills_every_parameter() {
     for (_, path) in management_api_routes() {
         assert!(!concrete(path).contains('{'), "{path}");
     }
+}
+
+/// The probe of each trigger route reaches its handler. A list is a `200`,
+/// and an empty create body fails the decode with a `400` or `422`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_completion_trigger_routes_answer_the_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = super::app(dir.path(), "dev");
+    let listed = probe(&client, "GET", "/admin/completion-triggers")
+        .await
+        .expect("the list ends");
+    assert_eq!(listed.status.as_u16(), 200);
+    let created = probe(&client, "POST", "/admin/completion-triggers")
+        .await
+        .expect("the create ends");
+    assert!(
+        matches!(created.status.as_u16(), 400 | 422),
+        "{}",
+        created.status
+    );
 }

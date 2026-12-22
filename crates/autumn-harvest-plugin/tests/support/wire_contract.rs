@@ -2028,3 +2028,53 @@ pub fn change_stream_error_shape(frame: &SseFrame) {
         "{frame:?}"
     );
 }
+
+// ── GET and POST /admin/completion-triggers ──────────────────────────────────
+
+/// One completion trigger, as the list holds it and as a create returns it.
+///
+/// Each column of the Postgres row is a field. `queue_name` and `condition`
+/// are `null` when the trigger has none. Returns the trigger id.
+pub fn completion_trigger_view_shape(body: &Value) -> String {
+    has_exactly(
+        body,
+        &[
+            "id",
+            "source_workflow_name",
+            "terminal_states",
+            "target_workflow_name",
+            "input_mapping",
+            "queue_name",
+            "is_static",
+            "created_at",
+            "updated_at",
+            "condition",
+        ],
+    );
+    let id = body["id"].as_str().unwrap_or_default();
+    assert!(uuid::Uuid::parse_str(id).is_ok(), "a UUID id: {body}");
+    assert!(body["source_workflow_name"].is_string(), "{body}");
+    assert!(body["target_workflow_name"].is_string(), "{body}");
+    let states = body["terminal_states"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a list of states: {body}"));
+    assert!(states.iter().all(Value::is_string), "{body}");
+    assert!(body["input_mapping"]["type"].is_string(), "{body}");
+    assert!(
+        body["queue_name"].is_null() || body["queue_name"].is_string(),
+        "{body}"
+    );
+    assert!(body["is_static"].is_boolean(), "{body}");
+    for field in ["created_at", "updated_at"] {
+        let time = body[field].as_str().unwrap_or_default();
+        assert!(
+            time.parse::<jiff::Timestamp>().is_ok(),
+            "{field} is an RFC 3339 time: {body}"
+        );
+    }
+    assert!(
+        body["condition"].is_null() || body["condition"]["type"].is_string(),
+        "{body}"
+    );
+    id.to_owned()
+}
