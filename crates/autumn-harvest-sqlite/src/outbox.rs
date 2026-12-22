@@ -440,7 +440,7 @@ pub fn pending_after(
 /// oldest rows, up to the cursor. So each pending row comes up once in each
 /// cycle of pages, and a set of long-pending rows never hides a later row.
 /// Each Postgres outbox sweep skips the rows that it has seen, to the same
-/// end. No cursor reads the oldest rows.
+/// end. With no cursor, the page holds the oldest rows.
 ///
 /// # Errors
 ///

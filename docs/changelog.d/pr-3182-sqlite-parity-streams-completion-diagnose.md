@@ -418,3 +418,9 @@ end. Tests: `a_full_batch_of_pending_awaits_never_starves_a_newer_signal`
 in the `sqlite_plugin_slots` suite, and
 `each_relay_page_resumes_after_the_last_and_wraps_to_the_oldest` in the
 `cross_slot_outbox` module.
+
+**The SQLite crate docs now name the paged outbox read.** Two module docs
+still told a relay to read the outbox with `SqliteRuntime::external_requests`.
+That read returns the same oldest page each time, so it starves. The docs
+now name `SqliteRuntime::next_external_requests`. Tests: the `relay_docs`
+module of the SQLite suite.

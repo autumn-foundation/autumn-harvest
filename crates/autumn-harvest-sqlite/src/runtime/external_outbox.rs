@@ -2,8 +2,10 @@
 //!
 //! In slot mode, a signal, a cancel or an await to a run in another file
 //! stays pending in the outbox of the caller file. The plugin relay reads
-//! it with [`SqliteRuntime::external_requests`]. It delivers it in the
-//! target file through the target-side calls here. It then records the
+//! it with [`SqliteRuntime::next_external_requests`]. That read resumes
+//! after the page of the call before, so awaits of live runs never hide a
+//! newer request. The relay delivers it in the target file through the
+//! target-side calls here. It then records the
 //! outcome with [`SqliteRuntime::resolve_external_request`], in one
 //! transaction of the caller file.
 
