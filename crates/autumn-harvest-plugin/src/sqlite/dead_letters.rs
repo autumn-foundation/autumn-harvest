@@ -19,6 +19,10 @@
 //! A run here has no task row. So a replay schedules nothing: the drive
 //! pass drives each running run already. The single replay answers the run
 //! id as its `task_id`.
+//!
+//! A replay or a redrive of a `CALLBACK` dead letter redrives its
+//! completion delivery, as on Postgres. The single replay then answers the
+//! delivery id as its `task_id`.
 
 // An audit route label such as `POST /dead-letters/{id}/replay` names an
 // axum path parameter, not a format argument.
@@ -293,6 +297,9 @@ fn replay_refusal(id: uuid::Uuid, error: SqliteError) -> AutumnError {
             AutumnError::bad_request_msg(format!("workflow not running: {execution_id}"))
                 .with_status(StatusCode::CONFLICT)
         }
+        // A `CALLBACK` row whose delivery is not `FAILED` is a Postgres
+        // `Config` error, so a `400` with its text.
+        SqliteError::DeadLetterRefused(text) => AutumnError::bad_request_msg(text),
         other => map_error(HarvestSqliteError::from(other)),
     }
 }
@@ -328,7 +335,8 @@ impl Bulk {
 }
 
 /// `POST /dead-letters/replay`. The body also takes `spread_secs`, as on
-/// Postgres. A replay here schedules nothing, so it has no effect.
+/// Postgres. It spreads the redriven deliveries of `CALLBACK` rows. A run
+/// row schedules nothing, so the window does not change it.
 async fn bulk_replay(
     State(state): State<ApiState>,
     headers: HeaderMap,

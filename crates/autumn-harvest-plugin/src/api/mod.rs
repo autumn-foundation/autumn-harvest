@@ -92,6 +92,10 @@ mod workflow_list;
 mod workflow_read;
 
 #[cfg(feature = "sqlite")]
+pub(crate) use activity_ops::{
+    REDRIVE_DELIVERY_ROUTE, delivery_rows, redrive_answer, redrive_audit, unknown_delivery,
+};
+#[cfg(feature = "sqlite")]
 pub(crate) use activity_pause::{
     ActivityCatalogEntry, PauseActivityRequest, ResumeActivityRequest, activity_missing_error,
     activity_pause_audit_context, local_activity_pause_refusal, merge_activity_catalog_rows,
@@ -325,6 +329,8 @@ pub(crate) use workflow_bodies::SignalWithStartRequest;
 pub(crate) use workflow_bodies::StartWorkflowRequest;
 #[cfg(feature = "mcp")]
 pub(crate) use workflow_bodies::{CancelWorkflowRequest, DagTriggerRequest, SignalQuery};
+#[cfg(feature = "sqlite")]
+pub(crate) use workflow_bodies::{CompletionDeliveryResponse, RedriveCompletionDeliveryResponse};
 #[cfg(feature = "sqlite")]
 pub(crate) use workflow_bodies::{DagRetryRequest, ResetWorkflowQuery, ResetWorkflowResponse};
 #[cfg(feature = "sqlite")]

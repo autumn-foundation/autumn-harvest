@@ -11,15 +11,19 @@
 //!   the row stays.
 //! - A bulk call acts on each row in its own transaction, so a refused row
 //!   rolls back no other row.
+//! - A replay or a redrive of a `CALLBACK` dead letter redrives its
+//!   completion delivery instead. It never touches the run.
 //!
 //! The drive pass drives each `RUNNING` run. So a replay or a redrive
 //! needs no task row here: the next drive resumes the run. A spread redrive
 //! holds each run until its slot with the `start_at` column, as a retry
-//! backoff does.
+//! backoff does. A spread replay or redrive of a `CALLBACK` dead letter
+//! makes its delivery due at its slot.
 
 use std::collections::HashSet;
 
 use autumn_harvest::WorkflowEvent;
+use autumn_harvest::completion_callback::DeliveryRedriveOutcome;
 use autumn_harvest::dlq_model::{
     BulkDlqFailure, BulkDlqResult, DlqAggregateParams, DlqAggregatePartial, DlqGroupDimension,
     RedriveFilter, RedriveOutcome, RedriveResult, group_dead_letter_rows, redrive_schedule,
@@ -29,6 +33,7 @@ use jiff::Timestamp;
 use uuid::Uuid;
 
 use crate::ExecutionId;
+use crate::completion_callback as callbacks;
 use crate::dead_letter::{self as stored, DeadLetter, DeadLetterSelection, ReopenWindows};
 use crate::error::{SqliteError, SqliteResult};
 use crate::store;
@@ -85,15 +90,36 @@ impl SqliteRuntime {
     /// The run must be `RUNNING`. The drive pass already drives it, so the
     /// replay deletes the row and schedules nothing.
     ///
+    /// A `CALLBACK` dead letter redrives its completion delivery instead,
+    /// and returns the delivery id.
+    ///
     /// # Errors
     ///
     /// Returns [`SqliteError::DeadLetterNotFound`] for an unknown row,
     /// [`SqliteError::ExecutionNotFound`] when its run is gone, and
     /// [`SqliteError::WorkflowNotRunning`] for a run in another state. A
-    /// refusal writes nothing.
+    /// `CALLBACK` row whose delivery is not `FAILED` is
+    /// [`SqliteError::DeadLetterRefused`]. A refusal writes nothing.
     pub fn replay_dead_letter(&mut self, id: Uuid) -> SqliteResult<Uuid> {
+        self.replay_dead_letter_at(id, None)
+    }
+
+    /// [`replay_dead_letter`](Self::replay_dead_letter) with a slot. Only a
+    /// `CALLBACK` row reads `not_before`: its delivery becomes due then. A
+    /// run row schedules nothing.
+    fn replay_dead_letter_at(
+        &mut self,
+        id: Uuid,
+        not_before: Option<Timestamp>,
+    ) -> SqliteResult<Uuid> {
+        let now = (self.now_fn)();
         let tx = self.conn.transaction()?;
         let row = stored::get(&tx, id)?.ok_or(SqliteError::DeadLetterNotFound(id))?;
+        if is_callback(&row) {
+            let delivery = redrive_callback(&tx, &row, not_before, now)?;
+            tx.commit()?;
+            return Ok(delivery);
+        }
         let exec = run_of(&row)?;
         let run = stored::redrive_run(&tx, exec)?.ok_or(SqliteError::ExecutionNotFound(exec))?;
         if run.state != "RUNNING" {
@@ -113,12 +139,18 @@ impl SqliteRuntime {
     /// A missing row counts as skipped. Each other refusal goes into the
     /// failures. The result has `matched` at zero, and the caller sets it.
     ///
-    /// A replay schedules no task here, so this call has no spread window.
+    /// `spread_secs` spreads the rows over a window, as on Postgres. Only
+    /// the deliveries of `CALLBACK` rows wait for their slots. A run row
+    /// schedules nothing here.
     ///
     /// # Errors
     ///
     /// Returns no error of its own. Each row error goes into the result.
-    pub fn replay_dead_letter_batch(&mut self, ids: &[Uuid]) -> SqliteResult<BulkDlqResult> {
+    pub fn replay_dead_letter_batch(
+        &mut self,
+        ids: &[Uuid],
+        spread_secs: Option<u64>,
+    ) -> SqliteResult<BulkDlqResult> {
         let mut result = BulkDlqResult {
             matched: 0,
             acted_on: 0,
@@ -127,8 +159,10 @@ impl SqliteRuntime {
             dry_run: false,
             failures: Vec::new(),
         };
-        for &id in ids {
-            match self.replay_dead_letter(id) {
+        let window = redrive_spread_window(spread_secs, ids.len());
+        let schedule = redrive_schedule((self.now_fn)(), window, ids);
+        for (&id, not_before) in ids.iter().zip(schedule) {
+            match self.replay_dead_letter_at(id, not_before) {
                 Ok(_) => {
                     result.acted_on += 1;
                     result.ids.push(id.to_string());
@@ -182,7 +216,7 @@ impl SqliteRuntime {
         if selection.filter.dry_run {
             return Ok(dry_run_result(matched, &ids));
         }
-        let mut result = self.replay_dead_letter_batch(&ids)?;
+        let mut result = self.replay_dead_letter_batch(&ids, selection.filter.spread_secs)?;
         result.matched = matched;
         Ok(result)
     }
@@ -269,6 +303,9 @@ impl SqliteRuntime {
     /// run reopens. The outcome then carries the id of the run, because a
     /// run here has no task row.
     ///
+    /// A `CALLBACK` row redrives its completion delivery and carries the
+    /// delivery id. A run with no such delivery skips, and the row stays.
+    ///
     /// # Errors
     ///
     /// Returns [`SqliteError::DeadLetterRefused`] for a run in another
@@ -296,6 +333,18 @@ impl SqliteRuntime {
         let Some(row) = stored::get(&tx, id)? else {
             return Ok(RedriveOutcome::Skipped);
         };
+        if is_callback(&row) {
+            // An unknown delivery is a no-op, as a second redrive is. The
+            // dead letter then stays, as on Postgres.
+            return match redrive_callback(&tx, &row, not_before, now) {
+                Ok(delivery) => {
+                    tx.commit()?;
+                    Ok(RedriveOutcome::Redriven(delivery))
+                }
+                Err(SqliteError::DeadLetterNotFound(_)) => Ok(RedriveOutcome::Skipped),
+                Err(error) => Err(error),
+            };
+        }
         let exec = run_of(&row)?;
         let run = stored::redrive_run(&tx, exec)?.ok_or(SqliteError::ExecutionNotFound(exec))?;
         if LIVE_STATES.contains(&run.state.as_str()) {
@@ -473,6 +522,55 @@ fn aggregate(
         filtered_total,
         groups: groups.into_values().collect(),
     })
+}
+
+/// Whether `row` is the dead letter of a completion delivery. The match
+/// ignores case, as on Postgres.
+fn is_callback(row: &DeadLetter) -> bool {
+    row.task_type
+        .eq_ignore_ascii_case(autumn_harvest::completion_callback::CALLBACK_DEAD_LETTER_TASK_TYPE)
+}
+
+/// Redrive the delivery of the `CALLBACK` dead letter `row` in `tx`, as the
+/// Postgres `redrive_callback_dead_letter` does. Returns the delivery id.
+///
+/// The delivery becomes due at `not_before`, or at `now` without a slot.
+/// A delivery id is stable across redrives, so it stands in for the id of
+/// a new task.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::DeadLetterNotFound`] when the run has no such
+/// delivery. Returns [`SqliteError::DeadLetterRefused`] with the Postgres
+/// text for a row with no run, or for a delivery that is not `FAILED`.
+fn redrive_callback(
+    tx: &rusqlite::Connection,
+    row: &DeadLetter,
+    not_before: Option<Timestamp>,
+    now: Timestamp,
+) -> SqliteResult<Uuid> {
+    let exec = row
+        .workflow_exec_id
+        .map(ExecutionId::from_uuid)
+        .ok_or_else(|| {
+            SqliteError::DeadLetterRefused(format!(
+                "dead-letter {} is a CALLBACK entry with no workflow_exec_id",
+                row.id
+            ))
+        })?;
+    let due = not_before.unwrap_or(now).as_millisecond();
+    let delivery = row.original_task_id;
+    match callbacks::redrive(tx, exec, delivery, due, now.as_microsecond())? {
+        DeliveryRedriveOutcome::Redriven => Ok(delivery),
+        DeliveryRedriveOutcome::NotFound => Err(SqliteError::DeadLetterNotFound(row.id)),
+        DeliveryRedriveOutcome::NotFailed { current_state } => {
+            Err(SqliteError::DeadLetterRefused(format!(
+                "cannot replay dead-letter {}: completion delivery {delivery} is \
+                 {current_state}, not FAILED",
+                row.id
+            )))
+        }
+    }
 }
 
 /// The run of the dead letter `row`.

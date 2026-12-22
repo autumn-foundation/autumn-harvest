@@ -903,6 +903,25 @@ config on both backends. On SQLite each file sends its own deliveries:
   input of its `CALLBACK` dead letter, also after a purge. The state and
   the schedule of the delivery stay. The codec rotation sweeps both.
 
+Two admin routes manage the delivery rows of a run. Both routes need no
+config, and both keep the Postgres paths, status codes, bodies and audit
+rows:
+
+- `GET /workflows/{id}/completion-deliveries` lists the rows of the run
+  by callback index. An unknown run is an empty `200`. It adds no audit
+  row.
+- `POST /workflows/{id}/completion-deliveries/{delivery_id}/redrive`
+  resets a `FAILED` row to `PENDING` and deletes its `CALLBACK` dead
+  letter. It answers `202`. A row in another state answers `200` with
+  `outcome: "not_failed"`. A row of another run is a `404`.
+- The redrive raises the attempt cap by its own value and keeps the
+  attempt, as on Postgres. The row is due at once.
+- Only a redrive writes a `succeeded` audit row. A `404` and a
+  `not_failed` answer write a `failed` row with the reason. A delivery id
+  that does not parse is a `404` with no audit row.
+- A replay or a redrive of a `CALLBACK` dead letter redrives its delivery
+  in the same way. See [Dead-letter routes](#dead-letter-routes).
+
 See [Completion callbacks](sqlite-backend.md#completion-callbacks) for the
 runtime calls.
 
@@ -1039,6 +1058,8 @@ stores, so it can be a subset of the Postgres body.
 | `POST /dead-letters/replay`, `/dead-letters/discard` | admin only. A JSON body or a Vantage form. `dry_run` previews |
 | `POST /dead-letters/{id}/replay` | admin only. Each call adds one audit row |
 | `POST /dlq/redrive` | admin only. `dry_run` previews. A real redrive adds one audit row |
+| `GET /workflows/{id}/completion-deliveries` | admin only. The delivery rows of the run, by callback index. See [Completion callbacks](#completion-callbacks) |
+| `POST /workflows/{id}/completion-deliveries/{delivery_id}/redrive` | admin only. Each call with a valid delivery id adds one audit row |
 
 `GET /workflows/{id}/result` follows the Postgres polling contract. A run
 that is not terminal answers `204` with `Retry-After: 1`. A terminal run
@@ -1080,7 +1101,7 @@ links the epic. These are the routes of these groups:
 - the queue, worker, build routing and task eligibility routes, and
   `PATCH /tasks/{id}` (#2948);
 - `GET /admin/status` and `GET /admin/shards/health` (#2949);
-- the completion deliveries and the diagnosis (#2941).
+- the diagnosis (#2941).
 
 The test `route_parity` in the SQLite plugin suite holds this list. It fails
 when a listed route is served, or when a route answers `501` and is not
@@ -1634,8 +1655,12 @@ each tenant through its own tenant route.
 
 A run here has no task row, and the drive pass drives each running run.
 So a replay deletes the row and enqueues nothing. The single replay
-answers the run id as `task_id`, and a bulk replay ignores
-`spread_secs`. A row whose run is gone is a `404` here. A list row reads
+answers the run id as `task_id`. A row whose run is gone is a `404` here.
+
+A `CALLBACK` row redrives its completion delivery, as on Postgres. The
+single replay then answers the delivery id as `task_id`. A delivery that
+is not `FAILED` is a `400` with the Postgres text. A bulk replay spreads
+the redriven deliveries over `spread_secs`. A run row ignores the window. A list row reads
 its runbook from the registered workflow type, which is the value that
 Postgres copies at the start.
 

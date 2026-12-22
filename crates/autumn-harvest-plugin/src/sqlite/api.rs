@@ -486,6 +486,7 @@ fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         .merge(super::circuits::routes(flags))
         .merge(super::gates::routes(flags))
         .merge(super::completion_triggers::routes(flags))
+        .merge(super::completion_callbacks::routes(flags))
         .merge(super::rate_limits::routes(flags))
         .merge(super::schedule_history::routes(flags))
         .merge(super::schedule_forecast::routes())

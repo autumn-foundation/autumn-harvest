@@ -165,3 +165,18 @@ codec rotation sweeps the delivery payload and the dead letter input, and
 loses to an erasure. Tests: `retention`, `retention_archive`, `erasure`
 and `codec_rotation` in the SQLite integration suite, and
 `completion_callback_parity` in the SQLite plugin suite.
+
+**The SQLite plugin serves the completion delivery routes.** `GET
+/workflows/{id}/completion-deliveries` and `POST
+/workflows/{id}/completion-deliveries/{delivery_id}/redrive` answered
+`501` on SQLite before. They now answer the Postgres status codes, bodies
+and audit rows, and both backends build each body with the same helpers.
+`SqliteRuntime::redrive_completion_delivery` resets a `FAILED` row with the
+shared `redrive_plan` and deletes its `CALLBACK` dead letter. A replay or
+a redrive of a `CALLBACK` dead letter now redrives its delivery on SQLite,
+and a bulk replay spreads the deliveries over `spread_secs`. On both
+backends, a redrive of an unknown delivery or of a delivery that is not
+`FAILED` now writes a `failed` audit row with the reason. Postgres wrote
+`succeeded` before. Tests: `completion_callback` in the SQLite integration
+suite, `completion_callback_parity` in the SQLite plugin suite, and
+`completion_deliveries_integration` on Postgres.

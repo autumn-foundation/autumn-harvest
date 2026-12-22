@@ -10,13 +10,20 @@
 //! Postgres scanner does. The runtime module
 //! `runtime::callback_delivery` drives it.
 //!
+//! The management routes list the rows of a run and redrive a `FAILED`
+//! row here. A replay of a `CALLBACK` dead letter uses the same redrive.
+//!
 //! The JSON columns keep the Postgres JSON. `next_attempt_at` holds epoch
 //! milliseconds, and the `_us` columns hold epoch microseconds.
 
 use std::collections::HashMap;
 
-use autumn_harvest::completion_callback::{PlannedDelivery, callback_dead_letter};
+use autumn_harvest::completion_callback::{
+    CALLBACK_DEAD_LETTER_TASK_TYPE, DeliveryRedriveOutcome, DeliveryView, PlannedDelivery,
+    callback_dead_letter, redrive_plan,
+};
 use autumn_harvest::payload_codec::PayloadCodecs;
+use autumn_harvest::time::Timestamp;
 use autumn_harvest::types::ExecutionId;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::Value;
@@ -379,4 +386,145 @@ pub fn next_due_at(conn: &Connection) -> SqliteResult<Option<i64>> {
              WHERE state IN ('PENDING', 'INFLIGHT')",
         )?
         .query_row([], |row| row.get(0))?)
+}
+
+/// The columns of one listed delivery row, in the order of the list query.
+type ListedRow = (
+    String,
+    i32,
+    String,
+    String,
+    String,
+    i32,
+    i32,
+    i64,
+    Option<i32>,
+    Option<String>,
+    i64,
+    Option<i64>,
+);
+
+/// The delivery rows of `exec`, in `callback_index` order, as the Postgres
+/// `list_deliveries_for_execution` reads them.
+///
+/// The unique key on `(exec_id, callback_index)` serves the filter and the
+/// order, so the read touches only the rows of the run.
+///
+/// # Errors
+///
+/// Returns a persistence error, or [`SqliteError::Corrupt`] for a stored
+/// value that does not parse.
+pub fn list_for_execution(conn: &Connection, exec: ExecutionId) -> SqliteResult<Vec<DeliveryView>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, callback_index, target_url, terminal_state, state, attempt, max_attempts, \
+                next_attempt_at, last_status, last_error, created_at_us, delivered_at_us \
+           FROM harvest_completion_deliveries WHERE exec_id = ?1 \
+          ORDER BY callback_index",
+    )?;
+    let rows = stmt.query_map([exec.to_string()], |row| {
+        Ok((
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get(4)?,
+            row.get(5)?,
+            row.get(6)?,
+            row.get(7)?,
+            row.get(8)?,
+            row.get(9)?,
+            row.get(10)?,
+            row.get(11)?,
+        ))
+    })?;
+    rows.map(|row| view(row?)).collect()
+}
+
+/// The neutral view of one listed row.
+fn view(row: ListedRow) -> SqliteResult<DeliveryView> {
+    let (
+        id,
+        callback_index,
+        target_url,
+        terminal_state,
+        state,
+        attempt,
+        max_attempts,
+        next_attempt_ms,
+        last_status,
+        last_error,
+        created_us,
+        delivered_us,
+    ) = row;
+    Ok(DeliveryView {
+        id: parse_id(&id)?,
+        callback_index,
+        target_url,
+        terminal_state,
+        state,
+        attempt,
+        max_attempts,
+        next_attempt_at: Timestamp::from_millisecond(next_attempt_ms)
+            .map_err(|e| SqliteError::Corrupt(format!("delivery next_attempt_at: {e}")))?,
+        last_status,
+        last_error,
+        created_at: from_micros(created_us)?,
+        delivered_at: delivered_us.map(from_micros).transpose()?,
+    })
+}
+
+fn from_micros(us: i64) -> SqliteResult<Timestamp> {
+    Timestamp::from_microsecond(us)
+        .map_err(|e| SqliteError::Corrupt(format!("delivery time {us}: {e}")))
+}
+
+/// Redrive the `FAILED` delivery `delivery_id` of `exec`, as the Postgres
+/// `redrive_delivery_at` does. The next attempt is due at `next_attempt_ms`
+/// epoch milliseconds, and `now_us` is the time of the write.
+///
+/// The shared [`redrive_plan`] decides the outcome. A row of another run
+/// reads as an unknown row, so a caller never learns of a delivery outside
+/// the run that it names. A redrive moves the row to `PENDING`, raises its
+/// attempt cap and clears its last result. It keeps the attempt, because an
+/// attempt number must never repeat. It deletes the `CALLBACK` dead letter
+/// of the row too.
+///
+/// The caller holds the transaction, so the row and the dead letter change
+/// together.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub fn redrive(
+    conn: &Connection,
+    exec: ExecutionId,
+    delivery_id: Uuid,
+    next_attempt_ms: i64,
+    now_us: i64,
+) -> SqliteResult<DeliveryRedriveOutcome> {
+    let id = delivery_id.to_string();
+    let run = exec.to_string();
+    let current: Option<(String, i32)> = conn
+        .prepare_cached(
+            "SELECT state, max_attempts FROM harvest_completion_deliveries \
+             WHERE id = ?1 AND exec_id = ?2",
+        )?
+        .query_row([&id, &run], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    let plan = redrive_plan(current);
+    let Some(max_attempts) = plan.max_attempts else {
+        return Ok(plan.outcome);
+    };
+    conn.prepare_cached(
+        "UPDATE harvest_completion_deliveries \
+         SET state = 'PENDING', max_attempts = ?3, next_attempt_at = ?4, last_status = NULL, \
+             last_error = NULL, updated_at_us = ?5 \
+         WHERE id = ?1 AND exec_id = ?2 AND state = 'FAILED'",
+    )?
+    .execute(params![id, run, max_attempts, next_attempt_ms, now_us])?;
+    conn.prepare_cached(
+        "DELETE FROM harvest_dead_letters WHERE original_task_id = ?1 AND task_type = ?2",
+    )?
+    .execute(params![id, CALLBACK_DEAD_LETTER_TASK_TYPE])?;
+    Ok(DeliveryRedriveOutcome::Redriven)
 }

@@ -53,6 +53,14 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 |---|---|---|
 | 1 | `INSERT INTO harvest_completion_deliveries (id, exec_id, callback_index, workflow_name, workflow_id, ...` | no table |
 
+## `list_for_execution`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT id, callback_index, target_url, terminal_state, state, attempt, max_attempts, next_attempt_a...` | `harvest_completion_deliveries`: Search on `sqlite_autoindex_harvest_completion_deliveries_2` |
+
 ## `next_due_at`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: none.
@@ -60,6 +68,16 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 | # | Statement | Access |
 |---|---|---|
 | 1 | `SELECT MIN(next_attempt_at) FROM harvest_completion_deliveries WHERE state IN ('PENDING', 'INFLIGHT'...` | `harvest_completion_deliveries`: Search on `idx_harvest_completion_deliveries_due` |
+
+## `redrive`
+
+Statements: 3. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT state, max_attempts FROM harvest_completion_deliveries WHERE id = ?1 AND exec_id = ?2` | `harvest_completion_deliveries`: Search on `sqlite_autoindex_harvest_completion_deliveries_1` |
+| 2 | `UPDATE harvest_completion_deliveries SET state = 'PENDING', max_attempts = ?3, next_attempt_at = ?4...` | `harvest_completion_deliveries`: Search on `sqlite_autoindex_harvest_completion_deliveries_1` |
+| 3 | `DELETE FROM harvest_dead_letters WHERE original_task_id = ?1 AND task_type = ?2` | `harvest_dead_letters`: Search on `idx_harvest_dead_letters_original_task` |
 
 ## `reread_payloads`
 

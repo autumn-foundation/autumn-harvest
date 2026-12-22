@@ -4,10 +4,15 @@
 //! file holds the dead letters of its own runs, so a fleet file and the
 //! control file each answer for their runs alone.
 //!
-//! A history cap is the one writer here. The seal of the run writes the row
-//! in the transaction that appends `WorkflowFailed`, as the Postgres worker
-//! does. The run has no workflow task row on this backend. So the row takes
-//! a fresh `original_task_id`, the `default` queue and one attempt.
+//! A history cap is the one run writer here. The seal of the run writes the
+//! row in the transaction that appends `WorkflowFailed`, as the Postgres
+//! worker does. The run has no workflow task row on this backend. So the row
+//! takes a fresh `original_task_id`, the `default` queue and one attempt.
+//!
+//! The completion delivery pump writes the other rows, in
+//! [`crate::completion_callback`]. Such a `CALLBACK` row names its delivery
+//! in `original_task_id`. A replay or a redrive of it redrives the delivery,
+//! and never touches the run.
 //!
 //! The filters and the cause classifiers are the shared ones of
 //! [`autumn_harvest::dlq_model`]. The SQL here selects rows, and the shared

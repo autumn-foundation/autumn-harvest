@@ -1286,6 +1286,11 @@ CREATE INDEX IF NOT EXISTS idx_harvest_dead_letters_quota
 -- The purge and the redrive filter read the rows of one run.
 CREATE INDEX IF NOT EXISTS idx_harvest_dead_letters_exec
     ON harvest_dead_letters (exec_id);
+-- A delivery redrive deletes the `CALLBACK` row of its delivery, as the
+-- Postgres `idx_harvest_dl_original_task` serves it. `CREATE INDEX IF NOT
+-- EXISTS` adds it to an older file.
+CREATE INDEX IF NOT EXISTS idx_harvest_dead_letters_original_task
+    ON harvest_dead_letters (original_task_id);
 
 -- The slot identity of this file. A fleet claims it once, and each id that
 -- the file mints encodes the slot. A slot fits in the 16 bits of an id, and

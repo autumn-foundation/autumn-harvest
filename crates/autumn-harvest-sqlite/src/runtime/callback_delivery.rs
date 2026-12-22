@@ -310,37 +310,55 @@ impl SqliteRuntime {
         stored::next_due_at(&self.conn)
     }
 
-    /// The delivery rows of `exec`, in `callback_index` order.
+    /// The delivery rows of `exec`, in `callback_index` order, as the
+    /// Postgres `list_deliveries_for_execution` reads them. An unknown run
+    /// has no rows.
     ///
     /// # Errors
     ///
-    /// Returns a persistence error.
-    pub fn completion_deliveries(&self, _exec: ExecutionId) -> SqliteResult<Vec<DeliveryView>> {
-        Err(crate::error::SqliteError::corrupt("not built"))
+    /// Returns a persistence error, or a corrupt stored value.
+    pub fn completion_deliveries(&self, exec: ExecutionId) -> SqliteResult<Vec<DeliveryView>> {
+        stored::list_for_execution(&self.conn, exec)
     }
 
-    /// Redrive the `FAILED` delivery `delivery_id` of `exec`.
+    /// Redrive the `FAILED` delivery `delivery_id` of `exec`, as the
+    /// Postgres `redrive_delivery` does. The next attempt is due now.
+    ///
+    /// The row and its `CALLBACK` dead letter change in one transaction. A
+    /// row of another run is [`DeliveryRedriveOutcome::NotFound`], as an
+    /// unknown row is. The pump takes a redriven row on its next pass.
     ///
     /// # Errors
     ///
-    /// Returns a persistence error.
+    /// Returns a persistence error. Nothing changes then.
     pub fn redrive_completion_delivery(
         &mut self,
-        _exec: ExecutionId,
-        _delivery_id: uuid::Uuid,
+        exec: ExecutionId,
+        delivery_id: uuid::Uuid,
     ) -> SqliteResult<DeliveryRedriveOutcome> {
-        Err(crate::error::SqliteError::corrupt("not built"))
+        let now = (self.now_fn)();
+        let tx = self.conn.transaction()?;
+        let outcome = stored::redrive(
+            &tx,
+            exec,
+            delivery_id,
+            now.as_millisecond(),
+            now.as_microsecond(),
+        )?;
+        tx.commit()?;
+        Ok(outcome)
     }
 }
 
 impl crate::visibility::SqliteReader {
-    /// The delivery rows of `exec`, in `callback_index` order.
+    /// The delivery rows of `exec`, as
+    /// [`SqliteRuntime::completion_deliveries`] reads them.
     ///
     /// # Errors
     ///
-    /// Returns a persistence error.
-    pub fn completion_deliveries(&self, _exec: ExecutionId) -> SqliteResult<Vec<DeliveryView>> {
-        Err(crate::error::SqliteError::corrupt("not built"))
+    /// Returns a persistence error, or a corrupt stored value.
+    pub fn completion_deliveries(&self, exec: ExecutionId) -> SqliteResult<Vec<DeliveryView>> {
+        stored::list_for_execution(&self.conn, exec)
     }
 }
 

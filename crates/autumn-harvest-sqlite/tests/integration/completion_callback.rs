@@ -1895,8 +1895,8 @@ async fn redrive_dead_letter_delegates_a_callback_row_to_completion_delivery_red
     assert_eq!(f.row(exec).0, "PENDING", "the delivery is redriven");
     assert_eq!(
         f.rt.describe(exec).unwrap().summary.state.value(),
-        Some(&"COMPLETED".to_string()),
-        "a callback redrive never reopens the run"
+        Some(&"FAILED".to_string()),
+        "a callback redrive never reopens the failed run"
     );
 
     let again = f.rt.redrive_dead_letter(dead_letter, None).unwrap();

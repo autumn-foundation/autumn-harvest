@@ -1217,6 +1217,7 @@ workflow type and the quota key of the run.
 | `dead_letter_count()` | The number of stored rows. |
 | `aggregate_dead_letters(params)` | The rows grouped by a dimension, with the shared grouping of the Postgres route. |
 | `replay_dead_letter(id)` | Consumes the row of a `RUNNING` run. A run in any other state returns `WorkflowNotRunning`, as on Postgres. |
+| `replay_dead_letter_batch(ids, spread_secs)` | Replays each row in its own transaction. A missing row is skipped. |
 | `bulk_replay_dead_letters(filter)` | Replays each matching row, and reports each refused row in `failures`. |
 | `discard_dead_letters_batch(ids)` and `bulk_discard_dead_letters(filter)` | Delete rows. A missing id is skipped. A dry run of a bulk filter deletes nothing. |
 | `redrive_dead_letter(id, reason)` | Reopens a `FAILED` run, as the Postgres redrive does. |
@@ -1229,6 +1230,12 @@ clears. A row of a `RUNNING` or `PAUSED` run is a skip, and the row goes. A
 run in another state is refused, and so is a run with an erased input. A
 spread redrive holds each run until its slot, through the start time of the
 run. The redriven history replays on the core `WorkflowReplayer`.
+
+A `CALLBACK` dead letter belongs to a completion delivery, not to a run.
+A replay or a redrive of one calls `redrive_completion_delivery` and never
+touches the run. It returns the delivery id. A delivery that is not
+`FAILED` is `DeadLetterRefused`, with the Postgres text. A spread replay or
+redrive makes each delivery due at its slot.
 
 The quota check counts the stored dead letters of a key against
 `max_dead_letters`. `purge_terminal` deletes the dead letters of each run
@@ -2508,6 +2515,16 @@ The delivery pump sends the rows, as the Postgres scanner does:
   payload that the row holds then, so it never restores an erased body.
 - `fire_due_completion_deliveries` runs the three steps for an embedded
   app. `completion_delivery_due_at` gives the next due time.
+
+Two methods manage the delivery rows of a run, as the Postgres routes do:
+
+- `completion_deliveries(exec)` lists the rows by callback index.
+  `SqliteReader` has the same read.
+- `redrive_completion_delivery(exec, delivery_id)` resets a `FAILED` row
+  with the shared `redrive_plan`, and deletes its `CALLBACK` dead letter in
+  the same transaction. It raises the attempt cap and keeps the attempt.
+  A row in another state is `NotFailed`, and a row of another run is
+  `NotFound`. Neither one changes a row.
 
 Two Postgres scanner tests have no twin here. One file is one shard, so
 `scanner_scopes_claims_to_the_assigned_shard_when_shards_share_a_pool` and

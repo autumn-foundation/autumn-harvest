@@ -32,11 +32,27 @@ tables = ["harvest_completion_deliveries"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/completion_callback.md"
 
+["list_for_execution"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_completion_deliveries"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/completion_callback.md"
+
 ["next_due_at"]
 driver = "per_tick"
 backend = ["sqlite"]
 kind = ["read"]
 tables = ["harvest_completion_deliveries"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/completion_callback.md"
+
+["redrive"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_completion_deliveries", "harvest_dead_letters"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/completion_callback.md"
 

@@ -1,21 +1,49 @@
-//! The completion-callback delivery pump of a SQLite app.
+//! The completion-callback delivery pump of a SQLite app, and the routes
+//! of its delivery rows.
 //!
-//! It is the twin of the Postgres scanner that the timeout checker runs.
-//! The claim and the apply are writes, so each one runs on the driver task,
-//! in turn with every other write. The posts run on this task. The driver
-//! then stays free while a target answers.
+//! The pump is the twin of the Postgres scanner that the timeout checker
+//! runs. The claim and the apply are writes, so each one runs on the driver
+//! task, in turn with every other write. The posts run on this task. The
+//! driver then stays free while a target answers.
 //!
 //! The control file and each open fleet tenant file run their own pump. A
 //! closed tenant runs none: its wake sends the due deliveries before the
 //! fleet closes it again.
+//!
+//! The routes keep the Postgres paths, status codes, bodies and audit rows.
+//! Both backends build each body and each audit row with the same helpers:
+//!
+//! - `GET /workflows/{id}/completion-deliveries` lists the rows of a run.
+//!   An unknown run is an empty `200`.
+//! - `POST /workflows/{id}/completion-deliveries/{delivery_id}/redrive`
+//!   resets one `FAILED` row and deletes its dead letter.
+//!
+//! Both routes need harvest admin, as on Postgres. Neither route needs a
+//! callback config.
+
+// An audit route label such as `POST /workflows/{id}/x` names an axum path
+// parameter, not a format argument.
+#![allow(clippy::literal_string_with_formatting_args)]
 
 use std::time::Duration;
 
+use autumn_harvest::audit::{OP_CALLBACK_REDRIVE, STATUS_FAILED, TARGET_CALLBACK_DELIVERY};
 use autumn_harvest_sqlite::{COMPLETION_DELIVERY_BATCH, DeliveryReport};
+use autumn_web::error::AutumnError;
+use autumn_web::reexports::axum;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::{get, post};
+use axum::{Json, Router, middleware};
+use serde::Deserialize;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use super::HarvestSqliteError;
+use super::api::{ApiState, map_error, parse_exec};
 use super::handle::HarvestSqlite;
+use super::ops::{Audit, audit_row};
+use crate::api::{CompletionDeliveryResponse, HarvestApiState, RedriveCompletionDeliveryResponse};
 
 /// What one turn of the pump did.
 #[derive(Debug, PartialEq, Eq)]
@@ -138,6 +166,84 @@ async fn apply(harvest: &HarvestSqlite, report: DeliveryReport) -> Turn {
             Turn::Idle
         }
     }
+}
+
+/// The delivery routes, behind the admin gate.
+pub(super) fn routes(flags: &HarvestApiState) -> Router<ApiState> {
+    let admin = middleware::from_fn_with_state(flags.clone(), crate::api::require_harvest_admin);
+    Router::new()
+        .route(
+            "/workflows/{id}/completion-deliveries",
+            get(list_deliveries).route_layer(admin.clone()),
+        )
+        .route(
+            "/workflows/{id}/completion-deliveries/{delivery_id}/redrive",
+            post(redrive_delivery).route_layer(admin),
+        )
+}
+
+/// The `{id}` segment. A tenant route adds the tenant to the path, so a
+/// bare `Path<String>` would refuse it.
+#[derive(Deserialize)]
+struct SqliteDeliveryRunParams {
+    id: String,
+}
+
+/// The `{id}` and `{delivery_id}` segments.
+#[derive(Deserialize)]
+struct SqliteDeliveryParams {
+    id: String,
+    delivery_id: String,
+}
+
+/// `GET /workflows/{id}/completion-deliveries`.
+///
+/// It reads on the read connection and writes no audit row, as on
+/// Postgres. A bad id is a `400`.
+async fn list_deliveries(
+    State(state): State<ApiState>,
+    Path(SqliteDeliveryRunParams { id }): Path<SqliteDeliveryRunParams>,
+) -> Result<Json<Vec<CompletionDeliveryResponse>>, AutumnError> {
+    let exec = parse_exec(&id)?;
+    let views = state
+        .handle()?
+        .read(move |reader| reader.completion_deliveries(exec))
+        .await
+        .map_err(map_error)?;
+    Ok(Json(crate::api::delivery_rows(views)))
+}
+
+/// `POST /workflows/{id}/completion-deliveries/{delivery_id}/redrive`.
+///
+/// A delivery id that does not parse is a `404` with no audit row, as on
+/// Postgres. Each other answer writes one audit row with its real outcome.
+async fn redrive_delivery(
+    State(state): State<ApiState>,
+    Path(SqliteDeliveryParams { id, delivery_id }): Path<SqliteDeliveryParams>,
+    headers: HeaderMap,
+) -> Result<(StatusCode, Json<RedriveCompletionDeliveryResponse>), AutumnError> {
+    let exec = parse_exec(&id)?;
+    let Ok(delivery) = uuid::Uuid::parse_str(&delivery_id) else {
+        return Err(crate::api::unknown_delivery(&delivery_id));
+    };
+    let result = state
+        .handle()?
+        .run(move |runtime| runtime.redrive_completion_delivery(exec, delivery))
+        .await
+        .map_err(map_error)
+        .and_then(|outcome| outcome.map_err(|error| map_error(HarvestSqliteError::from(error))));
+    let (status, summary) = match &result {
+        Ok(outcome) => crate::api::redrive_audit(outcome, &delivery_id),
+        Err(error) => (STATUS_FAILED, Some(error.to_string())),
+    };
+    let row = Audit {
+        operation: OP_CALLBACK_REDRIVE,
+        target_type: TARGET_CALLBACK_DELIVERY,
+        target_id: Some(&delivery_id),
+        route: crate::api::REDRIVE_DELIVERY_ROUTE,
+    };
+    audit_row(&state, &headers, &row, status, summary.as_deref(), None).await;
+    crate::api::redrive_answer(result?, exec.to_string(), delivery_id)
 }
 
 #[cfg(test)]
