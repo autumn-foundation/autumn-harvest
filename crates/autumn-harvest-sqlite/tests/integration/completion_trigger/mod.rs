@@ -173,8 +173,8 @@ fn infos() -> Vec<WorkflowInfo> {
 // ── Metrics ─────────────────────────────────────────────────────────────────
 
 /// A recorder that keeps each fire and each skip of a trigger, each
-/// admission block and bypass, each supersede and cancelled end, and each
-/// quota refusal.
+/// admission block and bypass, and each supersede and cancelled end. It
+/// also keeps each quota refusal.
 #[derive(Default)]
 struct Capture {
     fires: Mutex<Vec<(String, String)>>,
