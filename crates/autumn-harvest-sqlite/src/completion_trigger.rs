@@ -283,7 +283,9 @@ pub fn load_fire(
 /// because the relay has not delivered it. A fire whose source run has a
 /// row stays, because it stops a second fire of that run.
 ///
-/// The cursor moves past each kept fire, so the GC reads it once per call.
+/// The cursor moves past each kept fire of an older batch. The index seeks
+/// on `fired_at_us` only, so a batch reads again the kept fires that share
+/// the last `fired_at_us` of the batch before.
 /// The query names the age index, so the planner never sorts the table.
 const EXPIRED_FIRES: &str = "\
     SELECT f.fired_at_us, f.source_exec_id, f.trigger_id \

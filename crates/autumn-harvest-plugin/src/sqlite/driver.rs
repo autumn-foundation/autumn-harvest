@@ -451,15 +451,18 @@ impl Retention {
         self.config.summary_gc_active() && !self.config.dry_run
     }
 
-    /// Remove the summaries past the summary age, as the Postgres loop does
-    /// once per tick. A failure is logged and changes no tick count, as on
+    /// Remove the summaries and the completion trigger fires past the summary
+    /// age, as the Postgres loop does once per tick. A failure is logged and changes no tick count, as on
     /// Postgres. The runtime records the deletion counter.
     fn collect_summaries(&self, runtime: &mut SqliteRuntime) {
         let Some(policy) = self.config.summary.filter(|_| self.collects_summaries()) else {
             return;
         };
         if let Err(error) = runtime.purge_expired_summaries(&policy, false) {
-            tracing::warn!(%error, "harvest-sqlite execution-summary GC failed");
+            tracing::warn!(
+                %error,
+                "harvest-sqlite execution-summary or completion-trigger fire GC failed"
+            );
         }
     }
 
