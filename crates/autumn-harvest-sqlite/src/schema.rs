@@ -58,6 +58,9 @@
 //! - `harvest_entity_state` — the newest state snapshot of each entity key
 //!   (issue #2259), as on Postgres. A trigger writes it. See
 //!   [`entity_state`](crate::entity_state).
+//! - `harvest_external_outbox_pending` — each external signal, cancel or
+//!   await request with no outcome yet (issue #2724), as on Postgres. Two
+//!   triggers write it. The open installs it with the other projections.
 //! - `harvest_llm_ledger` — the agent cost ledger (issue #2275). One row per
 //!   LLM call of a completed activity attempt, keyed `(exec_id, event_seq,
 //!   call_index)`. See [`llm_ledger`](crate::llm_ledger).

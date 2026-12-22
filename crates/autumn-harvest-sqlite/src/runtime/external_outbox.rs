@@ -13,9 +13,11 @@ use autumn_harvest::types::ExternalAwaitId;
 use autumn_harvest::{ExecutionId, WorkflowEvent};
 use serde_json::Value;
 
-use super::SqliteRuntime;
+use super::{Fire, SqliteRuntime};
+use crate::composition;
 use crate::error::SqliteResult;
-use crate::outbox::{AwaitAnswer, CancelAnswer, ExternalRequest, SignalAnswer};
+use crate::outbox::{self, AwaitAnswer, CancelAnswer, ExternalRequest, SignalAnswer};
+use crate::store;
 
 impl SqliteRuntime {
     /// The pending external requests of the `RUNNING` runs of this file,
@@ -29,8 +31,15 @@ impl SqliteRuntime {
     ///
     /// Returns a persistence error if a read fails.
     pub fn external_requests(&self, limit: usize) -> SqliteResult<Vec<ExternalRequest>> {
-        let _ = (self, limit);
-        Ok(Vec::new())
+        let mut requests = Vec::new();
+        for row in outbox::pending(&self.conn, limit)? {
+            if let Some(event) = outbox::request_event(&self.conn, row.caller, row.seq)?
+                && let Some(request) = ExternalRequest::from_event(row, event)
+            {
+                requests.push(request);
+            }
+        }
+        Ok(requests)
     }
 
     /// Record `outcome` for `request` in one transaction of this file.
@@ -51,8 +60,18 @@ impl SqliteRuntime {
         request: &ExternalRequest,
         outcome: &WorkflowEvent,
     ) -> SqliteResult<bool> {
-        let _ = (self, request, outcome);
-        Ok(false)
+        if !request.is_outcome(outcome) {
+            return Ok(false);
+        }
+        let tx = self.conn.transaction()?;
+        if !outbox::is_pending(&tx, request.caller, request.seq)?
+            || composition::state_of(&tx, request.caller)?.as_deref() != Some("RUNNING")
+        {
+            return Ok(false);
+        }
+        store::append_event(&tx, request.caller, outcome)?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Fail `request` with `target_unknown` once its age passes `grace`.
@@ -71,8 +90,11 @@ impl SqliteRuntime {
         request: &ExternalRequest,
         grace: Duration,
     ) -> SqliteResult<bool> {
-        let _ = (self, request, grace);
-        Ok(false)
+        let now_us = (self.now_fn)().as_microsecond();
+        if !outbox::grace_expired(request.requested_at_us, now_us, grace) {
+            return Ok(false);
+        }
+        self.resolve_external_request(request, &request.target_unknown())
     }
 
     /// Deliver a relayed signal to `target`, a run of this file.
@@ -93,8 +115,12 @@ impl SqliteRuntime {
         payload: &Value,
         key: &str,
     ) -> SqliteResult<SignalAnswer> {
-        let _ = (self, target, by_id, signal_name, payload, key);
-        Ok(SignalAnswer::NotFound)
+        let now = (self.now_fn)().as_millisecond();
+        let tx = self.conn.transaction()?;
+        let answer =
+            composition::deliver_signal(&tx, target, by_id, (signal_name, payload), key, now)?;
+        tx.commit()?;
+        Ok(answer)
     }
 
     /// Deliver a relayed cancel to `target`, a run of this file.
@@ -103,8 +129,12 @@ impl SqliteRuntime {
     ///
     /// Returns a persistence error if the transaction fails.
     pub fn cancel_external_target(&mut self, target: ExecutionId) -> SqliteResult<CancelAnswer> {
-        let _ = (self, target);
-        Ok(CancelAnswer::NotFound)
+        let now = (self.now_fn)().as_millisecond();
+        let tx = self.conn.transaction()?;
+        let effects = super::completion::terminal_effects!(self);
+        let answer = composition::cancel_target(&tx, target, now, Fire::All(&effects))?;
+        tx.commit()?;
+        Ok(answer)
     }
 
     /// The answer of this file to the await `await_id` of `target`.
@@ -117,8 +147,7 @@ impl SqliteRuntime {
         await_id: ExternalAwaitId,
         target: ExecutionId,
     ) -> SqliteResult<AwaitAnswer> {
-        let _ = (self, await_id, target);
-        Ok(AwaitAnswer::NotFound)
+        composition::await_answer(&self.conn, await_id, target)
     }
 
     /// The run of the `(workflow_name, workflow_id)` chain in this file that
@@ -133,7 +162,6 @@ impl SqliteRuntime {
         workflow_id: &str,
         key: &str,
     ) -> SqliteResult<Option<ExecutionId>> {
-        let _ = (self, workflow_name, workflow_id, key);
-        Ok(None)
+        store::find_signal_key_in_chain(&self.conn, workflow_name, workflow_id, key)
     }
 }

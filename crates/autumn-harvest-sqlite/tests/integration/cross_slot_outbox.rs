@@ -163,8 +163,8 @@ fn request_of(rt: &SqliteRuntime, caller: ExecutionId) -> ExternalRequest {
     requests.into_iter().next().unwrap()
 }
 
-async fn assert_replays(rt: &SqliteRuntime, exec: ExecutionId, workflow: &str) {
-    let history = rt.load_history(exec).unwrap();
+/// Replay `history`, the stored history of `exec`, on the core.
+async fn assert_replays(history: Vec<WorkflowEvent>, exec: ExecutionId, workflow: &str) {
     let replayer = WorkflowReplayer::new().register_fn(workflow, handler_of(workflow));
     let snapshot = serde_json::from_value(json!({
         "workflow_name": workflow,
@@ -177,6 +177,59 @@ async fn assert_replays(rt: &SqliteRuntime, exec: ExecutionId, workflow: &str) {
     assert!(
         matches!(report.status, ReplayStatus::ReplaySucceeded),
         "`{workflow}` history must replay on the core:\n{report}"
+    );
+}
+
+/// Play the relay for each pending request of `fleet.own`, so each
+/// history ends and replays. `awaiting` is the caller of the await.
+fn play_the_relay(fleet: &mut Fleet, target: ExecutionId, awaiting: ExecutionId) {
+    for request in fleet.own.external_requests(100).unwrap() {
+        let outcome = match &request.kind {
+            ExternalRequestKind::Signal {
+                signal_id,
+                signal_name,
+                payload,
+                ..
+            } => {
+                let key = request.signal_dedup_key().unwrap();
+                let answer = fleet
+                    .other
+                    .deliver_external_signal(target, false, signal_name, payload, &key)
+                    .unwrap();
+                assert_eq!(answer, SignalAnswer::Delivered);
+                WorkflowEvent::ExternalSignalDelivered {
+                    signal_id: *signal_id,
+                }
+            }
+            ExternalRequestKind::Cancel { cancel_id, .. } => {
+                fleet.other.cancel_external_target(target).unwrap();
+                WorkflowEvent::ExternalCancelDelivered {
+                    cancel_id: *cancel_id,
+                }
+            }
+            _ => continue,
+        };
+        assert!(
+            fleet
+                .own
+                .resolve_external_request(&request, &outcome)
+                .unwrap()
+        );
+    }
+    let request = request_of(&fleet.own, awaiting);
+    let ExternalRequestKind::Await { await_id, .. } = request.kind else {
+        panic!("an await request: {request:?}");
+    };
+    let AwaitAnswer::Outcome(outcome) =
+        fleet.other.external_await_answer(await_id, target).unwrap()
+    else {
+        panic!("the cancelled target answers the await");
+    };
+    assert!(
+        fleet
+            .own
+            .resolve_external_request(&request, &outcome)
+            .unwrap()
     );
 }
 
@@ -234,55 +287,7 @@ async fn a_signal_to_another_slot_appends_requested_and_one_pending_row_only() {
         "nothing reached the target"
     );
 
-    // Play the relay for each request, so each history ends and replays.
-    for request in fleet.own.external_requests(100).unwrap() {
-        let outcome = match &request.kind {
-            ExternalRequestKind::Signal {
-                signal_id,
-                signal_name,
-                payload,
-                ..
-            } => {
-                let key = request.signal_dedup_key().unwrap();
-                let answer = fleet
-                    .other
-                    .deliver_external_signal(target, false, signal_name, payload, &key)
-                    .unwrap();
-                assert_eq!(answer, SignalAnswer::Delivered);
-                WorkflowEvent::ExternalSignalDelivered {
-                    signal_id: *signal_id,
-                }
-            }
-            ExternalRequestKind::Cancel { cancel_id, .. } => {
-                fleet.other.cancel_external_target(target).unwrap();
-                WorkflowEvent::ExternalCancelDelivered {
-                    cancel_id: *cancel_id,
-                }
-            }
-            _ => continue,
-        };
-        assert!(
-            fleet
-                .own
-                .resolve_external_request(&request, &outcome)
-                .unwrap()
-        );
-    }
-    let awaiting = request_of(&fleet.own, callers[2].0);
-    let ExternalRequestKind::Await { await_id, .. } = awaiting.kind else {
-        panic!("an await request: {awaiting:?}");
-    };
-    let AwaitAnswer::Outcome(outcome) =
-        fleet.other.external_await_answer(await_id, target).unwrap()
-    else {
-        panic!("the cancelled target answers the await");
-    };
-    assert!(
-        fleet
-            .own
-            .resolve_external_request(&awaiting, &outcome)
-            .unwrap()
-    );
+    play_the_relay(&mut fleet, target, callers[2].0);
     fleet.own.run_until_idle().await.unwrap();
     assert_eq!(outbox_rows(&fleet.own), 0);
     assert_eq!(completed(&fleet.own, callers[0].0), json!("delivered"));
@@ -292,7 +297,7 @@ async fn a_signal_to_another_slot_appends_requested_and_one_pending_row_only() {
         json!({ "failed": "target_cancelled" })
     );
     for (caller, workflow) in callers {
-        assert_replays(&fleet.own, caller, workflow).await;
+        assert_replays(fleet.own.load_history(caller).unwrap(), caller, workflow).await;
     }
 }
 
@@ -379,8 +384,18 @@ async fn an_outcome_resolves_the_row_in_one_source_transaction() {
         json!({ "from": "signaller" }),
         "the target got the signal once"
     );
-    assert_replays(&fleet.own, caller, "signal_reports").await;
-    assert_replays(&fleet.other, target, "waits_for_go").await;
+    assert_replays(
+        fleet.own.load_history(caller).unwrap(),
+        caller,
+        "signal_reports",
+    )
+    .await;
+    assert_replays(
+        fleet.other.load_history(target).unwrap(),
+        target,
+        "waits_for_go",
+    )
+    .await;
 }
 
 /// With more than one file, no target in hand is not yet `target_unknown`.
@@ -421,7 +436,12 @@ async fn target_unknown_waits_for_the_grace_window_with_more_than_one_slot() {
     fleet.own.run_until_idle().await.unwrap();
     for caller in callers {
         assert_eq!(completed(&fleet.own, caller), json!("target_unknown"));
-        assert_replays(&fleet.own, caller, "signal_reports").await;
+        assert_replays(
+            fleet.own.load_history(caller).unwrap(),
+            caller,
+            "signal_reports",
+        )
+        .await;
     }
     assert_eq!(outbox_rows(&fleet.own), 0);
 }

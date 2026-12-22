@@ -512,7 +512,12 @@ async fn a_driver_sends_the_progress_of_its_runs_to_its_hub() {
     let path = dir.path().join("driver.harvest.db");
     let runtime = Driver::open(&path, &registry).expect("open");
     let retention = Arc::new(Retention::new(&registry.retention));
-    let driver = Driver::start(runtime, Duration::from_millis(20), Arc::clone(&retention));
+    let driver = Driver::start(
+        runtime,
+        Duration::from_millis(20),
+        Arc::clone(&retention),
+        None,
+    );
     let reader = autumn_harvest_sqlite::SqliteReader::open(&path).expect("reader");
     let harvest = HarvestSqlite::new(
         driver.sender.clone(),
@@ -561,7 +566,12 @@ async fn a_driver_sends_the_change_notes_of_its_runs_to_its_hub() {
     let path = dir.path().join("notes.harvest.db");
     let runtime = Driver::open(&path, &registry).expect("open");
     let retention = Arc::new(Retention::new(&registry.retention));
-    let driver = Driver::start(runtime, Duration::from_millis(20), Arc::clone(&retention));
+    let driver = Driver::start(
+        runtime,
+        Duration::from_millis(20),
+        Arc::clone(&retention),
+        None,
+    );
     let reader = autumn_harvest_sqlite::SqliteReader::open(&path).expect("reader");
     let harvest = HarvestSqlite::new(
         driver.sender.clone(),
@@ -615,6 +625,7 @@ async fn a_tenant_driver_sends_the_progress_of_its_runs_to_its_hub() {
         autumn_web::fleet_layout::FleetDbKey::Slot(3),
         stop.clone(),
         Box::new(|| {}),
+        None,
         None,
     );
     let reader = autumn_harvest_sqlite::SqliteReader::open(&path).expect("reader");

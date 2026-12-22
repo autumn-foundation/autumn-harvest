@@ -1,8 +1,150 @@
 //! The outbox of the external requests that wait for an outcome.
+//!
+//! Postgres keeps `harvest_external_outbox_pending`, one row for each
+//! external signal, cancel or await request that has no outcome yet. A
+//! trigger on `harvest_events` writes it, and the outbox sweeps read it.
+//! This backend keeps the same table and the same trigger rules.
+//!
+//! - A request event adds a row, unless its run already holds an outcome
+//!   with the same id. A request with no id adds nothing.
+//! - An outcome event deletes the rows of its run with the same id.
+//!
+//! One file needs no relay: the caller transaction resolves each request.
+//! In slot mode a request to a run in another file stays pending. The
+//! plugin relay reads the pending rows, delivers each request in the target
+//! file, and appends the outcome in the caller file. The table is a
+//! candidate set, not an authority. Each resolve checks the row again in
+//! its own transaction.
 
 use autumn_harvest::types::{ExternalAwaitId, ExternalCancelId, ExternalSignalId, ExternalTarget};
 use autumn_harvest::{ExecutionId, WorkflowEvent};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
+
+use crate::error::{SqliteError, SqliteResult};
+
+/// The table, its indexes and the two projection triggers. Each statement
+/// is idempotent, so each open runs it.
+///
+/// The correlation id of a request or an outcome is the first of
+/// `signal_id`, `cancel_id` and `await_id` that the event holds. Each event
+/// holds one of them only. The type of the request names the kind, so a
+/// signal id never resolves a cancel row.
+const TABLE: &str = "
+CREATE TABLE IF NOT EXISTS harvest_external_outbox_pending (
+    exec_id        TEXT    NOT NULL,
+    seq            INTEGER NOT NULL,
+    request_type   TEXT    NOT NULL CHECK (request_type IN (
+        'ExternalSignalRequested', 'ExternalCancelRequested', 'ExternalAwaitRequested')),
+    correlation_id TEXT    NOT NULL,
+    requested_at   INTEGER NOT NULL,
+    PRIMARY KEY (exec_id, seq)
+);
+CREATE INDEX IF NOT EXISTS harvest_external_outbox_claim_idx
+    ON harvest_external_outbox_pending (requested_at, exec_id, seq);
+CREATE INDEX IF NOT EXISTS harvest_external_outbox_resolve_idx
+    ON harvest_external_outbox_pending (exec_id, request_type, correlation_id);
+";
+
+/// The correlation id of the event `e`.
+macro_rules! correlation_of {
+    ($e:literal) => {
+        concat!(
+            "COALESCE(json_extract(",
+            $e,
+            ".event_json, '$.data.signal_id'), json_extract(",
+            $e,
+            ".event_json, '$.data.cancel_id'), json_extract(",
+            $e,
+            ".event_json, '$.data.await_id'))"
+        )
+    };
+}
+
+/// The request type that the outcome event `e` resolves.
+macro_rules! request_of {
+    ($e:literal) => {
+        concat!(
+            "CASE json_extract(",
+            $e,
+            ".event_json, '$.type') \
+             WHEN 'ExternalSignalDelivered' THEN 'ExternalSignalRequested' \
+             WHEN 'ExternalSignalFailed' THEN 'ExternalSignalRequested' \
+             WHEN 'ExternalCancelDelivered' THEN 'ExternalCancelRequested' \
+             WHEN 'ExternalCancelFailed' THEN 'ExternalCancelRequested' \
+             WHEN 'ExternalAwaitResolved' THEN 'ExternalAwaitRequested' \
+             WHEN 'ExternalAwaitFailed' THEN 'ExternalAwaitRequested' END"
+        )
+    };
+}
+
+/// The outcome types, as the Postgres trigger lists them.
+macro_rules! outcome_types {
+    () => {
+        "('ExternalSignalDelivered', 'ExternalSignalFailed', 'ExternalCancelDelivered', \
+         'ExternalCancelFailed', 'ExternalAwaitResolved', 'ExternalAwaitFailed')"
+    };
+}
+
+/// The two projection triggers.
+const TRIGGERS: &str = concat!(
+    "CREATE TRIGGER IF NOT EXISTS harvest_external_outbox_request_trg \
+     AFTER INSERT ON harvest_events \
+     WHEN json_extract(NEW.event_json, '$.type') IN \
+     ('ExternalSignalRequested', 'ExternalCancelRequested', 'ExternalAwaitRequested') \
+     BEGIN \
+     INSERT OR IGNORE INTO harvest_external_outbox_pending \
+     (exec_id, seq, request_type, correlation_id, requested_at) \
+     SELECT NEW.exec_id, NEW.seq, json_extract(NEW.event_json, '$.type'), r.id, NEW.recorded_at \
+     FROM (SELECT ",
+    correlation_of!("NEW"),
+    " AS id) AS r \
+     WHERE r.id IS NOT NULL AND NOT EXISTS ( \
+     SELECT 1 FROM harvest_events AS o WHERE o.exec_id = NEW.exec_id \
+     AND json_extract(o.event_json, '$.type') IN ",
+    outcome_types!(),
+    " AND ",
+    request_of!("o"),
+    " = json_extract(NEW.event_json, '$.type') AND ",
+    correlation_of!("o"),
+    " = r.id); \
+     END; \
+     CREATE TRIGGER IF NOT EXISTS harvest_external_outbox_resolve_trg \
+     AFTER INSERT ON harvest_events \
+     WHEN json_extract(NEW.event_json, '$.type') IN ",
+    outcome_types!(),
+    " BEGIN \
+     DELETE FROM harvest_external_outbox_pending \
+     WHERE exec_id = NEW.exec_id AND request_type = ",
+    request_of!("NEW"),
+    " AND correlation_id = ",
+    correlation_of!("NEW"),
+    "; END;"
+);
+
+/// The backfill of a file that had no table: each request with no outcome.
+const BACKFILL: &str = concat!(
+    "INSERT OR IGNORE INTO harvest_external_outbox_pending \
+     (exec_id, seq, request_type, correlation_id, requested_at) \
+     SELECT q.exec_id, q.seq, json_extract(q.event_json, '$.type'), ",
+    correlation_of!("q"),
+    ", q.recorded_at FROM harvest_events AS q \
+     WHERE json_extract(q.event_json, '$.type') IN \
+     ('ExternalSignalRequested', 'ExternalCancelRequested', 'ExternalAwaitRequested') \
+     AND ",
+    correlation_of!("q"),
+    " IS NOT NULL AND NOT EXISTS ( \
+     SELECT 1 FROM harvest_events AS o WHERE o.exec_id = q.exec_id \
+     AND json_extract(o.event_json, '$.type') IN ",
+    outcome_types!(),
+    " AND ",
+    request_of!("o"),
+    " = json_extract(q.event_json, '$.type') AND ",
+    correlation_of!("o"),
+    " = ",
+    correlation_of!("q"),
+    ")"
+);
 
 /// One external request that waits for its outcome in the caller file.
 #[derive(Debug, Clone)]
@@ -52,6 +194,40 @@ pub enum ExternalRequestKind {
 }
 
 impl ExternalRequest {
+    /// The request that `event`, the event of `row`, records. `None` for
+    /// another event type.
+    #[must_use]
+    pub fn from_event(row: PendingRow, event: WorkflowEvent) -> Option<Self> {
+        let kind = match event {
+            WorkflowEvent::ExternalSignalRequested {
+                signal_id,
+                target,
+                signal_name,
+                payload,
+                idempotency_key,
+            } => ExternalRequestKind::Signal {
+                signal_id,
+                target,
+                signal_name,
+                payload,
+                idempotency_key,
+            },
+            WorkflowEvent::ExternalCancelRequested { cancel_id, target } => {
+                ExternalRequestKind::Cancel { cancel_id, target }
+            }
+            WorkflowEvent::ExternalAwaitRequested { await_id, target } => {
+                ExternalRequestKind::Await { await_id, target }
+            }
+            _ => return None,
+        };
+        Some(Self {
+            caller: row.caller,
+            seq: row.seq,
+            requested_at_us: row.requested_at_us,
+            kind,
+        })
+    }
+
     /// The delivery id of the request. The caller history fixes it: the
     /// caller run and the `seq` of the request event. So a retry of the
     /// same request has the same id.
@@ -167,14 +343,131 @@ pub enum AwaitAnswer {
     Moved(ExecutionId),
 }
 
+/// Install the table and its triggers. A file that had no table gets a row
+/// for each request with no outcome, as the Postgres migration backfills.
+///
+/// # Errors
+///
+/// Returns a persistence error if a statement fails.
+pub fn install(conn: &Connection) -> SqliteResult<()> {
+    let existed: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master \
+             WHERE type = 'table' AND name = 'harvest_external_outbox_pending')",
+        )?
+        .query_row([], |row| row.get(0))?;
+    conn.execute_batch(TABLE)?;
+    conn.execute_batch(TRIGGERS)?;
+    if !existed {
+        conn.execute(BACKFILL, [])?;
+    }
+    Ok(())
+}
+
+/// One pending row: the request event of a `RUNNING` caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingRow {
+    /// The caller run.
+    pub caller: ExecutionId,
+    /// The `seq` of the request event in the caller history.
+    pub seq: i64,
+    /// When the caller recorded the request, in epoch microseconds.
+    pub requested_at_us: i64,
+}
+
+/// The oldest pending rows of `RUNNING` callers, at most `limit`.
+///
+/// A paused caller keeps its rows, as the Postgres claim reads only
+/// `RUNNING` callers.
+///
+/// # Errors
+///
+/// Returns a persistence error if the query fails.
+pub fn pending(conn: &Connection, limit: usize) -> SqliteResult<Vec<PendingRow>> {
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare_cached(
+        "SELECT o.exec_id, o.seq, o.requested_at FROM harvest_external_outbox_pending AS o \
+         JOIN harvest_executions AS e ON e.exec_id = o.exec_id \
+         WHERE e.state = 'RUNNING' \
+         ORDER BY o.requested_at, o.exec_id, o.seq LIMIT ?1",
+    )?;
+    let rows = stmt.query_map(params![limit], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (caller, seq, requested_at_us) = row?;
+        Ok(PendingRow {
+            caller: caller
+                .parse()
+                .map_err(|_| SqliteError::corrupt("exec_id"))?,
+            seq,
+            requested_at_us,
+        })
+    })
+    .collect()
+}
+
+/// Whether `caller` has a pending row.
+///
+/// # Errors
+///
+/// Returns a persistence error if the query fails.
+pub fn has_pending(conn: &Connection, caller: ExecutionId) -> SqliteResult<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM harvest_external_outbox_pending WHERE exec_id = ?1)",
+        )?
+        .query_row(params![caller.to_string()], |row| row.get(0))?)
+}
+
+/// Whether the row of the request at `seq` in `caller` is still pending.
+///
+/// # Errors
+///
+/// Returns a persistence error if the query fails.
+pub fn is_pending(conn: &Connection, caller: ExecutionId, seq: i64) -> SqliteResult<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM harvest_external_outbox_pending \
+             WHERE exec_id = ?1 AND seq = ?2)",
+        )?
+        .query_row(params![caller.to_string(), seq], |row| row.get(0))?)
+}
+
+/// The decoded event at `seq` in the history of `caller`, if any.
+///
+/// # Errors
+///
+/// Returns a persistence error if the query fails, or
+/// [`SqliteError::Corrupt`] for an event that does not parse.
+pub fn request_event(
+    conn: &Connection,
+    caller: ExecutionId,
+    seq: i64,
+) -> SqliteResult<Option<WorkflowEvent>> {
+    let json: Option<String> = conn
+        .prepare_cached(
+            "SELECT harvest_decode_event(event_json) FROM harvest_events \
+             WHERE exec_id = ?1 AND seq = ?2",
+        )?
+        .query_row(params![caller.to_string(), seq], |row| row.get(0))
+        .optional()?;
+    json.map(|json| serde_json::from_str(&json).map_err(|_| SqliteError::corrupt("event_json")))
+        .transpose()
+}
+
 /// Whether a request that no file holds may fail `target_unknown` now.
 ///
 /// It may once its age passes `grace`, as the Postgres outbox decides. A
 /// run that another file creates in the window still gets the request.
 #[must_use]
 pub fn grace_expired(requested_at_us: i64, now_us: i64, grace: std::time::Duration) -> bool {
-    let _ = (requested_at_us, now_us, grace);
-    false
+    let grace_us = i64::try_from(grace.as_micros()).unwrap_or(i64::MAX);
+    now_us.saturating_sub(requested_at_us) > grace_us
 }
 
 #[cfg(test)]

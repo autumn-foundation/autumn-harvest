@@ -774,6 +774,7 @@ impl Shared {
         );
         let reader = super::open_reader(&path, &registry);
         let callbacks = registry.completion_callbacks.is_some();
+        let relay = registry.relay.clone();
         drop(registry);
         let reader = reader.map_err(HarvestSqliteError::Tenant)?;
         if let Some(replicas) = &self.replicas {
@@ -809,6 +810,7 @@ impl Shared {
             stop.clone(),
             on_exit,
             wake,
+            relay,
         );
         // The fleet stops the driver before it closes the database.
         db.register_worker(stop.clone(), task);

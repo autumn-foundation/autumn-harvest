@@ -247,9 +247,11 @@ async fn a_reader_pages_a_file_without_the_append_time() {
         completed_run(&mut rt).await
     };
     let conn = rusqlite::Connection::open(&db).unwrap();
-    // A file from before that issue has no guard that names the column.
+    // A file from before that issue has no guard and no outbox trigger
+    // that names the column.
     conn.execute_batch(
         "DROP TRIGGER harvest_events_append_only_guard; \
+         DROP TRIGGER harvest_external_outbox_request_trg; \
          ALTER TABLE harvest_events DROP COLUMN recorded_at",
     )
     .unwrap();

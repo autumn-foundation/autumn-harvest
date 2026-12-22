@@ -533,6 +533,7 @@ match rt.run_until_blocked(exec).await? {
     RunState::WaitingTimer      => println!("blocked on a durable timer"),
     RunState::WaitingExternal(token) => println!("blocked on external token {token}"),
     RunState::WaitingWorkflow(other) => println!("blocked on run {other}"),
+    RunState::WaitingDelivery   => println!("blocked on a request to another file"),
     RunState::WaitingMutex(key) => println!("blocked on the `{key}` mutex"),
     RunState::Cancelled(reason) => println!("cancelled: {reason}"),
     RunState::TimedOut(error)   => println!("timed out: {error}"),
@@ -2322,7 +2323,10 @@ and the input caps still apply. That gap is #2945.
 A workflow can start a child, await another run, and signal or cancel
 another run (issue #2026). Each command takes effect in the caller's decision
 transaction. An await of a running target stays open, and each later cycle
-checks it again. One file holds every run, so the backend needs no outbox.
+checks it again. One file holds every run, so a single file needs no relay.
+Slot mode spreads the runs over many files. There a request to a run in
+another file goes through the outbox of the caller file, as on Postgres. See
+[Requests between files](#requests-between-files).
 
 ```rust
 // Inside a workflow: start a child and wait for its result.
@@ -2354,11 +2358,47 @@ let report = ctx.await_external_workflow_value(audit).await.map_err(|e| e.to_str
 | Signal | A staged signal | `Ok(())`, or `target_terminal` / `not_running` |
 | Cancel | `WorkflowCancelled`, then `CANCELLED` | `Ok(())`, also for a terminal target |
 
-Signal, cancel and await get `target_unknown` at once for a run that does not
-exist. An await follows a target that continues as new to its last run, as on
-Postgres. A `TERMINATED` target gives `target_terminated`.
-Postgres waits a grace window first, because another shard can still create
-the run. One file has no other shard, so its answer is final.
+With a single file, signal, cancel and await get `target_unknown` at once
+for a run that does not exist. An await follows a target that continues as
+new to its last run, as on Postgres. A `TERMINATED` target gives
+`target_terminated`. Postgres waits a grace window first, because another
+shard can still create the run. A single file has no other shard, so its
+answer is final.
+
+### Requests between files
+
+Slot mode of the plugin spreads the runs over the slot files and the control
+file. The caller then applies the Postgres rule of `inline_delivery_allowed`:
+
+- A request to an execution id of another file records only its request
+  event. So does each request by workflow id, because the run of a key can
+  live in any file.
+- A request to a run that the caller file does not hold also records only
+  its request event.
+
+`harvest_external_outbox_pending` keeps each such request, as on Postgres.
+The same trigger rules write it: a request event adds a row, and an outcome
+event deletes it. The caller parks as `RunState::WaitingDelivery`. Each pass
+of a driver hands the pending rows to the relay of the plugin:
+
+- The relay finds the target. An execution id names its file. A key fans out
+  over the control file and every slot file, and the Postgres
+  `merge_locations` ranks the runs. A live run wins over a terminal one.
+- It delivers through the driver of the target file, and records the
+  outcome in one transaction of the caller file.
+- No run anywhere fails `target_unknown` only after
+  `WorkerConfig::unknown_target_grace_window`, as on Postgres. A slot of
+  another host cannot be read, so the request stays pending. It never fails
+  `target_unknown`.
+- A cancel by workflow id that ends a live run, or that a partial fan-out
+  found, holds back `ExternalCancelDelivered`. A later complete fan-out
+  records it, as the Postgres cancel outbox does.
+- A signal dedups on its own key in each file of the chain. With no key, it
+  dedups on the delivery id: the caller run and the `seq` of its request
+  event. So a retry never stages a signal twice in one target run.
+
+The relay runs in each process for the files that the process drives. A
+slot file with a pending request wakes about once a second for it.
 
 **Children.** A child is a full run. Its `workflow_id` is its execution id.
 `ctx.info().parent_execution_id` names its parent. A child failure reaches

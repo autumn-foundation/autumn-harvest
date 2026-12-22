@@ -2,8 +2,8 @@
 //!
 //! A Postgres caller defers a request to a run on another shard to its
 //! outbox. A sweep delivers it there, and records the outcome in the
-//! caller. Slot mode keeps these rules over its files: the outbox of the
-//! caller file keeps the request, and the relay of the plugin delivers it
+//! caller. Slot mode keeps these rules over its files. The outbox of the
+//! caller file keeps the request. The relay of the plugin delivers it
 //! through the driver of the target file. Each history replays.
 
 use super::*;
@@ -70,7 +70,7 @@ async fn await_run(ctx: &WorkflowContext, target: ExecutionId) -> Result<Value, 
 }
 
 /// The workflows of this module, for the plugin of the slot tests.
-pub(super) fn workflows() -> Vec<WorkflowInfo> {
+pub fn workflows() -> Vec<WorkflowInfo> {
     vec![
         signal_to_info(),
         signal_key_info(),

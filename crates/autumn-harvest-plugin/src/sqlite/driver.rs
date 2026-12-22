@@ -234,6 +234,9 @@ pub struct Registry {
     /// process global, which this backend does not use.
     pub completion_callbacks:
         Option<Arc<autumn_harvest::completion_callback::CallbackRuntimeConfig>>,
+    /// The relay of the external requests between the files of slot mode.
+    /// `None` outside slot mode, where one file resolves each request.
+    pub relay: Option<Arc<super::relay::Relay>>,
 }
 
 impl Registry {
@@ -270,6 +273,7 @@ impl Registry {
             metrics: Arc::new(autumn_harvest::telemetry::NoOpMetrics),
             completion_triggers: Vec::new(),
             completion_callbacks: None,
+            relay: None,
         }
     }
 }
@@ -1167,12 +1171,17 @@ impl Driver {
     /// This loop reloads the shared run-default cache from its file. A
     /// tenant loop never does, so each tenant reads the overrides of the
     /// control file.
+    ///
+    /// In slot mode, `relay` gets the pending external requests of the
+    /// control file after each pass.
     pub(crate) fn start(
         mut runtime: SqliteRuntime,
         tick: Duration,
         retention: Arc<Retention>,
+        relay: Option<Arc<super::relay::Relay>>,
     ) -> Self {
         let (sender, receiver) = mpsc::channel(COMMAND_BACKLOG);
+        let relay = relay.map(|relay| (relay, sender.downgrade()));
         let hub = feed_hub(&mut runtime);
         let notes_hub = Arc::clone(&hub);
         let stop = CancellationToken::new();
@@ -1188,6 +1197,7 @@ impl Driver {
                         &retention,
                         Role::Control,
                         notes_hub,
+                        relay,
                     ),
                 )
                 .await;
@@ -1212,6 +1222,7 @@ impl Driver {
     /// next wake time of the file at each idle point and at the stop.
     ///
     /// [`HarvestTenant::current`]: super::HarvestTenant::current
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_tenant(
         mut runtime: SqliteRuntime,
         tick: Duration,
@@ -1220,12 +1231,14 @@ impl Driver {
         stop: CancellationToken,
         on_exit: Box<dyn FnOnce() + Send>,
         wake: Option<WakeReport>,
+        relay: Option<Arc<super::relay::Relay>>,
     ) -> (
         mpsc::Sender<Command>,
         tokio::task::JoinHandle<()>,
         Arc<StreamHub>,
     ) {
         let (sender, receiver) = mpsc::channel(COMMAND_BACKLOG);
+        let relay = relay.map(|relay| (relay, sender.downgrade()));
         let hub = feed_hub(&mut runtime);
         let notes_hub = Arc::clone(&hub);
         let task = tokio::spawn(super::fleet::scoped(key, async move {
@@ -1243,6 +1256,7 @@ impl Driver {
                         &retention,
                         Role::Tenant(wake),
                         notes_hub,
+                        relay,
                     ),
                 )
                 .await;
@@ -1378,13 +1392,18 @@ fn refresh_run_defaults(runtime: &SqliteRuntime, errors: &mut ChangeLog) {
     });
 }
 
+/// The relay of slot mode and a weak sender to the loop that feeds it.
+type Relayed = (Arc<super::relay::Relay>, mpsc::WeakSender<Command>);
+
 /// The drive loop. It returns on [`Command::Shutdown`], with its reply, when
 /// every sender is gone, or when `stop` fires. It drops the runtime as it
 /// returns.
 ///
 /// A periodic retention runs its first pass at once, then on its interval.
 /// `wake` reports the next wake time at each idle point, and once at the
-/// return, before the runtime drops.
+/// return, before the runtime drops. `relay` gets the pending external
+/// requests after each pass, with a weak sender back to this loop.
+#[allow(clippy::too_many_arguments)]
 async fn drive(
     mut runtime: SqliteRuntime,
     receiver: mpsc::Receiver<Command>,
@@ -1393,6 +1412,7 @@ async fn drive(
     retention: &Retention,
     role: Role,
     hub: Arc<StreamHub>,
+    relay: Option<Relayed>,
 ) -> Option<oneshot::Sender<()>> {
     let control = matches!(role, Role::Control);
     let mut wake = match role {
@@ -1408,6 +1428,7 @@ async fn drive(
         wake.as_mut(),
         control,
         &hub,
+        relay.as_ref(),
     )
     .await;
     if let Some(wake) = &wake {
@@ -1415,6 +1436,19 @@ async fn drive(
     }
     drop(runtime);
     reply
+}
+
+/// Publish the change notes of a pass, then hand the outbox of the file to
+/// the relay. Returns `true` when the file is fenced, so the loop stops.
+fn after_pass(runtime: &SqliteRuntime, hub: &StreamHub, relay: Option<&Relayed>) -> bool {
+    publish_notes(runtime, hub);
+    if runtime.is_fenced() {
+        return true;
+    }
+    if let Some((relay, own)) = relay {
+        relay.pass(runtime, own);
+    }
+    false
 }
 
 /// The body of [`drive`]. `control` reloads the run-default cache. `hub`
@@ -1430,6 +1464,7 @@ async fn drive_loop(
     mut wake: Option<&mut WakeReport>,
     control: bool,
     hub: &StreamHub,
+    relay: Option<&Relayed>,
 ) -> Option<oneshot::Sender<()>> {
     let mut settles: Vec<oneshot::Sender<()>> = Vec::new();
     let mut pass_errors = ChangeLog::default();
@@ -1493,8 +1528,7 @@ async fn drive_loop(
             Ok(pass) => (pass.progressed, pass.error),
             Err(error) => (false, Some(error)),
         };
-        publish_notes(runtime, hub);
-        if runtime.is_fenced() {
+        if after_pass(runtime, hub, relay) {
             return fenced_stop();
         }
         let failed = error.is_some();
@@ -2088,7 +2122,7 @@ mod tests {
                 };
                 let runtime = Driver::open(&path, &registry).expect("open");
                 let retention = Arc::new(Retention::new(&registry.retention));
-                let driver = Driver::start(runtime, Duration::from_millis(250), retention);
+                let driver = Driver::start(runtime, Duration::from_millis(250), retention, None);
                 let (reply, started) = oneshot::channel();
                 driver
                     .sender
@@ -2586,6 +2620,7 @@ mod tests {
             stop.clone(),
             Box::new(|| {}),
             Some(report),
+            None,
         );
         let before = jiff::Timestamp::now().as_millisecond();
         let (reply, started) = oneshot::channel();
@@ -2642,7 +2677,7 @@ mod tests {
         };
         let runtime = Driver::open(&path, &registry).expect("open");
         let retention = Arc::new(Retention::new(&registry.retention));
-        let driver = Driver::start(runtime, Duration::from_secs(60), retention);
+        let driver = Driver::start(runtime, Duration::from_secs(60), retention, None);
         let (reply, started) = oneshot::channel();
         driver
             .sender
@@ -2749,7 +2784,7 @@ mod tests {
         };
         let runtime = Driver::open(&path, &registry).expect("open");
         let retention = Arc::new(Retention::new(&registry.retention));
-        let driver = Driver::start(runtime, Duration::from_millis(20), retention);
+        let driver = Driver::start(runtime, Duration::from_millis(20), retention, None);
         let exec = start_parked(&driver).await;
         assert_eq!(stored_input_key_id(&path, exec), "k1");
 
@@ -2776,7 +2811,7 @@ mod tests {
         };
         let runtime = Driver::open(&path, &registry).expect("open");
         let retention = Arc::new(Retention::new(&registry.retention));
-        let driver = Driver::start(runtime, Duration::from_millis(20), retention);
+        let driver = Driver::start(runtime, Duration::from_millis(20), retention, None);
         let exec = start_parked(&driver).await;
 
         codecs.set_active_key("k2").expect("flip");

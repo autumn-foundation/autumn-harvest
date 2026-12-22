@@ -224,7 +224,8 @@
 //!
 //! A workflow can start a child, await another run, and signal or cancel
 //! another run. Each command takes effect in the caller's decision
-//! transaction. One database holds every run, so the backend needs no outbox.
+//! transaction. One database holds every run, so a single file needs no
+//! relay.
 //!
 //! - **Attached child** — `ctx.spawn_child_workflow(...)`. The parent records
 //!   `ChildWorkflowStarted`. The child gets its own row, with a parent link.
@@ -258,9 +259,20 @@
 //!   success. A run that its own cancel seals, through a cascade, applies no
 //!   more of its batch.
 //!
-//! An unknown target fails at once with `target_unknown`. Postgres waits a
-//! grace window first, because another shard can still create the run. One
-//! file has no other shard, so its answer is final.
+//! With a single file, an unknown target fails at once with
+//! `target_unknown`. Postgres waits a grace window first, because another
+//! shard can still create the run. A single file has no other shard, so its
+//! answer is final.
+//!
+//! Slot mode of the plugin spreads the runs over many files. A request to a
+//! run in another file then records only its request event, as the Postgres
+//! rule of `inline_delivery_allowed` decides. The outbox table
+//! `harvest_external_outbox_pending` keeps it, and the run parks as
+//! [`RunState::WaitingDelivery`]. The plugin relay reads it with
+//! [`SqliteRuntime::external_requests`], delivers it in the target file, and
+//! records the outcome with [`SqliteRuntime::resolve_external_request`].
+//! `target_unknown` then waits for the grace window, through
+//! [`SqliteRuntime::fail_unknown_target`].
 //!
 //! A run that waits on a `RUNNING` child or await target parks as
 //! [`RunState::WaitingWorkflow`]. [`SqliteRuntime::run_until_blocked`] then
