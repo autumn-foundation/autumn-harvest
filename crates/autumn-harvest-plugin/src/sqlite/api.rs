@@ -91,6 +91,12 @@ pub struct ApiState {
     pub flags: HarvestApiState,
 }
 
+/// The one file that a tenant route or a slot route gives the request, or
+/// `None` when the request reads the control file.
+pub(super) fn request_file() -> Option<HarvestSqlite> {
+    TENANT.try_with(Clone::clone).ok()
+}
+
 impl ApiState {
     /// The tenant Harvest of a tenant request, else the control Harvest.
     pub(super) fn handle(&self) -> Result<HarvestSqlite, AutumnError> {
@@ -1003,6 +1009,8 @@ struct ListQuery {
     limit: Option<i64>,
     page_size: Option<i64>,
     cursor: Option<ListCursor>,
+    /// The cursor of a fan-out list: the position in each file.
+    positions: Option<std::collections::BTreeMap<i32, ListCursor>>,
     /// `cursor` or `page_size` asks for the `{ workflows, next_cursor }`
     /// envelope, as on Postgres. Otherwise the body is a bare array.
     paginated: bool,
@@ -1057,10 +1065,15 @@ impl ListQuery {
                 }
                 "cursor" => {
                     query.paginated = true;
-                    let raw: i64 = value.parse().map_err(|_| {
-                        AutumnError::bad_request_msg(format!("invalid cursor '{value}'"))
-                    })?;
-                    query.cursor = Some(ListCursor::from_raw(raw));
+                    if let Ok(raw) = value.parse::<i64>() {
+                        query.cursor = Some(ListCursor::from_raw(raw));
+                    } else {
+                        let positions =
+                            super::fanout::parse_positions(&value).ok_or_else(|| {
+                                AutumnError::bad_request_msg(format!("invalid cursor '{value}'"))
+                            })?;
+                        query.positions = Some(positions);
+                    }
                 }
                 other => {
                     return Err(AutumnError::bad_request_msg(format!(
@@ -1109,6 +1122,14 @@ async fn list_workflows(
     RawQuery(raw): RawQuery,
 ) -> Result<Response, AutumnError> {
     let query = ListQuery::parse(raw.as_deref())?;
+    if super::fanout::expected(&state).len() > 1 {
+        return list_files(&state, query).await;
+    }
+    if query.positions.is_some() {
+        return Err(AutumnError::bad_request_msg(
+            "a cursor of a slot list cannot page one Harvest file",
+        ));
+    }
     let paginated = query.paginated;
     let page = state
         .handle()?
@@ -1128,6 +1149,50 @@ async fn list_workflows(
         .into_response());
     }
     Ok(Json(rows).into_response())
+}
+
+/// `GET /workflows` over the files of slot mode.
+///
+/// Each file reads one page from its own position. A merge then takes the
+/// newest rows of all the pages, and keeps the order of each file. So the
+/// cursor holds the position of each file, and a page walk returns each
+/// run once. A file that cannot be read makes the list `partial`, as on
+/// Postgres. Its position stays, so a later page reads it again.
+async fn list_files(state: &ApiState, query: ListQuery) -> Result<Response, AutumnError> {
+    if query.cursor.is_some() {
+        return Err(AutumnError::bad_request_msg(
+            "a cursor of one Harvest file cannot page the slot files",
+        ));
+    }
+    let paginated = query.paginated;
+    let size = usize::try_from(query.page_size()).unwrap_or(usize::MAX);
+    let positions = query.positions.clone().unwrap_or_default();
+    let base = query.into_filter();
+    let observations = super::fanout::observe(state, |shard, handle| {
+        let mut filter = base.clone();
+        filter.before = positions.get(&shard).copied();
+        async move { handle.list(filter).await.map(|page| vec![(shard, page)]) }
+    })
+    .await;
+    let collected = crate::shard_fanout::collect_fanout_rows(observations);
+    let (rows, next) = super::fanout::merge_pages(collected.rows, positions, size);
+    let rows: Vec<Value> = rows.iter().map(summary_json).collect();
+    if paginated {
+        return Ok(Json(json!({
+            "workflows": rows,
+            "next_cursor": next,
+            "status": collected.status,
+            "unavailable_shards": collected.unavailable_shards,
+        }))
+        .into_response());
+    }
+    Ok(crate::api::fanout_list_json(
+        "workflows",
+        rows,
+        collected.status,
+        &collected.unavailable_shards,
+    )?
+    .into_response())
 }
 
 /// `GET /workflows/registered`: the Postgres record of each workflow, sorted

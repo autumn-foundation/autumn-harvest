@@ -51,7 +51,6 @@ use super::api::{ApiState, map_error, parse_exec};
 use super::ops::{Audit, audit};
 use super::{HarvestSqlite, HarvestSqliteError};
 use crate::api::HarvestApiState;
-use crate::shard_fanout::FanoutStatus;
 
 /// The shard id of every row. One file is one shard.
 const SHARD: i32 = 0;
@@ -142,27 +141,31 @@ struct SqliteFailActivityNowRequest {
 
 // ── Activity reads ───────────────────────────────────────────────────────────
 
-/// The activity holds of the file, each on shard `0`.
+/// The activity holds of each file, by the shard of the file.
 async fn hold_rows(
     state: &ApiState,
-) -> Result<Vec<(i32, autumn_harvest::activity_pause::PausedActivity)>, AutumnError> {
-    let rows = on_driver(&state.handle()?, |runtime| runtime.list_paused_activities())
-        .await
-        .map_err(map_error)?;
-    Ok(rows.into_iter().map(|row| (SHARD, row)).collect())
+) -> crate::shard_fanout::FanoutRows<(i32, autumn_harvest::activity_pause::PausedActivity)> {
+    let observations = super::fanout::observe(state, |shard, handle| async move {
+        let rows = on_driver(&handle, |runtime| runtime.list_paused_activities()).await?;
+        Ok::<_, HarvestSqliteError>(rows.into_iter().map(|row| (shard, row)).collect())
+    })
+    .await;
+    crate::shard_fanout::collect_fanout_rows(observations)
 }
 
 /// `GET /activities`: each registered or held activity type.
 ///
 /// The Postgres merge builds each entry, so a healthy activity reads
-/// `paused: false` and a held name that is not registered still shows.
+/// `paused: false` and a held name that is not registered still shows. A
+/// file that cannot be read makes the list `partial`.
 async fn list_activities(State(state): State<ApiState>) -> Result<Json<Value>, AutumnError> {
     let catalog = state.handle()?.catalog().activities.clone();
-    let rows = hold_rows(&state).await?;
+    let collected = hold_rows(&state).await;
+    let expected = super::fanout::expected(&state);
     Ok(Json(json!({
-        "activities": crate::api::merge_activity_catalog_rows(&catalog, rows, &[SHARD]),
-        "status": "complete",
-        "unavailable_shards": [],
+        "activities": crate::api::merge_activity_catalog_rows(&catalog, collected.rows, &expected),
+        "status": collected.status,
+        "unavailable_shards": collected.unavailable_shards,
     })))
 }
 
@@ -184,23 +187,25 @@ async fn get_activity(
         .map(|found| (activity_name.clone(), *found))
         .into_iter()
         .collect();
-    let rows: Vec<_> = hold_rows(&state)
-        .await?
+    let collected = hold_rows(&state).await;
+    let rows: Vec<_> = collected
+        .rows
         .into_iter()
         .filter(|(_, row)| row.activity_name == activity_name)
         .collect();
-    let mut merged = crate::api::merge_activity_catalog_rows(&catalog, rows, &[SHARD]);
+    let expected = super::fanout::expected(&state);
+    let mut merged = crate::api::merge_activity_catalog_rows(&catalog, rows, &expected);
     let Some(activity) = merged.pop() else {
         return Err(crate::api::activity_missing_error(
             &activity_name,
-            FanoutStatus::Complete,
-            &[],
+            collected.status,
+            &collected.unavailable_shards,
         ));
     };
     Ok(Json(json!({
         "activity": activity,
-        "status": "complete",
-        "unavailable_shards": [],
+        "status": collected.status,
+        "unavailable_shards": collected.unavailable_shards,
     })))
 }
 

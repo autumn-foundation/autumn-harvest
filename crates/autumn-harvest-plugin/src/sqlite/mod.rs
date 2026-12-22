@@ -48,6 +48,7 @@ mod dead_letters;
 mod decode;
 mod diagnose;
 mod driver;
+mod fanout;
 mod fence;
 mod fleet;
 mod fork_rerun;

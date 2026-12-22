@@ -215,6 +215,8 @@ pub(crate) use list_filters::{
     WorkflowSortOrder,
 };
 pub use list_query::explain_workflow_list;
+#[cfg(feature = "sqlite")]
+pub(crate) use list_query::fanout_list_json;
 pub(crate) use list_query::{
     load_workflows, load_workflows_from_shards, resolve_expected_shard_pools,
 };

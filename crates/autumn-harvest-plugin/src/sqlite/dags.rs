@@ -108,14 +108,19 @@ fn registered(handle: &HarvestSqlite, name: &str) -> Result<autumn_harvest::DagI
 /// `GET /dags`: each registered DAG, sorted by name.
 ///
 /// A DAG with a schedule row reports the row. A DAG without one reports its
-/// code values, as on Postgres. One file is one shard, so the list is
-/// complete and is a plain array.
+/// code values, as on Postgres. The rows come from each file, as Postgres
+/// reads each shard. In slot mode a DAG schedule lives on its home slot. A
+/// file that cannot be read gives the `partial` envelope.
 async fn list(State(state): State<ApiState>) -> Result<Json<Value>, AutumnError> {
     let handle = state.handle()?;
-    let rows = handle
-        .read(autumn_harvest_sqlite::SqliteReader::list_schedules)
-        .await
-        .map_err(map_error)?;
+    let observations = super::fanout::observe(&state, |_, handle| async move {
+        handle
+            .read(autumn_harvest_sqlite::SqliteReader::list_schedules)
+            .await
+    })
+    .await;
+    let collected = crate::shard_fanout::collect_fanout_rows(observations);
+    let rows = collected.rows;
     let mut dags: Vec<DagSummary> = handle
         .catalog()
         .dags
@@ -140,9 +145,12 @@ async fn list(State(state): State<ApiState>) -> Result<Json<Value>, AutumnError>
         })
         .collect();
     dags.sort_by(|a, b| a.name.cmp(&b.name));
-    serde_json::to_value(dags)
-        .map(Json)
-        .map_err(|error| AutumnError::internal_server_error_msg(error.to_string()))
+    crate::api::fanout_list_json(
+        "dags",
+        dags,
+        collected.status,
+        &collected.unavailable_shards,
+    )
 }
 
 /// `GET /dags/{dag_name}/runs`: every run of the DAG, newest first.
