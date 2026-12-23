@@ -921,6 +921,10 @@ mod tests {
             HarvestSqliteError::DrivenElsewhere {
                 key: "slot:1".to_owned(),
             },
+            sqlite(SqliteError::DeadLetterNotFound(gate_id)),
+            sqlite(SqliteError::DeadLetterRefused(
+                "owning execution is COMPLETED".to_owned(),
+            )),
         ];
         for feature in ["debounce", "throttle", "batch"] {
             errors.push(sqlite(SqliteError::DeferrableStart {
