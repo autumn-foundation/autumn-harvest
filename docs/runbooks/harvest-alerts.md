@@ -98,6 +98,10 @@ the worst 20, and `outliers_total` gives the full count. Any outlier degrades
 the block with the `worker_outlier` reason code. See
 [harvest_worker_gray_failure](#harvest_worker_gray_failure).
 
+The SQLite backend serves the same body, but its `outliers` list is always
+empty. Its worker registry records no task statistics, so it finds no gray
+failure (#2948). See [`sqlite-plugin.md`](../sqlite-plugin.md#status-summary).
+
 Each subsystem block carries its verdict, its `reason_codes`, its headline
 numbers (flattened into the block), and a `drill_down` path — which is
 populated **only when the subsystem is not `healthy`** and is `null`

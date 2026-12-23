@@ -883,6 +883,18 @@ does not compile until it crosses the wire. Tests:
 `a_front_start_keeps_each_start_option`. Front handles exist only in
 SQLite, so this has no Postgres twin.
 
+**SQLite serves `GET /admin/status`.** The report has the Postgres body and
+the Postgres verdicts. The shared `status_summary` builder merges three
+reads: the shard health report, the dead letters, claimable tasks and
+stalled runs of each Harvest file, and the worker registry. A file that
+cannot be read, such as a slot of another host, is in `unavailable_shards`
+and degrades each block except `shards`.
+`HarvestPlugin::with_status_thresholds` now applies on SQLite too. The
+workers block lists no outliers, because the SQLite worker registry records
+no task statistics (#2948). Tests: the `status_parity` modules of
+`sqlite_plugin` and `sqlite_plugin_slots`, and
+`admin_status_matches_the_postgres_contract`.
+
 **A SQLite list filter keeps every digit and any `IN` list.** Each value
 of an attribute `IN` list was one `OR` branch. A list of about 500 values
 passed the SQLite expression depth of 1000, and the list answered `503`.

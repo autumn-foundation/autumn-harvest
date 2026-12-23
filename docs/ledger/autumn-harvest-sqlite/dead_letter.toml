@@ -56,6 +56,14 @@ tables = ["harvest_dead_letters"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/dead_letter.md"
 
+["newest_age_secs"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_dead_letters"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/dead_letter.md"
+
 ["redrive_run"]
 driver = "per_request"
 backend = ["sqlite"]

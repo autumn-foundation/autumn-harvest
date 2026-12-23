@@ -54,6 +54,40 @@ pub struct StalledRun {
 ///
 /// [`SqliteError::Sqlite`]: crate::SqliteError::Sqlite
 pub fn stalled(conn: &Connection, query: &StalledQuery) -> SqliteResult<Vec<StalledRun>> {
+    let mut runs = Vec::new();
+    visit(conn, query, |run| {
+        runs.push(run);
+        true
+    })?;
+    Ok(runs)
+}
+
+/// The number of runs that `query` matches, at most `cap`.
+///
+/// The Postgres status report counts its stalled candidates with the same
+/// bound, so a large backlog stays cheap. The read stops at the bound.
+///
+/// # Errors
+///
+/// Returns the errors of [`stalled`].
+pub fn count_stalled(conn: &Connection, query: &StalledQuery, cap: i64) -> SqliteResult<i64> {
+    let mut count = 0_i64;
+    if cap > 0 {
+        visit(conn, query, |_run| {
+            count += 1;
+            count < cap
+        })?;
+    }
+    Ok(count)
+}
+
+/// Call `keep` once for each run that `query` matches, newest first, until
+/// it returns `false`.
+fn visit(
+    conn: &Connection,
+    query: &StalledQuery,
+    mut keep: impl FnMut(StalledRun) -> bool,
+) -> SqliteResult<()> {
     let states: Vec<String> = if query.filter.states.is_empty() {
         DEFAULT_STATES.map(str::to_owned).to_vec()
     } else {
@@ -66,7 +100,7 @@ pub fn stalled(conn: &Connection, query: &StalledQuery) -> SqliteResult<Vec<Stal
             .collect()
     };
     if states.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let mut filter = ExecutionFilter {
         states,
@@ -76,7 +110,6 @@ pub fn stalled(conn: &Connection, query: &StalledQuery) -> SqliteResult<Vec<Stal
         ..query.filter.clone()
     };
     let now_ms = query.now.as_millisecond();
-    let mut runs = Vec::new();
     loop {
         let page = crate::visibility::list(conn, &filter)?;
         for summary in page.executions {
@@ -87,15 +120,18 @@ pub fn stalled(conn: &Connection, query: &StalledQuery) -> SqliteResult<Vec<Stal
             if !query.include_sleeping && facts.sleeps() {
                 continue;
             }
-            runs.push(StalledRun {
+            let run = StalledRun {
                 summary,
                 last_event_at,
                 reason: facts.reason(),
-            });
+            };
+            if !keep(run) {
+                return Ok(());
+            }
         }
         match page.next {
             Some(next) => filter.before = Some(next),
-            None => return Ok(runs),
+            None => return Ok(()),
         }
     }
 }

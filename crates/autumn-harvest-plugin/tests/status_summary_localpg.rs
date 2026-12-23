@@ -56,6 +56,9 @@ use serde_json::Value;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 type HarvestApiApp = axum::Router;
 
 /// Drop and recreate the `public` schema, then apply the full migration set —
@@ -320,6 +323,7 @@ async fn admin_status_localpg_end_to_end() {
     let app = build_app(HarvestDbPool::from(build_pool(&url)));
     let (status, body) = get_json(&app, "/admin/status").await;
     assert_eq!(status, StatusCode::OK, "healthy path returns 200");
+    wire_contract::admin_status_shape(&body);
     assert_eq!(
         body["status"], "healthy",
         "a fully-migrated schema with a progressing run is healthy"
@@ -364,6 +368,7 @@ async fn admin_status_localpg_end_to_end() {
     let app = build_app(HarvestDbPool::from(build_pool(&url)));
     let (status, body) = get_json(&app, "/admin/status").await;
     assert_eq!(status, StatusCode::OK);
+    wire_contract::admin_status_shape(&body);
     let dl = subsystem(&body, "dead_letters");
     assert_ne!(dl["status"], "healthy", "a dead-letter must not be healthy");
     assert_eq!(
@@ -410,6 +415,7 @@ async fn admin_status_localpg_end_to_end() {
     let app = build_app(storage);
     let (status, body) = get_json(&app, "/admin/status").await;
     assert_eq!(status, StatusCode::OK, "a down shard must not 500");
+    wire_contract::admin_status_shape(&body);
     assert_ne!(
         body["status"], "healthy",
         "a down shard degrades the verdict"
@@ -444,6 +450,7 @@ async fn admin_status_localpg_end_to_end() {
     let app = build_app(HarvestDbPool::from(build_pool(&url)));
     let (status, body) = get_json(&app, "/admin/status").await;
     assert_eq!(status, StatusCode::OK);
+    wire_contract::admin_status_shape(&body);
     let stalled = subsystem(&body, "stalled_workflows");
     assert_eq!(
         stalled["count"].as_i64().unwrap(),
@@ -476,6 +483,7 @@ async fn admin_status_localpg_end_to_end() {
     let app = build_app(HarvestDbPool::from(build_pool(&url)));
     let (status, body) = get_json(&app, "/admin/status").await;
     assert_eq!(status, StatusCode::OK);
+    wire_contract::admin_status_shape(&body);
     let stalled = subsystem(&body, "stalled_workflows");
     assert_eq!(
         stalled["count"].as_i64().unwrap(),
@@ -497,6 +505,7 @@ async fn admin_status_localpg_end_to_end() {
     let app = build_app(HarvestDbPool::from(build_pool(&url)));
     let (status, body) = get_json(&app, "/admin/status").await;
     assert_eq!(status, StatusCode::OK);
+    wire_contract::admin_status_shape(&body);
     let stalled = subsystem(&body, "stalled_workflows");
     assert_eq!(
         stalled["count"].as_i64().unwrap(),
@@ -512,6 +521,7 @@ async fn admin_status_localpg_end_to_end() {
     let app = build_app(HarvestDbPool::from(build_pool(&url)));
     let (status, body) = get_json(&app, "/admin/status").await;
     assert_eq!(status, StatusCode::OK);
+    wire_contract::admin_status_shape(&body);
     let stalled = subsystem(&body, "stalled_workflows");
     assert_eq!(
         stalled["count"].as_i64().unwrap(),
@@ -531,6 +541,7 @@ async fn admin_status_localpg_end_to_end() {
     let app = build_app(HarvestDbPool::from(build_pool(&url)));
     let (status, body) = get_json(&app, "/admin/status").await;
     assert_eq!(status, StatusCode::OK);
+    wire_contract::admin_status_shape(&body);
     let stalled = subsystem(&body, "stalled_workflows");
     assert_eq!(
         stalled["count"].as_i64().unwrap(),

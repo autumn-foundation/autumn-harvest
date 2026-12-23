@@ -594,6 +594,7 @@ fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         .merge(super::handlers::routes(flags))
         .merge(super::admin_reads::routes(flags))
         .merge(super::shards::routes(flags))
+        .merge(super::status::routes(flags))
         .merge(super::version_reads::routes(flags))
         // `AppBuilder::nest` drops a nested fallback, so a catch-all route
         // stands in for it. A static or a parameter route still wins.
