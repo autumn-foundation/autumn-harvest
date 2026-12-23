@@ -481,3 +481,13 @@ run columns as plaintext, because `encode_payload_columns` is not ported
 yet (#2945). `SqliteRuntime::set_payload_codecs` now logs one warning
 when the codecs turn column encoding on. Test:
 `column_encoding_warns_that_the_run_columns_stay_plain`.
+
+**SQLite serves `no_progress_minutes` and `include_sleeping`.** `GET
+/workflows` on SQLite refused both keys with `400`. It now returns the
+open runs with no event for that many minutes, oldest stall first, with
+`last_event_at`, `last_event_age_seconds` and `stall_reason`, as on
+Postgres. A run that sleeps on a future timer stays out unless
+`include_sleeping=true`. The new `stall_diagnosis::StallFacts` names the
+reason on both backends, so the rule has one copy. Slot mode merges the
+files. Tests: the `stalled_parity` module of the SQLite plugin suite,
+twins of `stalled_workflow_tests`.

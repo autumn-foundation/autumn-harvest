@@ -1,0 +1,8 @@
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/stalled.rs`. See `docs/ledger/README.md`.
+
+["stall_facts"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_events", "harvest_executions", "harvest_signals", "harvest_tasks", "harvest_timers"]
+measured = "unmeasured"

@@ -6,7 +6,7 @@ use super::list_query::{
     observe_shards,
 };
 use super::state::HarvestApiState;
-use super::workflow_detail::{StallReason, StalledWorkflowRow};
+use super::workflow_detail::StalledWorkflowRow;
 use crate::shard_fanout::{FanoutRows, ShardObservation, collect_fanout_rows};
 use autumn_harvest::erase;
 use autumn_harvest::error::{HarvestResult, database_error};
@@ -15,6 +15,7 @@ use autumn_harvest::schema::{
     harvest_events, harvest_signals, harvest_task_queue, harvest_timers,
     harvest_workflow_executions, harvest_workflow_executions_ext,
 };
+use autumn_harvest::stall_diagnosis::StallFacts;
 use autumn_harvest::time::sql::SqlTimestamp;
 use autumn_web::error::AutumnError;
 use diesel::{BoolExpressionMethods, ExpressionMethods, QueryDsl, SelectableHelper};
@@ -306,21 +307,27 @@ pub async fn load_stalled_workflows(
     // ensure temporal consistency across both.
     let now = jiff::Timestamp::now();
 
-    // ── Step 6: any unfired timer (future-dated OR overdue) ─────────────────
+    // ── Step 6: each unfired timer (future-dated OR overdue) ────────────────
     // The sleeping-filter SQL restricts "correctly sleeping" to fires_at > NOW().
-    // So overdue timers are never excluded from candidates. Checking
-    // fired = false without a fires_at bound classifies those executions as
-    // SleepingTimer rather than letting them fall through to NoPendingWork.
-    let has_unfired_timer: HashSet<uuid::Uuid> = harvest_timers::table
+    // So overdue timers are never excluded from candidates. An overdue timer
+    // still classifies its execution as SleepingTimer rather than letting it
+    // fall through to NoPendingWork.
+    let mut future_timer: HashSet<uuid::Uuid> = HashSet::new();
+    let mut overdue_timer: HashSet<uuid::Uuid> = HashSet::new();
+    for (id, fires_at) in harvest_timers::table
         .filter(harvest_timers::workflow_exec_id.eq_any(&exec_ids))
         .filter(harvest_timers::fired.eq(false))
-        .select(harvest_timers::workflow_exec_id)
-        .distinct()
-        .load::<uuid::Uuid>(conn)
+        .select((harvest_timers::workflow_exec_id, harvest_timers::fires_at))
+        .load::<(uuid::Uuid, SqlTimestamp)>(conn)
         .await
         .map_err(database_error)?
-        .into_iter()
-        .collect();
+    {
+        if fires_at.to_jiff() > now {
+            future_timer.insert(id);
+        } else {
+            overdue_timer.insert(id);
+        }
+    }
 
     Ok(candidates
         .into_iter()
@@ -329,22 +336,19 @@ pub async fn load_stalled_workflows(
             let last_event_at = last_event_ats.get(&id).copied();
             let last_event_age_seconds = last_event_at
                 .map(|ts| std::time::Duration::try_from(now - ts).map_or(0.0, |d| d.as_secs_f64()));
-            let stall_reason = Some(if has_activity.contains(&id) {
-                StallReason::PendingActivity
-            } else if has_child.contains(&id) {
-                StallReason::PendingChild
-            } else if has_signal.contains(&id) {
-                StallReason::AwaitingSignal
-            } else if has_unfired_timer.contains(&id) {
-                StallReason::SleepingTimer
-            } else {
-                StallReason::NoPendingWork
-            });
+            // The rule that names the reason is shared with the SQLite read.
+            let facts = StallFacts {
+                pending_task: has_activity.contains(&id),
+                open_child: has_child.contains(&id),
+                buffered_signal: has_signal.contains(&id),
+                future_timer: future_timer.contains(&id),
+                overdue_timer: overdue_timer.contains(&id),
+            };
             StalledWorkflowRow {
                 execution,
                 last_event_at,
                 last_event_age_seconds,
-                stall_reason,
+                stall_reason: Some(facts.reason()),
                 // Never populated on this (`no_progress_minutes`) path. See the note above.
                 history_event_count: None,
             }

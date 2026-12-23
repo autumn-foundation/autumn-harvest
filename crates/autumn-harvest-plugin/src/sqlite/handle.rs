@@ -1016,6 +1016,18 @@ impl HarvestSqlite {
             .await
     }
 
+    /// Each open run of `query` that made no progress, with its reason.
+    ///
+    /// # Errors
+    ///
+    /// Returns a read error.
+    pub async fn stalled(
+        &self,
+        query: autumn_harvest_sqlite::StalledQuery,
+    ) -> Result<Vec<autumn_harvest_sqlite::StalledRun>, HarvestSqliteError> {
+        self.read(move |reader| reader.stalled(&query)).await
+    }
+
     /// The event history of one run, oldest first.
     ///
     /// # Errors

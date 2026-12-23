@@ -1067,6 +1067,11 @@ struct ListQuery {
     /// `cursor` or `page_size` asks for the `{ workflows, next_cursor }`
     /// envelope, as on Postgres. Otherwise the body is a bare array.
     paginated: bool,
+    /// Only open runs with no event for this many minutes, as on Postgres.
+    no_progress_minutes: Option<i64>,
+    /// With `no_progress_minutes`, also the runs that sleep on a future
+    /// timer.
+    include_sleeping: bool,
 }
 
 /// A blank value counts as absent, as on Postgres.
@@ -1095,6 +1100,23 @@ impl ListQuery {
                 "legal_hold" => query.legal_hold = value.trim().eq_ignore_ascii_case("true"),
                 "sla_breached" => query.sla_breached = value.trim().eq_ignore_ascii_case("true"),
                 "nd_blocked" => query.nd_blocked = value.trim().eq_ignore_ascii_case("true"),
+                "no_progress_minutes" => {
+                    // The Postgres parse and its error texts.
+                    let minutes = value.parse::<i64>().map_err(|_| {
+                        AutumnError::bad_request_msg(format!(
+                            "invalid no_progress_minutes '{value}'; expected a positive integer"
+                        ))
+                    })?;
+                    if minutes < 1 {
+                        return Err(AutumnError::bad_request_msg(
+                            "no_progress_minutes must be >= 1",
+                        ));
+                    }
+                    query.no_progress_minutes = Some(minutes);
+                }
+                "include_sleeping" => {
+                    query.include_sleeping = value.trim().eq_ignore_ascii_case("true");
+                }
                 "state" => {
                     // The check is case sensitive, as on Postgres. A state that
                     // no run can have would otherwise list nothing with a `200`.
@@ -1175,6 +1197,9 @@ async fn list_workflows(
     RawQuery(raw): RawQuery,
 ) -> Result<Response, AutumnError> {
     let query = ListQuery::parse(raw.as_deref())?;
+    if let Some(minutes) = query.no_progress_minutes {
+        return list_stalled(&state, query, minutes).await;
+    }
     if super::fanout::expected(&state).len() > 1 {
         return list_files(&state, query).await;
     }
@@ -1202,6 +1227,80 @@ async fn list_workflows(
         .into_response());
     }
     Ok(Json(rows).into_response())
+}
+
+/// `GET /workflows?no_progress_minutes=N`: the open runs with no event for
+/// `minutes`, oldest stall first, as on Postgres.
+///
+/// The read has no cursor. Each file returns all its matches, and the merge
+/// keeps the page size. A file that cannot be read makes the list
+/// `partial`, as on Postgres.
+async fn list_stalled(
+    state: &ApiState,
+    query: ListQuery,
+    minutes: i64,
+) -> Result<Response, AutumnError> {
+    let size = usize::try_from(query.page_size()).unwrap_or(usize::MAX);
+    let include_sleeping = query.include_sleeping;
+    let now = jiff::Timestamp::now();
+    let since = now
+        .checked_sub(jiff::SignedDuration::from_secs(minutes.saturating_mul(60)))
+        .unwrap_or(jiff::Timestamp::MIN);
+    let stalled = autumn_harvest_sqlite::StalledQuery {
+        filter: query.into_filter(),
+        since,
+        now,
+        include_sleeping,
+    };
+    let observations = if super::fanout::expected(state).len() > 1 {
+        super::fanout::observe(state, |_shard, handle| {
+            let stalled = stalled.clone();
+            async move { handle.stalled(stalled).await }
+        })
+        .await
+    } else {
+        let rows = state.handle()?.stalled(stalled).await.map_err(map_error)?;
+        vec![crate::shard_fanout::ShardObservation {
+            shard_id: 0,
+            rows,
+            error: None,
+        }]
+    };
+    let mut collected = crate::shard_fanout::collect_fanout_rows(observations);
+    // The oldest stall first, as the Postgres merge sorts.
+    collected.rows.sort_by(|a, b| {
+        a.last_event_at
+            .cmp(&b.last_event_at)
+            .then_with(|| a.summary.exec_id.value().cmp(&b.summary.exec_id.value()))
+    });
+    collected.rows.truncate(size);
+    let rows: Vec<Value> = collected
+        .rows
+        .iter()
+        .map(|run| stalled_json(run, now))
+        .collect();
+    Ok(crate::api::fanout_list_json(
+        "workflows",
+        rows,
+        collected.status,
+        &collected.unavailable_shards,
+    )?
+    .into_response())
+}
+
+/// The list row of a stalled run: the run and the three stall fields, as
+/// the Postgres `StalledWorkflowRow` serializes them.
+fn stalled_json(run: &autumn_harvest_sqlite::StalledRun, now: jiff::Timestamp) -> Value {
+    let mut row = summary_json(&run.summary);
+    if let Value::Object(fields) = &mut row {
+        if let Some(at) = run.last_event_at {
+            let age = std::time::Duration::try_from(now - at).map_or(0.0, |d| d.as_secs_f64());
+            fields.insert("last_event_at".into(), json!(at));
+            fields.insert("last_event_age_seconds".into(), json!(age));
+        }
+        fields.insert("stall_reason".into(), json!(run.reason));
+    }
+    row
 }
 
 /// `GET /workflows` over the files of slot mode.

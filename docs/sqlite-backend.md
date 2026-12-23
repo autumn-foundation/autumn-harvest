@@ -2165,6 +2165,7 @@ Limits:
 | `events_after`, `has_event` | the stored events after a cursor, for the execution event stream |
 | `replay_input` | the rows of a replay, with a context that matches the drive |
 | `diagnose_facts` | the facts of a stall diagnosis, in one read transaction |
+| `stalled` | the open runs with no event since a time, with the shared `StallFacts` reason of each |
 
 `diagnose_facts` reads the facts that the Postgres diagnose report reads.
 Three facts differ, because this backend differs:
