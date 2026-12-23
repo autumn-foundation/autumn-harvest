@@ -59,9 +59,24 @@ fn no_breaker(activity_name: &str) -> AutumnError {
 
 /// The breakers of the runtime of the request. A registration can build a
 /// new registry, so each request reads it again.
+///
+/// The breakers live in the memory of the process that drives the file. A
+/// front process has none to read. So it refuses the read, and names the
+/// worker that the registry shows as the driver of the file.
 async fn breakers(state: &ApiState) -> Result<std::sync::Arc<CircuitBreakerRegistry>, AutumnError> {
-    state
-        .handle()?
+    let handle = state.handle()?;
+    if handle.is_front() {
+        let driver = super::workers::driver_of(state, handle.path()).await;
+        let holder = driver.map_or_else(
+            || "no live process of this volume drives the file".to_owned(),
+            |driver| format!("worker {} drives the file", driver.worker_id),
+        );
+        return Err(AutumnError::service_unavailable_msg(format!(
+            "the circuit breakers of this Harvest file live in the memory of the process that \
+             drives it, and {holder}; read them on that process"
+        )));
+    }
+    handle
         .run(|runtime| runtime.circuit_breakers())
         .await
         .map_err(map_error)
