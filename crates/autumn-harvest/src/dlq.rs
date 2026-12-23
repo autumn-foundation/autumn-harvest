@@ -611,10 +611,8 @@ pub async fn replay_dead_letter_at(
                     && let Some(reg) = registry
                     && let Some(policy) = reg.concurrency_policy(&workflow_name)
                 {
-                    params.concurrency_key = crate::concurrency::resolve_concurrency_key(
-                        policy.key_expr,
-                        &params.input,
-                    );
+                    params.concurrency_key =
+                        crate::concurrency::resolve_concurrency_key(policy.key_expr, &params.input);
                     params.max_concurrent = Some(policy.limit);
                 }
             }

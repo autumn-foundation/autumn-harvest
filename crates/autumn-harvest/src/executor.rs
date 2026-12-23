@@ -3327,7 +3327,8 @@ mod tests {
             vec![ShardId::new(0), ShardId::new(1)],
             ShardId::new(0),
         );
-        let ctx = WorkflowContext::for_replay(ExecutionId::new(), Vec::new()).with_workflow_name("wf");
+        let ctx =
+            WorkflowContext::for_replay(ExecutionId::new(), Vec::new()).with_workflow_name("wf");
         let ctx = register_declarative_handlers(
             ctx,
             ReplayDeclarativeHandlers {

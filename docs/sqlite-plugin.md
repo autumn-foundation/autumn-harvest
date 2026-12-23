@@ -1853,7 +1853,8 @@ each tenant through its own tenant route.
 
 A run here has no task row, and the drive pass drives each running run.
 So a replay deletes the row and enqueues nothing. The single replay
-answers the run id as `task_id`. A row whose run is gone is a `404` here.
+answers the run id as `task_id`. A row whose run is gone is a `404`, as
+on Postgres.
 
 A `CALLBACK` row redrives its completion delivery, as on Postgres. The
 single replay then answers the delivery id as `task_id`. A delivery that
