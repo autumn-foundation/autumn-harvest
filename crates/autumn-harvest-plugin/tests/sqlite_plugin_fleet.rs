@@ -1083,6 +1083,11 @@ async fn every_second(_ctx: &WorkflowContext, _n: Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Each test that sets `AUTUMN_HARVEST__SCHEDULER_ENABLED` holds this lock
+/// from the set to the remove. So one test never boots with the value of
+/// another.
+static SCHEDULER_SWITCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// `harvest.scheduler_enabled = false` on a SQLite app (issue #2471): the
 /// boot upserts no code schedule and no slot fires.
 ///
@@ -1092,6 +1097,7 @@ async fn every_second(_ctx: &WorkflowContext, _n: Value) -> Result<(), String> {
 /// with the flag on.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_disabled_scheduler_fires_no_code_schedule() {
+    let switch = SCHEDULER_SWITCH.lock().await;
     // SAFETY: no other test in this binary reads the variable concurrently
     // for a schedule. Each one tolerates either value.
     unsafe { std::env::set_var("AUTUMN_HARVEST__SCHEDULER_ENABLED", "false") };
@@ -1113,6 +1119,7 @@ async fn a_disabled_scheduler_fires_no_code_schedule() {
         .build();
     // SAFETY: as above. The boot read the variable already.
     unsafe { std::env::remove_var("AUTUMN_HARVEST__SCHEDULER_ENABLED") };
+    drop(switch);
 
     // Three slots pass. With the scheduler on, each one starts a run.
     tokio::time::sleep(Duration::from_millis(3200)).await;
@@ -1124,6 +1131,73 @@ async fn a_disabled_scheduler_fires_no_code_schedule() {
         .await
         .json();
     assert_eq!(runs, json!([]), "no slot fires");
+}
+
+/// A worker with `harvest.scheduler_enabled = false` never fires a
+/// schedule. So `GET /admin/shards/health` reports no scheduler on a file
+/// with an active schedule, although a live worker drives the file. Postgres
+/// reads the scheduler of the process, which is offline with the flag off.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_with_the_scheduler_off_is_no_scheduler_in_shard_health() {
+    let switch = SCHEDULER_SWITCH.lock().await;
+    // SAFETY: the lock keeps the other test that sets the variable out.
+    // Each other test tolerates either value.
+    unsafe { std::env::set_var("AUTUMN_HARVEST__SCHEDULER_ENABLED", "false") };
+    let dir = tempfile::tempdir().unwrap();
+    let control_db = dir.path().join("control.db");
+    let mut config = AutumnConfig::default();
+    config.database.url = Some(format!("sqlite://{}", control_db.display()));
+    let pool = autumn_web::db::create_pool(&DatabaseConfig {
+        url: config.database.url.clone(),
+        ..DatabaseConfig::default()
+    })
+    .expect("control pool")
+    .expect("a url gives a pool");
+    let client = TestApp::new()
+        .config(config)
+        .profile("dev")
+        .with_db(pool)
+        .plugin(
+            HarvestPlugin::new()
+                .workflows(workflows![every_second])
+                .worker(autumn_harvest::builder::WorkerConfig {
+                    worker_heartbeat_interval: Duration::from_millis(250),
+                    ..autumn_harvest::builder::WorkerConfig::default()
+                })
+                .sqlite_path(dir.path().join("app.harvest.db"))
+                .api("/harvest"),
+        )
+        .build();
+    // SAFETY: as above. The boot read the variable already.
+    unsafe { std::env::remove_var("AUTUMN_HARVEST__SCHEDULER_ENABLED") };
+    drop(switch);
+
+    let created = client
+        .post("/harvest/admin/schedules/workflow")
+        .json(&json!({ "workflow_name": "every_second", "schedule_expr": "interval:60" }))
+        .send()
+        .await;
+    created.assert_status(201);
+    let body = wait_for(&client, "/harvest/admin/shards/health", |body| {
+        body["shards"][0]["active_worker_count"] == 1
+            && body["shards"][0]["scheduler"]["schedule_count"] == 1
+    })
+    .await;
+    let shard = &body["shards"][0];
+    let scheduler = &shard["scheduler"];
+    assert_eq!(scheduler["enabled"], true, "{shard}");
+    assert_eq!(scheduler["running"], false, "{shard}");
+    assert_eq!(scheduler["ready"], false, "{shard}");
+    assert_eq!(scheduler["last_tick_at"], Value::Null, "{shard}");
+    assert_ne!(shard["readiness"], "ready", "{shard}");
+    let reasons: Vec<&str> = shard["reason_codes"]
+        .as_array()
+        .expect("a reason list")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(reasons.contains(&"scheduler_not_running"), "{shard}");
+    assert!(!reasons.contains(&"scheduler_stale"), "{shard}");
 }
 
 /// The outbox of a fleet app lives in the control database, and the control
