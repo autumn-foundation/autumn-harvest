@@ -35,9 +35,9 @@
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use autumn_harvest::info::WorkflowInfo;
@@ -48,6 +48,7 @@ use autumn_harvest::shard_rules::fleet_slot_shards;
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest::types::ShardId;
 use autumn_harvest_plugin::HarvestPlugin;
+use autumn_harvest_plugin::sqlite::boot_hook::{BootStep, set_boot_hook};
 use autumn_harvest_plugin::sqlite::{
     ControlWatch, ExecutionFilter, FLEET_INBOX_SCHEMA_SQL, HarvestFleet, HarvestSqlite,
     tenant_harvest_file,
@@ -390,7 +391,10 @@ async fn process_child() {
         return;
     };
     let mode = std::env::var(MODE_VAR).unwrap_or_default();
-    let client = boot(&dir, mode == "schedule");
+    if mode == "handoff" {
+        hold_the_handoff(&dir);
+    }
+    let client = boot(&dir, mode == "schedule" || mode == "handoff");
     if mode == "front" {
         return front_child(&client).await;
     }
@@ -422,6 +426,27 @@ async fn process_child() {
     loop {
         tokio::time::sleep(Duration::from_secs(3600)).await;
     }
+}
+
+/// Hold the boot of the child at the lock of the control file, until a
+/// line on stdin. The child then commits the handoff of the code schedules,
+/// reports it, and stops there. So it holds the lock and opens no slot.
+fn hold_the_handoff(dir: &Path) {
+    set_boot_hook(&control_file(dir), |step| match step {
+        BootStep::ControlLocked => {
+            println!("PROBE:LOCKED");
+            let mut line = String::new();
+            let _ = std::io::stdin().read_line(&mut line);
+        }
+        BootStep::ControlHandedOff => {
+            println!("PROBE:HANDED");
+            // The parent kills this process.
+            loop {
+                std::thread::park();
+            }
+        }
+        BootStep::StandbyRead => {}
+    });
 }
 
 /// The front child. It reports the files that it drives, then runs each
@@ -506,6 +531,17 @@ impl Sibling {
 
     /// As [`spawn`](Self::spawn), with the extra environment `envs`.
     fn spawn_with(dir: &Path, mode: &str, slots: &[ShardId], envs: &[(&str, &str)]) -> Self {
+        Self::spawn_until(dir, mode, slots, envs, "PROBE:READY")
+    }
+
+    /// As [`spawn_with`](Self::spawn_with), but wait for the line `until`.
+    fn spawn_until(
+        dir: &Path,
+        mode: &str,
+        slots: &[ShardId],
+        envs: &[(&str, &str)],
+        until: &str,
+    ) -> Self {
         let raw: Vec<String> = slots.iter().map(|slot| slot.as_i32().to_string()).collect();
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
@@ -550,8 +586,8 @@ impl Sibling {
             let line = sibling
                 .lines
                 .recv_timeout(Duration::from_secs(60))
-                .expect("the child reports READY");
-            if line == "PROBE:READY" {
+                .unwrap_or_else(|_| panic!("the child reports {until}"));
+            if line == until {
                 return sibling;
             }
             if let Some(rest) = line.strip_prefix("PROBE:EXEC:") {
@@ -587,6 +623,13 @@ impl Sibling {
                 return (status, answer["body"].clone());
             }
         }
+    }
+
+    /// Take the stdin and the `PROBE:` lines of the child.
+    fn take_pipes(&mut self) -> (ChildStdin, mpsc::Receiver<String>) {
+        let stdin = self.child.stdin.take().expect("the stdin of the child");
+        let (_, empty) = mpsc::channel();
+        (stdin, std::mem::replace(&mut self.lines, empty))
     }
 
     /// Kill the child with no clean stop: no destructor runs there.
@@ -878,6 +921,72 @@ async fn each_slot_fires_its_schedule_once_under_two_processes() {
             "{slot:?}: {count} fires"
         );
     }
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A standby that reads the control file before its owner commits the
+/// handoff of the code schedules waits for the commit. So each slot that
+/// the standby takes keeps the pause of the moved schedule, and no slot
+/// fires it with the code defaults.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_standby_waits_for_the_handoff_of_the_code_schedules() {
+    use std::io::Write as _;
+    let dir = tempfile::tempdir().unwrap();
+    let control = control_file(dir.path());
+    // A boot with one file left a paused row of the schedule.
+    {
+        let mut runtime = autumn_harvest_sqlite::SqliteRuntime::open(&control).expect("open");
+        runtime.register_dag(&__autumn_dag_info_proc_dag());
+        runtime
+            .upsert_schedule(&every_slot_each_second())
+            .expect("the schedule");
+        runtime
+            .pause_schedule_with_reason("proc_dag", Some("incident 5"))
+            .expect("the pause");
+    }
+    // The owner takes the lock of the control file, then holds the handoff.
+    let mut owner = Sibling::spawn_until(dir.path(), "handoff", &[], &[], "PROBE:LOCKED");
+    let pipes = Mutex::new(Some(owner.take_pipes()));
+    // The first read of the standby lets the owner commit the handoff.
+    set_boot_hook(&control, move |step| {
+        if step != BootStep::StandbyRead {
+            return;
+        }
+        let taken = pipes.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let Some((mut stdin, lines)) = taken else {
+            return;
+        };
+        writeln!(stdin, "go").expect("a line to the owner");
+        stdin.flush().expect("a flush");
+        while lines
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the owner commits the handoff")
+            != "PROBE:HANDED"
+        {}
+    });
+
+    let client = boot(dir.path(), true);
+    let taken = driven(&client);
+    assert!(!taken.is_empty(), "the standby takes no slot");
+    for slot in fleet_slot_shards(N).unwrap() {
+        if !taken.contains(&key_of(slot).name()) {
+            continue;
+        }
+        let file = slot_file(&client, slot);
+        let row = SqliteReader::open(&file)
+            .expect("reader")
+            .list_schedules()
+            .expect("list")
+            .into_iter()
+            .find(|row| row.workflow_name == "proc_dag")
+            .unwrap_or_else(|| panic!("{slot:?} holds no row"));
+        assert!(
+            row.paused,
+            "{slot:?} runs the schedule with its code defaults"
+        );
+        assert_eq!(row.pause_reason.as_deref(), Some("incident 5"), "{slot:?}");
+    }
+    owner.kill();
     fleet_of(&client).database_fleet().close_all().await;
 }
 

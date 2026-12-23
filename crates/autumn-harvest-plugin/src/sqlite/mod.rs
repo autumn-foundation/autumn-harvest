@@ -38,6 +38,8 @@ mod api;
 mod archived_history;
 mod audit_export;
 mod batch;
+#[doc(hidden)]
+pub mod boot_hook;
 mod calendars;
 mod canary;
 mod circuits;
@@ -1978,7 +1980,9 @@ async fn open_control(
         runtime.set_fleet_occupancy(spread.occupancy);
         match &spread.carried {
             Some(carried) => {
+                boot_hook::reach(&path, boot_hook::BootStep::ControlLocked);
                 slot_schedules::sync_control_schedules(&mut runtime, &registry, carried)?;
+                boot_hook::reach(&path, boot_hook::BootStep::ControlHandedOff);
             }
             None => Driver::upsert_code_schedules(&mut runtime, &registry)?,
         }
@@ -1997,6 +2001,7 @@ fn standby_spread(spread: &ControlSpread, path: &Path) -> ControlOpen {
     {
         tracing::warn!(%error, "the slot files of the standby start without the moved schedules");
     }
+    boot_hook::reach(path, boot_hook::BootStep::StandbyRead);
     ControlOpen::Sibling
 }
 
