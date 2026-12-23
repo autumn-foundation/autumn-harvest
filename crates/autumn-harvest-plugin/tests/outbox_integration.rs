@@ -73,6 +73,50 @@ async fn framework_outbox_delivers_to_split_harvest_store() {
     assert_eq!(delivered, 1, "one row should be delivered");
 }
 
+/// A run that the outbox relay starts records `outbox`, with no reference.
+/// The SQLite twin is `an_outbox_start_reads_the_outbox_source`.
+#[tokio::test]
+async fn outbox_relay_records_outbox_source() {
+    #[derive(Debug, QueryableByName)]
+    struct SourceRow {
+        #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+        start_source: Option<String>,
+        #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+        start_source_ref: Option<String>,
+    }
+
+    let (state, mut app_conn, _app_url, harvest_url, _container) =
+        setup_split_test_databases(true).await;
+    let request = WorkflowStartRequest {
+        workflow_name: "user_onboarding".to_string(),
+        workflow_id: "user-onboarding:source".to_string(),
+        queue_name: "default".to_string(),
+        input: serde_json::json!({ "user_id": 7 }),
+        memo: None,
+        search_attrs: None,
+    };
+    enqueue_workflow_start_outbox(&mut app_conn, &request)
+        .await
+        .expect("outbox row should persist in the app database");
+    let delivered = drain_workflow_start_outbox_once(&state, 32)
+        .await
+        .expect("outbox drain should succeed");
+    assert_eq!(delivered, 1, "one row should be delivered");
+
+    let mut harvest_conn = <AsyncPgConnection as AsyncConnection>::establish(&harvest_url)
+        .await
+        .expect("failed to connect to harvest database");
+    let row: SourceRow = diesel::sql_query(
+        "SELECT start_source, start_source_ref FROM harvest_workflow_executions \
+         WHERE workflow_id = 'user-onboarding:source'",
+    )
+    .get_result(&mut harvest_conn)
+    .await
+    .expect("the relay started one run");
+    assert_eq!(row.start_source.as_deref(), Some("outbox"));
+    assert_eq!(row.start_source_ref, None);
+}
+
 fn noop_handler<'a>(
     _ctx: &'a autumn_harvest::WorkflowContext,
     _input: serde_json::Value,

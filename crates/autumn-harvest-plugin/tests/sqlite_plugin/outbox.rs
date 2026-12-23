@@ -232,6 +232,31 @@ async fn a_start_in_a_rolled_back_transaction_never_runs() {
     assert_eq!(runs(&client, "o-rolled-back").await, Vec::<String>::new());
 }
 
+/// Twin of `outbox_relay_records_outbox_source`. A run that the relay
+/// starts reads `outbox`, with no reference, as the Postgres dispatcher
+/// records it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_outbox_start_reads_the_outbox_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let state = client.state();
+
+    place_order(state, "o-source", true).await;
+    drain_workflow_start_outbox_once(state, 10).await.unwrap();
+    let exec = wait_delivered_and_completed(&client, "o-source").await;
+
+    let detail: serde_json::Value = client
+        .get(&format!("/harvest/workflows/{exec}"))
+        .send()
+        .await
+        .json();
+    assert_eq!(detail["execution"]["start_source"], "outbox", "{detail}");
+    assert!(
+        detail["execution"].get("start_source_ref").is_none(),
+        "{detail}"
+    );
+}
+
 /// AC2, first window: the process dies after the commit and before the
 /// relay starts the run. The next boot runs it once.
 #[tokio::test(flavor = "multi_thread")]
