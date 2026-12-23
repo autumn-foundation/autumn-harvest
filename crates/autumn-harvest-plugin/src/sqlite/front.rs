@@ -1136,9 +1136,157 @@ fn stopped(ack: StopAck) -> FrontAnswer {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    // The `#[workflow]` macro needs an `async fn`, and reads an
+    // underscore-named input.
+    #![allow(clippy::unused_async, clippy::used_underscore_binding)]
 
+    use autumn_harvest::prelude::*;
+    use serde_json::json;
+    use tokio_util::sync::CancellationToken;
+
+    use super::super::driver::{Driver, Registry, Retention};
+    use super::super::handle::Catalog;
+    use super::super::inbox::ControlInbox;
     use super::*;
+
+    /// Answers the query `stage`, echoes the args of `echo`, and parks.
+    #[workflow]
+    async fn queried(ctx: &WorkflowContext, _n: i64) -> Result<(), String> {
+        ctx.register_query("stage", || json!("parked"));
+        ctx.register_query_handler::<Value, Value, _>("echo", |args: &Value| Ok(args.clone()));
+        ctx.wait_for_signal("go")
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    /// A driver handle of a fresh control file in `dir`, and its driver.
+    fn driven(dir: &std::path::Path) -> (HarvestSqlite, Driver) {
+        let registry = Registry {
+            workflows: vec![queried_info()],
+            ..Registry::empty()
+        };
+        let path = dir.join("control.harvest.db");
+        let runtime = Driver::open(&path, &registry).expect("open");
+        let retention = Arc::new(Retention::new(&registry.retention));
+        let driver = Driver::start(
+            runtime,
+            Duration::from_millis(20),
+            Arc::clone(&retention),
+            None,
+        );
+        let reader = autumn_harvest_sqlite::SqliteReader::open(&path).expect("a reader");
+        let harvest = HarvestSqlite::new(
+            driver.sender.clone(),
+            reader,
+            path,
+            Arc::new(Catalog::of(&registry)),
+            retention,
+            Arc::clone(&driver.hub),
+        );
+        (harvest, driver)
+    }
+
+    /// The rows of the inbox in `dir`.
+    fn inbox_rows(dir: &std::path::Path) -> i64 {
+        rusqlite::Connection::open(dir.join("control.db"))
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM harvest_fleet_inbox", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
+    /// A query of a front crosses the inbox to the driver and back. The
+    /// answer is the answer of the driver handle, refusal included. The
+    /// query writes nothing: the file records no applied row, and the
+    /// inbox keeps no row once the front reads its answer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_front_query_round_trips_and_leaves_no_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = autumn_web::db::create_pool(&autumn_web::config::DatabaseConfig {
+            url: Some(format!(
+                "sqlite://{}",
+                dir.path().join("control.db").display()
+            )),
+            ..autumn_web::config::DatabaseConfig::default()
+        })
+        .expect("pool")
+        .expect("a url gives a pool");
+        let inbox = Arc::new(
+            Inbox::open(pool, Duration::from_secs(40))
+                .await
+                .expect("the inbox table"),
+        );
+        let (harvest, driver) = driven(dir.path());
+        let exec = harvest
+            .run(|runtime| runtime.start_workflow("queried", json!(0)))
+            .await
+            .expect("the driver")
+            .expect("a start");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while harvest.query(exec, "stage", Value::Null).await.is_err() {
+            assert!(Instant::now() < deadline, "the query never answers");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let stop = CancellationToken::new();
+        let task = ControlInbox::new(harvest.clone(), Arc::clone(&inbox))
+            .spawn(Duration::from_millis(20), stop.clone());
+        let front = Front::new(Arc::clone(&inbox), CONTROL_KEY.to_owned(), -1);
+        let op = |json: Value| serde_json::from_value::<FrontOp>(json).expect("a front op");
+
+        let echoed = front
+            .call(op(json!({
+                "front": "query", "exec": exec, "name": "echo", "args": { "n": 7 },
+            })))
+            .await
+            .expect("the answer");
+        let echoed = serde_json::to_value(echoed).unwrap();
+        assert_eq!(echoed["answer"], "query", "{echoed}");
+        assert_eq!(echoed["result"], json!({ "n": 7 }), "{echoed}");
+
+        let names = front
+            .call(op(json!({ "front": "query_names", "exec": exec })))
+            .await
+            .expect("the answer");
+        let names = serde_json::to_value(names).unwrap();
+        assert_eq!(names["names"], json!(["echo", "stage"]), "{names}");
+
+        let refused = front
+            .call(op(json!({
+                "front": "query", "exec": exec, "name": "nope", "args": null,
+            })))
+            .await
+            .expect("the answer");
+        let FrontAnswer::Refused(refused) = refused else {
+            panic!("not a refusal: {refused:?}");
+        };
+        let expected = harvest
+            .query(exec, "nope", Value::Null)
+            .await
+            .expect_err("no handler");
+        assert_eq!(
+            format!("{:?}", refused.into_error()),
+            format!(
+                "{:?}",
+                HarvestSqliteError::Remote {
+                    status: 404,
+                    message: expected.to_string(),
+                }
+            )
+        );
+
+        let applied = harvest
+            .run(|runtime| runtime.inbox_applied_before(i64::MAX, 100))
+            .await
+            .expect("the driver")
+            .expect("the read");
+        assert_eq!(applied, [] as [String; 0], "a query records no applied row");
+        assert_eq!(inbox_rows(dir.path()), 0, "a query keeps no inbox row");
+        stop.cancel();
+        task.await.expect("the control loop");
+        driver.shutdown().await;
+    }
 
     fn violations() -> Vec<SchemaViolation> {
         vec![

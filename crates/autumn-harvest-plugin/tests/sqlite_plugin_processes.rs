@@ -121,6 +121,18 @@ async fn two_signal_flow(ctx: &WorkflowContext, _input: Value) -> Result<(), Str
     Ok(())
 }
 
+/// Answers the query `stage`, echoes the args of the query `echo`, and
+/// waits for its signal.
+#[workflow]
+async fn query_flow(ctx: &WorkflowContext, _input: Value) -> Result<(), String> {
+    ctx.register_query("stage", || json!("parked"));
+    ctx.register_query_handler::<Value, Value, _>("echo", |args: &Value| Ok(args.clone()));
+    ctx.wait_for_signal("go")
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 /// Waits for its signal, so its slot file stays open.
 #[workflow]
 async fn park_flow(ctx: &WorkflowContext, _input: Value) -> Result<(), String> {
@@ -322,6 +334,7 @@ fn plugin(dir: &Path, scheduled: bool, knobs: &Knobs) -> HarvestPlugin {
         .workflows(workflows![
             stuck_flow,
             park_flow,
+            query_flow,
             two_signal_flow,
             signal_flow,
             signal_id_flow,
@@ -2752,5 +2765,109 @@ async fn a_crashed_claimant_task_is_reclaimed_and_last_strike_waits_for_a_second
         "only the applied claim starts: {history:?}"
     );
     assert_replays(history, remote_flow_info()).await;
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+// ── Front queries ────────────────────────────────────────────────────────────
+
+/// Start a `query_flow` run through `client`, and wait until its query
+/// answers there. Returns the run and its workflow id.
+async fn start_query_run(client: &TestClient) -> (String, String) {
+    let workflow_id = "query-1".to_owned();
+    let exec = start_with(client, "query_flow", &workflow_id, Value::Null).await;
+    let path = format!("/harvest/workflows/{exec}/query/stage");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (status, body) = driver_get(client, &path).await;
+        if status == 200 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the query never answers: {body}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    (exec, workflow_id)
+}
+
+/// A query through a front reaches the run that the driver process drives.
+/// The execution-id routes and the workflow-id routes answer as on the
+/// driver process.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_query_answers_as_the_driver_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let (exec, workflow_id) = start_query_run(&client).await;
+    let by_id = format!("/harvest/workflows/by-id/query_flow/{workflow_id}/query");
+    let args = json!({ "args": { "n": 7 } });
+    let gets = [
+        format!("/harvest/workflows/{exec}/query/stage"),
+        format!("{by_id}/stage"),
+    ];
+    for path in &gets {
+        let from_driver = driver_get(&client, path).await;
+        assert_eq!(from_driver.0, 200, "{path}: {from_driver:?}");
+        let from_front = front.call("GET", path, &Value::Null);
+        assert_eq!(from_front, from_driver, "{path}");
+    }
+    let posts = [
+        format!("/harvest/workflows/{exec}/query/echo"),
+        format!("{by_id}/echo"),
+    ];
+    for path in &posts {
+        let from_driver = call(&client, path, &args).await;
+        assert_eq!(from_driver.0, 200, "{path}: {from_driver:?}");
+        assert_eq!(from_driver.1["result"], json!({ "n": 7 }), "{path}");
+        let from_front = front.call("POST", path, &args);
+        assert_eq!(from_front, from_driver, "{path}");
+    }
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A front lists the query names of a run that the driver process drives.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_lists_the_query_names_of_the_driver_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let (exec, _) = start_query_run(&client).await;
+    let path = format!("/harvest/workflows/{exec}/queries");
+    let from_driver = driver_get(&client, &path).await;
+    assert_eq!(from_driver.0, 200, "{from_driver:?}");
+    assert_eq!(from_driver.1, json!(["echo", "stage"]));
+    let from_front = front.call("GET", &path, &Value::Null);
+    assert_eq!(from_front, from_driver);
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// An answer with the request id of its body removed. Each request has
+/// its own id.
+fn without_request_id(answer: (u16, Value)) -> (u16, Value) {
+    let (status, mut body) = answer;
+    if let Some(object) = body.as_object_mut() {
+        object.remove("request_id");
+    }
+    (status, body)
+}
+
+/// A front refuses an unknown query name and an unknown run as the driver
+/// process does: the same status and the same body.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_query_refusal_answers_as_the_driver_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let (exec, _) = start_query_run(&client).await;
+    let unknown = ExecutionId::new();
+    let paths = [
+        format!("/harvest/workflows/{exec}/query/nope"),
+        format!("/harvest/workflows/{unknown}/query/stage"),
+        format!("/harvest/workflows/{unknown}/queries"),
+    ];
+    for path in &paths {
+        let from_driver = without_request_id(driver_get(&client, path).await);
+        assert!(from_driver.0 >= 400, "{path}: {from_driver:?}");
+        let from_front = without_request_id(front.call("GET", path, &Value::Null));
+        assert_eq!(from_front, from_driver, "{path}");
+    }
     fleet_of(&client).database_fleet().close_all().await;
 }
