@@ -3,7 +3,7 @@
 //!
 //! Each test mirrors a Postgres test of `codec_rotation_db_tests.rs` by name,
 //! or names the Postgres rule that it holds. A file is one shard. The tests
-//! with many files hold the Postgres rule that every shard must agree: a
+//! with many files hold the Postgres rule that every shard must agree. A
 //! tenant file, two slot files and the control file each count.
 
 // A `#[workflow]` must be `async`, even when its body has no `.await`.
@@ -16,6 +16,7 @@ use std::time::Duration;
 use autumn_harvest::codec_key_state::WorkerCapability;
 use autumn_harvest::codec_rotation::FleetWriteFence;
 use autumn_harvest::error::HarvestError;
+use autumn_harvest::event::WorkflowEvent;
 use autumn_harvest::payload_codec::{CodecError, PayloadCodec, PayloadCodecs};
 use autumn_harvest::prelude::*;
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
@@ -110,13 +111,12 @@ async fn completed_run(path: &Path, codecs: &PayloadCodecs, input: Value) -> Exe
     let exec = rt.start_workflow("keyed_echo", input).unwrap();
     let state = rt.run_until_blocked(exec).await.unwrap();
     assert!(matches!(state, RunState::Completed(_)), "{state:?}");
-    assert_replays(&rt, exec).await;
+    assert_replays(rt.load_history(exec).unwrap()).await;
     exec
 }
 
-/// Replay the history of `exec` on the core replayer.
-async fn assert_replays(rt: &SqliteRuntime, exec: ExecutionId) {
-    let history = rt.load_history(exec).unwrap();
+/// Replay `history` on the core replayer.
+async fn assert_replays(history: Vec<WorkflowEvent>) {
     let report = WorkflowReplayer::new()
         .register(vec![keyed_echo_info()])
         .replay_from_events(history)
@@ -262,7 +262,7 @@ async fn retirement_is_refused_while_rows_remain_and_succeeds_at_zero() {
 
     sweep(&path, &codecs);
     let rt = runtime(&path, &codecs);
-    assert_replays(&rt, exec).await;
+    assert_replays(rt.load_history(exec).unwrap()).await;
     drop(rt);
 
     files
@@ -826,9 +826,8 @@ async fn refresh_ignores_an_active_key_that_this_process_does_not_hold() {
 
 // ── every file must agree ────────────────────────────────────────────────────
 
-/// An activation writes every file: the new key is active, and the
-/// outgoing key is retiring, on a tenant file, each slot file and the
-/// control file.
+/// An activation writes every file. The new key is active and the outgoing
+/// key is retiring on a tenant file, each slot file and the control file.
 #[tokio::test]
 async fn an_activation_writes_every_file() {
     let dir = tempfile::tempdir().unwrap();
@@ -883,7 +882,7 @@ async fn every_file_must_agree_before_a_retirement() {
 
     sweep(&slot, &codecs);
     let rt = runtime(&slot, &codecs);
-    assert_replays(&rt, exec).await;
+    assert_replays(rt.load_history(exec).unwrap()).await;
     drop(rt);
 
     files

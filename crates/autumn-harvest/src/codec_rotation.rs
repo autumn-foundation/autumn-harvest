@@ -2435,7 +2435,7 @@ mod db {
             };
             observations.push((shard.as_i32(), observation));
         }
-        codec_key_state::staleness_verdict(key_id, observations, staleness_window)
+        codec_key_state::staleness_verdict(key_id, &observations, staleness_window)
     }
 
     /// Retire a codec key, refusing unless **every** expected shard proves it
@@ -2661,7 +2661,7 @@ mod db {
             };
             match live_workers(&mut conn, worker_stale_secs).await {
                 Ok(rows) => {
-                    blockers.extend(codec_key_state::activation_blockers(shard_id, rows, key_id))
+                    blockers.extend(codec_key_state::activation_blockers(shard_id, rows, key_id));
                 }
                 Err(e) => blockers.push(codec_key_state::unreachable_activation_shard(
                     shard_id,

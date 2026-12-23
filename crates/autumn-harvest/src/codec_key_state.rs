@@ -232,14 +232,14 @@ pub enum ShardKeyState {
 /// left on the window.
 pub fn staleness_verdict(
     key_id: &str,
-    observations: Vec<(i32, ShardKeyState)>,
+    observations: &[(i32, ShardKeyState)],
     staleness_window: Duration,
 ) -> HarvestResult<()> {
     let mut remaining: Vec<CodecKeyShardRemainder> = Vec::new();
     // The binding constraint is the LEAST-elapsed shard. Its own
     // `retiring_since` is kept only for the error message below.
     let mut least_elapsed: Option<(f64, Timestamp)> = None;
-    for (shard_id, observation) in &observations {
+    for (shard_id, observation) in observations {
         let shard_id = *shard_id;
         let blocker = |reachable: bool, reason: String| CodecKeyShardRemainder {
             shard_id,
@@ -531,8 +531,8 @@ mod tests {
             }))
         };
         let window = Duration::from_secs(10);
-        assert!(staleness_verdict("k1", vec![(0, row(20.0)), (1, row(15.0))], window).is_ok());
-        let err = staleness_verdict("k1", vec![(0, row(20.0)), (1, row(5.0))], window)
+        assert!(staleness_verdict("k1", &[(0, row(20.0)), (1, row(15.0))], window).is_ok());
+        let err = staleness_verdict("k1", &[(0, row(20.0)), (1, row(5.0))], window)
             .expect_err("shard 1 is too fresh");
         let HarvestError::CodecKeyRetirementBlocked { remaining, .. } = err else {
             panic!("expected a retirement block");
@@ -549,7 +549,7 @@ mod tests {
     fn a_shard_that_is_not_retiring_blocks() {
         let err = staleness_verdict(
             "k1",
-            vec![
+            &[
                 (0, ShardKeyState::Read(None)),
                 (1, ShardKeyState::Unreachable("gone".to_string())),
             ],

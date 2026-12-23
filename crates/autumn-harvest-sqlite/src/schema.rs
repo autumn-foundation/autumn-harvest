@@ -121,7 +121,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_harvest_codec_key_state_one_active
 
 /// The DDL of the durable codec key state, for a connection that opens a
 /// file outside a runtime.
-pub(crate) const CODEC_KEY_STATE_DDL: &str = codec_key_state_ddl!();
+pub const CODEC_KEY_STATE_DDL: &str = codec_key_state_ddl!();
 
 /// The DDL of the agent cost ledger (issue #2275).
 ///

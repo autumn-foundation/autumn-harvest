@@ -297,7 +297,7 @@ impl CodecKeyFiles {
 
         if fence == FleetWriteFence::NotConfirmed {
             let now = (self.clock)();
-            let observations = expected
+            let observations: Vec<_> = expected
                 .iter()
                 .map(|file| {
                     let observation = match self.open(file) {
@@ -310,7 +310,7 @@ impl CodecKeyFiles {
                     (file.shard_id, observation)
                 })
                 .collect();
-            codec_key_state::staleness_verdict(key_id, observations, staleness_window)?;
+            codec_key_state::staleness_verdict(key_id, &observations, staleness_window)?;
         }
 
         let first_pass = self.census_remaining(expected, key_id);

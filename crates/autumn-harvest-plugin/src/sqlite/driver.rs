@@ -1697,8 +1697,7 @@ fn fenced_stop() -> Option<oneshot::Sender<()>> {
 }
 
 /// Read the active codec key of the file, then run one batch of the codec
-/// re-encryption sweep, as the Postgres timeout scanner does on each of its
-/// ticks.
+/// re-encryption sweep. The Postgres timeout scanner does both on each tick.
 ///
 /// The read comes first and runs on each tick. So an activation reaches
 /// this process within one tick, which the staleness window of a
