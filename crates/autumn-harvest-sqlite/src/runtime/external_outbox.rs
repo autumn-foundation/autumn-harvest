@@ -244,6 +244,34 @@ impl SqliteRuntime {
         Ok(outcome)
     }
 
+    /// The stored outcome of the inbox row `id`, when this file applied it.
+    ///
+    /// A front write applies through the plugin, not through
+    /// [`apply_inbox`](Self::apply_inbox). The plugin reads the applied set
+    /// with this call first, so a row that this file applied never applies
+    /// again.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error if the read fails, or a corrupt outcome.
+    pub fn inbox_applied(&self, id: &str) -> SqliteResult<Option<InboxOutcome>> {
+        outbox::applied_outcome(&self.conn, id)
+    }
+
+    /// Record that this file applied the inbox row `id` with `outcome`.
+    ///
+    /// The plugin calls it right after the write of a front row. The write
+    /// and the record are two commits on the driver of the file.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error if the write fails, or when the applied
+    /// set holds the row already.
+    pub fn record_inbox_applied(&mut self, id: &str, outcome: &InboxOutcome) -> SqliteResult<()> {
+        let now = (self.now_fn)().as_millisecond();
+        outbox::record_applied(&self.conn, id, outcome, now)
+    }
+
     /// The epoch of a re-apply that this open owes, if any.
     ///
     /// A takeover can restore an older copy of the file, which lacks some

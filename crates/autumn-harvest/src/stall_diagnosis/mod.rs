@@ -111,6 +111,7 @@ mod blocked_on;
 mod execution;
 mod facts;
 mod health;
+mod stall_reason;
 mod summary;
 mod workflow_task;
 
@@ -124,6 +125,7 @@ pub use facts::{
     PendingChildFacts, PendingTimerFacts, ReplayWaitFacts, WorkflowTaskFacts,
 };
 pub use health::ExecutionHealth;
+pub use stall_reason::{StallFacts, StallReason};
 pub use summary::summarize;
 pub use workflow_task::{
     classify_workflow_task, workflow_task_hard_impediment, workflow_wake_was_missed,

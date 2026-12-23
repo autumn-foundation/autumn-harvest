@@ -504,9 +504,17 @@ directory `app.harvest-slots`.
 - **Several processes can share one slot fleet root.** The `flock` of each
   Harvest file elects its driver. A second process boots as a standby of
   the control file, and takes it over when the first process exits. A
-  request for a slot file that a sibling drives answers `503` at once. A
-  crash hands each slot file to the survivor on its next wake sweep. See
+  request for a slot file that a sibling drives goes through a front
+  handle: its reads use a reader of the file, and its writes go to the
+  sibling. A crash hands each slot file to the survivor on its next wake
+  sweep. See
   [Two processes on one volume](sqlite-backend.md#two-processes-on-one-volume-issue-2948).
+- **A process with `harvest.worker_enabled = false` is a front.** It drives
+  no file and runs no task. It reads each file with a reader of its own,
+  and it sends a start, a signal, a cancel, a terminate or an update to the
+  driver process through the inbox. A write with no answer in ten seconds
+  answers `503` with `Retry-After`. A front needs a control database. See
+  [Front processes](sqlite-backend.md#front-processes-issue-2948).
 
 ### Signal, cancel and await between slot files
 
@@ -1094,7 +1102,7 @@ stores, so it can be a subset of the Postgres body.
 | Route | Notes |
 | --- | --- |
 | `GET /health`, `/health/live`, `/health/ready` | `/health` adds `backend: "sqlite"` and `path`. `/health/ready` reads the file |
-| `GET /workflows` | `workflow_name`, `workflow_id`, `workflow_id_prefix`, `state`, `owner`, `severity`, `legal_hold`, `sla_breached`, `nd_blocked`, `limit`, `page_size`, `cursor` |
+| `GET /workflows` | `workflow_name`, `workflow_id`, `workflow_id_prefix`, `state`, `owner`, `severity`, `legal_hold`, `sla_breached`, `nd_blocked`, `limit`, `page_size`, `cursor`, `no_progress_minutes`, `include_sleeping`. With `no_progress_minutes`, the list holds the open runs with no event for that many minutes, oldest stall first. Each row adds `last_event_at`, `last_event_age_seconds` and `stall_reason`, as on Postgres. Other Postgres keys answer `400` |
 | `GET /workflows/registered` | |
 | `GET /workflows/{id}` | the run and the first 100 events |
 | `GET /workflows/{id}/history` | `after`, `limit`, `event_type` |
@@ -2299,7 +2307,7 @@ no-op would let an app believe a protection or a feature is on.
 | `harvest.sqlite.path`, `sqlite_per_tenant()` or `sqlite_slots` with `harvest.mode = "split"` / `"external"` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472): no effect in that mode |
 | `sqlite_slots` together with `sqlite_per_tenant()` | both modes write slot keys to one wake table. See [Slot mode](#slot-mode) |
 | `sqlite_per_tenant()` in an app with no `[database.fleet]` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472) |
-| `harvest.worker_enabled = false` | [#2948](https://github.com/autumn-foundation/autumn-harvest/issues/2948): the app process is the only writer. A role that turns off `harvest.worker`, `web` included, does not stop the driver either ([#2477](https://github.com/autumn-foundation/autumn-harvest/issues/2477)) |
+| `harvest.worker_enabled = false` with no control database | a front sends its writes through the control database. A role that turns off `harvest.worker`, `web` included, does not stop the driver ([#2477](https://github.com/autumn-foundation/autumn-harvest/issues/2477)): only `harvest.worker_enabled = false` makes a front |
 
 The `sqlite::parity` unit tests fail while the build refuses an option that
 `OPTION_GAPS` does not list with its issue. They cover the options of the

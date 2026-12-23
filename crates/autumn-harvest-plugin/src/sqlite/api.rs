@@ -74,6 +74,12 @@ tokio::task_local! {
     static TENANT: HarvestSqlite;
 }
 
+tokio::task_local! {
+    /// The `Retry-After` seconds of the current request, when a front write
+    /// timed out. [`map_error`] sets it, and [`front_retry_after`] reads it.
+    static RETRY_AFTER: std::cell::Cell<Option<u64>>;
+}
+
 /// How often a `/result` long poll reads the file. SQLite has no `LISTEN`.
 const RESULT_POLL: Duration = Duration::from_millis(100);
 
@@ -171,7 +177,30 @@ pub fn router(state: ApiState, auth: &dyn Fn(Router<()>) -> Router<()>) -> Route
     )
     .layer(middleware::from_fn(bind_path_tenant));
     // A layer of `control` does not reach the routes nested after it.
-    control.nest("/tenants/{tenant}", tenant)
+    control
+        .nest("/tenants/{tenant}", tenant)
+        .layer(middleware::from_fn(front_retry_after))
+}
+
+/// Add `Retry-After` to a `503` of a front write that timed out.
+///
+/// The error type of a route carries no header. So [`map_error`] notes the
+/// seconds in a task-local of the request, and this layer reads it.
+async fn front_retry_after(request: axum::extract::Request, next: middleware::Next) -> Response {
+    let (retry, mut response) = RETRY_AFTER
+        .scope(std::cell::Cell::new(None), async {
+            let response = next.run(request).await;
+            (RETRY_AFTER.with(std::cell::Cell::get), response)
+        })
+        .await;
+    if let Some(secs) = retry
+        && response.status() == StatusCode::SERVICE_UNAVAILABLE
+    {
+        response
+            .headers_mut()
+            .insert(axum::http::header::RETRY_AFTER, secs.into());
+    }
+    response
 }
 
 /// Name the path tenant in the tenant header, for the authorizer (issue
@@ -683,19 +712,41 @@ pub(super) struct UpdateParams {
 
 /// The HTTP form of a backend error.
 pub(super) fn map_error(error: HarvestSqliteError) -> AutumnError {
-    let error = match error {
-        HarvestSqliteError::Sqlite(error) => error,
+    match sqlite_error(error) {
+        Ok(error) => map_sqlite_error(error),
+        Err(error) => error,
+    }
+}
+
+/// The SQLite error inside `error`, or the HTTP form of any other error.
+fn sqlite_error(error: HarvestSqliteError) -> Result<SqliteError, AutumnError> {
+    Err(match error {
+        HarvestSqliteError::Sqlite(error) => return Ok(error),
         HarvestSqliteError::InvalidInput(_) | HarvestSqliteError::InvalidSignal(_) => {
-            return AutumnError::bad_request_msg(error.to_string());
+            AutumnError::bad_request_msg(error.to_string())
         }
         // The fleet gives the status of a tenant key and an open. A bad key
         // is `400`. A missing tenant is `404`. A tenant in a delete is `410`.
         HarvestSqliteError::Fleet(error) => {
             let status = error.http_status();
-            return AutumnError::service_unavailable_msg(error.to_string()).with_status(status);
+            AutumnError::service_unavailable_msg(error.to_string()).with_status(status)
         }
-        other => return AutumnError::service_unavailable_msg(other.to_string()),
-    };
+        // No driver answered a front write in time. The client retries.
+        HarvestSqliteError::FrontTimeout { .. } => {
+            let _ = RETRY_AFTER.try_with(|retry| retry.set(Some(super::front::RETRY_AFTER_SECS)));
+            AutumnError::service_unavailable_msg(error.to_string())
+        }
+        // The driver of the file refused a front write with this status.
+        HarvestSqliteError::Remote { status, message } => {
+            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+            AutumnError::service_unavailable_msg(message).with_status(status)
+        }
+        other => AutumnError::service_unavailable_msg(other.to_string()),
+    })
+}
+
+/// The HTTP form of a SQLite error.
+fn map_sqlite_error(error: SqliteError) -> AutumnError {
     let message = error.to_string();
     match error {
         // Another host may own the slot of the file now. The fleet answers
@@ -1067,6 +1118,11 @@ struct ListQuery {
     /// `cursor` or `page_size` asks for the `{ workflows, next_cursor }`
     /// envelope, as on Postgres. Otherwise the body is a bare array.
     paginated: bool,
+    /// Only open runs with no event for this many minutes, as on Postgres.
+    no_progress_minutes: Option<i64>,
+    /// With `no_progress_minutes`, also the runs that sleep on a future
+    /// timer.
+    include_sleeping: bool,
 }
 
 /// A blank value counts as absent, as on Postgres.
@@ -1095,6 +1151,23 @@ impl ListQuery {
                 "legal_hold" => query.legal_hold = value.trim().eq_ignore_ascii_case("true"),
                 "sla_breached" => query.sla_breached = value.trim().eq_ignore_ascii_case("true"),
                 "nd_blocked" => query.nd_blocked = value.trim().eq_ignore_ascii_case("true"),
+                "no_progress_minutes" => {
+                    // The Postgres parse and its error texts.
+                    let minutes = value.parse::<i64>().map_err(|_| {
+                        AutumnError::bad_request_msg(format!(
+                            "invalid no_progress_minutes '{value}'; expected a positive integer"
+                        ))
+                    })?;
+                    if minutes < 1 {
+                        return Err(AutumnError::bad_request_msg(
+                            "no_progress_minutes must be >= 1",
+                        ));
+                    }
+                    query.no_progress_minutes = Some(minutes);
+                }
+                "include_sleeping" => {
+                    query.include_sleeping = value.trim().eq_ignore_ascii_case("true");
+                }
                 "state" => {
                     // The check is case sensitive, as on Postgres. A state that
                     // no run can have would otherwise list nothing with a `200`.
@@ -1175,6 +1248,9 @@ async fn list_workflows(
     RawQuery(raw): RawQuery,
 ) -> Result<Response, AutumnError> {
     let query = ListQuery::parse(raw.as_deref())?;
+    if let Some(minutes) = query.no_progress_minutes {
+        return list_stalled(&state, query, minutes).await;
+    }
     if super::fanout::expected(&state).len() > 1 {
         return list_files(&state, query).await;
     }
@@ -1202,6 +1278,80 @@ async fn list_workflows(
         .into_response());
     }
     Ok(Json(rows).into_response())
+}
+
+/// `GET /workflows?no_progress_minutes=N`: the open runs with no event for
+/// `minutes`, oldest stall first, as on Postgres.
+///
+/// The read has no cursor. Each file returns all its matches, and the merge
+/// keeps the page size. A file that cannot be read makes the list
+/// `partial`, as on Postgres.
+async fn list_stalled(
+    state: &ApiState,
+    query: ListQuery,
+    minutes: i64,
+) -> Result<Response, AutumnError> {
+    let size = usize::try_from(query.page_size()).unwrap_or(usize::MAX);
+    let include_sleeping = query.include_sleeping;
+    let now = jiff::Timestamp::now();
+    let since = now
+        .checked_sub(jiff::SignedDuration::from_secs(minutes.saturating_mul(60)))
+        .unwrap_or(jiff::Timestamp::MIN);
+    let stalled = autumn_harvest_sqlite::StalledQuery {
+        filter: query.into_filter(),
+        since,
+        now,
+        include_sleeping,
+    };
+    let observations = if super::fanout::expected(state).len() > 1 {
+        super::fanout::observe(state, |_shard, handle| {
+            let stalled = stalled.clone();
+            async move { handle.stalled(stalled).await }
+        })
+        .await
+    } else {
+        let rows = state.handle()?.stalled(stalled).await.map_err(map_error)?;
+        vec![crate::shard_fanout::ShardObservation {
+            shard_id: 0,
+            rows,
+            error: None,
+        }]
+    };
+    let mut collected = crate::shard_fanout::collect_fanout_rows(observations);
+    // The oldest stall first, as the Postgres merge sorts.
+    collected.rows.sort_by(|a, b| {
+        a.last_event_at
+            .cmp(&b.last_event_at)
+            .then_with(|| a.summary.exec_id.value().cmp(&b.summary.exec_id.value()))
+    });
+    collected.rows.truncate(size);
+    let rows: Vec<Value> = collected
+        .rows
+        .iter()
+        .map(|run| stalled_json(run, now))
+        .collect();
+    Ok(crate::api::fanout_list_json(
+        "workflows",
+        rows,
+        collected.status,
+        &collected.unavailable_shards,
+    )?
+    .into_response())
+}
+
+/// The list row of a stalled run: the run and the three stall fields, as
+/// the Postgres `StalledWorkflowRow` serializes them.
+fn stalled_json(run: &autumn_harvest_sqlite::StalledRun, now: jiff::Timestamp) -> Value {
+    let mut row = summary_json(&run.summary);
+    if let Value::Object(fields) = &mut row {
+        if let Some(at) = run.last_event_at {
+            let age = std::time::Duration::try_from(now - at).map_or(0.0, |d| d.as_secs_f64());
+            fields.insert("last_event_at".into(), json!(at));
+            fields.insert("last_event_age_seconds".into(), json!(age));
+        }
+        fields.insert("stall_reason".into(), json!(run.reason));
+    }
+    row
 }
 
 /// `GET /workflows` over the files of slot mode.

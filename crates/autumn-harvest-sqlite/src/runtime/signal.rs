@@ -264,7 +264,7 @@ impl SqliteRuntime {
         let tx = self.conn.transaction()?;
         // The Postgres route checks the gate before its attach decision. So
         // a matching gate refuses an attach to a live run too.
-        super::admission::gate::check(&tx, workflow_name, owner)?;
+        super::admission::gate::check(&tx, &*self.metrics, workflow_name, owner)?;
         if let Some(holder) = key_in_chain(&tx, workflow_name, workflow_id, signal_name, key)? {
             // A keyed replay must not hand a tenant the run of another
             // tenant. The refusal drops the transaction, so nothing commits.

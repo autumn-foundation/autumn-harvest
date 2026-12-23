@@ -176,6 +176,9 @@ pub struct ExecutionFilter {
     /// Only `RUNNING` runs that a replay divergence blocks. `false` matches
     /// every run.
     pub nd_blocked: bool,
+    /// Only runs with no event recorded at or after this time. An event
+    /// with no time counts as older.
+    pub no_progress_since: Option<Timestamp>,
     /// Leave out the runs of the synthetic liveness canary, as the Postgres
     /// run list does. `false` keeps them.
     pub exclude_canaries: bool,
@@ -468,6 +471,17 @@ impl SqliteReader {
     /// fails.
     pub fn list_executions(&self, filter: &ExecutionFilter) -> SqliteResult<ExecutionPage> {
         list(&self.conn, filter)
+    }
+
+    /// Each open run that made no progress since `query.since`, with the
+    /// reason that it waits.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`list_executions`](Self::list_executions), and
+    /// [`SqliteError::Sqlite`] if a fact read fails.
+    pub fn stalled(&self, query: &crate::StalledQuery) -> SqliteResult<Vec<crate::StalledRun>> {
+        crate::stalled::stalled(&self.conn, query)
     }
 
     /// The newest state snapshot of the entity key `(workflow_name,
@@ -1426,6 +1440,7 @@ fn build_query(
         terms.push(search_attr_term(&mut params, &attrs, key, value)?);
     }
     triage_terms(&column, filter, &mut params, &mut terms);
+    progress_term(filter, &mut params, &mut terms);
     let limit = bind(
         &mut params,
         Param::Integer(i64::from(page_size(filter)) + 1),
@@ -1445,6 +1460,18 @@ pub const NOT_A_CANARY: &str = "substr(workflow_name, 1, 22) <> '__harvest_canar
 /// Add the terms of the triage tags and the legal hold of `filter`.
 ///
 /// `column` gives the name of a column, or `NULL` when the file lacks it.
+/// The term of `no_progress_since`: no event of the run is recorded at or
+/// after the bound.
+fn progress_term(filter: &ExecutionFilter, params: &mut Vec<Param>, terms: &mut Vec<String>) {
+    if let Some(since) = filter.no_progress_since {
+        let p = bind(params, Param::Integer(since.as_microsecond()));
+        terms.push(format!(
+            "NOT EXISTS (SELECT 1 FROM harvest_events AS ev \
+             WHERE ev.exec_id = harvest_executions.exec_id AND ev.recorded_at >= {p})"
+        ));
+    }
+}
+
 fn triage_terms(
     column: &impl Fn(&str) -> String,
     filter: &ExecutionFilter,

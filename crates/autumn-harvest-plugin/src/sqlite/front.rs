@@ -1,0 +1,606 @@
+//! Front handles: the writes of a process that does not drive the file.
+//!
+//! One process drives each Harvest file. The flock on `<file>.lock` elects
+//! it. A process with `harvest.worker_enabled = false` drives no file, and
+//! a process can meet a file that a sibling drives. Such a process serves
+//! the file through a front handle:
+//!
+//! ```text
+//! read  ──► a reader of the file, opened for the call and closed after it
+//! write ──► post (front id, file key, op) to the inbox: PENDING
+//!           driver of the file, each tick or at its open:
+//!             the applied set ──► the op through its own handle
+//!             ──► record the answer in the applied set ──► DONE
+//!           the front reads the DONE answer, or withdraws the row
+//! ```
+//!
+//! - The answer is the answer of the driver handle, error included. So the
+//!   route of the front answers as the route of the driver does.
+//! - The driver records each answer in the applied set of the file before
+//!   the DONE write. A DONE write that a crash loses then applies nothing
+//!   again: the next drain answers the stored outcome.
+//! - The op and its record are two commits on the driver. A crash between
+//!   them can apply the op again at the next drain.
+//! - A front that waits past [`DEADLINE`] withdraws its row and answers
+//!   `503`. A withdrawn row never applies. A row that the driver took
+//!   before the withdraw still applies.
+//! - A fresh reader for each call reads the file at that path now. So a
+//!   read after a restore sees the restored file, never the old inode.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use autumn_harvest::{ExecutionId, WorkflowIdReusePolicy};
+use autumn_harvest_sqlite::{
+    Admission, AdmittedUpdate, InboxOutcome, SqliteError, StartOptions, StartOutcome,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::driver::{Admitted, RoutedSignal, RoutedUpdate, Started, StopAck};
+use super::handle::{HarvestSqlite, HarvestSqliteError};
+use super::inbox::Inbox;
+
+/// The inbox key of the control file. A fleet key name holds a colon, so
+/// no fleet file shares it.
+pub const CONTROL_KEY: &str = "control";
+
+/// How long a front waits for the answer of the driver.
+const DEADLINE: Duration = Duration::from_secs(10);
+
+/// How often a front reads the inbox for its answer.
+const POLL: Duration = Duration::from_millis(25);
+
+/// The seconds of the `Retry-After` header of a front that timed out.
+pub const RETRY_AFTER_SECS: u64 = 1;
+
+/// How a front start runs on the driver.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StartMode {
+    /// `HarvestSqlite::start_with_state`.
+    Start,
+    /// `HarvestSqlite::admit_with_state`.
+    Admit,
+    /// `HarvestSqlite::start_once`.
+    Once,
+}
+
+/// The fields of [`StartOptions`] on the wire.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireStartOptions {
+    workflow_id: Option<String>,
+    reuse_policy: WorkflowIdReusePolicy,
+    memo: Option<Value>,
+    search_attributes: serde_json::Map<String, Value>,
+    tenant: Option<String>,
+    completion_callbacks: Option<Value>,
+    context_headers: Option<std::collections::HashMap<String, String>>,
+}
+
+impl From<StartOptions> for WireStartOptions {
+    fn from(options: StartOptions) -> Self {
+        Self {
+            workflow_id: options.workflow_id,
+            reuse_policy: options.reuse_policy,
+            memo: options.memo,
+            search_attributes: options.search_attributes,
+            tenant: options.tenant,
+            completion_callbacks: options.completion_callbacks,
+            context_headers: options.context_headers,
+        }
+    }
+}
+
+impl From<WireStartOptions> for StartOptions {
+    fn from(wire: WireStartOptions) -> Self {
+        let mut options = Self::new().reuse_policy(wire.reuse_policy);
+        options.workflow_id = wire.workflow_id;
+        options.memo = wire.memo;
+        options.search_attributes = wire.search_attributes;
+        options.tenant = wire.tenant;
+        options.completion_callbacks = wire.completion_callbacks;
+        options.context_headers = wire.context_headers;
+        options
+    }
+}
+
+/// One write of a front, as an inbox row holds it.
+///
+/// The tag is `front`, not `op`. So a row of a front never parses as a
+/// relay op, and a relay row never parses as a front op.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "front", rename_all = "snake_case")]
+pub enum FrontOp {
+    Start {
+        workflow_name: String,
+        input: Value,
+        options: WireStartOptions,
+        mode: StartMode,
+    },
+    Signal {
+        exec: ExecutionId,
+        name: String,
+        payload: Value,
+        idempotency_key: Option<String>,
+    },
+    Cancel {
+        exec: ExecutionId,
+        reason: String,
+    },
+    Terminate {
+        exec: ExecutionId,
+        reason: String,
+    },
+    Update {
+        exec: ExecutionId,
+        name: String,
+        input: Value,
+    },
+}
+
+impl FrontOp {
+    /// Whether the op can create the file of its run. A start can. Every
+    /// other op names a run, which a missing file does not hold.
+    pub const fn creates_file(&self) -> bool {
+        matches!(self, Self::Start { .. })
+    }
+
+    /// The answer of the op in a file that does not exist.
+    pub fn absent(&self) -> FrontAnswer {
+        match self {
+            Self::Signal { exec, .. }
+            | Self::Cancel { exec, .. }
+            | Self::Terminate { exec, .. }
+            | Self::Update { exec, .. } => {
+                FrontAnswer::Refused(WireError::ExecutionNotFound { exec: *exec })
+            }
+            Self::Start { .. } => FrontAnswer::Refused(WireError::Status {
+                status: 503,
+                message: "the file of the start is missing".to_owned(),
+            }),
+        }
+    }
+}
+
+/// The state that a write left, as the driver reads it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireStarted {
+    exec: ExecutionId,
+    state: String,
+    workflow_id: Option<String>,
+}
+
+/// What the driver answered to a [`FrontOp`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "answer", rename_all = "snake_case")]
+pub enum FrontAnswer {
+    Started {
+        outcome: StartOutcome,
+        state: String,
+        workflow_id: Option<String>,
+    },
+    Admitted {
+        admission: Admission,
+        started: Option<WireStarted>,
+    },
+    Signal {
+        exec: ExecutionId,
+        delivered: bool,
+    },
+    Stop {
+        exec: ExecutionId,
+        state: String,
+        reason: String,
+        newly: bool,
+    },
+    Update {
+        exec: ExecutionId,
+        update: AdmittedUpdate,
+    },
+    Refused(WireError),
+}
+
+/// A refusal of the driver on the wire.
+///
+/// The variants that a route reads by kind keep their fields, so the front
+/// route answers their Postgres body. Every other refusal keeps the status
+/// and the text of its HTTP form.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "error", rename_all = "snake_case")]
+pub enum WireError {
+    AlreadyExists {
+        existing_exec_id: ExecutionId,
+        existing_state: String,
+    },
+    ExecutionNotFound {
+        exec: ExecutionId,
+    },
+    WorkflowNotRunning {
+        execution_id: ExecutionId,
+        state: String,
+    },
+    InvalidAdmission {
+        message: String,
+    },
+    AdmissionBlocked {
+        gate_id: uuid::Uuid,
+        reason: String,
+    },
+    DrivenElsewhere {
+        key: String,
+    },
+    Status {
+        status: u16,
+        message: String,
+    },
+}
+
+impl WireError {
+    /// The wire form of `error`.
+    fn of(error: HarvestSqliteError) -> Self {
+        match error {
+            HarvestSqliteError::Sqlite(SqliteError::AlreadyExists {
+                existing_exec_id,
+                existing_state,
+            }) => Self::AlreadyExists {
+                existing_exec_id,
+                existing_state,
+            },
+            HarvestSqliteError::Sqlite(SqliteError::ExecutionNotFound(exec)) => {
+                Self::ExecutionNotFound { exec }
+            }
+            HarvestSqliteError::Sqlite(SqliteError::WorkflowNotRunning {
+                execution_id,
+                state,
+            }) => Self::WorkflowNotRunning {
+                execution_id,
+                state,
+            },
+            HarvestSqliteError::Sqlite(SqliteError::InvalidAdmission(message)) => {
+                Self::InvalidAdmission { message }
+            }
+            HarvestSqliteError::Sqlite(SqliteError::AdmissionBlocked { gate_id, reason }) => {
+                Self::AdmissionBlocked { gate_id, reason }
+            }
+            HarvestSqliteError::DrivenElsewhere { key } => Self::DrivenElsewhere { key },
+            other => {
+                let message = other.to_string();
+                let status = super::api::map_error(other).status().as_u16();
+                Self::Status { status, message }
+            }
+        }
+    }
+
+    /// The error that the front handle returns.
+    fn into_error(self) -> HarvestSqliteError {
+        match self {
+            Self::AlreadyExists {
+                existing_exec_id,
+                existing_state,
+            } => HarvestSqliteError::Sqlite(SqliteError::AlreadyExists {
+                existing_exec_id,
+                existing_state,
+            }),
+            Self::ExecutionNotFound { exec } => {
+                HarvestSqliteError::Sqlite(SqliteError::ExecutionNotFound(exec))
+            }
+            Self::WorkflowNotRunning {
+                execution_id,
+                state,
+            } => HarvestSqliteError::Sqlite(SqliteError::WorkflowNotRunning {
+                execution_id,
+                state,
+            }),
+            Self::InvalidAdmission { message } => {
+                HarvestSqliteError::Sqlite(SqliteError::InvalidAdmission(message))
+            }
+            Self::AdmissionBlocked { gate_id, reason } => {
+                HarvestSqliteError::Sqlite(SqliteError::AdmissionBlocked { gate_id, reason })
+            }
+            Self::DrivenElsewhere { key } => HarvestSqliteError::DrivenElsewhere { key },
+            Self::Status { status, message } => HarvestSqliteError::Remote { status, message },
+        }
+    }
+}
+
+/// The front of one file: the inbox and the key of the file.
+pub struct Front {
+    inbox: Arc<Inbox>,
+    /// The inbox key: a fleet key name, or [`CONTROL_KEY`].
+    key: String,
+    /// The routing slot of the key, so an owner reads the rows of its
+    /// slot ranges only.
+    routing_slot: i64,
+}
+
+impl std::fmt::Debug for Front {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Front")
+            .field("key", &self.key)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Front {
+    pub const fn new(inbox: Arc<Inbox>, key: String, routing_slot: i64) -> Self {
+        Self {
+            inbox,
+            key,
+            routing_slot,
+        }
+    }
+
+    /// The inbox key of the file.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// Post `op`, and wait for the answer of the driver.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HarvestSqliteError::FrontTimeout`] when no driver answers
+    /// in time, or [`HarvestSqliteError::Remote`] when the inbox fails.
+    async fn call(&self, op: FrontOp) -> Result<FrontAnswer, HarvestSqliteError> {
+        let id = format!("front:{}", uuid::Uuid::new_v4());
+        self.inbox
+            .post_front(&id, &self.key, self.routing_slot, &op)
+            .await
+            .map_err(inbox_error)?;
+        let deadline = Instant::now() + DEADLINE;
+        loop {
+            if let Some(answer) = self.answer(&id).await? {
+                return Ok(answer);
+            }
+            if Instant::now() >= deadline {
+                if self.inbox.withdraw(&id).await.map_err(inbox_error)? {
+                    return Err(HarvestSqliteError::FrontTimeout {
+                        key: self.key.clone(),
+                    });
+                }
+                // The driver marked the row DONE before the withdraw.
+                return self
+                    .answer(&id)
+                    .await?
+                    .ok_or_else(|| HarvestSqliteError::FrontTimeout {
+                        key: self.key.clone(),
+                    });
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
+    /// The answer of the row `id` once it is DONE.
+    async fn answer(&self, id: &str) -> Result<Option<FrontAnswer>, HarvestSqliteError> {
+        match self.inbox.outcome(id).await.map_err(inbox_error)? {
+            None => Ok(None),
+            Some(InboxOutcome::Front(value)) => serde_json::from_value(value)
+                .map(Some)
+                .map_err(|error| inbox_error(format!("a front answer: {error}"))),
+            Some(other) => Err(inbox_error(format!(
+                "the inbox row {id} holds another answer: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn start(
+        &self,
+        workflow_name: &str,
+        input: Value,
+        options: StartOptions,
+        mode: StartMode,
+    ) -> Result<FrontAnswer, HarvestSqliteError> {
+        self.call(FrontOp::Start {
+            workflow_name: workflow_name.to_owned(),
+            input,
+            options: options.into(),
+            mode,
+        })
+        .await
+    }
+
+    pub async fn started(
+        &self,
+        workflow_name: &str,
+        input: Value,
+        options: StartOptions,
+        mode: StartMode,
+    ) -> Result<Started<StartOutcome>, HarvestSqliteError> {
+        match self.start(workflow_name, input, options, mode).await? {
+            FrontAnswer::Started {
+                outcome,
+                state,
+                workflow_id,
+            } => Ok(Started {
+                outcome,
+                state,
+                workflow_id,
+            }),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    pub async fn admitted(
+        &self,
+        workflow_name: &str,
+        input: Value,
+        options: StartOptions,
+    ) -> Result<Admitted, HarvestSqliteError> {
+        match self
+            .start(workflow_name, input, options, StartMode::Admit)
+            .await?
+        {
+            FrontAnswer::Admitted { admission, started } => Ok(Admitted {
+                admission,
+                started: started.map(|started| Started {
+                    outcome: started.exec,
+                    state: started.state,
+                    workflow_id: started.workflow_id,
+                }),
+            }),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    pub async fn signal(
+        &self,
+        exec: ExecutionId,
+        name: String,
+        payload: Value,
+        idempotency_key: Option<String>,
+    ) -> Result<RoutedSignal, HarvestSqliteError> {
+        let op = FrontOp::Signal {
+            exec,
+            name,
+            payload,
+            idempotency_key,
+        };
+        match self.call(op).await? {
+            FrontAnswer::Signal { exec, delivered } => Ok(RoutedSignal { exec, delivered }),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    pub async fn stop(
+        &self,
+        exec: ExecutionId,
+        reason: String,
+        terminate: bool,
+    ) -> Result<StopAck, HarvestSqliteError> {
+        let op = if terminate {
+            FrontOp::Terminate { exec, reason }
+        } else {
+            FrontOp::Cancel { exec, reason }
+        };
+        match self.call(op).await? {
+            FrontAnswer::Stop {
+                exec,
+                state,
+                reason,
+                newly,
+            } => Ok(StopAck {
+                exec,
+                state,
+                reason,
+                newly,
+            }),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    pub async fn update(
+        &self,
+        exec: ExecutionId,
+        name: String,
+        input: Value,
+    ) -> Result<RoutedUpdate, HarvestSqliteError> {
+        match self.call(FrontOp::Update { exec, name, input }).await? {
+            FrontAnswer::Update { exec, update } => Ok(RoutedUpdate { exec, update }),
+            other => Err(unexpected(&other)),
+        }
+    }
+}
+
+/// The error of an answer of the wrong kind. A refusal is its own error.
+fn unexpected(answer: &FrontAnswer) -> HarvestSqliteError {
+    if let FrontAnswer::Refused(error) = answer {
+        return error.clone().into_error();
+    }
+    inbox_error(format!("the driver answered another op: {answer:?}"))
+}
+
+/// The error of a failed inbox call.
+const fn inbox_error(message: String) -> HarvestSqliteError {
+    HarvestSqliteError::Remote {
+        status: 503,
+        message,
+    }
+}
+
+/// Apply `op` through the driver handle `file`, and return its answer.
+///
+/// The driver of the file calls it. Each op takes the path of the same call
+/// of a driving process, so the answer is the answer of that call.
+pub async fn apply(file: &HarvestSqlite, op: FrontOp) -> FrontAnswer {
+    let answer = match op {
+        FrontOp::Start {
+            workflow_name,
+            input,
+            options,
+            mode,
+        } => start_on(file, &workflow_name, input, options.into(), mode).await,
+        FrontOp::Signal {
+            exec,
+            name,
+            payload,
+            idempotency_key,
+        } => file
+            .signal_routed(exec, &name, payload, idempotency_key)
+            .await
+            .map(|routed| FrontAnswer::Signal {
+                exec: routed.exec,
+                delivered: routed.delivered,
+            }),
+        FrontOp::Cancel { exec, reason } => file.cancel(exec, &reason).await.map(stopped),
+        FrontOp::Terminate { exec, reason } => file.terminate(exec, &reason).await.map(stopped),
+        FrontOp::Update { exec, name, input } => {
+            file.update_routed(exec, &name, input)
+                .await
+                .map(|routed| FrontAnswer::Update {
+                    exec: routed.exec,
+                    update: routed.update,
+                })
+        }
+    };
+    answer.unwrap_or_else(|error| FrontAnswer::Refused(WireError::of(error)))
+}
+
+/// Run a start of `mode` on the driver handle `file`.
+async fn start_on(
+    file: &HarvestSqlite,
+    workflow_name: &str,
+    input: Value,
+    options: StartOptions,
+    mode: StartMode,
+) -> Result<FrontAnswer, HarvestSqliteError> {
+    match mode {
+        StartMode::Start => file
+            .start_with_state(workflow_name, input, options)
+            .await
+            .map(|started| FrontAnswer::Started {
+                outcome: started.outcome,
+                state: started.state,
+                workflow_id: started.workflow_id,
+            }),
+        StartMode::Once => file
+            .start_once(workflow_name, input, options)
+            .await
+            .map(|outcome| FrontAnswer::Started {
+                outcome,
+                state: String::new(),
+                workflow_id: None,
+            }),
+        StartMode::Admit => file
+            .admit_with_state(workflow_name, input, options)
+            .await
+            .map(|admitted| FrontAnswer::Admitted {
+                admission: admitted.admission,
+                started: admitted.started.map(|started| WireStarted {
+                    exec: started.outcome,
+                    state: started.state,
+                    workflow_id: started.workflow_id,
+                }),
+            }),
+    }
+}
+
+/// The answer of a cancel or a terminate.
+fn stopped(ack: StopAck) -> FrontAnswer {
+    FrontAnswer::Stop {
+        exec: ack.exec,
+        state: ack.state,
+        reason: ack.reason,
+        newly: ack.newly,
+    }
+}

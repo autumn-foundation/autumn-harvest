@@ -496,3 +496,56 @@ first open under a new epoch re-applies each one that a restored file
 lacks. Tests: `an_inbox_row_applied_twice_changes_the_target_once` in the
 SQLite suite, the `inbox` unit tests of the plugin, and
 `a_signal_to_a_slot_of_another_fleet_instance_is_delivered_by_its_owner`.
+
+**A Postgres query replay reads the context headers of the run.** The
+query route replayed a run without its stored `context_headers`, so a
+workflow that branches on a header took the wrong branch, and its query
+answered from that branch. The query replay and the awaitables report now
+build their replay context in one helper, `row_replay_context`, which
+decodes the headers through the payload codecs. SQLite already passed the
+headers. Tests: `a_query_replays_with_the_context_headers` and
+`the_awaitables_replay_reads_the_context_headers` in
+`query_integration`, `awaitables_integration` and the
+`context_headers_parity` module of the SQLite plugin suite.
+
+**Each SQLite gate block counts `harvest.admission.blocked`.** A SQLite
+start, admission, signal-with-start, update-with-start, fork, rerun,
+manual trigger, DAG trigger and backfill slot that a gate refused counted
+nothing. The schedule tick skip, the held buffered drain and the held
+throttle fire counted nothing either. Each one now counts one block with
+the scope kind and the reason of the gate, as on Postgres. The reason
+label is cut to 64 characters by the new shared
+`admission_gate::reason_label`, which each producer of both backends now
+calls. Tests: `fleet_gate_leaves_zero_uncounted_admissions`,
+`scheduled_start_blocked_by_gate_counts_admission_blocked` and
+`a_held_throttle_fire_counts_admission_blocked` in the SQLite `admission`
+suite.
+
+**SQLite warns when column encoding is on.** The SQLite backend stores the
+run columns as plaintext, because `encode_payload_columns` is not ported
+yet (#2945). `SqliteRuntime::set_payload_codecs` now logs one warning
+when the codecs turn column encoding on. Test:
+`column_encoding_warns_that_the_run_columns_stay_plain`.
+
+**SQLite serves `no_progress_minutes` and `include_sleeping`.** `GET
+/workflows` on SQLite refused both keys with `400`. It now returns the
+open runs with no event for that many minutes, oldest stall first, with
+`last_event_at`, `last_event_age_seconds` and `stall_reason`, as on
+Postgres. A run that sleeps on a future timer stays out unless
+`include_sleeping=true`. The new `stall_diagnosis::StallFacts` names the
+reason on both backends, so the rule has one copy. Slot mode merges the
+files. Tests: the `stalled_parity` module of the SQLite plugin suite,
+twins of `stalled_workflow_tests`.
+
+**A SQLite process with `harvest.worker_enabled = false` boots as a front.**
+The boot used to refuse it. A front drives no file, runs no task and writes
+no worker row. Each read opens a short-lived reader of the file, so a read
+after a restore sees the restored file. A start, signal, cancel, terminate
+or update goes to `harvest_fleet_inbox` and waits for the answer of the
+driver process. A wait past ten seconds withdraws the row and answers `503`
+with `Retry-After`. The driver records each answer in the applied set of the
+file before the DONE write, so a lost DONE applies nothing again. A request
+for a slot file that a sibling drives takes the same path, where it used to
+answer `503`. The boot refuses a front only with no control database.
+Tests: the front cases of the `sqlite_plugin_processes` suite and
+`the_sqlite_driver_ignores_the_role_default`.

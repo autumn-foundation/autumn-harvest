@@ -27,7 +27,11 @@
 //!   epoch re-applies each DONE row that the applied set of the file lacks.
 //! - An await of a live run is not final. Its row stays PENDING, and each
 //!   sweep reads the run again.
+//! - A front process posts its writes here too, with a `front` op. The
+//!   driver applies each one through its own handle. See [`super::front`].
 
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use autumn_harvest_sqlite::{InboxOp, InboxOutcome};
@@ -41,6 +45,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::fleet::HarvestFleet;
+use super::front::{CONTROL_KEY, FrontOp};
 use super::handle::{HarvestSqlite, HarvestSqliteError};
 
 /// DDL of the inbox table on the control database.
@@ -96,6 +101,10 @@ const DONE_SINCE_SQL: &str = "SELECT delivery_id, op, done_at AS posted_at \
      WHERE target_key = ? AND state = 'DONE' AND done_at >= ? \
      ORDER BY done_at, delivery_id";
 
+/// Withdraw a PENDING row. A row that is DONE stays.
+const WITHDRAW_SQL: &str =
+    "DELETE FROM harvest_fleet_inbox WHERE delivery_id = ? AND state = 'PENDING'";
+
 /// Remove the DONE rows older than a time.
 const PRUNE_SQL: &str = "DELETE FROM harvest_fleet_inbox WHERE state = 'DONE' AND done_at < ?";
 
@@ -122,6 +131,19 @@ const PAGE: i64 = 64;
 /// The most pages that one drain or one sweep reads.
 const PAGES: usize = 64;
 
+/// The op of a row: a relay op, or the write of a front process.
+///
+/// A relay op carries the tag `op`, and a front op the tag `front`. So a
+/// row parses as one kind only.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum Posted {
+    /// A signal, a cancel or an await of the relay.
+    Relay(InboxOp),
+    /// A write of a front process.
+    Front(FrontOp),
+}
+
 /// One PENDING row.
 #[derive(diesel::QueryableByName)]
 struct Stored {
@@ -138,6 +160,10 @@ pub struct Inbox {
     pool: Pool<RuntimeConnection>,
     /// How long a DONE row stays: `rpo_secs + lease_secs`.
     keep: Duration,
+    /// One apply of a front row at a time for each file. The applied set
+    /// and the apply are two calls, so two drains of one file must not
+    /// meet between them.
+    fronts: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl std::fmt::Debug for Inbox {
@@ -164,7 +190,11 @@ impl Inbox {
             .await
             .map_err(|error| format!("inbox table: {error}"))?;
         drop(conn);
-        Ok(Self { pool, keep })
+        Ok(Self {
+            pool,
+            keep,
+            fronts: std::sync::Mutex::default(),
+        })
     }
 
     /// Post `op` for the file `key` under the delivery id `id`. A row of
@@ -175,8 +205,47 @@ impl Inbox {
     /// Returns a message when the write fails.
     pub async fn post(&self, id: &str, key: &FleetDbKey, op: &InboxOp) -> Result<(), String> {
         let op = serde_json::to_string(op).map_err(|error| format!("inbox post: {error}"))?;
-        let (id, name) = (id.to_owned(), key.name());
-        let slot = i64::from(key.routing_slot());
+        self.post_json(id, &key.name(), i64::from(key.routing_slot()), op)
+            .await
+    }
+
+    /// Post the front op `op` for the file `name`, whose routing slot is
+    /// `slot`, under the id `id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the write fails.
+    pub(crate) async fn post_front(
+        &self,
+        id: &str,
+        name: &str,
+        slot: i64,
+        op: &FrontOp,
+    ) -> Result<(), String> {
+        let op = serde_json::to_string(op).map_err(|error| format!("inbox post: {error}"))?;
+        self.post_json(id, name, slot, op).await
+    }
+
+    /// Withdraw the PENDING row `id`. Returns `false` when the row is DONE
+    /// or gone.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the write fails.
+    pub(crate) async fn withdraw(&self, id: &str) -> Result<bool, String> {
+        self.write(
+            diesel::sql_query(WITHDRAW_SQL)
+                .into_boxed::<autumn_web::db::RuntimeBackend>()
+                .bind::<Text, _>(id.to_owned()),
+        )
+        .await
+        .map(|changed| changed > 0)
+    }
+
+    /// Post the op JSON `op` for the file `name`. A row of the id that
+    /// exists stays as it is.
+    async fn post_json(&self, id: &str, name: &str, slot: i64, op: String) -> Result<(), String> {
+        let (id, name) = (id.to_owned(), name.to_owned());
         let now = now_ms();
         self.write(
             diesel::sql_query(POST_SQL)
@@ -263,7 +332,20 @@ impl Inbox {
     ///
     /// Returns a message when the control database or the driver fails.
     pub async fn drain(&self, file: &HarvestSqlite, key: &FleetDbKey) -> Result<usize, String> {
-        let name = key.name();
+        self.drain_named(file, &key.name()).await
+    }
+
+    /// As [`drain`](Self::drain), for the file of the inbox key `name`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the control database or the driver fails.
+    pub(crate) async fn drain_named(
+        &self,
+        file: &HarvestSqlite,
+        name: &str,
+    ) -> Result<usize, String> {
+        let name = name.to_owned();
         let mut changed = 0;
         let owed = file
             .run(|runtime| runtime.inbox_reapply_epoch())
@@ -292,15 +374,17 @@ impl Inbox {
             let last = page.len() < usize::try_from(PAGE).unwrap_or(usize::MAX);
             for (id, op, posted_at) in page {
                 cursor = (posted_at, id.clone());
-                let Some(op) = op else {
-                    continue;
+                let outcome = match op {
+                    None => continue,
+                    Some(Posted::Front(op)) => self.apply_front(file, &name, &id, op).await?,
+                    Some(Posted::Relay(op)) => {
+                        let row = id.clone();
+                        file.run(move |runtime| runtime.apply_inbox(&row, &op))
+                            .await
+                            .map_err(|error| error.to_string())?
+                            .map_err(|error| error.to_string())?
+                    }
                 };
-                let row = id.clone();
-                let outcome = file
-                    .run(move |runtime| runtime.apply_inbox(&row, &op))
-                    .await
-                    .map_err(|error| error.to_string())?
-                    .map_err(|error| error.to_string())?;
                 if outcome.is_final() && self.mark_done(&id, &outcome, epoch).await? {
                     changed += 1;
                 }
@@ -312,21 +396,79 @@ impl Inbox {
         Ok(changed)
     }
 
+    /// Apply the front row `id` of the file `name` once, through the driver
+    /// handle `file`, and return its outcome.
+    ///
+    /// The applied set of the file goes first. A row that it holds returns
+    /// the stored outcome. Otherwise the op runs, and its answer goes to the
+    /// applied set before the DONE write.
+    async fn apply_front(
+        &self,
+        file: &HarvestSqlite,
+        name: &str,
+        id: &str,
+        op: FrontOp,
+    ) -> Result<InboxOutcome, String> {
+        let turn = self.front_turn(name);
+        let _turn = turn.lock().await;
+        let row = id.to_owned();
+        let stored = file
+            .run(move |runtime| runtime.inbox_applied(&row))
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
+        if let Some(stored) = stored {
+            return Ok(stored);
+        }
+        let answer = super::front::apply(file, op).await;
+        let value =
+            serde_json::to_value(answer).map_err(|error| format!("front answer: {error}"))?;
+        let outcome = InboxOutcome::Front(value);
+        let (row, record) = (id.to_owned(), outcome.clone());
+        file.run(move |runtime| runtime.record_inbox_applied(&row, &record))
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
+        Ok(outcome)
+    }
+
+    /// The lock of the front applies of the file `name`.
+    fn front_turn(&self, name: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut fronts = self
+            .fronts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(fronts.entry(name.to_owned()).or_default())
+    }
+
     /// Answer each PENDING row of the file `key` as a file that holds no
     /// run, under the epoch `epoch`. The owner of a slot with no file calls
-    /// it. Returns how many rows it marked DONE.
-    async fn answer_absent(&self, key: &FleetDbKey, epoch: u64) -> Result<usize, String> {
+    /// it. Returns how many rows it marked DONE, and whether a front start
+    /// waits for the file.
+    async fn answer_absent(&self, key: &FleetDbKey, epoch: u64) -> Result<(usize, bool), String> {
         let name = key.name();
         let mut changed = 0;
+        let mut start = false;
         let mut cursor = (i64::MIN, String::new());
         for _ in 0..PAGES {
             let page = self.pending_page(&name, &cursor).await?;
             let last = page.len() < usize::try_from(PAGE).unwrap_or(usize::MAX);
             for (id, op, posted_at) in page {
                 cursor = (posted_at, id.clone());
-                if let Some(op) = op
-                    && self.mark_done(&id, &op.not_found(), epoch).await?
-                {
+                let outcome = match op {
+                    None => continue,
+                    Some(Posted::Relay(op)) => op.not_found(),
+                    Some(Posted::Front(op)) if op.creates_file() => {
+                        start = true;
+                        continue;
+                    }
+                    Some(Posted::Front(op)) => {
+                        let value = serde_json::to_value(op.absent())
+                            .map_err(|error| format!("front answer: {error}"))?;
+                        InboxOutcome::Front(value)
+                    }
+                };
+                if self.mark_done(&id, &outcome, epoch).await? {
                     changed += 1;
                 }
             }
@@ -334,7 +476,7 @@ impl Inbox {
                 break;
             }
         }
-        Ok(changed)
+        Ok((changed, start))
     }
 
     /// One page of the PENDING rows of the file `name` after `cursor`. A
@@ -343,7 +485,7 @@ impl Inbox {
         &self,
         name: &str,
         cursor: &(i64, String),
-    ) -> Result<Vec<(String, Option<InboxOp>, i64)>, String> {
+    ) -> Result<Vec<(String, Option<Posted>, i64)>, String> {
         let mut conn = self
             .pool
             .get()
@@ -380,11 +522,13 @@ impl Inbox {
             .load(&mut *conn)
             .await
             .map_err(|error| format!("inbox read: {error}"))?;
+        // A front row is not re-applied: its op ran through a driver handle,
+        // and a start would mint a new id.
         Ok(rows
             .into_iter()
-            .filter_map(|row| {
-                let op = parse_op(&row.delivery_id, &row.op)?;
-                Some((row.delivery_id, op))
+            .filter_map(|row| match parse_op(&row.delivery_id, &row.op)? {
+                Posted::Relay(op) => Some((row.delivery_id, op)),
+                Posted::Front(_) => None,
             })
             .collect())
     }
@@ -461,7 +605,7 @@ impl Inbox {
 }
 
 /// The op of the row `id`, or `None` with a warning when it does not parse.
-fn parse_op(id: &str, json: &str) -> Option<InboxOp> {
+fn parse_op(id: &str, json: &str) -> Option<Posted> {
     serde_json::from_str(json)
         .inspect_err(|error| {
             tracing::warn!(delivery_id = %id, %error, "an inbox row holds no op that this build reads");
@@ -571,13 +715,55 @@ impl InboxSweep {
                     .ownership()
                     .and_then(|ownership| ownership.epoch_for(key.routing_slot()))
                     .map_or(0, autumn_web::lock::FencingToken::get);
-                self.inbox.answer_absent(&key, epoch).await
+                match self.inbox.answer_absent(&key, epoch).await {
+                    Ok((changed, true)) => self.drain_created(&key).await.map(|n| n + changed),
+                    other => other.map(|(changed, _)| changed),
+                }
             }
             Err(error) => Err(error.to_string()),
         };
         drained.unwrap_or_else(|error| {
             tracing::warn!(slot = %key, %error, "cannot apply the inbox of the slot");
             0
+        })
+    }
+
+    /// Open the missing file `key` with a request open, which creates it,
+    /// and drain its rows. A front start waits for it.
+    async fn drain_created(&self, key: &FleetDbKey) -> Result<usize, String> {
+        let file = self
+            .fleet
+            .open_driven(key)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.inbox.drain(&file, key).await
+    }
+}
+
+/// The drain of the inbox rows of the control file, while this process
+/// drives it.
+pub struct ControlInbox {
+    control: HarvestSqlite,
+    inbox: Arc<Inbox>,
+}
+
+impl ControlInbox {
+    pub const fn new(control: HarvestSqlite, inbox: Arc<Inbox>) -> Self {
+        Self { control, inbox }
+    }
+
+    /// Drain the rows of the control file each `every`, until `stop`.
+    pub fn spawn(self, every: Duration, stop: CancellationToken) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            loop {
+                if let Err(error) = self.inbox.drain_named(&self.control, CONTROL_KEY).await {
+                    tracing::warn!(%error, "cannot apply the inbox of the control file");
+                }
+                tokio::select! {
+                    () = stop.cancelled() => break,
+                    () = tokio::time::sleep(every) => {}
+                }
+            }
         })
     }
 }

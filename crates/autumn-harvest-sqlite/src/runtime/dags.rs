@@ -143,7 +143,7 @@ impl SqliteRuntime {
         let tx = self.conn.transaction()?;
         // The gate binds before the pause and the run limit, as on Postgres.
         // The owner is the owner of the DAG.
-        super::admission::gate::check(&tx, dag_name, owner)?;
+        super::admission::gate::check(&tx, &*self.metrics, dag_name, owner)?;
         let scheduled = schedule::load_manual(&tx, dag_name)?;
         if let Some(manual) = &scheduled {
             if manual.paused {

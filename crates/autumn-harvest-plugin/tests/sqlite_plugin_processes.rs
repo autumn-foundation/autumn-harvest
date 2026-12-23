@@ -8,6 +8,11 @@
 //! control file over when the sibling dies. A slot of a dead process wakes
 //! on the survivor, whose open returns each running task to the queue.
 //!
+//! A process with `harvest.worker_enabled = false` is a front. It drives no
+//! file. It reads each file through a reader of its own. It sends each
+//! write through the inbox of the control database to the driver of the
+//! file. A request of a file that a sibling drives takes the same path.
+//!
 //! The parent test is one process. It starts this test binary again as the
 //! other process, filtered to `process_child`. The environment carries the
 //! directory and the mode. The child prints `PROBE:` markers on stdout, and
@@ -31,6 +36,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use autumn_harvest::info::WorkflowInfo;
 use autumn_harvest::policy::{Schedule, WorkflowSchedule};
 use autumn_harvest::prelude::*;
 use autumn_harvest::shard::ShardRouter;
@@ -49,7 +55,7 @@ use serde_json::{Value, json};
 
 /// The directory of the deployment. The child does nothing without it.
 const DIR_VAR: &str = "HARVEST_PROCESSES_CHILD_DIR";
-/// What the child does: `drive`, `stuck` or `schedule`.
+/// What the child does: `drive`, `stuck`, `schedule` or `front`.
 const MODE_VAR: &str = "HARVEST_PROCESSES_CHILD_MODE";
 /// The raw slots on which the child starts a run, comma separated.
 const SLOTS_VAR: &str = "HARVEST_PROCESSES_CHILD_SLOTS";
@@ -82,6 +88,18 @@ async fn stuck_flow(ctx: &WorkflowContext, _input: Value) -> Result<String, Stri
     ctx.execute_activity(&stuck_info(), json!(null))
         .await
         .map_err(|error| error.to_string())
+}
+
+/// Waits for `go`, then for `stop`. A second `go` would stay in its
+/// buffer, so a count of the `go` signals finds a double delivery.
+#[workflow]
+async fn two_signal_flow(ctx: &WorkflowContext, _input: Value) -> Result<(), String> {
+    for name in ["go", "stop"] {
+        ctx.wait_for_signal(name)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 /// Waits for its signal, so its slot file stays open.
@@ -121,7 +139,7 @@ fn control_file(dir: &Path) -> PathBuf {
 
 fn plugin(dir: &Path, scheduled: bool) -> HarvestPlugin {
     let plugin = HarvestPlugin::new()
-        .workflows(workflows![stuck_flow, park_flow])
+        .workflows(workflows![stuck_flow, park_flow, two_signal_flow])
         .activities(activities![stuck, proc_step])
         .dags(dags![proc_dag])
         .sqlite_slots(N)
@@ -251,6 +269,9 @@ async fn process_child() {
     };
     let mode = std::env::var(MODE_VAR).unwrap_or_default();
     let client = boot(&dir, mode == "schedule");
+    if mode == "front" {
+        return front_child(&client).await;
+    }
     let raw_slots: Vec<i32> = std::env::var(SLOTS_VAR)
         .unwrap_or_default()
         .split(',')
@@ -278,6 +299,41 @@ async fn process_child() {
     // The parent kills this process. Its locks die with it.
     loop {
         tokio::time::sleep(Duration::from_secs(3600)).await;
+    }
+}
+
+/// The front child. It reports the files that it drives, then runs each
+/// request that a line of stdin names, and prints the answer on one line.
+///
+/// A request line is a JSON object with `method`, `path` and `body`. An
+/// answer line is `PROBE:RESP:` and a JSON object with `status` and `body`.
+async fn front_child(client: &TestClient) {
+    let names: Vec<String> = driven(client).into_iter().collect();
+    println!("PROBE:DRIVES:{}", names.join(","));
+    println!(
+        "PROBE:CONTROL:{}",
+        client.state().extension::<HarvestSqlite>().is_some()
+    );
+    println!("PROBE:READY");
+    let (sender, mut requests) = tokio::sync::mpsc::unbounded_channel::<String>();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines() {
+            let Ok(line) = line else { return };
+            if sender.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    while let Some(line) = requests.recv().await {
+        let request: Value = serde_json::from_str(&line).expect("a request line");
+        let path = request["path"].as_str().expect("a path");
+        let response = match request["method"].as_str() {
+            Some("GET") => client.get(path).send().await,
+            _ => client.post(path).json(&request["body"]).send().await,
+        };
+        let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+        let answer = json!({ "status": response.status.as_u16(), "body": body });
+        println!("PROBE:RESP:{answer}");
     }
 }
 
@@ -315,6 +371,8 @@ struct Sibling {
     execs: Vec<(i32, String)>,
     /// The slot files that the child drove when it was ready.
     drives: BTreeSet<String>,
+    /// Whether the child installed a control `HarvestSqlite`.
+    control: Option<bool>,
 }
 
 impl Sibling {
@@ -332,6 +390,11 @@ impl Sibling {
             .env(DIR_VAR, dir)
             .env(MODE_VAR, mode)
             .env(SLOTS_VAR, raw.join(","))
+            .env(
+                "AUTUMN_HARVEST__WORKER_ENABLED",
+                if mode == "front" { "false" } else { "true" },
+            )
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -353,6 +416,7 @@ impl Sibling {
             lines,
             execs: Vec::new(),
             drives: BTreeSet::new(),
+            control: None,
         };
         loop {
             let line = sibling
@@ -365,12 +429,34 @@ impl Sibling {
             if let Some(rest) = line.strip_prefix("PROBE:EXEC:") {
                 let (raw, exec) = rest.split_once(':').expect("slot and id");
                 sibling.execs.push((raw.parse().unwrap(), exec.to_owned()));
+            } else if let Some(rest) = line.strip_prefix("PROBE:CONTROL:") {
+                sibling.control = Some(rest == "true");
             } else if let Some(rest) = line.strip_prefix("PROBE:DRIVES:") {
                 sibling.drives = rest
                     .split(',')
                     .filter(|name| !name.is_empty())
                     .map(ToOwned::to_owned)
                     .collect();
+            }
+        }
+    }
+
+    /// Send one request to a front child, and return its status and body.
+    fn call(&mut self, method: &str, path: &str, body: &Value) -> (u16, Value) {
+        use std::io::Write as _;
+        let request = json!({ "method": method, "path": path, "body": body });
+        let stdin = self.child.stdin.as_mut().expect("the stdin of the child");
+        writeln!(stdin, "{request}").expect("a request line");
+        stdin.flush().expect("a flush");
+        loop {
+            let line = self
+                .lines
+                .recv_timeout(Duration::from_secs(60))
+                .expect("the child answers");
+            if let Some(rest) = line.strip_prefix("PROBE:RESP:") {
+                let answer: Value = serde_json::from_str(rest).expect("an answer line");
+                let status = u16::try_from(answer["status"].as_u64().unwrap()).unwrap();
+                return (status, answer["body"].clone());
             }
         }
     }
@@ -411,8 +497,8 @@ async fn a_second_process_boots_beside_the_first() {
 }
 
 /// Each slot file has one driver. A start on a file that the sibling drives
-/// is refused at once, and a start on a free file opens it here. The
-/// survivor takes a file over when the sibling dies.
+/// goes through the inbox to the sibling. A start on a free file opens it
+/// here. The survivor takes a file over when the sibling dies.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_processes_never_drive_one_slot() {
     let dir = tempfile::tempdir().unwrap();
@@ -422,10 +508,12 @@ async fn two_processes_never_drive_one_slot() {
     assert_eq!(sibling.drives, theirs);
     let client = boot(dir.path(), false);
 
-    for (n, slot) in slots.iter().enumerate() {
+    for slot in &slots {
         let (status, body) = start(&client, "park_flow", &id_on("park_flow", *slot, "b")).await;
-        let expected = if n < 2 { 503 } else { 201 };
-        assert_eq!(status, expected, "{slot:?}: {body}");
+        assert_eq!(status, 201, "{slot:?}: {body}");
+        let exec = body["execution_id"].as_str().expect("an id");
+        let state = state_in(&slot_file(&client, *slot), exec);
+        assert_eq!(state.as_deref(), Some("RUNNING"), "{slot:?}");
     }
     let ours: BTreeSet<String> = slots[2..].iter().map(|s| key_of(*s).name()).collect();
     assert_eq!(driven(&client), ours);
@@ -437,19 +525,17 @@ async fn two_processes_never_drive_one_slot() {
         assert_eq!(held, n < 2, "{slot:?}");
     }
 
-    // A refusal marks the file for one tick, so the survivor serves it from
+    // A probe marks the file for one tick, so the survivor drives it from
     // the next tick on.
     sibling.kill();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let (status, body) = loop {
-        let (status, body) = start(&client, "park_flow", &id_on("park_flow", slots[0], "c")).await;
-        if status != 503 || Instant::now() > deadline {
-            break (status, body);
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
-    assert_eq!(status, 201, "the survivor drives the file now: {body}");
-    assert!(driven(&client).contains(&key_of(slots[0]).name()));
+    let (status, body) = start(&client, "park_flow", &id_on("park_flow", slots[0], "c")).await;
+    assert_eq!(status, 201, "the survivor serves the file now: {body}");
+    eventually(
+        Duration::from_secs(5),
+        "the survivor drives the file",
+        || driven(&client).contains(&key_of(slots[0]).name()),
+    )
+    .await;
     fleet_of(&client).database_fleet().close_all().await;
 }
 
@@ -574,8 +660,8 @@ async fn each_slot_fires_its_schedule_once_under_two_processes() {
     fleet_of(&client).database_fleet().close_all().await;
 }
 
-/// A request for a file that the sibling drives is refused at once. The
-/// probe never waits for the lock retry of an open.
+/// A read of a file that the sibling drives uses a reader of this process
+/// at once. The probe never waits for the lock retry of an open.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sibling_probe_does_not_block_a_request() {
     let dir = tempfile::tempdir().unwrap();
@@ -592,9 +678,9 @@ async fn a_sibling_probe_does_not_block_a_request() {
             .send()
             .await;
         elapsed.push(began.elapsed());
-        assert_eq!(response.status.as_u16(), 503);
-        let body = String::from_utf8_lossy(&response.body).to_string();
-        assert!(body.contains("another process"), "{body}");
+        assert_eq!(response.status.as_u16(), 200);
+        let body: Value = response.json();
+        assert_eq!(body["execution"]["state"], "RUNNING", "{body}");
     }
     // An open that waits for the lock retry sleeps four times 25 ms. So a
     // request that waited takes 100 ms at least, on any load.
@@ -603,5 +689,287 @@ async fn a_sibling_probe_does_not_block_a_request() {
         elapsed[elapsed.len() / 2] < Duration::from_millis(100),
         "{elapsed:?}"
     );
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+// ── Fronts ───────────────────────────────────────────────────────────────────
+
+/// The history of `exec` in the file at `path`.
+fn history_in(path: &Path, exec: &str) -> Vec<WorkflowEvent> {
+    SqliteReader::open(path)
+        .expect("reader")
+        .load_history(exec.parse().expect("an id"))
+        .expect("history")
+}
+
+/// Replay `history` on the core replayer, and assert that it succeeds.
+async fn assert_replays(history: Vec<WorkflowEvent>, info: WorkflowInfo) {
+    let report = WorkflowReplayer::new()
+        .register(vec![info])
+        .replay_from_events(history)
+        .await;
+    assert!(
+        matches!(report.status, ReplayStatus::ReplaySucceeded),
+        "{report}"
+    );
+}
+
+/// The count of the `SignalReceived` events of `name` in `history`.
+fn signals_named(history: &[WorkflowEvent], name: &str) -> usize {
+    history
+        .iter()
+        .filter(|event| {
+            matches!(event, WorkflowEvent::SignalReceived { signal_name, .. } if signal_name == name)
+        })
+        .count()
+}
+
+/// A front process boots with `harvest.worker_enabled = false`. It drives no
+/// file and runs no task. Its start and its signal run on the driver process,
+/// and its answers are those of a start and a signal there. Twin of the
+/// Postgres API replica, whose writes a worker process runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn worker_enabled_false_boots_and_its_start_runs_on_the_driver_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    assert!(front.drives.is_empty(), "a front drives no slot file");
+    assert_eq!(
+        front.control,
+        Some(true),
+        "a front serves the control routes"
+    );
+
+    let slot = fleet_slot_shards(N).unwrap()[1];
+    let workflow_id = id_on("park_flow", slot, "front");
+    let (status, body) = front.call(
+        "POST",
+        "/harvest/workflows/park_flow/start",
+        &json!({ "workflow_id": workflow_id, "input": null }),
+    );
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["workflow_id"], workflow_id.as_str(), "{body}");
+    assert_eq!(body["state"], "RUNNING", "{body}");
+    let exec = body["execution_id"].as_str().expect("an id").to_owned();
+    assert!(
+        driven(&client).contains(&key_of(slot).name()),
+        "the driver process opened the slot file"
+    );
+    let file = slot_file(&client, slot);
+    assert_eq!(state_in(&file, &exec).as_deref(), Some("RUNNING"));
+
+    let (status, body) = front.call(
+        "POST",
+        &format!("/harvest/workflows/{exec}/signal/go"),
+        &Value::Null,
+    );
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(body["signal_delivered"], true, "{body}");
+    eventually(Duration::from_secs(10), "the run completes", || {
+        state_in(&file, &exec).as_deref() == Some("COMPLETED")
+    })
+    .await;
+    assert_replays(history_in(&file, &exec), park_flow_info()).await;
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A front read sees each commit of the driver process. A list fans out
+/// over the slot files through the readers of the front.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_read_sees_the_driver_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let slot = fleet_slot_shards(N).unwrap()[2];
+    let (status, body) = start(&client, "park_flow", &id_on("park_flow", slot, "read")).await;
+    assert_eq!(status, 201, "{body}");
+    let exec = body["execution_id"].as_str().expect("an id").to_owned();
+
+    let (status, body) = front.call("GET", &format!("/harvest/workflows/{exec}"), &Value::Null);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["execution"]["state"], "RUNNING", "{body}");
+    let (status, body) = front.call(
+        "GET",
+        "/harvest/workflows?workflow_name=park_flow",
+        &Value::Null,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(body.to_string().contains(&exec), "{body}");
+
+    let response = client
+        .post(&format!("/harvest/workflows/{exec}/signal/go"))
+        .json(&Value::Null)
+        .send()
+        .await;
+    assert_eq!(response.status.as_u16(), 202);
+    let file = slot_file(&client, slot);
+    eventually(Duration::from_secs(10), "the run completes", || {
+        state_in(&file, &exec).as_deref() == Some("COMPLETED")
+    })
+    .await;
+    let (status, body) = front.call("GET", &format!("/harvest/workflows/{exec}"), &Value::Null);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["execution"]["state"], "COMPLETED", "{body}");
+    assert_replays(history_in(&file, &exec), park_flow_info()).await;
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// The driver applies a front signal, and the DONE write of the inbox row
+/// is lost. The control database then holds the row as `PENDING`, and the
+/// applied set of the file holds the apply. The next sweep answers the
+/// stored outcome and applies nothing again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_signal_is_applied_once_after_a_lost_done() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let slot = fleet_slot_shards(N).unwrap()[3];
+    let (status, body) = start(
+        &client,
+        "two_signal_flow",
+        &id_on("two_signal_flow", slot, "once"),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let exec = body["execution_id"].as_str().expect("an id").to_owned();
+
+    let (status, body) = front.call(
+        "POST",
+        &format!("/harvest/workflows/{exec}/signal/go"),
+        &Value::Null,
+    );
+    assert_eq!(status, 202, "{body}");
+    let control = rusqlite::Connection::open(dir.path().join("control.db")).unwrap();
+    let done: Vec<(String, String)> = control
+        .prepare("SELECT delivery_id, outcome FROM harvest_fleet_inbox WHERE state = 'DONE'")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(done.len(), 1, "one inbox row: {done:?}");
+    let (id, outcome) = done[0].clone();
+
+    // The DONE write is lost.
+    control
+        .execute(
+            "UPDATE harvest_fleet_inbox SET state = 'PENDING', outcome = NULL, \
+             done_at = NULL, epoch = 0 WHERE delivery_id = ?1",
+            [&id],
+        )
+        .unwrap();
+    eventually(Duration::from_secs(10), "the sweep answers the row", || {
+        control
+            .query_row(
+                "SELECT state FROM harvest_fleet_inbox WHERE delivery_id = ?1",
+                [&id],
+                |row| row.get::<_, String>(0),
+            )
+            .is_ok_and(|state| state == "DONE")
+    })
+    .await;
+    let again: String = control
+        .query_row(
+            "SELECT outcome FROM harvest_fleet_inbox WHERE delivery_id = ?1",
+            [&id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(again, outcome, "the stored outcome");
+    let file = slot_file(&client, slot);
+    assert_eq!(
+        signals_named(&history_in(&file, &exec), "go"),
+        1,
+        "the signal landed once"
+    );
+
+    let (status, body) = front.call(
+        "POST",
+        &format!("/harvest/workflows/{exec}/signal/stop"),
+        &Value::Null,
+    );
+    assert_eq!(status, 202, "{body}");
+    eventually(Duration::from_secs(10), "the run completes", || {
+        state_in(&file, &exec).as_deref() == Some("COMPLETED")
+    })
+    .await;
+    assert_replays(history_in(&file, &exec), two_signal_flow_info()).await;
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A front opens a reader for each request. A restore that replaces the
+/// slot file is then visible at the next read, and a reader of the old file
+/// never answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_read_after_a_restore_sees_the_new_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let slot = fleet_slot_shards(N).unwrap()[1];
+    let (status, body) = start(&client, "park_flow", &id_on("park_flow", slot, "kept")).await;
+    assert_eq!(status, 201, "{body}");
+    let kept = body["execution_id"].as_str().expect("an id").to_owned();
+    let file = slot_file(&client, slot);
+    let copy = dir.path().join("copy.harvest.db");
+    rusqlite::Connection::open(&file)
+        .unwrap()
+        .execute("VACUUM INTO ?1", [copy.display().to_string()])
+        .unwrap();
+    let (status, body) = start(&client, "park_flow", &id_on("park_flow", slot, "lost")).await;
+    assert_eq!(status, 201, "{body}");
+    let lost = body["execution_id"].as_str().expect("an id").to_owned();
+    let (status, body) = front.call("GET", &format!("/harvest/workflows/{lost}"), &Value::Null);
+    assert_eq!(status, 200, "{body}");
+
+    // The restore: the driver closes the file, and the older copy replaces it.
+    fleet_of(&client)
+        .database_fleet()
+        .close(&key_of(slot))
+        .await;
+    for suffix in ["-wal", "-shm"] {
+        let side = PathBuf::from(format!("{}{suffix}", file.display()));
+        let _ = std::fs::remove_file(side);
+    }
+    std::fs::rename(&copy, &file).unwrap();
+
+    let (status, body) = front.call("GET", &format!("/harvest/workflows/{lost}"), &Value::Null);
+    assert_eq!(status, 404, "the new file holds no such run: {body}");
+    let (status, body) = front.call("GET", &format!("/harvest/workflows/{kept}"), &Value::Null);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["execution"]["state"], "RUNNING", "{body}");
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A second front start of a live key returns the run of the first start,
+/// as a start of the driver process does. With `reject_duplicate`, the
+/// answer is the Postgres `409` that names the run. The file holds one run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_start_with_an_idempotency_key_returns_the_existing_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let slot = fleet_slot_shards(N).unwrap()[0];
+    let workflow_id = id_on("park_flow", slot, "key");
+    let body = json!({ "workflow_id": workflow_id, "input": null });
+    let (status, first) = front.call("POST", "/harvest/workflows/park_flow/start", &body);
+    assert_eq!(status, 201, "{first}");
+    let (status, second) = front.call("POST", "/harvest/workflows/park_flow/start", &body);
+    assert_eq!(status, 200, "{second}");
+    assert_eq!(second["execution_id"], first["execution_id"], "{second}");
+    assert_eq!(second["state"], "RUNNING", "{second}");
+
+    let rejected = json!({
+        "workflow_id": workflow_id,
+        "input": null,
+        "reuse_policy": "reject_duplicate",
+    });
+    let (status, body) = front.call("POST", "/harvest/workflows/park_flow/start", &rejected);
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(
+        body["existing_execution_id"], first["execution_id"],
+        "{body}"
+    );
+    let file = slot_file(&client, slot);
+    assert_eq!(workflow_ids_in(&file, "park_flow"), vec![workflow_id]);
     fleet_of(&client).database_fleet().close_all().await;
 }

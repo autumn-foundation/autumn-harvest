@@ -2502,7 +2502,10 @@ pub fn evaluate_triggers_for_execution_collecting_with_codecs<'a>(
                         // and must not double-count. Mirrors the sibling `condition_unmet`
                         // -> `deduped` shape.
                         if blocked_inserted > 0 {
-                            m.record_admission_blocked(scope_kind, &reason);
+                            m.record_admission_blocked(
+                                scope_kind,
+                                crate::admission_gate::reason_label(&reason),
+                            );
                         } else {
                             m.record_completion_trigger_fired(&trigger_name, "deduped");
                         }

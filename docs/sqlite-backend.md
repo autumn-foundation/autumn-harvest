@@ -505,6 +505,11 @@ Each producer follows the Postgres contract:
 | Completion trigger | The start is dropped. The fires row records `admission_blocked`. |
 | Completion trigger outbox relay | The row is dropped. The fires row records `admission_blocked`. |
 
+Each refusal, skip, held drain pass and dropped start counts one
+`harvest.admission.blocked` on the recorder of `set_metrics`, as on
+Postgres. The labels are the scope kind of the gate and its reason, cut
+to 64 characters by `admission_gate::reason_label`.
+
 A continue-as-new, a retry and a child admit no new start, so no gate
 applies. `admission_producer_contract` lists the producers of this
 backend with their Postgres status. The plugin serves the gates on
@@ -2163,6 +2168,7 @@ Limits:
 | `events_after`, `has_event` | the stored events after a cursor, for the execution event stream |
 | `replay_input` | the rows of a replay, with a context that matches the drive |
 | `diagnose_facts` | the facts of a stall diagnosis, in one read transaction |
+| `stalled` | the open runs with no event since a time, with the shared `StallFacts` reason of each |
 
 `diagnose_facts` reads the facts that the Postgres diagnose report reads.
 Three facts differ, because this backend differs:
@@ -2219,7 +2225,9 @@ Postgres `load_history` does. `ReplayInput::load_with_codecs` takes the
 codecs of the app.
 
 The run columns hold plain values, the context headers of a run included.
-`encode_payload_columns` is not ported yet. An erasure replaces an envelope
+`encode_payload_columns` is not ported yet. A runtime that gets codecs with
+column encoding on logs one warning at `set_payload_codecs`. The completion
+and outbox payloads still encode under it. An erasure replaces an envelope
 with the tombstone as a whole, so it needs no key. It clears the context
 headers of the run, as on Postgres. See [Gaps and follow-ups](#12-gaps-and-follow-ups).
 
@@ -3038,7 +3046,8 @@ process that drives each Harvest file.
 process A                         process B
 ──────────                        ──────────
 drives fleet.harvest.db           probe: held by A ──► stands by
-drives slot 0 and slot 1          start on slot 0 ──► 503 at once
+drives slot 0 and slot 1          start on slot 0 ──► inbox ──► A applies it
+                                  read of slot 0  ──► its own reader
                                   start on slot 2 ──► opens and drives it
 A exits or crashes ──► the kernel frees each lock of A
                                   next tick: takes fleet.harvest.db over
@@ -3051,11 +3060,11 @@ A exits or crashes ──► the kernel frees each lock of A
   its outbox relay, its pumps and its connectors. Until then, the control
   routes and `GET {api}/health` answer `503`. The token check, a start on a
   slot file and a route of a run in a slot file still work.
-- **A sibling file answers `503` at once.** Before an open, the fleet probes
-  the lock of the file with no wait. A file that a sibling drives answers
-  `503`, and the fleet keeps that answer for one tick, with no new probe.
-  So a request never waits for the lock retry of an open. A forward of the
-  request to the sibling is a gap (#2948).
+- **A sibling file gets a front handle.** Before an open, the fleet probes
+  the lock of the file with no wait. The fleet keeps the answer for one
+  tick, with no new probe. So a request never waits for the lock retry of
+  an open. A file that a sibling drives gets a front handle, as the next
+  section describes.
 - **A crash hands each file over.** A driver records the time now when
   work starts, and a driver that the fleet aborts does the same. A crash
   leaves a due wake row. The wake sweep of the survivor skips the row while
@@ -3068,6 +3077,54 @@ A exits or crashes ──► the kernel frees each lock of A
 
 `crates/autumn-harvest-plugin/tests/sqlite_plugin_processes.rs` drives two
 real processes against one fleet root and proves each rule above.
+
+### Front processes (issue #2948)
+
+A process that does not drive a file serves it through a front handle. A
+process with `harvest.worker_enabled = false` is a front for every file. It
+is the SQLite twin of a Postgres API replica.
+
+```text
+read  ──► a reader of the file, opened for the call and closed after it
+write ──► post (front id, file key, op) to harvest_fleet_inbox: PENDING
+          driver of the file, each tick or at its open:
+            the applied set of the file ──► the op through its own handle
+            ──► the answer to the applied set ──► DONE with the answer
+          the front reads the DONE answer, or withdraws the row
+```
+
+- **A front drives nothing.** It opens no runtime, runs no task, writes no
+  worker row and joins no slot ownership. It keeps the token and audit
+  store of the control file, as a standby does.
+- **It needs a control database.** The inbox lives there. With no control
+  database, the boot refuses `harvest.worker_enabled = false`, because the
+  process could not write at all.
+- **The writes are start, signal, cancel, terminate and update.** Each one
+  runs on the driver through the same call as a request there. So the
+  answer, a refusal included, is the answer of the driver.
+- **A write waits ten seconds at most.** A front with no answer by then
+  withdraws its row and answers `503` with `Retry-After`. A withdrawn row
+  never applies. A row that the driver took before the withdraw still
+  applies.
+- **A lost DONE applies nothing again.** The driver records each answer in
+  `harvest_inbox_applied` of the file before the DONE write. The next drain
+  answers the stored outcome.
+- **A read sees a restore.** Each read opens a new reader, so a read after
+  a restore reads the restored file, never the old inode.
+- **The driver drains the control file too.** A front write to a run of
+  the control file goes to the key `control`. The driver of the control
+  file drains it each tick.
+
+Limits:
+
+- The op and its record in the applied set are two commits on the driver.
+  A crash between them can apply the op again at the next drain. A start
+  with a workflow id then finds the run of the first apply.
+- The first open after a takeover re-applies each relay row that a
+  restored file lacks. It does not re-apply a front row. A front write
+  that a lost file held is lost with it.
+- A pause, a resume, a reset and every other write on a front answers
+  `503`. So does a query, which replays on the driver.
 
 ### The write fence of a fleet file
 
@@ -3260,8 +3317,9 @@ by its name, so a new wording of its reason is not a new entry. A rename of
 a key reads as a new entry, so do not rename one.
 
 The option guard covers the options of `HarvestPlugin` and of its builder.
-It does not cover the `harvest.*` configuration. The plugin refuses
-`harvest.worker_enabled = false` at boot. Issue #2948 ports it.
+It does not cover the `harvest.*` configuration. A process with
+`harvest.worker_enabled = false` boots as a front. See
+[Front processes](#front-processes-issue-2948).
 
 DAGs shipped under #2934. Schedules and retention shipped under issue #2031.
 `HarvestPlugin` serves the core management routes on this backend since

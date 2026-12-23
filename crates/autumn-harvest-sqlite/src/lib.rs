@@ -1097,6 +1097,7 @@ mod schema;
 mod session;
 pub mod shard_identity;
 mod sla;
+mod stalled;
 pub mod statement_trace;
 mod store;
 pub mod stream_chunks;
@@ -1189,6 +1190,7 @@ pub use crate::schedule_backfill::{BackfillLog, BackfillReport, BackfillRequest,
 pub use crate::schedule_handoff::{HandoffOverride, ScheduleHandoff};
 pub use crate::schedule_runs::{ScheduleRun, ScheduleRunCount, ScheduleRunFilter};
 pub use crate::session::{SessionRecord, SessionState};
+pub use crate::stalled::{StalledQuery, StalledRun};
 pub use crate::statement_trace::StatementTrace;
 pub use crate::store::ActivityAttempt;
 pub use crate::summaries::SummaryRow;
