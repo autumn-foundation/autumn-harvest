@@ -1338,13 +1338,27 @@ module of the SQLite plugin suite,
 `a_driver_of_an_incompatible_build_leaves_the_decision_to_a_compatible_worker`
 and `a_front_writes_the_build_routing_as_the_driver_process`.
 
+**SQLite decodes the Vantage run page and MCP `tasks/get`, and shares the
+run field decode.** With `decode_payloads_on_read()` and an admin caller,
+the Vantage run page decodes the input, the output, the error and each
+event, and writes its audit row with the source `ui`. MCP `tasks/get`
+decodes the run fields and writes its audit row with the route
+`MCP tasks/get`. The two backends now share one decode of the run fields
+and one decode of a result. The replay diagnosis and the DAG run graph
+read each offloaded payload back before they decode, as on Postgres. The
+`codec_keys` suite gains the SQLite twins of the pinned sweep batch and
+the stale worker heartbeat. Tests: the `payload_codec_parity` module of
+the SQLite plugin suite and the `codec_keys` module of the SQLite
+integration suite.
+
 **A refused front write keeps the run that it reached.** A
 signal-with-start, an update-with-start and the settle of an external
-token name no run before the driver answers. When the driver refused one of them, the inbox row named no run.
-So an erasure of the run left the payload of the row in plaintext until
-the prune. The driver now reads the
+token name no run before the driver answers. When the driver refused one
+of them, the inbox row named no run. So an erasure of the run left the
+payload of the row in plaintext until the prune. The driver now reads the
 newest run of the key, or the run of the token, after the refusal, and the
-answer names it. Test: `a_refused_keyed_write_keeps_the_run_that_its_key_reached`.
+answer names it. Test:
+`a_refused_keyed_write_keeps_the_run_that_its_key_reached`.
 
 **A front answers the `worker_coverage` check of a driver that serves each
 queue.** A driver with no task market and no queue list claims each queue,

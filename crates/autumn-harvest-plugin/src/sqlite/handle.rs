@@ -1779,6 +1779,10 @@ pub struct Catalog {
     /// The configuration that `GET /admin/config` reports.
     pub effective_config:
         Option<std::sync::Arc<autumn_harvest::effective_config::EffectiveConfigView>>,
+    /// The payload store of the driver, behind its offloader. A read route
+    /// that replays or derives from payloads reads each reference back
+    /// through it, as the Postgres routes use the offloader of the registry.
+    pub payload_offloader: Option<Arc<autumn_harvest::payload_store::PayloadOffloader>>,
     /// The app state of a replay.
     ///
     /// The state holds `AppState`, and `AppState` holds this handle. A weak
@@ -1897,6 +1901,7 @@ impl Catalog {
                 tracked
             },
             effective_config: registry.effective_config.clone(),
+            payload_offloader: registry.payload_offloader.clone(),
             state: Arc::downgrade(&registry.state),
         }
     }

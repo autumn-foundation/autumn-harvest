@@ -209,7 +209,8 @@ async fn all_runs(
 /// `GET /dags/{dag_name}/runs/{run_exec_id}`: the run graph.
 ///
 /// It reads the definition of the DAG and the history of the run, as on
-/// Postgres. A run of another workflow is a `404`.
+/// Postgres. A run of another workflow is a `404`. The history is read back
+/// from the payload store and decoded before the derive, as on Postgres.
 async fn run_graph(
     State(state): State<ApiState>,
     Path(RunParams {
@@ -237,6 +238,19 @@ async fn run_graph(
         _ => None,
     };
     let events = timestamped_history(&handle, exec, started_at).await?;
+    // The compensator exclusion reads `ActivityScheduled.input`. So the graph
+    // reads the history with each reference read back and each envelope
+    // decoded, through the shared Postgres pass.
+    let codecs = state.flags.payload_codecs();
+    let offloader = handle.catalog().payload_offloader.clone();
+    let events = crate::api::decode_graph_history(
+        events,
+        exec,
+        &codecs,
+        offloader.as_deref(),
+        "dag run graph",
+    )
+    .await;
     let nodes = crate::dag_graph::build_run_graph(&definition, &events, &state_text);
     let response = crate::dag_graph::DagRunGraphResponse {
         run_exec_id: exec.to_string(),

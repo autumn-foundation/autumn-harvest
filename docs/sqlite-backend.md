@@ -2389,8 +2389,9 @@ of the deployment, by its shard. Its two calls keep the Postgres rules:
 
 - `activate_codec_key` refuses while a live worker cannot read the keyed
   envelope or does not hold the key. A `LiveWorkers` source names the live
-  workers of each file. A process that is the only worker of its files
-  passes `NoWorkerRegistry`. The call checks each file, then checks each
+  workers of each file. It leaves out a stopped worker and a worker whose
+  heartbeat is stale, as the Postgres liveness query does. A process that
+  is the only worker of its files passes `NoWorkerRegistry`. The call checks each file, then checks each
   file again before its own write. The write demotes the old active key
   to `retiring`, and the codecs then use the new key.
 - `retire_codec_key` refuses the active key, a key that a sweep batch

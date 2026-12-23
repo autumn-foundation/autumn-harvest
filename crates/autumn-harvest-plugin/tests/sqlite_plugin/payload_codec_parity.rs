@@ -14,6 +14,7 @@ use autumn_harvest::payload_codec::{CodecError, PayloadCodec, PayloadCodecs};
 use autumn_harvest::prelude::*;
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest_plugin::HarvestPlugin;
+use autumn_harvest_plugin::mcp_tasks::{CLIENT_CAPABILITIES_META, TASKS_EXTENSION};
 use autumn_harvest_plugin::sqlite::HarvestSqlite;
 use autumn_web::test::{TestApp, TestClient};
 use serde_json::{Value, json};
@@ -21,6 +22,12 @@ use serde_json::{Value, json};
 /// Returns its input.
 #[workflow]
 async fn mirror(_ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    Ok(input)
+}
+
+/// Returns its input, as an MCP task.
+#[workflow(mcp, description = "Returns its input")]
+async fn mcp_mirror(_ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
     Ok(input)
 }
 
@@ -50,7 +57,7 @@ const DECODE_OP: &str = "payload.decode_read";
 
 fn plugin(harvest_file: &Path) -> HarvestPlugin {
     HarvestPlugin::new()
-        .workflows(workflows![mirror])
+        .workflows(workflows![mirror, mcp_mirror])
         .sqlite_path(harvest_file)
         .api("/harvest")
 }
@@ -450,4 +457,169 @@ async fn a_diagnosis_with_the_flag_off_is_an_honest_410_on_an_encoded_history() 
         "{diagnosis:?}"
     );
     assert_eq!(decode_audit_rows(&client, &exec).await, Vec::<Value>::new());
+}
+
+// ── Vantage run page ────────────────────────────────────────────────────────
+
+/// The HTML of the run page of `exec`.
+async fn run_page(client: &TestClient, exec: &str) -> String {
+    let response = client
+        .get(&format!("/harvest/ui/workflows/{exec}"))
+        .send()
+        .await;
+    assert_eq!(response.status.as_u16(), 200);
+    String::from_utf8_lossy(&response.body).into_owned()
+}
+
+/// Twin of the Postgres `workflow_detail_ui_renders_decoded_input`.
+///
+/// For an admin with the flag on, the run page decodes the input, the
+/// output and the event data that it shows. It writes one audit row with
+/// the source `ui`.
+#[tokio::test(flavor = "multi_thread")]
+async fn workflow_detail_ui_renders_decoded_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(
+        dir.path(),
+        "dev",
+        plugin(&harvest_file(dir.path())).decode_payloads_on_read(),
+    );
+    let exec = completed(&client, &lookalike()).await;
+    let page = run_page(&client, &exec).await;
+    // The input and the output cards hold the marker of the column read.
+    // The history holds the lookalike. No stored identity envelope is left.
+    assert!(page.contains("_harvest_undecodable"), "{page}");
+    assert!(page.contains("plain-vendor"), "{page}");
+    assert!(!page.contains("identity"), "{page}");
+    let rows = decode_audit_rows(&client, &exec).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["route_or_command"], "GET /ui/workflows/{id}");
+    assert_eq!(rows[0]["source"], "ui", "{rows:?}");
+    assert!(!rows[0].to_string().contains("plain-vendor"), "{rows:?}");
+    assert_replays(&client, &exec).await;
+}
+
+/// With the flag off, the run page shows the stored envelopes and writes no
+/// audit row.
+#[tokio::test(flavor = "multi_thread")]
+async fn workflow_detail_ui_shows_the_stored_envelopes_when_the_flag_is_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path(), "dev", plugin(&harvest_file(dir.path())));
+    let exec = completed(&client, &lookalike()).await;
+    let page = run_page(&client, &exec).await;
+    assert!(page.contains("identity"), "{page}");
+    assert!(!page.contains("_harvest_undecodable"), "{page}");
+    assert!(!page.contains("plain-vendor"), "{page}");
+    assert_eq!(decode_audit_rows(&client, &exec).await, Vec::<Value>::new());
+}
+
+// ── MCP tasks ───────────────────────────────────────────────────────────────
+
+const TASKS: &str = "/harvest/mcp/tasks";
+
+fn declared() -> Value {
+    json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        CLIENT_CAPABILITIES_META: {
+            "extensions": {TASKS_EXTENSION: {}},
+            "elicitation": {},
+        },
+    })
+}
+
+async fn rpc(client: &TestClient, method: &str, params: Value) -> Value {
+    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+    let name_key = if method == "tools/call" {
+        "name"
+    } else {
+        "taskId"
+    };
+    let mut request = client
+        .post(TASKS)
+        .header("mcp-protocol-version", "2026-07-28")
+        .header("mcp-method", method);
+    if let Some(name) = body["params"][name_key].as_str() {
+        request = request.header("mcp-name", name);
+    }
+    let out: Value = request.json(&body).send().await.json();
+    assert!(out.get("error").is_none(), "{method}: {out}");
+    out["result"].clone()
+}
+
+/// Start `mcp_mirror` as a task with `input`. Wait for `completed`. Return
+/// the task id and the last `tasks/get` result.
+async fn completed_task(client: &TestClient, input: &Value) -> (String, Value) {
+    let created = rpc(
+        client,
+        "tools/call",
+        json!({
+            "name": "start_mcp_mirror",
+            "arguments": { "body": input },
+            "_meta": declared(),
+        }),
+    )
+    .await;
+    assert_eq!(created["resultType"], "task", "{created}");
+    let task_id = created["taskId"].as_str().unwrap().to_owned();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let task = rpc(
+            client,
+            "tasks/get",
+            json!({ "taskId": task_id, "_meta": declared() }),
+        )
+        .await;
+        if task["status"] == "completed" {
+            return (task_id, task);
+        }
+        assert!(Instant::now() < deadline, "task never completed: {task}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Twin of the Postgres `tasks/get` decode in `load_task_rows`.
+///
+/// For an admin with the flag on, `tasks/get` decodes the output of the
+/// live run. Each read that decodes writes one `MCP tasks/get` audit row.
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_tasks_get_decodes_the_output_for_an_admin() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(
+        dir.path(),
+        "dev",
+        plugin(&harvest_file(dir.path()))
+            .mcp_tools()
+            .mcp_tasks()
+            .decode_payloads_on_read(),
+    );
+    let (task_id, task) = completed_task(&client, &lookalike()).await;
+    let text = task.to_string();
+    assert!(text.contains("_harvest_undecodable"), "{task}");
+    assert!(!text.contains("identity"), "{task}");
+    let rows = decode_audit_rows(&client, &task_id).await;
+    assert!(!rows.is_empty(), "{rows:?}");
+    for row in &rows {
+        assert_eq!(row["route_or_command"], "MCP tasks/get", "{row}");
+        assert!(!row.to_string().contains("plain-vendor"), "{row}");
+    }
+}
+
+/// With the flag off, `tasks/get` carries the stored output and writes no
+/// audit row.
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_tasks_get_carries_the_stored_output_when_the_flag_is_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(
+        dir.path(),
+        "dev",
+        plugin(&harvest_file(dir.path())).mcp_tools().mcp_tasks(),
+    );
+    let (task_id, task) = completed_task(&client, &lookalike()).await;
+    let text = task.to_string();
+    assert!(text.contains("identity"), "{task}");
+    assert!(!text.contains("_harvest_undecodable"), "{task}");
+    assert_eq!(
+        decode_audit_rows(&client, &task_id).await,
+        Vec::<Value>::new()
+    );
 }
