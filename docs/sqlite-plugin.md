@@ -532,7 +532,11 @@ Postgres fan-out does.
 
 A target file that a sibling process or another host drives gets the op
 through `harvest_fleet_inbox` on the control database. The owner of the slot
-applies it once, and the relay reads the outcome. Each drain resumes after
+applies it once, and the relay reads the outcome. A fan-out by workflow id
+reads a file that a sibling process drives through a reader of this
+process. A standby process relays the requests of its slot files too: it
+reads the control file through a reader, and sends an op for it through the
+inbox. Each drain resumes after
 the last row of the drain before, so pending awaits of live runs never hide
 a later row. DONE rows stay for
 `rpo_secs + lease_secs`, so the first open after a takeover re-applies the

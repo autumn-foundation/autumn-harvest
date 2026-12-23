@@ -306,15 +306,34 @@ impl Inbox {
     }
 
     /// Post `op` for the file `key` under the delivery id `id`. A row of
-    /// the id that exists stays as it is.
+    /// the id that exists stays as it is. The tests post through it.
     ///
     /// # Errors
     ///
     /// Returns a message when the write fails.
+    #[cfg(test)]
     pub async fn post(&self, id: &str, key: &FleetDbKey, op: &InboxOp) -> Result<(), String> {
-        let op = serde_json::to_string(op).map_err(|error| format!("inbox post: {error}"))?;
-        self.post_json(id, &key.name(), i64::from(key.routing_slot()), op)
+        self.post_to(id, &key.name(), i64::from(key.routing_slot()), op)
             .await
+    }
+
+    /// Post `op` for the file of the inbox key `name`, whose routing slot is
+    /// `slot`, under the delivery id `id`. A row of the id that exists stays
+    /// as it is. The relay posts an op for the control file with
+    /// [`CONTROL_KEY`] and the slot -1.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the write fails.
+    pub(crate) async fn post_to(
+        &self,
+        id: &str,
+        name: &str,
+        slot: i64,
+        op: &InboxOp,
+    ) -> Result<(), String> {
+        let op = serde_json::to_string(op).map_err(|error| format!("inbox post: {error}"))?;
+        self.post_json(id, name, slot, op).await
     }
 
     /// Post the front op `op` for the file `name`, whose routing slot is

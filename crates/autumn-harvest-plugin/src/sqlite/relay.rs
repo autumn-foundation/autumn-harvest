@@ -10,11 +10,15 @@
 //! - It finds the target. An exec id names its file. A by-id key fans out
 //!   over the control file and every slot file, and the Postgres
 //!   `merge_locations` ranks the runs. A slot with no file holds no run. A
-//!   slot that this process cannot read is uninspected.
+//!   file that a sibling process drives is read through a reader of this
+//!   process. Only a slot that this process cannot read is uninspected.
 //! - It delivers in the target file, through the driver of that file. A
 //!   file that another process or host drives gets the op through the
 //!   inbox of the control database. The owner applies it, and the relay
 //!   reads the outcome on a later try.
+//! - It needs no driver of the control file. A standby process drives slot
+//!   files, so it relays too. It reads the control file through a front
+//!   handle, and sends each op for that file through the inbox.
 //! - It records the outcome in one transaction of the caller file, through
 //!   the driver of the caller file.
 //! - No run anywhere fails `target_unknown` only after the grace window.
@@ -56,6 +60,7 @@ use tokio::sync::mpsc;
 use super::HarvestSqliteError;
 use super::driver::Command;
 use super::fleet::HarvestFleet;
+use super::front::CONTROL_KEY;
 use super::handle::HarvestSqlite;
 use super::inbox::Inbox;
 use super::slots::{ExecTarget, exec_target, key_of};
@@ -75,6 +80,9 @@ const MAX_AWAIT_HOPS: usize = 64;
 pub struct Relay {
     fleet: Arc<OnceLock<HarvestFleet>>,
     control: Arc<OnceLock<HarvestSqlite>>,
+    /// A front handle of the control file, which a standby process fills.
+    /// The relay uses it only while `control` is empty.
+    control_front: OnceLock<HarvestSqlite>,
     /// `WorkerConfig::unknown_target_grace_window`, as on Postgres.
     grace: Duration,
     /// The requests in flight, and the next try of each pending one, by
@@ -134,9 +142,52 @@ enum Located {
     Absent,
     /// The file cannot be read here.
     Uninspected,
-    /// Another process or host drives the file `key`. The op goes through
-    /// the inbox.
-    Elsewhere(FleetDbKey),
+    /// Another process or host drives the file. The op goes through the
+    /// inbox.
+    Elsewhere(Remote),
+}
+
+/// The inbox address of a file that another process or host drives.
+struct Remote {
+    /// The inbox key: a fleet key name, or [`CONTROL_KEY`].
+    name: String,
+    /// The routing slot of the file, or -1 for the control file.
+    slot: i64,
+}
+
+impl Remote {
+    /// The slot file `key`.
+    fn slot_file(key: &FleetDbKey) -> Self {
+        Self {
+            name: key.name(),
+            slot: i64::from(key.routing_slot()),
+        }
+    }
+
+    /// The control file.
+    fn control() -> Self {
+        Self {
+            name: CONTROL_KEY.to_owned(),
+            slot: -1,
+        }
+    }
+}
+
+impl Located {
+    /// The place of `file`. A front handle is a file that another process
+    /// drives, at the inbox address `remote`.
+    fn of(file: HarvestSqlite, remote: impl FnOnce() -> Remote) -> Self {
+        if file.is_front() {
+            Self::Elsewhere(remote())
+        } else {
+            Self::File(file)
+        }
+    }
+
+    /// Whether an op can run at this place, here or through the inbox.
+    const fn reachable(&self) -> bool {
+        matches!(self, Self::File(_) | Self::Elsewhere(_))
+    }
 }
 
 impl Relay {
@@ -151,6 +202,7 @@ impl Relay {
         Self {
             fleet,
             control,
+            control_front: OnceLock::new(),
             grace,
             turns: Mutex::new(HashMap::new()),
             inbox: OnceLock::new(),
@@ -178,6 +230,26 @@ impl Relay {
                 relay.woken();
             }
         });
+    }
+
+    /// Give the relay a front handle of the control file. A standby process
+    /// calls it, because a sibling process drives the control file.
+    pub(crate) fn set_control_front(&self, front: HarvestSqlite) {
+        let _ = self.control_front.set(front);
+    }
+
+    /// The handle of the control file: its driver here, or else a front
+    /// handle. `None` before the boot fills either.
+    fn control_handle(&self) -> Option<&HarvestSqlite> {
+        self.control.get().or_else(|| self.control_front.get())
+    }
+
+    /// The place of the control file.
+    fn control_place(&self) -> Located {
+        self.control_handle()
+            .map_or(Located::Uninspected, |control| {
+                Located::of(control.clone(), Remote::control)
+            })
     }
 
     /// End the retry wait of each request that waits for an inbox outcome,
@@ -410,7 +482,7 @@ impl Relay {
                     };
                 };
                 let place = self.file_of_shard(shard).await;
-                if !matches!(place, Located::File(_)) {
+                if !place.reachable() {
                     return Decision::Pending;
                 }
                 let live = !autumn_harvest::erase::is_terminal_state(&run.state);
@@ -484,7 +556,7 @@ impl Relay {
                         let live = !autumn_harvest::erase::is_terminal_state(&run.state);
                         if live {
                             let place = self.file_of_shard(shard).await;
-                            if matches!(place, Located::File(_)) {
+                            if place.reachable() {
                                 let _ = cancel(place, run.exec_id).await;
                             }
                             // The cancel stands. A later complete fan-out
@@ -549,7 +621,7 @@ impl Relay {
                 .await
                 .ok()?
                 .ok(),
-            Located::Elsewhere(key) => self.through_inbox(&id, &key, &op).await,
+            Located::Elsewhere(remote) => self.through_inbox(&id, &remote, &op).await,
             Located::Absent | Located::Uninspected => None,
         }
     }
@@ -559,12 +631,7 @@ impl Relay {
     ///
     /// A pending row marks its request as waiting, so the next commit on
     /// the control database ends the retry wait of the request.
-    async fn through_inbox(
-        &self,
-        id: &str,
-        key: &FleetDbKey,
-        op: &InboxOp,
-    ) -> Option<InboxOutcome> {
+    async fn through_inbox(&self, id: &str, remote: &Remote, op: &InboxOp) -> Option<InboxOutcome> {
         let inbox = self.inbox.get()?;
         match inbox.outcome(id).await {
             Ok(Some(outcome)) => return Some(outcome),
@@ -574,7 +641,7 @@ impl Relay {
                 return None;
             }
         }
-        if let Err(error) = inbox.post(id, key, op).await {
+        if let Err(error) = inbox.post_to(id, &remote.name, remote.slot, op).await {
             tracing::warn!(%error, "the relay cannot post to the inbox");
             return None;
         }
@@ -587,16 +654,17 @@ impl Relay {
         None
     }
 
-    /// The file of the run `exec`.
+    /// The file of the run `exec`. The slot placement alone names a slot
+    /// file, so a slot target needs no handle of the control file.
     async fn file_of(&self, exec: ExecutionId) -> Located {
-        let (Some(fleet), Some(control)) = (self.fleet.get(), self.control.get()) else {
+        let Some(fleet) = self.fleet.get() else {
             return Located::Uninspected;
         };
         let Some((_, slots)) = fleet.slot_placement() else {
-            return Located::File(control.clone());
+            return self.control_place();
         };
         match exec_target(slots, exec) {
-            ExecTarget::Control => Located::File(control.clone()),
+            ExecTarget::Control => self.control_place(),
             ExecTarget::Slot(key) => open_slot(fleet, &key).await,
             ExecTarget::Unknown(_) => Located::Absent,
         }
@@ -604,11 +672,11 @@ impl Relay {
 
     /// The file of the shard `shard`: the control file, or a slot file.
     async fn file_of_shard(&self, shard: ShardId) -> Located {
-        let (Some(fleet), Some(control)) = (self.fleet.get(), self.control.get()) else {
+        let Some(fleet) = self.fleet.get() else {
             return Located::Uninspected;
         };
         if shard == ShardId::UNENCODED {
-            return Located::File(control.clone());
+            return self.control_place();
         }
         let key = fleet
             .slot_placement()
@@ -626,10 +694,11 @@ impl Relay {
     /// files that it opened stay open until the idle close, as for the
     /// fan-out of a request. An open with no room closes another file
     /// first. So more slot files than `max_open` still give a complete
-    /// read.
+    /// read. A file that a sibling process drives, the control file
+    /// included, is read through a front handle.
     async fn fan_out(&self, workflow_name: &str, workflow_id: &str, key: Option<&str>) -> Fanout {
         let mut fanout = Fanout::default();
-        let (Some(fleet), Some(control)) = (self.fleet.get(), self.control.get()) else {
+        let Some(fleet) = self.fleet.get() else {
             fanout.uninspected.push(UninspectedShard::new(
                 ShardId::UNENCODED,
                 "the slot fleet is not running yet",
@@ -638,7 +707,14 @@ impl Relay {
             return fanout;
         };
         let wanted = (workflow_name, workflow_id, key);
-        fanout.read(ShardId::UNENCODED, control, wanted).await;
+        match self.control_handle() {
+            Some(control) => fanout.read(ShardId::UNENCODED, control, wanted).await,
+            None => fanout.uninspected.push(UninspectedShard::new(
+                ShardId::UNENCODED,
+                "the control file has no handle in this process yet",
+                UninspectedReasonKind::NoPool,
+            )),
+        }
         let Some((_, slots)) = fleet.slot_placement() else {
             return fanout;
         };
@@ -669,7 +745,8 @@ impl Relay {
 const ROOM_TRIES: usize = 4;
 
 /// Open the slot file `key` with a background open, only when it exists.
-/// `None` is no room under `max_open`.
+/// `None` is no room under `max_open`. A file that a sibling process drives
+/// gets a front handle: it reads the file, and sends no op.
 ///
 /// An open that finds no room closes one file that only background work
 /// used, and tries again. A bound keeps a busy fleet from holding the
@@ -679,7 +756,7 @@ async fn open_with_room(
     key: &FleetDbKey,
 ) -> Result<Option<HarvestSqlite>, HarvestSqliteError> {
     for _ in 0..ROOM_TRIES {
-        if let Some((file, _)) = fleet.open_existing_tracked(key).await? {
+        if let Some((file, _)) = fleet.open_existing_served(key).await? {
             return Ok(Some(file));
         }
         if !fleet.close_any_background().await {
@@ -692,14 +769,14 @@ async fn open_with_room(
 /// Open the slot file `key` with a background open, only when it exists.
 async fn open_slot(fleet: &HarvestFleet, key: &FleetDbKey) -> Located {
     match open_with_room(fleet, key).await {
-        Ok(Some(file)) => Located::File(file),
+        Ok(Some(file)) => Located::of(file, || Remote::slot_file(key)),
         Ok(None) => Located::Uninspected,
         Err(HarvestSqliteError::Fleet(FleetError::NotFound { .. })) => Located::Absent,
         // A sibling process or another host drives the file.
         Err(
             HarvestSqliteError::DrivenElsewhere { .. }
             | HarvestSqliteError::Fleet(FleetError::NotOwner { .. }),
-        ) => Located::Elsewhere(key.clone()),
+        ) => Located::Elsewhere(Remote::slot_file(key)),
         Err(error) => {
             tracing::debug!(%error, %key, "the relay cannot read a slot file");
             Located::Uninspected
@@ -743,7 +820,8 @@ impl Fanout {
 }
 
 /// The run of a by-id key in `file`, and whether its chain there holds a
-/// signal of `key`.
+/// signal of `key`. Both reads use the reader of `file`, so a front handle
+/// reads a file that a sibling process drives.
 async fn fanout_read(
     file: &HarvestSqlite,
     workflow_name: &str,
@@ -760,8 +838,8 @@ async fn fanout_read(
         key.to_owned(),
     );
     let held = file
-        .run(move |runtime| runtime.signal_key_holder(&name, &id, &key))
-        .await??;
+        .read(move |reader| reader.signal_key_holder(&name, &id, &key))
+        .await?;
     Ok((run, held.is_some()))
 }
 
