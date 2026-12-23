@@ -903,3 +903,20 @@ loses the race to add it still starts. Tests:
 `a_worker_names_the_work_of_each_tenant_file_it_drives` and
 `a_column_add_after_a_stale_check_still_opens_the_registry`. Tenant files
 exist only in SQLite, so this has no Postgres twin.
+
+**A SQLite worker that lost a file names none of its work.** A crashed
+process keeps its last registry row. A sibling can drive its slot before
+the row goes stale, and `GET /workers/{worker_id}` and its pinned list then
+named the tasks and runs of the new driver under the crashed worker. The
+pinned list also kept runs past their `sticky_until`. A read now keeps a
+file of a row only while the worker still drives it. A stale or `Stopped`
+worker names none. Under a slot owner the ownership row must name the
+owner, the epoch of the file and a live lease. The process of the read
+drops another worker's claim on a file that it drives itself. A newer epoch
+or heartbeat on another row takes the file. A pinned list past its
+`sticky_until` is empty. Tests:
+`a_worker_that_lost_its_slot_names_none_of_its_work`,
+`a_lapsed_worker_pins_no_run` and the unit tests of `still_driven`.
+Postgres attributes a task through its own `worker_id` and
+`sticky_worker_id` columns, and a reclaim clears both. So a Postgres row
+never names the work of another worker, and Postgres needs no change.

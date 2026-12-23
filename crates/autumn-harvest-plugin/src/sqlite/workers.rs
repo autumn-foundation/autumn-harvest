@@ -16,8 +16,8 @@
 //!   control file is shard `65535` in slot mode, and shard `0` otherwise.
 //! - `driven_files` names each file that the process drives now: the
 //!   control file, each slot file and each tenant file. A tenant file has
-//!   no shard, so only this column names it. The detail and the pinned list
-//!   read the files that it names.
+//!   no shard, so only this column names it. A file under a slot owner also
+//!   keeps the ownership epoch of its slot.
 //! - A slot file that a drain closes has no driver. A sibling process then
 //!   opens it on its next request or wake, as after any close.
 //! - The control file keeps its driver through a drain. A standby takes it
@@ -26,6 +26,19 @@
 //! The routes answer with the Postgres wire types. One table holds each
 //! row, so a read needs no dedup. A row with an empty `shard_assignments`
 //! covers the control shard, as a Postgres row covers its source shard.
+//!
+//! The detail and the pinned list read the files of a row that the worker
+//! still drives. A crashed process keeps its last row, and a sibling can
+//! drive its files before the row goes stale. So a read keeps a file of
+//! the row only on each of these signs:
+//!
+//! - The row is not `Stopped`, and it is not stale.
+//! - Under a slot owner, the ownership row of the slot names the owner of
+//!   the worker, the epoch of the file and a live lease.
+//! - The process of the read does not drive the file, unless it is the
+//!   worker. The worker itself reads the files that it drives now.
+//! - No other row names the file with a newer epoch, or with a newer
+//!   heartbeat when an epoch is missing.
 //!
 //! A row is stale only on two signs. Its heartbeat is older than the stale
 //! window. Its `beat` stayed the same for one stale window on the clock of
@@ -52,7 +65,7 @@ use autumn_harvest::workers::{
 };
 use autumn_harvest_sqlite::{ExecutionFilter, SqliteReader};
 use autumn_web::db::RuntimeConnection;
-use autumn_web::db::fleet_ownership::SlotOwnershipStore;
+use autumn_web::db::fleet_ownership::{OwnershipRow, SlotOwnershipStore};
 use autumn_web::error::AutumnError;
 use autumn_web::fleet_layout::FleetDbKey;
 use autumn_web::reexports::axum;
@@ -94,6 +107,10 @@ const CONTROL_FILE: &str = "control";
 struct DrivenFile {
     /// [`CONTROL_FILE`], or the fleet key name of a slot or tenant file.
     file: String,
+    /// The ownership epoch of the slot of the file. A process with no slot
+    /// owner, and the control file, have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    epoch: Option<u64>,
 }
 
 /// One file that this process drives now.
@@ -115,8 +132,10 @@ pub struct Workers {
     /// The default queue and the `requires` of each activity, for
     /// `capable_of`.
     activities: HashMap<String, (Option<&'static str>, Option<&'static str>)>,
-    /// The slot owner store, in slot mode with slot owners.
+    /// The slot owner store of a fleet app.
     owners: Option<Arc<dyn SlotOwnershipStore>>,
+    /// The worker id of this process.
+    self_id: String,
 }
 
 impl Workers {
@@ -131,6 +150,7 @@ impl Workers {
         control_path: PathBuf,
         activities: &[autumn_harvest::info::ActivityInfo],
         owners: Option<Arc<dyn SlotOwnershipStore>>,
+        self_id: String,
     ) -> Result<Self, String> {
         let pool = match pool {
             Some(pool) => pool,
@@ -150,6 +170,7 @@ impl Workers {
                 .map(|info| (info.name.to_owned(), (info.default_queue, info.requires)))
                 .collect(),
             owners,
+            self_id,
         })
     }
 
@@ -251,19 +272,6 @@ impl Workers {
         lapsed
     }
 
-    /// The Harvest file of `shard`, if it exists.
-    fn file_of(&self, state: &ApiState, shard: i32) -> Option<PathBuf> {
-        let path = if shard == control_shard(state) {
-            self.control_path.clone()
-        } else {
-            let fleet = state.fleet.get()?;
-            let (_, slots) = fleet.slot_placement()?;
-            let key = super::slots::key_of(slots, ShardId::new(shard))?;
-            tenant_harvest_file(&fleet.database_fleet().path_of(&key))
-        };
-        path.exists().then_some(path)
-    }
-
     /// The Harvest file of a stored file name, if it exists.
     fn path_of(&self, state: &ApiState, file: &DrivenFile) -> Option<PathBuf> {
         let path = if file.file == CONTROL_FILE {
@@ -276,21 +284,162 @@ impl Workers {
         path.exists().then_some(path)
     }
 
-    /// The files that `stored` drives. A row of an older build names no
-    /// file, so its shards name them.
-    fn files_of(&self, state: &ApiState, stored: &Stored) -> Vec<PathBuf> {
-        let files = driven_files_of(&stored.driven_files);
-        if files.is_empty() {
-            return shards_of(&stored.shard_assignments)
-                .into_iter()
-                .filter_map(|shard| self.file_of(state, shard))
-                .collect();
+    /// The rows of the slot owner store, or `None` when the app has no
+    /// store or the read fails.
+    async fn leases(&self) -> Option<Vec<OwnershipRow>> {
+        self.owners.as_ref()?.rows().await.ok()
+    }
+
+    /// The Harvest files of `stored` that its worker still drives. The
+    /// module docs list the signs that the read checks.
+    async fn current_files(&self, state: &ApiState, stored: &Stored) -> Vec<PathBuf> {
+        let threshold = state.flags.worker_stale_threshold();
+        if stored.status == WorkerStatus::Stopped.as_str()
+            || self.health(stored, threshold) == WorkerHealth::Stale
+        {
+            return Vec::new();
         }
-        files
+        let worker = claim_of(state, stored);
+        let leases = if worker.files.iter().any(|file| file.epoch.is_some()) {
+            self.leases().await
+        } else {
+            None
+        };
+        // A failed read of the other rows names no other driver.
+        let others: Vec<Claim> = self
+            .registry
+            .rows()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|row| {
+                row.worker_id != stored.worker_id && row.status != WorkerStatus::Stopped.as_str()
+            })
+            .map(|row| claim_of(state, row))
+            .collect();
+        let own: Vec<String> = driven(state)
+            .into_iter()
+            .map(|file| file.file.file)
+            .collect();
+        let drivers = Drivers {
+            own_id: &self.self_id,
+            own: &own,
+            others: &others,
+            leases: leases.as_deref(),
+            now: jiff::Timestamp::now().as_millisecond(),
+        };
+        let fleet = state.fleet.get().map(super::HarvestFleet::database_fleet);
+        let slot_of = |name: &str| {
+            fleet
+                .and_then(|fleet| fleet.key_for_name(name).ok())
+                .map(|key| key.routing_slot())
+        };
+        still_driven(&worker, &drivers, slot_of)
             .iter()
             .filter_map(|file| self.path_of(state, file))
             .collect()
     }
+}
+
+/// The files that one row names, with its worker and its heartbeat.
+struct Claim {
+    worker_id: String,
+    /// The slot owner of the process of the row.
+    owner: String,
+    /// The heartbeat time in epoch milliseconds.
+    last_heartbeat_at: i64,
+    files: Vec<DrivenFile>,
+}
+
+/// The claim of `stored`. A row of an older build names no file, so its
+/// shards name them, with no epoch.
+fn claim_of(state: &ApiState, stored: &Stored) -> Claim {
+    let mut files = driven_files_of(&stored.driven_files);
+    if files.is_empty() {
+        let control = control_shard(state);
+        files = shards_of(&stored.shard_assignments)
+            .into_iter()
+            .filter_map(|shard| {
+                if shard == control {
+                    return Some(CONTROL_FILE.to_owned());
+                }
+                let (_, slots) = state.fleet.get()?.slot_placement()?;
+                super::slots::key_of(slots, ShardId::new(shard)).map(|key| key.name())
+            })
+            .map(|file| DrivenFile { file, epoch: None })
+            .collect();
+    }
+    Claim {
+        worker_id: stored.worker_id.clone(),
+        owner: stored.owner.clone(),
+        last_heartbeat_at: stored.last_heartbeat_at,
+        files,
+    }
+}
+
+/// What a read knows of the drivers of the files now.
+struct Drivers<'a> {
+    /// The worker id of the process of the read.
+    own_id: &'a str,
+    /// The files that the process of the read drives now.
+    own: &'a [String],
+    /// The claim of each other row that is not `Stopped`.
+    others: &'a [Claim],
+    /// The rows of the slot owner store. `None` when the read has none.
+    leases: Option<&'a [OwnershipRow]>,
+    /// The time of the read, in epoch milliseconds.
+    now: i64,
+}
+
+/// The files of `worker` that it still drives. `slot_of` gives the
+/// routing slot of a file name.
+fn still_driven(
+    worker: &Claim,
+    drivers: &Drivers<'_>,
+    slot_of: impl Fn(&str) -> Option<u16>,
+) -> Vec<DrivenFile> {
+    worker
+        .files
+        .iter()
+        .filter(|file| {
+            // The process of the read knows its own files. One file has one
+            // driver, so a file of the read is no file of another worker.
+            let own = drivers.own.contains(&file.file);
+            let is_self = worker.worker_id == drivers.own_id;
+            if own != is_self {
+                return false;
+            }
+            if let Some(epoch) = file.epoch {
+                // A file under a slot owner needs a live lease of the owner
+                // of the worker, at the epoch of the file.
+                let held = drivers
+                    .leases
+                    .zip(slot_of(&file.file))
+                    .is_some_and(|(leases, slot)| {
+                        leases.iter().any(|row| {
+                            row.range.contains(slot)
+                                && row.owner.as_str() == worker.owner
+                                && row.epoch.get() == epoch
+                                && row.lease_expires_ms > drivers.now
+                        })
+                    });
+                if !held {
+                    return false;
+                }
+            }
+            !drivers.others.iter().any(|other| {
+                other.worker_id != worker.worker_id
+                    && other.files.iter().any(|theirs| {
+                        theirs.file == file.file
+                            && match (theirs.epoch, file.epoch) {
+                                (Some(theirs), Some(ours)) if theirs != ours => theirs > ours,
+                                _ => other.last_heartbeat_at > worker.last_heartbeat_at,
+                            }
+                    })
+            })
+        })
+        .cloned()
+        .collect()
 }
 
 /// One row of the registry, with the slot owner of its process.
@@ -493,30 +642,45 @@ impl Heartbeat {
 }
 
 /// The files that the process of `state` drives now. A tenant file has no
-/// shard.
+/// shard. A front handle drives no file.
+///
+/// Under a slot owner each file keeps the epoch of its slot. A file of a
+/// slot that this host no longer holds is left out. Its fence refuses each
+/// commit, and the fleet closes it.
 fn driven(state: &ApiState) -> Vec<Driven> {
     let mut driven = Vec::new();
-    // A front process runs no heartbeat, so the control handle here
-    // is a driver.
-    if let Some(handle) = state.handle.get() {
+    if let Some(handle) = state.handle.get().filter(|handle| !handle.is_front()) {
         driven.push(Driven {
             shard: Some(control_shard(state)),
             file: DrivenFile {
                 file: CONTROL_FILE.to_owned(),
+                epoch: None,
             },
             path: handle.path().to_owned(),
         });
     }
-    if let Some(fleet) = state.fleet.get() {
+    if let Some(fleet) = state.fleet.get().filter(|fleet| !fleet.is_front()) {
+        let files = fleet.database_fleet();
+        let ownership = files.ownership();
         for key in fleet.open_tenants() {
-            let path = tenant_harvest_file(&fleet.database_fleet().path_of(&key));
+            let epoch = match ownership {
+                Some(ownership) => match ownership.epoch_for(key.routing_slot()) {
+                    Some(epoch) => Some(epoch.get()),
+                    None => continue,
+                },
+                None => None,
+            };
+            let path = tenant_harvest_file(&files.path_of(&key));
             let shard = match key {
                 FleetDbKey::Slot(slot) => Some(i32::from(slot)),
                 FleetDbKey::Tenant { .. } => None,
             };
             driven.push(Driven {
                 shard,
-                file: DrivenFile { file: key.name() },
+                file: DrivenFile {
+                    file: key.name(),
+                    epoch,
+                },
                 path,
             });
         }
@@ -659,7 +823,7 @@ async fn stored_row(workers: &Workers, worker_id: &str) -> Result<Option<Stored>
 }
 
 /// `GET /workers/{worker_id}`. The row names the `RUNNING` tasks of each
-/// file that the worker drives.
+/// file that the worker still drives. A stale or stopped worker names none.
 async fn detail(
     State(state): State<ApiState>,
     UrlPath(worker_id): UrlPath<String>,
@@ -669,7 +833,7 @@ async fn detail(
         return Err(AutumnError::not_found_msg(format!("worker '{worker_id}'")));
     };
     let mut row = workers.row_of(&stored, state.flags.worker_stale_threshold());
-    let files = workers.files_of(&state, &stored);
+    let files = workers.current_files(&state, &stored).await;
     let mut ids = tokio::task::spawn_blocking(move || {
         files
             .iter()
@@ -688,8 +852,8 @@ async fn detail(
 }
 
 /// `GET /workers/{worker_id}/pinned`. The driver of a file holds each live
-/// run of it, so the list names the `RUNNING` runs of each file that the
-/// worker drives. An unknown worker has an empty list, as on Postgres.
+/// run of it. So the list names the `RUNNING` runs of each file that the
+/// worker still drives. An unknown worker has an empty list, as on Postgres.
 ///
 /// A run stays with the driver until the heartbeat of the driver goes
 /// stale, or until the drain deadline. `sticky_until` is the earlier one.
@@ -708,7 +872,11 @@ async fn pinned(
     let sticky_until = stored
         .drain_deadline_at
         .map_or(lease_end, |deadline| lease_end.min(timestamp(deadline)));
-    let files = workers.files_of(&state, &stored);
+    // A run past its sticky time is pinned no more, as on Postgres.
+    if sticky_until <= jiff::Timestamp::now() {
+        return Ok(Json(Vec::new()));
+    }
+    let files = workers.current_files(&state, &stored).await;
     let mut rows = tokio::task::spawn_blocking(move || {
         files
             .iter()
@@ -940,5 +1108,165 @@ mod tests {
     fn a_bad_shard_column_names_no_shard() {
         assert_eq!(shards_of("[0, 65535]"), vec![0, 65535]);
         assert_eq!(shards_of("nope"), [] as [i32; 0]);
+    }
+
+    /// A file of a slot, under `epoch` when the process has a slot owner.
+    fn file(name: &str, epoch: Option<u64>) -> DrivenFile {
+        DrivenFile {
+            file: name.to_owned(),
+            epoch,
+        }
+    }
+
+    /// The claim of the worker `id` of the owner `owner`.
+    fn claim(id: &str, owner: &str, heartbeat: i64, files: Vec<DrivenFile>) -> Claim {
+        Claim {
+            worker_id: id.to_owned(),
+            owner: owner.to_owned(),
+            last_heartbeat_at: heartbeat,
+            files,
+        }
+    }
+
+    /// One row of the slot owner store over every slot.
+    fn lease(owner: &str, epoch: i64, expires: i64) -> OwnershipRow {
+        OwnershipRow {
+            range: autumn_web::db::fleet_ownership::SlotRange::new(0, 16383).unwrap(),
+            owner: autumn_web::db::fleet_ownership::OwnerId::new(owner).unwrap(),
+            epoch: autumn_web::lock::FencingToken::try_from(epoch).unwrap(),
+            lease_expires_ms: expires,
+        }
+    }
+
+    /// The names of the files of `worker` that it still drives.
+    fn kept(worker: &Claim, drivers: &Drivers<'_>) -> Vec<String> {
+        still_driven(worker, drivers, |_| Some(7))
+            .into_iter()
+            .map(|file| file.file)
+            .collect()
+    }
+
+    /// Each file that no sign refutes stays with the worker.
+    #[test]
+    fn a_file_with_no_other_driver_stays_with_its_worker() {
+        let worker = claim(
+            "a",
+            "h",
+            10,
+            vec![file("control", None), file("tenant:acme", None)],
+        );
+        let drivers = Drivers {
+            own_id: "reader",
+            own: &[],
+            others: &[],
+            leases: None,
+            now: 20,
+        };
+        assert_eq!(kept(&worker, &drivers), vec!["control", "tenant:acme"]);
+    }
+
+    /// The process of the read drives the file, so another worker that
+    /// names it lost it. The worker of the read keeps only the files that
+    /// it drives now.
+    #[test]
+    fn the_reader_knows_its_own_files() {
+        let own = ["slot:04096".to_owned()];
+        let drivers = Drivers {
+            own_id: "reader",
+            own: &own,
+            others: &[],
+            leases: None,
+            now: 20,
+        };
+        let crashed = claim("crashed", "h", 30, vec![file("slot:04096", None)]);
+        assert!(kept(&crashed, &drivers).is_empty());
+        let reader = claim(
+            "reader",
+            "h",
+            10,
+            vec![file("slot:04096", None), file("slot:08192", None)],
+        );
+        assert_eq!(kept(&reader, &drivers), vec!["slot:04096"]);
+    }
+
+    /// Another row names the file with a newer heartbeat, so it took the
+    /// file after the last beat of the worker. An older row loses nothing.
+    #[test]
+    fn a_newer_claim_takes_the_file() {
+        let others = [
+            claim("newer", "h", 30, vec![file("slot:04096", None)]),
+            claim("older", "h", 5, vec![file("slot:08192", None)]),
+        ];
+        let drivers = Drivers {
+            own_id: "reader",
+            own: &[],
+            others: &others,
+            leases: None,
+            now: 40,
+        };
+        let worker = claim(
+            "a",
+            "h",
+            10,
+            vec![file("slot:04096", None), file("slot:08192", None)],
+        );
+        assert_eq!(kept(&worker, &drivers), vec!["slot:08192"]);
+    }
+
+    /// Under a slot owner the epoch decides, not the heartbeat. A newer
+    /// epoch of another row takes the file, even with an older heartbeat.
+    #[test]
+    fn a_newer_epoch_takes_the_file() {
+        let others = [claim("b", "host-b", 5, vec![file("slot:04096", Some(9))])];
+        let leases = [lease("host-a", 3, 100)];
+        let drivers = Drivers {
+            own_id: "reader",
+            own: &[],
+            others: &others,
+            leases: Some(&leases),
+            now: 40,
+        };
+        let worker = claim("a", "host-a", 30, vec![file("slot:04096", Some(3))]);
+        assert!(kept(&worker, &drivers).is_empty());
+    }
+
+    /// A file under a slot owner stays only on a live lease in the store.
+    /// The lease names the owner of the worker and the epoch of the file.
+    #[test]
+    fn a_file_under_a_slot_owner_needs_its_live_lease() {
+        let worker = claim("a", "host-a", 10, vec![file("slot:04096", Some(3))]);
+        let check = |leases: Option<&[OwnershipRow]>| {
+            let drivers = Drivers {
+                own_id: "reader",
+                own: &[],
+                others: &[],
+                leases,
+                now: 40,
+            };
+            kept(&worker, &drivers)
+        };
+        assert_eq!(check(Some(&[lease("host-a", 3, 100)])), vec!["slot:04096"]);
+        // Another owner claimed the slot.
+        assert!(check(Some(&[lease("host-b", 4, 100)])).is_empty());
+        // The same owner claimed it again under a new epoch.
+        assert!(check(Some(&[lease("host-a", 4, 100)])).is_empty());
+        // The lease lapsed.
+        assert!(check(Some(&[lease("host-a", 3, 40)])).is_empty());
+        // The store cannot be read.
+        assert!(check(None).is_empty());
+    }
+
+    /// `driven_files` keeps the epoch only when the file has one, and a row
+    /// with no epoch parses.
+    #[test]
+    fn a_driven_file_round_trips_its_epoch() {
+        let files = vec![file("control", None), file("slot:04096", Some(3))];
+        let text = json!(files).to_string();
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap(),
+            json!([{ "file": "control" }, { "file": "slot:04096", "epoch": 3 }])
+        );
+        assert_eq!(driven_files_of(&text), files);
+        assert!(driven_files_of("nope").is_empty());
     }
 }

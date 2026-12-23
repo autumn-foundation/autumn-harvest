@@ -1431,11 +1431,9 @@ impl WorkersBoot {
         let interval = config.worker_heartbeat_interval;
         api_state.set_worker_stale_threshold(interval.saturating_mul(2));
         api_state.set_worker_shutdown_timeout(config.shutdown_timeout);
-        let slot_mode = handles
-            .fleet
-            .get()
-            .is_some_and(|fleet| fleet.slot_placement().is_some());
-        let owners = if slot_mode {
+        // The worker routes check the lease of each slot and tenant file,
+        // so each fleet app reads the slot owner store.
+        let owners = if handles.fleet.get().is_some() {
             autumn_web::fleet::ownership_store(state)
         } else {
             None
@@ -1445,6 +1443,7 @@ impl WorkersBoot {
             self.control_path.clone(),
             &self.registry.activities,
             owners,
+            self.registry.worker_id.clone(),
         )
         .await
         .map_err(|error| {
