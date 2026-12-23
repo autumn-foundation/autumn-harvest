@@ -142,6 +142,7 @@ const SEND_FUNCTIONS: &[SendFunction] = &[
     send("send_signal_as_of", Form::Any, 0),
     send("send_signal_by_workflow_id", Form::Any, 0),
     send("signal_with_start", Form::Method, 0),
+    send("signal_with_start_sourced", Form::Method, 0),
     // The plugin SQLite handle and its shared reply.
     send("signal", Form::Method, 4),
     send("signal_routed", Form::Any, 0),
@@ -405,7 +406,7 @@ const SITES: &[Site] = &[
     site(
         "sqlite/driver.rs",
         "signal_with_start",
-        "signal_with_start",
+        "signal_with_start_sourced",
         EmbedderApi,
         "the driver runs a command that a handle method sent",
     ),
