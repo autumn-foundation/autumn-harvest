@@ -542,9 +542,11 @@
 //!   records a reference, as on Postgres. With no store, the core context
 //!   fails the fan-out with the Postgres configuration error.
 //!
-//! The payload store holds writer results only. This backend does not move
-//! an over-threshold payload out of line, so the input caps still apply.
-//! Retention releases the blobs of the runs it purges, and
+//! With a payload store, each append moves each payload field over the
+//! offload threshold to the store, as on Postgres. History keeps a small
+//! reference, each replay load reads the field back, and a cap counts the
+//! reference. A store call runs inside the write, so the file stays locked
+//! until the upload ends. Retention releases the blobs of the runs it purges, and
 //! [`SqliteRuntime::sweep_orphaned_blobs`] deletes a blob that no run
 //! references. A store that several files share needs a
 //! [`PayloadRefScope`] on each runtime. Each delete then checks every file
@@ -1164,7 +1166,7 @@ pub use crate::operator::{
 };
 pub use crate::outbox::{
     AwaitAnswer, CancelAnswer, ExternalRequest, ExternalRequestKind, InboxOp, InboxOutcome,
-    SignalAnswer, grace_expired, tombstone_fields,
+    SignalAnswer, grace_expired, tombstone_fields, tombstone_listed, tombstone_pointer,
 };
 pub use crate::overlay_log::SqliteConnector;
 #[doc(hidden)]

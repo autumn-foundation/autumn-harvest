@@ -463,6 +463,45 @@ impl InboxOp {
     }
 }
 
+/// Replace the field at the JSON pointer `pointer` in `value` with the
+/// erasure tombstone. Returns 1 when the field changed, else 0.
+///
+/// The pointer names one object field, as RFC 6901 writes it. A pointer
+/// to a missing field, to an array item or to the root changes nothing.
+pub fn tombstone_pointer(value: &mut Value, pointer: &str) -> usize {
+    let Some((parent, key)) = pointer.rsplit_once('/') else {
+        return 0;
+    };
+    let key = key.replace("~1", "/").replace("~0", "~");
+    value
+        .pointer_mut(parent)
+        .map_or(0, |parent| tombstone_fields(parent, &[key.as_str()]))
+}
+
+/// Tombstone each field that the array `pointers` of `value` names, as
+/// [`tombstone_pointer`] does. Returns how many fields changed.
+///
+/// A generic front write lists its own payload fields in that array. So an
+/// erasure finds them with no table of write kinds, also in the row of a
+/// newer build.
+pub fn tombstone_listed(value: &mut Value, pointers: &str) -> usize {
+    let listed: Vec<String> = value
+        .get(pointers)
+        .and_then(Value::as_array)
+        .map(|listed| {
+            listed
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    listed
+        .iter()
+        .map(|pointer| tombstone_pointer(value, pointer))
+        .sum()
+}
+
 /// Replace each field of `keys` in the object `value` with the erasure
 /// tombstone. Returns how many fields changed.
 ///
@@ -531,8 +570,10 @@ impl InboxOutcome {
     ///
     /// A front answer holds one payload: the output of an update, at
     /// `update.result.Ok`, or the answer of a query, at `result`. The
-    /// plugin owns those shapes, and a test there pins each path. The
-    /// error text of an update stays, as a failure text does.
+    /// answer of a generic front write lists its payload fields in its own
+    /// `erase` array of JSON pointers. The plugin owns those shapes, and a
+    /// test there pins each path. The error text of an update stays, as a
+    /// failure text does.
     pub fn erase_json(outcome: &mut Value) -> usize {
         match outcome.get("answer").and_then(Value::as_str) {
             Some("await") => outcome
@@ -544,6 +585,9 @@ impl InboxOutcome {
                 };
                 if value.get("answer").and_then(Value::as_str) == Some("query") {
                     return tombstone_fields(value, &["result"]);
+                }
+                if value.get("answer").and_then(Value::as_str) == Some("wrote") {
+                    return tombstone_listed(value, "erase");
                 }
                 value
                     .pointer_mut("/update/result")

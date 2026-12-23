@@ -29,22 +29,66 @@
 //!   waits one more [`DEADLINE`] for the answer of the driver.
 //! - A fresh reader for each call reads the file at that path now. So a
 //!   read after a restore sees the restored file, never the old inode.
+//!
+//! # Forwarded writes
+//!
+//! The first writes of a front each have an op and an answer of their own.
+//! These are a start, a signal, a cancel, an update and the dead-letter
+//! calls. Every later write takes one generic op, [`FrontOp::Write`], with one generic
+//! answer, [`FrontAnswer::Wrote`]. The op holds a [`FrontWrite`], a typed
+//! enum with one variant for each write. Each variant implements
+//! [`Forward`]:
+//!
+//! - [`Forward::apply`] is the one copy of the write. A driver handle calls
+//!   it in [`HarvestSqlite::forward`]. The driver of the file calls it for
+//!   the op of a front. So the validation, the errors and the effect are
+//!   those of the driver. The route writes its audit row from that answer
+//!   in each process, so the rows match too.
+//! - The op lists the JSON pointers of its payload fields in `erase`. The
+//!   answer lists those of its output. An erasure tombstones each listed
+//!   field, so it needs no table of write kinds, also for the row of a
+//!   newer build.
+//! - The op passes the claim and the withdraw of every front row. The
+//!   driver records its answer in the applied set, so a lost DONE write
+//!   never applies it twice.
+//! - A write with [`Forward::READ`] only reads, such as a read of the
+//!   circuit breakers in the memory of the driver. The driver answers it
+//!   as a query, off the serial drain, and records no applied row.
+//! - A driver of an older build does not know a new write kind. Its drain
+//!   answers at once with a `503` that names the op and the kind, such as
+//!   `write:put_completion_trigger`. So the front never waits for its
+//!   deadline.
+//! - A new write adds one variant and one [`Forward`] impl. It adds no op,
+//!   no answer and no branch in [`apply`]. The row holds the fields of the
+//!   write, the kind, the pointers and the tag, so it stays small.
+//!
+//! One variant of [`FrontOp`] for each write would repeat the dispatch, the
+//! erasure, the absent answer and the run of the answer for each write.
+//! Those copies drift apart.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use autumn_harvest::completion_callback::DeliveryRedriveOutcome;
+use autumn_harvest::completion_trigger::{CompletionTrigger, CompletionTriggerView};
 use autumn_harvest::dlq_model::{BulkDlqFilter, BulkDlqResult, RedriveFilter, RedriveResult};
 use autumn_harvest::info::SchemaViolation;
 use autumn_harvest::quota::QuotaResource;
 use autumn_harvest::{ExecutionId, WorkflowIdReusePolicy};
 use autumn_harvest_sqlite::{
-    Admission, AdmittedUpdate, DeadLetterSelection, InboxOutcome, SignalDelivery, SqliteError,
-    StartOptions, StartOutcome, tombstone_fields,
+    Admission, AdmittedUpdate, DeadLetterSelection, InboxOutcome, SignalDelivery,
+    SignalWithStartOutcome, SqliteError, StartOptions, StartOutcome, UpdateWithStartOutcome,
+    tombstone_fields, tombstone_listed,
 };
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::driver::{Admitted, RoutedSignal, RoutedUpdate, Started, StopAck};
+use super::driver::{
+    Admitted, Command, RoutedSignal, RoutedUpdate, SignalWithStartParams, Started, StopAck,
+    UpdateWithStartParams,
+};
+use super::forwarded;
 use super::handle::{ByKeySignal, HarvestSqlite, HarvestSqliteError};
 use super::inbox::Inbox;
 
@@ -208,6 +252,348 @@ impl From<WireSelection> for DeadLetterSelection {
     }
 }
 
+/// A write that a front sends to the driver of its file.
+///
+/// The module doc explains the design. Each impl is the one copy of its
+/// write: the driver handle runs it, and the driver of the file runs it for
+/// a front.
+pub trait Forward: Serialize + DeserializeOwned + Into<FrontWrite> + Send + 'static {
+    /// The answer of the driver.
+    type Output: Serialize + DeserializeOwned + Send + 'static;
+
+    /// Whether the write can create the file of its run, as a start can.
+    const CREATES_FILE: bool = false;
+
+    /// Whether the write only reads. A read changes no file, so the driver
+    /// records no applied row for it, as for a query.
+    const READ: bool = false;
+
+    /// The JSON pointers of the payload fields of the op, from its root.
+    const PAYLOAD: &'static [&'static str] = &[];
+
+    /// The JSON pointers of the payload fields of the answer, from its
+    /// root.
+    const OUTPUT_PAYLOAD: &'static [&'static str] = &[];
+
+    /// The run that the write names before its answer, if any.
+    fn exec(&self) -> Option<ExecutionId> {
+        None
+    }
+
+    /// The run that `output` names, if any. An erasure of that run finds
+    /// the inbox row.
+    fn output_exec(_output: &Self::Output) -> Option<ExecutionId> {
+        None
+    }
+
+    /// The answer of the write in a file that does not exist.
+    ///
+    /// # Errors
+    ///
+    /// The default refuses: the run of the write is unknown, or the file
+    /// is missing.
+    fn absent(&self) -> Result<Self::Output, HarvestSqliteError> {
+        Err(self.exec().map_or_else(
+            || HarvestSqliteError::Remote {
+                status: 503,
+                message: "the file of the write is missing".to_owned(),
+            },
+            |exec| HarvestSqliteError::Sqlite(SqliteError::ExecutionNotFound(exec)),
+        ))
+    }
+
+    /// Run the write on the driver handle `file`.
+    fn apply(
+        self,
+        file: &HarvestSqlite,
+    ) -> impl Future<Output = Result<Self::Output, HarvestSqliteError>> + Send;
+}
+
+/// The generic answer of the write `W`: its output, or its refusal.
+/// `exec` is the run that the write names before its answer.
+fn wrote<W: Forward>(
+    exec: Option<ExecutionId>,
+    result: Result<W::Output, HarvestSqliteError>,
+) -> FrontAnswer {
+    let output = match result {
+        Ok(output) => output,
+        Err(error) => return FrontAnswer::Refused(WireError::of(error)),
+    };
+    match serde_json::to_value(&output) {
+        Ok(value) => FrontAnswer::Wrote {
+            exec: W::output_exec(&output).or(exec),
+            output: value,
+            erase: pointers(W::OUTPUT_PAYLOAD),
+        },
+        Err(error) => FrontAnswer::Refused(WireError::Status {
+            status: 500,
+            message: format!("the answer of a front write has no JSON form: {error}"),
+            refusal: None,
+        }),
+    }
+}
+
+/// The owned form of the JSON pointers `listed`.
+fn pointers(listed: &[&str]) -> Vec<String> {
+    listed.iter().map(|pointer| (*pointer).to_owned()).collect()
+}
+
+/// Declare [`FrontWrite`], with one variant for each [`Forward`] type, and
+/// its dispatch.
+macro_rules! front_writes {
+    ($($(#[$doc:meta])* $variant:ident($write:ty)),+ $(,)?) => {
+        /// The writes that a front sends with [`FrontOp::Write`].
+        ///
+        /// The tag is `kind`. A kind that the driver does not know gets a
+        /// `503` that names it.
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        pub enum FrontWrite {
+            $($(#[$doc])* $variant($write)),+
+        }
+
+        $(impl From<$write> for FrontWrite {
+            fn from(write: $write) -> Self {
+                Self::$variant(write)
+            }
+        })+
+
+        impl FrontWrite {
+            /// The run that the write names before its answer.
+            fn exec(&self) -> Option<ExecutionId> {
+                match self {
+                    $(Self::$variant(write) => write.exec()),+
+                }
+            }
+
+            /// Whether the write can create the file of its run.
+            const fn creates_file(&self) -> bool {
+                match self {
+                    $(Self::$variant(_) => <$write as Forward>::CREATES_FILE),+
+                }
+            }
+
+            /// Whether the write only reads.
+            const fn is_read(&self) -> bool {
+                match self {
+                    $(Self::$variant(_) => <$write as Forward>::READ),+
+                }
+            }
+
+            /// The answer of the write in a file that does not exist.
+            fn absent(&self) -> FrontAnswer {
+                match self {
+                    $(Self::$variant(write) => wrote::<$write>(write.exec(), write.absent())),+
+                }
+            }
+
+            /// Run the write on the driver handle `file`.
+            async fn apply(self, file: &HarvestSqlite) -> FrontAnswer {
+                match self {
+                    $(Self::$variant(write) => {
+                        let exec = write.exec();
+                        wrote::<$write>(exec, write.apply(file).await)
+                    }),+
+                }
+            }
+        }
+    };
+}
+
+front_writes! {
+    /// `POST /workflows/{workflow_name}/signal-with-start`, the webhook
+    /// and connector triggers, the compensation route and the agent API.
+    SignalWithStart(SignalWithStartParams),
+    /// `POST /workflows/{workflow_name}/update-with-start`.
+    UpdateWithStart(UpdateWithStartParams),
+    /// `POST /workflows/{id}/completion-deliveries/{delivery_id}/redrive`.
+    RedriveCompletionDelivery(RedriveCompletionDelivery),
+    /// `POST /admin/completion-triggers`.
+    PutCompletionTrigger(PutCompletionTrigger),
+    /// `POST /workflows/{id}/pause` and its by-id form.
+    PauseWorkflow(forwarded::PauseWorkflow),
+    /// `POST /workflows/{id}/resume` and its by-id form.
+    ResumeWorkflow(forwarded::ResumeWorkflow),
+    /// `POST /workflows/{id}/legal-hold`.
+    SetLegalHold(forwarded::SetLegalHold),
+    /// `POST /workflows/{id}/legal-hold/release`.
+    ReleaseLegalHold(forwarded::ReleaseLegalHold),
+    /// `POST /admin/queues/{queue_name}/pause`, for each file.
+    PauseQueue(forwarded::PauseQueue),
+    /// `POST /admin/queues/{queue_name}/resume`, for each file.
+    ResumeQueue(forwarded::ResumeQueue),
+    /// `POST /activities/{activity_name}/pause`, for each file.
+    PauseActivity(forwarded::PauseActivity),
+    /// `POST /activities/{activity_name}/resume`, for each file.
+    ResumeActivity(forwarded::ResumeActivity),
+    /// `POST /admin/queues/{queue_name}/fairness/{fairness_key}`.
+    SetFairnessWeight(forwarded::SetFairnessWeight),
+    /// `DELETE /admin/queues/{queue_name}/fairness/{fairness_key}`.
+    ClearFairnessWeight(forwarded::ClearFairnessWeight),
+    /// `POST /workflows/{id}/activities/{activity_exec_id}/retry-now`.
+    RetryActivityNow(forwarded::RetryActivityNow),
+    /// `POST /workflows/{id}/activities/{activity_exec_id}/fail-now`.
+    FailActivityNow(forwarded::FailActivityNow),
+    /// `POST /activities/external/{token}/complete` and `/fail`.
+    SettleExternal(forwarded::SettleExternal),
+    /// `POST /activities/external/{token}/heartbeat`.
+    BeatExternal(forwarded::BeatExternal),
+    /// `POST /admin/start-throttle/{workflow_name}/override`.
+    SetThrottleOverride(forwarded::SetThrottleOverride),
+    /// `DELETE /admin/start-throttle/{workflow_name}/override`.
+    ClearThrottleOverride(forwarded::ClearThrottleOverride),
+    /// `POST /admin/rate-limits/{key}`.
+    SetRateLimit(forwarded::SetRateLimit),
+    /// `POST /admin/rate-limits/{activity_name}/override`.
+    SetRateLimitOverride(forwarded::SetRateLimitOverride),
+    /// `DELETE /admin/rate-limits/{activity_name}/override`.
+    ClearRateLimitOverride(forwarded::ClearRateLimitOverride),
+    /// `GET /admin/circuits` and `GET /admin/circuits/{activity_name}`.
+    ReadCircuits(forwarded::ReadCircuits),
+    /// `POST /admin/circuits/{activity_name}/force-open` and `/force-close`.
+    ForceCircuit(forwarded::ForceCircuit),
+    /// `POST /admin/gates`.
+    CreateGate(forwarded::CreateGate),
+    /// `DELETE /admin/gates/{id}`.
+    LiftGate(forwarded::LiftGate),
+    /// `POST /calendars`.
+    CreateCalendar(forwarded::CreateCalendar),
+    /// `PUT /calendars/{name}`.
+    ReplaceCalendar(forwarded::ReplaceCalendar),
+    /// `DELETE /calendars/{name}`.
+    DeleteCalendar(forwarded::DeleteCalendar),
+    /// One batch of a run-defaults job on one file.
+    TypeDefaultsBatch(super::type_defaults::TypeDefaultsBatch),
+}
+
+impl Forward for SignalWithStartParams {
+    type Output = Started<SignalWithStartOutcome>;
+    const CREATES_FILE: bool = true;
+    const PAYLOAD: &'static [&'static str] = &["/write/input", "/write/signal_payload"];
+
+    fn output_exec(output: &Self::Output) -> Option<ExecutionId> {
+        Some(output.outcome.exec_id)
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        HarvestSqlite::lift(
+            file.call(|reply| Command::SignalWithStart {
+                request: self,
+                reply,
+            })
+            .await?,
+        )
+    }
+}
+
+impl Forward for UpdateWithStartParams {
+    type Output = UpdateWithStartOutcome;
+    const CREATES_FILE: bool = true;
+    const PAYLOAD: &'static [&'static str] = &["/write/input", "/write/update_input"];
+    const OUTPUT_PAYLOAD: &'static [&'static str] = &["/output/result/Ok"];
+
+    fn output_exec(output: &Self::Output) -> Option<ExecutionId> {
+        Some(output.exec_id)
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        HarvestSqlite::lift(
+            file.call(|reply| Command::UpdateWithStart {
+                request: self,
+                reply,
+            })
+            .await?,
+        )
+    }
+}
+
+/// The redrive of the failed completion delivery `delivery` of the run
+/// `exec`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RedriveCompletionDelivery {
+    pub exec: ExecutionId,
+    pub delivery: uuid::Uuid,
+}
+
+/// The outcome of a [`RedriveCompletionDelivery`] on the wire.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum WireRedrive {
+    Redriven,
+    NotFound,
+    NotFailed { current_state: String },
+}
+
+impl From<DeliveryRedriveOutcome> for WireRedrive {
+    fn from(outcome: DeliveryRedriveOutcome) -> Self {
+        match outcome {
+            DeliveryRedriveOutcome::Redriven => Self::Redriven,
+            DeliveryRedriveOutcome::NotFound => Self::NotFound,
+            DeliveryRedriveOutcome::NotFailed { current_state } => {
+                Self::NotFailed { current_state }
+            }
+        }
+    }
+}
+
+impl From<WireRedrive> for DeliveryRedriveOutcome {
+    fn from(wire: WireRedrive) -> Self {
+        match wire {
+            WireRedrive::Redriven => Self::Redriven,
+            WireRedrive::NotFound => Self::NotFound,
+            WireRedrive::NotFailed { current_state } => Self::NotFailed { current_state },
+        }
+    }
+}
+
+impl Forward for RedriveCompletionDelivery {
+    type Output = WireRedrive;
+
+    fn exec(&self) -> Option<ExecutionId> {
+        Some(self.exec)
+    }
+
+    /// A file that does not exist holds no delivery.
+    fn absent(&self) -> Result<Self::Output, HarvestSqliteError> {
+        Ok(WireRedrive::NotFound)
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { exec, delivery } = self;
+        file.run(move |runtime| runtime.redrive_completion_delivery(exec, delivery))
+            .await?
+            .map(WireRedrive::from)
+            .map_err(HarvestSqliteError::from)
+    }
+}
+
+/// The upsert of a runtime completion trigger.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PutCompletionTrigger {
+    pub trigger: CompletionTrigger,
+}
+
+impl Forward for PutCompletionTrigger {
+    type Output = CompletionTriggerView;
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { trigger } = self;
+        file.run(move |runtime| runtime.put_completion_trigger(&trigger))
+            .await?
+            .map_err(HarvestSqliteError::Sqlite)
+    }
+}
+
+/// The name of the front op `op` in its JSON form, as a refusal names it.
+/// A generic write adds its kind, such as `write:put_completion_trigger`.
+pub fn op_name(op: &Value) -> Option<String> {
+    let front = op.get("front")?.as_str()?;
+    match op.pointer("/write/kind").and_then(Value::as_str) {
+        Some(kind) if front == "write" => Some(format!("{front}:{kind}")),
+        _ => Some(front.to_owned()),
+    }
+}
+
 /// One write of a front, as an inbox row holds it.
 ///
 /// The tag is `front`, not `op`. So a row of a front never parses as a
@@ -270,18 +656,37 @@ pub enum FrontOp {
     QueryNames {
         exec: ExecutionId,
     },
+    /// A generic write. `erase` lists the JSON pointers of its payload
+    /// fields, from the root of the op.
+    Write {
+        write: FrontWrite,
+        #[serde(default)]
+        erase: Vec<String>,
+    },
 }
 
 impl FrontOp {
+    /// The generic op of the write `write`.
+    pub fn write<W: Forward>(write: W) -> Self {
+        Self::Write {
+            write: write.into(),
+            erase: pointers(W::PAYLOAD),
+        }
+    }
+
     /// Whether the op can create the file of its run. A start can. Every
     /// other op names a run, which a missing file does not hold.
     pub const fn creates_file(&self) -> bool {
-        matches!(self, Self::Start { .. })
+        match self {
+            Self::Start { .. } => true,
+            Self::Write { write, .. } => write.creates_file(),
+            _ => false,
+        }
     }
 
     /// The run that the op names. A start names none before its answer. A
     /// dead-letter op names rows, not one run.
-    pub const fn exec(&self) -> Option<ExecutionId> {
+    pub fn exec(&self) -> Option<ExecutionId> {
         match self {
             Self::Signal { exec, .. }
             | Self::Cancel { exec, .. }
@@ -289,6 +694,7 @@ impl FrontOp {
             | Self::Update { exec, .. }
             | Self::Query { exec, .. }
             | Self::QueryNames { exec } => Some(*exec),
+            Self::Write { write, .. } => write.exec(),
             Self::Start { .. }
             | Self::SignalByKey { .. }
             | Self::ReplayDeadLetter { .. }
@@ -301,7 +707,11 @@ impl FrontOp {
     /// records no applied row for it, and the front removes its row once
     /// it reads the answer. A second apply of a read only reads again.
     pub const fn is_read(&self) -> bool {
-        matches!(self, Self::Query { .. } | Self::QueryNames { .. })
+        match self {
+            Self::Query { .. } | Self::QueryNames { .. } => true,
+            Self::Write { write, .. } => write.is_read(),
+            _ => false,
+        }
     }
 
     /// Tombstone each payload field that the JSON form `op` of a front op
@@ -312,7 +722,7 @@ impl FrontOp {
     /// context headers. A signal holds its payload, and an update its
     /// input. The tag, the run, the names and the reasons stay, so the op
     /// still parses. A signal by key holds its payload, and a query its
-    /// args.
+    /// args. A generic write lists its payload fields in `erase`.
     pub fn erase_json(op: &mut Value) -> usize {
         match op.get("front").and_then(Value::as_str) {
             Some("start") => {
@@ -337,6 +747,7 @@ impl FrontOp {
             Some("signal" | "signal_by_key") => tombstone_fields(op, &["payload"]),
             Some("update") => tombstone_fields(op, &["input"]),
             Some("query") => tombstone_fields(op, &["args"]),
+            Some("write") => tombstone_listed(op, "erase"),
             _ => 0,
         }
     }
@@ -383,6 +794,7 @@ impl FrontOp {
                     failures: Vec::new(),
                 },
             },
+            Self::Write { write, .. } => write.absent(),
             Self::RedriveDeadLetters { filter, .. } => FrontAnswer::DeadLetterRedrive {
                 result: RedriveResult {
                     matched: 0,
@@ -464,6 +876,14 @@ pub enum FrontAnswer {
         exec: ExecutionId,
         names: Vec<String>,
     },
+    /// The answer of a generic write: its output in JSON. `exec` names the
+    /// run of the write. `erase` lists the JSON pointers of the payload
+    /// fields of the answer, from its root.
+    Wrote {
+        exec: Option<ExecutionId>,
+        output: Value,
+        erase: Vec<String>,
+    },
     Refused(WireError),
 }
 
@@ -506,7 +926,7 @@ impl FrontAnswer {
                 delivery: Ok(delivery),
                 ..
             } => Some(delivery.exec_id),
-            Self::SignalByKey { resolved, .. } => *resolved,
+            Self::SignalByKey { resolved, .. } | Self::Wrote { exec: resolved, .. } => *resolved,
             Self::Admitted { .. }
             | Self::DeadLetterReplayed { .. }
             | Self::DeadLetterBulk { .. }
@@ -639,6 +1059,21 @@ enum Refusal {
     DeadLetterRefused {
         text: String,
     },
+    StaticCompletionTrigger {
+        id: uuid::Uuid,
+    },
+    ExternalTaskNotFound {
+        token: autumn_harvest::types::ExternalActivityToken,
+    },
+    InvalidGate {
+        text: String,
+    },
+    GateLimitReached {
+        limit: usize,
+    },
+    FairnessCapReached {
+        text: String,
+    },
 }
 
 /// The features that can defer a start. The error holds a static name.
@@ -713,6 +1148,15 @@ impl Refusal {
             },
             SqliteError::DeadLetterNotFound(id) => Self::DeadLetterNotFound { id: *id },
             SqliteError::DeadLetterRefused(text) => Self::DeadLetterRefused { text: text.clone() },
+            SqliteError::StaticCompletionTrigger(id) => Self::StaticCompletionTrigger { id: *id },
+            SqliteError::ExternalTaskNotFound(token) => {
+                Self::ExternalTaskNotFound { token: *token }
+            }
+            SqliteError::InvalidGate(text) => Self::InvalidGate { text: text.clone() },
+            SqliteError::GateLimitReached { limit } => Self::GateLimitReached { limit: *limit },
+            SqliteError::FairnessCapReached(text) => {
+                Self::FairnessCapReached { text: text.clone() }
+            }
             _ => return None,
         })
     }
@@ -777,6 +1221,11 @@ impl Refusal {
             },
             Self::DeadLetterNotFound { id } => SqliteError::DeadLetterNotFound(id),
             Self::DeadLetterRefused { text } => SqliteError::DeadLetterRefused(text),
+            Self::StaticCompletionTrigger { id } => SqliteError::StaticCompletionTrigger(id),
+            Self::ExternalTaskNotFound { token } => SqliteError::ExternalTaskNotFound(token),
+            Self::InvalidGate { text } => SqliteError::InvalidGate(text),
+            Self::GateLimitReached { limit } => SqliteError::GateLimitReached { limit },
+            Self::FairnessCapReached { text } => SqliteError::FairnessCapReached(text),
         };
         Some(HarvestSqliteError::Sqlite(error))
     }
@@ -809,7 +1258,7 @@ impl WireError {
             HarvestSqliteError::Sqlite(SqliteError::AdmissionBlocked { gate_id, reason }) => {
                 Self::AdmissionBlocked { gate_id, reason }
             }
-            HarvestSqliteError::DrivenElsewhere { key } => Self::DrivenElsewhere { key },
+            HarvestSqliteError::DrivenElsewhere { key, .. } => Self::DrivenElsewhere { key },
             other => {
                 let message = other.to_string();
                 let refusal = Refusal::of(&other).and_then(|refusal| {
@@ -853,7 +1302,11 @@ impl WireError {
             Self::AdmissionBlocked { gate_id, reason } => {
                 HarvestSqliteError::Sqlite(SqliteError::AdmissionBlocked { gate_id, reason })
             }
-            Self::DrivenElsewhere { key } => HarvestSqliteError::DrivenElsewhere { key },
+            // The driver of the file answered it, so the file moved to
+            // another driver. A retry reaches that driver.
+            Self::DrivenElsewhere { key } => {
+                HarvestSqliteError::DrivenElsewhere { key, retry: true }
+            }
             Self::Status {
                 status,
                 message,
@@ -1184,6 +1637,15 @@ impl Front {
         }
     }
 
+    /// Send the generic write `write` to the driver, and read its output.
+    pub async fn write<W: Forward>(&self, write: W) -> Result<W::Output, HarvestSqliteError> {
+        match self.call(FrontOp::write(write)).await? {
+            FrontAnswer::Wrote { output, .. } => serde_json::from_value(output)
+                .map_err(|error| inbox_error(format!("a front write answer: {error}"))),
+            other => Err(unexpected(&other)),
+        }
+    }
+
     pub async fn query_names(&self, exec: ExecutionId) -> Result<Vec<String>, HarvestSqliteError> {
         match self.call(FrontOp::QueryNames { exec }).await? {
             FrontAnswer::QueryNames { names, .. } => Ok(names),
@@ -1281,6 +1743,7 @@ pub async fn apply(file: &HarvestSqlite, op: FrontOp) -> FrontAnswer {
             .query_names(exec)
             .await
             .map(|names| FrontAnswer::QueryNames { exec, names }),
+        FrontOp::Write { write, .. } => Ok(write.apply(file).await),
     };
     answer.unwrap_or_else(|error| FrontAnswer::Refused(WireError::of(error)))
 }
@@ -1362,7 +1825,7 @@ mod tests {
     use serde_json::json;
     use tokio_util::sync::CancellationToken;
 
-    use super::super::driver::{Driver, Registry, Retention};
+    use super::super::driver::{Driver, Registry, Retention, SignalWithStartParams};
     use super::super::handle::Catalog;
     use super::super::inbox::ControlInbox;
     use super::*;
@@ -1566,12 +2029,26 @@ mod tests {
                 gate_id,
                 reason: "closed".to_owned(),
             }),
+            // A driver answers it when the file moved, so a retry can
+            // succeed on each side of the wire.
             HarvestSqliteError::DrivenElsewhere {
                 key: "slot:1".to_owned(),
+                retry: true,
             },
             sqlite(SqliteError::DeadLetterNotFound(gate_id)),
+            sqlite(SqliteError::StaticCompletionTrigger(gate_id)),
             sqlite(SqliteError::DeadLetterRefused(
                 "owning execution is COMPLETED".to_owned(),
+            )),
+            sqlite(SqliteError::ExternalTaskNotFound(
+                autumn_harvest::types::ExternalActivityToken::from_uuid(gate_id),
+            )),
+            sqlite(SqliteError::InvalidGate(
+                "reason must not be blank".to_owned(),
+            )),
+            sqlite(SqliteError::GateLimitReached { limit: 64 }),
+            sqlite(SqliteError::FairnessCapReached(
+                "queue has 64 keys".to_owned(),
             )),
         ];
         for feature in ["debounce", "throttle", "batch"] {
@@ -1854,5 +2331,311 @@ mod tests {
         assert_eq!(queue, sent.queue);
         assert_eq!(start_source, sent.start_source);
         assert_eq!(start_source_ref, sent.start_source_ref);
+    }
+
+    /// Stands in for the durable agent: it takes one entity op and ends.
+    #[workflow]
+    async fn agent(ctx: &WorkflowContext, _input: Value) -> Result<Value, String> {
+        ctx.wait_for_signal(autumn_harvest::entity::ENTITY_OP_SIGNAL)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// The registry of [`Served`]: the query workflow and the agent stand-in.
+    fn served_registry() -> Registry {
+        Registry {
+            workflows: vec![queried_info(), agent_info()],
+            ..Registry::empty()
+        }
+    }
+
+    /// A driver of a control file, its inbox drain, and a front handle of
+    /// the same file whose writes go through the inbox.
+    struct Served {
+        harvest: HarvestSqlite,
+        front: HarvestSqlite,
+        driver: Driver,
+        stop: CancellationToken,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Served {
+        async fn start(dir: &std::path::Path) -> Self {
+            let pool = autumn_web::db::create_pool(&autumn_web::config::DatabaseConfig {
+                url: Some(format!("sqlite://{}", dir.join("control.db").display())),
+                ..autumn_web::config::DatabaseConfig::default()
+            })
+            .expect("pool")
+            .expect("a url gives a pool");
+            let inbox = Arc::new(
+                Inbox::open(pool, Duration::from_secs(40))
+                    .await
+                    .expect("the inbox table"),
+            );
+            let registry = served_registry();
+            let path = dir.join("control.harvest.db");
+            let runtime = Driver::open(&path, &registry).expect("open");
+            let retention = Arc::new(Retention::new(&registry.retention));
+            let driver = Driver::start(
+                runtime,
+                Duration::from_millis(20),
+                Arc::clone(&retention),
+                None,
+            );
+            let catalog = Arc::new(Catalog::of(&registry));
+            let reader = autumn_harvest_sqlite::SqliteReader::open(&path).expect("a reader");
+            let harvest = HarvestSqlite::new(
+                driver.sender.clone(),
+                reader,
+                path.clone(),
+                Arc::clone(&catalog),
+                Arc::clone(&retention),
+                Arc::clone(&driver.hub),
+            );
+            let front = HarvestSqlite::front(
+                path,
+                catalog,
+                registry.codecs,
+                registry.payload_offloader,
+                retention,
+                Front::new(Arc::clone(&inbox), CONTROL_KEY.to_owned(), -1),
+            );
+            let stop = CancellationToken::new();
+            let task = ControlInbox::new(harvest.clone(), inbox)
+                .spawn(Duration::from_millis(20), stop.clone());
+            Self {
+                harvest,
+                front,
+                driver,
+                stop,
+                task,
+            }
+        }
+
+        /// The start source and its reference of the run `exec`.
+        fn start_source_of(&self, exec: ExecutionId) -> (Option<String>, Option<String>) {
+            rusqlite::Connection::open(self.harvest.path())
+                .unwrap()
+                .query_row(
+                    "SELECT start_source, start_source_ref FROM harvest_executions \
+                     WHERE exec_id = ?1",
+                    [exec.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap()
+        }
+
+        async fn stop(self) {
+            self.stop.cancel();
+            self.task.await.expect("the control loop");
+            self.driver.shutdown().await;
+        }
+    }
+
+    /// A webhook or a connector starts a run with signal-with-start on a
+    /// front. The driver starts the run, and the run keeps the start source
+    /// and the reference of the trigger, as on the driver process.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_front_signal_with_start_keeps_the_start_source_of_a_trigger() {
+        let dir = tempfile::tempdir().unwrap();
+        let served = Served::start(dir.path()).await;
+        let started = served
+            .front
+            .signal_with_start_state(SignalWithStartParams {
+                workflow_name: "queried".to_owned(),
+                workflow_id: "hooked".to_owned(),
+                input: json!(0),
+                reuse_policy: WorkflowIdReusePolicy::AllowDuplicate,
+                signal_name: "go".to_owned(),
+                signal_payload: json!({ "delivery": 7 }),
+                idempotency_key: None,
+                queue: None,
+                start_source: Some(autumn_harvest::StartSource::Webhook),
+                start_source_ref: Some("delivery-7".to_owned()),
+            })
+            .await
+            .expect("the front signal-with-start");
+        assert!(started.outcome.started_fresh, "{started:?}");
+        assert!(started.outcome.signal_delivered, "{started:?}");
+        assert_eq!(
+            served.start_source_of(started.outcome.exec_id),
+            (Some("webhook".to_owned()), Some("delivery-7".to_owned()))
+        );
+        served.stop().await;
+    }
+
+    /// `agent::send` on a front with no run of the agent starts the run
+    /// through the driver, and stages the op there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_send_on_a_front_starts_the_agent_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let served = Served::start(dir.path()).await;
+        let id = autumn_harvest_agent::AgentId::new("helper", "one").expect("an agent id");
+        let message: autumn_harvest_agent::UserMessage =
+            serde_json::from_value(json!({ "text": "hello" })).expect("a message");
+        let op = autumn_harvest_agent::AgentOp::UserMessage(message);
+        let sent = super::super::agent::send(&served.front, &id, &op, None)
+            .await
+            .expect("the front send");
+        assert!(sent.started_fresh, "{sent:?}");
+        assert!(sent.signal_delivered, "{sent:?}");
+        let described = served
+            .harvest
+            .describe(sent.exec_id)
+            .await
+            .expect("the run of the agent");
+        assert_eq!(
+            described.summary.workflow_id.into_value().as_deref(),
+            Some(id.as_str())
+        );
+        served.stop().await;
+    }
+
+    /// The erasure of a generic write tombstones each payload field that
+    /// its op and its answer list. The op still parses, and a second
+    /// erasure changes nothing.
+    #[test]
+    fn the_erasure_of_a_generic_write_finds_its_listed_payloads() {
+        let op = FrontOp::write(UpdateWithStartParams {
+            workflow_name: "flow".to_owned(),
+            workflow_id: "key".to_owned(),
+            input: json!({ "secret": 1 }),
+            reuse_policy: WorkflowIdReusePolicy::AllowDuplicate,
+            update_name: "add".to_owned(),
+            update_input: json!({ "secret": 2 }),
+            update_id: autumn_harvest::UpdateId::new(),
+            idempotency_key: None,
+            queue: None,
+        });
+        let mut row = serde_json::to_value(&op).unwrap();
+        assert_eq!(FrontOp::erase_json(&mut row), 2, "{row}");
+        for field in ["input", "update_input"] {
+            assert!(
+                autumn_harvest::erase::is_erasure_tombstone(&row["write"][field]),
+                "{field}: {row}"
+            );
+        }
+        assert_eq!(row["write"]["update_name"], "add", "{row}");
+        serde_json::from_value::<FrontOp>(row.clone()).expect("the op still parses");
+        assert_eq!(FrontOp::erase_json(&mut row), 0, "{row}");
+
+        let exec = ExecutionId::new();
+        let outcome: UpdateWithStartOutcome = serde_json::from_value(json!({
+            "exec_id": exec,
+            "state": "RUNNING",
+            "started_fresh": true,
+            "update_id": autumn_harvest::UpdateId::new(),
+            "update_admitted": true,
+            "result": { "Ok": { "secret": 3 } },
+        }))
+        .expect("an outcome");
+        let answer = wrote::<UpdateWithStartParams>(None, Ok(outcome));
+        assert_eq!(answer.exec(), Some(exec), "the answer names its run");
+        let mut stored =
+            serde_json::to_value(InboxOutcome::Front(serde_json::to_value(answer).unwrap()))
+                .unwrap();
+        assert_eq!(InboxOutcome::erase_json(&mut stored), 1, "{stored}");
+        assert!(
+            autumn_harvest::erase::is_erasure_tombstone(&stored["value"]["output"]["result"]["Ok"]),
+            "{stored}"
+        );
+        assert_eq!(stored["value"]["output"]["state"], "RUNNING", "{stored}");
+    }
+
+    /// The settle of an external token lists its output as a payload. The
+    /// erasure keeps the token and the kind of the settle.
+    #[test]
+    fn the_erasure_of_a_token_settle_finds_its_output() {
+        let token = autumn_harvest::types::ExternalActivityToken::new();
+        let op = FrontOp::write(forwarded::SettleExternal {
+            token,
+            settle: forwarded::Settle::Complete {
+                output: json!({ "secret": 1 }),
+            },
+        });
+        assert!(!op.is_read(), "a settle writes");
+        let mut row = serde_json::to_value(&op).unwrap();
+        assert_eq!(FrontOp::erase_json(&mut row), 1, "{row}");
+        assert!(
+            autumn_harvest::erase::is_erasure_tombstone(&row["write"]["settle"]["output"]),
+            "{row}"
+        );
+        assert_eq!(row["write"]["settle"]["settle"], "complete", "{row}");
+        serde_json::from_value::<FrontOp>(row).expect("the op still parses");
+    }
+
+    /// Each write parses back as the same write. A field named `kind` would
+    /// hide the tag of the write, so the driver could not read the row.
+    #[test]
+    fn a_forwarded_write_parses_back_as_itself() {
+        use super::super::type_defaults::{JobKind, TypeDefaultsBatch};
+        let ops = [
+            FrontOp::write(TypeDefaultsBatch {
+                name: "flow".to_owned(),
+                job: JobKind::ActivityCaps {
+                    code_cap: 3,
+                    cap: 2,
+                },
+                control: None,
+            }),
+            FrontOp::write(forwarded::PauseQueue {
+                queue: "default".to_owned(),
+                reason: "maintenance".to_owned(),
+                actor: "ops".to_owned(),
+            }),
+            FrontOp::write(forwarded::CreateGate {
+                scope_kind: "workflow_name".to_owned(),
+                scope_value: Some("flow".to_owned()),
+                reason: "freeze".to_owned(),
+                message: None,
+                actor: "ops".to_owned(),
+                expires_at: None,
+            }),
+        ];
+        for op in ops {
+            let row = serde_json::to_value(&op).unwrap();
+            let read: FrontOp = serde_json::from_value(row.clone()).expect("the row parses");
+            assert_eq!(serde_json::to_value(&read).unwrap(), row);
+        }
+    }
+
+    /// A read of the circuit breakers is a read. The driver answers it off
+    /// the serial drain and records no applied row.
+    #[test]
+    fn a_circuit_read_is_a_read_and_a_force_is_a_write() {
+        let read = FrontOp::write(forwarded::ReadCircuits { activity: None });
+        assert!(read.is_read());
+        let force = FrontOp::write(forwarded::ForceCircuit {
+            activity: "step".to_owned(),
+            open: true,
+        });
+        assert!(!force.is_read());
+    }
+
+    /// A write kind of a newer build does not parse here. The drain names
+    /// the op and the kind in its refusal, so the front reads which write
+    /// the driver does not know.
+    #[test]
+    fn an_unknown_write_kind_is_refused_by_its_name() {
+        let row = json!({
+            "front": "write",
+            "write": { "kind": "from_a_newer_build", "exec": ExecutionId::new() },
+            "erase": [],
+        });
+        assert!(serde_json::from_value::<FrontOp>(row.clone()).is_err());
+        let name = op_name(&row).expect("a front op");
+        assert_eq!(name, "write:from_a_newer_build");
+        let FrontAnswer::Refused(WireError::Status {
+            status, message, ..
+        }) = FrontAnswer::unknown_op(&name)
+        else {
+            panic!("not a status refusal");
+        };
+        assert_eq!(status, 503);
+        assert!(message.contains("write:from_a_newer_build"), "{message}");
+        assert_eq!(
+            op_name(&json!({ "front": "signal" })).as_deref(),
+            Some("signal")
+        );
     }
 }

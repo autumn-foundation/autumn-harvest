@@ -25,6 +25,7 @@ use serde_json::json;
 
 use super::HarvestSqliteError;
 use super::api::{ApiState, map_error};
+use super::forwarded::{CreateGate, LiftGate};
 use super::ops::{Audit, audit};
 use crate::api::HarvestApiState;
 
@@ -96,26 +97,22 @@ async fn create(
             "scope_kind 'fleet' must not include a scope_value",
         ));
     }
-    let Some(scope) = GateScope::from_db(&body.scope_kind, body.scope_value.as_deref()) else {
+    if GateScope::from_db(&body.scope_kind, body.scope_value.as_deref()).is_none() {
         return Ok(bad_request(&format!(
             "unknown scope_kind '{}'",
             body.scope_kind
         )));
-    };
+    }
     let (actor, _, _) = crate::api::audit_context(&headers, &state.flags);
-    let created = state
-        .handle()?
-        .run(move |runtime| {
-            runtime.create_admission_gate(
-                &scope,
-                &body.reason,
-                body.message.as_deref(),
-                &actor,
-                body.expires_at,
-            )
-        })
-        .await
-        .and_then(|made| made.map_err(HarvestSqliteError::Sqlite));
+    let write = CreateGate {
+        scope_kind: body.scope_kind,
+        scope_value: body.scope_value,
+        reason: body.reason,
+        message: body.message,
+        actor,
+        expires_at: body.expires_at,
+    };
+    let created = state.handle()?.forward(write).await;
     match created {
         Ok(gate) => {
             let id = gate.id.to_string();
@@ -126,7 +123,7 @@ async fn create(
                 route: CREATE_ROUTE,
             };
             audit(&state, &headers, &row, None).await;
-            Ok((StatusCode::CREATED, Json(AdmissionGateView::from(gate))).into_response())
+            Ok((StatusCode::CREATED, Json(gate)).into_response())
         }
         Err(error) => {
             let row = Audit {
@@ -160,9 +157,8 @@ async fn lift(
     let (actor, _, _) = crate::api::audit_context(&headers, &state.flags);
     let lifted = state
         .handle()?
-        .run(move |runtime| runtime.lift_admission_gate(id, &actor))
+        .forward(LiftGate { id, actor })
         .await
-        .and_then(|lift| lift.map_err(HarvestSqliteError::Sqlite))
         .map_err(map_error)?;
     if lifted {
         let id = id.to_string();

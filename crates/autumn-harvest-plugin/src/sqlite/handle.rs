@@ -64,10 +64,16 @@ pub enum HarvestSqliteError {
     /// A sibling process on this volume drives the Harvest file of the key
     /// (issue #2948). The flock on `<file>.lock` elects one driver for each
     /// file. Retry later, or send the call to the sibling.
-    #[error("{key}: another process on this volume drives its Harvest file; retry later")]
+    #[error("{key}: another process on this volume drives its Harvest file{}", later(*retry))]
     DrivenElsewhere {
         /// The name of the fleet key.
         key: String,
+        /// Whether a retry can succeed. An open finds the lock of a
+        /// sibling, and the lock can move. A driver that refused a front
+        /// write has lost the file, and a retry reaches the new driver. A
+        /// front handle that does not forward the call meets the same
+        /// sibling on each retry.
+        retry: bool,
     },
     /// No driver answered a write of a front handle in time.
     /// The write never applies. Retry later.
@@ -96,6 +102,15 @@ pub enum HarvestSqliteError {
         /// The text of the refusal.
         message: String,
     },
+}
+
+/// The end of the text of [`HarvestSqliteError::DrivenElsewhere`].
+const fn later(retry: bool) -> &'static str {
+    if retry {
+        "; retry later"
+    } else {
+        "; this process does not send this call to it"
+    }
 }
 
 fn describe_violations(violations: &[SchemaViolation]) -> String {
@@ -159,9 +174,13 @@ enum Reads {
     /// One read-only connection, which the driver of this process keeps
     /// fresh.
     Shared(Arc<Mutex<SqliteReader>>),
-    /// A new reader for each call, with these codecs. A front handle reads
-    /// this way, so a read after a restore sees the restored file.
-    PerCall(autumn_harvest::payload_codec::PayloadCodecs),
+    /// A new reader for each call, with these codecs and this payload
+    /// store. A front handle reads this way, so a read after a restore sees
+    /// the restored file.
+    PerCall(
+        autumn_harvest::payload_codec::PayloadCodecs,
+        Option<Arc<autumn_harvest::payload_store::PayloadOffloader>>,
+    ),
 }
 
 struct Inner {
@@ -230,6 +249,7 @@ impl HarvestSqlite {
         path: PathBuf,
         catalog: Arc<Catalog>,
         codecs: autumn_harvest::payload_codec::PayloadCodecs,
+        offloader: Option<Arc<autumn_harvest::payload_store::PayloadOffloader>>,
         retention: Arc<Retention>,
         front: super::front::Front,
     ) -> Self {
@@ -237,7 +257,7 @@ impl HarvestSqlite {
         let (sender, _) = mpsc::channel(1);
         let mut handle = Self::with_reads(
             sender,
-            Reads::PerCall(codecs),
+            Reads::PerCall(codecs, offloader),
             path,
             catalog,
             retention,
@@ -329,6 +349,7 @@ impl HarvestSqlite {
         if let Some(front) = &self.inner.front {
             return HarvestSqliteError::DrivenElsewhere {
                 key: front.key().to_owned(),
+                retry: false,
             };
         }
         match &self.inner.fence {
@@ -444,7 +465,7 @@ impl HarvestSqlite {
         self.inner.infos.get(name)
     }
 
-    async fn call<T>(
+    pub(super) async fn call<T>(
         &self,
         command: impl FnOnce(oneshot::Sender<T>) -> Command,
     ) -> Result<T, HarvestSqliteError> {
@@ -458,7 +479,7 @@ impl HarvestSqlite {
     }
 
     /// A runtime reply, with a schema refusal lifted to its own variant.
-    fn lift<T>(reply: Result<T, SqliteError>) -> Result<T, HarvestSqliteError> {
+    pub(super) fn lift<T>(reply: Result<T, SqliteError>) -> Result<T, HarvestSqliteError> {
         reply.map_err(|error| match error {
             SqliteError::SignalPayloadInvalid { violations, .. } => {
                 HarvestSqliteError::InvalidSignal(violations)
@@ -507,16 +528,18 @@ impl HarvestSqlite {
     ) -> Result<T, HarvestSqliteError> {
         let reader = match &self.inner.reads {
             Reads::Shared(reader) => Ok(Arc::clone(reader)),
-            Reads::PerCall(codecs) => Err((self.inner.path.clone(), codecs.clone())),
+            Reads::PerCall(codecs, offloader) => {
+                Err((self.inner.path.clone(), codecs.clone(), offloader.clone()))
+            }
         };
         tokio::task::spawn_blocking(move || match reader {
             Ok(reader) => {
                 let reader = reader.lock().unwrap_or_else(PoisonError::into_inner);
                 read(&reader)
             }
-            Err((path, codecs)) => {
+            Err((path, codecs, offloader)) => {
                 let reader = SqliteReader::open(&path)?;
-                reader.set_payload_codecs(codecs)?;
+                reader.set_payload_store(codecs, offloader)?;
                 read(&reader)
             }
         })
@@ -702,10 +725,7 @@ impl HarvestSqlite {
         // the signal only after the key probe, as Postgres does (issue
         // #2467). So an attach needs no input, and a delivered keyed retry
         // stays a duplicate.
-        Self::lift(
-            self.call(|reply| Command::SignalWithStart { request, reply })
-                .await?,
-        )
+        self.forward(request).await
     }
 
     /// Start a run of the key, or attach to its live run, and admit one
@@ -723,10 +743,27 @@ impl HarvestSqlite {
         &self,
         request: UpdateWithStartParams,
     ) -> Result<UpdateWithStartOutcome, HarvestSqliteError> {
-        Self::lift(
-            self.call(|reply| Command::UpdateWithStart { request, reply })
-                .await?,
-        )
+        self.forward(request).await
+    }
+
+    /// Run the write `write` on the driver of the file.
+    ///
+    /// A driver handle runs it here. A front handle sends it through the
+    /// inbox, and the driver of the file runs the same
+    /// [`Forward::apply`](super::front::Forward::apply). So each process
+    /// answers the write as the driver does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of the write, or an error of the inbox.
+    pub(crate) async fn forward<W: super::front::Forward>(
+        &self,
+        write: W,
+    ) -> Result<W::Output, HarvestSqliteError> {
+        if let Some(front) = &self.inner.front {
+            return front.write(write).await;
+        }
+        write.apply(self).await
     }
 
     /// Signal one run. Returns `false` when the idempotency key was already
@@ -931,14 +968,12 @@ impl HarvestSqlite {
         reason: Option<&str>,
         actor: &str,
     ) -> Result<PausedWorkflowExecution, HarvestSqliteError> {
-        let reason = reason.map(ToOwned::to_owned);
-        let actor = actor.to_owned();
-        Ok(self
-            .run(move |runtime| {
-                let exec = super::driver::live_attempt(runtime, exec)?;
-                runtime.pause_workflow(exec, reason.as_deref(), &actor)
-            })
-            .await??)
+        self.forward(super::forwarded::PauseWorkflow {
+            exec,
+            reason: reason.map(ToOwned::to_owned),
+            actor: actor.to_owned(),
+        })
+        .await
     }
 
     /// Resume a paused run, as `SqliteRuntime::resume_workflow` does.
@@ -955,13 +990,11 @@ impl HarvestSqlite {
         exec: ExecutionId,
         actor: &str,
     ) -> Result<ResumedWorkflowExecution, HarvestSqliteError> {
-        let actor = actor.to_owned();
-        Ok(self
-            .run(move |runtime| {
-                let exec = super::driver::live_attempt(runtime, exec)?;
-                runtime.resume_workflow(exec, &actor)
-            })
-            .await??)
+        self.forward(super::forwarded::ResumeWorkflow {
+            exec,
+            actor: actor.to_owned(),
+        })
+        .await
     }
 
     /// Hold the tasks of the activity type `activity_name`, as
@@ -977,14 +1010,12 @@ impl HarvestSqlite {
         reason: &str,
         paused_by: &str,
     ) -> Result<ActivityPauseOutcome, HarvestSqliteError> {
-        let (name, reason, paused_by) = (
-            activity_name.to_owned(),
-            reason.to_owned(),
-            paused_by.to_owned(),
-        );
-        Ok(self
-            .run(move |runtime| runtime.pause_activity(&name, &reason, &paused_by))
-            .await??)
+        self.forward(super::forwarded::PauseActivity {
+            activity: activity_name.to_owned(),
+            reason: reason.to_owned(),
+            paused_by: paused_by.to_owned(),
+        })
+        .await
     }
 
     /// Release the hold on the activity type `activity_name`, as
@@ -997,10 +1028,10 @@ impl HarvestSqlite {
         &self,
         activity_name: &str,
     ) -> Result<ActivityResumeOutcome, HarvestSqliteError> {
-        let name = activity_name.to_owned();
-        Ok(self
-            .run(move |runtime| runtime.resume_activity(&name))
-            .await??)
+        self.forward(super::forwarded::ResumeActivity {
+            activity: activity_name.to_owned(),
+        })
+        .await
     }
 
     /// Hold the activity tasks of the queue `queue_name`, as
@@ -1016,10 +1047,12 @@ impl HarvestSqlite {
         reason: &str,
         actor: &str,
     ) -> Result<PauseOutcome, HarvestSqliteError> {
-        let (name, reason, actor) = (queue_name.to_owned(), reason.to_owned(), actor.to_owned());
-        Ok(self
-            .run(move |runtime| runtime.pause_queue(&name, &reason, &actor))
-            .await??)
+        self.forward(super::forwarded::PauseQueue {
+            queue: queue_name.to_owned(),
+            reason: reason.to_owned(),
+            actor: actor.to_owned(),
+        })
+        .await
     }
 
     /// Release the hold on the queue `queue_name`, as
@@ -1033,10 +1066,11 @@ impl HarvestSqlite {
         queue_name: &str,
         actor: &str,
     ) -> Result<ResumeOutcome, HarvestSqliteError> {
-        let (name, actor) = (queue_name.to_owned(), actor.to_owned());
-        Ok(self
-            .run(move |runtime| runtime.resume_queue(&name, &actor))
-            .await??)
+        self.forward(super::forwarded::ResumeQueue {
+            queue: queue_name.to_owned(),
+            actor: actor.to_owned(),
+        })
+        .await
     }
 
     /// Set the weight of `fairness_key` in `queue_name`, as
@@ -1053,14 +1087,13 @@ impl HarvestSqlite {
         weight: f64,
         actor: &str,
     ) -> Result<FairnessWeight, HarvestSqliteError> {
-        let (queue, key, actor) = (
-            queue_name.to_owned(),
-            fairness_key.to_owned(),
-            actor.to_owned(),
-        );
-        Ok(self
-            .run(move |runtime| runtime.set_fairness_weight(&queue, &key, weight, &actor))
-            .await??)
+        self.forward(super::forwarded::SetFairnessWeight {
+            queue: queue_name.to_owned(),
+            key: fairness_key.to_owned(),
+            weight,
+            actor: actor.to_owned(),
+        })
+        .await
     }
 
     /// Remove the weight override of `fairness_key` in `queue_name`, as
@@ -1075,10 +1108,11 @@ impl HarvestSqlite {
         queue_name: &str,
         fairness_key: &str,
     ) -> Result<bool, HarvestSqliteError> {
-        let (queue, key) = (queue_name.to_owned(), fairness_key.to_owned());
-        Ok(self
-            .run(move |runtime| runtime.clear_fairness_weight(&queue, &key))
-            .await??)
+        self.forward(super::forwarded::ClearFairnessWeight {
+            queue: queue_name.to_owned(),
+            key: fairness_key.to_owned(),
+        })
+        .await
     }
 
     /// Each weight override of `queue_name`, by key. The reader serves it,

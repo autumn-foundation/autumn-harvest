@@ -32,9 +32,27 @@
 //!
 //! Each function takes `NULL` to `NULL`. An operator read selects the bare
 //! column, so it sees the stored envelope.
+//!
+//! [`install_with_store`] also gives the functions a payload store, behind
+//! its `PayloadOffloader`, as the Postgres worker composes them:
+//!
+//! - [`ENCODE_EVENT`] encodes each payload field, then moves each field over
+//!   the offload threshold to the store. A small reference replaces it.
+//! - [`ENCODE_EVENT_INLINE`] encodes and keeps each field inline. The result
+//!   writer uses it, because its reference is already out of line.
+//! - [`DECODE_EVENT`] reads each referenced field back from the store, then
+//!   decodes it.
+//! - [`OFFLOAD_THRESHOLD`] gives the threshold, or `NULL` with no store.
+//!
+//! The functions call the shared `PayloadOffloader`, so no offload rule is
+//! copied. The trigger `harvest_events_payload_refs_trg` of the schema adds
+//! the reference rows of each stored event.
+
+use std::sync::Arc;
 
 use autumn_harvest::WorkflowEvent;
 use autumn_harvest::payload_codec::PayloadCodecs;
+use autumn_harvest::payload_store::PayloadOffloader;
 use rusqlite::Connection;
 use rusqlite::functions::{Context, FunctionFlags};
 
@@ -52,7 +70,14 @@ pub const ENCODE_COLUMN: &str = "harvest_encode_column";
 /// The SQL function that decodes one stored codec-column cell for a read.
 pub const DECODE_COLUMN: &str = "harvest_decode_column";
 
-/// Put `codecs` on `conn`. A second call replaces the codecs of the first.
+/// The SQL function that encodes one event and offloads no field.
+pub const ENCODE_EVENT_INLINE: &str = "harvest_encode_event_inline";
+
+/// The SQL function that gives the offload threshold in bytes, or `NULL`.
+pub const OFFLOAD_THRESHOLD: &str = "harvest_offload_threshold";
+
+/// Put `codecs` on `conn`, with no payload store. A second call replaces
+/// the codecs and the store of the first.
 ///
 /// `SQLITE_DIRECTONLY` keeps the functions out of triggers and views. So
 /// only a statement of this crate can call them.
@@ -62,21 +87,46 @@ pub const DECODE_COLUMN: &str = "harvest_decode_column";
 /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when `SQLite`
 /// refuses a function.
 pub fn install(conn: &Connection, codecs: PayloadCodecs) -> SqliteResult<()> {
+    install_with_store(conn, codecs, None)
+}
+
+/// Put `codecs` and the payload store `store` on `conn`. A second call
+/// replaces the codecs and the store of the first.
+///
+/// A store call runs to its end inside the function, so the write lock of
+/// the file stays held during an upload. Postgres also uploads inside the
+/// transaction of a pinned decision.
+///
+/// # Errors
+///
+/// As [`install`].
+pub fn install_with_store(
+    conn: &Connection,
+    codecs: PayloadCodecs,
+    store: Option<Arc<PayloadOffloader>>,
+) -> SqliteResult<()> {
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DIRECTONLY;
     let encoder = codecs.clone();
+    let offloader = store.clone();
     conn.create_scalar_function(ENCODE_EVENT, 1, flags, move |ctx| {
         let text = event_text(ctx)?;
-        encode(&encoder, text)
+        encode_and_offload(&encoder, offloader.as_deref(), text).map_err(user_error)
+    })?;
+    let inline_encoder = codecs.clone();
+    conn.create_scalar_function(ENCODE_EVENT_INLINE, 1, flags, move |ctx| {
+        let text = event_text(ctx)?;
+        encode(&inline_encoder, text)
             .map(|encoded| encoded.unwrap_or_else(|| text.to_owned()))
             .map_err(user_error)
     })?;
     let decoder = codecs.clone();
+    let inflater = store.clone();
     conn.create_scalar_function(DECODE_EVENT, 1, flags, move |ctx| {
         let text = event_text(ctx)?;
-        decode(&decoder, text)
-            .map(|decoded| decoded.unwrap_or_else(|| text.to_owned()))
-            .map_err(user_error)
+        inflate_and_decode(&decoder, inflater.as_deref(), text).map_err(user_error)
     })?;
+    let threshold = store.map(|offloader| i64::try_from(offloader.threshold()).unwrap_or(i64::MAX));
+    conn.create_scalar_function(OFFLOAD_THRESHOLD, 0, flags, move |_ctx| Ok(threshold))?;
     let column_encoder = codecs.clone();
     conn.create_scalar_function(ENCODE_COLUMN, 1, flags, move |ctx| {
         column_text(ctx)?
@@ -107,6 +157,90 @@ pub fn install(conn: &Connection, codecs: PayloadCodecs) -> SqliteResult<()> {
 /// As [`install`].
 pub fn install_identity(conn: &Connection) -> SqliteResult<()> {
     install(conn, PayloadCodecs::default())
+}
+
+/// The offload threshold of the store of `conn`, or `None` with no store.
+///
+/// A payload larger than the threshold goes to the store. So a cap counts
+/// its reference, not its bytes, as on Postgres.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the
+/// connection has no codec functions.
+pub fn offload_threshold(conn: &Connection) -> SqliteResult<Option<u64>> {
+    let threshold: Option<i64> = conn
+        .prepare_cached("SELECT harvest_offload_threshold()")?
+        .query_row([], |row| row.get(0))?;
+    Ok(threshold.map(|bytes| u64::try_from(bytes).unwrap_or_default()))
+}
+
+/// Run the store call `future` to its end, from a synchronous SQL function.
+///
+/// On a worker thread of a multi-thread runtime, the runtime first moves
+/// its other tasks to other threads. Elsewhere the call runs on this thread.
+/// So on a current-thread runtime, a store call must finish without the
+/// reactor of that runtime.
+fn wait<F: std::future::Future>(future: F) -> F::Output {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| handle.block_on(future))
+        }
+        _ => futures::executor::block_on(future),
+    }
+}
+
+/// [`OFFLOAD_ENVELOPE_KEY`](autumn_harvest::payload_store::OFFLOAD_ENVELOPE_KEY)
+/// in quotes, as the serializer writes it.
+pub const QUOTED_OFFLOAD_KEY: &str = "\"_harvest_offload_envelope\"";
+
+/// The stored text of the event `text`: encoded under `codecs`, then each
+/// field over the threshold of `store` moved to the store.
+///
+/// The offload follows the encode, as on Postgres. So the store holds the
+/// ciphertext of a codec. A field that names the offload key goes to the
+/// store at any size, so no bare look-alike is stored.
+fn encode_and_offload(
+    codecs: &PayloadCodecs,
+    store: Option<&PayloadOffloader>,
+    text: &str,
+) -> autumn_harvest::error::HarvestResult<String> {
+    let encoded = encode(codecs, text)?.unwrap_or_else(|| text.to_owned());
+    let Some(store) = store else {
+        return Ok(encoded);
+    };
+    // A field is never longer than its event. So a short event that names
+    // no reference keeps each field inline, with no parse.
+    if encoded.len() as u64 <= store.threshold() && !encoded.contains(QUOTED_OFFLOAD_KEY) {
+        return Ok(encoded);
+    }
+    let mut value: serde_json::Value = serde_json::from_str(&encoded)?;
+    if wait(store.offload_event_value(&mut value))?.is_empty() {
+        return Ok(encoded);
+    }
+    Ok(serde_json::to_string(&value)?)
+}
+
+/// The text of the stored event `text`: each reference read back from
+/// `store`, then decoded under `codecs`.
+///
+/// With no store, a reference stays as it is, as the Postgres load with no
+/// offloader leaves it.
+fn inflate_and_decode(
+    codecs: &PayloadCodecs,
+    store: Option<&PayloadOffloader>,
+    text: &str,
+) -> autumn_harvest::error::HarvestResult<String> {
+    let inflated = match store {
+        Some(store) if text.contains(QUOTED_OFFLOAD_KEY) => {
+            let mut value: serde_json::Value = serde_json::from_str(text)?;
+            wait(store.inflate_event_value(&mut value))?;
+            Some(serde_json::to_string(&value)?)
+        }
+        _ => None,
+    };
+    let current = inflated.as_deref().unwrap_or(text);
+    Ok(decode(codecs, current)?.unwrap_or_else(|| current.to_owned()))
 }
 
 /// The text argument of a codec function.
@@ -302,5 +436,11 @@ mod tests {
     #[test]
     fn the_quoted_key_is_the_envelope_key() {
         assert_eq!(QUOTED_ENVELOPE_KEY, format!("\"{CODEC_ENVELOPE_KEY}\""));
+    }
+
+    #[test]
+    fn the_quoted_offload_key_is_the_offload_key() {
+        use autumn_harvest::payload_store::OFFLOAD_ENVELOPE_KEY;
+        assert_eq!(QUOTED_OFFLOAD_KEY, format!("\"{OFFLOAD_ENVELOPE_KEY}\""));
     }
 }

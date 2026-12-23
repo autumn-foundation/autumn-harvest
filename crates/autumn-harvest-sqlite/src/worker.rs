@@ -2123,7 +2123,7 @@ fn finalize_stored_result(
         &tx,
         exec_id,
         task,
-        output,
+        Completion::Stored(output),
         failure_now,
         llm_calls,
         staged_writes,
@@ -2132,25 +2132,44 @@ fn finalize_stored_result(
     Ok(produced)
 }
 
+/// The output of a completion, and whether it may go to the payload store.
+enum Completion {
+    /// A result that the store takes when it passes the offload threshold.
+    Value(serde_json::Value),
+    /// The reference of a stored result. It is already out of line, so it
+    /// stays inline, as on Postgres.
+    Stored(serde_json::Value),
+}
+
 /// Append `ActivityCompleted` for `task` and close its row, in the caller's
 /// transaction.
 fn record_completion(
     conn: &Connection,
     exec_id: ExecutionId,
     task: &ClaimedTask,
-    output: serde_json::Value,
+    output: Completion,
     failure_now: i64,
     llm_calls: &[LlmCall],
     staged_writes: Option<StagedWrites>,
 ) -> SqliteResult<bool> {
-    let seq = store::append_event_seq(
-        conn,
-        exec_id,
-        &WorkflowEvent::ActivityCompleted {
-            activity_id: task.activity_id,
-            output,
-        },
-    )?;
+    let seq = match output {
+        Completion::Value(output) => store::append_event_seq(
+            conn,
+            exec_id,
+            &WorkflowEvent::ActivityCompleted {
+                activity_id: task.activity_id,
+                output,
+            },
+        )?,
+        Completion::Stored(output) => store::append_event_seq_inline(
+            conn,
+            exec_id,
+            &WorkflowEvent::ActivityCompleted {
+                activity_id: task.activity_id,
+                output,
+            },
+        )?,
+    };
     // The ledger rows commit with the completion event, as on Postgres
     // (issue #2275). The key is the `seq` of that event.
     crate::llm_ledger::insert_rows(conn, exec_id, seq, &task.name, llm_calls, failure_now)?;
@@ -2228,6 +2247,10 @@ fn finalize_within_tx_with_writes(
     //
     // A result nested past the depth cap fails the same way (issue #2216).
     // Check the depth first, because the size check serializes the whole value.
+    //
+    // A result over the offload threshold goes to the payload store, and
+    // history keeps its reference. So the cap counts the reference and does
+    // not apply, as on Postgres.
     let cap = task
         .dispatch
         .max_result_bytes
@@ -2237,7 +2260,9 @@ fn finalize_within_tx_with_writes(
     let result = match autumn_harvest::payload_depth::refuse_deep_result(&task.name, result) {
         Ok(output) if cap > 0 => {
             let observed = serde_json::to_string(&output).map_or(0, |s| s.len() as u64);
-            if observed > cap {
+            if observed > cap
+                && crate::codec::offload_threshold(conn)?.is_none_or(|bytes| observed <= bytes)
+            {
                 Err(payload_too_large_activity_envelope(
                     &task.name, observed, cap,
                 ))
@@ -2256,7 +2281,7 @@ fn finalize_within_tx_with_writes(
             conn,
             exec_id,
             task,
-            output,
+            Completion::Value(output),
             failure_now,
             llm_calls,
             staged_writes,

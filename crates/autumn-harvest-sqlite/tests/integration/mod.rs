@@ -72,6 +72,7 @@ mod overlay_log_connector;
 mod payload_caps;
 mod payload_codec;
 mod payload_depth;
+mod payload_offload;
 mod payload_orphans;
 mod payload_store;
 mod policy_guard;

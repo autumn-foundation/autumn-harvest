@@ -47,7 +47,7 @@ pub(super) fn ensure_bucket(
 }
 
 /// The stored state of one throttle bucket.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ThrottleBucket {
     /// The declared refill rate, in tokens per second.
     pub refill_rate: f64,

@@ -1222,6 +1222,36 @@ origin. So the origin filter of the schedule run history missed the run.
 `trigger_dag` now records the origin and no slot, as on Postgres. Test:
 `a_trigger_records_the_manual_trigger_origin`.
 
+**A SQLite front forwards the with-start writes and the completion
+writes.** A front answered `503` to signal-with-start, update-with-start,
+the compensation route, a completion redrive and a completion trigger, and
+so did the webhook and connector triggers and `agent::send` with no run.
+Each one now goes through the inbox as one generic `write` op. The driver
+runs the one copy of the write, so the answer, the effect on the run and
+the audit row match the driver process. An update-with-start brings the
+handler result back. A trigger keeps its start source and reference. The
+op and the answer list the pointers of their payload fields, and an
+erasure tombstones them. A driver of an older build refuses an unknown
+write kind at once, and names it. A `503` for a file between two drivers
+now has `Retry-After`. A front write that is not forwarded has none,
+because a retry meets the same front. Tests: the front write tests of
+`sqlite_plugin_processes` and the front unit tests.
+
+**A SQLite front forwards the holds and the overrides.** A front answered
+`503` to the pause and the resume of a run, a queue and an activity type,
+to a legal hold, a fairness weight, a retry-now and a fail-now, and to the
+settle and the heartbeat of an external token. It answered `503` to the
+throttle and rate-limit overrides, the rate-limit baseline, a forced
+breaker, an admission gate and a calendar too. A type-defaults change on a
+front left the rows of the control file unchanged. Each one now goes
+through the inbox as a `write` op, so the answer and the audit row match
+the driver process. A queue or activity hold reaches each file. A front
+reads the circuit breakers of the driver through the inbox, so
+`GET /admin/circuits` answers the phases of the driver and records no
+applied row. A refused external token, gate or fairness weight keeps its
+status and body. Tests: the `a_front_*_as_the_driver_process` tests of
+`sqlite_plugin_processes`.
+
 **SQLite encodes the run columns under column encoding.** On Postgres,
 `encode_payload_columns` encodes the input, the output and the memo of a
 run and each signal payload. On SQLite these columns held plain values,
@@ -1245,6 +1275,20 @@ as a shard and the worker registry for the pollers. Each file stores its
 own fairness weights, as each Postgres shard does. A run on SQLite takes
 no fairness key yet, so the claim reads no weight. Tests: the
 `queue_admin_parity` module of the SQLite plugin suite.
+
+**SQLite moves a payload over the offload threshold to the payload
+store.** On Postgres, with a `PayloadStore`, each payload field over
+`payload_offload_threshold` goes to the store, and history keeps a small
+reference. On SQLite the store held fan-out writer results only, and the
+threshold had no effect. Now the codec function of each append encodes
+the event, then offloads each field over the threshold with the shared
+`PayloadOffloader`. The trigger `harvest_events_payload_refs_trg` records
+one `harvest_payload_refs` row for each reference, a fork and a reset copy
+included. Each replay load and each plugin reader inflate the field. The
+activity input, activity result, continue-as-new input and fork override
+caps count the reference, as on Postgres. A purge and the orphan sweep keep
+each referenced blob. Tests: the `payload_offload` module of the SQLite
+integration suite and `an_offloaded_payload_blob_is_never_swept`.
 
 **The SQLite plugin serves the build routing routes.** The eight
 `/admin/build-routing` routes keep the Postgres bodies, status codes and

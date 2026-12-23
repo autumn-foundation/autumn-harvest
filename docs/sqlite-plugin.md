@@ -525,7 +525,45 @@ directory `app.harvest-slots`.
   and it sends a start, a signal, a signal by workflow id, a cancel, a
   terminate or an update to the driver process through the inbox. A front start keeps each start
   option, the queue included. A write with no answer in ten seconds
-  answers `503` with `Retry-After`. A refusal keeps the status and the
+  answers `503` with `Retry-After`.
+- **A front forwards these writes too.** Each one runs on the driver
+  process through the same code as a request there. The answer, the
+  effect on the run and the audit row match those of the driver process:
+  - `POST /workflows/{workflow_name}/signal-with-start`, and the
+    signal-with-start of a webhook and of a connector. A new run keeps
+    the start source and the reference of its trigger.
+  - `POST /workflows/{workflow_name}/update-with-start`. The result of
+    the update handler comes back through the inbox.
+  - `POST /workflows/{id}/agent-compensation`, and `agent::send` and
+    `agent::delete` when the agent has no run yet.
+  - `POST /workflows/{id}/completion-deliveries/{delivery_id}/redrive`.
+  - `POST /admin/completion-triggers`.
+  - `POST /workflows/{id}/pause` and `/resume`, and their workflow-id
+    forms.
+  - `POST /workflows/{id}/legal-hold` and `/legal-hold/release`.
+  - `POST /admin/queues/{queue_name}/pause` and `/resume`, and
+    `POST /activities/{activity_name}/pause` and `/resume`. The hold
+    reaches each file, as on the driver process.
+  - `POST` and `DELETE /admin/queues/{queue_name}/fairness/{fairness_key}`.
+  - `POST /workflows/{id}/activities/{activity_exec_id}/retry-now` and
+    `/fail-now`.
+  - `POST /activities/external/{token}/complete`, `/fail` and
+    `/heartbeat`.
+  - `POST` and `DELETE /admin/start-throttle/{workflow_name}/override`.
+  - `POST /admin/rate-limits/{key}`, and `POST` and
+    `DELETE /admin/rate-limits/{activity_name}/override`.
+  - `POST /admin/circuits/{activity_name}/force-open` and `/force-close`.
+  - `POST /admin/gates` and `DELETE /admin/gates/{id}`.
+  - `POST /calendars`, `PUT /calendars/{name}` and
+    `DELETE /calendars/{name}`.
+  - `PATCH /admin/workflow-types/{workflow_name}/run-defaults` and
+    `PATCH /admin/activity-types/{activity_name}/defaults`. The driver of
+    each file moves the rows of that file.
+- **Other writes are not forwarded yet.** A reset, a fork, a rerun, a
+  batch operation, a schedule edit or pause, a DAG patch or trigger, a
+  triage patch and an erasure answer `503` on a front, with no
+  `Retry-After`, because a retry meets the same front.
+  Send them to the driver process. A refusal keeps the status and the
   JSON body that the driver process answers, schema violations and quota
   fields included. A front needs a control database. See
   [Front processes](sqlite-backend.md#front-processes-issue-2948).
@@ -571,8 +609,9 @@ directory `app.harvest-slots`.
   `GET /admin/retention` answers no shard. With retention on, it adds
   `placed_elsewhere: true`, as a Postgres process with no janitor does.
   `POST /admin/retention/run-now` answers `503` with a failed audit row,
-  because a front runs no pass. `GET /admin/circuits` answers `503` and
-  names the worker that drives the file.
+  because a front runs no pass. `GET /admin/circuits` and
+  `GET /admin/circuits/{activity_name}` read the breakers of the driver
+  through the inbox, so a front answers the phases of the driver.
 
 ### Signal, cancel and await between slot files
 
@@ -1501,8 +1540,10 @@ steps. Each body names the shard of each file that it reads.
   builder. It enforces the engine defaults: 2 MiB for a workflow input, a
   memo, an activity input and an activity result, and 256 KiB for a signal
   payload. A workflow or activity type that declares a larger cap raises its
-  own cap. The runtime offloads no payload by size. So the cap and offload
-  fields report the configuration of the builder, not the limits that apply.
+  own cap. So the cap fields report the configuration of the builder, not
+  the limits that apply. The offload fields apply as reported: with a
+  payload store, a payload over the threshold goes to the store, and a cap
+  counts its reference, as on Postgres.
 - `GET /admin/overrides` lists the schedule, run-default and activity
   default overrides, each with its actor, reason and time, as on Postgres.
   The run-default overrides live in the control file. Each start applies them,
@@ -1831,13 +1872,21 @@ So the stack read decodes no checkpoint.
 
 ### Payload store
 
-The plugin opens each SQLite file with the `PayloadStore` of the builder.
-A fan-out with the result writer then stores each result in it, as on
-Postgres, and the history records a small reference. Retention deletes
-the blobs of the runs it purges, and `payload_orphan_grace_secs` sweeps
-the orphaned blobs. This backend offloads no other payload by size, so
-the offload threshold has no effect here
-([#2945](https://github.com/autumn-foundation/autumn-harvest/issues/2945)).
+The plugin opens each SQLite file with the `PayloadStore` of the builder,
+behind its `payload_offload_threshold`. Each payload field over the
+threshold then goes to the store when the runtime appends its event, as on
+Postgres. The history keeps a small reference, and a cap counts that
+reference. A fan-out with the result writer stores each result in the store
+too. Each reader of the plugin reads an offloaded payload back from the
+store, so the history routes that decode payloads also inflate them. The
+history page serves the stored rows with their references, as the
+Postgres operator reads do. Retention deletes the blobs of the runs it
+purges, and `payload_orphan_grace_secs` sweeps the orphaned blobs.
+
+A store call runs to its end inside the write, so the file stays locked
+during an upload. On a current-thread Tokio runtime, a store call must
+finish without the reactor of that runtime. The plugin runs on a
+multi-thread runtime.
 
 With `sqlite_per_tenant`, the control file and every tenant file share
 the one store. A blob is deleted only when no file references it, as

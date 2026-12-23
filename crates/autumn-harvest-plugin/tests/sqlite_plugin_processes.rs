@@ -41,12 +41,13 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use autumn_harvest::info::WorkflowInfo;
-use autumn_harvest::policy::{Schedule, WorkflowSchedule};
+use autumn_harvest::policy::{RetryPolicy, Schedule, WorkflowSchedule};
 use autumn_harvest::prelude::*;
 use autumn_harvest::shard::ShardRouter;
 use autumn_harvest::shard_rules::fleet_slot_shards;
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest::types::ShardId;
+use autumn_harvest_agent::reversibility::{UNDO_REQUEST_TREE, compensation_workflow_id};
 use autumn_harvest_plugin::HarvestPlugin;
 use autumn_harvest_plugin::sqlite::boot_hook::{BootStep, set_boot_hook};
 use autumn_harvest_plugin::sqlite::{
@@ -152,6 +153,29 @@ async fn park_flow(ctx: &WorkflowContext, _input: Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Answers the update `add` with its input, and waits for its signal.
+#[workflow]
+async fn update_flow(ctx: &WorkflowContext, _input: Value) -> Result<(), String> {
+    ctx.register_update_handler_no_validator("add", |input: Value| async move {
+        Ok(json!({ "added": input }))
+    });
+    ctx.wait_for_signal("go")
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// A workflow of the reserved compensation type. The post-terminal undo
+/// route starts it. It returns its input and the request that it reads.
+#[workflow]
+async fn agent_compensation(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    let request = ctx
+        .wait_for_signal(UNDO_REQUEST_TREE)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(json!({ "input": input, "request": request }))
+}
+
 /// Signals the run `target` with `go` and reports the outcome.
 #[workflow]
 async fn signal_flow(ctx: &WorkflowContext, target: ExecutionId) -> Result<String, String> {
@@ -226,6 +250,52 @@ async fn capped_flow(ctx: &WorkflowContext, _input: Value) -> Result<(), String>
         .await
         .map_err(|error| error.to_string())?;
     Ok(())
+}
+
+/// An activity with a circuit breaker. No test runs it.
+#[activity(circuit_breaker = CircuitBreakerPolicy::new(
+    3,
+    Duration::from_secs(30),
+    Duration::from_secs(60)
+))]
+async fn breaker_step(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+/// An activity with a static rate limit. No test runs it.
+#[activity(rate_limit_rps = 0.001, rate_limit_burst = 1.0)]
+async fn paced_step(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+/// An activity with a code cap. No test runs it.
+#[activity(max_concurrent = 3)]
+async fn capped_step(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+/// Fails its first attempt, then backs off for a minute.
+#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(60)))]
+async fn backoff_step(ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    if ctx.attempt() == 1 {
+        return Err("transient".to_owned());
+    }
+    Ok(n)
+}
+
+/// Runs [`backoff_step`].
+#[workflow]
+async fn backoff_flow(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_activity(&backoff_step_info(), n)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// A type with a start throttle. No test starts it.
+#[workflow(throttle(rate = "5/m", burst = 5))]
+async fn paced_flow(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    let _ = ctx;
+    Ok(n)
 }
 
 /// The one step of [`proc_dag`].
@@ -405,10 +475,23 @@ fn plugin(dir: &Path, scheduled: bool, knobs: &Knobs) -> HarvestPlugin {
             session_remote_flow,
             tier_flow,
             tail_flow,
+            update_flow,
+            agent_compensation,
+            backoff_flow,
+            paced_flow,
             built_flow
         ])
         .signals(vec![schema_go()])
-        .activities(activities![stuck, proc_step, pid_step, built_step])
+        .activities(activities![
+            stuck,
+            proc_step,
+            pid_step,
+            breaker_step,
+            paced_step,
+            capped_step,
+            backoff_step,
+            built_step
+        ])
         .dags(dags![proc_dag])
         .sqlite_slots(N)
         .sqlite_path(control_file(dir))
@@ -730,12 +813,9 @@ async fn serve(client: &TestClient) {
         let Some(path) = request["path"].as_str() else {
             continue;
         };
-        let response = match request["method"].as_str() {
-            Some("GET") => client.get(path).send().await,
-            _ => client.post(path).json(&request["body"]).send().await,
-        };
-        let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
-        let answer = json!({ "status": response.status.as_u16(), "body": body });
+        let method = request["method"].as_str().unwrap_or("POST");
+        let (status, body) = send(client, method, path, &request["body"]).await;
+        let answer = json!({ "status": status, "body": body });
         println!("PROBE:RESP:{answer}");
     }
 }
@@ -1654,6 +1734,22 @@ async fn a_front_start_keeps_the_queue_of_its_body() {
     let file = slot_file(&client, slot);
     assert_eq!(queue_in(&file, &exec), "bulk");
     fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// Send one request of `method` to the process of `client`, and return
+/// its status and body. A body that is not JSON reads as `null`.
+async fn send(client: &TestClient, method: &str, path: &str, body: &Value) -> (u16, Value) {
+    let request = match method {
+        "GET" => client.get(path),
+        "DELETE" => client.delete(path),
+        "PUT" => client.put(path).json(body),
+        "PATCH" => client.patch(path).json(body),
+        _ => client.post(path).json(body),
+    };
+    let response = request.send().await;
+    let status = response.status.as_u16();
+    let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+    (status, body)
 }
 
 /// Send one request to the driver process, and return its status and body.
@@ -2637,29 +2733,55 @@ async fn a_front_refuses_a_retention_run_now() {
     fleet_of(&client).database_fleet().close_all().await;
 }
 
-/// The breakers of a file live in the memory of its driver. A front refuses
-/// the read and names the worker that drives the file.
+/// The breakers of a file live in the memory of its driver. A front reads
+/// them through the driver, so it shows the phases of the driver process.
+/// A force from the front changes the breaker of the driver process, and
+/// writes the audit row of the driver process.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_front_circuit_read_names_the_worker_that_drives_the_file() {
+async fn a_front_reads_and_forces_the_circuit_breakers_of_the_driver_process() {
     let dir = tempfile::tempdir().unwrap();
     let client = boot(dir.path(), false);
     let mut front = Sibling::spawn(dir.path(), "front", &[]);
-    let control = worker_driving(&client, ShardId::new(65535)).await;
-    let worker_id = control["worker_id"]
-        .as_str()
-        .expect("a worker id")
-        .to_owned();
+    let list = "/harvest/admin/circuits";
+    let one = "/harvest/admin/circuits/breaker_step";
 
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let (status, body) = loop {
-        let answer = front.call("GET", "/harvest/admin/circuits", &Value::Null);
-        if answer.1.to_string().contains(&worker_id) || Instant::now() >= deadline {
-            break answer;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    };
-    assert_eq!(status, 503, "{body}");
-    assert!(body.to_string().contains(&worker_id), "{worker_id}: {body}");
+    let from_driver = driver_get(&client, list).await;
+    assert_eq!(from_driver.0, 200, "{from_driver:?}");
+    assert_eq!(from_driver.1[0]["activity_name"], "breaker_step");
+    assert_eq!(front.call("GET", list, &Value::Null), from_driver);
+
+    let forced = front.call("POST", &format!("{one}/force-open"), &Value::Null);
+    assert_eq!(forced.0, 200, "{forced:?}");
+    assert_eq!(forced.1["forced_open"], true, "{forced:?}");
+    let from_driver = driver_get(&client, one).await;
+    assert_eq!(from_driver.1["forced_open"], true, "{from_driver:?}");
+    assert_eq!(front.call("GET", one, &Value::Null), from_driver);
+
+    let from_front = front.call("POST", &format!("{one}/force-close"), &Value::Null);
+    let from_driver = call(&client, &format!("{one}/force-close"), &Value::Null).await;
+    assert_eq!(from_driver.1["forced_open"], false, "{from_driver:?}");
+    assert_eq!(from_front, from_driver);
+
+    let missing = "/harvest/admin/circuits/stuck";
+    let from_driver = without_request_id(driver_get(&client, missing).await);
+    assert_eq!(from_driver.0, 404, "{from_driver:?}");
+    assert_eq!(
+        without_request_id(front.call("GET", missing, &Value::Null)),
+        from_driver
+    );
+    let from_driver =
+        without_request_id(call(&client, &format!("{missing}/force-open"), &Value::Null).await);
+    let from_front =
+        without_request_id(front.call("POST", &format!("{missing}/force-open"), &Value::Null));
+    assert_eq!(from_front, from_driver);
+
+    let rows = audit_of(&client, autumn_harvest::audit::OP_CIRCUIT_FORCE_OPEN).await;
+    assert_eq!(statuses_of(&rows, "breaker_step"), [json!("succeeded")]);
+    let rows = audit_of(&client, autumn_harvest::audit::OP_CIRCUIT_FORCE_CLOSE).await;
+    assert_eq!(
+        statuses_of(&rows, "breaker_step"),
+        [json!("succeeded"), json!("succeeded")]
+    );
     fleet_of(&client).database_fleet().close_all().await;
 }
 
@@ -3283,5 +3405,911 @@ async fn a_driver_of_an_incompatible_build_leaves_the_decision_to_a_compatible_w
         json!(format!("2:pid-{}", sibling.child.id()))
     );
     assert_replays(history_in(&file, &exec), built_flow_info()).await;
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+// ── Front writes that the driver runs ───────────────────────────────────────
+
+/// An answer with each of `ids` replaced by one mark. The driver process
+/// and the front each write their own rows, so only the ids differ.
+fn masked(answer: (u16, Value), ids: &[String]) -> (u16, Value) {
+    let (status, body) = answer;
+    let mut text = body.to_string();
+    for id in ids.iter().filter(|id| !id.is_empty()) {
+        text = text.replace(id.as_str(), "<id>");
+    }
+    (
+        status,
+        serde_json::from_str(&text).expect("an answer in JSON"),
+    )
+}
+
+/// The ids that an answer of a with-start write names: its run, its key
+/// and its update.
+fn ids_of(answer: &(u16, Value)) -> Vec<String> {
+    ["execution_id", "workflow_id", "update_id"]
+        .iter()
+        .filter_map(|field| answer.1[field].as_str().map(ToOwned::to_owned))
+        .collect()
+}
+
+/// Store a `FAILED` completion delivery of `exec` in `file`, under the
+/// callback index `index`. Returns its id.
+fn store_failed_delivery(file: &Path, exec: &str, index: i64) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    let conn = rusqlite::Connection::open(file).expect("the Harvest file");
+    conn.busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
+    let now = jiff::Timestamp::now().as_microsecond();
+    conn.execute(
+        "INSERT INTO harvest_completion_deliveries \
+           (id, exec_id, callback_index, workflow_name, workflow_id, target_url, event_filter, \
+            terminal_state, payload, state, attempt, max_attempts, retry_policy, \
+            next_attempt_at, last_error, created_at_us, updated_at_us) \
+         VALUES (?1, ?2, ?3, 'park_flow', 'callback', 'http://127.0.0.1:9/hook', '[]', \
+                 'COMPLETED', '{}', 'FAILED', 3, 3, '{}', 0, 'boom', ?4, ?4)",
+        rusqlite::params![id, exec, index, now],
+    )
+    .expect("store a delivery");
+    id
+}
+
+/// The state of the completion delivery `id` in `file`.
+fn delivery_state(file: &Path, id: &str) -> String {
+    rusqlite::Connection::open(file)
+        .expect("the Harvest file")
+        .query_row(
+            "SELECT state FROM harvest_completion_deliveries WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .expect("a delivery")
+}
+
+/// The audit rows of `operation` that the driver process lists, oldest
+/// first.
+async fn audit_of(client: &TestClient, operation: &str) -> Vec<Value> {
+    let (status, body) = driver_get(
+        client,
+        &format!("/harvest/admin/audit?operation={operation}"),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let mut rows = body.as_array().cloned().expect("audit rows");
+    rows.reverse();
+    rows
+}
+
+/// The statuses of the audit rows in `rows` whose target is `target`.
+fn statuses_of(rows: &[Value], target: &str) -> Vec<Value> {
+    rows.iter()
+        .filter(|row| row["target_id"] == target)
+        .map(|row| row["status"].clone())
+        .collect()
+}
+
+/// A front redrives a failed completion delivery of a run that the driver
+/// process drives. The answer, the effect on the row and the audit row are
+/// those of the driver process. An unknown delivery answers its `404`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_redrives_a_completion_delivery_as_the_driver_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let slot = fleet_slot_shards(N).unwrap()[1];
+    let workflow_id = id_on("park_flow", slot, "redrive");
+    let exec = start_with(&client, "park_flow", &workflow_id, Value::Null).await;
+    let file = slot_file(&client, slot);
+    let by_driver = store_failed_delivery(&file, &exec, 0);
+    let by_front = store_failed_delivery(&file, &exec, 1);
+    let redrive =
+        |id: &str| format!("/harvest/workflows/{exec}/completion-deliveries/{id}/redrive");
+
+    let from_driver = call(&client, &redrive(&by_driver), &Value::Null).await;
+    assert_eq!(from_driver.0, 202, "{from_driver:?}");
+    let from_front = front.call("POST", &redrive(&by_front), &Value::Null);
+    assert_eq!(
+        masked(from_front, std::slice::from_ref(&by_front)),
+        masked(from_driver, std::slice::from_ref(&by_driver))
+    );
+    for id in [&by_driver, &by_front] {
+        assert_eq!(delivery_state(&file, id), "PENDING", "{id}");
+    }
+
+    let unknown = uuid::Uuid::new_v4().to_string();
+    let from_driver = without_request_id(call(&client, &redrive(&unknown), &Value::Null).await);
+    assert_eq!(from_driver.0, 404, "{from_driver:?}");
+    let from_front = without_request_id(front.call("POST", &redrive(&unknown), &Value::Null));
+    assert_eq!(from_front, from_driver);
+
+    let rows = audit_of(&client, "completion_callback.redrive").await;
+    assert_eq!(statuses_of(&rows, &by_driver), [json!("succeeded")]);
+    assert_eq!(statuses_of(&rows, &by_front), [json!("succeeded")]);
+    assert_eq!(
+        statuses_of(&rows, &unknown),
+        [json!("failed"), json!("failed")]
+    );
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A front registers a completion trigger in the file that the driver
+/// process drives. The answer has the shape of the answer of the driver
+/// process, and the driver process lists the trigger.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_creates_a_completion_trigger_as_the_driver_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let path = "/harvest/admin/completion-triggers";
+    let request = json!({
+        "source_workflow_name": "park_flow",
+        "target_workflow_name": "stuck_flow",
+    });
+
+    let (status, created) = front.call("POST", path, &request);
+    assert_eq!(status, 201, "{created}");
+    assert_eq!(driver_get(&client, path).await, (200, json!([created])));
+
+    let (status, from_driver) = call(&client, path, &request).await;
+    assert_eq!(status, 201, "{from_driver}");
+    let keys = |body: &Value| {
+        body.as_object()
+            .map(|object| object.keys().cloned().collect::<BTreeSet<_>>())
+            .unwrap_or_default()
+    };
+    assert_eq!(keys(&created), keys(&from_driver));
+    for field in ["source_workflow_name", "target_workflow_name"] {
+        assert_eq!(created[field], from_driver[field], "{field}");
+    }
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A front signal-with-start starts a run of the driver process and signals
+/// it. The answer is that of the driver process. The run completes on the
+/// signal, and each call writes one audit row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_signal_with_start_starts_and_signals_as_the_driver_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let slot = fleet_slot_shards(N).unwrap()[1];
+    let path = "/harvest/workflows/park_flow/signal-with-start";
+    let body = |id: &str| json!({ "workflow_id": id, "signal_name": "go", "signal_payload": 1 });
+
+    let from_driver = call(&client, path, &body(&id_on("park_flow", slot, "sws-d"))).await;
+    assert_eq!(from_driver.0, 201, "{from_driver:?}");
+    let from_front = front.call("POST", path, &body(&id_on("park_flow", slot, "sws-f")));
+    assert_eq!(from_front.0, 201, "{from_front:?}");
+    let run = from_front.1["execution_id"]
+        .as_str()
+        .expect("a run")
+        .to_owned();
+    let (driver_ids, front_ids) = (ids_of(&from_driver), ids_of(&from_front));
+    assert_eq!(
+        masked(from_front, &front_ids),
+        masked(from_driver, &driver_ids)
+    );
+
+    let file = slot_file(&client, slot);
+    eventually(Duration::from_secs(10), "the front run completes", || {
+        state_in(&file, &run).as_deref() == Some("COMPLETED")
+    })
+    .await;
+    let rows = audit_of(&client, "workflow.signal_with_start").await;
+    let statuses: Vec<Value> = rows.iter().map(|row| row["status"].clone()).collect();
+    assert_eq!(
+        statuses,
+        [json!("succeeded"), json!("succeeded")],
+        "{rows:?}"
+    );
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A front starts the compensation of a run tree that the driver process
+/// drives. The answer and the audit row are those of the driver process.
+/// The compensation reads the request.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_starts_a_compensation_as_the_driver_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let slot = fleet_slot_shards(N).unwrap()[1];
+    let root_of_driver = start_with(
+        &client,
+        "park_flow",
+        &id_on("park_flow", slot, "root-d"),
+        Value::Null,
+    )
+    .await;
+    let root_of_front = start_with(
+        &client,
+        "park_flow",
+        &id_on("park_flow", slot, "root-f"),
+        Value::Null,
+    )
+    .await;
+    let path = |root: &str| format!("/harvest/workflows/{root}/agent-compensation");
+    let request = |root: &str| json!({ "calls": [{ "exec": root, "step": 1, "call_id": "w1" }] });
+
+    let from_driver = call(&client, &path(&root_of_driver), &request(&root_of_driver)).await;
+    assert_eq!(from_driver.0, 201, "{from_driver:?}");
+    let from_front = front.call("POST", &path(&root_of_front), &request(&root_of_front));
+    assert_eq!(from_front.0, 201, "{from_front:?}");
+    let run = from_front.1["execution_id"]
+        .as_str()
+        .expect("a run")
+        .to_owned();
+    let mut driver_ids = ids_of(&from_driver);
+    driver_ids.extend([compensation_workflow_id(&root_of_driver), root_of_driver]);
+    let mut front_ids = ids_of(&from_front);
+    front_ids.extend([
+        compensation_workflow_id(&root_of_front),
+        root_of_front.clone(),
+    ]);
+    assert_eq!(
+        masked(from_front, &front_ids),
+        masked(from_driver, &driver_ids)
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let done = loop {
+        let (status, body) = driver_get(&client, &format!("/harvest/workflows/{run}")).await;
+        if status == 200 && body["execution"]["state"] == "COMPLETED" {
+            break body["execution"].clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the compensation never completes: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(
+        done["output"]["request"]["calls"][0]["exec"],
+        json!(root_of_front),
+        "{done}"
+    );
+    let rows = audit_of(&client, "workflow.agent_answer").await;
+    let statuses: Vec<Value> = rows.iter().map(|row| row["status"].clone()).collect();
+    assert_eq!(
+        statuses,
+        [json!("succeeded"), json!("succeeded")],
+        "{rows:?}"
+    );
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A front update-with-start starts a run of the driver process and admits
+/// its update. The result of the handler comes back through the inbox, so
+/// the answer is that of the driver process. A refusal answers the body of
+/// the driver process, and each call writes one audit row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_update_with_start_answers_the_update_result_of_the_driver_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let slot = fleet_slot_shards(N).unwrap()[1];
+    let path = "/harvest/workflows/update_flow/update-with-start";
+    let body = |id: &str, update: &str| json!({ "workflow_id": id, "update_name": update, "update_args": 7 });
+
+    for update in ["add", "nope"] {
+        let from_driver = call(
+            &client,
+            path,
+            &body(&id_on("update_flow", slot, &format!("{update}-d")), update),
+        )
+        .await;
+        let from_front = front.call(
+            "POST",
+            path,
+            &body(&id_on("update_flow", slot, &format!("{update}-f")), update),
+        );
+        if update == "add" {
+            assert_eq!(from_driver.0, 201, "{from_driver:?}");
+            assert_eq!(
+                from_driver.1["result"],
+                json!({ "added": 7 }),
+                "{from_driver:?}"
+            );
+        } else {
+            assert!(from_driver.0 >= 400, "{from_driver:?}");
+        }
+        let (driver_ids, front_ids) = (ids_of(&from_driver), ids_of(&from_front));
+        assert_eq!(
+            masked(without_request_id(from_front), &front_ids),
+            masked(without_request_id(from_driver), &driver_ids),
+            "{update}"
+        );
+    }
+    let rows = audit_of(&client, "workflow.update_with_start").await;
+    let statuses: Vec<Value> = rows.iter().map(|row| row["status"].clone()).collect();
+    assert_eq!(statuses.len(), 4, "{rows:?}");
+    assert_eq!(statuses[0], statuses[1], "{rows:?}");
+    assert_eq!(statuses[2], statuses[3], "{rows:?}");
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+// ── Front holds and overrides that the driver runs ──────────────────────────
+
+/// An answer with each field named in `volatile` removed at any depth, and
+/// with its request id removed. A field of a clock or of a fresh row
+/// differs between two calls.
+fn steady(answer: (u16, Value), volatile: &[&str]) -> (u16, Value) {
+    fn strip(value: &mut Value, volatile: &[&str]) {
+        match value {
+            Value::Object(object) => {
+                object.retain(|key, _| key != "request_id" && !volatile.contains(&key.as_str()));
+                object.values_mut().for_each(|value| strip(value, volatile));
+            }
+            Value::Array(items) => items.iter_mut().for_each(|value| strip(value, volatile)),
+            _ => {}
+        }
+    }
+    let (status, mut body) = answer;
+    strip(&mut body, volatile);
+    (status, body)
+}
+
+/// A front answer and a driver answer of one route, with their own
+/// targets masked and their volatile fields removed.
+fn same_answer(
+    (from_front, front_ids): ((u16, Value), &[String]),
+    (from_driver, driver_ids): ((u16, Value), &[String]),
+    volatile: &[&str],
+    what: &str,
+) {
+    assert_eq!(
+        masked(steady(from_front, volatile), front_ids),
+        masked(steady(from_driver, volatile), driver_ids),
+        "{what}"
+    );
+}
+
+/// Start one `park_flow` run for the driver process and one for the front,
+/// on one slot. Returns the workflow ids and the runs.
+async fn two_parked(client: &TestClient, prefix: &str) -> ([String; 2], [String; 2]) {
+    let slot = fleet_slot_shards(N).unwrap()[1];
+    let ids = [
+        id_on("park_flow", slot, &format!("{prefix}-d")),
+        id_on("park_flow", slot, &format!("{prefix}-f")),
+    ];
+    let runs = [
+        start_with(client, "park_flow", &ids[0], Value::Null).await,
+        start_with(client, "park_flow", &ids[1], Value::Null).await,
+    ];
+    (ids, runs)
+}
+
+/// A front pauses and resumes a run of the driver process, by its run id
+/// and by its workflow id. Each answer and each audit row is that of the
+/// driver process. An unknown run answers the refusal of the driver
+/// process.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_pauses_and_resumes_a_run_as_the_driver_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let (ids, runs) = two_parked(&client, "pause").await;
+    let volatile = ["paused_at", "pause_duration_secs"];
+    let by_run = |run: &str, verb: &str| format!("/harvest/workflows/{run}/{verb}");
+    let by_id = |id: &str, verb: &str| format!("/harvest/workflows/by-id/park_flow/{id}/{verb}");
+    let reason = json!({ "reason": "maintenance" });
+
+    for (verb, body) in [("pause", &reason), ("resume", &Value::Null)] {
+        let from_driver = call(&client, &by_run(&runs[0], verb), body).await;
+        assert_eq!(from_driver.0, 200, "{verb}: {from_driver:?}");
+        let from_front = front.call("POST", &by_run(&runs[1], verb), body);
+        same_answer(
+            (from_front, &runs[1..]),
+            (from_driver, &runs[..1]),
+            &volatile,
+            verb,
+        );
+    }
+    let file = slot_file(&client, fleet_slot_shards(N).unwrap()[1]);
+    assert_eq!(state_in(&file, &runs[1]).as_deref(), Some("RUNNING"));
+    for (verb, body) in [("pause", &reason), ("resume", &Value::Null)] {
+        let from_driver = call(&client, &by_id(&ids[0], verb), body).await;
+        assert_eq!(from_driver.0, 200, "by id {verb}: {from_driver:?}");
+        let from_front = front.call("POST", &by_id(&ids[1], verb), body);
+        same_answer(
+            (from_front, &[ids[1].clone(), runs[1].clone()]),
+            (from_driver, &[ids[0].clone(), runs[0].clone()]),
+            &volatile,
+            verb,
+        );
+    }
+
+    let unknown = ExecutionId::new().to_string();
+    let from_driver = call(&client, &by_run(&unknown, "pause"), &reason).await;
+    assert_eq!(from_driver.0, 404, "{from_driver:?}");
+    let from_front = front.call("POST", &by_run(&unknown, "pause"), &reason);
+    assert_eq!(steady(from_front, &[]), steady(from_driver, &[]));
+
+    let rows = audit_of(&client, autumn_harvest::audit::OP_WORKFLOW_PAUSE).await;
+    assert_eq!(statuses_of(&rows, &runs[1]), statuses_of(&rows, &runs[0]));
+    assert_eq!(statuses_of(&rows, &runs[1]).len(), 2, "{rows:?}");
+    assert_eq!(statuses_of(&rows, &unknown).len(), 2, "{rows:?}");
+    let rows = audit_of(&client, autumn_harvest::audit::OP_WORKFLOW_RESUME).await;
+    assert_eq!(statuses_of(&rows, &runs[1]), statuses_of(&rows, &runs[0]));
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A front holds and releases a queue and an activity type in each file,
+/// as the driver process does. The answers list the same files, and each
+/// call writes one audit row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_holds_a_queue_and_an_activity_in_each_file_as_the_driver_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let volatile = ["paused_at", "paused_duration_secs"];
+    let names = |kind: &str| [format!("{kind}-of-driver"), format!("{kind}-of-front")];
+    let routes = [
+        (
+            "queue",
+            "/harvest/admin/queues",
+            json!({ "reason": "maintenance" }),
+        ),
+        (
+            "activity",
+            "/harvest/activities",
+            json!({ "reason": "maintenance" }),
+        ),
+    ];
+    for (kind, base, reason) in &routes {
+        let [of_driver, of_front] = names(kind);
+        for (verb, body) in [("pause", reason), ("resume", &json!({}))] {
+            let from_driver = call(&client, &format!("{base}/{of_driver}/{verb}"), body).await;
+            assert_eq!(from_driver.0, 200, "{kind} {verb}: {from_driver:?}");
+            assert!(
+                from_driver.1["shards"]
+                    .as_array()
+                    .is_some_and(|shards| shards.len() > 1),
+                "the hold reaches each file: {from_driver:?}"
+            );
+            let from_front = front.call("POST", &format!("{base}/{of_front}/{verb}"), body);
+            same_answer(
+                (from_front, std::slice::from_ref(&of_front)),
+                (from_driver, std::slice::from_ref(&of_driver)),
+                &volatile,
+                &format!("{kind} {verb}"),
+            );
+        }
+    }
+    for operation in [
+        autumn_harvest::audit::OP_QUEUE_PAUSE,
+        autumn_harvest::audit::OP_QUEUE_RESUME,
+        autumn_harvest::audit::OP_ACTIVITY_PAUSE,
+        autumn_harvest::audit::OP_ACTIVITY_RESUME,
+    ] {
+        let rows = audit_of(&client, operation).await;
+        let kind = operation.split('.').next().unwrap_or_default();
+        let [of_driver, of_front] = names(kind);
+        assert_eq!(
+            statuses_of(&rows, &of_front),
+            statuses_of(&rows, &of_driver),
+            "{operation}"
+        );
+        assert_eq!(statuses_of(&rows, &of_front), [json!("succeeded")]);
+    }
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// The first backing-off task of `exec` in the file at `path`.
+async fn backing_off_task(path: &Path, exec: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let later = jiff::Timestamp::now().as_millisecond() + 10_000;
+        let found = rusqlite::Connection::open(path).ok().and_then(|conn| {
+            conn.query_row(
+                "SELECT task_id FROM harvest_tasks \
+                 WHERE exec_id = ?1 AND state = 'PENDING' AND attempt = 1 AND run_at > ?2",
+                rusqlite::params![exec, later],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+        });
+        if let Some(task) = found {
+            return task;
+        }
+        assert!(Instant::now() < deadline, "no backing-off task of {exec}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A front runs a retry-now and a fail-now of a task of the driver process.
+/// Each answer and each audit row is that of the driver process. An
+/// unknown task answers the `404` of the driver process.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_retries_and_fails_a_task_as_the_driver_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let slot = fleet_slot_shards(N).unwrap()[1];
+    let file = slot_file(&client, slot);
+    let mut runs = Vec::new();
+    for name in ["retry-d", "retry-f", "fail-d", "fail-f"] {
+        let id = id_on("backoff_flow", slot, name);
+        let exec = start_with(&client, "backoff_flow", &id, json!(7)).await;
+        let task = backing_off_task(&file, &exec).await;
+        runs.push([exec, task]);
+    }
+    let route = |[exec, task]: &[String; 2], verb: &str| {
+        format!("/harvest/workflows/{exec}/activities/{task}/{verb}")
+    };
+
+    let from_driver = call(&client, &route(&runs[0], "retry-now"), &Value::Null).await;
+    assert_eq!(from_driver.0, 202, "{from_driver:?}");
+    assert_eq!(from_driver.1["advanced"], true, "{from_driver:?}");
+    let from_front = front.call("POST", &route(&runs[1], "retry-now"), &Value::Null);
+    same_answer(
+        (from_front, &runs[1]),
+        (from_driver, &runs[0]),
+        &["next_retry_at"],
+        "retry-now",
+    );
+    for [exec, _] in &runs[..2] {
+        eventually(Duration::from_secs(10), "the retried run completes", || {
+            state_in(&file, exec).as_deref() == Some("COMPLETED")
+        })
+        .await;
+    }
+
+    let reason = json!({ "reason": "operator" });
+    let from_driver = call(&client, &route(&runs[2], "fail-now"), &reason).await;
+    assert!(from_driver.0 >= 400, "{from_driver:?}");
+    let from_front = front.call("POST", &route(&runs[3], "fail-now"), &reason);
+    same_answer(
+        (from_front, &runs[3]),
+        (from_driver, &runs[2]),
+        &[],
+        "fail-now",
+    );
+
+    let unknown = [runs[0][0].clone(), uuid::Uuid::new_v4().to_string()];
+    for verb in ["retry-now", "fail-now"] {
+        let from_driver = call(&client, &route(&unknown, verb), &json!({})).await;
+        assert_eq!(from_driver.0, 404, "{verb}: {from_driver:?}");
+        let from_front = front.call("POST", &route(&unknown, verb), &json!({}));
+        assert_eq!(steady(from_front, &[]), steady(from_driver, &[]), "{verb}");
+    }
+    for operation in [
+        autumn_harvest::audit::OP_ACTIVITY_RETRY_NOW,
+        autumn_harvest::audit::OP_ACTIVITY_FAIL_NOW,
+    ] {
+        let rows = audit_of(&client, operation).await;
+        let index = usize::from(operation.ends_with("fail_now")) * 2;
+        assert_eq!(
+            statuses_of(&rows, &runs[index + 1][1]),
+            statuses_of(&rows, &runs[index][1]),
+            "{operation}"
+        );
+        assert_eq!(statuses_of(&rows, &unknown[1]).len(), 2, "{operation}");
+    }
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A front settles and beats an external token through the driver
+/// process. An unknown token answers the `404` of the driver process, and
+/// each settle writes the audit row of the driver process.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_external_token_call_answers_as_the_driver_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let token = uuid::Uuid::new_v4().to_string();
+    let calls = [
+        ("complete", json!({ "output": { "ok": true } })),
+        ("fail", json!({ "error": "denied" })),
+        ("heartbeat", json!({ "extend_by_secs": 60 })),
+    ];
+    for (verb, body) in &calls {
+        let path = format!("/harvest/activities/external/{token}/{verb}");
+        let from_driver = call(&client, &path, body).await;
+        assert_eq!(from_driver.0, 404, "{verb}: {from_driver:?}");
+        let from_front = front.call("POST", &path, body);
+        assert_eq!(steady(from_front, &[]), steady(from_driver, &[]), "{verb}");
+    }
+    for operation in [
+        autumn_harvest::audit::OP_EXTERNAL_ACTIVITY_COMPLETE,
+        autumn_harvest::audit::OP_EXTERNAL_ACTIVITY_FAIL,
+    ] {
+        let rows = audit_of(&client, operation).await;
+        assert_eq!(
+            statuses_of(&rows, &token),
+            [json!("failed"), json!("failed")],
+            "{operation}"
+        );
+    }
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A front sets and clears the pacing override of a start throttle and of
+/// an activity rate limit, and sets a rate-limit bucket. Each answer and
+/// each audit row is that of the driver process, and the driver process
+/// reads each change.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_sets_and_clears_the_pacing_overrides_as_the_driver_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let volatile = ["expires_at", "override_expires_at"];
+    let overrides = [
+        (
+            "/harvest/admin/start-throttle/paced_flow/override",
+            json!({ "refill_per_sec": 2.0, "burst": 3.0, "ttl_secs": 600 }),
+        ),
+        (
+            "/harvest/admin/rate-limits/paced_step/override",
+            json!({ "refill_rate": 2.0, "burst": 3.0, "ttl_secs": 600 }),
+        ),
+    ];
+    for (path, body) in &overrides {
+        let from_front = front.call("POST", path, body);
+        assert_eq!(from_front.0, 200, "{path}: {from_front:?}");
+        let from_driver = call(&client, path, body).await;
+        same_answer((from_front, &[]), (from_driver, &[]), &volatile, path);
+        let from_front = front.call("DELETE", path, &Value::Null);
+        assert_eq!(from_front.0, 200, "{path}: {from_front:?}");
+        let from_driver = send(&client, "DELETE", path, &Value::Null).await;
+        same_answer((from_front, &[]), (from_driver, &[]), &volatile, path);
+    }
+
+    let bucket = json!({ "refill_rate": 4.0, "burst": 8.0 });
+    let from_front = front.call("POST", "/harvest/admin/rate-limits/front-key", &bucket);
+    let from_driver = call(&client, "/harvest/admin/rate-limits/driver-key", &bucket).await;
+    assert_eq!(from_driver, (200, json!({ "ok": true })));
+    assert_eq!(from_front, from_driver);
+    let (status, buckets) = driver_get(&client, "/harvest/admin/rate-limits").await;
+    assert_eq!(status, 200, "{buckets}");
+    assert!(buckets.to_string().contains("front-key"), "{buckets}");
+
+    for (operation, target) in [
+        (
+            autumn_harvest::audit::OP_START_THROTTLE_PACING_OVERRIDE_SET,
+            None,
+        ),
+        (
+            autumn_harvest::audit::OP_START_THROTTLE_PACING_OVERRIDE_CLEAR,
+            None,
+        ),
+        (
+            autumn_harvest::audit::OP_RATE_LIMIT_PACING_OVERRIDE_SET,
+            None,
+        ),
+        (
+            autumn_harvest::audit::OP_RATE_LIMIT_PACING_OVERRIDE_CLEAR,
+            None,
+        ),
+        ("rate_limit_override", Some("front-key")),
+    ] {
+        let rows = audit_of(&client, operation).await;
+        let statuses: Vec<Value> = rows
+            .iter()
+            .filter(|row| target.is_none_or(|target| row["target_id"] == target))
+            .map(|row| row["status"].clone())
+            .collect();
+        let expected = if target.is_some() { 1 } else { 2 };
+        assert_eq!(
+            statuses,
+            vec![json!("succeeded"); expected],
+            "{operation}: {rows:?}"
+        );
+    }
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A front creates and lifts an admission gate in the file of the driver
+/// process. Each answer is that of the driver process, a refusal keeps
+/// its flat body, and the driver process lists the gate of the front.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_creates_and_lifts_a_gate_as_the_driver_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let path = "/harvest/admin/gates";
+    let volatile = ["id", "created_at"];
+    let gate =
+        json!({ "scope_kind": "workflow_name", "scope_value": "park_flow", "reason": "freeze" });
+
+    let from_front = front.call("POST", path, &gate);
+    assert_eq!(from_front.0, 201, "{from_front:?}");
+    let id = from_front.1["id"].as_str().expect("a gate id").to_owned();
+    let from_driver = call(&client, path, &gate).await;
+    let driver_id = from_driver.1["id"].as_str().expect("a gate id").to_owned();
+    same_answer((from_front, &[]), (from_driver, &[]), &volatile, "create");
+    let (status, listed) = driver_get(&client, path).await;
+    assert_eq!(status, 200, "{listed}");
+    assert!(listed.to_string().contains(&id), "{listed}");
+
+    let blank = json!({ "scope_kind": "fleet", "reason": "" });
+    let from_driver = call(&client, path, &blank).await;
+    assert_eq!(from_driver.0, 400, "{from_driver:?}");
+    assert_eq!(front.call("POST", path, &blank), from_driver);
+
+    let lift = |id: &str| format!("{path}/{id}");
+    assert_eq!(
+        front.call("DELETE", &lift(&id), &Value::Null),
+        (200, json!({ "lifted": true }))
+    );
+    assert_eq!(
+        send(&client, "DELETE", &lift(&driver_id), &Value::Null).await,
+        (200, json!({ "lifted": true }))
+    );
+    assert_eq!(
+        front.call("DELETE", &lift(&id), &Value::Null),
+        (200, json!({ "lifted": false }))
+    );
+    let rows = audit_of(&client, autumn_harvest::audit::OP_GATE_LIFT).await;
+    assert_eq!(statuses_of(&rows, &id), [json!("succeeded")]);
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A front creates, fills and deletes a calendar in the file of the driver
+/// process. Each answer is that of the driver process, refusals included.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_writes_a_calendar_as_the_driver_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let volatile = ["created_at", "updated_at"];
+    let names = ["cal-d".to_owned(), "cal-f".to_owned()];
+    let create = |name: &str| json!({ "name": name, "description": "holidays" });
+
+    let from_driver = call(&client, "/harvest/calendars", &create(&names[0])).await;
+    assert_eq!(from_driver.0, 201, "{from_driver:?}");
+    let from_front = front.call("POST", "/harvest/calendars", &create(&names[1]));
+    same_answer(
+        (from_front, &names[1..]),
+        (from_driver, &names[..1]),
+        &volatile,
+        "create",
+    );
+    let from_driver = call(&client, "/harvest/calendars", &create(&names[1])).await;
+    assert_eq!(from_driver.0, 409, "{from_driver:?}");
+    let from_front = front.call("POST", "/harvest/calendars", &create(&names[0]));
+    same_answer(
+        (from_front, &names[..1]),
+        (from_driver, &names[1..]),
+        &[],
+        "taken",
+    );
+
+    let dates = json!({ "exclusion_dates": ["2027-01-01", "2027-12-25"] });
+    let path = "/harvest/calendars/cal-f";
+    assert_eq!(front.call("PUT", path, &dates), (204, Value::Null));
+    let (status, detail) = driver_get(&client, path).await;
+    assert_eq!(status, 200, "{detail}");
+    assert!(detail.to_string().contains("2027-12-25"), "{detail}");
+    assert_eq!(front.call("DELETE", path, &Value::Null), (204, Value::Null));
+    assert_eq!(driver_get(&client, path).await.0, 404);
+    let from_driver = send(&client, "DELETE", path, &Value::Null).await;
+    assert_eq!(from_driver.0, 404, "{from_driver:?}");
+    assert_eq!(
+        steady(front.call("DELETE", path, &Value::Null), &[]),
+        steady(from_driver, &[])
+    );
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A front changes the run defaults of a workflow type and the defaults of
+/// an activity type. The job that moves the stored rows reaches the
+/// control file through the driver process, so the answer is that of the
+/// driver process.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_type_default_change_reaches_the_control_file_as_the_driver_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let volatile = ["created_at", "updated_at"];
+    let changes = [
+        (
+            "/harvest/admin/workflow-types/park_flow/run-defaults",
+            json!({ "sla_secs": 600, "recompute_in_flight": true }),
+            "recompute",
+        ),
+        (
+            "/harvest/admin/activity-types/capped_step/defaults",
+            json!({ "max_concurrent": 2 }),
+            "cap_rewrite",
+        ),
+    ];
+    for (path, body, report) in &changes {
+        let from_driver = send(&client, "PATCH", path, body).await;
+        assert_eq!(from_driver.0, 200, "{path}: {from_driver:?}");
+        let unavailable = from_driver.1[report]["unavailable_shards"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            unavailable.iter().all(|shard| shard["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("does not fan out"))),
+            "the driver process reaches the control file: {from_driver:?}"
+        );
+        let from_front = front.call("PATCH", path, body);
+        same_answer((from_front, &[]), (from_driver, &[]), &volatile, path);
+    }
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A front sets and clears a fairness weight in each file, as the driver
+/// process does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_sets_and_clears_a_fairness_weight_as_the_driver_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    drive_every_slot(&client).await;
+    let keys = ["key-d".to_owned(), "key-f".to_owned()];
+    let path = |key: &str| format!("/harvest/admin/queues/default/fairness/{key}");
+    let weight = json!({ "weight": 2.5 });
+    let volatile = ["updated_at", "created_at"];
+
+    let from_driver = call(&client, &path(&keys[0]), &weight).await;
+    assert_eq!(from_driver.0, 200, "{from_driver:?}");
+    let from_front = front.call("POST", &path(&keys[1]), &weight);
+    same_answer(
+        (from_front, &keys[1..]),
+        (from_driver, &keys[..1]),
+        &volatile,
+        "set",
+    );
+    let from_driver = send(&client, "DELETE", &path(&keys[0]), &Value::Null).await;
+    assert_eq!(from_driver.0, 200, "{from_driver:?}");
+    let from_front = front.call("DELETE", &path(&keys[1]), &Value::Null);
+    same_answer(
+        (from_front, &keys[1..]),
+        (from_driver, &keys[..1]),
+        &volatile,
+        "clear",
+    );
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A front sets and releases the legal hold of a run of the driver
+/// process. Each answer and each audit row is that of the driver process.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_sets_and_releases_a_legal_hold_as_the_driver_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let (_, runs) = two_parked(&client, "hold").await;
+    let volatile = ["legal_hold_set_at", "hold_until", "created_at"];
+    let reason = json!({ "reason": "litigation" });
+    for (verb, body) in [
+        ("legal-hold", &reason),
+        ("legal-hold/release", &Value::Null),
+    ] {
+        let from_driver = call(
+            &client,
+            &format!("/harvest/workflows/{}/{verb}", runs[0]),
+            body,
+        )
+        .await;
+        assert_eq!(from_driver.0, 200, "{verb}: {from_driver:?}");
+        let from_front = front.call(
+            "POST",
+            &format!("/harvest/workflows/{}/{verb}", runs[1]),
+            body,
+        );
+        same_answer(
+            (from_front, &runs[1..]),
+            (from_driver, &runs[..1]),
+            &volatile,
+            verb,
+        );
+    }
+    for operation in [
+        autumn_harvest::audit::OP_LEGAL_HOLD_SET,
+        autumn_harvest::audit::OP_LEGAL_HOLD_RELEASE,
+    ] {
+        let rows = audit_of(&client, operation).await;
+        assert_eq!(
+            statuses_of(&rows, &runs[1]),
+            [json!("succeeded")],
+            "{operation}"
+        );
+    }
     fleet_of(&client).database_fleet().close_all().await;
 }

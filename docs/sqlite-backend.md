@@ -2382,16 +2382,50 @@ driver runs one batch per tick with
 Key activation and retirement with the key state table are not ported.
 Retire a key only when the progress report shows no row under it.
 
-### Payload store and the fan-out result writer
+### Payload store, the offload and the fan-out result writer
 
 `SqliteRuntime::set_payload_offloader` installs the `PayloadStore` of the
-app, behind its `PayloadOffloader`. A fan-out with
-`FanOutOptions::with_result_writer(true)` then stores each result in the
-store, as on Postgres. The blob holds the result under the payload codecs.
+app, behind its `PayloadOffloader`. Each payload field of an appended event
+that passes the offload threshold then goes to the store, as on Postgres:
+
+- The codec function `harvest_encode_event` encodes the event first, then
+  moves each field over the threshold to the store. So the blob holds the
+  ciphertext of a codec. A small reference replaces the field in history.
+  The shared `PayloadOffloader` does the work, so no rule is copied.
+- The payload fields are the input, the output, the payload, the details,
+  the value and the scheduled carryover of an event. So an activity input
+  and result, a signal payload, a child input and result, a
+  continue-as-new input and a run output each go to the store. The start
+  input of a run goes too, because this runtime appends its start event.
+- The trigger `harvest_events_payload_refs_trg` adds one
+  `harvest_payload_refs` row for each reference, in the transaction of the
+  event. A fork and a reset copy stored rows, so the copy takes its own
+  reference rows the same way.
+- Each replay load, `SqliteRuntime::load_history` and each
+  `SqliteReader` with `set_payload_store` read each referenced field back
+  from the store, check its checksum and length, and then decode it. The
+  history page and the timed history serve the stored rows with the
+  references, as the Postgres operator reads do.
+- The context skips the activity input cap and the continue-as-new input
+  cap for a payload over the threshold, and the worker skips the result
+  cap, as on Postgres. A cross-type successor and a fork override output
+  skip their caps in the same way. The history byte cap counts the stored
+  reference. The caps at the edge stay: a start input and a signal payload
+  still meet their caps, as the Postgres client checks them.
+- Erasure replaces each reference with its tombstone, as on Postgres. The
+  reference rows stay, so the purge of the run releases the blobs.
+- A store call runs to its end inside the write, so the file stays locked
+  during an upload. On a worker thread of a multi-thread Tokio runtime,
+  the runtime first moves its other tasks away. On a current-thread
+  runtime, a store call must finish without the reactor of that runtime.
+
+A fan-out with `FanOutOptions::with_result_writer(true)` stores each result
+in the store, as on Postgres. The blob holds the result under the payload codecs.
 `ActivityCompleted.output` records a small reference, and one
 `harvest_payload_refs` row commits with that event. So each item adds the
 same few bytes to the history, whatever its result size. A stored result
-skips the result cap.
+skips the result cap. Its reference is already out of line, so the offload
+skips that event, as on Postgres.
 
 - A fan-out with the writer and no store fails the run with the Postgres
   configuration error.
@@ -2445,9 +2479,6 @@ that shares the store, open or closed.
   file that the scope does not name is invisible, and the sweep deletes
   that blob.
 
-The store holds writer results only. This backend does not move an
-over-threshold payload out of line, so the offload threshold has no effect
-and the input caps still apply. That gap is #2945.
 
 ---
 
@@ -3346,6 +3377,26 @@ write ──► post (front id, file key, op) to harvest_fleet_inbox: PENDING
   request there. A signal by workflow id resolves its key on the driver, in
   the command that delivers it. So the
   answer, a refusal included, is the answer of the driver.
+- **Later writes take one generic op.** The op `write` holds a typed
+  write, and its answer `wrote` holds the output of the driver. Each write
+  has one copy of its code, and both the driver and a front run it. The
+  op and the answer list the JSON pointers of their payload fields, and an
+  erasure tombstones each one. These writes take the generic op:
+  signal-with-start (the route, the webhook and connector triggers, the
+  compensation route and the agent API), update-with-start, the redrive
+  of a completion delivery and the registration of a completion trigger.
+  The holds and the overrides take it too: the pause and the resume of a
+  run, a queue and an activity type, a legal hold, a fairness weight, a
+  retry-now and a fail-now, the settle and the heartbeat of an external
+  token, the throttle and rate-limit overrides, the rate-limit baseline,
+  a forced breaker, an admission gate, a calendar and each batch of a
+  type-defaults change.
+- **A read of driver memory goes the same way.** The circuit breakers
+  live in the memory of the driver. So `GET /admin/circuits` sends a
+  read write, and the driver records no applied row for it.
+  A driver of an older build refuses a write kind that it does not know
+  at once, with a `503` that names it, such as
+  `write:put_completion_trigger`.
 - **A query goes the same way.** A query and the list of query names
   replay the run with the workflow code of a runtime, so the front sends
   each one to the driver. A query only reads. The driver records no
@@ -3414,8 +3465,10 @@ Limits:
 - The first open after a takeover re-applies each relay row that a
   restored file lacks. It does not re-apply a front row. A front write
   that a lost file held is lost with it.
-- A pause, a resume, a reset and every other write on a front answers
-  `503`. So does a query, which replays on the driver.
+- Every write that a front does not forward answers `503` on a front,
+  such as a reset, a fork or a schedule edit. That `503` has no `Retry-After`,
+  because a retry meets the same front. A file that moves between two
+  drivers answers `503` with `Retry-After`.
 
 ### The write fence of a fleet file
 
@@ -3547,10 +3600,9 @@ backends, and each gap below has an issue under epic #2019. Most gaps are
 rejected by name until their issue ships. So a partial, silently-wrong
 implementation does not ship. The silent gaps follow the list.
 
-- The offload of an over-threshold payload to the payload store, the codec
-  column encoding of the context headers, the task rows, the schedule
-  inputs and the start buffers, and the activation and retirement of a
-  codec key with the key state table: #2945.
+- The codec column encoding of the context headers, the task rows, the
+  schedule inputs and the start buffers, and the activation and retirement
+  of a codec key with the key state table: #2945.
 - The audit row of a webhook or connector start: #2947. The runtime keeps the run tenant, the management API binds
   it, and retention honours the tenant ages. The cost hold runs, and each
   workflow write route writes its Postgres audit rows. Each agent option
@@ -3579,8 +3631,7 @@ a start-to-close timeout per the retry policy, and this backend seals it.
 Postgres applies the jitter of a retry policy, and this backend waits the
 base delay. `GET /admin/preflight` runs
 a subset of the Postgres checks. These gaps have no child issue yet, so they
-cite the epic. The offload threshold of a payload store is accepted and
-ignored too. The store holds fan-out writer results only (#2945).
+cite the epic.
 
 The `queue_name` of a completion trigger is accepted and ignored (#2948).
 

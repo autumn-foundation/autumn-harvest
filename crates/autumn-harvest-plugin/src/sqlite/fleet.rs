@@ -368,6 +368,7 @@ impl HarvestFleet {
                 ))
             })?;
         let codecs = registry.codecs.clone();
+        let offloader = registry.payload_offloader.clone();
         // The retention of a front runs no pass. It keeps the archiver of
         // the app, so the archived-history read of a front reads the same
         // archive.
@@ -381,6 +382,7 @@ impl HarvestFleet {
             path,
             Arc::clone(&self.shared.catalog),
             codecs,
+            offloader,
             Arc::new(retention),
             front,
         )
@@ -1376,7 +1378,10 @@ pub fn scoped<F: std::future::Future>(
 /// The refusal of an open of `key` whose Harvest file a sibling process
 /// drives. The sibling serves it. Retry after a tick, or on the sibling.
 pub fn driven_elsewhere(key: &FleetDbKey) -> HarvestSqliteError {
-    HarvestSqliteError::DrivenElsewhere { key: key.name() }
+    HarvestSqliteError::DrivenElsewhere {
+        key: key.name(),
+        retry: true,
+    }
 }
 
 /// The error of a background open of `key` with no room under `max_open`.

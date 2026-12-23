@@ -57,6 +57,7 @@ mod fanout;
 mod fence;
 mod fleet;
 mod fork_rerun;
+mod forwarded;
 mod front;
 mod gates;
 mod handle;
@@ -658,7 +659,8 @@ pub(crate) fn open_reader(
 ) -> Result<autumn_harvest_sqlite::SqliteReader, String> {
     autumn_harvest_sqlite::SqliteReader::open(path)
         .and_then(|reader| {
-            reader.set_payload_codecs(registry.codecs.clone())?;
+            reader
+                .set_payload_store(registry.codecs.clone(), registry.payload_offloader.clone())?;
             Ok(reader)
         })
         .map_err(|error| format!("cannot open a reader on {}: {error}", path.display()))
@@ -2360,6 +2362,7 @@ impl ControlBoot {
             self.path.clone(),
             Arc::clone(&self.catalog),
             registry.codecs.clone(),
+            registry.payload_offloader.clone(),
             Arc::new(Retention::new(&registry.retention).with_archiver(registry)),
             front,
         ))

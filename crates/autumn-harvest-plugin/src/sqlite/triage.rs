@@ -41,6 +41,7 @@ use serde::Deserialize;
 
 use super::HarvestSqliteError;
 use super::api::{ApiState, map_error, parse_exec};
+use super::forwarded::{ReleaseLegalHold, SetLegalHold};
 use super::ops::{Audit, audit_row};
 use crate::api::{
     EraseWorkflowPayloadsRequest, HarvestApiState, SetLegalHoldRequest, TriageWorkflowRequest,
@@ -185,10 +186,13 @@ async fn set_hold(
     let exec = parse_exec(&id)?;
     let handle = state.handle()?;
     let (actor, _, _) = crate::api::audit_context(&headers, &state.flags);
-    let result = handle
-        .run(move |runtime| runtime.set_legal_hold(exec, &reason, hold_until, &actor))
-        .await
-        .map_err(map_error)?;
+    let write = SetLegalHold {
+        exec,
+        reason,
+        hold_until,
+        actor,
+    };
+    let result = handle.forward(write).await;
     hold_reply(
         &state,
         &headers,
@@ -208,10 +212,7 @@ async fn release_hold(
 ) -> Result<Json<LegalHoldOutcome>, AutumnError> {
     let exec = parse_exec(&id)?;
     let handle = state.handle()?;
-    let result = handle
-        .run(move |runtime| runtime.release_legal_hold(exec))
-        .await
-        .map_err(map_error)?;
+    let result = handle.forward(ReleaseLegalHold { exec }).await;
     let labels = (OP_LEGAL_HOLD_RELEASE, RELEASE_ROUTE);
     hold_reply(&state, &headers, labels, exec, result).await
 }
@@ -222,7 +223,7 @@ async fn hold_reply(
     headers: &HeaderMap,
     labels: (&str, &str),
     exec: ExecutionId,
-    result: Result<LegalHoldOutcome, SqliteError>,
+    result: Result<LegalHoldOutcome, HarvestSqliteError>,
 ) -> Result<Json<LegalHoldOutcome>, AutumnError> {
     match result {
         Ok(outcome) => {
@@ -233,7 +234,7 @@ async fn hold_reply(
             let summary = error.to_string();
             let status = (STATUS_FAILED, Some(summary.as_str()));
             audit_exec(state, headers, labels, exec, status).await;
-            Err(refusal(error))
+            Err(map_error(error))
         }
     }
 }

@@ -425,9 +425,8 @@ async fn retention_archive_keeps_codec_ciphertext() {
 
 /// Mirrors `retention_archive_inflates_offloaded_ciphertext`.
 ///
-/// The drive of this backend never offloads a history payload. So the test
-/// puts an offload reference into the stored start event, as a Postgres
-/// writer stores it.
+/// The drive moves the start input to the store, because it passes the
+/// offload threshold. The archive inflates it and keeps the ciphertext.
 #[tokio::test]
 async fn retention_archive_inflates_offloaded_ciphertext() {
     let (_dir, path) = temp_db();
@@ -439,14 +438,17 @@ async fn retention_archive_inflates_offloaded_ciphertext() {
         16,
         Arc::new(NoOpMetrics),
     ));
+    rt.set_payload_offloader(Some(offloader)).unwrap();
     let exec = finish(
         &mut rt,
         "archive_wf",
         json!({ "secret": MARKER, "blob": "Q".repeat(1024) }),
     )
     .await;
-    offload_start_input(&path, exec, &offloader).await;
-    rt.set_payload_offloader(Some(offloader));
+    assert!(
+        is_offload_envelope(&stored_start_input(&path, exec)),
+        "the drive moves the start input to the store"
+    );
     let archiver = TestArchiver::default();
 
     let report = pass(&mut rt, &archiver).await;
@@ -456,33 +458,18 @@ async fn retention_archive_inflates_offloaded_ciphertext() {
     assert_archive_is_ciphertext(&docs[0]);
 }
 
-/// Replace the input of the stored start event of `exec` with an offload
-/// reference to its stored bytes.
-async fn offload_start_input(
-    path: &std::path::Path,
-    exec: ExecutionId,
-    offloader: &PayloadOffloader,
-) {
-    let mut raw = rusqlite::Connection::open(path).unwrap();
-    let (seq, stored): (i64, String) = raw
+/// The stored input of the start event of `exec`.
+fn stored_start_input(path: &std::path::Path, exec: ExecutionId) -> Value {
+    let raw = rusqlite::Connection::open(path).unwrap();
+    let stored: String = raw
         .query_row(
-            "SELECT seq, event_json FROM harvest_events WHERE exec_id = ?1 ORDER BY seq LIMIT 1",
+            "SELECT event_json FROM harvest_events WHERE exec_id = ?1 ORDER BY seq LIMIT 1",
             [exec.to_string()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| row.get(0),
         )
         .unwrap();
-    let mut event: Value = serde_json::from_str(&stored).unwrap();
-    assert!(is_codec_envelope(&event["data"]["input"]));
-    let refs = offloader.offload_event_value(&mut event).await.unwrap();
-    assert_eq!(refs.len(), 1, "the input is offloaded");
-    assert!(is_offload_envelope(&event["data"]["input"]));
-    autumn_harvest_sqlite::append_only::with_guard_off(&mut raw, |tx| {
-        tx.execute(
-            "UPDATE harvest_events SET event_json = ?1 WHERE exec_id = ?2 AND seq = ?3",
-            rusqlite::params![event.to_string(), exec.to_string(), seq],
-        )
-    })
-    .unwrap();
+    let event: Value = serde_json::from_str(&stored).unwrap();
+    event["data"]["input"].clone()
 }
 
 // ── Legal holds ──────────────────────────────────────────────────────────────

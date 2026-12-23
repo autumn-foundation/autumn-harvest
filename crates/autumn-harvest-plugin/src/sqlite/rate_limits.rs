@@ -33,6 +33,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::api::{ApiState, map_error};
+use super::forwarded::{ClearRateLimitOverride, SetRateLimit, SetRateLimitOverride};
 use super::handle::DeclaredRateLimit;
 use super::ops::{Audit, audit};
 use crate::api::{
@@ -127,13 +128,16 @@ async fn set_baseline(
     if request.burst < 1.0 {
         return Err(AutumnError::bad_request_msg("burst must be at least 1.0"));
     }
-    let target = key.clone();
     let written = state
         .handle()?
-        .run(move |runtime| runtime.set_rate_limit(&target, request.refill_rate, request.burst))
+        .forward(SetRateLimit {
+            key: key.clone(),
+            refill_rate: request.refill_rate,
+            burst: request.burst,
+        })
         .await
         .map_err(map_error)?;
-    let error = written.err().map(|error| error.to_string());
+    let error = written.err();
     let row = Audit {
         operation: "rate_limit_override",
         target_type: "rate_limit",
@@ -274,14 +278,18 @@ async fn set_override(
         target_id: Some(&key),
         route: SET_ROUTE,
     };
-    let target = key.clone();
-    let seed = (declared.refill_rate, declared.burst);
+    let write = SetRateLimitOverride {
+        key: key.clone(),
+        declared: (declared.refill_rate, declared.burst),
+        refill_rate: pacing.refill_rate,
+        burst: pacing.burst,
+        expires_at: pacing.expires_at,
+    };
     let written = match state.handle() {
         Ok(handle) => handle
-            .run(move |runtime| runtime.set_rate_limit_override(&target, seed, pacing))
+            .forward(write)
             .await
-            .map_err(|error| error.to_string())
-            .and_then(|outcome| outcome.map_err(|error| error.to_string())),
+            .map_err(|error| error.to_string()),
         Err(error) => return error.into_response(),
     };
     let (refill_rate, burst) = match written {
@@ -327,13 +335,12 @@ async fn clear_override(
         target_id: Some(&key),
         route: CLEAR_ROUTE,
     };
-    let target = key.clone();
+    let write = ClearRateLimitOverride { key: key.clone() };
     let written = match state.handle() {
         Ok(handle) => handle
-            .run(move |runtime| runtime.clear_rate_limit_override(&target))
+            .forward(write)
             .await
-            .map_err(|error| error.to_string())
-            .and_then(|outcome| outcome.map_err(|error| error.to_string())),
+            .map_err(|error| error.to_string()),
         Err(error) => return error.into_response(),
     };
     let baseline = match written {

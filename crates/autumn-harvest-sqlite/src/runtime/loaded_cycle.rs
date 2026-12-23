@@ -40,14 +40,6 @@ use super::terminal::{
     persist_terminal_pending_commands,
 };
 
-/// The offload threshold that a cycle passes when the runtime has a store.
-///
-/// The core context refuses a fan-out with a result writer and no threshold.
-/// This backend stores writer results only. It does not offload an
-/// over-threshold payload inline, so no payload may exceed this threshold.
-/// The input caps then still apply, as with no store.
-const WRITER_ONLY_OFFLOAD_THRESHOLD: u64 = u64::MAX;
-
 impl SqliteRuntime {
     /// Run exactly one decision cycle at logical time `now` (epoch milliseconds):
     /// replay/execute the workflow once, persist the resulting side effects, and
@@ -491,12 +483,13 @@ impl SqliteRuntime {
         // Issue #2468: the durable log sink. `None` keeps `ctx.logger()`
         // tracing only.
         let log_policy = self.log_policy;
-        // With a store, the writer check of a fan-out passes. No payload
-        // exceeds the threshold, so nothing offloads inline.
+        // With a store, each payload over the threshold goes to the store
+        // when it is appended. So the context skips the input caps for it,
+        // as on Postgres, and the writer check of a fan-out passes.
         let offload = self
             .payload_offloader
             .as_ref()
-            .map(|_| WRITER_ONLY_OFFLOAD_THRESHOLD);
+            .map(|offloader| offloader.threshold());
         // Issue #3009: workflow metrics go to the recorder of the runtime.
         let metrics = std::sync::Arc::clone(&self.metrics);
         // A typed call resolves the operator override here, as on a
