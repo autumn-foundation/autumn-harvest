@@ -159,6 +159,34 @@ const PAGE: i64 = 64;
 /// The most pages that one drain or one sweep reads.
 const PAGES: usize = 64;
 
+/// The page bounds of each pass over the inbox.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Paging {
+    /// The rows of one page.
+    page: i64,
+    /// The most pages that one pass reads.
+    pages: usize,
+}
+
+impl Paging {
+    /// The bounds of a deployment: [`PAGES`] pages of [`PAGE`] rows.
+    pub(crate) const DEFAULT: Self = Self {
+        page: PAGE,
+        pages: PAGES,
+    };
+
+    /// Bounds of `pages` pages of `page` rows each.
+    #[cfg(test)]
+    pub(crate) const fn new(page: i64, pages: usize) -> Self {
+        Self { page, pages }
+    }
+
+    /// Whether a page of `rows` rows is short, so the pass reached the end.
+    fn is_short(self, rows: usize) -> bool {
+        rows < usize::try_from(self.page).unwrap_or(usize::MAX)
+    }
+}
+
 /// The op of a row: a relay op, or the write of a front process.
 ///
 /// A relay op carries the tag `op`, and a front op the tag `front`. So a
@@ -195,6 +223,8 @@ pub struct Inbox {
     /// The watcher of the control database, or `None` for an in-memory
     /// one. Its wake ends the wait of a drain, a relay and a front.
     watch: Option<ControlWatch>,
+    /// The page bounds of each pass.
+    paging: Paging,
 }
 
 impl std::fmt::Debug for Inbox {
@@ -213,6 +243,20 @@ impl Inbox {
     ///
     /// Returns a message when no connection is available or the DDL fails.
     pub async fn open(pool: Pool<RuntimeConnection>, keep: Duration) -> Result<Self, String> {
+        Self::open_paged(pool, keep, Paging::DEFAULT).await
+    }
+
+    /// As [`open`](Self::open), with the page bounds `paging` for each
+    /// pass.
+    ///
+    /// # Errors
+    ///
+    /// As [`open`](Self::open).
+    pub(crate) async fn open_paged(
+        pool: Pool<RuntimeConnection>,
+        keep: Duration,
+        paging: Paging,
+    ) -> Result<Self, String> {
         let mut conn = pool
             .get()
             .await
@@ -233,6 +277,7 @@ impl Inbox {
             keep,
             fronts: std::sync::Mutex::default(),
             watch,
+            paging,
         })
     }
 
@@ -419,9 +464,9 @@ impl Inbox {
             .map_err(|error| error.to_string())?
             .unwrap_or(0);
         let mut cursor = (i64::MIN, String::new());
-        for _ in 0..PAGES {
+        for _ in 0..self.paging.pages {
             let page = self.pending_page(&name, &cursor).await?;
-            let last = page.len() < usize::try_from(PAGE).unwrap_or(usize::MAX);
+            let last = self.paging.is_short(page.len());
             for (id, op, posted_at) in page {
                 cursor = (posted_at, id.clone());
                 let (outcome, target) = match op {
@@ -505,9 +550,9 @@ impl Inbox {
         let mut changed = 0;
         let mut start = false;
         let mut cursor = (i64::MIN, String::new());
-        for _ in 0..PAGES {
+        for _ in 0..self.paging.pages {
             let page = self.pending_page(&name, &cursor).await?;
-            let last = page.len() < usize::try_from(PAGE).unwrap_or(usize::MAX);
+            let last = self.paging.is_short(page.len());
             for (id, op, posted_at) in page {
                 cursor = (posted_at, id.clone());
                 let outcome = match op {
@@ -551,7 +596,7 @@ impl Inbox {
             .bind::<BigInt, _>(cursor.0)
             .bind::<BigInt, _>(cursor.0)
             .bind::<Text, _>(cursor.1.clone())
-            .bind::<BigInt, _>(PAGE)
+            .bind::<BigInt, _>(self.paging.page)
             .load(&mut *conn)
             .await
             .map_err(|error| format!("inbox read: {error}"))?;
@@ -615,7 +660,7 @@ impl Inbox {
             .await
             .map_err(|error| format!("inbox read: no connection: {error}"))?;
         let rows: Vec<Row> = query
-            .bind::<BigInt, _>(PAGE)
+            .bind::<BigInt, _>(self.paging.page)
             .load(&mut *conn)
             .await
             .map_err(|error| format!("inbox read: {error}"))?;
@@ -710,7 +755,7 @@ impl Inbox {
     async fn forget_applied(&self, file: &HarvestSqlite) -> Result<usize, String> {
         let keep = i64::try_from(self.keep.as_millis()).unwrap_or(i64::MAX);
         let before = now_ms().saturating_sub(keep);
-        let limit = usize::try_from(PAGE).unwrap_or(usize::MAX);
+        let limit = usize::try_from(self.paging.page).unwrap_or(usize::MAX);
         let old = file
             .run(move |runtime| runtime.inbox_applied_before(before, limit))
             .await
@@ -839,7 +884,8 @@ impl InboxSweep {
         }
         let mut changed = 0;
         let mut cursor = String::new();
-        for _ in 0..PAGES {
+        let paging = self.inbox.paging;
+        for _ in 0..paging.pages {
             let page = match self.inbox.keys_page(&cursor, ranges.as_deref()).await {
                 Ok(page) => page,
                 Err(error) => {
@@ -847,7 +893,7 @@ impl InboxSweep {
                     return changed;
                 }
             };
-            let last = page.len() < usize::try_from(PAGE).unwrap_or(usize::MAX);
+            let last = paging.is_short(page.len());
             for name in page {
                 changed += self.drain_key(&name).await;
                 cursor = name;
@@ -1121,6 +1167,55 @@ mod tests {
             inbox.outcome("row").await.unwrap(),
             Some(InboxOutcome::Signal(SignalAnswer::Failed(_)))
         ));
+    }
+
+    /// More pending awaits of a live run than one drain reads never starve
+    /// a later row of the same file. Each drain resumes after the last row
+    /// of the drain before, and wraps to the oldest row at the end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pending_awaits_beyond_one_drain_never_starve_a_later_signal() {
+        const AWAITS: usize = 6;
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = Inbox::open_paged(
+            control(dir.path()),
+            Duration::from_secs(40),
+            Paging::new(2, 2),
+        )
+        .await
+        .expect("the inbox table");
+        let (harvest, driver) = file(&dir.path().join("slot.harvest.db"), 1);
+        let live = target(&harvest).await;
+        for n in 0..AWAITS {
+            let op = InboxOp::Await {
+                await_id: autumn_harvest::types::ExternalAwaitId::new(),
+                target: live,
+            };
+            inbox
+                .post(&format!("await-{n}"), &slot_key(), &op)
+                .await
+                .expect("post");
+        }
+        let signalled_run = target(&harvest).await;
+        inbox
+            .post("signal", &slot_key(), &signal(signalled_run))
+            .await
+            .expect("post");
+
+        // One drain reads two pages of two rows. The rows before the signal
+        // fill three such pages.
+        for _ in 0..3 {
+            inbox.drain(&harvest, &slot_key()).await.expect("drain");
+        }
+        assert!(
+            matches!(
+                inbox.outcome("signal").await.unwrap(),
+                Some(InboxOutcome::Signal(SignalAnswer::Delivered))
+            ),
+            "the signal after the awaits applies within a bounded number of drains"
+        );
+        assert_eq!(signalled(&harvest, signalled_run).await, 1);
+        assert_eq!(signals_of(&harvest, live).await, 0, "the live run waits");
+        driver.shutdown().await;
     }
 
     /// A drain forgets an applied row older than the keep window once the
