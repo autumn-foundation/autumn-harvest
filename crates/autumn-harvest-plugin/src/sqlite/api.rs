@@ -107,8 +107,9 @@ impl ApiState {
     }
 }
 
-/// The `503` of a route that needs the control Harvest before it runs here:
-/// before the boot ends, or while a sibling process drives the control file.
+/// The `503` of a route that needs the control Harvest. The control
+/// Harvest runs here only after the boot, and only while no sibling process
+/// drives the control file.
 fn no_control() -> AutumnError {
     AutumnError::service_unavailable_msg("the Harvest SQLite backend is not running yet")
 }

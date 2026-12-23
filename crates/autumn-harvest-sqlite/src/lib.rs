@@ -29,8 +29,8 @@
 //!   fails fast with [`SqliteError::DatabaseLocked`], before it changes the file.
 //!   The lock dies with its process, so a crash leaves no stale lock. A read-only
 //!   inspector connection still works. Do not delete the lock file while a
-//!   runtime runs. [`held_by_another_process`] probes the lock with no wait,
-//!   so a fleet host on a shared volume can refuse a file that a sibling
+//!   runtime runs. [`held_by_another_process`] probes the lock with no wait.
+//!   A fleet host on a shared volume uses it to refuse a file that a sibling
 //!   process drives (issue #2948).
 //! - **A fleet file fences each commit.** [`SqliteRuntime::open_fenced`] puts
 //!   a commit hook in front of each write, migration included. A closed

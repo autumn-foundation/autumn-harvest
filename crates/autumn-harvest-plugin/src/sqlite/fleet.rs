@@ -37,8 +37,9 @@ use std::time::{Duration, Instant};
 
 use autumn_harvest::shard::ShardRouter;
 use autumn_harvest::types::ShardId;
+use autumn_harvest_sqlite::SqliteError;
 use autumn_web::AppState;
-use autumn_web::db::fleet::{DatabaseFleet, FleetDatabase, FleetLifecycle};
+use autumn_web::db::fleet::{DatabaseFleet, FleetDatabase, FleetError, FleetLifecycle};
 use autumn_web::error::AutumnError;
 use autumn_web::fleet_layout::FleetDbKey;
 use autumn_web::reexports::axum;
@@ -50,7 +51,6 @@ use super::handle::Catalog;
 use super::handle::{HarvestSqlite, HarvestSqliteError};
 use super::replica::{IDENTITY_SUFFIX, Replicas, TARGET_SUFFIX};
 use super::wake::{WakeBook, WakeReport};
-use autumn_harvest_sqlite::SqliteError;
 
 /// How long a caller waits for a tenant driver that another task starts.
 const START_WAIT: Duration = Duration::from_secs(10);
@@ -527,12 +527,10 @@ impl HarvestFleet {
             }
             restored
         });
-        let restored = task
-            .await
-            .map_err(|error| autumn_web::db::fleet::FleetError::Restore {
-                name: key.name(),
-                detail: error.to_string(),
-            })?;
+        let restored = task.await.map_err(|error| FleetError::Restore {
+            name: key.name(),
+            detail: error.to_string(),
+        })?;
         Ok(restored?)
     }
 
@@ -787,16 +785,12 @@ impl Shared {
 
     /// The error of a fleet open of `key`. A refusal of the open hook for
     /// a sibling keeps its type.
-    fn typed(
-        &self,
-        key: &FleetDbKey,
-        error: autumn_web::db::fleet::FleetError,
-    ) -> HarvestSqliteError {
+    fn typed(&self, key: &FleetDbKey, error: FleetError) -> HarvestSqliteError {
         let marked = self
             .lock_siblings()
             .get(key)
             .is_some_and(|until| *until > Instant::now());
-        if marked && matches!(error, autumn_web::db::fleet::FleetError::Unavailable { .. }) {
+        if marked && matches!(error, FleetError::Unavailable { .. }) {
             return driven_elsewhere(key);
         }
         HarvestSqliteError::Fleet(error)

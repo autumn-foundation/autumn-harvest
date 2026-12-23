@@ -39,6 +39,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::fleet::HarvestFleet;
+use super::handle::HarvestSqliteError;
 
 /// DDL of the wake table on the control database.
 ///
@@ -798,7 +799,7 @@ async fn wake(fleet: &HarvestFleet, book: &WakeBook, key: &FleetDbKey) {
                 handle.settle().await?;
                 super::ledger::drain(&handle).await;
                 super::completion_callbacks::drain(&handle).await;
-                Ok::<(), crate::sqlite::HarvestSqliteError>(())
+                Ok::<(), HarvestSqliteError>(())
             };
             match tokio::time::timeout(WAKE_BUDGET, settle).await {
                 Ok(Ok(())) => {}
@@ -811,7 +812,7 @@ async fn wake(fleet: &HarvestFleet, book: &WakeBook, key: &FleetDbKey) {
             }
             drop(handle);
         }
-        Err(crate::sqlite::HarvestSqliteError::DrivenElsewhere { .. }) => {}
+        Err(HarvestSqliteError::DrivenElsewhere { .. }) => {}
         Err(error) => {
             tracing::warn!(tenant = %key, %error, "cannot start the woken tenant: it waits a minute");
             book.defer(key, generation);
