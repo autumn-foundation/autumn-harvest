@@ -37,7 +37,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use autumn_harvest::info::WorkflowInfo;
@@ -54,6 +54,7 @@ use autumn_harvest_plugin::sqlite::{
     tenant_harvest_file,
 };
 use autumn_harvest_sqlite::SqliteReader;
+use autumn_web::AppState;
 use autumn_web::config::{AutumnConfig, DatabaseConfig};
 use autumn_web::fleet_layout::FleetDbKey;
 use autumn_web::test::{TestApp, TestClient};
@@ -270,6 +271,15 @@ fn control_pool(
 
 /// Boot one process of the deployment in `dir`.
 fn boot(dir: &Path, scheduled: bool) -> TestClient {
+    boot_with(dir, scheduled, |_| {})
+}
+
+/// As [`boot`], with `init` on the app state before the plugin boots.
+fn boot_with(
+    dir: &Path,
+    scheduled: bool,
+    init: impl FnOnce(&AppState) + Send + 'static,
+) -> TestClient {
     let control_db = dir.join("control.db");
     let mut config = AutumnConfig::default();
     config.database.url = Some(format!("sqlite://{}", control_db.display()));
@@ -277,6 +287,7 @@ fn boot(dir: &Path, scheduled: bool) -> TestClient {
         .config(config)
         .profile("dev")
         .with_db(control_pool(&control_db))
+        .state_initializer(init)
         .plugin(plugin(dir, scheduled))
         .build()
 }
@@ -933,17 +944,7 @@ async fn a_standby_waits_for_the_handoff_of_the_code_schedules() {
     use std::io::Write as _;
     let dir = tempfile::tempdir().unwrap();
     let control = control_file(dir.path());
-    // A boot with one file left a paused row of the schedule.
-    {
-        let mut runtime = autumn_harvest_sqlite::SqliteRuntime::open(&control).expect("open");
-        runtime.register_dag(&__autumn_dag_info_proc_dag());
-        runtime
-            .upsert_schedule(&every_slot_each_second())
-            .expect("the schedule");
-        runtime
-            .pause_schedule_with_reason("proc_dag", Some("incident 5"))
-            .expect("the pause");
-    }
+    control_with_a_paused_row(&control);
     // The owner takes the lock of the control file, then holds the handoff.
     let mut owner = Sibling::spawn_until(dir.path(), "handoff", &[], &[], "PROBE:LOCKED");
     let pipes = Mutex::new(Some(owner.take_pipes()));
@@ -988,6 +989,74 @@ async fn a_standby_waits_for_the_handoff_of_the_code_schedules() {
     }
     owner.kill();
     fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A control file with a paused row of the schedule, as a boot with one
+/// file left it.
+fn control_with_a_paused_row(control: &Path) {
+    let mut runtime = autumn_harvest_sqlite::SqliteRuntime::open(control).expect("open");
+    runtime.register_dag(&__autumn_dag_info_proc_dag());
+    runtime
+        .upsert_schedule(&every_slot_each_second())
+        .expect("the schedule");
+    runtime
+        .pause_schedule_with_reason("proc_dag", Some("incident 5"))
+        .expect("the pause");
+}
+
+/// The text of a panic payload.
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| {
+            payload
+                .downcast_ref::<&str>()
+                .map(|text| (*text).to_owned())
+        })
+        .unwrap_or_default()
+}
+
+/// The shutdown of the app ends the wait of a standby for the schedule
+/// handoff. The owner holds the lock of the control file and never commits
+/// the handoff. The app shuts down at the first read of the standby.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shutdown_ends_the_wait_for_the_schedule_handoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let control = control_file(dir.path());
+    control_with_a_paused_row(&control);
+    // The owner takes the lock of the control file and stops there.
+    let _owner = Sibling::spawn_until(dir.path(), "handoff", &[], &[], "PROBE:LOCKED");
+    let app: Arc<OnceLock<AppState>> = Arc::default();
+    let shut = Arc::clone(&app);
+    set_boot_hook(&control, move |step| {
+        if step == BootStep::StandbyRead
+            && let Some(state) = shut.get()
+        {
+            state.trigger_shutdown_for_test();
+        }
+    });
+
+    let (sender, outcome) = mpsc::channel();
+    let runtime = tokio::runtime::Handle::current();
+    let root = dir.path().to_owned();
+    std::thread::spawn(move || {
+        let _entered = runtime.enter();
+        let booted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(boot_with(&root, true, move |state| {
+                let _ = app.set(state.clone());
+            }));
+        }));
+        let _ = sender.send(booted.err().map(|payload| panic_text(&*payload)));
+    });
+    let failure = outcome
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the shutdown ends the wait for the schedule handoff")
+        .expect("the boot fails");
+    assert!(
+        failure.contains("the shutdown came before the schedule handoff"),
+        "{failure}"
+    );
 }
 
 /// A read of a file that the sibling drives uses a reader of this process
