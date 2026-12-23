@@ -345,7 +345,7 @@ async fn transition_backfill_exhausted_if_reached(
 // ── Schedule backfill ────────────────────────────────────────────
 
 /// Request body for `POST /admin/schedules/{id}/backfill`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScheduleBackfillRequest {
     #[serde(deserialize_with = "autumn_harvest::time::parse::de::required")]
     pub from: jiff::Timestamp,

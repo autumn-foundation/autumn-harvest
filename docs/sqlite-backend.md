@@ -3421,7 +3421,20 @@ write ──► post (front id, file key, op) to harvest_fleet_inbox: PENDING
   build policy, a build ramp, a compat pair, a retry-now and a fail-now, the settle and the heartbeat of an external
   token, the throttle and rate-limit overrides, the rate-limit baseline,
   a forced breaker, an admission gate, a calendar and each batch of a
-  type-defaults change.
+  type-defaults change. The run and operator writes take it too: a batch
+  reset, a batch start and its slot groups, a batch operation, a reset
+  and its dry run, a fork, a rerun, a DAG patch, trigger and retry, a
+  triage patch, an erasure and each trigger target cascade in another
+  slot file, each schedule write and backfill, and a retention run-now.
+- **A route renders a refusal on the driver.** The route of a reset, a
+  fork, a rerun, a DAG retry, a triage patch, an erasure and a schedule
+  write answers a refusal with a body and an audit summary of its own.
+  The driver renders that answer and sends the status, the body and the
+  summary back. So the front answers and audits as the driver does.
+- **A write of many runs, or of no run, leaves no row.** An erasure finds
+  the row of one run. A batch names many runs, and a schedule holds the
+  input of no run. So the front removes the row of such a write once it
+  holds the answer, as it does for a read.
 - **A read of driver memory goes the same way.** The circuit breakers
   live in the memory of the driver. So `GET /admin/circuits` sends a
   read write, and the driver records no applied row for it.
@@ -3496,10 +3509,8 @@ Limits:
 - The first open after a takeover re-applies each relay row that a
   restored file lacks. It does not re-apply a front row. A front write
   that a lost file held is lost with it.
-- Every write that a front does not forward answers `503` on a front,
-  such as a reset, a fork or a schedule edit. That `503` has no `Retry-After`,
-  because a retry meets the same front. A file that moves between two
-  drivers answers `503` with `Retry-After`.
+- A front forwards each write of the HTTP API and the MCP tools. A file
+  that moves between two drivers answers `503` with `Retry-After`.
 
 ### The write fence of a fleet file
 

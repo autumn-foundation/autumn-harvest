@@ -18,6 +18,8 @@
 use autumn_harvest::ExecutionId;
 use autumn_harvest::audit::{OP_DAG_PATCH, OP_DAG_TRIGGER, TARGET_DAG};
 use autumn_harvest::models::HarvestSchedule;
+use autumn_harvest::policy::{OverlapPolicy, Schedule};
+use autumn_harvest::schedule_patch::ScheduleOverridePatch;
 use autumn_harvest_sqlite::{
     ExecutionFilter, HistoryFilter, PagedEvent, SqliteError, SqliteReader, Stored,
 };
@@ -37,6 +39,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::api::{ApiState, map_error, parse_exec, summary_json};
+use super::forwarded::{Tri, on_driver};
+use super::front::Forward;
 use super::ops::{Audit, audit, expr_of};
 use super::schedule_forecast::harvest_row;
 use super::{HarvestSqlite, HarvestSqliteError};
@@ -380,34 +384,26 @@ async fn patch_inner(
             let error = AutumnError::not_found_msg(format!("dag '{dag_name}' is not registered"));
             return Err(refusal("dag not registered", error));
         }
-        let name = dag_name.to_owned();
-        let clear = request.clear_override;
-        let reason = request.reason.clone();
-        let outcome = handle
-            .run(move |runtime| {
-                if clear {
-                    runtime.clear_dag_override(&name).map(drop)
-                } else {
-                    runtime
-                        .set_dag_override(&name, &patch, &actor, reason.as_deref())
-                        .map(drop)
-                }
-            })
-            .await;
-        override_outcome(outcome)?;
+        let write = DagOverride {
+            name: dag_name.to_owned(),
+            clear: request.clear_override,
+            patch: WirePatch::of(patch),
+            actor,
+            reason: request.reason.clone(),
+        };
+        override_outcome(handle.forward(write).await)?;
     }
     if let Some(paused) = request.paused {
-        let name = dag_name.to_owned();
-        let outcome = handle
-            .run(move |runtime| runtime.set_dag_paused(&name, paused))
-            .await
-            .map_err(refused)?;
-        match outcome {
-            Err(SqliteError::ScheduleNotFound(_)) => {
+        let write = SetDagPaused {
+            name: dag_name.to_owned(),
+            paused,
+        };
+        match handle.forward(write).await {
+            Err(HarvestSqliteError::Sqlite(SqliteError::ScheduleNotFound(_))) => {
                 let error = AutumnError::not_found_msg(format!("dag '{dag_name}'"));
                 return Err(refusal("dag not found", error));
             }
-            other => other.map_err(|error| refused(error.into()))?,
+            other => other.map_err(refused)?,
         }
     }
     handle
@@ -425,19 +421,17 @@ async fn patch_inner(
 
 /// The answer of an override write. A value that the checks refuse is a
 /// `400`, as a `Config` error is on Postgres.
-fn override_outcome(
-    outcome: Result<Result<(), SqliteError>, HarvestSqliteError>,
-) -> Result<(), Refused> {
-    match outcome.map_err(refused)? {
+fn override_outcome(outcome: Result<(), HarvestSqliteError>) -> Result<(), Refused> {
+    match outcome {
         Ok(()) => Ok(()),
-        Err(SqliteError::InvalidSchedule(message)) => {
+        Err(HarvestSqliteError::Sqlite(SqliteError::InvalidSchedule(message))) => {
             let summary = format!("invalid schedule override: {message}");
             Err(refusal(
                 summary.clone(),
                 AutumnError::bad_request_msg(summary),
             ))
         }
-        Err(error) => Err(refused(error.into())),
+        Err(error) => Err(refused(error)),
     }
 }
 
@@ -514,29 +508,21 @@ async fn trigger_inner(
 ) -> Result<Response, AutumnError> {
     let handle = state.handle()?;
     registered(&handle, dag_name)?;
-    let name = dag_name.to_owned();
-    let exec = handle
-        .run(move |runtime| runtime.trigger_dag(&name, conf))
-        .await
-        .map_err(map_error)?
-        .map_err(trigger_error)?;
-    let description = handle.describe(exec).await.map_err(map_error)?;
-    let text = |field: &Stored<String>| field.value().cloned().unwrap_or_default();
+    let write = TriggerDag {
+        name: dag_name.to_owned(),
+        conf,
+    };
+    let triggered = handle.forward(write).await.map_err(map_error)?;
     Ok((
         StatusCode::CREATED,
         Json(json!({
-            "execution_id": exec.to_string(),
+            "execution_id": triggered.exec.to_string(),
             "workflow_name": dag_name,
-            "workflow_id": text(&description.summary.workflow_id),
-            "state": text(&description.summary.state),
+            "workflow_id": triggered.workflow_id,
+            "state": triggered.state,
         })),
     )
         .into_response())
-}
-
-/// The Postgres status of a refused trigger.
-fn trigger_error(error: SqliteError) -> AutumnError {
-    map_error(HarvestSqliteError::from(error))
 }
 
 /// The DAG start of the SQLite MCP mount (`start_{dag}`).
@@ -566,6 +552,138 @@ pub async fn start_tool(
     )
     .await
     .into_response()
+}
+
+// ── Forwarded writes ─────────────────────────────────────────────────────────
+
+/// The operator override patch of a DAG schedule, on the wire.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WirePatch {
+    schedule: Tri<Schedule>,
+    catchup: Tri<bool>,
+    max_active_runs: Tri<u32>,
+    jitter: Tri<std::time::Duration>,
+    overlap_policy: Tri<OverlapPolicy>,
+    buffer_all_max: Tri<u32>,
+}
+
+impl WirePatch {
+    /// The wire form of `patch`.
+    fn of(patch: ScheduleOverridePatch) -> Self {
+        Self {
+            schedule: Tri::of(patch.schedule),
+            catchup: Tri::of(patch.catchup),
+            max_active_runs: Tri::of(patch.max_active_runs),
+            jitter: Tri::of(patch.jitter),
+            overlap_policy: Tri::of(patch.overlap_policy),
+            buffer_all_max: Tri::of(patch.buffer_all_max),
+        }
+    }
+
+    /// The patch of this wire form.
+    fn into_patch(self) -> ScheduleOverridePatch {
+        ScheduleOverridePatch {
+            schedule: self.schedule.into_field(),
+            catchup: self.catchup.into_field(),
+            max_active_runs: self.max_active_runs.into_field(),
+            jitter: self.jitter.into_field(),
+            overlap_policy: self.overlap_policy.into_field(),
+            buffer_all_max: self.buffer_all_max.into_field(),
+        }
+    }
+}
+
+/// The set or the clear of the operator override of a DAG schedule.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DagOverride {
+    pub name: String,
+    pub clear: bool,
+    pub patch: WirePatch,
+    pub actor: String,
+    pub reason: Option<String>,
+}
+
+impl Forward for DagOverride {
+    type Output = ();
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self {
+            name,
+            clear,
+            patch,
+            actor,
+            reason,
+        } = self;
+        let patch = patch.into_patch();
+        on_driver(file, move |runtime| {
+            if clear {
+                runtime.clear_dag_override(&name).map(drop)
+            } else {
+                runtime
+                    .set_dag_override(&name, &patch, &actor, reason.as_deref())
+                    .map(drop)
+            }
+        })
+        .await
+    }
+}
+
+/// The pause or the resume of a DAG schedule.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetDagPaused {
+    pub name: String,
+    pub paused: bool,
+}
+
+impl Forward for SetDagPaused {
+    type Output = ();
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { name, paused } = self;
+        on_driver(file, move |runtime| runtime.set_dag_paused(&name, paused)).await
+    }
+}
+
+/// One run of a DAG now, with its `conf`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TriggerDag {
+    pub name: String,
+    pub conf: Option<Value>,
+}
+
+/// The run that a DAG trigger started, as its commit left it. A later read
+/// can see the run in a later state.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Triggered {
+    pub exec: ExecutionId,
+    pub workflow_id: String,
+    pub state: String,
+}
+
+impl Forward for TriggerDag {
+    type Output = Triggered;
+
+    const CREATES_FILE: bool = true;
+    const PAYLOAD: &'static [&'static str] = &["/write/conf"];
+
+    fn output_exec(output: &Self::Output) -> Option<ExecutionId> {
+        Some(output.exec)
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { name, conf } = self;
+        on_driver(file, move |runtime| {
+            let exec = runtime.trigger_dag(&name, conf)?;
+            let description = runtime.describe(exec)?;
+            let text = |field: &Stored<String>| field.value().cloned().unwrap_or_default();
+            Ok(Triggered {
+                exec,
+                workflow_id: text(&description.summary.workflow_id),
+                state: text(&description.summary.state),
+            })
+        })
+        .await
+    }
 }
 
 #[cfg(test)]

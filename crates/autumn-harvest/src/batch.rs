@@ -172,7 +172,7 @@ pub struct BatchTargetSample {
 /// Idempotency: if a row with the same `idempotency_key` exists, its id is
 /// returned and no duplicate batch starts. The caller supplies the key, so
 /// a client retry resolves to the same job and cannot double-cancel.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BatchSubmission {
     pub action: BatchAction,
     pub filter: BatchFilter,

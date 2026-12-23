@@ -564,13 +564,28 @@ directory `app.harvest-slots`.
   - `PATCH /admin/workflow-types/{workflow_name}/run-defaults` and
     `PATCH /admin/activity-types/{activity_name}/defaults`. The driver of
     each file moves the rows of that file.
-- **Other writes are not forwarded yet.** A reset, a fork, a rerun, a
-  batch operation, a schedule edit or pause, a DAG patch or trigger, a
-  triage patch and an erasure answer `503` on a front, with no
-  `Retry-After`, because a retry meets the same front.
-  Send them to the driver process. A refusal keeps the status and the
-  JSON body that the driver process answers, schema violations and quota
-  fields included. A front needs a control database. See
+  - `POST /workflows/batch_reset` and `POST /batch-operations`.
+  - `POST /workflows/batch_start`, in one file, in a tenant file and in
+    slot mode. In slot mode the checks of the whole batch run on the
+    driver of the control file, and each slot group runs on the driver of
+    its slot file.
+  - `POST /workflows/{id}/reset` and its dry run, which seals an overdue
+    run. `POST /workflows/{id}/fork` and `POST /workflows/{id}/rerun`.
+  - `PATCH /dags/{dag_name}`, `POST /dags/{dag_name}/trigger`, the MCP
+    `start_{dag}` tool, and `POST /dags/{dag_name}/runs/{run_exec_id}/retry`
+    with its dry run.
+  - `PATCH /workflows/{id}/triage` and
+    `POST /workflows/{id}/erase-payloads`. In slot mode the erasure of
+    each trigger target in another slot file runs on the driver of that
+    file.
+  - `POST /admin/schedules/workflow`, `PATCH /admin/schedules/{id}`,
+    `/pause`, `/resume`, `DELETE /admin/schedules/{id}`, `/trigger` and
+    `/backfill`.
+  - `POST /admin/retention/run-now`. The driver queues the pass.
+- **A front answers each write as the driver process does.** A refusal
+  keeps the status and the JSON body that the driver process answers,
+  schema violations and quota fields included. The audit row keeps the
+  summary of the driver. A front needs a control database. See
   [Front processes](sqlite-backend.md#front-processes-issue-2948).
 - **A front reads what the driver process stores.** These routes read the
   file through the reader of the front, so they answer as on the driver
@@ -596,9 +611,14 @@ directory `app.harvest-slots`.
     driver, so a front reads no breaker phase, as a Postgres replica with
     no worker. For the same run, a front and the driver process answer the
     same report while no breaker is open.
-  - `GET /admin/preflight` passes `writer_lock`, `shard_availability` and
-    `worker_coverage` when a healthy row drives the file, and names its
-    worker. With no such row, each of the three fails.
+  - `GET /admin/preflight` passes `writer_lock` and `shard_availability`
+    when a healthy row drives the file, and names its worker. With no
+    such row, both fail.
+  - `worker_coverage` reads the queues of each healthy row that is not
+    `Stopped`: the driver of the file and each sibling that serves the
+    task market. A queue that no such row names is uncovered, and the
+    check fails. A Postgres preflight reads the worker rows so. The
+    driver process and a front answer the same check.
 - **A front forwards each query to the driver process.** A query replays
   the run with the workflow code and the state of a runtime, which only
   the driver holds. So `GET` and `POST /workflows/{id}/query/{query_name}`,
@@ -613,8 +633,10 @@ directory `app.harvest-slots`.
 - **A front answers for what lives in the memory of the driver.**
   `GET /admin/retention` answers no shard. With retention on, it adds
   `placed_elsewhere: true`, as a Postgres process with no janitor does.
-  `POST /admin/retention/run-now` answers `503` with a failed audit row,
-  because a front runs no pass. `GET /admin/circuits` and
+  `POST /admin/retention/run-now` goes to the driver process, which queues
+  the pass. With retention off, each process answers `503` with the
+  summary `no local retention runtime owner` and a failed audit row, as
+  on Postgres. `GET /admin/circuits` and
   `GET /admin/circuits/{activity_name}` read the breakers of the driver
   through the inbox, so a front answers the phases of the driver.
 

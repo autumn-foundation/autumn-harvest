@@ -26,8 +26,13 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use axum::{Json, Router};
 use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::api::{ApiState, map_error};
+use super::forwarded::Rendered;
+use super::front::Forward;
+use super::{HarvestSqlite, HarvestSqliteError};
 use autumn_harvest_sqlite::schedule_id_on;
 
 use super::ops::{Audit, audit_row};
@@ -65,7 +70,7 @@ async fn backfill(
     Path(IdParams { id }): Path<IdParams>,
     headers: HeaderMap,
     Json(request): Json<ScheduleBackfillRequest>,
-) -> Result<Json<ScheduleBackfillResponse>, AutumnError> {
+) -> Result<Json<Value>, AutumnError> {
     let schedule = crate::api::parse_uuid(&id, "schedule id")?;
     if request.to < request.from {
         return Err(AutumnError::bad_request_msg(
@@ -73,17 +78,23 @@ async fn backfill(
         ));
     }
     let (actor, source, _) = crate::api::audit_context(&headers, &state.flags);
-    let (from, to) = (request.from, request.to);
     let handle = state.handle()?;
-    let slot = handle.schedule_slot();
-    let done = handle
-        .run(move |runtime| run(runtime, (schedule, slot), &request, actor, source))
+    let write = BackfillSchedule {
+        schedule,
+        slot: handle.schedule_slot(),
+        request,
+        actor,
+        source,
+    };
+    let (status, body) = handle
+        .forward(write)
         .await
-        .map_err(map_error)??;
-    let complete = done.report.status != "partial";
+        .map_err(map_error)?
+        .map_err(Rendered::into_error)?;
+    let complete = status != "partial";
     let summary = (!complete).then_some("one or more shard failures");
     // A dry run names the raw id and a dispatch the parsed one, as on Postgres.
-    let target = if done.report.status == "dry_run" {
+    let target = if status == "dry_run" {
         id
     } else {
         schedule.to_string()
@@ -94,13 +105,13 @@ async fn backfill(
         target_id: Some(&target),
         route: ROUTE,
     };
-    let status = if complete {
+    let audit_status = if complete {
         STATUS_SUCCEEDED
     } else {
         STATUS_FAILED
     };
-    audit_row(&state, &headers, &row, status, summary, None).await;
-    Ok(Json(response(done, from, to)))
+    audit_row(&state, &headers, &row, audit_status, summary, None).await;
+    Ok(Json(body))
 }
 
 /// The Postgres response of `done`.
@@ -246,4 +257,43 @@ fn plan(
             .collect(),
         None => slots,
     })
+}
+
+/// One backfill of a schedule. The driver of the file checks, plans and
+/// dispatches it. The answer is the report status and the Postgres body.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackfillSchedule {
+    pub schedule: uuid::Uuid,
+    pub slot: Option<autumn_harvest::types::ShardId>,
+    pub request: ScheduleBackfillRequest,
+    pub actor: String,
+    pub source: String,
+}
+
+impl Forward for BackfillSchedule {
+    type Output = Result<(String, Value), Rendered>;
+
+    const MANY_RUNS: bool = true;
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self {
+            schedule,
+            slot,
+            request,
+            actor,
+            source,
+        } = self;
+        let (from, to) = (request.from, request.to);
+        let done = file
+            .run(move |runtime| run(runtime, (schedule, slot), &request, actor, source))
+            .await?;
+        Ok(match done {
+            Ok(done) => {
+                let status = done.report.status.clone();
+                let body = serde_json::to_value(response(done, from, to)).unwrap_or(Value::Null);
+                Ok((status, body))
+            }
+            Err(error) => Err(Rendered::of_error(&error)),
+        })
+    }
 }
