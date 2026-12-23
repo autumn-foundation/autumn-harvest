@@ -11,11 +11,12 @@ use std::sync::Arc;
 
 use autumn_harvest::event::ForkEffects;
 use autumn_harvest::fork_plan::WorkflowForkRequest;
-use autumn_harvest::payload_codec::{CodecError, PayloadCodec, PayloadCodecs};
+use autumn_harvest::payload_codec::{CodecError, PayloadCodec, PayloadCodecs, is_codec_envelope};
 use autumn_harvest::prelude::*;
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest_sqlite::{
-    ActivitySpec, ExecutionId, HistoryFilter, ReplayInput, RunState, SqliteReader, SqliteRuntime,
+    ActivitySpec, ExecutionId, ExecutionOutcome, HistoryFilter, ReplayInput, RunState,
+    SqliteReader, SqliteRerunRequest, SqliteRuntime, StartOptions,
 };
 use serde_json::{Value, json};
 
@@ -401,17 +402,273 @@ fn set_codecs_warnings(codecs: PayloadCodecs) -> String {
     String::from_utf8(logs.0.lock().unwrap().clone()).unwrap()
 }
 
-/// This backend does not encode the run columns yet. A runtime that gets
-/// codecs with column encoding on warns about it, so the plaintext columns
-/// come as no surprise. With column encoding off, it logs nothing.
-#[test]
-fn column_encoding_warns_that_the_run_columns_stay_plain() {
-    let on = reverse_codecs();
-    on.set_column_encoding(true);
-    let warned = set_codecs_warnings(on);
-    assert!(warned.contains("WARN"), "{warned}");
-    assert!(warned.contains("encode_payload_columns"), "{warned}");
-
+/// Column encoding is ported, so `set_payload_codecs` logs no warning
+/// about plaintext run columns. The run columns of a new run then hold
+/// envelopes.
+#[tokio::test]
+async fn column_encoding_logs_no_warning_and_encodes_the_run_columns() {
+    let warned = set_codecs_warnings(column_codecs());
+    assert!(!warned.contains("encode_payload_columns"), "{warned}");
     let quiet = set_codecs_warnings(reverse_codecs());
     assert!(!quiet.contains("encode_payload_columns"), "{quiet}");
+
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path, column_codecs());
+    let exec = parked_run_with_memo(&mut rt).await;
+    let cells = run_cells(&path, exec);
+    assert_envelope_cell(&cells.input, "input");
+}
+
+// ── Codec columns ────────────────────────────────────────────────────────────
+
+/// The reverse codecs with column encoding on, as
+/// `HarvestBuilder::encode_payload_columns` sets them on Postgres.
+fn column_codecs() -> PayloadCodecs {
+    let codecs = reverse_codecs();
+    codecs.set_column_encoding(true);
+    codecs
+}
+
+fn memo() -> Value {
+    json!({ "note": format!("{PLAIN}memo") })
+}
+
+/// Starts `vault_wf` with [`memo`] and drives it to its signal wait.
+async fn parked_run_with_memo(rt: &mut SqliteRuntime) -> ExecutionId {
+    let exec = rt
+        .start_workflow_with_options("vault_wf", input(), StartOptions::new().memo(memo()))
+        .unwrap()
+        .exec_id;
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::WaitingSignal(_)), "{state:?}");
+    exec
+}
+
+/// Sends [`pin`] to a parked run and drives it to `COMPLETED`.
+async fn finish(rt: &mut SqliteRuntime, exec: ExecutionId) {
+    rt.send_signal(exec, "go", pin()).unwrap();
+    match rt.run_until_blocked(exec).await.unwrap() {
+        RunState::Completed(output) => assert_eq!(output, expected_output()),
+        other => panic!("expected a completed run, got {other:?}"),
+    }
+}
+
+/// The stored run column cells of one run.
+struct RunCells {
+    input: String,
+    output: Option<String>,
+    memo: Option<String>,
+}
+
+/// Read the stored run column cells of `exec` on a raw connection.
+fn run_cells(path: &std::path::Path, exec: ExecutionId) -> RunCells {
+    let raw = rusqlite::Connection::open(path).unwrap();
+    raw.query_row(
+        "SELECT input_json, output_json, memo FROM harvest_executions WHERE exec_id = ?1",
+        [exec.to_string()],
+        |r| {
+            Ok(RunCells {
+                input: r.get(0)?,
+                output: r.get(1)?,
+                memo: r.get(2)?,
+            })
+        },
+    )
+    .unwrap()
+}
+
+/// The stored signal payload cells of `exec`, delivered or not.
+fn signal_cells(path: &std::path::Path, exec: ExecutionId) -> Vec<String> {
+    let raw = rusqlite::Connection::open(path).unwrap();
+    let mut stmt = raw
+        .prepare("SELECT payload_json FROM harvest_signals WHERE exec_id = ?1 ORDER BY signal_seq")
+        .unwrap();
+    stmt.query_map([exec.to_string()], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// Assert that `cell` holds one reverse codec envelope and no plaintext.
+fn assert_envelope_cell(cell: &str, what: &str) {
+    assert!(!cell.contains(PLAIN), "{what} holds plaintext: {cell}");
+    let value: Value = serde_json::from_str(cell).unwrap();
+    assert!(
+        is_codec_envelope(&value),
+        "{what} is not an envelope: {cell}"
+    );
+    assert_eq!(
+        value["_harvest_codec_envelope"]["codec_id"],
+        json!("reverse"),
+        "{what}: {cell}"
+    );
+}
+
+/// Assert that `cell` holds `expected` as plain JSON.
+fn assert_plain_cell(cell: &str, expected: &Value, what: &str) {
+    let value: Value = serde_json::from_str(cell).unwrap();
+    assert_eq!(&value, expected, "{what}: {cell}");
+}
+
+/// With column encoding on, the input, the output, the memo and each
+/// signal payload hold envelopes. The run reads plaintext, so it completes
+/// with the plaintext output, and the outcome read decodes it. The history
+/// replays. It mirrors the Postgres
+/// `covered_columns_hold_ciphertext_and_the_engine_reads_plaintext`.
+#[tokio::test]
+async fn covered_columns_hold_ciphertext_and_the_engine_reads_plaintext() {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path, column_codecs());
+    let exec = parked_run_with_memo(&mut rt).await;
+    rt.send_signal(exec, "go", pin()).unwrap();
+    let staged = signal_cells(&path, exec);
+    assert_eq!(staged.len(), 1, "{staged:?}");
+    assert_envelope_cell(&staged[0], "staged signal payload");
+    match rt.run_until_blocked(exec).await.unwrap() {
+        RunState::Completed(output) => assert_eq!(output, expected_output()),
+        other => panic!("expected a completed run, got {other:?}"),
+    }
+
+    let cells = run_cells(&path, exec);
+    assert_envelope_cell(&cells.input, "input");
+    assert_envelope_cell(cells.output.as_deref().unwrap(), "output");
+    assert_envelope_cell(cells.memo.as_deref().unwrap(), "memo");
+    assert!(
+        matches!(rt.outcome(exec).unwrap(), ExecutionOutcome::Completed(ref output) if *output == expected_output())
+    );
+    assert_replays(rt.load_history(exec).unwrap()).await;
+
+    // A reader without the column switch still decodes the columns.
+    drop(rt);
+    let rt = runtime(&path, reverse_codecs());
+    assert!(
+        matches!(rt.outcome(exec).unwrap(), ExecutionOutcome::Completed(ref output) if *output == expected_output())
+    );
+}
+
+/// With column encoding off, the run columns and the signal payloads hold
+/// plain values. It mirrors the Postgres
+/// `columns_stay_in_clear_while_column_encoding_is_off`.
+#[tokio::test]
+async fn columns_stay_in_clear_while_column_encoding_is_off() {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path, reverse_codecs());
+    let exec = parked_run_with_memo(&mut rt).await;
+    finish(&mut rt, exec).await;
+
+    let cells = run_cells(&path, exec);
+    assert_plain_cell(&cells.input, &input(), "input");
+    assert_plain_cell(
+        cells.output.as_deref().unwrap(),
+        &expected_output(),
+        "output",
+    );
+    assert_plain_cell(cells.memo.as_deref().unwrap(), &memo(), "memo");
+    let signals = signal_cells(&path, exec);
+    assert_eq!(signals.len(), 1, "{signals:?}");
+    assert_plain_cell(&signals[0], &pin(), "signal payload");
+    assert_replays(rt.load_history(exec).unwrap()).await;
+}
+
+/// A run written before column encoding holds plain cells. A runtime with
+/// the switch on still reads them, and it encodes only its new writes.
+#[tokio::test]
+async fn an_old_plain_row_reads_with_column_encoding_on() {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path, reverse_codecs());
+    let exec = parked_run_with_memo(&mut rt).await;
+    rt.send_signal(exec, "go", pin()).unwrap();
+    drop(rt);
+
+    let mut rt = runtime(&path, column_codecs());
+    match rt.run_until_blocked(exec).await.unwrap() {
+        RunState::Completed(output) => assert_eq!(output, expected_output()),
+        other => panic!("expected a completed run, got {other:?}"),
+    }
+    let cells = run_cells(&path, exec);
+    assert_plain_cell(&cells.input, &input(), "old input");
+    assert_plain_cell(cells.memo.as_deref().unwrap(), &memo(), "old memo");
+    assert_envelope_cell(cells.output.as_deref().unwrap(), "new output");
+    assert_replays(rt.load_history(exec).unwrap()).await;
+}
+
+/// A rerun reads the decoded input and memo of its source, and it writes
+/// both encoded on the new run. The new run sees plaintext.
+#[tokio::test]
+async fn a_rerun_reads_the_decoded_input_and_memo() {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path, column_codecs());
+    let source = parked_run_with_memo(&mut rt).await;
+    finish(&mut rt, source).await;
+
+    let rerun = rt
+        .rerun(source, SqliteRerunRequest::default())
+        .unwrap()
+        .exec_id;
+    let state = rt.run_until_blocked(rerun).await.unwrap();
+    assert!(matches!(state, RunState::WaitingSignal(_)), "{state:?}");
+    finish(&mut rt, rerun).await;
+    let cells = run_cells(&path, rerun);
+    assert_envelope_cell(&cells.input, "rerun input");
+    assert_envelope_cell(cells.memo.as_deref().unwrap(), "rerun memo");
+    let summary = rt.describe(rerun).unwrap().summary;
+    let stored_memo = summary.memo.value().cloned().unwrap();
+    let mut decoded = stored_memo;
+    let outcome = column_codecs().decode_column_lossy(&mut decoded);
+    assert!(outcome.touched(), "{decoded}");
+    assert_eq!(decoded, memo());
+    let history = rt.load_history(rerun).unwrap();
+    assert_eq!(started_input(&history), input());
+    assert_replays(history).await;
+}
+
+/// A value of the app that has the shape of a codec envelope.
+fn lookalike() -> Value {
+    json!({
+        "_harvest_codec_envelope": 1,
+        "codec_id": "plain-vendor",
+        "data": "cGxhaW4=",
+    })
+}
+
+/// Returns its input.
+#[workflow]
+async fn mirror_wf(_ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    Ok(input)
+}
+
+/// With column encoding off, a value with the shape of an envelope goes in
+/// an identity envelope, as on Postgres. So no read takes it for an
+/// envelope, and the run sees and returns the value as sent.
+#[tokio::test]
+async fn an_envelope_shaped_value_is_escaped_in_its_column() {
+    let (_dir, path) = temp_db();
+    let mut rt = SqliteRuntime::open(&path).unwrap();
+    rt.register_workflow(&mirror_wf_info());
+    let exec = rt.start_workflow("mirror_wf", lookalike()).unwrap();
+    match rt.run_until_blocked(exec).await.unwrap() {
+        RunState::Completed(output) => assert_eq!(output, lookalike()),
+        other => panic!("expected a completed run, got {other:?}"),
+    }
+    let cells = run_cells(&path, exec);
+    for (cell, what) in [(cells.input, "input"), (cells.output.unwrap(), "output")] {
+        let value: Value = serde_json::from_str(&cell).unwrap();
+        assert_eq!(
+            value["_harvest_codec_envelope"]["codec_id"],
+            json!("identity"),
+            "{what}: {cell}"
+        );
+    }
+    assert!(
+        matches!(rt.outcome(exec).unwrap(), ExecutionOutcome::Completed(ref output) if *output == lookalike())
+    );
+    let report = WorkflowReplayer::new()
+        .register_fn("mirror_wf", mirror_wf_info().handler)
+        .replay_from_events(rt.load_history(exec).unwrap())
+        .await;
+    assert!(
+        matches!(report.status, ReplayStatus::ReplaySucceeded),
+        "{:?}",
+        report.status
+    );
 }
