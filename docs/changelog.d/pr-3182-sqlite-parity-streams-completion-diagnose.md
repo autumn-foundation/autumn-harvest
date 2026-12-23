@@ -1166,3 +1166,12 @@ boot with its name. `GET /admin/config` reports `queues`, `declared_queues`
 and `queue_source`. The boot warns when no live worker serves a declared
 queue. Tests: the `remote_decisions` module of the SQLite integration suite
 and the queue tests of `sqlite_plugin_processes`.
+
+**The SQLite plugin serves the queue coverage, scaling and fairness weight
+routes.** `GET /admin/queue-coverage`, `GET /admin/queues/scaling` and the
+three `/admin/queues/{queue_name}/fairness` routes keep the Postgres
+bodies, status codes and audit rows. The coverage report reads each file
+as a shard and the worker registry for the pollers. Each file stores its
+own fairness weights, as each Postgres shard does. A run on SQLite takes
+no fairness key yet, so the claim reads no weight. Tests: the
+`queue_admin_parity` module of the SQLite plugin suite.

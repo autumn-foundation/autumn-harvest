@@ -383,7 +383,7 @@ async fn a_workflow_runs_end_to_end_over_http() {
 async fn an_unported_route_answers_501_and_names_the_epic() {
     let dir = tempfile::tempdir().unwrap();
     let client = app(dir.path(), "dev");
-    let response = client.get("/harvest/admin/queue-coverage").send().await;
+    let response = client.get("/harvest/admin/build-routing").send().await;
     response.assert_status(501);
     response.assert_body_contains("issues/2466");
 }

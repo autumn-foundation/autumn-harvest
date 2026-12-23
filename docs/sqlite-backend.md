@@ -889,6 +889,22 @@ hold is fleet-wide and `scope_shard_id` is `None`. A run has no task queue
 on this backend, so a queue hold holds activity tasks only. The decision
 cycles of a run on that queue keep going.
 
+### Fairness weights and queue demand
+
+`SqliteRuntime::set_fairness_weight` and `clear_fairness_weight` store the
+fairness weight overrides of the operator in `harvest_fairness_weights`.
+The rules are those of the Postgres `fairness_keys` module. A new key on a
+queue that already holds 1,000 overrides is
+`SqliteError::FairnessCapReached`. A change of a stored key always
+succeeds. `SqliteReader::list_fairness_weights` reads them.
+
+A run on this backend takes no fairness key, so the claim reads no weight.
+The fair claim of a key is a gap (#2948).
+
+`SqliteReader::pending_queue_demand` counts the `PENDING` activity tasks of
+each queue, with five sample task ids and run ids. The queue coverage report
+of the plugin reads it, as the Postgres report reads its shard.
+
 ### Retry or fail one activity task now
 
 `retry_activity_now` and `fail_activity_now` act on one activity task of a

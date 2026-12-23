@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use autumn_harvest::activity_pause::{ActivityPauseOutcome, ActivityResumeOutcome};
 use autumn_harvest::info::{SchemaViolation, WorkflowInfo};
+use autumn_harvest::queue_fairness::FairnessWeight;
 use autumn_harvest::queue_pause::{PauseOutcome, PausedQueue, ResumeOutcome};
 use autumn_harvest::{ExecutionId, WorkflowEvent, WorkflowResult, WorkflowResultState};
 use autumn_harvest_sqlite::{
@@ -1024,6 +1025,63 @@ impl HarvestSqlite {
         Ok(self
             .run(move |runtime| runtime.resume_queue(&name, &actor))
             .await??)
+    }
+
+    /// Set the weight of `fairness_key` in `queue_name`, as
+    /// `SqliteRuntime::set_fairness_weight` does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal, such as a bad weight or a queue at
+    /// the cap, or [`HarvestSqliteError::Stopped`].
+    pub async fn set_fairness_weight(
+        &self,
+        queue_name: &str,
+        fairness_key: &str,
+        weight: f64,
+        actor: &str,
+    ) -> Result<FairnessWeight, HarvestSqliteError> {
+        let (queue, key, actor) = (
+            queue_name.to_owned(),
+            fairness_key.to_owned(),
+            actor.to_owned(),
+        );
+        Ok(self
+            .run(move |runtime| runtime.set_fairness_weight(&queue, &key, weight, &actor))
+            .await??)
+    }
+
+    /// Remove the weight override of `fairness_key` in `queue_name`, as
+    /// `SqliteRuntime::clear_fairness_weight` does. Returns `true` when an
+    /// override went.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal or [`HarvestSqliteError::Stopped`].
+    pub async fn clear_fairness_weight(
+        &self,
+        queue_name: &str,
+        fairness_key: &str,
+    ) -> Result<bool, HarvestSqliteError> {
+        let (queue, key) = (queue_name.to_owned(), fairness_key.to_owned());
+        Ok(self
+            .run(move |runtime| runtime.clear_fairness_weight(&queue, &key))
+            .await??)
+    }
+
+    /// Each weight override of `queue_name`, by key. The reader serves it,
+    /// so a front handle reads the overrides that the driver stores.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub async fn list_fairness_weights(
+        &self,
+        queue_name: &str,
+    ) -> Result<Vec<FairnessWeight>, HarvestSqliteError> {
+        let queue = queue_name.to_owned();
+        self.read(move |reader| reader.list_fairness_weights(&queue))
+            .await
     }
 
     /// Every held queue with its held backlog, oldest hold first.

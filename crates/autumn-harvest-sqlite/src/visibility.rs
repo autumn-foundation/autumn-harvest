@@ -1185,6 +1185,19 @@ impl SqliteReader {
         crate::operator::queue_task_counts(&self.conn, now)
     }
 
+    /// The `PENDING` activity tasks of each queue, with sample ids, as the
+    /// Postgres queue coverage read gives them. `queue` keeps one queue.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn pending_queue_demand(
+        &self,
+        queue: Option<&str>,
+    ) -> SqliteResult<Vec<crate::QueueDemand>> {
+        crate::operator::pending_queue_demand(&self.conn, queue)
+    }
+
     /// The claimable activity tasks of each queue, by queue name, as the
     /// Postgres shard health report counts them. A task is claimable when it
     /// is `PENDING`, due at `now`, inside its close deadline, not held, and

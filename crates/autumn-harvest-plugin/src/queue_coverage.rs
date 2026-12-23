@@ -349,6 +349,22 @@ pub async fn build_queue_coverage_report(
         })
         .collect::<Vec<_>>();
     let results = join_all(futures).await;
+    report_of_shards(observed_at, filter, results, &writable, declared.is_some())
+}
+
+/// The report of the read of each shard.
+///
+/// `writable` names the shards that take new runs. Only those report
+/// unpolled declared queues. `declared` is false without a runtime, so the
+/// report then names no unpolled queue. The SQLite backend reads its files
+/// and calls this too, so both backends build one report.
+pub(crate) fn report_of_shards(
+    observed_at: Timestamp,
+    filter: Option<String>,
+    results: Vec<ShardCoverage>,
+    writable: &BTreeSet<i32>,
+    declared: bool,
+) -> QueueCoverageReport {
     let mut observations = Vec::with_capacity(results.len());
     let mut paused_uncovered_sets = Vec::with_capacity(results.len());
     let mut unpolled_sets = Vec::with_capacity(results.len());
@@ -363,7 +379,6 @@ pub async fn build_queue_coverage_report(
     let mut report = build_report_from_observations(observed_at, filter, observations);
     report.excluded_paused_queues = merge_queue_name_sets(paused_uncovered_sets);
     report.unpolled_declared_queues = declared
-        .is_some()
         .then(|| unpolled_sets.into_iter().collect::<Option<Vec<_>>>())
         .flatten()
         .map(merge_queue_name_sets);
@@ -374,7 +389,7 @@ pub async fn build_queue_coverage_report(
 ///
 /// These are the writable shards. With none, `ShardRouter` places each new
 /// run on the default shard, so that shard counts.
-fn placement_shards(router: &autumn_harvest::shard::ShardRouter) -> BTreeSet<i32> {
+pub(crate) fn placement_shards(router: &autumn_harvest::shard::ShardRouter) -> BTreeSet<i32> {
     let writable = router.writable_shards();
     if writable.is_empty() {
         return BTreeSet::from([router.default_shard().as_i32()]);
@@ -401,7 +416,7 @@ fn declared_for_shard<'a>(
 ///
 /// The list is the code list of the installed runtime. A `queue_name`
 /// filter narrows it to that one queue.
-fn declared_queues(declared: &[String], filter: Option<&str>) -> Vec<String> {
+pub(crate) fn declared_queues(declared: &[String], filter: Option<&str>) -> Vec<String> {
     declared
         .iter()
         .filter(|queue| filter.is_none_or(|name| *queue == name))
@@ -416,13 +431,22 @@ fn unpolled_declared(
     workers: &[WorkerRow],
     shard_id: i32,
 ) -> BTreeSet<String> {
+    unpolled_by_cover(declared, |queue| {
+        workers
+            .iter()
+            .any(|worker| worker_covers_queue(worker, queue, shard_id))
+    })
+}
+
+/// The declared queues that the cover rule `covers` finds no poller for.
+/// The SQLite backend calls this with the rule of its worker registry.
+pub(crate) fn unpolled_by_cover(
+    declared: &[String],
+    covers: impl Fn(&str) -> bool,
+) -> BTreeSet<String> {
     declared
         .iter()
-        .filter(|queue| {
-            !workers
-                .iter()
-                .any(|worker| worker_covers_queue(worker, queue, shard_id))
-        })
+        .filter(|queue| !covers(queue))
         .cloned()
         .collect()
 }
@@ -432,18 +456,18 @@ fn unpolled_declared(
 /// On an error path, `rows` and the paused set are empty and the unpolled
 /// set is `None`. Coverage cannot be determined without a read, so nothing
 /// is asserted either way.
-struct ShardCoverage {
-    observation: ShardObservation<UncoveredQueueDemand>,
+pub(crate) struct ShardCoverage {
+    pub(crate) observation: ShardObservation<UncoveredQueueDemand>,
     /// Queue names excluded only because they are paused. See
     /// [`merge_queue_name_sets`].
-    paused_uncovered: BTreeSet<String>,
+    pub(crate) paused_uncovered: BTreeSet<String>,
     /// Declared queues that no live worker polls on this shard. `None` when
     /// the worker read failed.
-    unpolled_declared: Option<BTreeSet<String>>,
+    pub(crate) unpolled_declared: Option<BTreeSet<String>>,
 }
 
 impl ShardCoverage {
-    const fn failed(shard_id: i32, error: String) -> Self {
+    pub(crate) const fn failed(shard_id: i32, error: String) -> Self {
         Self {
             observation: ShardObservation {
                 shard_id,
@@ -456,7 +480,7 @@ impl ShardCoverage {
     }
 
     /// An inspected shard with no uncovered demand.
-    const fn idle(shard_id: i32, unpolled_declared: Option<BTreeSet<String>>) -> Self {
+    pub(crate) const fn idle(shard_id: i32, unpolled_declared: Option<BTreeSet<String>>) -> Self {
         Self {
             observation: ShardObservation {
                 shard_id,
@@ -497,10 +521,24 @@ fn merge_queue_name_sets(sets: Vec<BTreeSet<String>>) -> Vec<String> {
 /// function's bug during #774. With one shared predicate, the two consumers
 /// cannot drift apart again.
 fn worker_is_live_and_assigned(worker: &WorkerRow, shard_id: i32) -> bool {
-    let is_live = worker.health == WorkerHealth::Healthy
+    worker_is_live(worker) && shard_fanout::worker_covers_shard(worker, shard_id)
+}
+
+/// Whether `worker` has a fresh heartbeat and is `Active` or `Draining`.
+/// The SQLite backend reads its registry rows with this rule too.
+pub(crate) fn worker_is_live(worker: &WorkerRow) -> bool {
+    worker.health == WorkerHealth::Healthy
         && (worker.worker.status == WorkerStatus::Active.as_str()
-            || worker.worker.status == WorkerStatus::Draining.as_str());
-    is_live && shard_fanout::worker_covers_shard(worker, shard_id)
+            || worker.worker.status == WorkerStatus::Draining.as_str())
+}
+
+/// Whether `worker` lists `queue_name` in its polled queues.
+pub(crate) fn worker_lists_queue(worker: &WorkerRow, queue_name: &str) -> bool {
+    worker.worker.queues.as_array().is_some_and(|queues| {
+        queues
+            .iter()
+            .any(|value| value.as_str() == Some(queue_name))
+    })
 }
 
 /// Whether `worker` is a live poller of `queue_name` on `shard_id`.
@@ -508,12 +546,7 @@ fn worker_is_live_and_assigned(worker: &WorkerRow, shard_id: i32) -> bool {
 /// A live poller is assigned to the shard, has a fresh heartbeat, is
 /// `Active` or `Draining` (not `Stopped`), and lists the queue.
 pub(crate) fn worker_covers_queue(worker: &WorkerRow, queue_name: &str, shard_id: i32) -> bool {
-    let has_queue = worker.worker.queues.as_array().is_some_and(|queues| {
-        queues
-            .iter()
-            .any(|value| value.as_str() == Some(queue_name))
-    });
-    worker_is_live_and_assigned(worker, shard_id) && has_queue
+    worker_is_live_and_assigned(worker, shard_id) && worker_lists_queue(worker, queue_name)
 }
 
 /// Load only the workers that can count as coverage, on this shard's own
@@ -715,13 +748,27 @@ fn partition_uncovered_and_paused_direct(
     paused: &BTreeSet<String>,
     shard_id: i32,
 ) -> (Vec<UncoveredQueueDemand>, BTreeSet<String>) {
+    partition_by_cover(pending, paused, |queue_name| {
+        workers
+            .iter()
+            .any(|worker| worker_covers_queue(worker, queue_name, shard_id))
+    })
+}
+
+/// Partition the pending demand of one shard with the cover rule `covers`.
+///
+/// `covers` says whether a live poller of the shard polls a queue. The
+/// SQLite backend calls this with the rule of its worker registry.
+pub(crate) fn partition_by_cover(
+    pending: Vec<PendingQueueDemand>,
+    paused: &BTreeSet<String>,
+    covers: impl Fn(&str) -> bool,
+) -> (Vec<UncoveredQueueDemand>, BTreeSet<String>) {
     let mut paused_uncovered = BTreeSet::new();
     let rows = pending
         .into_iter()
         .filter_map(|demand| {
-            let has_coverage = workers
-                .iter()
-                .any(|worker| worker_covers_queue(worker, &demand.queue_name, shard_id));
+            let has_coverage = covers(&demand.queue_name);
             classify_pending_demand(demand, has_coverage, paused, &mut paused_uncovered)
         })
         .collect();

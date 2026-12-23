@@ -594,6 +594,7 @@ fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         .merge(super::handlers::routes(flags))
         .merge(super::admin_reads::routes(flags))
         .merge(super::shards::routes(flags))
+        .merge(super::queues::routes(flags))
         .merge(super::status::routes(flags))
         .merge(super::version_reads::routes(flags))
         // `AppBuilder::nest` drops a nested fallback, so a catch-all route
@@ -787,7 +788,8 @@ fn map_sqlite_error(error: SqliteError) -> AutumnError {
         | SqliteError::WorkflowPaused { .. }
         | SqliteError::PauseRefused { .. }
         | SqliteError::CalendarExists(_)
-        | SqliteError::DagTriggerRejected { .. } => AutumnError::conflict_msg(message),
+        | SqliteError::DagTriggerRejected { .. }
+        | SqliteError::FairnessCapReached(_) => AutumnError::conflict_msg(message),
         // A handler error and a replay that diverges are `400` on Postgres.
         SqliteError::BlankWorkflowId
         | SqliteError::InvalidTenant(_)
