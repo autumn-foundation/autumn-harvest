@@ -799,6 +799,21 @@ matches a run with no source. As on Postgres, the stalled list ignores
 `start_source_filters_the_list` and
 `the_cause_and_source_keys_filter_each_slot_file`.
 
+**The SQLite run list serves `min_history_events` and
+`history_bloat_min_events`.** The SQLite `GET /workflows` refused both
+keys with `400`. `min_history_events` keeps the runs with at least that
+many events, on the list and on the stalled list. `history_bloat_min_events`
+lists the live runs by history size, the largest first, and each row adds
+`history_event_count`. In slot mode the merge sorts the rows of all files
+by size. `api::list_keys::check_discovery_paths` now holds the two
+combination rules of both backends. Tests: `history_bloat_lists_the_live_runs_by_size`,
+`history_bloat_refuses_what_postgres_refuses`,
+`min_history_events_composes_with_state_and_pages`,
+`history_bloat_composes_with_the_cause_and_the_other_bound`,
+`the_stalled_list_reads_min_history_events_as_a_filter`,
+`history_bloat_merges_the_slot_files_by_size` and
+`the_discovery_paths_refuse_each_combination`.
+
 **SQLite serves `GET /admin/shards/health`.** Each Harvest file is one
 shard: shard `0` for a single file, each slot and the control file in slot
 mode. The report has the Postgres shape and runs the Postgres gates on
@@ -808,6 +823,19 @@ host is `unavailable`. `?candidate_shard=` names a missing shard, as on
 Postgres. Tests: `single_shard_ready_state_uses_shard_zero_response_shape`,
 `three_slot_rollout_gate_tracks_missing_added_and_stale_worker_coverage`
 and `an_undriven_slot_reports_stranded_pending`.
+
+**The SQLite dead-letter routes span every slot file.** In slot mode a
+history cap writes its dead letter into the slot file of its run. The
+dead-letter routes read the control file only, so they missed it. Each
+route now spans the files of its request, as the Postgres route spans the
+shards. The list merges the rows newest first, and the aggregate merges
+the partial of each file. A slot of another host makes both answers
+`partial`. A bulk call and a redrive cap their rows over all files, share
+one spread window and honour `shard_id`. The single replay acts in the
+file that holds the row. A front sends each of these writes through the
+inbox to the driver of the file. Tests: the `dlq_parity` module of
+`sqlite_plugin_slots`, and
+`a_front_replays_and_discards_the_dead_letters_of_a_driven_slot`.
 
 **A late applied record keeps no update output of an erased SQLite run.**
 The drain applies a front update, then records its answer in the applied

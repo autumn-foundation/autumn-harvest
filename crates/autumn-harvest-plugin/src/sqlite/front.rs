@@ -32,12 +32,13 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use autumn_harvest::dlq_model::{BulkDlqFilter, BulkDlqResult, RedriveFilter, RedriveResult};
 use autumn_harvest::info::SchemaViolation;
 use autumn_harvest::quota::QuotaResource;
 use autumn_harvest::{ExecutionId, WorkflowIdReusePolicy};
 use autumn_harvest_sqlite::{
-    Admission, AdmittedUpdate, InboxOutcome, SqliteError, StartOptions, StartOutcome,
-    tombstone_fields,
+    Admission, AdmittedUpdate, DeadLetterSelection, InboxOutcome, SqliteError, StartOptions,
+    StartOutcome, tombstone_fields,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -111,6 +112,44 @@ impl From<WireStartOptions> for StartOptions {
     }
 }
 
+/// The two bulk calls on the dead letters of a file.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DeadLetterBulk {
+    /// `SqliteRuntime::bulk_replay_dead_letters`.
+    Replay,
+    /// `SqliteRuntime::bulk_discard_dead_letters`.
+    Discard,
+}
+
+/// The fields of [`DeadLetterSelection`] on the wire.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireSelection {
+    filter: BulkDlqFilter,
+    dead_letter_id: Option<uuid::Uuid>,
+    task_type: Option<String>,
+}
+
+impl From<DeadLetterSelection> for WireSelection {
+    fn from(selection: DeadLetterSelection) -> Self {
+        Self {
+            filter: selection.filter,
+            dead_letter_id: selection.dead_letter_id,
+            task_type: selection.task_type,
+        }
+    }
+}
+
+impl From<WireSelection> for DeadLetterSelection {
+    fn from(wire: WireSelection) -> Self {
+        Self {
+            filter: wire.filter,
+            dead_letter_id: wire.dead_letter_id,
+            task_type: wire.task_type,
+        }
+    }
+}
+
 /// One write of a front, as an inbox row holds it.
 ///
 /// The tag is `front`, not `op`. So a row of a front never parses as a
@@ -143,6 +182,17 @@ pub enum FrontOp {
         name: String,
         input: Value,
     },
+    ReplayDeadLetter {
+        id: uuid::Uuid,
+    },
+    BulkDeadLetters {
+        selection: WireSelection,
+        call: DeadLetterBulk,
+    },
+    RedriveDeadLetters {
+        filter: RedriveFilter,
+        reason: Option<String>,
+    },
 }
 
 impl FrontOp {
@@ -152,14 +202,18 @@ impl FrontOp {
         matches!(self, Self::Start { .. })
     }
 
-    /// The run that the op names. A start names none before its answer.
+    /// The run that the op names. A start names none before its answer. A
+    /// dead-letter op names rows, not one run.
     pub const fn exec(&self) -> Option<ExecutionId> {
         match self {
             Self::Signal { exec, .. }
             | Self::Cancel { exec, .. }
             | Self::Terminate { exec, .. }
             | Self::Update { exec, .. } => Some(*exec),
-            Self::Start { .. } => None,
+            Self::Start { .. }
+            | Self::ReplayDeadLetter { .. }
+            | Self::BulkDeadLetters { .. }
+            | Self::RedriveDeadLetters { .. } => None,
         }
     }
 
@@ -212,6 +266,30 @@ impl FrontOp {
                 message: "the file of the start is missing".to_owned(),
                 refusal: None,
             }),
+            Self::ReplayDeadLetter { id } => FrontAnswer::Refused(WireError::of(
+                HarvestSqliteError::Sqlite(SqliteError::DeadLetterNotFound(*id)),
+            )),
+            Self::BulkDeadLetters { selection, .. } => FrontAnswer::DeadLetterBulk {
+                result: BulkDlqResult {
+                    matched: 0,
+                    acted_on: 0,
+                    skipped: 0,
+                    ids: Vec::new(),
+                    dry_run: selection.filter.dry_run,
+                    failures: Vec::new(),
+                },
+            },
+            Self::RedriveDeadLetters { filter, .. } => FrontAnswer::DeadLetterRedrive {
+                result: RedriveResult {
+                    matched: 0,
+                    redriven: 0,
+                    skipped: 0,
+                    failed: 0,
+                    ids: Vec::new(),
+                    dry_run: filter.dry_run,
+                    failures: Vec::new(),
+                },
+            },
         }
     }
 }
@@ -251,6 +329,15 @@ pub enum FrontAnswer {
         exec: ExecutionId,
         update: AdmittedUpdate,
     },
+    DeadLetterReplayed {
+        task_id: uuid::Uuid,
+    },
+    DeadLetterBulk {
+        result: BulkDlqResult,
+    },
+    DeadLetterRedrive {
+        result: RedriveResult,
+    },
     Refused(WireError),
 }
 
@@ -272,7 +359,11 @@ impl FrontAnswer {
             Self::Signal { exec, .. } | Self::Stop { exec, .. } | Self::Update { exec, .. } => {
                 Some(*exec)
             }
-            Self::Admitted { .. } | Self::Refused(_) => None,
+            Self::Admitted { .. }
+            | Self::DeadLetterReplayed { .. }
+            | Self::DeadLetterBulk { .. }
+            | Self::DeadLetterRedrive { .. }
+            | Self::Refused(_) => None,
         }
     }
 }
@@ -394,6 +485,12 @@ enum Refusal {
         workflow: String,
         feature: String,
     },
+    DeadLetterNotFound {
+        id: uuid::Uuid,
+    },
+    DeadLetterRefused {
+        text: String,
+    },
 }
 
 /// The features that can defer a start. The error holds a static name.
@@ -466,6 +563,8 @@ impl Refusal {
                 workflow: workflow.clone(),
                 feature: (*feature).to_owned(),
             },
+            SqliteError::DeadLetterNotFound(id) => Self::DeadLetterNotFound { id: *id },
+            SqliteError::DeadLetterRefused(text) => Self::DeadLetterRefused { text: text.clone() },
             _ => return None,
         })
     }
@@ -528,6 +627,8 @@ impl Refusal {
                     .into_iter()
                     .find(|known| *known == feature)?,
             },
+            Self::DeadLetterNotFound { id } => SqliteError::DeadLetterNotFound(id),
+            Self::DeadLetterRefused { text } => SqliteError::DeadLetterRefused(text),
         };
         Some(HarvestSqliteError::Sqlite(error))
     }
@@ -819,6 +920,45 @@ impl Front {
             other => Err(unexpected(&other)),
         }
     }
+
+    pub async fn replay_dead_letter(
+        &self,
+        id: uuid::Uuid,
+    ) -> Result<uuid::Uuid, HarvestSqliteError> {
+        match self.call(FrontOp::ReplayDeadLetter { id }).await? {
+            FrontAnswer::DeadLetterReplayed { task_id } => Ok(task_id),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    pub async fn bulk_dead_letters(
+        &self,
+        selection: DeadLetterSelection,
+        call: DeadLetterBulk,
+    ) -> Result<BulkDlqResult, HarvestSqliteError> {
+        let op = FrontOp::BulkDeadLetters {
+            selection: selection.into(),
+            call,
+        };
+        match self.call(op).await? {
+            FrontAnswer::DeadLetterBulk { result } => Ok(result),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    pub async fn redrive_dead_letters(
+        &self,
+        filter: RedriveFilter,
+        reason: Option<String>,
+    ) -> Result<RedriveResult, HarvestSqliteError> {
+        match self
+            .call(FrontOp::RedriveDeadLetters { filter, reason })
+            .await?
+        {
+            FrontAnswer::DeadLetterRedrive { result } => Ok(result),
+            other => Err(unexpected(&other)),
+        }
+    }
 }
 
 /// The error of an answer of the wrong kind. A refusal is its own error.
@@ -871,6 +1011,18 @@ pub async fn apply(file: &HarvestSqlite, op: FrontOp) -> FrontAnswer {
                     update: routed.update,
                 })
         }
+        FrontOp::ReplayDeadLetter { id } => file
+            .replay_dead_letter(id)
+            .await
+            .map(|task_id| FrontAnswer::DeadLetterReplayed { task_id }),
+        FrontOp::BulkDeadLetters { selection, call } => file
+            .bulk_dead_letters(selection.into(), call)
+            .await
+            .map(|result| FrontAnswer::DeadLetterBulk { result }),
+        FrontOp::RedriveDeadLetters { filter, reason } => file
+            .redrive_dead_letters(filter, reason)
+            .await
+            .map(|result| FrontAnswer::DeadLetterRedrive { result }),
     };
     answer.unwrap_or_else(|error| FrontAnswer::Refused(WireError::of(error)))
 }
@@ -993,6 +1145,10 @@ mod tests {
             HarvestSqliteError::DrivenElsewhere {
                 key: "slot:1".to_owned(),
             },
+            sqlite(SqliteError::DeadLetterNotFound(gate_id)),
+            sqlite(SqliteError::DeadLetterRefused(
+                "owning execution is COMPLETED".to_owned(),
+            )),
         ];
         for feature in ["debounce", "throttle", "batch"] {
             errors.push(sqlite(SqliteError::DeferrableStart {

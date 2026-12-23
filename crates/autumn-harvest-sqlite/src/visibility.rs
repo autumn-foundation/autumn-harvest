@@ -154,6 +154,9 @@ pub enum ListOrder {
 ///
 /// A name, a state and a workflow id are matched by their bytes. A value
 /// stored in the wrong storage class therefore still matches.
+// Each bool is one opt-in filter, as in the Postgres `WorkflowFilters`. An
+// enum would hide the map from a list key to a field.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Default)]
 pub struct ExecutionFilter {
     /// Only runs of this workflow.
@@ -196,6 +199,12 @@ pub struct ExecutionFilter {
     /// Only runs with no event recorded at or after this time. An event
     /// with no time counts as older.
     pub no_progress_since: Option<Timestamp>,
+    /// Only runs with at least this many events. `None` and zero match
+    /// every run.
+    pub min_history_events: Option<u64>,
+    /// Only runs in a state that is not terminal. The terminal states are
+    /// those of `autumn_harvest::erase::TERMINAL_STATES`.
+    pub live_only: bool,
     /// Leave out the runs of the synthetic liveness canary, as the Postgres
     /// run list does. `false` keeps them.
     pub exclude_canaries: bool,
@@ -323,6 +332,20 @@ impl ExecutionFilter {
     #[must_use]
     pub const fn nd_blocked(mut self) -> Self {
         self.nd_blocked = true;
+        self
+    }
+
+    /// Only runs with at least `count` events. Zero matches every run.
+    #[must_use]
+    pub const fn min_history_events(mut self, count: u64) -> Self {
+        self.min_history_events = Some(count);
+        self
+    }
+
+    /// Only runs in a state that is not terminal.
+    #[must_use]
+    pub const fn live_only(mut self) -> Self {
+        self.live_only = true;
         self
     }
 
@@ -542,6 +565,17 @@ impl SqliteReader {
     /// [`SqliteError::Sqlite`] if a fact read fails.
     pub fn stalled(&self, query: &crate::StalledQuery) -> SqliteResult<Vec<crate::StalledRun>> {
         crate::stalled::stalled(&self.conn, query)
+    }
+
+    /// Each live run with at least `query.min_events` events, the largest
+    /// history first.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`list_executions`](Self::list_executions), and
+    /// [`SqliteError::Sqlite`] if a count fails.
+    pub fn history_bloat(&self, query: &crate::BloatQuery) -> SqliteResult<Vec<crate::BloatRun>> {
+        crate::bloat::history_bloat(&self.conn, query)
     }
 
     /// The newest state snapshot of the entity key `(workflow_name,
@@ -1540,6 +1574,19 @@ fn identity_terms(
         let state = if any.len() == 1 { "state" } else { "+state" };
         terms.push(format!("cast({state} as blob) IN ({})", any.join(", ")));
     }
+    if filter.live_only {
+        let ended: Vec<String> = autumn_harvest::erase::TERMINAL_STATES
+            .iter()
+            .map(|state| {
+                let p = bind(params, Param::Text((*state).to_owned()));
+                format!("cast({p} as blob)")
+            })
+            .collect();
+        terms.push(format!(
+            "cast(+state as blob) NOT IN ({})",
+            ended.join(", ")
+        ));
+    }
 }
 
 /// Add the terms of the start time, the search attributes and the start
@@ -1583,14 +1630,26 @@ fn content_terms(
 /// literal of `CANARY_WORKFLOW_NAME_PREFIX`, as the Postgres list names it.
 pub const NOT_A_CANARY: &str = "substr(workflow_name, 1, 22) <> '__harvest_canary_probe'";
 
-/// The term of `no_progress_since`: no event of the run is recorded at or
-/// after the bound.
+/// The terms of `no_progress_since` and `min_history_events`.
+///
+/// The first term holds when no event of the run is recorded at or after
+/// the bound. The second holds when the run has an event at the offset
+/// `count - 1`. It reads at most `count` keys of the primary key of
+/// `harvest_events`, and never counts the whole history.
 fn progress_term(filter: &ExecutionFilter, params: &mut Vec<Param>, terms: &mut Vec<String>) {
     if let Some(since) = filter.no_progress_since {
         let p = bind(params, Param::Integer(since.as_microsecond()));
         terms.push(format!(
             "NOT EXISTS (SELECT 1 FROM harvest_events AS ev \
              WHERE ev.exec_id = harvest_executions.exec_id AND ev.recorded_at >= {p})"
+        ));
+    }
+    if let Some(count) = filter.min_history_events.filter(|count| *count > 0) {
+        let skip = i64::try_from(count - 1).unwrap_or(i64::MAX);
+        let p = bind(params, Param::Integer(skip));
+        terms.push(format!(
+            "EXISTS (SELECT 1 FROM harvest_events AS ev \
+             WHERE ev.exec_id = harvest_executions.exec_id LIMIT 1 OFFSET {p})"
         ));
     }
 }
@@ -1817,7 +1876,15 @@ mod tests {
             .exec_id_prefix("0a1b")
             .nd_blocked();
         let oldest_first = filter.clone().order(ListOrder::OldestFirst);
-        for (filter, payloads) in [(&filter, false), (&filter, true), (&oldest_first, true)] {
+        let sized = filter.clone().min_history_events(3).live_only();
+        let live = ExecutionFilter::new().min_history_events(3).live_only();
+        for (filter, payloads) in [
+            (&filter, false),
+            (&filter, true),
+            (&oldest_first, true),
+            (&sized, false),
+            (&live, false),
+        ] {
             let (sql, params) =
                 build_query(&present_columns(&conn).unwrap(), filter, payloads).unwrap();
             let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
@@ -1835,6 +1902,9 @@ mod tests {
                 ListOrder::OldestFirst => "rowid>?",
             };
             assert!(plan.contains(seek), "{plan}");
+            // The size bound seeks on the primary key of the events.
+            assert!(!plan.contains("SCAN harvest_events"), "{plan}");
+            assert!(!plan.contains("SCAN ev"), "{plan}");
         }
     }
 

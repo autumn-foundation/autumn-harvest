@@ -12,10 +12,28 @@
 //! - `POST /dead-letters/{id}/replay` replays one row.
 //! - `POST /dlq/redrive` reopens the `FAILED` runs of the matched rows.
 //!
-//! Each Harvest file is one shard, as `super::fanout` names it. A route
-//! reads and changes the file of its request: the control file, or the
-//! file of the tenant on a tenant route. A `shard_id` of another file
-//! selects no row.
+//! Each Harvest file is one shard, as `super::fanout` names it. Each route
+//! reads and changes every file of its request, as a Postgres route spans
+//! the shards:
+//!
+//! ```text
+//! one Harvest file ─────────► shard 0
+//! a tenant route ───────────► the file of the tenant
+//! slot mode: each slot file ► its slot, then the control file
+//! ```
+//!
+//! - The list merges the rows of each file newest first, and the aggregate
+//!   merges the partial of each file. A file that fails to read makes the
+//!   answer `partial`.
+//! - A bulk call caps its rows over all files, in shard order. A file past
+//!   the cap only counts its matches. A `shard_id` selects the rows of that
+//!   file only, and a shard that no file serves selects no row.
+//! - The single replay acts in the file that holds the row. A history cap
+//!   writes the row into the file of its run, so that is the slot of its
+//!   exec id.
+//! - A write on a file that another process drives goes through the inbox
+//!   to that driver, as a front start does. A slot with no file holds no
+//!   row, so a write never creates one.
 //!
 //! A run here has no task row. So a replay schedules nothing: the drive
 //! pass drives each running run already. The single replay answers the run
@@ -33,9 +51,12 @@ use autumn_harvest::audit::{
     OP_DLQ_DISCARD_BULK, OP_DLQ_REDRIVE, OP_DLQ_REPLAY, OP_DLQ_REPLAY_BULK, OP_PAYLOAD_DECODE_READ,
     SOURCE_API, STATUS_FAILED, STATUS_SUCCEEDED, TARGET_DEAD_LETTER,
 };
-use autumn_harvest::dlq_model::{BulkDlqResult, DlqAggregateParams, merge_dlq_aggregates};
+use autumn_harvest::dlq_model::{
+    BulkDlqResult, DEFAULT_BULK_LIMIT, DlqAggregateParams, RedriveFilter, RedriveResult,
+    merge_dlq_aggregates,
+};
 use autumn_harvest::payload_codec::LossyDecodeOutcome;
-use autumn_harvest_sqlite::{DeadLetter, DeadLetterSelection, SqliteError, SqliteReader};
+use autumn_harvest_sqlite::{DeadLetter, DeadLetterSelection, SqliteError};
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
 use autumn_web::session::Session;
@@ -47,15 +68,17 @@ use axum::{Extension, Json, Router, middleware};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::HarvestSqliteError;
 use super::api::{ApiState, map_error};
+use super::fanout::ShardFile;
+use super::front::DeadLetterBulk;
 use super::ops::{Audit, AuditOutcome, audit_outcome};
+use super::{HarvestSqlite, HarvestSqliteError};
 use crate::api::{
     DeadLetterListQuery, DlqBulkSelector, HarvestApiState, ParsedBulkDlqRequest, RedriveApiBody,
     ReplayDeadLetterResponse, dlq_bulk_empty_filter_response, dlq_bulk_flash, dlq_form_redirect,
     parse_bulk_dlq_request, parse_bulk_replay_request,
 };
-use crate::shard_fanout::FanoutStatus;
+use crate::shard_fanout::{FanoutRows, collect_fanout_rows, newest_first};
 
 const LIST_ROUTE: &str = "GET /dead-letters";
 const REPLAY_ROUTE: &str = "POST /dead-letters/{id}/replay";
@@ -141,9 +164,10 @@ const fn failed(summary: Option<&str>) -> AuditOutcome<'_> {
 /// `GET /dead-letters`.
 ///
 /// `limit` is 50 by default and at most 200. `owner` keeps the rows of one
-/// triage owner. A run here stores no runbook, so the runbook comes from
-/// the registered workflow type of the row. Postgres copies the same value
-/// from that type at the start of the run.
+/// triage owner. Each file gives its newest `limit` rows, and the merge
+/// keeps the newest `limit` of all. A run here stores no runbook, so the
+/// runbook comes from the registered workflow type of the row. Postgres
+/// copies the same value from that type at the start of the run.
 async fn list(
     State(state): State<ApiState>,
     Query(query): Query<DeadLetterListQuery>,
@@ -152,14 +176,31 @@ async fn list(
 ) -> Result<Json<Value>, AutumnError> {
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     let owner = query.owner;
-    let handle = state.handle()?;
-    let mut rows = handle
-        .read(move |reader| reader.list_dead_letters(limit, owner.as_deref()))
-        .await
-        .map_err(map_error)?;
+    let observations = super::fanout::observe(&state, |_, handle| {
+        let owner = owner.clone();
+        async move {
+            let rows = handle
+                .read(move |reader| reader.list_dead_letters(limit, owner.as_deref()))
+                .await?;
+            Ok::<_, HarvestSqliteError>(
+                rows.into_iter()
+                    .map(|dead_letter| listed(&handle, dead_letter))
+                    .collect::<Vec<_>>(),
+            )
+        }
+    })
+    .await;
+    let FanoutRows {
+        rows: mut listed,
+        status,
+        unavailable_shards,
+    } = newest_first(collect_fanout_rows(observations), limit, |row| {
+        (row.dead_letter.failed_at, row.dead_letter.id)
+    });
     if let Some(codecs) = super::decode::decoder(&state, session).await {
         let mut outcome = LossyDecodeOutcome::default();
-        for row in &mut rows {
+        for row in &mut listed {
+            let row = &mut row.dead_letter;
             outcome = outcome.merged(codecs.decode_column_lossy(&mut row.input));
             outcome = outcome.merged(crate::api::decode_error_field(&codecs, &mut row.error));
         }
@@ -178,28 +219,25 @@ async fn list(
             .await;
         }
     }
-    let listed: Vec<ListedDeadLetter> = rows
-        .into_iter()
-        .map(|dead_letter| {
-            let runbook_url = dead_letter
-                .workflow_name
-                .as_deref()
-                .and_then(|name| handle.workflow_info(name))
-                .and_then(|info| info.runbook_url)
-                .map(ToOwned::to_owned);
-            ListedDeadLetter {
-                dead_letter,
-                runbook_url,
-            }
-        })
-        .collect();
-    Ok(Json(
-        serde_json::to_value(listed).map_err(|error| json_error(&error))?,
-    ))
+    crate::api::fanout_list_json("dead_letters", listed, status, &unavailable_shards)
 }
 
-/// `GET /dead-letters/aggregate`. The one file gives the one partial, and
-/// the shared merge shapes it, as on Postgres.
+/// `dead_letter` with the runbook of its workflow type in `handle`.
+fn listed(handle: &HarvestSqlite, dead_letter: DeadLetter) -> ListedDeadLetter {
+    let runbook_url = dead_letter
+        .workflow_name
+        .as_deref()
+        .and_then(|name| handle.workflow_info(name))
+        .and_then(|info| info.runbook_url)
+        .map(ToOwned::to_owned);
+    ListedDeadLetter {
+        dead_letter,
+        runbook_url,
+    }
+}
+
+/// `GET /dead-letters/aggregate`. Each file gives one partial, and the
+/// shared merge shapes them, as on Postgres.
 async fn aggregate(
     State(state): State<ApiState>,
     RawQuery(raw): RawQuery,
@@ -207,20 +245,32 @@ async fn aggregate(
     let pairs = crate::strict_query::decode_or_autumn_error(raw.as_deref())?;
     let params = DlqAggregateParams::from_query_pairs(&pairs, jiff::Timestamp::now())
         .map_err(AutumnError::bad_request_msg)?;
-    let read = params.clone();
-    let partial = state
-        .handle()?
-        .read(move |reader: &SqliteReader| reader.aggregate_dead_letters(&read))
-        .await
-        .map_err(map_error)?;
-    let merged = merge_dlq_aggregates(&params, vec![partial]);
+    let observations = super::fanout::observe(&state, |_, handle| {
+        let read = params.clone();
+        async move {
+            handle
+                .read(move |reader| reader.aggregate_dead_letters(&read))
+                .await
+                .map(|partial| vec![partial])
+        }
+    })
+    .await;
+    let FanoutRows {
+        rows: partials,
+        status,
+        unavailable_shards,
+    } = collect_fanout_rows(observations);
+    let merged = merge_dlq_aggregates(&params, partials);
     let mut value = serde_json::to_value(merged).map_err(|error| json_error(&error))?;
     if let Value::Object(map) = &mut value {
         map.insert(
             "status".to_owned(),
-            serde_json::to_value(FanoutStatus::Complete).map_err(|error| json_error(&error))?,
+            serde_json::to_value(status).map_err(|error| json_error(&error))?,
         );
-        map.insert("unavailable_shards".to_owned(), Value::Array(Vec::new()));
+        map.insert(
+            "unavailable_shards".to_owned(),
+            serde_json::to_value(unavailable_shards).map_err(|error| json_error(&error))?,
+        );
     }
     Ok(Json(value))
 }
@@ -255,13 +305,7 @@ async fn replay(
     };
     let target = dead_letter_id.to_string();
     let labels = (OP_DLQ_REPLAY, REPLAY_ROUTE, Some(target.as_str()));
-    let outcome = state
-        .handle()?
-        .run(move |runtime| runtime.replay_dead_letter(dead_letter_id))
-        .await
-        .map_err(map_error)
-        .and_then(|replayed| replayed.map_err(|error| replay_refusal(dead_letter_id, error)));
-    match outcome {
+    match replay_in_files(&state, dead_letter_id).await {
         Ok(exec) => {
             let succeeded = AuditOutcome {
                 status: STATUS_SUCCEEDED,
@@ -283,6 +327,32 @@ async fn replay(
             Err(error)
         }
     }
+}
+
+/// Replay `id` in the file that holds it, as the Postgres replay tries
+/// each shard. A file that fails to open or to read fails the replay.
+async fn replay_in_files(state: &ApiState, id: uuid::Uuid) -> Result<uuid::Uuid, AutumnError> {
+    let mut files = super::fanout::files(state, false);
+    while let Some(ShardFile { file, .. }) = files.next().await {
+        let Some(handle) = file.map_err(map_error)? else {
+            continue;
+        };
+        let held = handle
+            .read(move |reader| reader.dead_letter(id))
+            .await
+            .map_err(map_error)?;
+        if held.is_none() {
+            continue;
+        }
+        return handle
+            .replay_dead_letter(id)
+            .await
+            .map_err(|error| match error {
+                HarvestSqliteError::Sqlite(error) => replay_refusal(id, error),
+                other => map_error(other),
+            });
+    }
+    Err(AutumnError::not_found_msg(format!("dead-letter {id}")))
 }
 
 /// The HTTP form of a refused replay, with the Postgres text and status.
@@ -328,6 +398,13 @@ impl Bulk {
         match self {
             Self::Replay => "replayed",
             Self::Discard => "discarded",
+        }
+    }
+
+    const fn wire(self) -> DeadLetterBulk {
+        match self {
+            Self::Replay => DeadLetterBulk::Replay,
+            Self::Discard => DeadLetterBulk::Discard,
         }
     }
 }
@@ -450,40 +527,177 @@ fn bulk_answer(
     }
 }
 
-/// Run one bulk call on the file of the request.
+/// Run one bulk call on the files of the request, as the Postgres bulk
+/// calls run over the shards.
 ///
-/// A `shard_id` of another shard selects no row, as a Postgres pool with no
-/// such shard does. The dead-letter routes do not fan out over slot files.
+/// The limit caps the rows over all files. A file past the cap only counts
+/// its matches, so `matched` counts every file. A replay over several files
+/// gives each file the spread window of all the rows that it selects.
 async fn run_bulk(
     state: &ApiState,
     selector: &DlqBulkSelector,
     call: Bulk,
 ) -> Result<BulkDlqResult, AutumnError> {
-    let own = super::fanout::request_shard(state);
-    if selector.shard_id.is_some_and(|shard| shard != own) {
-        return Ok(BulkDlqResult {
-            matched: 0,
-            acted_on: 0,
-            skipped: 0,
-            ids: Vec::new(),
-            dry_run: selector.dry_run(),
-            failures: Vec::new(),
-        });
-    }
     let selection = DeadLetterSelection {
         filter: selector.filter.clone(),
         dead_letter_id: selector.dead_letter_id,
         task_type: selector.task_type.clone(),
     };
-    state
-        .handle()?
-        .run(move |runtime| match call {
-            Bulk::Replay => runtime.bulk_replay_dead_letters(&selection),
-            Bulk::Discard => runtime.bulk_discard_dead_letters(&selection),
-        })
+    let mut total = BulkDlqResult {
+        matched: 0,
+        acted_on: 0,
+        skipped: 0,
+        ids: Vec::new(),
+        dry_run: selector.dry_run(),
+        failures: Vec::new(),
+    };
+    let mut remaining =
+        u32::try_from(selector.filter.effective_limit()).unwrap_or(DEFAULT_BULK_LIMIT);
+    let shards = super::fanout::scoped_shards(state, selector.shard_id).len();
+    let mut spread_secs = selector.filter.spread_secs;
+    // A dry run schedules nothing, so it skips the extra count.
+    if matches!(call, Bulk::Replay) && spread_secs.is_none() && shards > 1 && !selector.dry_run() {
+        let matched = count_bulk(state, selector.shard_id, &selection).await?;
+        spread_secs = crate::api::fan_out_spread_secs(
+            None,
+            crate::api::fan_out_rows(matched, remaining),
+            shards,
+        );
+    }
+    let mut files = super::fanout::scoped_files(state, selector.shard_id);
+    while let Some(ShardFile { file, .. }) = files.next().await {
+        let Some(handle) = file.map_err(map_error)? else {
+            continue;
+        };
+        if remaining == 0 {
+            total.matched += bulk_matches(&handle, &selection).await?;
+            continue;
+        }
+        let mut scoped = selection.clone();
+        scoped.filter.limit = Some(remaining);
+        if matches!(call, Bulk::Replay) {
+            scoped.filter.spread_secs = spread_secs;
+        }
+        let result = handle
+            .bulk_dead_letters(scoped, call.wire())
+            .await
+            .map_err(map_error)?;
+        let consumed = result.ids.len() + result.skipped + result.failures.len();
+        remaining = remaining.saturating_sub(u32::try_from(consumed).unwrap_or(remaining));
+        total.matched += result.matched;
+        total.acted_on += result.acted_on;
+        total.skipped += result.skipped;
+        total.ids.extend(result.ids);
+        total.failures.extend(result.failures);
+    }
+    Ok(total)
+}
+
+/// The rows that `selection` matches in the file `handle`, before its
+/// limit.
+async fn bulk_matches(
+    handle: &HarvestSqlite,
+    selection: &DeadLetterSelection,
+) -> Result<usize, AutumnError> {
+    let selection = selection.clone();
+    let count = handle
+        .read(move |reader| reader.count_bulk_filter_matches(&selection))
         .await
-        .map_err(map_error)?
-        .map_err(|error| map_error(HarvestSqliteError::from(error)))
+        .map_err(map_error)?;
+    Ok(usize::try_from(count).unwrap_or(0))
+}
+
+/// The rows that `selection` matches in the files of `scope`.
+async fn count_bulk(
+    state: &ApiState,
+    scope: Option<i32>,
+    selection: &DeadLetterSelection,
+) -> Result<usize, AutumnError> {
+    let mut matched = 0_usize;
+    let mut files = super::fanout::scoped_files(state, scope);
+    while let Some(ShardFile { file, .. }) = files.next().await {
+        if let Some(handle) = file.map_err(map_error)? {
+            matched = matched.saturating_add(bulk_matches(&handle, selection).await?);
+        }
+    }
+    Ok(matched)
+}
+
+/// The rows that `filter` matches in the file `handle`, before its cap.
+async fn redrive_matches(
+    handle: &HarvestSqlite,
+    filter: &RedriveFilter,
+) -> Result<usize, AutumnError> {
+    let filter = filter.clone();
+    let count = handle
+        .read(move |reader| reader.count_redrive_filter_matches(&filter))
+        .await
+        .map_err(map_error)?;
+    Ok(usize::try_from(count).unwrap_or(0))
+}
+
+/// Redrive the rows that `filter` matches on the files of `scope`, as the
+/// Postgres redrive runs over the shards. The cap and the spread window
+/// span the files, as in [`run_bulk`].
+async fn run_redrive(
+    state: &ApiState,
+    scope: Option<i32>,
+    filter: &RedriveFilter,
+    reason: Option<&str>,
+) -> Result<RedriveResult, AutumnError> {
+    let mut total = RedriveResult {
+        matched: 0,
+        redriven: 0,
+        skipped: 0,
+        failed: 0,
+        ids: Vec::new(),
+        dry_run: filter.dry_run,
+        failures: Vec::new(),
+    };
+    let mut remaining = u32::try_from(filter.effective_max()).unwrap_or(DEFAULT_BULK_LIMIT);
+    let shards = super::fanout::scoped_shards(state, scope).len();
+    let mut spread_secs = filter.spread_secs;
+    // A dry run schedules nothing, so it skips the extra count.
+    if spread_secs.is_none() && shards > 1 && !filter.dry_run {
+        let mut matched = 0_usize;
+        let mut files = super::fanout::scoped_files(state, scope);
+        while let Some(ShardFile { file, .. }) = files.next().await {
+            if let Some(handle) = file.map_err(map_error)? {
+                matched = matched.saturating_add(redrive_matches(&handle, filter).await?);
+            }
+        }
+        spread_secs = crate::api::fan_out_spread_secs(
+            None,
+            crate::api::fan_out_rows(matched, remaining),
+            shards,
+        );
+    }
+    let mut files = super::fanout::scoped_files(state, scope);
+    while let Some(ShardFile { file, .. }) = files.next().await {
+        let Some(handle) = file.map_err(map_error)? else {
+            continue;
+        };
+        if remaining == 0 {
+            total.matched += redrive_matches(&handle, filter).await?;
+            continue;
+        }
+        let mut scoped = filter.clone();
+        scoped.max = Some(remaining);
+        scoped.spread_secs = spread_secs;
+        let result = handle
+            .redrive_dead_letters(scoped, reason.map(ToOwned::to_owned))
+            .await
+            .map_err(map_error)?;
+        let consumed = result.redriven + result.skipped + result.failed;
+        remaining = remaining.saturating_sub(u32::try_from(consumed).unwrap_or(remaining));
+        total.matched += result.matched;
+        total.redriven += result.redriven;
+        total.skipped += result.skipped;
+        total.failed += result.failed;
+        total.ids.extend(result.ids);
+        total.failures.extend(result.failures);
+    }
+    Ok(total)
 }
 
 /// `POST /dlq/redrive`, as on Postgres.
@@ -517,29 +731,13 @@ async fn redrive(
         .into_response();
     }
     let dry_run = request.filter.dry_run;
-    let own = super::fanout::request_shard(&state);
-    let result = if request.shard_id.is_some_and(|shard| shard != own) {
-        Ok(autumn_harvest::dlq_model::RedriveResult {
-            matched: 0,
-            redriven: 0,
-            skipped: 0,
-            failed: 0,
-            ids: Vec::new(),
-            dry_run,
-            failures: Vec::new(),
-        })
-    } else {
-        let filter = request.filter.clone();
-        let reason = request.reason.clone();
-        match state.handle() {
-            Ok(handle) => handle
-                .run(move |runtime| runtime.redrive_dead_letters(&filter, reason.as_deref()))
-                .await
-                .map_err(map_error)
-                .and_then(|result| result.map_err(|e| map_error(HarvestSqliteError::from(e)))),
-            Err(error) => Err(error),
-        }
-    };
+    let result = run_redrive(
+        &state,
+        request.shard_id,
+        &request.filter,
+        request.reason.as_deref(),
+    )
+    .await;
     if dry_run {
         return match result {
             Ok(result) => (StatusCode::OK, Json(result)).into_response(),

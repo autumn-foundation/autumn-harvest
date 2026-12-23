@@ -43,6 +43,9 @@ mod shard_read_parity;
 #[path = "sqlite_plugin_slots/delivery.rs"]
 mod delivery;
 
+#[path = "sqlite_plugin_slots/dlq_parity.rs"]
+mod dlq_parity;
+
 #[path = "sqlite_plugin_slots/workers_parity.rs"]
 mod workers_parity;
 
@@ -172,6 +175,8 @@ fn plugin(shard_count: u32, harvest_file: &Path) -> HarvestPlugin {
             into_slot_flow
         ])
         .workflows(delivery::workflows())
+        .workflows(list_filter_parity::workflows())
+        .workflows(dlq_parity::workflows())
         .activities(activities![whereami, hold, slot_step, slot_capped])
         .updates(updates![poke])
         .dags(dags![slot_dag])

@@ -1233,6 +1233,10 @@ workflow type and the quota key of the run.
 | `redrive_dead_letter(id, reason)` | Reopens a `FAILED` run, as the Postgres redrive does. |
 | `redrive_dead_letters(filter, reason)` | Redrives each matching row, with the shared row cap and spread. |
 
+A `SqliteReader` also reads `dead_letter(id)`, `count_bulk_filter_matches`
+and `count_redrive_filter_matches`. The plugin reads each file with them
+in slot mode, so a process that does not drive a file can count its rows.
+
 A redrive appends `WorkflowRedriven` and moves the run back to `RUNNING`.
 It clears the failure, the output, the close time and the pause record. The
 deadline and the SLA start again from the redrive, and the breach flag
@@ -2106,10 +2110,14 @@ let run = rt.describe(started.exec_id)?;
   `workflow_id_prefix`, `exec_id_prefix` (any letter case, with the
   wildcards of a SQL `LIKE`), `state` (repeat it for several states),
   `started_after` (inclusive), `started_before` (exclusive),
-  `search_attribute` and `start_source` (`unknown` also matches a run with
-  no source). Set filters combine with AND. A filter holds at most
+  `search_attribute`, `start_source` (`unknown` also matches a run with
+  no source), `min_history_events` and `live_only` (no terminal state).
+  Set filters combine with AND. A filter holds at most
   64 states and 64 search attributes. A larger one is
   `SqliteError::InvalidFilter`.
+- **History size.** `SqliteReader::history_bloat` returns the live runs
+  with at least `BloatQuery::min_events` events, the largest history first.
+  Each `BloatRun` carries `history_event_count`.
 - **Times.** `started_at` is the `WorkflowStarted` time, to the microsecond.
   `closed_at` is the time of the first terminal write. A later reuse-policy
   seal does not move it.
@@ -3373,8 +3381,9 @@ implementation does not ship. The silent gaps follow the list.
   routes an exec id and a by-id lookup to their file. A list, the count,
   the admin views and the reports read every file, and each row names the
   shard of its file. `GET /admin/shards/health` reports each file as a
-  shard. A queue or activity hold reaches every file. A
-  search, a batch operation, the dead-letter routes and a runtime schedule
+  shard. A queue or activity hold reaches every file, and so do the
+  dead-letter routes. A
+  search, a batch operation and a runtime schedule
   still use the control file only. Slot files have no replica.
 
 The silent gaps have issues too. Two retry rules differ. Postgres retries

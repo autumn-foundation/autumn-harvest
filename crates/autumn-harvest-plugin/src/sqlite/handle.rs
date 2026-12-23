@@ -1108,6 +1108,79 @@ impl HarvestSqlite {
             .await??)
     }
 
+    /// Replay the dead letter `id` of this file, as
+    /// `SqliteRuntime::replay_dead_letter` does. Returns the id that the
+    /// replay answers as its task id.
+    ///
+    /// A front handle sends the replay to the driver of the file.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of the runtime, such as
+    /// [`SqliteError::DeadLetterNotFound`] for a row that this file does
+    /// not hold.
+    pub(crate) async fn replay_dead_letter(
+        &self,
+        id: uuid::Uuid,
+    ) -> Result<uuid::Uuid, HarvestSqliteError> {
+        if let Some(front) = &self.inner.front {
+            return front.replay_dead_letter(id).await;
+        }
+        Self::lift(
+            self.run(move |runtime| runtime.replay_dead_letter(id))
+                .await?,
+        )
+    }
+
+    /// Replay or discard the dead letters of this file that `selection`
+    /// matches. A front handle sends the call to the driver of the file.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error of the selection. Each row error is in
+    /// the result.
+    pub(crate) async fn bulk_dead_letters(
+        &self,
+        selection: autumn_harvest_sqlite::DeadLetterSelection,
+        call: super::front::DeadLetterBulk,
+    ) -> Result<autumn_harvest::dlq_model::BulkDlqResult, HarvestSqliteError> {
+        if let Some(front) = &self.inner.front {
+            return front.bulk_dead_letters(selection, call).await;
+        }
+        Self::lift(
+            self.run(move |runtime| match call {
+                super::front::DeadLetterBulk::Replay => {
+                    runtime.bulk_replay_dead_letters(&selection)
+                }
+                super::front::DeadLetterBulk::Discard => {
+                    runtime.bulk_discard_dead_letters(&selection)
+                }
+            })
+            .await?,
+        )
+    }
+
+    /// Redrive the dead letters of this file that `filter` matches. A front
+    /// handle sends the redrive to the driver of the file.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error of the selection. Each row error is in
+    /// the result.
+    pub(crate) async fn redrive_dead_letters(
+        &self,
+        filter: autumn_harvest::dlq_model::RedriveFilter,
+        reason: Option<String>,
+    ) -> Result<autumn_harvest::dlq_model::RedriveResult, HarvestSqliteError> {
+        if let Some(front) = &self.inner.front {
+            return front.redrive_dead_letters(filter, reason).await;
+        }
+        Self::lift(
+            self.run(move |runtime| runtime.redrive_dead_letters(&filter, reason.as_deref()))
+                .await?,
+        )
+    }
+
     /// Read one run with its payloads.
     ///
     /// # Errors
@@ -1156,6 +1229,18 @@ impl HarvestSqlite {
         query: autumn_harvest_sqlite::StalledQuery,
     ) -> Result<Vec<autumn_harvest_sqlite::StalledRun>, HarvestSqliteError> {
         self.read(move |reader| reader.stalled(&query)).await
+    }
+
+    /// Each live run of `query` with a large history, the largest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns a read error.
+    pub async fn history_bloat(
+        &self,
+        query: autumn_harvest_sqlite::BloatQuery,
+    ) -> Result<Vec<autumn_harvest_sqlite::BloatRun>, HarvestSqliteError> {
+        self.read(move |reader| reader.history_bloat(&query)).await
     }
 
     /// The event history of one run, oldest first.

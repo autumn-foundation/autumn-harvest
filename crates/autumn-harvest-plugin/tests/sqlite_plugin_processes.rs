@@ -1702,3 +1702,99 @@ async fn an_erasure_tombstones_the_inbox_copies_of_a_front_start_and_signal() {
     assert_eq!(inbox_rows(dir.path()), rows);
     fleet_of(&client).database_fleet().close_all().await;
 }
+
+/// Store a dead letter of the run `exec` in the Harvest file `file`. Return
+/// its id.
+fn store_dead_letter(file: &Path, exec: &str, queue: &str) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    let conn = rusqlite::Connection::open(file).expect("the Harvest file");
+    conn.busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
+    conn.execute(
+        "INSERT INTO harvest_dead_letters \
+           (id, original_task_id, queue_name, task_type, exec_id, activity_name, \
+            input_json, error, attempts, failed_at, owner, severity, workflow_name, \
+            quota_key) \
+         SELECT ?1, ?2, ?3, 'ACTIVITY', ?4, NULL, '{}', 'boom', 3, ?5, NULL, NULL, \
+                (SELECT workflow_name FROM harvest_executions WHERE exec_id = ?4), NULL",
+        rusqlite::params![
+            id,
+            uuid::Uuid::new_v4().to_string(),
+            queue,
+            exec,
+            jiff::Timestamp::now().as_microsecond(),
+        ],
+    )
+    .expect("store a dead letter");
+    id
+}
+
+/// The number of dead letters in the Harvest file `file`.
+fn dead_letters_in(file: &Path) -> i64 {
+    rusqlite::Connection::open(file)
+        .expect("the Harvest file")
+        .query_row("SELECT COUNT(*) FROM harvest_dead_letters", [], |row| {
+            row.get(0)
+        })
+        .expect("a count")
+}
+
+/// A front reads the dead letters of a file that the driver process
+/// drives. Its replay, its bulk discard and its redrive go through the
+/// inbox to that driver, as a Postgres route writes any shard.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_replays_and_discards_the_dead_letters_of_a_driven_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let slot = fleet_slot_shards(N).unwrap()[3];
+    let (status, body) = start(&client, "park_flow", &id_on("park_flow", slot, "dlq")).await;
+    assert_eq!(status, 201, "{body}");
+    let exec = body["execution_id"].as_str().expect("an id").to_owned();
+    let file = slot_file(&client, slot);
+    let replayed = store_dead_letter(&file, &exec, "default");
+    store_dead_letter(&file, &exec, "gone");
+    store_dead_letter(&file, &exec, "redriven");
+
+    let (status, body) = front.call("GET", "/harvest/dead-letters", &Value::Null);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body.as_array().map(Vec::len), Some(3), "{body}");
+
+    let (status, body) = front.call(
+        "POST",
+        &format!("/harvest/dead-letters/{replayed}/replay"),
+        &json!({}),
+    );
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(body["task_id"], exec.as_str(), "{body}");
+
+    let (status, body) = front.call(
+        "POST",
+        "/harvest/dead-letters/discard",
+        &json!({ "queue_name": "gone" }),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["acted_on"], 1, "{body}");
+
+    let (status, body) = front.call(
+        "POST",
+        "/harvest/dlq/redrive",
+        &json!({ "queue": "redriven" }),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["skipped"], 1, "a live run skips: {body}");
+    assert_eq!(dead_letters_in(&file), 0);
+
+    let (status, body) = front.call(
+        "POST",
+        &format!("/harvest/workflows/{exec}/signal/go"),
+        &Value::Null,
+    );
+    assert_eq!(status, 202, "{body}");
+    eventually(Duration::from_secs(10), "the run completes", || {
+        state_in(&file, &exec).as_deref() == Some("COMPLETED")
+    })
+    .await;
+    assert_replays(history_in(&file, &exec), park_flow_info()).await;
+    fleet_of(&client).database_fleet().close_all().await;
+}

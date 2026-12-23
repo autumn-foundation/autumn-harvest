@@ -152,3 +152,65 @@ pub fn parse_list_key(
     }
     Ok(true)
 }
+
+/// Refuse the key combinations that no discovery path of `GET /workflows`
+/// serves. Both backends call it after the parse.
+///
+/// `no_progress_minutes` and `history_bloat_min_events` sort by different
+/// values, so one of them would drop the other filter. The history size
+/// sort has no keyset cursor, so it refuses the pagination keys.
+///
+/// # Errors
+///
+/// Returns a `400` that names the combination.
+pub fn check_discovery_paths(
+    no_progress: bool,
+    history_bloat: bool,
+    paginated: bool,
+) -> Result<(), AutumnError> {
+    if no_progress && history_bloat {
+        return Err(AutumnError::bad_request_msg(
+            "no_progress_minutes and history_bloat_min_events are two separate discovery paths \
+             (stalled-workflow vs. history-bloat) and cannot be combined in one request",
+        ));
+    }
+    if history_bloat && paginated {
+        return Err(AutumnError::bad_request_msg(
+            "history_bloat_min_events is not supported together with cursor/page_size/order \
+             pagination; results are sorted by current history size, which has no keyset \
+             cursor",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_discovery_paths;
+
+    /// Each discovery path alone passes. The two paths together, and the
+    /// history size path with a pagination key, answer `400`.
+    #[test]
+    fn the_discovery_paths_refuse_each_combination() {
+        for (no_progress, history_bloat, paginated) in [
+            (false, false, false),
+            (false, false, true),
+            (true, false, false),
+            (true, false, true),
+            (false, true, false),
+        ] {
+            assert!(
+                check_discovery_paths(no_progress, history_bloat, paginated).is_ok(),
+                "{no_progress} {history_bloat} {paginated}"
+            );
+        }
+        for (no_progress, paginated, text) in [
+            (true, false, "two separate discovery paths"),
+            (true, true, "two separate discovery paths"),
+            (false, true, "no keyset cursor"),
+        ] {
+            let error = check_discovery_paths(no_progress, true, paginated).unwrap_err();
+            assert!(error.to_string().contains(text), "{error}");
+        }
+    }
+}
