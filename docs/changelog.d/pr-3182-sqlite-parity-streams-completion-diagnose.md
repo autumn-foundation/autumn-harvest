@@ -1350,3 +1350,17 @@ read each offloaded payload back before they decode, as on Postgres. The
 the stale worker heartbeat. Tests: the `payload_codec_parity` module of
 the SQLite plugin suite and the `codec_keys` module of the SQLite
 integration suite.
+
+**SQLite encodes the activity task columns.** With column encoding on, an
+activity task holds its input and its checkpoint in the column form, as
+the Postgres task row does. The attempt log holds the output of each
+successful attempt in that form, and an external handoff holds its input
+in that form. The worker and the task market decode the input and the
+checkpoint after the claim. A cell that does not decode fails the attempt
+with `PayloadDecodeFailed`, and the body never runs. The stack decodes
+the input and the checkpoint of each pending activity under the read-path
+gate and writes its audit row, as on Postgres. The rotation sweep and the
+census cover the new columns, and an erasure still tombstones them. Tests:
+the `activity_codec_columns` module of the SQLite integration suite and
+the stack tests of the `payload_codec_parity` module of the SQLite plugin
+suite.

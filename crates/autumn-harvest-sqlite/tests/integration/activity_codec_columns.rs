@@ -308,10 +308,10 @@ fn assert_plain_cell(cell: &str, expected: &Value, what: &str) {
     assert_eq!(&value, expected, "{what}: {cell}");
 }
 
-async fn assert_replays(rt: &SqliteRuntime, exec: ExecutionId, info: WorkflowInfo) {
+async fn assert_replays(history: Vec<WorkflowEvent>, info: WorkflowInfo) {
     let report = WorkflowReplayer::new()
         .register(vec![info])
-        .replay_from_events(rt.load_history(exec).unwrap())
+        .replay_from_events(history)
         .await;
     assert!(
         matches!(report.status, ReplayStatus::ReplaySucceeded),
@@ -367,7 +367,7 @@ async fn activity_rows_hold_ciphertext_and_the_engine_reads_plaintext() {
     assert_eq!(read.len(), 2);
     assert!(read[0].result.is_err(), "{read:?}");
     assert_eq!(read[1].result.as_ref().unwrap(), &checkpoint_output());
-    assert_replays(&rt, exec, cc_checkpoint_flow_info()).await;
+    assert_replays(rt.load_history(exec).unwrap(), cc_checkpoint_flow_info()).await;
 }
 
 /// Mirrors `activity_rows_stay_clear_while_column_encoding_is_off`.
@@ -387,7 +387,7 @@ async fn activity_rows_stay_clear_while_column_encoding_is_off() {
     );
     let attempts = attempt_cells(&path, "cc_checkpoint");
     assert_plain_cell(&attempts[1].1, &checkpoint_output(), "attempt result");
-    assert_replays(&rt, exec, cc_checkpoint_flow_info()).await;
+    assert_replays(rt.load_history(exec).unwrap(), cc_checkpoint_flow_info()).await;
 }
 
 /// A task written before column encoding holds plain cells. A runtime with
@@ -418,7 +418,7 @@ async fn an_old_plain_task_row_reads_with_column_encoding_on() {
     assert_plain_cell(&stored_input, &input(), "old task input");
     let attempts = attempt_cells(&path, "cc_resume");
     assert_envelope_cell(&attempts[0].1, "reverse", "new attempt result");
-    assert_replays(&rt, exec, cc_resume_flow_info()).await;
+    assert_replays(rt.load_history(exec).unwrap(), cc_resume_flow_info()).await;
 }
 
 /// Pause `activity`, start `workflow`, drive it until it waits, then put a
@@ -487,10 +487,15 @@ async fn an_activity_that_cannot_decode_its_input_fails_the_attempt_and_never_ru
             .all(|(ok, detail)| *ok == 0 && detail.contains(ERROR_TYPE_PAYLOAD_DECODE_FAILED)),
         "{attempts:?}"
     );
-    assert_replays(&rt, exec, cc_guarded_flow_info()).await;
+    assert_replays(rt.load_history(exec).unwrap(), cc_guarded_flow_info()).await;
 }
 
 /// Mirrors `a_decode_failure_the_policy_skips_is_counted_as_non_retryable`.
+///
+/// The policy lists the error type, so the first attempt is final. The
+/// event keeps the flag of the typed payload, as the Postgres
+/// `finalize_activity_failure` does. The payload is retryable, so the flag
+/// is `false`.
 #[tokio::test]
 async fn a_decode_failure_the_policy_skips_is_non_retryable() {
     let (_dir, path) = temp_db();
@@ -502,7 +507,7 @@ async fn a_decode_failure_the_policy_skips_is_non_retryable() {
     assert_eq!(GUARDED_NR_RUNS.load(Ordering::SeqCst), 0);
     assert_eq!(
         failures(&rt.load_history(exec).unwrap()),
-        [(ERROR_TYPE_PAYLOAD_DECODE_FAILED.to_owned(), true, 1)],
+        [(ERROR_TYPE_PAYLOAD_DECODE_FAILED.to_owned(), false, 1)],
         "the policy lists PayloadDecodeFailed, so one attempt is final"
     );
 }
@@ -545,7 +550,7 @@ async fn an_external_handoff_input_is_ciphertext_and_the_dispatcher_reads_plaint
     let token = handoffs[0].token;
     assert!(rt.complete_external(token, json!({ "ok": true })).unwrap());
     assert_eq!(completed(&mut rt, exec).await, json!({ "ok": true }));
-    assert_replays(&rt, exec, cc_bridge_info()).await;
+    assert_replays(rt.load_history(exec).unwrap(), cc_bridge_info()).await;
 }
 
 /// With column encoding off, the handoff input stays in clear.
@@ -608,7 +613,7 @@ async fn a_remote_task_ships_the_envelopes_and_the_body_reads_plaintext() {
     assert_eq!(result.outcome.as_ref().unwrap(), &checkpoint_output());
     assert!(rt.apply_remote_result(&result).await.unwrap());
     assert_eq!(completed(&mut rt, exec).await, checkpoint_output());
-    assert_replays(&rt, exec, cc_remote_flow_info()).await;
+    assert_replays(rt.load_history(exec).unwrap(), cc_remote_flow_info()).await;
 }
 
 // ── Rotation and erasure ─────────────────────────────────────────────────────
@@ -659,7 +664,7 @@ async fn the_sweep_re_encrypts_the_activity_columns() {
         before.rows_by_key_id.get("k1"),
         "the census counts the four activity cells on both sides"
     );
-    assert_replays(&rt, done, cc_checkpoint_flow_info()).await;
+    assert_replays(rt.load_history(done).unwrap(), cc_checkpoint_flow_info()).await;
 }
 
 /// An erasure replaces each encoded activity cell with the tombstone, as

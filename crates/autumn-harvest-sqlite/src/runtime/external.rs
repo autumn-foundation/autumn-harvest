@@ -298,7 +298,7 @@ impl SqliteRuntime {
         &self,
         filter: &ExternalHandoffFilter,
     ) -> SqliteResult<Vec<ExternalHandoff>> {
-        external_task::list(&self.conn, filter)
+        external_task::list_stored(&self.conn, filter)
     }
 }
 
@@ -330,6 +330,6 @@ impl crate::SqliteReader {
         &self,
         filter: &ExternalHandoffFilter,
     ) -> SqliteResult<Vec<ExternalHandoff>> {
-        external_task::list(&self.conn, filter)
+        external_task::list_stored(&self.conn, filter)
     }
 }

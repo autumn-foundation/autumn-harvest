@@ -286,6 +286,9 @@ pub fn reclaim_orphaned_running(conn: &Connection) -> SqliteResult<usize> {
 /// The initial `run_at` is also the stable `scheduled_at` anchor. So the frozen
 /// deadline always counts from the first schedule, and a retry requeue never moves
 /// it.
+///
+/// The row stores `input` in the column form of the codecs of `conn`, as the
+/// Postgres task row does. The worker decodes it before the body runs.
 #[allow(clippy::too_many_arguments)]
 pub fn enqueue_activity(
     conn: &Connection,
@@ -308,7 +311,8 @@ pub fn enqueue_activity(
          (task_id, exec_id, activity_id, name, input_json, queue, state, attempt, run_at, seq, \
           max_attempts, retry_policy_json, start_to_close_ms, scheduled_at, \
           schedule_to_close_at, defaults_frozen) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'PENDING', 0, ?7, ?8, ?9, ?10, ?11, ?7, ?12, ?13)",
+         VALUES (?1, ?2, ?3, ?4, harvest_encode_column(?5), ?6, 'PENDING', 0, ?7, ?8, ?9, \
+                 ?10, ?11, ?7, ?12, ?13)",
     )?
     .execute(params![
         task_id,
@@ -998,10 +1002,15 @@ pub fn requeue_task_to_back(
 /// Persist `details` as the task's latest heartbeat checkpoint (issue #2024).
 ///
 /// Last write wins. The write is one autocommit `UPDATE`, because the body
-/// runs outside any transaction.
+/// runs outside any transaction. The row stores the column form of the
+/// codecs of `conn`, as the Postgres heartbeat flusher does. The next
+/// attempt decodes it.
 pub fn record_heartbeat(conn: &Connection, task_id: &str, details: &Value) -> SqliteResult<()> {
-    conn.prepare_cached("UPDATE harvest_tasks SET heartbeat_details = ?2 WHERE task_id = ?1")?
-        .execute(params![task_id, serde_json::to_string(details)?])?;
+    conn.prepare_cached(
+        "UPDATE harvest_tasks SET heartbeat_details = harvest_encode_column(?2) \
+         WHERE task_id = ?1",
+    )?
+    .execute(params![task_id, serde_json::to_string(details)?])?;
     Ok(())
 }
 

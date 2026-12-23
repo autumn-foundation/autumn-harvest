@@ -1896,12 +1896,14 @@ a `JSONB` column has no row here. Each clear column has a reason.
 The SQLite backend encodes the payload fields of each event with the codec
 that `SqliteRuntime::set_payload_codecs` installs (issue #2945). With
 column encoding on, it also encodes the input, the output and the memo of a
-run, each signal payload and the completion and outbox payloads. Its
-rotation sweep moves the events and each of these columns onto the active
-key. Some columns are not ported yet and stay in clear in the Harvest file
-with column encoding on. These are the context headers of a run, the
-activity task rows, the schedule and schedule override inputs, the
-debounce, throttle and batch buffers, and the batch signal job payload.
+run, each signal payload, the completion and outbox payloads, and the
+activity task rows. Its rotation sweep moves the events and each of these
+columns onto the active key. Some columns are not ported yet and stay in
+clear in the Harvest file with column encoding on. These are the context
+headers of a run, the schedule and schedule override inputs, the debounce,
+throttle and batch buffers, and the batch signal job payload. The control
+database of a task market holds the heartbeat and the result of a remote
+attempt in clear until the driver applies them.
 Key activation and retirement keep the Postgres key state table and its
 fail-closed checks on each file. See
 [`sqlite-plugin.md`](sqlite-plugin.md). The Redis backend does not use the

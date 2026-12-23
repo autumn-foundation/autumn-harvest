@@ -689,8 +689,8 @@ async fn backing_off(client: &TestClient, file: &Path) -> String {
     }
 }
 
-/// Twin of the Postgres stack read with the flag off: the checkpoint is the
-/// stored cell, the input is withheld, and no audit row is written.
+/// Twin of the Postgres stack read with the flag off. The checkpoint is the
+/// stored cell, and the input stays out. The read writes no audit row.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_stack_carries_the_stored_checkpoint_when_the_flag_is_off() {
     let dir = tempfile::tempdir().unwrap();
