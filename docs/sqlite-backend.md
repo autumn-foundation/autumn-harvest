@@ -3537,7 +3537,9 @@ implementation does not ship. The silent gaps follow the list.
   The activity tasks and the decisions of a queue go to the processes
   that serve it, through the task market of slot mode. The worker registry records no
   task statistics, so the workers block of `GET /admin/status` lists no
-  outliers.
+  outliers. A run takes no fairness key and no priority, so the claim
+  reads no fairness weight and `PATCH /tasks/{id}` answers `501`. The
+  eligibility routes answer `501` too.
 - Sharding and the Vantage write pages: #2949. The runtime stores,
   replays and redrives dead letters, and the plugin serves their routes.
   Slot mode places each start on a slot file, from each start surface. It
