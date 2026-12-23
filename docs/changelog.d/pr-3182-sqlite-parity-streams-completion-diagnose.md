@@ -625,3 +625,9 @@ Tests: `an_update_handler_keeps_the_threaded_placement_router`,
 `a_lent_cycle_update_handler_keeps_the_placement_router`,
 `a_replay_update_handler_keeps_the_candidate_router` and, on SQLite,
 `an_update_handler_keeps_the_placement_router_of_the_drive`.
+
+**CI checks the unit tests of the SQLite plugin modules with clippy.** The
+SQLite clippy steps checked the library without `cfg(test)`, and the
+all-targets steps never turned on the `sqlite` feature. A new step runs
+clippy on the library with the test profile. The 20 findings that it
+showed are fixed in the test code. No production code changes.

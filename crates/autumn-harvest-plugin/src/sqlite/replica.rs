@@ -1706,8 +1706,8 @@ mod tests {
     }
 
     /// A target that no replica reaches. An open that applies it fails.
-    fn unreachable() -> Option<Timestamp> {
-        Some(Timestamp::UNIX_EPOCH)
+    const fn unreachable() -> Timestamp {
+        Timestamp::UNIX_EPOCH
     }
 
     /// The key and the paths of the tenant `acme`. It writes a database
@@ -1817,7 +1817,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let replicas = replicas(dir.path());
         let (key, path, db) = shipped_acme(dir.path(), &replicas);
-        harvest_restore(&replicas, &key, &db, unreachable());
+        harvest_restore(&replicas, &key, &db, Some(unreachable()));
 
         replicas.release(&key);
         replace_database(&db);
@@ -1834,7 +1834,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let replicas = replicas(dir.path());
         let (key, path, db) = shipped_acme(dir.path(), &replicas);
-        harvest_restore(&replicas, &key, &db, unreachable());
+        harvest_restore(&replicas, &key, &db, Some(unreachable()));
 
         replicas.release(&key);
         replace_database(&db);
@@ -1936,7 +1936,7 @@ mod tests {
         let replicas = replicas(dir.path());
         let (key, path, db) = shipped_acme(dir.path(), &replicas);
         let committed = Entry::Committed {
-            target: Target::of(unreachable()),
+            target: Target::of(Some(unreachable())),
             of: older_identity(&db),
         };
         write_entry(&path, Some(&committed)).unwrap();
@@ -1957,7 +1957,7 @@ mod tests {
         let replicas = replicas(dir.path());
         let (key, path, db) = shipped_acme(dir.path(), &replicas);
         let pending = Entry::Pending {
-            target: Target::of(unreachable()),
+            target: Target::of(Some(unreachable())),
             from: older_identity(&db),
             previous: None,
         };
@@ -1984,7 +1984,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let replicas = replicas(dir.path());
         let (key, path, db) = shipped_acme(dir.path(), &replicas);
-        harvest_restore(&replicas, &key, &db, unreachable());
+        harvest_restore(&replicas, &key, &db, Some(unreachable()));
 
         replicas.release(&key);
         let refused = replicas.prepare(&key, &path, &db, None).unwrap_err();
@@ -2002,13 +2002,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let replicas = replicas(dir.path());
         let (key, path, db) = shipped_acme(dir.path(), &replicas);
-        replicas.request_restore(&key, unreachable());
+        replicas.request_restore(&key, Some(unreachable()));
         replicas.release(&key);
         let restarted = self::replicas(dir.path());
         restarted.prepare(&key, &path, &db, None).unwrap();
         assert_eq!(entry(&path), None, "the restore failed before the restart");
 
-        replicas.request_restore(&key, unreachable());
+        replicas.request_restore(&key, Some(unreachable()));
         replicas.release(&key);
         replace_database(&db);
         let restarted = self::replicas(dir.path());
@@ -2025,14 +2025,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let replicas = replicas(dir.path());
         let (key, path, db) = shipped_acme(dir.path(), &replicas);
-        replicas.request_restore(&key, unreachable());
+        replicas.request_restore(&key, Some(unreachable()));
         replicas.release(&key);
         replace_database(&db);
         replicas.restore_returned(&key);
 
         replicas.release(&key);
         let bound = Some(Entry::Committed {
-            target: Target::of(unreachable()),
+            target: Target::of(Some(unreachable())),
             of: database_identity(&db).unwrap(),
         });
         assert_eq!(entry(&path), bound);
@@ -2103,7 +2103,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let replicas = replicas(dir.path());
         let (key, path, db) = shipped_acme(dir.path(), &replicas);
-        replicas.request_restore(&key, unreachable());
+        replicas.request_restore(&key, Some(unreachable()));
         // The stale-epoch open releases and replaces the database. Its
         // Harvest open then refuses, so the drain of the restore can start.
         replicas.release(&key);
@@ -2121,7 +2121,7 @@ mod tests {
         assert_eq!(
             entry(&path),
             Some(Entry::Committed {
-                target: Target::of(unreachable()),
+                target: Target::of(Some(unreachable())),
                 of: database_identity(&db).unwrap(),
             })
         );
@@ -2140,13 +2140,13 @@ mod tests {
         let replicas = replicas(dir.path());
         let (key, path, db) = shipped_acme(dir.path(), &replicas);
         harvest_restore(&replicas, &key, &db, None);
-        replicas.request_restore(&key, unreachable());
+        replicas.request_restore(&key, Some(unreachable()));
         replicas.release(&key);
 
         replicas.prepare(&key, &path, &db, None).unwrap();
         assert_eq!(autumn_harvest_sqlite::fleet_epoch::read(&path).unwrap(), 6);
         let kept = Some(Entry::Pending {
-            target: Target::of(unreachable()),
+            target: Target::of(Some(unreachable())),
             from: database_identity(&db).unwrap(),
             previous: None,
         });
@@ -2169,7 +2169,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let replicas = replicas(dir.path());
         let (key, path, db) = shipped_acme(dir.path(), &replicas);
-        replicas.request_restore(&key, unreachable());
+        replicas.request_restore(&key, Some(unreachable()));
         replicas.release(&key);
         replace_database(&db);
 
@@ -2239,7 +2239,7 @@ mod tests {
         let pending = Entry::Pending {
             target: Target::Latest,
             from: database_identity(&db).unwrap(),
-            previous: Some(Target::of(unreachable())),
+            previous: Some(Target::of(Some(unreachable()))),
         };
         write_entry(&path, Some(&pending)).unwrap();
         let restarted = self::replicas(dir.path());

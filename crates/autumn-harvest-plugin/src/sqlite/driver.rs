@@ -2080,7 +2080,7 @@ mod tests {
     #[test]
     fn start_once_returns_any_run_of_the_key() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let mut runtime = SqliteRuntime::open(&dir.path().join("h.db")).expect("open");
+        let mut runtime = SqliteRuntime::open(dir.path().join("h.db")).expect("open");
         runtime.register_workflow(&parked_info());
         let key = |id: &str| StartOptions::new().workflow_id(id);
 
@@ -2267,7 +2267,10 @@ mod tests {
         assert!(rows[0].is_static);
         drop(runtime);
         let runtime = Driver::open(&path, &Registry::empty()).expect("reopen");
-        assert!(runtime.completion_triggers().expect("list").is_empty());
+        assert_eq!(
+            runtime.completion_triggers().expect("list"),
+            [] as [autumn_harvest::completion_trigger::CompletionTriggerView; 0]
+        );
     }
 
     /// Mirrors `test_runner_startup_fails_on_sync_failure`: a failed sync
@@ -2570,11 +2573,11 @@ mod tests {
         let mut runtime = Driver::open(&path, &registry).expect("open");
         let retention = Retention::for_tenant(&registry.retention);
         assert!(!retention.periodic(), "a grace alone starts no tenant pass");
-        assert!(
+        assert_eq!(
             retention
                 .step(&mut runtime, &CancellationToken::new())
-                .await
-                == Step::Done
+                .await,
+            Step::Done
         );
         assert_eq!(store.keys(), ["old"], "the tenant swept nothing");
     }
