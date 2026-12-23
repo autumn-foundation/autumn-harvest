@@ -2140,6 +2140,9 @@ pub(super) async fn start(
     // The binding layer sets the verified tenant, and the new run keeps it.
     // The body cannot set a tenant (issue #1977).
     options.tenant = verified.map(|axum::Extension(tenant)| tenant.as_str().to_owned());
+    // The route records the `api` source, as the Postgres start route does.
+    // A held start keeps it until its fire.
+    options.start_source = Some(autumn_harvest::StartSource::Api);
     let admitted = handle
         .admit_with_state(&workflow_name, input, options)
         .await;

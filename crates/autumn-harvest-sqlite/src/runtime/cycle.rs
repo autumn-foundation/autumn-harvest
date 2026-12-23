@@ -603,6 +603,14 @@ impl SqliteRuntime {
         )?;
         // The successor keeps the admission keys. It is exempt from the quota.
         store::copy_inherited_fields(&tx, exec, successor)?;
+        // A successor has its own source. It names its predecessor, as on
+        // Postgres, and never keeps the source of the predecessor.
+        store::stamp_start_source(
+            &tx,
+            successor,
+            autumn_harvest::types::StartSource::ContinueAsNew.as_str(),
+            Some(&exec.to_string()),
+        )?;
         if let Some(keys) = &successor_run.keys {
             admission::record_keys(&tx, successor, keys)?;
         }

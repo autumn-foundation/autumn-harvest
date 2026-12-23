@@ -91,6 +91,10 @@ pub struct WireStartOptions {
     /// the queue that the older build started.
     #[serde(default)]
     queue: Option<String>,
+    /// A row of an older build has no source. It reads as `None`, which
+    /// stores no source, as the older build did.
+    #[serde(default)]
+    start_source: Option<autumn_harvest::StartSource>,
 }
 
 impl From<StartOptions> for WireStartOptions {
@@ -104,7 +108,7 @@ impl From<StartOptions> for WireStartOptions {
             completion_callbacks,
             context_headers,
             queue,
-            start_source: _,
+            start_source,
         } = options;
         Self {
             workflow_id,
@@ -115,6 +119,7 @@ impl From<StartOptions> for WireStartOptions {
             completion_callbacks,
             context_headers,
             queue,
+            start_source,
         }
     }
 }
@@ -130,6 +135,7 @@ impl From<WireStartOptions> for StartOptions {
             completion_callbacks,
             context_headers,
             queue,
+            start_source,
         } = wire;
         Self {
             workflow_id,
@@ -140,7 +146,7 @@ impl From<WireStartOptions> for StartOptions {
             completion_callbacks,
             context_headers,
             queue,
-            start_source: None,
+            start_source,
         }
     }
 }

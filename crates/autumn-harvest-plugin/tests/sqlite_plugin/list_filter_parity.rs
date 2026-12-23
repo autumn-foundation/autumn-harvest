@@ -656,8 +656,8 @@ async fn each_list_row_carries_the_start_source() {
 }
 
 /// Twin of `api_start_records_api_source`. A run of the start route reads
-/// `api` on each list, on the run describe and under the `start_source`
-/// filter, as a Postgres run of that route does.
+/// `api` on each list and on the run describe. The `start_source` filter
+/// finds it, as it finds a Postgres run of that route.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_route_start_reads_the_api_source() {
     let dir = tempfile::tempdir().unwrap();

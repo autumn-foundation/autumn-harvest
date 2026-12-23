@@ -20,7 +20,7 @@ use super::admission::{self, AdmissionPolicy, SlotGate};
 use super::checks::check_input_cap;
 use super::run_rows::RunFields;
 use super::spec::stored_retry_json;
-use super::start_tx::{FreshRun, StartMatrix, start_in_tx};
+use super::start_tx::{FreshRun, StartMatrix, stamp_schedule_source, start_in_tx};
 
 /// The Postgres skip reason of a slot that already has a run.
 const ALREADY_EXISTS: &str = "already_exists";
@@ -344,6 +344,13 @@ fn start_one(
     match outcome {
         Ok(outcome) if outcome.created => {
             store::set_schedule_run(conn, outcome.exec_id, name, ORIGIN_BACKFILL, scheduled_for)?;
+            stamp_schedule_source(
+                conn,
+                outcome.exec_id,
+                name,
+                ORIGIN_BACKFILL,
+                dispatch.effects.mint,
+            )?;
             Ok(SlotOutcome::Dispatched)
         }
         Ok(_) | Err(SqliteError::AlreadyExists { .. }) => {

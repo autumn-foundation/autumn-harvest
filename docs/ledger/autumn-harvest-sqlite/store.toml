@@ -64,6 +64,13 @@ tables = ["harvest_executions"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
 
+["copy_start_source"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+
 ["execution_error"]
 driver = "per_request"
 backend = ["sqlite"]
@@ -377,7 +384,7 @@ measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
 
 ["stamp_start_source"]
-driver = "per_request"
+driver = "per_task"
 backend = ["sqlite"]
 kind = ["write"]
 tables = ["harvest_executions"]
