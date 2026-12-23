@@ -1571,6 +1571,27 @@ CREATE TABLE IF NOT EXISTS harvest_completion_deliveries (
 -- The delivery pump reads the due rows of one state.
 CREATE INDEX IF NOT EXISTS idx_harvest_completion_deliveries_due
     ON harvest_completion_deliveries (state, next_attempt_at);
+
+-- The applied set of the inbox on the control database. The driver of this
+-- file applies an inbox row and adds its row here in one transaction. So a
+-- second apply of the row reads the stored outcome and changes nothing.
+-- `outcome` holds the JSON of the outcome. `applied_at` holds epoch
+-- milliseconds. The table is new, so `CREATE TABLE IF NOT EXISTS` adds it to
+-- an older file.
+CREATE TABLE IF NOT EXISTS harvest_inbox_applied (
+    delivery_id TEXT    PRIMARY KEY,
+    outcome     TEXT    NOT NULL,
+    applied_at  INTEGER NOT NULL
+);
+
+-- The newest ownership epoch under which this file re-applied the DONE rows
+-- of the inbox. The first open under a newer epoch re-applies each row that
+-- the applied set lacks. The table is new, so `CREATE TABLE IF NOT EXISTS`
+-- adds it to an older file. An older file holds no row and reads as 0.
+CREATE TABLE IF NOT EXISTS harvest_inbox_reapplied (
+    id    INTEGER PRIMARY KEY CHECK (id = 1),
+    epoch INTEGER NOT NULL
+);
 "
 );
 

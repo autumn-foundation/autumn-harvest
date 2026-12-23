@@ -462,6 +462,72 @@ impl InboxOutcome {
     }
 }
 
+/// The stored outcome of the inbox row `id`, when this file applied it.
+///
+/// # Errors
+///
+/// Returns a persistence error if the read fails, or a corrupt outcome.
+pub fn applied_outcome(conn: &Connection, id: &str) -> SqliteResult<Option<InboxOutcome>> {
+    let json: Option<String> = conn
+        .prepare_cached("SELECT outcome FROM harvest_inbox_applied WHERE delivery_id = ?1")?
+        .query_row([id], |row| row.get(0))
+        .optional()?;
+    json.map(|json| {
+        serde_json::from_str(&json).map_err(|_| SqliteError::corrupt("harvest_inbox_applied"))
+    })
+    .transpose()
+}
+
+/// Record that this file applied the inbox row `id` with `outcome`, at
+/// `at_ms` epoch milliseconds. Call it in the transaction of the apply.
+///
+/// # Errors
+///
+/// Returns a persistence error if the write fails.
+pub fn record_applied(
+    conn: &Connection,
+    id: &str,
+    outcome: &InboxOutcome,
+    at_ms: i64,
+) -> SqliteResult<()> {
+    conn.prepare_cached(
+        "INSERT INTO harvest_inbox_applied (delivery_id, outcome, applied_at) \
+         VALUES (?1, ?2, ?3)",
+    )?
+    .execute(params![id, serde_json::to_string(outcome)?, at_ms])?;
+    Ok(())
+}
+
+/// The newest ownership epoch under which this file re-applied the inbox,
+/// or 0.
+///
+/// # Errors
+///
+/// Returns a persistence error if the read fails.
+pub fn reapplied_epoch(conn: &Connection) -> SqliteResult<u64> {
+    let epoch: Option<i64> = conn
+        .prepare_cached("SELECT epoch FROM harvest_inbox_reapplied WHERE id = 1")?
+        .query_row([], |row| row.get(0))
+        .optional()?;
+    Ok(epoch.map_or(0, |epoch| u64::try_from(epoch).unwrap_or(0)))
+}
+
+/// Record that this file re-applied the inbox under `epoch`. It never
+/// lowers the stored epoch.
+///
+/// # Errors
+///
+/// Returns a persistence error if the write fails.
+pub fn raise_reapplied_epoch(conn: &Connection, epoch: u64) -> SqliteResult<()> {
+    let epoch = i64::try_from(epoch).unwrap_or(i64::MAX);
+    conn.prepare_cached(
+        "INSERT INTO harvest_inbox_reapplied (id, epoch) VALUES (1, ?1) \
+         ON CONFLICT (id) DO UPDATE SET epoch = max(epoch, excluded.epoch)",
+    )?
+    .execute([epoch])?;
+    Ok(())
+}
+
 /// Install the table, the outcome index and the triggers. A file that had
 /// no table gets a row for each request with no outcome, as the Postgres
 /// migration backfills. An older file gets the index on its next open.

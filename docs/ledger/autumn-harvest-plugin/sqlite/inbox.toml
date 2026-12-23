@@ -1,0 +1,66 @@
+# Ledger profiles for `crates/autumn-harvest-plugin/src/sqlite/inbox.rs`. See `docs/ledger/README.md`.
+# Each query is diesel on the SQLite control database. The scan reads diesel
+# as Postgres, so `backend` lists both.
+
+["Inbox::done_since"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_inbox"]
+measured = "unmeasured"
+
+["Inbox::keys_page"]
+driver = "per_tick"
+backend = ["postgres", "sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_inbox"]
+measured = "unmeasured"
+
+["Inbox::mark_done"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_inbox"]
+measured = "unmeasured"
+
+["Inbox::open"]
+driver = "setup"
+backend = ["postgres", "sqlite"]
+kind = ["ddl"]
+tables = ["harvest_fleet_inbox"]
+measured = "unmeasured"
+
+["Inbox::outcome"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_inbox"]
+measured = "unmeasured"
+
+["Inbox::pending_page"]
+driver = "per_tick"
+backend = ["postgres", "sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_inbox"]
+measured = "unmeasured"
+
+["Inbox::post"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_inbox"]
+measured = "unmeasured"
+
+["Inbox::prune"]
+driver = "per_tick"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_inbox"]
+measured = "unmeasured"
+
+["Inbox::write"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = []
+tables = []
+measured = "unmeasured"

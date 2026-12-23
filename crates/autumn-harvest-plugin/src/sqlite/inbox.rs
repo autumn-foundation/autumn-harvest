@@ -1,58 +1,592 @@
-//! The inbox of the control database, for writes to a file that another
-//! process or host drives.
-#![allow(dead_code, clippy::unused_async, clippy::unused_async_trait_impl)]
+//! The inbox of the control database, for a write to a slot file that
+//! another process or host drives.
+//!
+//! Only the driver of a file writes it. A relay that must signal, cancel or
+//! await a run in a file that it cannot open posts the op here instead. The
+//! driver of the target file applies the op, and the relay reads the
+//! outcome.
+//!
+//! ```text
+//! relay: no driver here ──► post (delivery id, file key, op): PENDING
+//! owner sweep, each tick:
+//!   the files of the owned slots with PENDING rows
+//!   open the file ──► apply_inbox: the op and the applied set, one tx
+//!   mark the row DONE with the outcome and the epoch of the open
+//! relay: next try ──► read the DONE outcome ──► record it in the caller
+//! ```
+//!
+//! - The delivery id comes from the caller history and the target run. So
+//!   a retry posts the same row, and a second post changes nothing.
+//! - The applied set of the target file commits with the apply. A crash
+//!   before the DONE write then never applies the row twice.
+//! - A DONE write under an older epoch than the row changes nothing. So a
+//!   host that lost its range never overwrites the outcome of the new
+//!   owner.
+//! - DONE rows stay for `rpo_secs + lease_secs`. A takeover can restore a
+//!   copy of the file that lacks some applies. The first open under a new
+//!   epoch re-applies each DONE row that the applied set of the file lacks.
+//! - An await of a live run is not final. Its row stays PENDING, and each
+//!   sweep reads the run again.
 
 use std::time::Duration;
 
 use autumn_harvest_sqlite::{InboxOp, InboxOutcome};
 use autumn_web::db::RuntimeConnection;
+use autumn_web::db::fleet::FleetError;
 use autumn_web::fleet_layout::FleetDbKey;
+use diesel::sql_types::{BigInt, Text};
 use diesel_async::pooled_connection::deadpool::Pool;
+use diesel_async::{RunQueryDsl as _, SimpleAsyncConnection as _};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
-use super::handle::HarvestSqlite;
+use super::fleet::HarvestFleet;
+use super::handle::{HarvestSqlite, HarvestSqliteError};
+
+/// DDL of the inbox table on the control database.
+///
+/// Times are epoch milliseconds. `target_key` names the file of the target,
+/// and `routing_slot` lets a host read the rows of its own slot ranges only.
+/// `op` and `outcome` hold JSON. `epoch` is the ownership epoch of the DONE
+/// write, or 0.
+pub const SCHEMA_SQL: &str = "\
+CREATE TABLE IF NOT EXISTS harvest_fleet_inbox (
+    delivery_id  TEXT   PRIMARY KEY,
+    target_key   TEXT   NOT NULL,
+    routing_slot BIGINT NOT NULL,
+    op           TEXT   NOT NULL,
+    state        TEXT   NOT NULL DEFAULT 'PENDING' CHECK (state IN ('PENDING', 'DONE')),
+    outcome      TEXT,
+    epoch        BIGINT NOT NULL DEFAULT 0,
+    posted_at    BIGINT NOT NULL,
+    done_at      BIGINT
+);
+CREATE INDEX IF NOT EXISTS idx_harvest_fleet_inbox_pending
+    ON harvest_fleet_inbox (target_key, posted_at, delivery_id)
+    WHERE state = 'PENDING';
+CREATE INDEX IF NOT EXISTS idx_harvest_fleet_inbox_done
+    ON harvest_fleet_inbox (target_key, done_at)
+    WHERE state = 'DONE';";
+
+/// Post a row. A second post of the same delivery id changes nothing.
+const POST_SQL: &str = "INSERT INTO harvest_fleet_inbox \
+     (delivery_id, target_key, routing_slot, op, posted_at) VALUES (?, ?, ?, ?, ?) \
+     ON CONFLICT (delivery_id) DO NOTHING";
+
+/// The outcome of a DONE row.
+const OUTCOME_SQL: &str =
+    "SELECT outcome FROM harvest_fleet_inbox WHERE delivery_id = ? AND state = 'DONE'";
+
+/// Mark a row DONE, under the epoch rule. An ownership epoch only grows.
+/// A write under an older epoch than the row changes nothing.
+const DONE_SQL: &str = "UPDATE harvest_fleet_inbox \
+     SET state = 'DONE', outcome = ?, epoch = ?, done_at = ? \
+     WHERE delivery_id = ? AND epoch <= ?";
+
+/// One page of the PENDING rows of a file, after a cursor, oldest first.
+/// An await of a live run stays PENDING, so the cursor pages past it.
+const PENDING_SQL: &str = "SELECT delivery_id, op, posted_at FROM harvest_fleet_inbox \
+     WHERE target_key = ? AND state = 'PENDING' \
+     AND (posted_at > ? OR (posted_at = ? AND delivery_id > ?)) \
+     ORDER BY posted_at, delivery_id LIMIT ?";
+
+/// The DONE rows of a file since a time, for a re-apply.
+const DONE_SINCE_SQL: &str = "SELECT delivery_id, op, done_at AS posted_at \
+     FROM harvest_fleet_inbox \
+     WHERE target_key = ? AND state = 'DONE' AND done_at >= ? \
+     ORDER BY done_at, delivery_id";
+
+/// Remove the DONE rows older than a time.
+const PRUNE_SQL: &str = "DELETE FROM harvest_fleet_inbox WHERE state = 'DONE' AND done_at < ?";
+
+/// The files with PENDING rows after a cursor, in key order. With `ranges`
+/// slot ranges, the read keeps the rows of those ranges only.
+fn keys_sql(ranges: usize) -> String {
+    let mut sql = String::from(
+        "SELECT DISTINCT target_key FROM harvest_fleet_inbox \
+         WHERE state = 'PENDING' AND target_key > ?",
+    );
+    if ranges > 0 {
+        let any = vec!["routing_slot BETWEEN ? AND ?"; ranges].join(" OR ");
+        sql.push_str(" AND (");
+        sql.push_str(&any);
+        sql.push(')');
+    }
+    sql.push_str(" ORDER BY target_key LIMIT ?");
+    sql
+}
+
+/// The rows of one page.
+const PAGE: i64 = 64;
+
+/// The most pages that one drain or one sweep reads.
+const PAGES: usize = 64;
+
+/// One PENDING row.
+#[derive(diesel::QueryableByName)]
+struct Stored {
+    #[diesel(sql_type = Text)]
+    delivery_id: String,
+    #[diesel(sql_type = Text)]
+    op: String,
+    #[diesel(sql_type = BigInt)]
+    posted_at: i64,
+}
 
 /// The inbox on the control database.
 pub struct Inbox {
     pool: Pool<RuntimeConnection>,
+    /// How long a DONE row stays: `rpo_secs + lease_secs`.
     keep: Duration,
 }
 
+impl std::fmt::Debug for Inbox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Inbox")
+            .field("keep", &self.keep)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Inbox {
-    /// Create the inbox table, and return the inbox.
+    /// Create the inbox table on the control database, and return the
+    /// inbox. A DONE row stays for `keep`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when no connection is available or the DDL fails.
     pub async fn open(pool: Pool<RuntimeConnection>, keep: Duration) -> Result<Self, String> {
+        let mut conn = pool
+            .get()
+            .await
+            .map_err(|error| format!("inbox table: no connection: {error}"))?;
+        conn.batch_execute(SCHEMA_SQL)
+            .await
+            .map_err(|error| format!("inbox table: {error}"))?;
+        drop(conn);
         Ok(Self { pool, keep })
     }
 
-    /// Post `op` for the file `key`.
-    pub async fn post(&self, _id: &str, _key: &FleetDbKey, _op: &InboxOp) -> Result<(), String> {
-        Err("the inbox is not built".to_owned())
+    /// Post `op` for the file `key` under the delivery id `id`. A row of
+    /// the id that exists stays as it is.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the write fails.
+    pub async fn post(&self, id: &str, key: &FleetDbKey, op: &InboxOp) -> Result<(), String> {
+        let op = serde_json::to_string(op).map_err(|error| format!("inbox post: {error}"))?;
+        let (id, name) = (id.to_owned(), key.name());
+        let slot = i64::from(key.routing_slot());
+        let now = now_ms();
+        self.write(
+            diesel::sql_query(POST_SQL)
+                .into_boxed::<autumn_web::db::RuntimeBackend>()
+                .bind::<Text, _>(id)
+                .bind::<Text, _>(name)
+                .bind::<BigInt, _>(slot)
+                .bind::<Text, _>(op)
+                .bind::<BigInt, _>(now),
+        )
+        .await
+        .map(|_| ())
     }
 
-    /// The outcome of the row `id`, once it is done.
-    pub async fn outcome(&self, _id: &str) -> Result<Option<InboxOutcome>, String> {
-        Err("the inbox is not built".to_owned())
+    /// The outcome of the row `id` once it is DONE, else `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the read fails or the outcome is corrupt.
+    pub async fn outcome(&self, id: &str) -> Result<Option<InboxOutcome>, String> {
+        #[derive(diesel::QueryableByName)]
+        struct Row {
+            #[diesel(sql_type = diesel::sql_types::Nullable<Text>)]
+            outcome: Option<String>,
+        }
+        let mut conn = self
+            .pool
+            .get()
+            .await
+            .map_err(|error| format!("inbox read: no connection: {error}"))?;
+        let rows: Vec<Row> = diesel::sql_query(OUTCOME_SQL)
+            .bind::<Text, _>(id)
+            .load(&mut *conn)
+            .await
+            .map_err(|error| format!("inbox read: {error}"))?;
+        rows.into_iter()
+            .find_map(|row| row.outcome)
+            .map(|json| {
+                serde_json::from_str(&json).map_err(|error| format!("inbox outcome: {error}"))
+            })
+            .transpose()
     }
 
-    /// Mark the row `id` done.
+    /// Mark the row `id` DONE with `outcome`, under the ownership epoch
+    /// `epoch`. Returns `false` when a newer epoch holds the row, or no row
+    /// has the id.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the write fails.
     pub async fn mark_done(
         &self,
-        _id: &str,
-        _outcome: &InboxOutcome,
-        _epoch: u64,
+        id: &str,
+        outcome: &InboxOutcome,
+        epoch: u64,
     ) -> Result<bool, String> {
-        Err("the inbox is not built".to_owned())
+        let outcome =
+            serde_json::to_string(outcome).map_err(|error| format!("inbox done: {error}"))?;
+        let id = id.to_owned();
+        let epoch = i64::try_from(epoch).unwrap_or(i64::MAX);
+        let now = now_ms();
+        self.write(
+            diesel::sql_query(DONE_SQL)
+                .into_boxed::<autumn_web::db::RuntimeBackend>()
+                .bind::<Text, _>(outcome)
+                .bind::<BigInt, _>(epoch)
+                .bind::<BigInt, _>(now)
+                .bind::<Text, _>(id)
+                .bind::<BigInt, _>(epoch),
+        )
+        .await
+        .map(|changed| changed > 0)
     }
 
-    /// Apply the rows of the file `key`.
-    pub async fn drain(&self, _file: &HarvestSqlite, _key: &FleetDbKey) -> Result<usize, String> {
-        Err("the inbox is not built".to_owned())
+    /// Apply the rows of the file `key` through its driver `file`. Returns
+    /// how many rows the drain marked DONE or re-applied.
+    ///
+    /// The first drain under a new epoch re-applies the DONE rows of the
+    /// last `keep` that the applied set of the file lacks. The drain then
+    /// applies each PENDING row once, and marks it DONE under the epoch of
+    /// the open.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the control database or the driver fails.
+    pub async fn drain(&self, file: &HarvestSqlite, key: &FleetDbKey) -> Result<usize, String> {
+        let name = key.name();
+        let mut changed = 0;
+        let owed = file
+            .run(|runtime| runtime.inbox_reapply_epoch())
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
+        if let Some(epoch) = owed {
+            let keep = i64::try_from(self.keep.as_millis()).unwrap_or(i64::MAX);
+            let rows = self
+                .done_since(&name, now_ms().saturating_sub(keep))
+                .await?;
+            changed += file
+                .run(move |runtime| runtime.reapply_inbox(epoch, &rows))
+                .await
+                .map_err(|error| error.to_string())?
+                .map_err(|error| error.to_string())?;
+        }
+        let epoch = file
+            .run(|runtime| runtime.open_epoch())
+            .await
+            .map_err(|error| error.to_string())?
+            .unwrap_or(0);
+        let mut cursor = (i64::MIN, String::new());
+        for _ in 0..PAGES {
+            let page = self.pending_page(&name, &cursor).await?;
+            let last = page.len() < usize::try_from(PAGE).unwrap_or(usize::MAX);
+            for (id, op, posted_at) in page {
+                cursor = (posted_at, id.clone());
+                let Some(op) = op else {
+                    continue;
+                };
+                let row = id.clone();
+                let outcome = file
+                    .run(move |runtime| runtime.apply_inbox(&row, &op))
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .map_err(|error| error.to_string())?;
+                if outcome.is_final() && self.mark_done(&id, &outcome, epoch).await? {
+                    changed += 1;
+                }
+            }
+            if last {
+                break;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Answer each PENDING row of the file `key` as a file that holds no
+    /// run, under the epoch `epoch`. The owner of a slot with no file calls
+    /// it. Returns how many rows it marked DONE.
+    async fn answer_absent(&self, key: &FleetDbKey, epoch: u64) -> Result<usize, String> {
+        let name = key.name();
+        let mut changed = 0;
+        let mut cursor = (i64::MIN, String::new());
+        for _ in 0..PAGES {
+            let page = self.pending_page(&name, &cursor).await?;
+            let last = page.len() < usize::try_from(PAGE).unwrap_or(usize::MAX);
+            for (id, op, posted_at) in page {
+                cursor = (posted_at, id.clone());
+                if let Some(op) = op
+                    && self.mark_done(&id, &op.not_found(), epoch).await?
+                {
+                    changed += 1;
+                }
+            }
+            if last {
+                break;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// One page of the PENDING rows of the file `name` after `cursor`. A
+    /// row whose op does not parse gives `None`, so the cursor passes it.
+    async fn pending_page(
+        &self,
+        name: &str,
+        cursor: &(i64, String),
+    ) -> Result<Vec<(String, Option<InboxOp>, i64)>, String> {
+        let mut conn = self
+            .pool
+            .get()
+            .await
+            .map_err(|error| format!("inbox read: no connection: {error}"))?;
+        let rows: Vec<Stored> = diesel::sql_query(PENDING_SQL)
+            .bind::<Text, _>(name)
+            .bind::<BigInt, _>(cursor.0)
+            .bind::<BigInt, _>(cursor.0)
+            .bind::<Text, _>(cursor.1.clone())
+            .bind::<BigInt, _>(PAGE)
+            .load(&mut *conn)
+            .await
+            .map_err(|error| format!("inbox read: {error}"))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                let op = parse_op(&row.delivery_id, &row.op);
+                (row.delivery_id, op, row.posted_at)
+            })
+            .collect())
+    }
+
+    /// The DONE rows of the file `name` since `since`.
+    async fn done_since(&self, name: &str, since: i64) -> Result<Vec<(String, InboxOp)>, String> {
+        let mut conn = self
+            .pool
+            .get()
+            .await
+            .map_err(|error| format!("inbox read: no connection: {error}"))?;
+        let rows: Vec<Stored> = diesel::sql_query(DONE_SINCE_SQL)
+            .bind::<Text, _>(name)
+            .bind::<BigInt, _>(since)
+            .load(&mut *conn)
+            .await
+            .map_err(|error| format!("inbox read: {error}"))?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                let op = parse_op(&row.delivery_id, &row.op)?;
+                Some((row.delivery_id, op))
+            })
+            .collect())
+    }
+
+    /// One page of the files with PENDING rows after `cursor`, in the slot
+    /// ranges `ranges`. `None` keeps every row.
+    async fn keys_page(
+        &self,
+        cursor: &str,
+        ranges: Option<&[(u16, u16)]>,
+    ) -> Result<Vec<String>, String> {
+        #[derive(diesel::QueryableByName)]
+        struct Row {
+            #[diesel(sql_type = Text)]
+            target_key: String,
+        }
+        let ranges = ranges.unwrap_or_default();
+        let mut query = diesel::sql_query(keys_sql(ranges.len()))
+            .into_boxed::<autumn_web::db::RuntimeBackend>()
+            .bind::<Text, _>(cursor.to_owned());
+        for (start, end) in ranges {
+            query = query
+                .bind::<BigInt, _>(i64::from(*start))
+                .bind::<BigInt, _>(i64::from(*end));
+        }
+        let mut conn = self
+            .pool
+            .get()
+            .await
+            .map_err(|error| format!("inbox read: no connection: {error}"))?;
+        let rows: Vec<Row> = query
+            .bind::<BigInt, _>(PAGE)
+            .load(&mut *conn)
+            .await
+            .map_err(|error| format!("inbox read: {error}"))?;
+        Ok(rows.into_iter().map(|row| row.target_key).collect())
+    }
+
+    /// Remove the DONE rows older than `keep`. Returns how many went.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the write fails.
+    pub async fn prune(&self) -> Result<usize, String> {
+        let keep = i64::try_from(self.keep.as_millis()).unwrap_or(i64::MAX);
+        let before = now_ms().saturating_sub(keep);
+        self.write(
+            diesel::sql_query(PRUNE_SQL)
+                .into_boxed::<autumn_web::db::RuntimeBackend>()
+                .bind::<BigInt, _>(before),
+        )
+        .await
+    }
+
+    /// Run one write statement. Returns how many rows it changed.
+    async fn write(
+        &self,
+        statement: diesel::query_builder::BoxedSqlQuery<
+            'static,
+            autumn_web::db::RuntimeBackend,
+            diesel::query_builder::SqlQuery,
+        >,
+    ) -> Result<usize, String> {
+        let mut conn = self
+            .pool
+            .get()
+            .await
+            .map_err(|error| format!("inbox write: no connection: {error}"))?;
+        statement
+            .execute(&mut *conn)
+            .await
+            .map_err(|error| format!("inbox write: {error}"))
+    }
+}
+
+/// The op of the row `id`, or `None` with a warning when it does not parse.
+fn parse_op(id: &str, json: &str) -> Option<InboxOp> {
+    serde_json::from_str(json)
+        .inspect_err(|error| {
+            tracing::warn!(delivery_id = %id, %error, "an inbox row holds no op that this build reads");
+        })
+        .ok()
+}
+
+/// The wall clock in epoch milliseconds.
+fn now_ms() -> i64 {
+    jiff::Timestamp::now().as_millisecond()
+}
+
+/// The sweep that applies the inbox rows of the slots of this host.
+pub struct InboxSweep {
+    fleet: HarvestFleet,
+    inbox: std::sync::Arc<Inbox>,
+}
+
+impl InboxSweep {
+    pub const fn new(fleet: HarvestFleet, inbox: std::sync::Arc<Inbox>) -> Self {
+        Self { fleet, inbox }
+    }
+
+    /// Run a sweep each `every`, until `stop`.
+    pub fn spawn(self, every: Duration, stop: CancellationToken) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            loop {
+                self.sweep_once().await;
+                tokio::select! {
+                    () = stop.cancelled() => break,
+                    () = tokio::time::sleep(every) => {}
+                }
+            }
+        })
+    }
+
+    /// Prune the old DONE rows, then drain each file of the owned slots
+    /// that has PENDING rows. Returns how many rows changed.
+    pub async fn sweep_once(&self) -> usize {
+        if let Err(error) = self.inbox.prune().await {
+            tracing::warn!(%error, "cannot prune the inbox");
+        }
+        let ranges = self.owned_ranges();
+        if ranges.as_ref().is_some_and(Vec::is_empty) {
+            return 0;
+        }
+        let mut changed = 0;
+        let mut cursor = String::new();
+        for _ in 0..PAGES {
+            let page = match self.inbox.keys_page(&cursor, ranges.as_deref()).await {
+                Ok(page) => page,
+                Err(error) => {
+                    tracing::warn!(%error, "cannot read the inbox");
+                    return changed;
+                }
+            };
+            let last = page.len() < usize::try_from(PAGE).unwrap_or(usize::MAX);
+            for name in page {
+                changed += self.drain_key(&name).await;
+                cursor = name;
+            }
+            if last {
+                break;
+            }
+        }
+        changed
+    }
+
+    /// The inclusive slot ranges that this host holds, or `None` when the
+    /// fleet has no ownership: the host then serves every slot.
+    fn owned_ranges(&self) -> Option<Vec<(u16, u16)>> {
+        let ownership = self.fleet.database_fleet().ownership()?;
+        Some(
+            ownership
+                .held()
+                .into_iter()
+                .map(|(range, _)| (range.start(), range.end()))
+                .collect(),
+        )
+    }
+
+    /// Drain the file `name` when this process may drive it now.
+    ///
+    /// A file that a sibling process drives is left to that sibling. A
+    /// file that this host owns but does not hold has no run, so each row
+    /// gets the answer of a missing run.
+    async fn drain_key(&self, name: &str) -> usize {
+        let fleet = self.fleet.database_fleet();
+        let Ok(key) = fleet.key_for_name(name) else {
+            return 0;
+        };
+        if !fleet.owns(&key) || self.fleet.sibling_driven(&key) {
+            return 0;
+        }
+        let drained = match self.fleet.open_existing_tracked(&key).await {
+            Ok(Some((file, opened))) => {
+                let drained = self.inbox.drain(&file, &key).await;
+                drop(file);
+                if opened {
+                    let _ = fleet.close_if_unused(&key);
+                }
+                drained
+            }
+            Ok(None) | Err(HarvestSqliteError::DrivenElsewhere { .. }) => Ok(0),
+            Err(HarvestSqliteError::Fleet(FleetError::NotFound { .. })) => {
+                let epoch = fleet
+                    .ownership()
+                    .and_then(|ownership| ownership.epoch_for(key.routing_slot()))
+                    .map_or(0, autumn_web::lock::FencingToken::get);
+                self.inbox.answer_absent(&key, epoch).await
+            }
+            Err(error) => Err(error.to_string()),
+        };
+        drained.unwrap_or_else(|error| {
+            tracing::warn!(slot = %key, %error, "cannot apply the inbox of the slot");
+            0
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    // The `#[workflow]` macro needs an `async fn`.
-    #![allow(clippy::unused_async)]
+    // The `#[workflow]` macro needs an `async fn`, and it reads an unused,
+    // underscore-named input.
+    #![allow(clippy::unused_async, clippy::used_underscore_binding)]
 
     use std::path::Path;
     use std::sync::Arc;

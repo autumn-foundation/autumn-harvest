@@ -545,7 +545,8 @@ fn inbox_signal(target: ExecutionId) -> InboxOp {
 /// An inbox row that the owner applies twice changes the target once. The
 /// apply records its outcome in its own transaction. The second apply reads
 /// that outcome and changes nothing, even after the target ended. A bare op
-/// with no record answers from the state of now.
+/// with no record answers from the state of now, so a cancel of an ended run
+/// is `AlreadyTerminal` there.
 #[tokio::test]
 async fn an_inbox_row_applied_twice_changes_the_target_once() {
     let mut fleet = fleet();
@@ -554,7 +555,7 @@ async fn an_inbox_row_applied_twice_changes_the_target_once() {
         .start_workflow("waits_for_go", json!(0))
         .unwrap();
     fleet.other.run_until_blocked(target).await.unwrap();
-    let signal = inbox_signal(target);
+    let mut signal = inbox_signal(target);
 
     let first = fleet.other.apply_inbox("signal-row", &signal).unwrap();
     assert!(
@@ -568,10 +569,14 @@ async fn an_inbox_row_applied_twice_changes_the_target_once() {
         matches!(again, InboxOutcome::Signal(SignalAnswer::Delivered)),
         "the second apply returns the stored outcome: {again:?}"
     );
+    let InboxOp::Signal { key, .. } = &mut signal else {
+        unreachable!("a signal op");
+    };
+    "relay:caller:2".clone_into(key);
     let bare = fleet.other.run_inbox_op(&signal).unwrap();
     assert!(
         matches!(bare, InboxOutcome::Signal(SignalAnswer::Failed(_))),
-        "a bare op reads the ended run: {bare:?}"
+        "a bare op of a new request reads the ended run: {bare:?}"
     );
     let received = kinds(&fleet.other, target)
         .iter()
@@ -595,6 +600,11 @@ async fn an_inbox_row_applied_twice_changes_the_target_once() {
         matches!(again, InboxOutcome::Cancel(CancelAnswer::Cancelled)),
         "the second apply returns the stored outcome: {again:?}"
     );
+    let bare = fleet.other.run_inbox_op(&cancel).unwrap();
+    assert!(matches!(
+        bare,
+        InboxOutcome::Cancel(CancelAnswer::AlreadyTerminal)
+    ));
     let cancelled = kinds(&fleet.other, doomed)
         .iter()
         .filter(|kind| **kind == "WorkflowCancelled")

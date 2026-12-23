@@ -236,6 +236,9 @@ struct Slot {
     relay: Option<Relay>,
     /// The sweep that wakes closed tenants, and its stop token.
     wake_sweep: Option<Relay>,
+    /// The sweep that applies the inbox rows of the owned slots, and its
+    /// stop token.
+    inbox_sweep: Option<Relay>,
     /// The write ledger pump of the control file (issue #3074).
     ledger_pump: Option<Relay>,
     /// The completion-callback delivery pump of the control file.
@@ -717,6 +720,17 @@ fn lifecycle_hooks(
     })
 }
 
+/// Stop the loop `task` of the plugin, and wait for it. A loop that
+/// panicked logs a warning that names `what`.
+async fn stop_loop(task: Option<Relay>, what: &str) {
+    if let Some((stop, task)) = task {
+        stop.cancel();
+        if task.await.is_err() {
+            tracing::warn!("the harvest-sqlite {what} did not stop cleanly");
+        }
+    }
+}
+
 /// Stop the connectors and the outbox relay, then release the fleet, then
 /// stop the driver.
 ///
@@ -745,17 +759,13 @@ async fn stop(slot: &Mutex<Slot>) {
         );
         crate::plugin::stop_connectors(loops).await;
     }
-    let tls_refresh = slot
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .tls_refresh
-        .take();
-    if let Some((stop, task)) = tls_refresh {
-        stop.cancel();
-        if task.await.is_err() {
-            tracing::warn!("the harvest-sqlite TLS policy refresh did not stop cleanly");
-        }
-    }
+    let (tls_refresh, inbox_sweep) = {
+        let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        (slot.tls_refresh.take(), slot.inbox_sweep.take())
+    };
+    stop_loop(tls_refresh, "TLS policy refresh").await;
+    // The inbox sweep applies through the slot drivers, so it stops first.
+    stop_loop(inbox_sweep, "inbox sweep").await;
     let (driver, fleet, relay, wake_sweep, ledger_pump, audit_pump, fleet_loops) = {
         let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
         (
@@ -1477,10 +1487,15 @@ async fn start_slots(
         .unwrap_or_else(PoisonError::into_inner)
         .fleet_loops = Some(loops);
     let wakes = tenant_wakes(state, &fleet).await?;
+    let inbox = slot_inbox(state).await?;
     if let Some(warning) = fleet::ownership_warning(fleet.ownership().is_some(), false) {
         tracing::warn!("{warning}");
     }
+    if let Some(relay) = &registry.relay {
+        relay.set_inbox(Arc::clone(&inbox));
+    }
     let harvest = HarvestFleet::new(fleet, registry, tick, None, wakes.clone(), placement);
+    harvest.set_inbox(Arc::clone(&inbox));
     harvest.install().await;
     harvest
         .open_schedule_slots()
@@ -1493,12 +1508,58 @@ async fn start_slots(
         let task = wake::WakeSweep::new(harvest.clone(), wakes).spawn(tick, stop.clone());
         (stop, task)
     });
+    let inbox_sweep = {
+        let stop = CancellationToken::new();
+        let task = inbox::InboxSweep::new(harvest.clone(), inbox).spawn(tick, stop.clone());
+        (stop, task)
+    };
     let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
     slot.fleet = Some(harvest.clone());
     slot.wake_sweep = wake_sweep;
+    slot.inbox_sweep = Some(inbox_sweep);
     drop(slot);
     Ok(harvest)
 }
+
+/// The inbox of slot mode on the control database.
+///
+/// A DONE row stays for `rpo_secs + lease_secs`, so the first open of a
+/// takeover can re-apply it. The defaults of the app config fill a missing
+/// section.
+///
+/// # Errors
+///
+/// Returns the refusal of slot mode with no control database, or the error
+/// of the inbox table DDL.
+async fn slot_inbox(state: &AppState) -> autumn_web::AutumnResult<Arc<inbox::Inbox>> {
+    let Some(pool) = state.pool() else {
+        return Err(AutumnError::service_unavailable_msg(
+            "harvest.sqlite.slots needs a control database: configure database.url",
+        ));
+    };
+    let config = state.config();
+    let rpo = config
+        .replication
+        .as_ref()
+        .map_or(DEFAULT_RPO_SECS, |replication| replication.rpo_secs);
+    let lease = config
+        .database
+        .fleet
+        .as_ref()
+        .and_then(|fleet| fleet.ownership.as_ref())
+        .map_or(DEFAULT_LEASE_SECS, |ownership| ownership.lease_secs);
+    let keep = Duration::from_secs(rpo.saturating_add(lease));
+    let inbox = inbox::Inbox::open(pool.clone(), keep)
+        .await
+        .map_err(AutumnError::service_unavailable_msg)?;
+    Ok(Arc::new(inbox))
+}
+
+/// The `[replication] rpo_secs` of an app with no such section.
+const DEFAULT_RPO_SECS: u64 = 10;
+
+/// The `[database.fleet.ownership] lease_secs` of an app with no ownership.
+const DEFAULT_LEASE_SECS: u64 = 30;
 
 /// The book of tenant wake times on the control database.
 ///
