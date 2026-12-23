@@ -401,14 +401,17 @@ async fn a_worker_that_lost_its_slot_names_none_of_its_work() {
 }
 
 /// A crashed process left a run in a slot that no process drives now. Its
-/// heartbeat lapsed long ago, so `sticky_until` passed. The pinned list
-/// then names no run, as a Postgres row past its sticky lease.
+/// heartbeat lapsed long ago. The first read of its row starts the stale
+/// window on the clock of the reader. So a host clock that runs behind
+/// never flags a live worker. Once that window ends, the detail reads the
+/// worker as stale. Its pinned list then names no run, as a Postgres row
+/// past its sticky lease.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lapsed_worker_pins_no_run() {
     let dir = tempfile::tempdir().unwrap();
     let host = boot_beating(dir.path(), 4, None);
     let left = slot(0);
-    start(
+    let exec = start(
         &host.client,
         "slot_flow",
         &id_on(4, "slot_flow", left, "lapsed"),
@@ -422,12 +425,22 @@ async fn a_lapsed_worker_pins_no_run() {
         &format!("[{}]", left.as_i32()),
         Duration::from_secs(3600),
     );
+    // The stale window of the host is two beats. The first poll starts it.
+    let detail = wait_for(&host.client, "/harvest/workers/lapsed", |row| {
+        row["health"] == "stale"
+    })
+    .await;
+    assert_eq!(detail["active_task_ids"], json!([]), "{detail}");
     let response = host
         .client
         .get("/harvest/workers/lapsed/pinned")
         .send()
         .await;
     response.assert_ok();
+    let pinned: Value = response.json();
+    assert_eq!(pinned, json!([]));
+    // The run is still live, so only the lapse of its driver empties the list.
+    assert_eq!(state_of(&host.client, &exec).await, "RUNNING");
     let pinned: Value = response.json();
     assert_eq!(pinned, json!([]));
     host.close_all().await;

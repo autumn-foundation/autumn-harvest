@@ -46,6 +46,12 @@
 //! read of a row starts its window. So a new process shows a dead worker as
 //! stale one window after its first read.
 //!
+//! A first read never flags a row on its heartbeat alone. The heartbeat time
+//! comes from the clock of the worker host, and the task market reads the
+//! same witness. So a new process that read a slow host clock as a lapse
+//! would return the claims of a live worker. The detail, the pinned list and
+//! the market use this one rule, so they agree on each row.
+//!
 //! In slot mode with slot owners, a slot range of another owner whose lease
 //! lapsed has no live worker. The reads then answer `partial` and name each
 //! slot of that range, as a Postgres read names a down shard.
@@ -977,7 +983,9 @@ async fn detail(
 ///
 /// A run stays with the driver until the driver goes stale, or until the
 /// drain deadline. `sticky_until` is the earlier one. The stale time
-/// follows the test of the detail, on the clocks of this process.
+/// follows the test of the detail, on the clocks of this process. So the
+/// list of a dead worker empties one stale window after the first read of
+/// its row, when its detail reads it stale.
 async fn pinned(
     State(state): State<ApiState>,
     UrlPath(worker_id): UrlPath<String>,
