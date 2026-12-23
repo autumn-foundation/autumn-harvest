@@ -84,6 +84,7 @@ mod race_activities;
 mod race_buffered_signal;
 mod race_fairness;
 mod relay_docs;
+mod remote_decisions;
 mod remote_tasks;
 mod reopen_consistency;
 mod replay_canary;

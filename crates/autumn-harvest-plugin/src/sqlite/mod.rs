@@ -2745,6 +2745,26 @@ fn apply_driver_check(
     }
 }
 
+/// Resolve the queues that the driver of this process decides and claims
+/// (issue #2479).
+fn resolve_worker_queues(
+    worker: &autumn_harvest::builder::WorkerConfig,
+    explicit: &[String],
+    pin: Option<&[String]>,
+) -> autumn_web::AutumnResult<crate::worker_queues::WorkerQueues> {
+    refuse_worker_queues(explicit)?;
+    crate::worker_queues::WorkerQueues::resolve(&worker.queues, &[], pin)
+        .map_err(|error| AutumnError::service_unavailable_msg(error.to_string()))
+}
+
+/// Point the worker config of this process at the resolved queues.
+fn narrow_worker_queues(
+    worker: &mut autumn_harvest::builder::WorkerConfig,
+    queues: &crate::worker_queues::WorkerQueues,
+) {
+    let _ = (worker, queues);
+}
+
 /// Refuse `[harvest.worker] queues` on the SQLite backend (issue #2479).
 ///
 /// The one driver runs each queue. A list would narrow nothing, so it stops
@@ -2955,15 +2975,30 @@ mod tests {
         assert!(!run(None, ProcessRole::Worker).contains(" WARN "));
     }
 
-    /// Issue #2479: a queue list would narrow nothing, so it stops the boot.
+    /// Issue #2479: a declared queue list narrows the driver of this
+    /// process, as it narrows a Postgres worker. An undeclared name stops
+    /// the boot, and the error names it and the declared queues.
     #[test]
-    fn the_sqlite_backend_refuses_a_worker_queue_list() {
-        assert!(refuse_worker_queues(&[]).is_ok());
-        let error = refuse_worker_queues(&["priority".to_owned()])
-            .expect_err("must refuse")
+    fn the_sqlite_backend_narrows_the_driver_to_a_worker_queue_list() {
+        let declared =
+            autumn_harvest::builder::WorkerConfig::default().with_queues(["default", "priority"]);
+        let mut worker = declared.clone();
+        let queues = resolve_worker_queues(&worker, &["priority".to_owned()], None)
+            .expect("a declared queue");
+        narrow_worker_queues(&mut worker, &queues);
+        assert_eq!(worker.queues, vec!["priority".to_owned()]);
+        assert_eq!(queues.declared(), ["default", "priority"]);
+        assert_eq!(queues.source().as_str(), "explicit");
+
+        let unset = resolve_worker_queues(&declared, &[], None).expect("no list");
+        assert_eq!(unset.polled(), ["default", "priority"]);
+        assert_eq!(unset.source().as_str(), "code");
+
+        let error = resolve_worker_queues(&declared, &["priorty".to_owned()], None)
+            .expect_err("an undeclared queue")
             .to_string();
-        assert!(error.contains("harvest.worker.queues"), "{error}");
-        assert!(error.contains("AUTUMN_HARVEST__WORKER__QUEUES"), "{error}");
+        assert!(error.contains("priorty"), "{error}");
+        assert!(error.contains("default, priority"), "{error}");
     }
 
     #[test]

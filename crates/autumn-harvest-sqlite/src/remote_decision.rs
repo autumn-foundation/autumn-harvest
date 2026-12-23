@@ -1,0 +1,850 @@
+//! Decision cycles that run on another process of a fleet.
+//!
+//! A Postgres worker claims only the workflow tasks of the queues that it
+//! polls. A `SQLite` runtime with a served queue list decides only the runs
+//! of those queues. See
+//! [`SqliteRuntime::set_decision_market`](crate::SqliteRuntime::set_decision_market).
+//! Each other run goes to the task market of the fleet as one decision:
+//!
+//! 1. A drive of the run publishes a [`RemoteDecision`]. It holds the
+//!    encoded history, the planned signal events and the tail seq: the
+//!    largest `seq` of the stored history.
+//! 2. A serving process runs the cycle with the core executor, through
+//!    [`decide_remote`](crate::SqliteRuntime::decide_remote). It posts a
+//!    [`RemoteVerdict`] with the outcome and the command batch.
+//! 3. [`apply_remote_decision`](crate::SqliteRuntime::apply_remote_decision)
+//!    settles the batch as a local cycle would. It does so only when the
+//!    tail seq and the planned events of the run still match the decision.
+//!    Otherwise it discards the verdict, and the next drive publishes a
+//!    fresh decision.
+//!
+//! The write fence of the file guards each commit of the settle, so a
+//! driver that lost its slot commits nothing.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use autumn_harvest::context::LoserCancelReason;
+use autumn_harvest::error::NonDeterministicDetails;
+use autumn_harvest::event::SideEffectKind;
+use autumn_harvest::policy::RetryPolicy;
+use autumn_harvest::{
+    ActivityExecId, ExecutionId, ExternalActivityToken, ExternalAwaitId, ExternalCancelId,
+    ExternalSignalId, ExternalTarget, ParentClosePolicy, SessionId, TimerId, UpdateId,
+    WorkflowCommand, WorkflowEvent, WorkflowLogLevel, WorkflowOutcome,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::remote_task::RemoteKey;
+
+/// The prefix of the market task id of a decision.
+const DECISION_PREFIX: &str = "decision:";
+
+/// One decision cycle that the market hands to a serving process.
+///
+/// It holds what the core executor needs. The serving process does not
+/// read the file of the run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteDecision {
+    /// The market id of this decision. Each publish of a new tail gets a
+    /// new id.
+    pub decision_id: String,
+    /// The run of the decision.
+    pub exec_id: ExecutionId,
+    /// The workflow type of the run.
+    pub workflow_name: String,
+    /// The business workflow id of the run.
+    pub workflow_id: String,
+    /// The queue of the run.
+    pub queue: String,
+    /// The input of the run.
+    pub input: Value,
+    /// The stored history of the run, oldest first.
+    pub history: Vec<WorkflowEvent>,
+    /// The planned signal and timer events of the cycle. They follow
+    /// the stored history.
+    pub ingest: Vec<WorkflowEvent>,
+    /// The largest `seq` of the stored history.
+    pub tail_seq: i64,
+    /// A pending cancel request.
+    pub cancel_reason: Option<String>,
+    /// The parent run, if any.
+    pub parent: Option<ExecutionId>,
+    /// The cycle clock in epoch milliseconds.
+    pub now: i64,
+    /// The run timeout in milliseconds, if any.
+    pub execution_timeout_ms: Option<i64>,
+    /// The run deadline in epoch milliseconds, if any.
+    pub deadline_at: Option<i64>,
+    /// The ambient context headers of the run.
+    pub context_headers: HashMap<String, String>,
+    /// The shard id that the context reports.
+    pub context_shard: i64,
+    /// When the driver published the decision, in epoch milliseconds.
+    pub published_at: i64,
+}
+
+impl RemoteDecision {
+    /// The market id of a decision of `exec` at `tail_seq`.
+    #[must_use]
+    pub fn id_of(exec: ExecutionId, tail_seq: i64) -> String {
+        format!(
+            "{DECISION_PREFIX}{exec}:{tail_seq}:{}",
+            uuid::Uuid::new_v4()
+        )
+    }
+
+    /// Whether `task_id` names a decision.
+    #[must_use]
+    pub fn is_decision_id(task_id: &str) -> bool {
+        task_id.starts_with(DECISION_PREFIX)
+    }
+
+    /// The fence of this decision. A decision has one attempt only.
+    #[must_use]
+    pub fn key(&self) -> RemoteKey {
+        RemoteKey {
+            task_id: self.decision_id.clone(),
+            attempt: 0,
+            reclaims: 0,
+        }
+    }
+}
+
+/// The posted outcome of one remote decision.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteVerdict {
+    /// The market id of the decision.
+    pub decision_id: String,
+    /// The run of the decision.
+    pub exec_id: ExecutionId,
+    /// The tail seq that the decision read.
+    pub tail_seq: i64,
+    /// The worker id of the serving process.
+    pub worker_id: String,
+    /// The outcome of the cycle and its command batch.
+    pub cycle: WireCycle,
+}
+
+/// One decided cycle, in a form that crosses a process.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireCycle {
+    /// How the cycle ended.
+    pub outcome: WireOutcome,
+    /// The commands that the executor drained after a final outcome.
+    pub pending: Vec<WireCommand>,
+}
+
+impl WireCycle {
+    /// The wire form of `outcome` and `pending`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the name of a command that has no wire form.
+    pub fn of(outcome: WorkflowOutcome, pending: Vec<WorkflowCommand>) -> Result<Self, String> {
+        Ok(Self {
+            outcome: WireOutcome::of(outcome)?,
+            pending: wire_commands(pending)?,
+        })
+    }
+
+    /// A cycle that failed before the executor ran, such as a workflow
+    /// type that the serving process does not register.
+    #[must_use]
+    pub fn task_failed(error: String) -> Self {
+        Self {
+            outcome: WireOutcome::TaskFailed { error },
+            pending: Vec::new(),
+        }
+    }
+
+    /// The core outcome and the pending commands.
+    #[must_use]
+    pub fn into_core(self) -> (WorkflowOutcome, Vec<WorkflowCommand>) {
+        (
+            self.outcome.into_core(),
+            self.pending
+                .into_iter()
+                .map(WireCommand::into_core)
+                .collect(),
+        )
+    }
+}
+
+/// The wire form of a [`WorkflowOutcome`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum WireOutcome {
+    /// See [`WorkflowOutcome::Completed`].
+    Completed {
+        output: Value,
+        unhandled_signals: std::collections::BTreeMap<String, u64>,
+    },
+    /// See [`WorkflowOutcome::Failed`].
+    Failed {
+        error: String,
+        non_deterministic_details: Option<NonDeterministicDetails>,
+        handler_panic: bool,
+        unhandled_signals: std::collections::BTreeMap<String, u64>,
+    },
+    /// See [`WorkflowOutcome::Suspended`].
+    Suspended { commands: Vec<WireCommand> },
+    /// See [`WorkflowOutcome::TaskFailed`].
+    TaskFailed { error: String },
+    /// See [`WorkflowOutcome::ContinuedAsNew`].
+    ContinuedAsNew {
+        input: Value,
+        new_workflow_type: Option<String>,
+    },
+}
+
+impl WireOutcome {
+    fn of(outcome: WorkflowOutcome) -> Result<Self, String> {
+        Ok(match outcome {
+            WorkflowOutcome::Completed {
+                output,
+                unhandled_signals,
+            } => Self::Completed {
+                output,
+                unhandled_signals,
+            },
+            WorkflowOutcome::Failed {
+                error,
+                non_deterministic_details,
+                handler_panic,
+                unhandled_signals,
+            } => Self::Failed {
+                error,
+                non_deterministic_details,
+                handler_panic,
+                unhandled_signals,
+            },
+            WorkflowOutcome::Suspended { commands } => Self::Suspended {
+                commands: wire_commands(commands)?,
+            },
+            WorkflowOutcome::TaskFailed { error } => Self::TaskFailed { error },
+            WorkflowOutcome::ContinuedAsNew {
+                input,
+                new_workflow_type,
+            } => Self::ContinuedAsNew {
+                input,
+                new_workflow_type,
+            },
+        })
+    }
+
+    fn into_core(self) -> WorkflowOutcome {
+        match self {
+            Self::Completed {
+                output,
+                unhandled_signals,
+            } => WorkflowOutcome::Completed {
+                output,
+                unhandled_signals,
+            },
+            Self::Failed {
+                error,
+                non_deterministic_details,
+                handler_panic,
+                unhandled_signals,
+            } => WorkflowOutcome::Failed {
+                error,
+                non_deterministic_details,
+                handler_panic,
+                unhandled_signals,
+            },
+            Self::Suspended { commands } => WorkflowOutcome::Suspended {
+                commands: commands.into_iter().map(WireCommand::into_core).collect(),
+            },
+            Self::TaskFailed { error } => WorkflowOutcome::TaskFailed { error },
+            Self::ContinuedAsNew {
+                input,
+                new_workflow_type,
+            } => WorkflowOutcome::ContinuedAsNew {
+                input,
+                new_workflow_type,
+            },
+        }
+    }
+}
+
+fn wire_commands(commands: Vec<WorkflowCommand>) -> Result<Vec<WireCommand>, String> {
+    commands.into_iter().map(WireCommand::of).collect()
+}
+
+/// The wire form of a [`LoserCancelReason`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireLoserReason {
+    /// See [`LoserCancelReason::RaceLoser`].
+    RaceLoser,
+    /// See [`LoserCancelReason::ScopeCancelled`].
+    ScopeCancelled,
+}
+
+/// The wire form of a [`WorkflowCommand`].
+///
+/// The result senders stay on the serving process. The settle of a driver
+/// never reads them, so the rebuilt command gets a closed sender.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+#[allow(missing_docs)] // Each variant mirrors its `WorkflowCommand` twin.
+pub enum WireCommand {
+    ScheduleActivity {
+        activity_id: ActivityExecId,
+        name: String,
+        input: Value,
+        queue: String,
+        retry_policy_override: Option<RetryPolicy>,
+        start_to_close_override: Option<Duration>,
+        session_id: Option<SessionId>,
+        session_worker_id: Option<String>,
+        schedule_to_start_override: Option<Duration>,
+        result_writer: bool,
+    },
+    WaitForActivity {
+        activity_id: ActivityExecId,
+    },
+    StartTimer {
+        timer_id: TimerId,
+        duration_secs: u64,
+    },
+    StartChildWorkflow {
+        child_id: ExecutionId,
+        workflow_name: String,
+        input: Value,
+    },
+    RecordMarker {
+        name: String,
+        details: Value,
+    },
+    RecordSideEffect {
+        kind: SideEffectKind,
+        name: Option<String>,
+        value: Value,
+    },
+    ScheduleExternalActivity {
+        activity_id: ActivityExecId,
+        token: ExternalActivityToken,
+        name: String,
+        input: Value,
+        queue: String,
+        schedule_to_close_secs: u64,
+    },
+    WaitForSignal {
+        signal_name: String,
+    },
+    Complete {
+        output: Value,
+    },
+    Fail {
+        error: String,
+    },
+    ContinueAsNew {
+        input: Value,
+        new_workflow_type: Option<String>,
+    },
+    RunLocalActivity {
+        activity_id: ActivityExecId,
+        name: String,
+        input: Value,
+        start_to_close: Option<Duration>,
+        retry_policy: Option<RetryPolicy>,
+        already_scheduled: bool,
+        failed_attempts: u32,
+        last_error: Option<String>,
+    },
+    RecordUpdateResult {
+        update_id: UpdateId,
+        result: Result<Value, String>,
+    },
+    UpsertSearchAttributes {
+        patch: HashMap<String, Option<Value>>,
+    },
+    SetCurrentDetails {
+        value: String,
+        explicit_clear: bool,
+    },
+    PublishProgress {
+        seq: u64,
+        chunk: Value,
+    },
+    PublishDurableProgress {
+        offset: u64,
+        chunk: Value,
+    },
+    RecordLog {
+        seq: u64,
+        level: WorkflowLogLevel,
+        message: String,
+    },
+    SpawnDetachedChildWorkflow {
+        child_id: ExecutionId,
+        workflow_name: String,
+        input: Value,
+        parent_close_policy: ParentClosePolicy,
+    },
+    SignalExternalWorkflow {
+        signal_id: ExternalSignalId,
+        target: ExternalTarget,
+        signal_name: String,
+        payload: Value,
+        already_requested: bool,
+        idempotency_key: Option<String>,
+    },
+    RequestCancelExternalWorkflow {
+        cancel_id: ExternalCancelId,
+        target: ExternalTarget,
+        already_requested: bool,
+    },
+    AwaitExternalWorkflow {
+        await_id: ExternalAwaitId,
+        target: ExecutionId,
+        already_requested: bool,
+    },
+    CancelRaceLosers {
+        reason: WireLoserReason,
+        activities: Vec<ActivityExecId>,
+        children: Vec<ExecutionId>,
+        timers: Vec<TimerId>,
+    },
+    ArmTimer {
+        timer_id: TimerId,
+        duration_secs: u64,
+        for_await: bool,
+    },
+    CancelTimer {
+        timer_id: TimerId,
+    },
+    AcquireMutex {
+        key: String,
+    },
+    ReleaseMutex {
+        key: String,
+        lock_seq: i64,
+    },
+}
+
+impl WireCommand {
+    /// The wire form of `command`. It drops the result sender.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message for a loser reason that this build does not know.
+    #[allow(clippy::too_many_lines)] // one arm per `WorkflowCommand` variant
+    pub fn of(command: WorkflowCommand) -> Result<Self, String> {
+        Ok(match command {
+            WorkflowCommand::ScheduleActivity {
+                activity_id,
+                name,
+                input,
+                queue,
+                retry_policy_override,
+                start_to_close_override,
+                session_id,
+                session_worker_id,
+                schedule_to_start_override,
+                result_writer,
+                result_tx: _,
+            } => Self::ScheduleActivity {
+                activity_id,
+                name,
+                input,
+                queue,
+                retry_policy_override,
+                start_to_close_override,
+                session_id,
+                session_worker_id,
+                schedule_to_start_override,
+                result_writer,
+            },
+            WorkflowCommand::WaitForActivity { activity_id, .. } => {
+                Self::WaitForActivity { activity_id }
+            }
+            WorkflowCommand::StartTimer {
+                timer_id,
+                duration_secs,
+                ..
+            } => Self::StartTimer {
+                timer_id,
+                duration_secs,
+            },
+            WorkflowCommand::StartChildWorkflow {
+                child_id,
+                workflow_name,
+                input,
+                ..
+            } => Self::StartChildWorkflow {
+                child_id,
+                workflow_name,
+                input,
+            },
+            WorkflowCommand::RecordMarker { name, details } => Self::RecordMarker { name, details },
+            WorkflowCommand::RecordSideEffect { kind, name, value } => {
+                Self::RecordSideEffect { kind, name, value }
+            }
+            WorkflowCommand::ScheduleExternalActivity {
+                activity_id,
+                token,
+                name,
+                input,
+                queue,
+                schedule_to_close_secs,
+                ..
+            } => Self::ScheduleExternalActivity {
+                activity_id,
+                token,
+                name,
+                input,
+                queue,
+                schedule_to_close_secs,
+            },
+            WorkflowCommand::WaitForSignal { signal_name, .. } => {
+                Self::WaitForSignal { signal_name }
+            }
+            WorkflowCommand::Complete { output } => Self::Complete { output },
+            WorkflowCommand::Fail { error } => Self::Fail { error },
+            WorkflowCommand::ContinueAsNew {
+                input,
+                new_workflow_type,
+            } => Self::ContinueAsNew {
+                input,
+                new_workflow_type,
+            },
+            WorkflowCommand::RunLocalActivity {
+                activity_id,
+                name,
+                input,
+                start_to_close,
+                retry_policy,
+                already_scheduled,
+                failed_attempts,
+                last_error,
+                ..
+            } => Self::RunLocalActivity {
+                activity_id,
+                name,
+                input,
+                start_to_close,
+                retry_policy,
+                already_scheduled,
+                failed_attempts,
+                last_error,
+            },
+            WorkflowCommand::RecordUpdateResult { update_id, result } => {
+                Self::RecordUpdateResult { update_id, result }
+            }
+            WorkflowCommand::UpsertSearchAttributes { patch } => {
+                Self::UpsertSearchAttributes { patch }
+            }
+            WorkflowCommand::SetCurrentDetails {
+                value,
+                explicit_clear,
+            } => Self::SetCurrentDetails {
+                value,
+                explicit_clear,
+            },
+            WorkflowCommand::PublishProgress { seq, chunk } => Self::PublishProgress { seq, chunk },
+            WorkflowCommand::PublishDurableProgress { offset, chunk } => {
+                Self::PublishDurableProgress { offset, chunk }
+            }
+            WorkflowCommand::RecordLog {
+                seq,
+                level,
+                message,
+            } => Self::RecordLog {
+                seq,
+                level,
+                message,
+            },
+            WorkflowCommand::SpawnDetachedChildWorkflow {
+                child_id,
+                workflow_name,
+                input,
+                parent_close_policy,
+            } => Self::SpawnDetachedChildWorkflow {
+                child_id,
+                workflow_name,
+                input,
+                parent_close_policy,
+            },
+            WorkflowCommand::SignalExternalWorkflow {
+                signal_id,
+                target,
+                signal_name,
+                payload,
+                already_requested,
+                idempotency_key,
+                ..
+            } => Self::SignalExternalWorkflow {
+                signal_id,
+                target,
+                signal_name,
+                payload,
+                already_requested,
+                idempotency_key,
+            },
+            WorkflowCommand::RequestCancelExternalWorkflow {
+                cancel_id,
+                target,
+                already_requested,
+                ..
+            } => Self::RequestCancelExternalWorkflow {
+                cancel_id,
+                target,
+                already_requested,
+            },
+            WorkflowCommand::AwaitExternalWorkflow {
+                await_id,
+                target,
+                already_requested,
+                ..
+            } => Self::AwaitExternalWorkflow {
+                await_id,
+                target,
+                already_requested,
+            },
+            WorkflowCommand::CancelRaceLosers {
+                reason,
+                activities,
+                children,
+                timers,
+            } => Self::CancelRaceLosers {
+                reason: match reason {
+                    LoserCancelReason::RaceLoser => WireLoserReason::RaceLoser,
+                    LoserCancelReason::ScopeCancelled => WireLoserReason::ScopeCancelled,
+                    other => return Err(format!("no wire form for the loser reason {other:?}")),
+                },
+                activities,
+                children,
+                timers,
+            },
+            WorkflowCommand::ArmTimer {
+                timer_id,
+                duration_secs,
+                for_await,
+            } => Self::ArmTimer {
+                timer_id,
+                duration_secs,
+                for_await,
+            },
+            WorkflowCommand::CancelTimer { timer_id } => Self::CancelTimer { timer_id },
+            WorkflowCommand::AcquireMutex { key, .. } => Self::AcquireMutex { key },
+            WorkflowCommand::ReleaseMutex { key, lock_seq } => Self::ReleaseMutex { key, lock_seq },
+        })
+    }
+
+    /// The core command, with a closed result sender where it has one.
+    #[must_use]
+    #[allow(clippy::too_many_lines)] // one arm per `WorkflowCommand` variant
+    pub fn into_core(self) -> WorkflowCommand {
+        match self {
+            Self::ScheduleActivity {
+                activity_id,
+                name,
+                input,
+                queue,
+                retry_policy_override,
+                start_to_close_override,
+                session_id,
+                session_worker_id,
+                schedule_to_start_override,
+                result_writer,
+            } => WorkflowCommand::ScheduleActivity {
+                activity_id,
+                name,
+                input,
+                queue,
+                retry_policy_override,
+                start_to_close_override,
+                session_id,
+                session_worker_id,
+                schedule_to_start_override,
+                result_writer,
+                result_tx: closed(),
+            },
+            Self::WaitForActivity { activity_id } => WorkflowCommand::WaitForActivity {
+                activity_id,
+                result_tx: closed(),
+            },
+            Self::StartTimer {
+                timer_id,
+                duration_secs,
+            } => WorkflowCommand::StartTimer {
+                timer_id,
+                duration_secs,
+                result_tx: closed(),
+            },
+            Self::StartChildWorkflow {
+                child_id,
+                workflow_name,
+                input,
+            } => WorkflowCommand::StartChildWorkflow {
+                child_id,
+                workflow_name,
+                input,
+                result_tx: closed(),
+            },
+            Self::RecordMarker { name, details } => WorkflowCommand::RecordMarker { name, details },
+            Self::RecordSideEffect { kind, name, value } => {
+                WorkflowCommand::RecordSideEffect { kind, name, value }
+            }
+            Self::ScheduleExternalActivity {
+                activity_id,
+                token,
+                name,
+                input,
+                queue,
+                schedule_to_close_secs,
+            } => WorkflowCommand::ScheduleExternalActivity {
+                activity_id,
+                token,
+                name,
+                input,
+                queue,
+                schedule_to_close_secs,
+                result_tx: closed(),
+            },
+            Self::WaitForSignal { signal_name } => WorkflowCommand::WaitForSignal {
+                signal_name,
+                result_tx: closed(),
+            },
+            Self::Complete { output } => WorkflowCommand::Complete { output },
+            Self::Fail { error } => WorkflowCommand::Fail { error },
+            Self::ContinueAsNew {
+                input,
+                new_workflow_type,
+            } => WorkflowCommand::ContinueAsNew {
+                input,
+                new_workflow_type,
+            },
+            Self::RunLocalActivity {
+                activity_id,
+                name,
+                input,
+                start_to_close,
+                retry_policy,
+                already_scheduled,
+                failed_attempts,
+                last_error,
+            } => WorkflowCommand::RunLocalActivity {
+                activity_id,
+                name,
+                input,
+                start_to_close,
+                retry_policy,
+                result_tx: closed(),
+                already_scheduled,
+                failed_attempts,
+                last_error,
+            },
+            Self::RecordUpdateResult { update_id, result } => {
+                WorkflowCommand::RecordUpdateResult { update_id, result }
+            }
+            Self::UpsertSearchAttributes { patch } => {
+                WorkflowCommand::UpsertSearchAttributes { patch }
+            }
+            Self::SetCurrentDetails {
+                value,
+                explicit_clear,
+            } => WorkflowCommand::SetCurrentDetails {
+                value,
+                explicit_clear,
+            },
+            Self::PublishProgress { seq, chunk } => WorkflowCommand::PublishProgress { seq, chunk },
+            Self::PublishDurableProgress { offset, chunk } => {
+                WorkflowCommand::PublishDurableProgress { offset, chunk }
+            }
+            Self::RecordLog {
+                seq,
+                level,
+                message,
+            } => WorkflowCommand::RecordLog {
+                seq,
+                level,
+                message,
+            },
+            Self::SpawnDetachedChildWorkflow {
+                child_id,
+                workflow_name,
+                input,
+                parent_close_policy,
+            } => WorkflowCommand::SpawnDetachedChildWorkflow {
+                child_id,
+                workflow_name,
+                input,
+                parent_close_policy,
+            },
+            Self::SignalExternalWorkflow {
+                signal_id,
+                target,
+                signal_name,
+                payload,
+                already_requested,
+                idempotency_key,
+            } => WorkflowCommand::SignalExternalWorkflow {
+                signal_id,
+                target,
+                signal_name,
+                payload,
+                result_tx: closed(),
+                already_requested,
+                idempotency_key,
+            },
+            Self::RequestCancelExternalWorkflow {
+                cancel_id,
+                target,
+                already_requested,
+            } => WorkflowCommand::RequestCancelExternalWorkflow {
+                cancel_id,
+                target,
+                result_tx: closed(),
+                already_requested,
+            },
+            Self::AwaitExternalWorkflow {
+                await_id,
+                target,
+                already_requested,
+            } => WorkflowCommand::AwaitExternalWorkflow {
+                await_id,
+                target,
+                result_tx: closed(),
+                already_requested,
+            },
+            Self::CancelRaceLosers {
+                reason,
+                activities,
+                children,
+                timers,
+            } => WorkflowCommand::CancelRaceLosers {
+                reason: match reason {
+                    WireLoserReason::RaceLoser => LoserCancelReason::RaceLoser,
+                    WireLoserReason::ScopeCancelled => LoserCancelReason::ScopeCancelled,
+                },
+                activities,
+                children,
+                timers,
+            },
+            Self::ArmTimer {
+                timer_id,
+                duration_secs,
+                for_await,
+            } => WorkflowCommand::ArmTimer {
+                timer_id,
+                duration_secs,
+                for_await,
+            },
+            Self::CancelTimer { timer_id } => WorkflowCommand::CancelTimer { timer_id },
+            Self::AcquireMutex { key } => WorkflowCommand::AcquireMutex {
+                key,
+                result_tx: closed(),
+            },
+            Self::ReleaseMutex { key, lock_seq } => WorkflowCommand::ReleaseMutex { key, lock_seq },
+        }
+    }
+}
+
+/// A result sender whose receiver is gone.
+fn closed<T>() -> tokio::sync::oneshot::Sender<T> {
+    tokio::sync::oneshot::channel().0
+}

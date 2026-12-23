@@ -43,6 +43,7 @@ mod queries;
 mod rate_limits;
 mod read;
 mod register;
+mod remote_decisions;
 mod remote_tasks;
 mod rerun;
 mod reset;
@@ -288,6 +289,13 @@ pub struct SqliteRuntime {
     /// The served queue list as a JSON array. `None`, the default, serves
     /// each queue. See [`set_served_queues`](Self::set_served_queues).
     served_queues: Option<String>,
+    /// Whether a run of an unserved queue goes to the decision market. See
+    /// [`set_decision_market`](Self::set_decision_market).
+    decision_market: bool,
+    /// The published decisions that wait for a verdict, by run.
+    remote_decisions: std::collections::HashMap<ExecutionId, remote_decisions::Outstanding>,
+    /// The decisions that the next market pass publishes.
+    decision_outbox: Vec<crate::remote_decision::RemoteDecision>,
 }
 
 impl Drop for SqliteRuntime {
