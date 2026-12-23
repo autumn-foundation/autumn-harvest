@@ -3417,7 +3417,7 @@ write ──► post (front id, file key, op) to harvest_fleet_inbox: PENDING
   of a completion delivery and the registration of a completion trigger.
   The holds and the overrides take it too: the pause and the resume of a
   run, a queue and an activity type, a legal hold, a fairness weight, a
-  retry-now and a fail-now, the settle and the heartbeat of an external
+  build policy, a build ramp, a compat pair, a retry-now and a fail-now, the settle and the heartbeat of an external
   token, the throttle and rate-limit overrides, the rate-limit baseline,
   a forced breaker, an admission gate, a calendar and each batch of a
   type-defaults change.

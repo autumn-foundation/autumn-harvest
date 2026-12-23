@@ -1188,13 +1188,13 @@ impl HarvestSqlite {
         deployment_name: Option<&str>,
         ramp_id: uuid::Uuid,
     ) -> Result<BuildPolicy, HarvestSqliteError> {
-        let (queue, build) = (queue_name.to_owned(), build_id.to_owned());
-        let deployment = deployment_name.map(str::to_owned);
-        Ok(self
-            .run(move |runtime| {
-                runtime.set_build_policy(&queue, &build, deployment.as_deref(), ramp_id)
-            })
-            .await??)
+        self.forward(super::forwarded::SetBuildPolicy {
+            queue: queue_name.to_owned(),
+            build: build_id.to_owned(),
+            deployment: deployment_name.map(str::to_owned),
+            ramp_id,
+        })
+        .await
     }
 
     /// Ramp the new starts of `queue_name`, as
@@ -1210,10 +1210,13 @@ impl HarvestSqlite {
         percent: i32,
         ramp_id: uuid::Uuid,
     ) -> Result<BuildPolicy, HarvestSqliteError> {
-        let (queue, target) = (queue_name.to_owned(), target_build_id.to_owned());
-        Ok(self
-            .run(move |runtime| runtime.set_build_ramp(&queue, &target, percent, ramp_id))
-            .await??)
+        self.forward(super::forwarded::SetBuildRamp {
+            queue: queue_name.to_owned(),
+            target: target_build_id.to_owned(),
+            percent,
+            ramp_id,
+        })
+        .await
     }
 
     /// End the ramp of `queue_name`, as `SqliteRuntime::clear_build_ramp`
@@ -1226,10 +1229,10 @@ impl HarvestSqlite {
         &self,
         queue_name: &str,
     ) -> Result<Option<BuildPolicy>, HarvestSqliteError> {
-        let queue = queue_name.to_owned();
-        Ok(self
-            .run(move |runtime| runtime.clear_build_ramp(&queue))
-            .await??)
+        self.forward(super::forwarded::ClearBuildRamp {
+            queue: queue_name.to_owned(),
+        })
+        .await
     }
 
     /// Declare a compat pair, as `SqliteRuntime::declare_build_compat`
@@ -1243,10 +1246,11 @@ impl HarvestSqlite {
         build_id: &str,
         compatible_with: &str,
     ) -> Result<BuildCompatEntry, HarvestSqliteError> {
-        let (build, with) = (build_id.to_owned(), compatible_with.to_owned());
-        Ok(self
-            .run(move |runtime| runtime.declare_build_compat(&build, &with))
-            .await??)
+        self.forward(super::forwarded::DeclareBuildCompat {
+            build: build_id.to_owned(),
+            with: compatible_with.to_owned(),
+        })
+        .await
     }
 
     /// Revoke a compat pair, as `SqliteRuntime::revoke_build_compat` does.
@@ -1260,10 +1264,11 @@ impl HarvestSqlite {
         build_id: &str,
         compatible_with: &str,
     ) -> Result<bool, HarvestSqliteError> {
-        let (build, with) = (build_id.to_owned(), compatible_with.to_owned());
-        Ok(self
-            .run(move |runtime| runtime.revoke_build_compat(&build, &with))
-            .await??)
+        self.forward(super::forwarded::RevokeBuildCompat {
+            build: build_id.to_owned(),
+            with: compatible_with.to_owned(),
+        })
+        .await
     }
 
     /// Every held queue with its held backlog, oldest hold first.

@@ -545,6 +545,11 @@ directory `app.harvest-slots`.
     `POST /activities/{activity_name}/pause` and `/resume`. The hold
     reaches each file, as on the driver process.
   - `POST` and `DELETE /admin/queues/{queue_name}/fairness/{fairness_key}`.
+  - `POST /admin/build-routing/policies`, `POST /admin/build-routing/ramp`,
+    `DELETE /admin/build-routing/ramp/{queue_name}`,
+    `POST /admin/build-routing/compat` and
+    `DELETE /admin/build-routing/compat/{build_id}/{compat_with}`. Each
+    write reaches each file, as on the driver process.
   - `POST /workflows/{id}/activities/{activity_exec_id}/retry-now` and
     `/fail-now`.
   - `POST /activities/external/{token}/complete`, `/fail` and

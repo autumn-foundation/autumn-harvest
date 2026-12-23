@@ -1312,7 +1312,9 @@ retired ramp ids, as each Postgres shard does. A run stores the build of
 its queue policy in `assigned_build_id`, and describe returns it. A driver
 decides and claims only a run that `[harvest.worker] build_id` may run.
 With a task market, it publishes each other decision and task with the
-builds that may take them. The pure policy rules now build without the
-`db` feature, so both backends share them. Tests: the
-`build_routing_parity` module of the SQLite plugin suite and
-`a_driver_of_an_incompatible_build_leaves_the_decision_to_a_compatible_worker`.
+builds that may take them. A front forwards each build routing write to
+the driver process. The pure policy rules now build without the `db`
+feature, so both backends share them. Tests: the `build_routing_parity`
+module of the SQLite plugin suite,
+`a_driver_of_an_incompatible_build_leaves_the_decision_to_a_compatible_worker`
+and `a_front_writes_the_build_routing_as_the_driver_process`.
