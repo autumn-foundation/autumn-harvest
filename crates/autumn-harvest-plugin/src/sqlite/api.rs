@@ -93,6 +93,8 @@ pub struct ApiState {
     pub handle: Arc<OnceLock<HarvestSqlite>>,
     /// Filled by the startup hook when `sqlite_per_tenant` is on.
     pub fleet: Arc<OnceLock<HarvestFleet>>,
+    /// The worker registry. The startup hook fills it.
+    pub(crate) workers: Arc<OnceLock<Arc<super::workers::Workers>>>,
     /// The flags that the #1802 mutation gate reads.
     pub flags: HarvestApiState,
 }
@@ -561,6 +563,7 @@ fn routes(flags: &HarvestApiState) -> Router<ApiState> {
             post(signal_by_id),
         )
         .merge(super::answers::routes(flags))
+        .merge(super::workers::routes())
         .merge(read_routes(flags))
         .merge(super::archived_history::routes(flags))
         .merge(super::streams::routes(flags))

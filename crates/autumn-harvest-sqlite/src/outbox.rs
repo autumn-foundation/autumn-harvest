@@ -463,26 +463,51 @@ impl InboxOutcome {
     pub const fn is_final(&self) -> bool {
         !matches!(self, Self::Await(AwaitAnswer::Pending))
     }
+
+    /// Tombstone each payload field that the JSON form `outcome` of an
+    /// outcome holds. Returns how many fields changed.
+    ///
+    /// Only an await outcome holds a payload: the output of the target. The
+    /// event type, the await id and the failure text stay, as an erasure of
+    /// a stored event keeps them. So a reader still parses a final outcome.
+    pub fn erase_json(outcome: &mut Value) -> usize {
+        if outcome.get("answer").and_then(Value::as_str) != Some("await") {
+            return 0;
+        }
+        outcome
+            .pointer_mut("/value/outcome")
+            .map_or(0, autumn_harvest::erase::tombstone_payload_fields)
+    }
 }
 
-/// The stored outcome of the inbox row `id`, when this file applied it.
+/// The stored outcome of the inbox row `id`, when this file applied it,
+/// and the run whose data the outcome holds.
 ///
 /// # Errors
 ///
-/// Returns a persistence error if the read fails, or a corrupt outcome.
-pub fn applied_outcome(conn: &Connection, id: &str) -> SqliteResult<Option<InboxOutcome>> {
-    let json: Option<String> = conn
-        .prepare_cached("SELECT outcome FROM harvest_inbox_applied WHERE delivery_id = ?1")?
-        .query_row([id], |row| row.get(0))
+/// Returns a persistence error if the read fails, or a corrupt row.
+pub fn applied_row(
+    conn: &Connection,
+    id: &str,
+) -> SqliteResult<Option<(InboxOutcome, Option<ExecutionId>)>> {
+    let row: Option<(String, Option<String>)> = conn
+        .prepare_cached("SELECT outcome, target FROM harvest_inbox_applied WHERE delivery_id = ?1")?
+        .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()?;
-    json.map(|json| {
-        serde_json::from_str(&json).map_err(|_| SqliteError::corrupt("harvest_inbox_applied"))
+    row.map(|(json, target)| {
+        let corrupt = || SqliteError::corrupt("harvest_inbox_applied");
+        let outcome = serde_json::from_str(&json).map_err(|_| corrupt())?;
+        let target = target
+            .map(|target| target.parse().map_err(|_| corrupt()))
+            .transpose()?;
+        Ok((outcome, target))
     })
     .transpose()
 }
 
 /// Record that this file applied the inbox row `id` with `outcome`, at
-/// `at_ms` epoch milliseconds. Call it in the transaction of the apply.
+/// `at_ms` epoch milliseconds. `target` names the run whose data the
+/// outcome holds, if any. Call it in the transaction of the apply.
 ///
 /// # Errors
 ///
@@ -491,14 +516,85 @@ pub fn record_applied(
     conn: &Connection,
     id: &str,
     outcome: &InboxOutcome,
+    target: Option<ExecutionId>,
     at_ms: i64,
 ) -> SqliteResult<()> {
     conn.prepare_cached(
-        "INSERT INTO harvest_inbox_applied (delivery_id, outcome, applied_at) \
-         VALUES (?1, ?2, ?3)",
+        "INSERT INTO harvest_inbox_applied (delivery_id, outcome, applied_at, target) \
+         VALUES (?1, ?2, ?3, ?4)",
     )?
-    .execute(params![id, serde_json::to_string(outcome)?, at_ms])?;
+    .execute(params![
+        id,
+        serde_json::to_string(outcome)?,
+        at_ms,
+        target.map(|target| target.to_string())
+    ])?;
     Ok(())
+}
+
+/// Tombstone the payload of each applied outcome that holds data of the
+/// run `exec`. Returns how many rows changed.
+///
+/// Each row stays. So a second apply of its inbox row still reads a final
+/// outcome and changes nothing. Call it in the erase transaction.
+///
+/// # Errors
+///
+/// Returns a persistence error if a statement fails, or a corrupt outcome.
+pub fn erase_applied(conn: &Connection, exec: ExecutionId) -> SqliteResult<usize> {
+    let rows: Vec<(String, String)> = conn
+        .prepare_cached("SELECT delivery_id, outcome FROM harvest_inbox_applied WHERE target = ?1")?
+        .query_map([exec.to_string()], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut changed = 0;
+    for (id, json) in rows {
+        let mut outcome: Value = serde_json::from_str(&json)
+            .map_err(|_| SqliteError::corrupt("harvest_inbox_applied"))?;
+        if InboxOutcome::erase_json(&mut outcome) > 0 {
+            conn.prepare_cached(
+                "UPDATE harvest_inbox_applied SET outcome = ?2 WHERE delivery_id = ?1",
+            )?
+            .execute(params![id, outcome.to_string()])?;
+            changed += 1;
+        }
+    }
+    Ok(changed)
+}
+
+/// The ids of the applied rows older than `before_ms` epoch milliseconds,
+/// oldest first, at most `limit`.
+///
+/// # Errors
+///
+/// Returns a persistence error if the read fails.
+pub fn applied_before(
+    conn: &Connection,
+    before_ms: i64,
+    limit: usize,
+) -> SqliteResult<Vec<String>> {
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    conn.prepare_cached(
+        "SELECT delivery_id FROM harvest_inbox_applied WHERE applied_at < ?1 \
+         ORDER BY applied_at, delivery_id LIMIT ?2",
+    )?
+    .query_map(params![before_ms, limit], |row| row.get(0))?
+    .collect::<Result<_, _>>()
+    .map_err(Into::into)
+}
+
+/// Delete the applied rows `ids`. Returns how many went.
+///
+/// # Errors
+///
+/// Returns a persistence error if a delete fails.
+pub fn forget_applied(conn: &Connection, ids: &[String]) -> SqliteResult<usize> {
+    let mut statement =
+        conn.prepare_cached("DELETE FROM harvest_inbox_applied WHERE delivery_id = ?1")?;
+    let mut deleted = 0;
+    for id in ids {
+        deleted += statement.execute([id])?;
+    }
+    Ok(deleted)
 }
 
 /// The newest ownership epoch under which this file re-applied the inbox,

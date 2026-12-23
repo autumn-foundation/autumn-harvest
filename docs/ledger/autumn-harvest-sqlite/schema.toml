@@ -115,3 +115,10 @@ backend = ["sqlite"]
 kind = ["ddl", "read", "write"]
 tables = ["harvest_llm_ledger"]
 measured = "unmeasured"
+
+["add_inbox_applied_target"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["ddl", "read"]
+tables = ["harvest_inbox_applied"]
+measured = "unmeasured"

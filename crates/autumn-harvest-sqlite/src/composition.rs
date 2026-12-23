@@ -692,6 +692,17 @@ pub fn await_answer(
     Ok(await_outcome(conn, await_id, run)?.map_or(AwaitAnswer::Pending, AwaitAnswer::Outcome))
 }
 
+/// The run whose terminal state answers an await of `target`: the last run
+/// of its continue-as-new chain in this file. `None` when `target` has no
+/// row.
+///
+/// # Errors
+///
+/// Returns a persistence error if a read fails.
+pub fn await_source(conn: &Connection, target: ExecutionId) -> SqliteResult<Option<ExecutionId>> {
+    Ok(current_run(conn, target)?.map(|(run, _)| run))
+}
+
 /// One external signal request, as the core command carries it.
 struct SignalRequest<'a> {
     /// The correlation id of the request.

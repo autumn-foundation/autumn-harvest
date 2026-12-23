@@ -2332,3 +2332,172 @@ pub fn diagnose_response_shape(body: &Value) -> String {
         .unwrap_or_else(|| panic!("a live run carries a typed blocked_on: {body}"))
         .to_owned()
 }
+
+// ── GET /workers and the worker routes ──────────────────────────────────────
+
+/// The fields of one worker row, in name order.
+pub const WORKER_ROW_FIELDS: &[&str] = &[
+    "active_task_ids",
+    "build_id",
+    "deployment_name",
+    "drain_deadline_at",
+    "health",
+    "host",
+    "in_flight_count",
+    "in_use_sessions",
+    "labels",
+    "last_heartbeat_at",
+    "max_concurrency",
+    "max_concurrent_sessions",
+    "queues",
+    "shard_assignments",
+    "started_at",
+    "status",
+    "version",
+    "worker_id",
+];
+
+/// Whether `value` is an RFC 3339 time.
+fn is_time(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|raw| raw.parse::<jiff::Timestamp>().is_ok())
+}
+
+/// One row of `GET /workers` or the body of `GET /workers/{id}`.
+pub fn worker_row_shape(row: &Value) {
+    let object = row.as_object().expect("a worker row is an object");
+    let mut fields: Vec<&str> = object.keys().map(String::as_str).collect();
+    fields.sort_unstable();
+    assert_eq!(fields, WORKER_ROW_FIELDS, "{row}");
+    assert!(row["worker_id"].is_string(), "{row}");
+    assert!(is_time(&row["started_at"]), "{row}");
+    assert!(is_time(&row["last_heartbeat_at"]), "{row}");
+    assert!(row["queues"].is_array(), "{row}");
+    for shard in row["shard_assignments"]
+        .as_array()
+        .expect("shard_assignments is a list")
+    {
+        assert!(shard.is_i64(), "a shard id is a number: {row}");
+    }
+    for field in [
+        "max_concurrency",
+        "in_flight_count",
+        "max_concurrent_sessions",
+        "in_use_sessions",
+    ] {
+        assert!(row[field].is_i64(), "{field} is a number: {row}");
+    }
+    assert!(row["host"].is_string(), "{row}");
+    assert!(row["build_id"].is_string(), "{row}");
+    assert!(row["labels"].is_object(), "{row}");
+    assert!(
+        ["Active", "Draining", "Stopped"].contains(&row["status"].as_str().unwrap_or_default()),
+        "{row}"
+    );
+    assert!(
+        ["healthy", "stale"].contains(&row["health"].as_str().unwrap_or_default()),
+        "{row}"
+    );
+    assert!(
+        row["drain_deadline_at"].is_null() || is_time(&row["drain_deadline_at"]),
+        "{row}"
+    );
+    assert!(row["active_task_ids"].is_array(), "{row}");
+}
+
+/// The body of `GET /workers/health` on a complete fan-out.
+pub fn fleet_health_shape(body: &Value) {
+    for field in ["healthy", "stale", "draining"] {
+        assert!(body[field].is_u64(), "{field} is a count: {body}");
+    }
+    assert!(body["by_queue"].is_object(), "{body}");
+    assert!(body["by_shard"].is_object(), "{body}");
+    assert!(body["status"].is_string(), "{body}");
+    assert!(body["unavailable_shards"].is_array(), "{body}");
+}
+
+/// The body of `POST /workers/{id}/drain` for a worker that exists.
+pub fn drain_response_shape(body: &Value) {
+    let object = body.as_object().expect("a drain answer is an object");
+    let mut fields: Vec<&str> = object.keys().map(String::as_str).collect();
+    fields.sort_unstable();
+    assert_eq!(
+        fields,
+        [
+            "drain_deadline_at",
+            "in_flight_count",
+            "outcome",
+            "shard_ids",
+            "unavailable_shards",
+            "worker_id",
+        ],
+        "{body}"
+    );
+    assert!(
+        [
+            "accepted",
+            "already_draining",
+            "already_stopped",
+            "stale_worker",
+            "not_found"
+        ]
+        .contains(&body["outcome"].as_str().unwrap_or_default()),
+        "{body}"
+    );
+    assert!(body["in_flight_count"].is_i64(), "{body}");
+    assert!(body["shard_ids"].is_array(), "{body}");
+    assert!(body["unavailable_shards"].is_array(), "{body}");
+}
+
+/// One item of `GET /workers/drain-preview`.
+pub fn drain_preview_item_shape(item: &Value) {
+    let object = item.as_object().expect("a preview item is an object");
+    let mut fields: Vec<&str> = object.keys().map(String::as_str).collect();
+    fields.sort_unstable();
+    assert_eq!(
+        fields,
+        [
+            "health",
+            "in_flight_count",
+            "queues",
+            "shard_ids",
+            "status",
+            "worker_id"
+        ],
+        "{item}"
+    );
+    assert!(item["queues"].is_array(), "{item}");
+    assert!(item["shard_ids"].is_array(), "{item}");
+}
+
+/// One row of `GET /workers/{id}/pinned`.
+pub fn pinned_row_shape(row: &Value) {
+    let object = row.as_object().expect("a pinned row is an object");
+    let mut fields: Vec<&str> = object.keys().map(String::as_str).collect();
+    fields.sort_unstable();
+    assert_eq!(
+        fields,
+        [
+            "execution_id",
+            "queue_name",
+            "started_at",
+            "state",
+            "sticky_until",
+            "workflow_id",
+            "workflow_name",
+        ],
+        "{row}"
+    );
+    assert!(is_time(&row["started_at"]), "{row}");
+    assert!(is_time(&row["sticky_until"]), "{row}");
+    for field in [
+        "execution_id",
+        "workflow_name",
+        "workflow_id",
+        "state",
+        "queue_name",
+    ] {
+        assert!(row[field].is_string(), "{field} is a string: {row}");
+    }
+}

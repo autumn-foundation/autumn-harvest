@@ -601,6 +601,41 @@ files now names its page, `purge_expired_fires` and the three
 `schedule_handoff` profiles included. The census statements of these four
 files replace their old entries, so no removed query stays on a page.
 
+**An erasure reaches the inbox copies of an await outcome.** In slot mode,
+a relayed await of a run in another host's file kept the output of that
+run in two places. They were `harvest_inbox_applied` in the target file
+and the DONE row of `harvest_fleet_inbox` on the control database. An
+erasure of the run left both. Each copy now names the run whose data it
+holds, in a new indexed column. The erasure of the file tombstones the
+output in its applied set. The erase route then tombstones the DONE row.
+Each row stays, so a retry of the relay or a second apply still reads a
+final outcome and changes nothing. Each drain also forgets the applied
+rows that are older than the keep window and that the inbox no longer
+holds. Before, the applied set grew with no bound. Postgres has no inbox,
+so no twin changes. Tests:
+`an_erasure_tombstones_the_applied_outcome_of_an_await_of_the_run` and
+`an_erasure_tombstones_the_inbox_outcomes_of_an_await_of_the_run`.
+
+**Pending awaits no longer starve the inbox of a file.** A drain of the
+inbox on the control database read 64 pages of 64 rows, from the oldest
+row each time. With that many pending awaits of live runs on one file,
+each drain read the same rows. A later signal, cancel or await of the
+file never applied. Each drain now resumes after the last row of the
+drain before, and wraps to the oldest row at the end. The answer to a
+file with no run and the sweep over the files keep a cursor in the same
+way. Postgres has no inbox, so no twin changes. Test:
+`pending_awaits_beyond_one_drain_never_starve_a_later_signal`.
+
+**SQLite serves the worker routes.** The SQLite plugin serves the
+`/workers` routes with the Postgres wire
+types. Each process writes a heartbeat row to `harvest_fleet_workers` on the
+control database. A row is stale only when its heartbeat is old and its beat
+counter stays the same on the monotonic clock of the reader. A drain stops
+new slot opens, and at the deadline the process closes its slot files, so a
+sibling takes them. A slot whose remote owner lease lapsed makes the list
+partial. Tests: `workers_parity` in the `sqlite_plugin` and
+`sqlite_plugin_slots` suites, and `a_drain_hands_its_slots_to_the_sibling`.
+
 **A replay of a dead letter whose run is gone answers 404 on Postgres.**
 A dead letter has no foreign key to its run, but the task row has one.
 So a Postgres replay of such a row failed on the key, and the route

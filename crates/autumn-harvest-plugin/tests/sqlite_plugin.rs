@@ -177,6 +177,9 @@ mod completion_callback_parity;
 #[path = "sqlite_plugin/diagnose_parity.rs"]
 mod diagnose_parity;
 
+#[path = "sqlite_plugin/workers_parity.rs"]
+mod workers_parity;
+
 #[path = "sqlite_plugin/nd_block_parity.rs"]
 mod nd_block_parity;
 

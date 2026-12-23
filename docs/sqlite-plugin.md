@@ -532,10 +532,14 @@ Postgres fan-out does.
 
 A target file that a sibling process or another host drives gets the op
 through `harvest_fleet_inbox` on the control database. The owner of the slot
-applies it once, and the relay reads the outcome. DONE rows stay for
+applies it once, and the relay reads the outcome. Each drain resumes after
+the last row of the drain before, so pending awaits of live runs never hide
+a later row. DONE rows stay for
 `rpo_secs + lease_secs`, so the first open after a takeover re-applies the
 ops that a restored file lacks. A takeover after that window can lose an
-apply. [The inbox of the control database](sqlite-backend.md#the-inbox-of-the-control-database)
+apply. An erasure of a run tombstones the output that an await outcome of
+it keeps, in the inbox and in the applied set of its file.
+[The inbox of the control database](sqlite-backend.md#the-inbox-of-the-control-database)
 has the rules.
 
 A request to a run that no file holds fails `target_unknown` after
@@ -1234,7 +1238,7 @@ schedules and calendars, erasure, the codec rotation, the metrics and the
 agent routes. A route that the plugin does not serve yet answers `501` and
 links the epic. These are the routes of these groups:
 
-- the queue, worker, build routing and task eligibility routes, and
+- the queue, build routing and task eligibility routes, and
   `PATCH /tasks/{id}` (#2948);
 - `GET /admin/status` and `GET /admin/shards/health` (#2949).
 
@@ -1329,8 +1333,8 @@ status codes. Both backends give the verdict with `finish` of
 
 Some Postgres tests have no SQLite twin:
 
-- The build, draining and replica worker tests wait for several workers on
-  one file (#2948). The tests of one worker have twins.
+- The build and replica worker tests wait for several workers on one file
+  (#2948). The tests of one worker and the drain tests have twins.
 - A missing rate bucket is no refusal here, because a claim builds it again.
   The Postgres test of a missing bucket has no twin until that rule is
   decided.
@@ -1939,6 +1943,43 @@ cannot drift.
 Breaker state lives in each process on both backends. On Postgres, a
 force reaches the worker of the API process only. SQLite runs the routes
 and the drain in one process, so a force always reaches the drain.
+
+### Worker routes
+
+The plugin serves `GET /workers`, `GET /workers/health`,
+`GET /workers/drain-preview`, `GET /workers/{id}`,
+`GET /workers/{id}/pinned` and `POST /workers/{id}/drain` with the
+Postgres wire types. The filters, the health roll-up, the drain outcomes
+and the drain audit rows follow Postgres.
+
+- **Each process writes one row.** The table `harvest_fleet_workers` lives
+  on the control database, or in memory when the app has none. A heartbeat
+  task writes the row at `WorkerConfig::worker_heartbeat_interval`. A front
+  writes no row. The row also keeps the fleet owner and the process id.
+- **`shard_assignments` names the files that the process drives.** Each
+  slot file adds its shard, and the control file adds `65535` in slot mode.
+  A single file is shard `0`. A tenant file adds no shard.
+- **A row goes stale on two signs.** Its heartbeat is older than twice the
+  heartbeat interval, and its beat counter stays the same for that window
+  on the monotonic clock of the reader. So a step of a wall clock does not
+  flag a live worker. The first read of a process starts the window.
+- **A drain stops new slot opens.** The draining process opens no new slot
+  or tenant file, so a sibling takes it. At the deadline the process closes
+  its open slot and tenant files, and the sibling takes their locks. The
+  row then reads `Stopped`. A drain with no deadline uses
+  `WorkerConfig::shutdown_timeout`.
+- **The control file keeps its driver.** A drain does not hand over the
+  control file or a single Harvest file. So after the deadline the process
+  still runs their tasks, although its row reads `Stopped`. Stop the
+  process to hand them to a sibling.
+- **A lapsed remote owner reads as partial.** In slot mode each slot whose
+  owner row in the ownership store has an expired lease adds an
+  unavailable shard. The list then answers the Postgres partial envelope.
+- **Pinned runs are the running runs of the driven files.** A SQLite file
+  has no sticky lease, so `sticky_until` is the heartbeat plus the stale
+  window, capped at the drain deadline. `queue_name` is `default`.
+- `in_use_sessions` reads `0`. The session routes read the sessions of
+  each file.
 
 ### Agent answers
 

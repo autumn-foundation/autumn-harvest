@@ -483,7 +483,7 @@ Of the Postgres-gated suites, portability splits three ways:
 | Replay determinism, event-schema fidelity | **Yes — and ported.** | Cross-backend replay, golden encoding, typed-failure metadata |
 | Single-execution lifecycle | **Yes — ported with substitutes.** | Retry policy/backoff, timers across restart, signals, payload caps, reuse-policy matrix |
 | Multi-worker contention | **No — semantically void.** | SKIP LOCKED claim exclusivity, HA scheduler claim (#350), sticky routing (#235), poison-pill peer-liveness reclaim (#367) |
-| Fleet/operational surfaces | **No — out of model.** | Sharding, the Vantage write pages, build routing, worker fleet registry |
+| Fleet/operational surfaces | **No — out of model.** | Sharding, the Vantage write pages, build routing. The SQLite plugin now keeps a worker registry on its control database. |
 
 The third row is the honest one: those tests are not "hard to port", they are
 **not meaningful**. A claim-exclusivity test on a single-writer backend asserts

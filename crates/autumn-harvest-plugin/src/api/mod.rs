@@ -85,7 +85,7 @@ mod tokens;
 mod triage;
 mod update_with_start;
 mod updates;
-mod workers;
+pub(crate) mod workers;
 mod workflow_bodies;
 mod workflow_detail;
 mod workflow_list;

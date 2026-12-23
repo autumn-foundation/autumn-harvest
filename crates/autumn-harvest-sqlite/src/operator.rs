@@ -224,6 +224,18 @@ pub fn queue_task_counts(conn: &Connection, now: Timestamp) -> SqliteResult<Vec<
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+/// The ids of the `RUNNING` activity tasks, in id order, at most `limit`.
+///
+/// The worker detail route names them as `active_task_ids`, as Postgres
+/// names the claimed rows of a worker.
+pub fn running_task_ids(conn: &Connection, limit: u32) -> SqliteResult<Vec<String>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT task_id FROM harvest_tasks WHERE state = 'RUNNING' ORDER BY task_id LIMIT ?1",
+    )?;
+    let rows = statement.query_map(params![limit], |row| row.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 /// A JSON array of execution ids, bound as one parameter.
 fn id_array(ids: &[ExecutionId]) -> SqliteResult<String> {
     let ids: Vec<String> = ids.iter().map(ToString::to_string).collect();

@@ -237,6 +237,10 @@ struct Shared {
     /// Whether this process is a front: `harvest.worker_enabled = false`.
     /// A front drives no file, so it serves each one through the inbox.
     front: std::sync::atomic::AtomicBool,
+    /// Whether an operator drains this process. A drained process opens
+    /// no new file. It serves each file that it does not drive through the
+    /// inbox, as a front does. See [`super::workers`].
+    draining: std::sync::atomic::AtomicBool,
 }
 
 /// The per-tenant Harvests of a fleet app.
@@ -289,6 +293,7 @@ impl HarvestFleet {
                 siblings: Mutex::new(HashMap::new()),
                 inbox: std::sync::OnceLock::new(),
                 front: std::sync::atomic::AtomicBool::new(false),
+                draining: std::sync::atomic::AtomicBool::new(false),
             }),
         }
     }
@@ -297,6 +302,12 @@ impl HarvestFleet {
     /// of a file drains the rows of that file.
     pub(crate) fn set_inbox(&self, inbox: Arc<super::inbox::Inbox>) {
         let _ = self.shared.inbox.set(inbox);
+    }
+
+    /// The inbox of the control database, or `None` before the boot gives
+    /// it.
+    pub(crate) fn inbox(&self) -> Option<&Arc<super::inbox::Inbox>> {
+        self.shared.inbox.get()
     }
 
     /// Make this fleet a front: it drives no file, and it serves each file
@@ -310,6 +321,20 @@ impl HarvestFleet {
     /// Whether this fleet is a front.
     pub(crate) fn is_front(&self) -> bool {
         self.shared.front.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Drain this fleet: it opens no new file from now on. Each file that
+    /// it drives keeps its driver until the heartbeat closes it at the
+    /// drain deadline.
+    pub(crate) fn set_draining(&self) {
+        self.shared
+            .draining
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether an operator drains this fleet.
+    pub(crate) fn is_draining(&self) -> bool {
+        self.shared.draining()
     }
 
     /// A front handle of the file `key`, which another process drives.
@@ -529,7 +554,8 @@ impl HarvestFleet {
     /// A probe that finds the sibling marks the key until the end of the
     /// tick, so the next refusals send no probe. The probe never waits.
     pub(crate) fn sibling_driven(&self, key: &FleetDbKey) -> bool {
-        self.is_front() || (!self.has_driver(key) && self.shared.sibling_driven(key))
+        self.is_front()
+            || (!self.has_driver(key) && (self.is_draining() || self.shared.sibling_driven(key)))
     }
 
     /// Refuse an open of `key` that a sibling process drives.
@@ -871,6 +897,11 @@ impl Shared {
         self.tenants.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Whether an operator drains this process.
+    fn draining(&self) -> bool {
+        self.draining.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn lock_siblings(&self) -> std::sync::MutexGuard<'_, HashMap<FleetDbKey, Instant>> {
         self.siblings.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -905,12 +936,13 @@ impl Shared {
     }
 
     /// The error of a fleet open of `key`. A refusal of the open hook for
-    /// a sibling keeps its type.
+    /// a sibling or for a drain keeps its type.
     fn typed(&self, key: &FleetDbKey, error: FleetError) -> HarvestSqliteError {
-        let marked = self
-            .lock_siblings()
-            .get(key)
-            .is_some_and(|until| *until > Instant::now());
+        let marked = self.draining()
+            || self
+                .lock_siblings()
+                .get(key)
+                .is_some_and(|until| *until > Instant::now());
         if marked && matches!(error, FleetError::Unavailable { .. }) {
             return driven_elsewhere(key);
         }
@@ -953,8 +985,9 @@ impl Shared {
             armed: true,
         };
         // A sibling process that drives the file keeps it. The probe goes
-        // before the replica step, which could replace the file.
-        if self.sibling_driven(&key) {
+        // before the replica step, which could replace the file. A drained
+        // process starts no new driver.
+        if self.draining() || self.sibling_driven(&key) {
             return Err(driven_elsewhere(&key));
         }
         let handle = match self.open_driver(db, generation) {
