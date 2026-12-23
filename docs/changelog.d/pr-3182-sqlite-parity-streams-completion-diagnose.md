@@ -581,3 +581,12 @@ Tests: `a_purge_honours_the_configured_batch_size`,
 `fire_gc_honours_the_configured_batch_size`,
 `the_purge_policy_takes_the_postgres_batch_size` and
 `the_summary_gc_takes_the_configured_batch_size`.
+
+**The SQLite Ledger plan pages match the code again.** The `visibility`
+page predated the triage, legal hold, SLA and tenant columns. The
+`schedule` and `completion_trigger` pages were edited by hand, and
+`schedule_handoff` had no page. A census run of the SQLite suites
+regenerates the four pages with `plan-sqlite`. Each profile of the four
+files now names its page, `purge_expired_fires` and the three
+`schedule_handoff` profiles included. The census statements of these four
+files replace their old entries, so no removed query stays on a page.
