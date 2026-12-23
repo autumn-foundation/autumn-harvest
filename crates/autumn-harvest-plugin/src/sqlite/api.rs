@@ -74,6 +74,12 @@ tokio::task_local! {
     static TENANT: HarvestSqlite;
 }
 
+tokio::task_local! {
+    /// The `Retry-After` seconds of the current request, when a front write
+    /// timed out. [`map_error`] sets it, and [`front_retry_after`] reads it.
+    static RETRY_AFTER: std::cell::Cell<Option<u64>>;
+}
+
 /// How often a `/result` long poll reads the file. SQLite has no `LISTEN`.
 const RESULT_POLL: Duration = Duration::from_millis(100);
 
@@ -171,7 +177,30 @@ pub fn router(state: ApiState, auth: &dyn Fn(Router<()>) -> Router<()>) -> Route
     )
     .layer(middleware::from_fn(bind_path_tenant));
     // A layer of `control` does not reach the routes nested after it.
-    control.nest("/tenants/{tenant}", tenant)
+    control
+        .nest("/tenants/{tenant}", tenant)
+        .layer(middleware::from_fn(front_retry_after))
+}
+
+/// Add `Retry-After` to a `503` of a front write that timed out.
+///
+/// The error type of a route carries no header. So [`map_error`] notes the
+/// seconds in a task-local of the request, and this layer reads it.
+async fn front_retry_after(request: axum::extract::Request, next: middleware::Next) -> Response {
+    let (retry, mut response) = RETRY_AFTER
+        .scope(std::cell::Cell::new(None), async {
+            let response = next.run(request).await;
+            (RETRY_AFTER.with(std::cell::Cell::get), response)
+        })
+        .await;
+    if let Some(secs) = retry
+        && response.status() == StatusCode::SERVICE_UNAVAILABLE
+    {
+        response
+            .headers_mut()
+            .insert(axum::http::header::RETRY_AFTER, secs.into());
+    }
+    response
 }
 
 /// Name the path tenant in the tenant header, for the authorizer (issue
@@ -683,19 +712,41 @@ pub(super) struct UpdateParams {
 
 /// The HTTP form of a backend error.
 pub(super) fn map_error(error: HarvestSqliteError) -> AutumnError {
-    let error = match error {
-        HarvestSqliteError::Sqlite(error) => error,
+    match sqlite_error(error) {
+        Ok(error) => map_sqlite_error(error),
+        Err(error) => error,
+    }
+}
+
+/// The SQLite error inside `error`, or the HTTP form of any other error.
+fn sqlite_error(error: HarvestSqliteError) -> Result<SqliteError, AutumnError> {
+    Err(match error {
+        HarvestSqliteError::Sqlite(error) => return Ok(error),
         HarvestSqliteError::InvalidInput(_) | HarvestSqliteError::InvalidSignal(_) => {
-            return AutumnError::bad_request_msg(error.to_string());
+            AutumnError::bad_request_msg(error.to_string())
         }
         // The fleet gives the status of a tenant key and an open. A bad key
         // is `400`. A missing tenant is `404`. A tenant in a delete is `410`.
         HarvestSqliteError::Fleet(error) => {
             let status = error.http_status();
-            return AutumnError::service_unavailable_msg(error.to_string()).with_status(status);
+            AutumnError::service_unavailable_msg(error.to_string()).with_status(status)
         }
-        other => return AutumnError::service_unavailable_msg(other.to_string()),
-    };
+        // No driver answered a front write in time. The client retries.
+        HarvestSqliteError::FrontTimeout { .. } => {
+            let _ = RETRY_AFTER.try_with(|retry| retry.set(Some(super::front::RETRY_AFTER_SECS)));
+            AutumnError::service_unavailable_msg(error.to_string())
+        }
+        // The driver of the file refused a front write with this status.
+        HarvestSqliteError::Remote { status, message } => {
+            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+            AutumnError::service_unavailable_msg(message).with_status(status)
+        }
+        other => AutumnError::service_unavailable_msg(other.to_string()),
+    })
+}
+
+/// The HTTP form of a SQLite error.
+fn map_sqlite_error(error: SqliteError) -> AutumnError {
     let message = error.to_string();
     match error {
         // Another host may own the slot of the file now. The fleet answers

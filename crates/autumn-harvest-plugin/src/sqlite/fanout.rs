@@ -134,7 +134,7 @@ async fn open(state: &ApiState, shard: i32, create: bool) -> Option<Open> {
     if create {
         return Some(Open::File(fleet.open(&key).await.map(Some), None));
     }
-    Some(match fleet.open_existing_tracked(&key).await {
+    Some(match fleet.open_existing_served(&key).await {
         Ok(Some((handle, opened))) => Open::File(Ok(Some(handle)), opened.then_some(key)),
         Ok(None) => Open::NoRoom(key),
         Err(HarvestSqliteError::Fleet(FleetError::NotFound { .. })) => Open::File(Ok(None), None),

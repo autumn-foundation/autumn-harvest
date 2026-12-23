@@ -234,6 +234,9 @@ struct Shared {
     /// The inbox of the control database in slot mode. Each open of a file
     /// drains the rows of that file.
     inbox: std::sync::OnceLock<Arc<super::inbox::Inbox>>,
+    /// Whether this process is a front: `harvest.worker_enabled = false`.
+    /// A front drives no file, so it serves each one through the inbox.
+    front: std::sync::atomic::AtomicBool,
 }
 
 /// The per-tenant Harvests of a fleet app.
@@ -285,6 +288,7 @@ impl HarvestFleet {
                 wakes,
                 siblings: Mutex::new(HashMap::new()),
                 inbox: std::sync::OnceLock::new(),
+                front: std::sync::atomic::AtomicBool::new(false),
             }),
         }
     }
@@ -293,6 +297,78 @@ impl HarvestFleet {
     /// of a file drains the rows of that file.
     pub(crate) fn set_inbox(&self, inbox: Arc<super::inbox::Inbox>) {
         let _ = self.shared.inbox.set(inbox);
+    }
+
+    /// Make this fleet a front: it drives no file, and it serves each file
+    /// through a front handle.
+    pub(crate) fn set_front(&self) {
+        self.shared
+            .front
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether this fleet is a front.
+    pub(crate) fn is_front(&self) -> bool {
+        self.shared.front.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// A front handle of the file `key`, which another process drives.
+    ///
+    /// With `existing`, a missing file is `NotFound`. A start does not
+    /// check: the driver creates the file. Without an inbox, the answer is
+    /// [`HarvestSqliteError::DrivenElsewhere`] as before.
+    fn front_of(
+        &self,
+        key: &FleetDbKey,
+        existing: bool,
+    ) -> Result<HarvestSqlite, HarvestSqliteError> {
+        let Some(inbox) = self.shared.inbox.get() else {
+            return Err(driven_elsewhere(key));
+        };
+        let path = tenant_harvest_file(&self.shared.fleet.path_of(key));
+        if existing && !path.exists() {
+            return Err(HarvestSqliteError::Fleet(FleetError::NotFound {
+                name: key.name(),
+            }));
+        }
+        let registry = self
+            .shared
+            .registry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| {
+                HarvestSqliteError::Tenant(format!(
+                    "the per-tenant Harvest has stopped, so {key} gets no front"
+                ))
+            })?;
+        let codecs = registry.codecs.clone();
+        let retention = Retention::for_tenant(&registry.retention)
+            .in_tenant_file(key.tenant().map(ToString::to_string));
+        drop(registry);
+        let front =
+            super::front::Front::new(Arc::clone(inbox), key.name(), i64::from(key.routing_slot()));
+        Ok(HarvestSqlite::front(
+            path,
+            Arc::clone(&self.shared.catalog),
+            codecs,
+            Arc::new(retention),
+            front,
+        )
+        .for_tenant(key.clone()))
+    }
+
+    /// `opened`, or a front handle when another process drives the file.
+    fn or_front(
+        &self,
+        key: &FleetDbKey,
+        opened: Result<HarvestSqlite, HarvestSqliteError>,
+        existing: bool,
+    ) -> Result<HarvestSqlite, HarvestSqliteError> {
+        match opened {
+            Err(HarvestSqliteError::DrivenElsewhere { .. }) => self.front_of(key, existing),
+            other => other,
+        }
     }
 
     /// Install the lifecycle on the fleet, then start a driver for each
@@ -402,6 +478,9 @@ impl HarvestFleet {
         routing_key: &str,
     ) -> Result<HarvestSqlite, HarvestSqliteError> {
         let key = self.shared.fleet.key_for(routing_key)?;
+        if self.sibling_driven(&key) {
+            return self.front_of(&key, true);
+        }
         let Some(background) = self.shared.fleet.open_background(&key).await? else {
             return Err(HarvestSqliteError::Tenant(format!(
                 "the fleet has no room to open {key} now (max_open)"
@@ -419,7 +498,21 @@ impl HarvestFleet {
     /// # Errors
     ///
     /// As [`open_for`](Self::open_for).
+    ///
+    /// A file that another process drives gets a front handle. Its writes
+    /// go through the inbox to that process.
     pub async fn open(&self, key: &FleetDbKey) -> Result<HarvestSqlite, HarvestSqliteError> {
+        let opened = self.open_driven(key).await;
+        self.or_front(key, opened, false)
+    }
+
+    /// As [`open`](Self::open), but a file that another process drives is
+    /// [`HarvestSqliteError::DrivenElsewhere`]. The inbox drain uses it, so
+    /// a drain never posts its row to the inbox again.
+    pub(crate) async fn open_driven(
+        &self,
+        key: &FleetDbKey,
+    ) -> Result<HarvestSqlite, HarvestSqliteError> {
         self.refuse_sibling(key)?;
         let db = self
             .shared
@@ -436,7 +529,7 @@ impl HarvestFleet {
     /// A probe that finds the sibling marks the key until the end of the
     /// tick, so the next refusals send no probe. The probe never waits.
     pub(crate) fn sibling_driven(&self, key: &FleetDbKey) -> bool {
-        !self.has_driver(key) && self.shared.sibling_driven(key)
+        self.is_front() || (!self.has_driver(key) && self.shared.sibling_driven(key))
     }
 
     /// Refuse an open of `key` that a sibling process drives.
@@ -610,14 +703,32 @@ impl HarvestFleet {
     /// [`HarvestSqliteError::Fleet`] when the fleet refuses the open, such
     /// as `NotFound` for a missing file or `NotOwner` for a slot of another
     /// host. [`HarvestSqliteError::Tenant`] with no room or no driver.
+    ///
+    /// A file that another process drives gets a front handle, as in
+    /// [`open`](Self::open).
     pub(crate) async fn open_existing(
         &self,
         key: &FleetDbKey,
     ) -> Result<HarvestSqlite, HarvestSqliteError> {
-        self.open_existing_tracked(key)
-            .await?
-            .map(|(handle, _)| handle)
-            .ok_or_else(|| no_room(key))
+        let opened = self
+            .open_existing_tracked(key)
+            .await
+            .and_then(|opened| opened.map(|(handle, _)| handle).ok_or_else(|| no_room(key)));
+        self.or_front(key, opened, true)
+    }
+
+    /// As [`open_existing_tracked`](Self::open_existing_tracked), but a file
+    /// that another process drives gets a front handle. A request uses it.
+    pub(crate) async fn open_existing_served(
+        &self,
+        key: &FleetDbKey,
+    ) -> Result<Option<(HarvestSqlite, bool)>, HarvestSqliteError> {
+        match self.open_existing_tracked(key).await {
+            Err(HarvestSqliteError::DrivenElsewhere { .. }) => {
+                self.front_of(key, true).map(|handle| Some((handle, false)))
+            }
+            other => other,
+        }
     }
 
     /// As [`open_existing`](Self::open_existing), and whether this call

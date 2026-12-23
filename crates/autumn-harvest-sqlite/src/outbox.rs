@@ -451,6 +451,9 @@ pub enum InboxOutcome {
     Cancel(CancelAnswer),
     /// The answer to an await.
     Await(AwaitAnswer),
+    /// The answer to a write of a front process. The plugin writes and reads
+    /// the value. This crate stores it in the applied set as it is.
+    Front(Value),
 }
 
 impl InboxOutcome {

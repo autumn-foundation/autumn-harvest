@@ -9,7 +9,7 @@
 //! on the survivor, whose open returns each running task to the queue.
 //!
 //! A process with `harvest.worker_enabled = false` is a front. It drives no
-//! file. It reads each file through a reader of its own, and it sends each
+//! file. It reads each file through a reader of its own. It sends each
 //! write through the inbox of the control database to the driver of the
 //! file. A request of a file that a sibling drives takes the same path.
 //!
@@ -497,8 +497,8 @@ async fn a_second_process_boots_beside_the_first() {
 }
 
 /// Each slot file has one driver. A start on a file that the sibling drives
-/// goes through the inbox to the sibling, and a start on a free file opens
-/// it here. The survivor takes a file over when the sibling dies.
+/// goes through the inbox to the sibling. A start on a free file opens it
+/// here. The survivor takes a file over when the sibling dies.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_processes_never_drive_one_slot() {
     let dir = tempfile::tempdir().unwrap();
@@ -680,7 +680,7 @@ async fn a_sibling_probe_does_not_block_a_request() {
         elapsed.push(began.elapsed());
         assert_eq!(response.status.as_u16(), 200);
         let body: Value = response.json();
-        assert_eq!(body["state"], "RUNNING", "{body}");
+        assert_eq!(body["execution"]["state"], "RUNNING", "{body}");
     }
     // An open that waits for the lock retry sleeps four times 25 ms. So a
     // request that waited takes 100 ms at least, on any load.
@@ -787,7 +787,7 @@ async fn a_front_read_sees_the_driver_commit() {
 
     let (status, body) = front.call("GET", &format!("/harvest/workflows/{exec}"), &Value::Null);
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["state"], "RUNNING", "{body}");
+    assert_eq!(body["execution"]["state"], "RUNNING", "{body}");
     let (status, body) = front.call(
         "GET",
         "/harvest/workflows?workflow_name=park_flow",
@@ -809,7 +809,7 @@ async fn a_front_read_sees_the_driver_commit() {
     .await;
     let (status, body) = front.call("GET", &format!("/harvest/workflows/{exec}"), &Value::Null);
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["state"], "COMPLETED", "{body}");
+    assert_eq!(body["execution"]["state"], "COMPLETED", "{body}");
     assert_replays(history_in(&file, &exec), park_flow_info()).await;
     fleet_of(&client).database_fleet().close_all().await;
 }
@@ -936,7 +936,7 @@ async fn a_front_read_after_a_restore_sees_the_new_file() {
     assert_eq!(status, 404, "the new file holds no such run: {body}");
     let (status, body) = front.call("GET", &format!("/harvest/workflows/{kept}"), &Value::Null);
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["state"], "RUNNING", "{body}");
+    assert_eq!(body["execution"]["state"], "RUNNING", "{body}");
     fleet_of(&client).database_fleet().close_all().await;
 }
 

@@ -463,3 +463,16 @@ first open under a new epoch re-applies each one that a restored file
 lacks. Tests: `an_inbox_row_applied_twice_changes_the_target_once` in the
 SQLite suite, the `inbox` unit tests of the plugin, and
 `a_signal_to_a_slot_of_another_fleet_instance_is_delivered_by_its_owner`.
+
+**A SQLite process with `harvest.worker_enabled = false` boots as a front.**
+The boot used to refuse it. A front drives no file, runs no task and writes
+no worker row. Each read opens a short-lived reader of the file, so a read
+after a restore sees the restored file. A start, signal, cancel, terminate
+or update goes to `harvest_fleet_inbox` and waits for the answer of the
+driver process. A wait past ten seconds withdraws the row and answers `503`
+with `Retry-After`. The driver records each answer in the applied set of the
+file before the DONE write, so a lost DONE applies nothing again. A request
+for a slot file that a sibling drives takes the same path, where it used to
+answer `503`. The boot refuses a front only with no control database.
+Tests: the front cases of the `sqlite_plugin_processes` suite and
+`the_sqlite_driver_ignores_the_role_default`.
