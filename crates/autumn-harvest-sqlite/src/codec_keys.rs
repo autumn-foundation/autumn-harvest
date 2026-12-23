@@ -183,9 +183,6 @@ impl CodecKeyFiles {
         key_id: &str,
         workers: &dyn LiveWorkers,
     ) -> HarvestResult<()> {
-        return Err(HarvestError::Config(
-            "the codec key state is not ported to SQLite".to_string(),
-        ));
         codec_key_state::validate_activation_request(expected.is_empty(), codecs, key_id)?;
 
         let mut blockers: Vec<CodecKeyActivationBlocker> = self
@@ -285,9 +282,6 @@ impl CodecKeyFiles {
         staleness_window: Duration,
         recheck_delay: Duration,
     ) -> HarvestResult<()> {
-        return Err(HarvestError::Config(
-            "the codec key state is not ported to SQLite".to_string(),
-        ));
         codec_key_state::validate_retirement_request(expected.is_empty(), codecs, key_id)?;
 
         let missing: Vec<CodecKeyShardRemainder> = self

@@ -1113,6 +1113,7 @@ CREATE INDEX IF NOT EXISTS idx_harvest_activity_attempts_exec
 ",
     llm_ledger_ddl!(),
     write_ledger_ddl!(),
+    codec_key_state_ddl!(),
     r"
 -- The durable workflow log lines (issue #2468), as on Postgres (issue #790).
 -- `seq` is the call ordinal of a line, so a re-driven cycle stores it once.

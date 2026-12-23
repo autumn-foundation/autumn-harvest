@@ -97,8 +97,8 @@ impl SqliteRuntime {
     /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the
     /// read fails.
     pub fn refresh_active_codec_key(&mut self) -> SqliteResult<bool> {
-        let _ = (adopt_active_key, crate::codec_keys::active_key);
-        Ok(false)
+        let durable = crate::codec_keys::active_key(&self.conn)?;
+        Ok(adopt_active_key(&self.payload_codecs, durable.as_deref()))
     }
 
     /// The rotation progress of the file against the active key of the
