@@ -2468,6 +2468,7 @@ mod tests {
             workflows: vec![done_info()],
             retention: RetentionConfig {
                 max_age_secs: Some(0),
+                batch_size: 4,
                 ..RetentionConfig::default()
             },
             ..Registry::empty()
@@ -2475,7 +2476,7 @@ mod tests {
         let mut runtime = Driver::open(&path, &registry).expect("open");
         let mut retention = Retention::new(&registry.retention);
         retention.policy = retention.policy.map(|policy| policy.batch_limit(1));
-        let total = i64::from(autumn_harvest_sqlite::PURGE_BATCH) + 1;
+        let total = 5;
         for n in 0..total {
             pinned_run(&mut runtime, n).await;
         }
