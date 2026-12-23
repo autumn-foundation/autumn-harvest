@@ -1037,7 +1037,7 @@ on. A shard with an active schedule and no such row reports
 `scheduler_not_running`, as Postgres does. The first open adds the column
 to an older table, and a process that loses the add race still starts.
 Tests: `a_worker_with_the_scheduler_off_is_no_scheduler_in_shard_health`
-and `a_column_add_after_a_stale_check_still_opens_the_registry`.
+and `the_scheduler_column_add_tolerates_a_racing_open`.
 
 **Each SQLite list row carries `start_source`.** A Postgres row of
 `GET /workflows` flattens the run, so it carries `start_source`, with
