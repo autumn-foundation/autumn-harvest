@@ -1158,6 +1158,18 @@ impl HarvestSqlite {
         self.read(move |reader| reader.stalled(&query)).await
     }
 
+    /// Each live run of `query` with a large history, the largest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns a read error.
+    pub async fn history_bloat(
+        &self,
+        query: autumn_harvest_sqlite::BloatQuery,
+    ) -> Result<Vec<autumn_harvest_sqlite::BloatRun>, HarvestSqliteError> {
+        self.read(move |reader| reader.history_bloat(&query)).await
+    }
+
     /// The event history of one run, oldest first.
     ///
     /// # Errors

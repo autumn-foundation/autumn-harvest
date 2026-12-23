@@ -1045,6 +1045,7 @@ pub mod append_only;
 pub mod audit_export;
 mod auth;
 mod batch;
+mod bloat;
 mod calendar;
 pub mod change_notes;
 mod codec;
@@ -1129,6 +1130,7 @@ pub use crate::auth::{
     AuditFilter, AuditRow, MAX_AUDIT_PAGE, NewAuditRow, NewDeadLetter, NewToken, SqliteAuthStore,
     StoredToken, insert_audit_row,
 };
+pub use crate::bloat::{BloatQuery, BloatRun, sort_bloat_runs};
 pub use crate::calendar::{CalendarDetail, CalendarRow};
 pub use crate::dead_letter::{DeadLetter, DeadLetterSelection};
 pub use crate::diagnose::{DiagnoseFacts, DiagnoseRunRow, DiagnoseTaskRow};

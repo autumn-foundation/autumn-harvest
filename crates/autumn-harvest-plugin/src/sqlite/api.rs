@@ -1175,8 +1175,14 @@ impl ListQuery {
                 "include_sleeping" => {
                     query.include_sleeping = value.trim().eq_ignore_ascii_case("true");
                 }
-                "started_after" | "started_before" | "exec_id_prefix" | "order"
-                | "failure_cause" | "start_source" => {
+                "started_after"
+                | "started_before"
+                | "exec_id_prefix"
+                | "order"
+                | "failure_cause"
+                | "start_source"
+                | "min_history_events"
+                | "history_bloat_min_events" => {
                     crate::api::list_keys::parse_list_key(&mut query.shared, &key, &value)?;
                 }
                 "state" => {
@@ -1267,6 +1273,7 @@ impl ListQuery {
                 .push(("failure_cause".to_owned(), Value::String(cause)));
         }
         filter.start_source = self.shared.start_source;
+        filter.min_history_events = self.shared.min_history_events;
         filter.order = match self.shared.order {
             crate::api::WorkflowSortOrder::Desc => ListOrder::NewestFirst,
             crate::api::WorkflowSortOrder::Asc => ListOrder::OldestFirst,
@@ -1280,8 +1287,16 @@ async fn list_workflows(
     RawQuery(raw): RawQuery,
 ) -> Result<Response, AutumnError> {
     let query = ListQuery::parse(raw.as_deref())?;
+    crate::api::list_keys::check_discovery_paths(
+        query.no_progress_minutes.is_some(),
+        query.shared.history_bloat_min_events.is_some(),
+        query.paginated,
+    )?;
     if let Some(minutes) = query.no_progress_minutes {
         return list_stalled(&state, query, minutes).await;
+    }
+    if let Some(min_events) = query.shared.history_bloat_min_events {
+        return list_bloat(&state, query, min_events).await;
     }
     if super::fanout::expected(&state).len() > 1 {
         return list_files(&state, query).await;
@@ -1364,6 +1379,63 @@ async fn list_stalled(
         .rows
         .iter()
         .map(|run| stalled_json(run, now))
+        .collect();
+    Ok(crate::api::fanout_list_json(
+        "workflows",
+        rows,
+        collected.status,
+        &collected.unavailable_shards,
+    )?
+    .into_response())
+}
+
+/// `GET /workflows?history_bloat_min_events=N`: the live runs with at
+/// least `N` events, the largest history first, as on Postgres.
+///
+/// The read has no cursor. Each file returns its largest histories, up to
+/// the page size. The merge sorts them as one list and keeps the page size.
+/// A file that cannot be read makes the list `partial`, as on Postgres.
+async fn list_bloat(
+    state: &ApiState,
+    query: ListQuery,
+    min_events: u64,
+) -> Result<Response, AutumnError> {
+    let size = usize::try_from(query.page_size()).unwrap_or(usize::MAX);
+    let bloat = autumn_harvest_sqlite::BloatQuery {
+        filter: query.into_filter(),
+        min_events,
+    };
+    let observations = if super::fanout::expected(state).len() > 1 {
+        super::fanout::observe(state, |_shard, handle| {
+            let bloat = bloat.clone();
+            async move { handle.history_bloat(bloat).await }
+        })
+        .await
+    } else {
+        let rows = state
+            .handle()?
+            .history_bloat(bloat)
+            .await
+            .map_err(map_error)?;
+        vec![crate::shard_fanout::ShardObservation {
+            shard_id: 0,
+            rows,
+            error: None,
+        }]
+    };
+    let mut collected = crate::shard_fanout::collect_fanout_rows(observations);
+    autumn_harvest_sqlite::sort_bloat_runs(&mut collected.rows);
+    collected.rows.truncate(size);
+    let rows: Vec<Value> = collected
+        .rows
+        .iter()
+        .map(|run| {
+            let mut row = summary_json(&run.summary);
+            if let Value::Object(fields) = &mut row {
+                fields.insert("history_event_count".into(), json!(run.history_event_count));
+            }
+            row
+        })
         .collect();
     Ok(crate::api::fanout_list_json(
         "workflows",

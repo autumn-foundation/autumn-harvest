@@ -32,17 +32,13 @@ pub(super) async fn list_workflows(
     use axum::response::IntoResponse as _;
     let pairs = crate::strict_query::decode_or_autumn_error(raw_query.as_deref())?;
     let filters = parse_workflow_filters(&pairs)?;
-    // `no_progress_minutes` (stalled-workflow discovery) and `history_bloat_min_events`
-    // (history-bloat discovery) are mutually exclusive discovery paths. Each sorts by a different
-    // value (staleness vs. current history size) that the other loader ignores. Letting one win
-    // would silently drop the other filter. Reject the combination with a clear `400`, as the
-    // pagination combo below does (never a silent, mis-filtered page).
-    if filters.no_progress_minutes.is_some() && filters.history_bloat_min_events.is_some() {
-        return Err(AutumnError::bad_request_msg(
-            "no_progress_minutes and history_bloat_min_events are two separate discovery paths \
-             (stalled-workflow vs. history-bloat) and cannot be combined in one request",
-        ));
-    }
+    // The two discovery paths sort by different values, and the history size sort has no keyset
+    // cursor. The shared check refuses each combination with a clear `400`, on both backends.
+    super::list_keys::check_discovery_paths(
+        filters.no_progress_minutes.is_some(),
+        filters.history_bloat_min_events.is_some(),
+        filters.paginated,
+    )?;
     if filters.no_progress_minutes.is_some() {
         // Stalled-workflow discovery. The happy path returns a bare array, with no cursor
         // pagination. An unreachable shard degrades it to the `{ workflows, status,
@@ -61,15 +57,7 @@ pub(super) async fn list_workflows(
         // size; see `load_history_bloat_workflows`. It is a separate param from
         // `min_history_events`, so that filter still composes with `state=`/pagination; see
         // `WorkflowFilters::min_history_events`. The sort value is computed, with no keyset column.
-        // So cursor pagination fails up front with a clear `400`, never a silent, wrongly-ordered
-        // page.
-        if filters.paginated {
-            return Err(AutumnError::bad_request_msg(
-                "history_bloat_min_events is not supported together with cursor/page_size/order \
-                 pagination; results are sorted by current history size, which has no keyset \
-                 cursor",
-            ));
-        }
+        // So the shared check above refuses cursor pagination with a clear `400`.
         let page = load_history_bloat_workflows_from_shards(&api_state, &filters).await?;
         return Ok(fanout_list_json(
             "workflows",

@@ -2106,10 +2106,14 @@ let run = rt.describe(started.exec_id)?;
   `workflow_id_prefix`, `exec_id_prefix` (any letter case, with the
   wildcards of a SQL `LIKE`), `state` (repeat it for several states),
   `started_after` (inclusive), `started_before` (exclusive),
-  `search_attribute` and `start_source` (`unknown` also matches a run with
-  no source). Set filters combine with AND. A filter holds at most
+  `search_attribute`, `start_source` (`unknown` also matches a run with
+  no source), `min_history_events` and `live_only` (no terminal state).
+  Set filters combine with AND. A filter holds at most
   64 states and 64 search attributes. A larger one is
   `SqliteError::InvalidFilter`.
+- **History size.** `SqliteReader::history_bloat` returns the live runs
+  with at least `BloatQuery::min_events` events, the largest history first.
+  Each `BloatRun` carries `history_event_count`.
 - **Times.** `started_at` is the `WorkflowStarted` time, to the microsecond.
   `closed_at` is the time of the first terminal write. A later reuse-policy
   seal does not move it.

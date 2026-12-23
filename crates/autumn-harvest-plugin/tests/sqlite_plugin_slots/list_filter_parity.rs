@@ -296,7 +296,7 @@ async fn history_bloat_merges_the_slot_files_by_size() {
     assert_eq!(body[1]["history_event_count"], near_count, "{body}");
 
     let (_, body) = get(&host, "/workflows?history_bloat_min_events=1&limit=1").await;
-    assert_eq!(workflow_ids(&body), [far_id.clone()]);
+    assert_eq!(workflow_ids(&body), std::slice::from_ref(&far_id));
 
     let (_, body) = get(
         &host,
