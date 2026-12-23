@@ -1007,6 +1007,22 @@ end and the last change of the beat on the clock of the reader. Tests:
 `a_moving_beat_keeps_the_live_end_ahead`. Postgres compares `sticky_until`
 with the database clock on each side, so it needs no change.
 
+**The lapsed worker test follows the stale rule of the SQLite registry.**
+`a_lapsed_worker_pins_no_run` read the pinned list of a crashed worker in
+its first read of the row. The first read starts the stale window on the
+clock of the reader, so the list still pinned the run for one window. The
+detail read the worker as healthy in that window too, so the two routes
+agreed, and the test was wrong. A first read must not flag a row on its
+heartbeat time alone, because the task market reads the same witness. A
+new process would then return the claims of a live worker whose host clock
+runs behind. The test now waits until the detail reads the worker as stale.
+It then asserts an empty task list, an empty pinned list and a run that is
+still `RUNNING`. The test host sets a stale window of two heartbeats.
+Postgres reads `sticky_until` and the heartbeat on the one database clock,
+so a crashed worker lapses there at once, and a live worker never does.
+SQLite has no shared clock. Its rule keeps the second guarantee and delays
+the first by one window, so Postgres needs no change.
+
 **A front process diagnoses a run from the worker registry.** A process
 with `harvest.worker_enabled = false` asked its own driver for the
 liveness of the run, and it has none. So it reported an orphan or a
