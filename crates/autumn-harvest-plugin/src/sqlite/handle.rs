@@ -59,6 +59,14 @@ pub enum HarvestSqliteError {
     /// The tenant's Harvest cannot serve the call (issue #2472).
     #[error("tenant Harvest: {0}")]
     Tenant(String),
+    /// A sibling process on this volume drives the Harvest file of the key
+    /// (issue #2948). The flock on `<file>.lock` elects one driver for each
+    /// file. Retry later, or send the call to the sibling.
+    #[error("{key}: another process on this volume drives its Harvest file; retry later")]
+    DrivenElsewhere {
+        /// The name of the fleet key.
+        key: String,
+    },
 }
 
 fn describe_violations(violations: &[SchemaViolation]) -> String {

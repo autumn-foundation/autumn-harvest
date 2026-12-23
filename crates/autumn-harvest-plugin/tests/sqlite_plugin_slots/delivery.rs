@@ -373,3 +373,50 @@ async fn a_relay_fan_out_reads_more_slot_files_than_max_open() {
     replays(&host, &caller, signal_key_info()).await;
     host.close_all().await;
 }
+
+/// More awaits of a live run than one relay batch never starve a newer
+/// request of the same file. Each pass of the relay reads the next page
+/// of the outbox, so a later signal reaches its target. Twin of the
+/// Postgres outbox sweep, which skips each row it has seen in a sweep.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_batch_of_pending_awaits_never_starves_a_newer_signal() {
+    const AWAITS: usize = 72;
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 2, None);
+    let live_id = id_on(2, "slot_flow", slot(8192), "live");
+    let live = start(&host.client, "slot_flow", &live_id, json!(true)).await;
+    let mut waiters = Vec::new();
+    for n in 0..AWAITS {
+        let id = id_on(2, "await_run", slot(0), &format!("waiter{n}"));
+        waiters.push(start(&host.client, "await_run", &id, json!(live)).await);
+    }
+    for waiter in &waiters {
+        wait_for(
+            &host.client,
+            &format!("/harvest/workflows/{waiter}/history"),
+            |body| {
+                body["events"].as_array().is_some_and(|events| {
+                    events
+                        .iter()
+                        .any(|event| event["type"] == "ExternalAwaitRequested")
+                })
+            },
+        )
+        .await;
+    }
+
+    let target_id = id_on(2, "slot_flow", slot(8192), "signalled");
+    let target = start(&host.client, "slot_flow", &target_id, json!(true)).await;
+    let caller_id = id_on(2, "signal_to", slot(0), "late");
+    let caller = start(&host.client, "signal_to", &caller_id, json!(target)).await;
+
+    assert_eq!(
+        output_of(&host.client, &caller).await,
+        json!("delivered"),
+        "the newer signal reaches its target"
+    );
+    assert_eq!(output_of(&host.client, &target).await["at"], "slot:08192");
+    assert_eq!(state_of(&host.client, &live).await, "RUNNING");
+    replays(&host, &caller, signal_to_info()).await;
+    host.close_all().await;
+}

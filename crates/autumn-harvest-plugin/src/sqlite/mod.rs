@@ -244,6 +244,9 @@ struct Slot {
     audit_pump: Option<Relay>,
     /// The refresh of the stored TLS key exchange policy (issue #2920).
     tls_refresh: Option<Relay>,
+    /// The standby loop, while a sibling process drives the control file
+    /// (issue #2948). It takes the control file over when the lock frees.
+    standby: Option<Relay>,
     /// The broker connectors. The startup hook starts them after the
     /// driver. The shutdown hook stops them before it (issue #2471).
     #[cfg(feature = "connectors")]
@@ -720,6 +723,18 @@ fn lifecycle_hooks(
 /// The connectors and the relay stop first. Neither may send a start to a
 /// driver that is stopping.
 async fn stop(slot: &Mutex<Slot>) {
+    // A takeover in flight ends first. Its driver and loops then stop below.
+    let standby = slot
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .standby
+        .take();
+    if let Some((stop, task)) = standby {
+        stop.cancel();
+        if task.await.is_err() {
+            tracing::warn!("the harvest-sqlite control standby did not stop cleanly");
+        }
+    }
     #[cfg(feature = "connectors")]
     {
         let loops = std::mem::take(
@@ -1264,41 +1279,37 @@ async fn start(
         completion_callbacks: parts.completion_callbacks,
         relay: relay::Relay::of_slots(&files, handles, &parts.worker_config),
     });
-    let catalog = Arc::new(handle::Catalog::of(&registry));
     let spread = ControlSpread::of(&files);
-    let (runtime, stores) =
-        open_control(path.clone(), Arc::clone(&registry), audit, spread).await?;
-    let retention = Arc::new(Retention::new(&registry.retention).with_archiver(&registry));
-    let relay = registry.relay.clone();
-    let driver = Driver::start(runtime, tick, Arc::clone(&retention), relay);
-    let reader = match open_reader(&path, &registry) {
-        Ok(reader) => reader,
-        Err(error) => {
-            driver.shutdown().await;
-            return Err(AutumnError::service_unavailable_msg(error));
-        }
-    };
+    let runtime = open_control(path.clone(), Arc::clone(&registry), spread.clone()).await?;
+    let stores = open_control_stores(path.clone(), audit).await?;
     let auth_store = Arc::new(stores.auth);
     api_state.install_sqlite_auth_store(Arc::clone(&auth_store));
     api_state.install_sqlite_sampling_store(Arc::new(stores.sampling));
-    let handle = HarvestSqlite::new(
-        driver.sender.clone(),
-        reader,
-        path.clone(),
-        catalog,
-        retention,
-        Arc::clone(&driver.hub),
-    );
-    let outbox = runtime_config.outbox;
-    keep_control(state, slot, driver, &handle, handles, outbox, tick).await?;
-    state.insert_extension(handle.clone());
-    api_state.install_sqlite_handle(handle.clone());
+    // The refresh of the stored TLS key exchange policy applies through
+    // `fence`, the fence of the admin routes of the app. A standby process
+    // runs it too, because its admin routes serve the same policy.
     let fence = api_state.tls_policy_fence();
-    start_control_loops(slot, parts.audit_export, &auth_store, fence, tick);
-    #[cfg(feature = "connectors")]
-    start_connectors(slot, api_state, &registry, auth_store);
-    let _ = handles.control.set(handle);
-    tracing::info!(path = %path.display(), "harvest is running on SQLite");
+    slot.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .tls_refresh = Some(tls_policy::start_refresh(Arc::clone(&auth_store), fence));
+    let boot = ControlBoot {
+        state: state.clone(),
+        slot: Arc::clone(slot),
+        handles: handles.clone(),
+        api_state: api_state.clone(),
+        path,
+        catalog: Arc::new(handle::Catalog::of(&registry)),
+        registry: Arc::clone(&registry),
+        tick,
+        outbox: runtime_config.outbox,
+        audit_export: parts.audit_export,
+        auth_store,
+        spread,
+    };
+    match runtime {
+        ControlOpen::Opened(runtime) => boot.drive(*runtime).await?,
+        ControlOpen::Sibling => boot.stand_by(),
+    }
 
     let spread = match files {
         Files::Single => return Ok(()),
@@ -1591,6 +1602,7 @@ fn tenant_fleet(
 }
 
 /// What the control file takes from the slot files of slot mode.
+#[derive(Clone)]
 struct ControlSpread {
     /// The probe over the slot files. A cross-type continue-as-new on the
     /// control file reads it.
@@ -1617,21 +1629,36 @@ struct ControlStores {
     sampling: autumn_harvest_agent::sampling::SqliteSamplingPolicyStore,
 }
 
-/// Open the control file on a blocking thread: the runtime with its code
-/// schedules, then the token and audit store and the sampling policy
-/// store. In slot mode the code schedules leave the control file instead.
+/// The answer of an open of the control file.
+enum ControlOpen {
+    /// This process drives the control file.
+    Opened(Box<autumn_harvest_sqlite::SqliteRuntime>),
+    /// A sibling process on this volume drives it (issue #2948).
+    Sibling,
+}
+
+/// Open the control file on a blocking thread, with its code schedules. In
+/// slot mode the code schedules leave the control file instead.
 ///
-/// Tokens and audit rows live in the Harvest file (issue #2469). So does
-/// the sampling policy of each agent kind. The stores open before the
-/// driver starts, so their schema steps never meet a driver write.
+/// A sibling process that drives the control file keeps it. The probe of
+/// its lock never waits. This process then loads the moved schedules read
+/// only, so its slot files take their state, and it stands by.
 async fn open_control(
     path: PathBuf,
     registry: Arc<Registry>,
-    audit: AuditStore,
     spread: ControlSpread,
-) -> autumn_web::AutumnResult<(autumn_harvest_sqlite::SqliteRuntime, ControlStores)> {
+) -> autumn_web::AutumnResult<ControlOpen> {
     tokio::task::spawn_blocking(move || {
-        let mut runtime = Driver::open(&path, &registry)?;
+        let sibling = || autumn_harvest_sqlite::held_by_another_process(&path).unwrap_or(false);
+        if sibling() {
+            return Ok(standby_spread(&spread, &path));
+        }
+        let mut runtime = match Driver::open(&path, &registry) {
+            Ok(runtime) => runtime,
+            // The sibling took the lock after the probe.
+            Err(_) if sibling() => return Ok(standby_spread(&spread, &path)),
+            Err(error) => return Err(error),
+        };
         // No router goes in: the control file mints its own ids.
         runtime.set_fleet_occupancy(spread.occupancy);
         match &spread.carried {
@@ -1640,6 +1667,36 @@ async fn open_control(
             }
             None => Driver::upsert_code_schedules(&mut runtime, &registry)?,
         }
+        Ok::<_, String>(ControlOpen::Opened(Box::new(runtime)))
+    })
+    .await
+    .map_err(|error| AutumnError::service_unavailable_msg(error.to_string()))?
+    .map_err(AutumnError::service_unavailable_msg)
+}
+
+/// Load the moved schedules of the control file at `path` read only, for
+/// the slot files of a standby process.
+fn standby_spread(spread: &ControlSpread, path: &Path) -> ControlOpen {
+    if let Some(carried) = &spread.carried
+        && let Err(error) = slot_schedules::load_carried(carried, path)
+    {
+        tracing::warn!(%error, "the slot files of the standby start without the moved schedules");
+    }
+    ControlOpen::Sibling
+}
+
+/// Open the token and audit store and the sampling policy store of the
+/// control file, on a blocking thread.
+///
+/// Tokens and audit rows live in the Harvest file (issue #2469). So does
+/// the sampling policy of each agent kind. A driving process opens them
+/// before the driver starts, so their schema steps never meet a driver
+/// write. A standby process opens them too, so it checks a token.
+async fn open_control_stores(
+    path: PathBuf,
+    audit: AuditStore,
+) -> autumn_web::AutumnResult<ControlStores> {
+    tokio::task::spawn_blocking(move || {
         // The export gates go first: the retention purges on open.
         let auth_store = autumn_harvest_sqlite::SqliteAuthStore::open(&path)
             .map(|store| {
@@ -1661,17 +1718,149 @@ async fn open_control(
                     path.display()
                 )
             })?;
-        Ok::<_, String>((
-            runtime,
-            ControlStores {
-                auth: auth_store,
-                sampling,
-            },
-        ))
+        Ok::<_, String>(ControlStores {
+            auth: auth_store,
+            sampling,
+        })
     })
     .await
     .map_err(|error| AutumnError::service_unavailable_msg(error.to_string()))?
     .map_err(AutumnError::service_unavailable_msg)
+}
+
+/// What the control Harvest of this process needs to run: at the boot, or
+/// at a takeover from a sibling process that died (issue #2948).
+#[derive(Clone)]
+struct ControlBoot {
+    state: AppState,
+    slot: Arc<Mutex<Slot>>,
+    handles: Handles,
+    api_state: HarvestApiState,
+    path: PathBuf,
+    registry: Arc<Registry>,
+    catalog: Arc<handle::Catalog>,
+    tick: Duration,
+    outbox: crate::config::HarvestOutboxConfig,
+    audit_export: Option<Arc<autumn_harvest::audit_export::AuditExportRuntimeConfig>>,
+    /// The token and audit store, which the boot installed.
+    auth_store: Arc<autumn_harvest_sqlite::SqliteAuthStore>,
+    spread: ControlSpread,
+}
+
+impl ControlBoot {
+    /// Start the driver of the control file, then its outbox, pumps,
+    /// audit exporter and connectors, and install its handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the reader or of the outbox. The driver stops
+    /// first, so the writer lock is free.
+    async fn drive(
+        &self,
+        runtime: autumn_harvest_sqlite::SqliteRuntime,
+    ) -> autumn_web::AutumnResult<()> {
+        let registry = &self.registry;
+        let retention = Arc::new(Retention::new(&registry.retention).with_archiver(registry));
+        let driver = Driver::start(
+            runtime,
+            self.tick,
+            Arc::clone(&retention),
+            registry.relay.clone(),
+        );
+        let reader = match open_reader(&self.path, registry) {
+            Ok(reader) => reader,
+            Err(error) => {
+                driver.shutdown().await;
+                return Err(AutumnError::service_unavailable_msg(error));
+            }
+        };
+        let handle = HarvestSqlite::new(
+            driver.sender.clone(),
+            reader,
+            self.path.clone(),
+            Arc::clone(&self.catalog),
+            retention,
+            Arc::clone(&driver.hub),
+        );
+        let outbox = self.outbox.clone();
+        keep_control(
+            &self.state,
+            &self.slot,
+            driver,
+            &handle,
+            &self.handles,
+            outbox,
+            self.tick,
+        )
+        .await?;
+        self.state.insert_extension(handle.clone());
+        self.api_state.install_sqlite_handle(handle.clone());
+        start_audit_export(
+            &self.slot,
+            self.audit_export.clone(),
+            &self.auth_store,
+            self.tick,
+        );
+        #[cfg(feature = "connectors")]
+        start_connectors(
+            &self.slot,
+            &self.api_state,
+            registry,
+            Arc::clone(&self.auth_store),
+        );
+        let _ = self.handles.control.set(handle);
+        tracing::info!(path = %self.path.display(), "harvest is running on SQLite");
+        Ok(())
+    }
+
+    /// Stand by while a sibling process drives the control file. Each tick
+    /// tries its lock with no wait. The first tick that finds it free takes
+    /// the control file over.
+    fn stand_by(&self) {
+        tracing::info!(
+            path = %self.path.display(),
+            "a sibling process drives the control Harvest file: this process stands by"
+        );
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(self.clone().stand_by_until(stop.clone()));
+        self.slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .standby = Some((stop, task));
+    }
+
+    /// The standby loop. It ends at the takeover, or when `stop` fires.
+    async fn stand_by_until(self, stop: CancellationToken) {
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = tokio::time::sleep(self.tick) => {}
+            }
+            let opened = open_control(
+                self.path.clone(),
+                Arc::clone(&self.registry),
+                self.spread.clone(),
+            )
+            .await;
+            let taken = match opened {
+                Ok(ControlOpen::Opened(runtime)) => self.drive(*runtime).await,
+                Ok(ControlOpen::Sibling) => continue,
+                Err(error) => Err(error),
+            };
+            match taken {
+                Ok(()) => {
+                    tracing::info!(
+                        path = %self.path.display(),
+                        "the sibling process is gone: this process drives the control Harvest file"
+                    );
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "the standby cannot take the control Harvest file over yet");
+                }
+            }
+        }
+    }
 }
 
 /// The retention options of the token and audit store of the control file.
@@ -1681,22 +1870,6 @@ struct AuditStore {
     retention_days: i64,
     /// The rows that the purge keeps for the audit export.
     guard: autumn_harvest_sqlite::audit_export::PurgeGuard,
-}
-
-/// Start the loops of the control file: the audit exporter and the refresh
-/// of the stored TLS key exchange policy. The refresh applies through
-/// `fence`, the fence of the admin routes of the app.
-fn start_control_loops(
-    slot: &Mutex<Slot>,
-    config: Option<Arc<autumn_harvest::audit_export::AuditExportRuntimeConfig>>,
-    store: &Arc<autumn_harvest_sqlite::SqliteAuthStore>,
-    fence: Arc<autumn_harvest::pq_tls::stored::RevisionFence>,
-    tick: Duration,
-) {
-    start_audit_export(slot, config, store, tick);
-    slot.lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .tls_refresh = Some(tls_policy::start_refresh(Arc::clone(store), fence));
 }
 
 /// Publish the audit export config, and start its exporter (issue #953).

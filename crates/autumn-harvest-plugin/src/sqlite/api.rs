@@ -103,10 +103,15 @@ impl ApiState {
         if let Ok(handle) = TENANT.try_with(Clone::clone) {
             return Ok(handle);
         }
-        self.handle.get().cloned().ok_or_else(|| {
-            AutumnError::service_unavailable_msg("the Harvest SQLite backend is not running yet")
-        })
+        self.handle.get().cloned().ok_or_else(no_control)
     }
+}
+
+/// The `503` of a route that needs the control Harvest. The control
+/// Harvest runs here only after the boot, and only while no sibling process
+/// drives the control file.
+fn no_control() -> AutumnError {
+    AutumnError::service_unavailable_msg("the Harvest SQLite backend is not running yet")
 }
 
 /// Run `body` with `handle` as the Harvest of the request.
@@ -341,14 +346,13 @@ async fn slot_scope(
     if route == SlotRoute::Control {
         return next.run(request).await;
     }
-    let control = match state.handle() {
-        Ok(control) => control,
-        Err(error) => return error.into_response(),
-    };
+    // A standby process has no control Harvest: a sibling process drives
+    // the control file. It still serves a run and a start of a slot file.
+    let control = state.handle();
     let (request, handle) = match route {
         SlotRoute::Control => return next.run(request).await,
         SlotRoute::Exec(exec) => {
-            let handle = super::slots::exec_file(fleet, &control, exec).await;
+            let handle = exec_route_file(fleet, control.as_ref().ok(), exec).await;
             (request, handle)
         }
         SlotRoute::Start(workflow_name) => {
@@ -361,15 +365,15 @@ async fn slot_scope(
                 Ok(probed) => probed,
                 Err(response) => return *response,
             };
-            let handle = super::slots::start_file(
+            let input = probe.input.unwrap_or(Value::Null);
+            let handle = start_route_file(
                 fleet,
-                &control,
+                control.as_ref().ok(),
                 &workflow_name,
                 probe.workflow_id.as_deref(),
-                Some(&probe.input.unwrap_or(Value::Null)),
+                &input,
             )
-            .await
-            .map_err(map_error);
+            .await;
             (request, handle)
         }
         SlotRoute::WithStart(workflow_name) => {
@@ -381,11 +385,19 @@ async fn slot_scope(
             let Some(workflow_id) = probe.workflow_id else {
                 return next.run(request).await;
             };
+            let control = match control {
+                Ok(control) => control,
+                Err(error) => return error.into_response(),
+            };
             let handle =
                 super::slots::with_start_file(fleet, &control, &workflow_name, &workflow_id).await;
             (request, handle)
         }
         SlotRoute::DagStart(dag_name) => {
+            let control = match control {
+                Ok(control) => control,
+                Err(error) => return error.into_response(),
+            };
             let handle = super::slots::dag_file(fleet, &control, &dag_name)
                 .await
                 .map_err(map_error);
@@ -394,20 +406,61 @@ async fn slot_scope(
         SlotRoute::ById {
             workflow_name,
             workflow_id,
-        } => match super::slots::locate(fleet, &control, &workflow_name, &workflow_id).await {
-            Ok(ByIdTarget::Found(handle)) => (request, Ok(handle)),
-            Ok(ByIdTarget::Absent) => return next.run(request).await,
+        } => match control {
             Err(error) => return error.into_response(),
+            Ok(control) => {
+                match super::slots::locate(fleet, &control, &workflow_name, &workflow_id).await {
+                    Ok(ByIdTarget::Found(handle)) => (request, Ok(handle)),
+                    Ok(ByIdTarget::Absent) => return next.run(request).await,
+                    Err(error) => return error.into_response(),
+                }
+            }
         },
-        SlotRoute::Schedule(id) => match super::slots::locate_schedule(fleet, &control, id).await {
-            Ok(handle) => (request, Ok(handle)),
+        SlotRoute::Schedule(id) => match control {
             Err(error) => return error.into_response(),
+            Ok(control) => match super::slots::locate_schedule(fleet, &control, id).await {
+                Ok(handle) => (request, Ok(handle)),
+                Err(error) => return error.into_response(),
+            },
         },
     };
     match handle {
         Ok(handle) => TENANT.scope(handle, next.run(request)).await,
         Err(error) => error.into_response(),
     }
+}
+
+/// The file of the run `exec` in slot mode. A standby process has no
+/// `control`, and still serves a run of a slot file.
+async fn exec_route_file(
+    fleet: &HarvestFleet,
+    control: Option<&HarvestSqlite>,
+    exec: ExecutionId,
+) -> Result<HarvestSqlite, AutumnError> {
+    match control {
+        Some(control) => super::slots::exec_file(fleet, control, exec).await,
+        None => super::slots::exec_slot_file(fleet, exec)
+            .await
+            .unwrap_or_else(|| Err(no_control())),
+    }
+}
+
+/// The file of a start in slot mode. A standby process has no `control`,
+/// and still serves a start on a slot file.
+async fn start_route_file(
+    fleet: &HarvestFleet,
+    control: Option<&HarvestSqlite>,
+    workflow_name: &str,
+    workflow_id: Option<&str>,
+    input: &Value,
+) -> Result<HarvestSqlite, AutumnError> {
+    let opened = match control {
+        Some(control) => Some(
+            super::slots::start_file(fleet, control, workflow_name, workflow_id, Some(input)).await,
+        ),
+        None => super::slots::start_slot_file(fleet, workflow_name, workflow_id, Some(input)).await,
+    };
+    opened.map_or_else(|| Err(no_control()), |opened| opened.map_err(map_error))
 }
 
 /// The core routes, on the control Harvest or on one tenant.

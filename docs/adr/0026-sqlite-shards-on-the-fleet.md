@@ -177,6 +177,7 @@ this record true.
   handler.
 - Slot mode, its routes and the layout row:
   `crates/autumn-harvest-plugin/tests/sqlite_plugin_slots.rs`.
+- The process election, the control standby and the crash takeover on one
+  volume: `crates/autumn-harvest-plugin/tests/sqlite_plugin_processes.rs`.
 - The later decisions add their test files as they land: the relay, the
-  inbox, the process election, the remote decisions and the multi-host
-  takeover.
+  inbox, the remote decisions and the multi-host takeover.

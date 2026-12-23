@@ -167,6 +167,24 @@ pub fn sync_control_schedules(
     Ok(())
 }
 
+/// Load every handoff row of the control file at `control` into
+/// `carried`, read only.
+///
+/// A standby process uses it: a sibling process drives the control file and
+/// moved the code schedules off it. The slot files of the standby then take
+/// the same state.
+///
+/// # Errors
+///
+/// Returns a message when the read fails.
+pub fn load_carried(carried: &CarriedSchedules, control: &std::path::Path) -> Result<(), String> {
+    let handoffs = autumn_harvest_sqlite::SqliteReader::open(control)
+        .and_then(|reader| reader.schedule_handoffs())
+        .map_err(|error| format!("cannot read the moved schedules of the control file: {error}"))?;
+    carried.load(handoffs);
+    Ok(())
+}
+
 /// Register the code schedules of the slot file of `slot`, before its
 /// driver runs.
 ///

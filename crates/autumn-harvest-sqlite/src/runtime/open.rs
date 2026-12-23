@@ -417,6 +417,7 @@ impl SqliteRuntime {
             payload_codecs: autumn_harvest::payload_codec::PayloadCodecs::default(),
             codec_column_cursor: crate::codec_rotation::ColumnCursor::default(),
             codec_rotation_batch_size: autumn_harvest::codec_rotation::CODEC_ROTATION_DEFAULT_BATCH,
+            relay_cursor: std::cell::Cell::new(None),
             shard_identity,
             shard_router: None,
             fleet_occupancy: None,

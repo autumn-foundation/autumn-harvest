@@ -39,6 +39,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::fleet::HarvestFleet;
+use super::handle::HarvestSqliteError;
 
 /// DDL of the wake table on the control database.
 ///
@@ -488,6 +489,8 @@ pub struct WakeReport {
     last_pass: i64,
     /// Work ran since the last idle point.
     dirty: bool,
+    /// The driver recorded its final value.
+    exited: bool,
 }
 
 impl WakeReport {
@@ -503,6 +506,7 @@ impl WakeReport {
             last: None,
             last_pass: i64::MIN,
             dirty: true,
+            exited: false,
         }
     }
 
@@ -555,7 +559,8 @@ impl WakeReport {
     /// A driver that stops with work in flight records now, so the next
     /// sweep opens the tenant and finishes it. A value that came due after
     /// the last idle pass is not stuck: the next sweep fires it.
-    pub fn exit(&self, runtime: &SqliteRuntime) {
+    pub fn exit(&mut self, runtime: &SqliteRuntime) {
+        self.exited = true;
         let now = now_ms();
         if self.dirty {
             self.book
@@ -583,6 +588,20 @@ impl WakeReport {
             earliest(earliest(value, ledger), delivery),
             self.generation,
         );
+    }
+}
+
+impl Drop for WakeReport {
+    /// A driver that stops with no final value records now.
+    ///
+    /// The fleet aborts a driver that does not stop in time, such as one
+    /// inside an activity. Its work is then still in flight, so the next
+    /// sweep, here or in a sibling process, opens the file and finishes it.
+    fn drop(&mut self) {
+        if !self.exited {
+            self.book
+                .record_in(&self.tenant, Some(now_ms()), self.generation);
+        }
     }
 }
 
@@ -699,8 +718,10 @@ impl WakeSweep {
             }
         };
         // Skip a key that another host owns or that a driver runs now. A held
-        // range can lapse, and the row then stays for the next owner.
-        if !fleet.owns(&key) || self.fleet.has_driver(&key) {
+        // range can lapse, and the row then stays for the next owner. A key
+        // that a sibling process drives keeps its row. The sweep of the next
+        // tick tries it again, so a sibling that dies hands it over then.
+        if !fleet.owns(&key) || self.fleet.has_driver(&key) || self.fleet.sibling_driven(&key) {
             return false;
         }
         let Some(guard) = InFlight::claim(&self.in_flight, &key) else {
@@ -759,6 +780,9 @@ async fn wake(fleet: &HarvestFleet, book: &WakeBook, key: &FleetDbKey) {
         // No room now, a delete that removes the row, or another host that
         // serves the key now. The row stays as it is.
         Ok(None) | Err(FleetError::Deleting { .. } | FleetError::NotOwner { .. }) => return,
+        // A sibling process drives the file. The row stays due, so the next
+        // tick tries again, not the retry delay.
+        Err(_) if fleet.sibling_driven(key) => return,
         Err(error) => {
             tracing::warn!(tenant = %key, %error, "cannot wake the tenant: it waits a minute");
             book.defer(key, generation);
@@ -775,7 +799,7 @@ async fn wake(fleet: &HarvestFleet, book: &WakeBook, key: &FleetDbKey) {
                 handle.settle().await?;
                 super::ledger::drain(&handle).await;
                 super::completion_callbacks::drain(&handle).await;
-                Ok::<(), crate::sqlite::HarvestSqliteError>(())
+                Ok::<(), HarvestSqliteError>(())
             };
             match tokio::time::timeout(WAKE_BUDGET, settle).await {
                 Ok(Ok(())) => {}
@@ -788,6 +812,7 @@ async fn wake(fleet: &HarvestFleet, book: &WakeBook, key: &FleetDbKey) {
             }
             drop(handle);
         }
+        Err(HarvestSqliteError::DrivenElsewhere { .. }) => {}
         Err(error) => {
             tracing::warn!(tenant = %key, %error, "cannot start the woken tenant: it waits a minute");
             book.defer(key, generation);
@@ -1089,6 +1114,36 @@ mod tests {
         let _report = WakeReport::new(Arc::clone(&book), acme.clone());
         let at = book.pending_at(&acme).flatten().expect("a value");
         assert!(at >= before && at <= now_ms());
+    }
+
+    /// A driver that the fleet aborts records now, so the next sweep finishes
+    /// its work. A driver that exits keeps its final value.
+    #[tokio::test]
+    async fn a_report_dropped_without_an_exit_records_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let book = book(dir.path()).await;
+        let acme = tenant("acme");
+        let t0 = now_ms() + 3_600_000;
+        let runtime = two_timers(dir.path(), t0).await;
+
+        let mut report = WakeReport::new(Arc::clone(&book), acme.clone());
+        report.idle(&runtime, t0);
+        let idle = book.pending_at(&acme).flatten().expect("a value");
+        assert!(idle > now_ms(), "the idle point records the timer");
+        let before = now_ms();
+        drop(report);
+        let at = book.pending_at(&acme).flatten().expect("a value");
+        assert!(
+            at >= before && at <= now_ms(),
+            "an aborted driver records now"
+        );
+
+        let mut report = WakeReport::new(Arc::clone(&book), acme.clone());
+        report.idle(&runtime, t0);
+        report.exit(&runtime);
+        let exited = book.pending_at(&acme).flatten().expect("a value");
+        drop(report);
+        assert_eq!(book.pending_at(&acme).flatten(), Some(exited));
     }
 
     /// A delete wins over each driver that began before it. A sweep can wake

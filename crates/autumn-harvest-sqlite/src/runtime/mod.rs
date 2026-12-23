@@ -259,6 +259,10 @@ pub struct SqliteRuntime {
     /// The rows of one batch of the re-encryption sweep. `0` or less turns
     /// the sweep off.
     codec_rotation_batch_size: i64,
+    /// The last row of the last page of the external outbox that
+    /// [`next_external_requests`](Self::next_external_requests) read. It
+    /// lives in memory. A new open starts at the oldest row.
+    relay_cursor: std::cell::Cell<Option<crate::outbox::PendingRow>>,
     /// The slot identity of the file. The open reads it, and
     /// [`claim_shard`](Self::claim_shard) sets it. `None` mints `UNENCODED`
     /// ids. See [`shard_identity`](crate::shard_identity).

@@ -676,22 +676,36 @@ pub async fn start_file(
     workflow_id: Option<&str>,
     input: Option<&Value>,
 ) -> Result<HarvestSqlite, HarvestSqliteError> {
-    let Some((router, slots)) = fleet.slot_placement() else {
-        return Ok(control.clone());
-    };
-    let Some(info) = fleet.workflow_info(workflow_name) else {
-        return Ok(control.clone());
-    };
+    start_slot_file(fleet, workflow_name, workflow_id, input)
+        .await
+        .unwrap_or_else(|| Ok(control.clone()))
+}
+
+/// The slot file of a start, as [`start_file`] picks it, or `None` when
+/// the control file serves the start. A standby process, whose sibling
+/// drives the control file, still serves a start of a slot file.
+///
+/// # Errors
+///
+/// Returns the refusal of the open. See [`open_slot`].
+pub async fn start_slot_file(
+    fleet: &HarvestFleet,
+    workflow_name: &str,
+    workflow_id: Option<&str>,
+    input: Option<&Value>,
+) -> Option<Result<HarvestSqlite, HarvestSqliteError>> {
+    let (router, slots) = fleet.slot_placement()?;
+    let info = fleet.workflow_info(workflow_name)?;
     // The start handler answers an empty id with `400`.
     if workflow_id == Some("") {
-        return Ok(control.clone());
+        return None;
     }
     let key = input.and_then(|input| deferred_key(info, input));
     let shard = key.map_or_else(
         || start_slot(router, workflow_name, workflow_id),
         |key| router.pick_for_new_workflow(workflow_name, &key),
     );
-    open_slot(fleet, slots, shard).await
+    Some(open_slot(fleet, slots, shard).await)
 }
 
 /// The file of a signal-with-start or an update-with-start of the key.
@@ -782,11 +796,25 @@ pub async fn exec_file(
     control: &HarvestSqlite,
     exec: ExecutionId,
 ) -> Result<HarvestSqlite, AutumnError> {
-    let Some((_, slots)) = fleet.slot_placement() else {
-        return Ok(control.clone());
-    };
-    match exec_target(slots, exec) {
-        ExecTarget::Control => Ok(control.clone()),
+    exec_slot_file(fleet, exec)
+        .await
+        .unwrap_or_else(|| Ok(control.clone()))
+}
+
+/// The slot file of the run `exec`, as [`exec_file`] finds it, or `None`
+/// when the control file holds the run. A standby process serves the runs
+/// of a slot file.
+///
+/// # Errors
+///
+/// As [`exec_file`].
+pub async fn exec_slot_file(
+    fleet: &HarvestFleet,
+    exec: ExecutionId,
+) -> Option<Result<HarvestSqlite, AutumnError>> {
+    let (_, slots) = fleet.slot_placement()?;
+    Some(match exec_target(slots, exec) {
+        ExecTarget::Control => return None,
         ExecTarget::Slot(key) => match fleet.open_existing(&key).await {
             Ok(handle) => Ok(handle),
             Err(HarvestSqliteError::Fleet(FleetError::NotFound { .. })) => Err(
@@ -798,7 +826,7 @@ pub async fn exec_file(
             "workflow execution {exec} names shard {shard}, which holds no Harvest file of \
              this deployment"
         ))),
-    }
+    })
 }
 
 /// The slot fleet of a boot. The surfaces that start a run outside the
