@@ -244,8 +244,8 @@ impl SqliteRuntime {
 
     /// Settle the posted `verdict` as a local cycle would.
     ///
-    /// The settle runs only when the decision of the verdict still waits,
-    /// and the run still shows the tail seq, the planned events and the
+    /// The settle runs only when the decision of the verdict still waits.
+    /// The run must also show the tail seq, the planned events and the
     /// cancel request that the decision read. Otherwise the verdict changes
     /// nothing, and the next drive publishes a fresh decision. Returns
     /// whether the verdict settled.
@@ -363,8 +363,8 @@ impl SqliteRuntime {
     }
 
     /// Fail the run of the decision of `key` as a poison pill, with its
-    /// dead letter, as the Postgres reclaimer fails the run of a
-    /// quarantined workflow task. Returns `false` when it no longer waits.
+    /// dead letter. The Postgres reclaimer fails the run of a quarantined
+    /// workflow task the same way. Returns `false` when it no longer waits.
     ///
     /// # Errors
     ///

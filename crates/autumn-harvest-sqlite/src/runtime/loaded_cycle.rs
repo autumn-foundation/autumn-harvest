@@ -158,7 +158,7 @@ impl SqliteRuntime {
             return Ok(state);
         }
         // A run of a queue that this process does not serve goes to the
-        // decision market, as a Postgres worker leaves the workflow task of
+        // decision market. A Postgres worker also leaves the workflow task of
         // another queue to the workers that poll it.
         if self.decides_elsewhere(row.config.queue()) {
             return self.publish_remote_cycle(exec, now, row);

@@ -1014,7 +1014,18 @@ tasks of those queues and each session task. Each other activity task goes
 through the new task market `harvest_fleet_tasks` on the control database
 to a process that serves its queue. The driver applies each result, fenced
 by attempt and reclaim count. A claim of a dead claimant returns with a
-crash strike, and the last strike waits for a second sweep. The
-`[harvest.worker] queues` key stays refused. Tests: the `remote_tasks`
+crash strike, and the last strike waits for a second sweep. Tests: the `remote_tasks`
 module of the SQLite integration suite, the `market` tests of the plugin,
 and the task market tests of `sqlite_plugin_processes`.
+
+**A SQLite slot fleet routes decisions by queue, and the boot honours
+`[harvest.worker] queues`.** A driver decides only the runs of its served
+queues. A decision of another run goes to the task market with its history
+and its tail seq. A serving process runs the cycle with the core executor
+and posts the command batch. The driver applies the batch only on an
+unchanged tail, and else publishes a fresh decision. The boot resolves the
+queue list and the role pin as on Postgres. An undeclared queue stops the
+boot with its name. `GET /admin/config` reports `queues`, `declared_queues`
+and `queue_source`. The boot warns when no live worker serves a declared
+queue. Tests: the `remote_decisions` module of the SQLite integration suite
+and the queue tests of `sqlite_plugin_processes`.

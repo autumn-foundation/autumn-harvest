@@ -405,8 +405,8 @@ impl SqliteRuntime {
     }
 
     /// Fail `exec` as a poison pill with `error`, and write its dead letter
-    /// in the same transaction, as the Postgres reclaimer fails the run of
-    /// a quarantined workflow task.
+    /// in the same transaction. The Postgres reclaimer fails the run of a
+    /// quarantined workflow task the same way.
     pub(super) fn fail_as_poison_pill(
         &mut self,
         exec: ExecutionId,
