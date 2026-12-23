@@ -808,3 +808,21 @@ host is `unavailable`. `?candidate_shard=` names a missing shard, as on
 Postgres. Tests: `single_shard_ready_state_uses_shard_zero_response_shape`,
 `three_slot_rollout_gate_tracks_missing_added_and_stale_worker_coverage`
 and `an_undriven_slot_reports_stranded_pending`.
+
+**A late applied record keeps no update output of an erased SQLite run.**
+The drain applies a front update, then records its answer in the applied
+set of the file in a second driver command. An erasure of the run could
+commit between the two, find no record, and leave the raw output in the
+late record. The record now reads the run row in its own transaction. When
+an erasure tombstoned the run, the record takes the tombstone in each
+payload field. Test:
+`a_front_record_after_an_erasure_holds_no_update_output_of_the_run`. The
+applied set exists only in SQLite slot mode, so this has no Postgres twin.
+
+**A single-file SQLite erasure tombstones the inbox copies of the run.** A
+single-file deployment with a control database opens the inbox, and a
+front sends its ops of the control file through it. The erase route found
+the inbox only through the fleet of files, so it skipped these rows. The
+route now reads the inbox from its own state in each deployment shape.
+Test: `a_single_file_erasure_tombstones_the_inbox_copies_of_the_run`.
+Postgres has no inbox, so this has no Postgres twin.

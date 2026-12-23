@@ -85,10 +85,19 @@ pub(super) async fn reach(
 /// Tombstone the payload copies that the inbox of the control database
 /// holds for each run that `outcome` erased.
 ///
+/// A single-file app with a control database has an inbox too, and a front
+/// posts its ops of the control file there. So the route reads the inbox
+/// from its state first, and from the fleet second.
+///
 /// A failure joins the failures of the root, so the caller sees that a copy
-/// of the output stays. An app with no inbox has nothing to erase.
+/// of the output stays. An app with no control database has no inbox, and
+/// so nothing to erase.
 pub(super) async fn erase_inbox_outcomes(state: &ApiState, outcome: &mut EraseOutcome) {
-    let Some(inbox) = state.fleet.get().and_then(HarvestFleet::inbox) else {
+    let Some(inbox) = state
+        .inbox
+        .get()
+        .or_else(|| state.fleet.get().and_then(HarvestFleet::inbox))
+    else {
         return;
     };
     let mut runs = Vec::new();
@@ -210,7 +219,10 @@ mod tests {
     async fn a_single_file_erasure_tombstones_the_inbox_copies_of_the_run() {
         let dir = tempfile::tempdir().unwrap();
         let pool = autumn_web::db::create_pool(&autumn_web::config::DatabaseConfig {
-            url: Some(format!("sqlite://{}", dir.path().join("control.db").display())),
+            url: Some(format!(
+                "sqlite://{}",
+                dir.path().join("control.db").display()
+            )),
             ..autumn_web::config::DatabaseConfig::default()
         })
         .expect("pool")

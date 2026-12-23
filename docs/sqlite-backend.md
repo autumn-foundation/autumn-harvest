@@ -2523,6 +2523,17 @@ Both are immediate transactions on the control database, so SQLite runs
 them in turn. In either order, the row keeps no payload of the run. The
 prune removes a record after `rpo_secs + lease_secs`.
 
+The applied set of the file has the same race. The drain applies a front
+update, then records its answer in a second command on the driver. An
+erasure can commit between the two. So the record reads the run row in its
+own transaction. When an erasure tombstoned the input of the run, the
+record takes the tombstone in each payload field. The driver runs one
+command at a time, so in either order the applied set keeps no output.
+
+A single-file deployment has a control database and its inbox too. A front
+sends its ops of the control file through that inbox. The erase route
+tombstones those rows in the same way, with or without a fleet of files.
+
 A row that an older build wrote names no run, and a start that a debounce,
 a batch or a throttle holds names none either. Such a row keeps its
 payload until the prune removes it, after `rpo_secs + lease_secs`.
