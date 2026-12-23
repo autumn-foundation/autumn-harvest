@@ -1188,6 +1188,14 @@ impl Handles {
         api_state.install_sqlite_slots(handles.slots.clone());
         handles
     }
+
+    /// Keep `inbox`, the inbox of the control database, for the erase
+    /// route. An app with no control database has none.
+    fn keep_inbox(&self, inbox: Option<&Arc<inbox::Inbox>>) {
+        if let Some(inbox) = inbox {
+            let _ = self.inbox.set(Arc::clone(inbox));
+        }
+    }
 }
 
 /// Log the Autumn role pin. The SQLite driver runs each queue anyway.
@@ -1332,9 +1340,7 @@ async fn start(
     let spread = ControlSpread::of(&files);
     let workers = WorkersBoot::of(&parts.worker_config, &registry, &path, front);
     let inbox = control_inbox(state).await?;
-    if let Some(inbox) = &inbox {
-        let _ = handles.inbox.set(Arc::clone(inbox));
-    }
+    handles.keep_inbox(inbox.as_ref());
     // A front opens no control runtime: it drives no file.
     let runtime = if front {
         None
