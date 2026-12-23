@@ -1214,3 +1214,10 @@ boot with its name. `GET /admin/config` reports `queues`, `declared_queues`
 and `queue_source`. The boot warns when no live worker serves a declared
 queue. Tests: the `remote_decisions` module of the SQLite integration suite
 and the queue tests of `sqlite_plugin_processes`.
+
+**A SQLite DAG trigger records the `manual_trigger` origin.** On
+Postgres, a DAG trigger stamps its run with the DAG schedule and the
+`manual_trigger` origin. On SQLite the run named the schedule but had no
+origin. So the origin filter of the schedule run history missed the run.
+`trigger_dag` now records the origin and no slot, as on Postgres. Test:
+`a_trigger_records_the_manual_trigger_origin`.
