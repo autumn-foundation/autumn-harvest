@@ -23,11 +23,11 @@
 //! row, so a read needs no dedup. A row with an empty `shard_assignments`
 //! covers the control shard, as a Postgres row covers its source shard.
 //!
-//! A row is stale only when its heartbeat is older than the stale window
-//! and its `beat` stayed the same for one stale window on the clock of the
-//! reader. A wall clock step then never flags a live worker. The first read
-//! of a row starts its window, so a dead worker shows as stale one window
-//! after the first read of a new process.
+//! A row is stale only on two signs. Its heartbeat is older than the stale
+//! window. Its `beat` stayed the same for one stale window on the clock of
+//! the reader. A wall clock step then never flags a live worker. The first
+//! read of a row starts its window. So a new process shows a dead worker as
+//! stale one window after its first read.
 //!
 //! In slot mode with slot owners, a slot range of another owner whose lease
 //! lapsed has no live worker. The reads then answer `partial` and name each
