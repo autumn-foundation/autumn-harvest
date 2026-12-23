@@ -436,7 +436,7 @@ async fn summary_gc_honours_the_configured_batch_size() {
             now - SignedDuration::from_hours(48 + n),
         );
     }
-    let deletes = runs_of(&mut rt, "DELETE FROM harvest_execution_summaries");
+    let batches = runs_of(&mut rt, "DELETE FROM harvest_execution_summaries");
 
     let policy = SummaryPolicy::for_duration(Duration::from_secs(3_600));
     let deleted = rt
@@ -447,7 +447,7 @@ async fn summary_gc_honours_the_configured_batch_size() {
     assert_eq!(deleted.get("gc_wf"), Some(&5));
     assert_eq!(count(&path, "harvest_execution_summaries"), 0);
     assert_eq!(
-        *deletes.lock().unwrap(),
+        *batches.lock().unwrap(),
         3,
         "five rows in batches of two take three deletes"
     );

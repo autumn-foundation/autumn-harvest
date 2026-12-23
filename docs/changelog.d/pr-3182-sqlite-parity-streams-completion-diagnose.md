@@ -534,3 +534,15 @@ signal sent before its deadline could lose to the timeout. `send_signal`,
 settable clock, so its signal-before-deadline tests are the twins. Tests:
 the four `*_before_the_deadline_wins_under_a_runtime_clock` tests in the
 SQLite `signal_timeout` suite.
+
+**SQLite retention takes the configured batch size.** The SQLite purge,
+summary GC and completion trigger fire GC used a fixed batch of 256 rows.
+Postgres takes `RetentionConfig::batch_size`. `PurgePolicy::batch_size`
+and `SqliteRuntime::purge_expired_summaries_in_batches` now take a size,
+and the SQLite plugin sets both from `batch_size`. A size of zero counts as
+one, as on Postgres. The rows that each backend deletes do not change.
+Tests: `a_purge_honours_the_configured_batch_size`,
+`summary_gc_honours_the_configured_batch_size`,
+`fire_gc_honours_the_configured_batch_size`,
+`the_purge_policy_takes_the_postgres_batch_size` and
+`the_summary_gc_takes_the_configured_batch_size`.

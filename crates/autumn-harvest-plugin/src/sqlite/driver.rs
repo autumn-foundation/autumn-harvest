@@ -468,7 +468,9 @@ impl Retention {
         let Some(policy) = self.config.summary.filter(|_| self.collects_summaries()) else {
             return;
         };
-        if let Err(error) = runtime.purge_expired_summaries(&policy, false) {
+        if let Err(error) =
+            runtime.purge_expired_summaries_in_batches(&policy, false, self.config.batch_size)
+        {
             tracing::warn!(
                 %error,
                 "harvest-sqlite execution-summary or completion-trigger fire GC failed"
@@ -776,7 +778,9 @@ pub fn purge_policy(config: &RetentionConfig) -> Option<PurgePolicy> {
     {
         return None;
     }
-    let mut policy = PurgePolicy::new().dry_run(config.dry_run);
+    let mut policy = PurgePolicy::new()
+        .dry_run(config.dry_run)
+        .batch_size(config.batch_size);
     if let Some(summary) = config.summary {
         policy = policy.summary(summary);
     }
