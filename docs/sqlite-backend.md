@@ -3312,14 +3312,18 @@ write ──► post (front id, file key, op) to harvest_fleet_inbox: PENDING
   replay the run with the workflow code of a runtime, so the front sends
   each one to the driver. A query only reads. The driver records no
   applied row for it, and the front deletes its row once it reads the
-  answer.
+  answer. The driver replays a query on a task of its own, as it does
+  for a query of its own process. So a slow replay never holds a later
+  write of the file.
 - **A newer op gets a refusal.** A driver refuses at once a front op that
   its build does not know, with `503`. A driver of a build before the
   query op skips the row, so the front answers `503` at its deadline.
-- **A write waits ten seconds at most.** A front with no answer by then
-  withdraws its row and answers `503` with `Retry-After`. A withdrawn row
-  never applies. A row that the driver took before the withdraw still
-  applies.
+- **A write waits ten seconds for a driver.** A front with no answer by
+  then withdraws its row and answers `503` with `Retry-After`. A withdrawn
+  row never applies. The driver claims each row before it applies it, and
+  a withdraw leaves a claimed row. The front then waits ten more seconds
+  for the answer. With no answer by then, it answers `503` that says
+  that the write can still apply.
 - **A lost DONE applies nothing again.** The driver records each answer in
   `harvest_inbox_applied` of the file before the DONE write. The next drain
   answers the stored outcome.

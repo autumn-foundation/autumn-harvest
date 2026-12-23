@@ -24,8 +24,9 @@
 //! - The op and its record are two commits on the driver. A crash between
 //!   them can apply the op again at the next drain.
 //! - A front that waits past [`DEADLINE`] withdraws its row and answers
-//!   `503`. A withdrawn row never applies. A row that the driver took
-//!   before the withdraw still applies.
+//!   `503`. A withdrawn row never applies. The driver claims a row before
+//!   it applies it, and a withdraw leaves a claimed row. The front then
+//!   waits one more [`DEADLINE`] for the answer of the driver.
 //! - A fresh reader for each call reads the file at that path now. So a
 //!   read after a restore sees the restored file, never the old inode.
 
@@ -901,8 +902,10 @@ impl Front {
     ///
     /// # Errors
     ///
-    /// Returns [`HarvestSqliteError::FrontTimeout`] when no driver answers
-    /// in time, or [`HarvestSqliteError::Remote`] when the inbox fails.
+    /// Returns [`HarvestSqliteError::FrontTimeout`] when no driver takes
+    /// the write in time. Returns [`HarvestSqliteError::FrontUnanswered`]
+    /// when a driver took it but gave no answer in time. Returns
+    /// [`HarvestSqliteError::Remote`] when the inbox fails.
     async fn call(&self, op: FrontOp) -> Result<FrontAnswer, HarvestSqliteError> {
         let id = format!("front:{}", uuid::Uuid::new_v4());
         let answer = self.exchange(&id, &op).await;
@@ -926,24 +929,37 @@ impl Front {
             .post_front(id, &self.key, self.routing_slot, op)
             .await
             .map_err(inbox_error)?;
+        if let Some(answer) = self.wait_answer(id, &mut wake).await? {
+            return Ok(answer);
+        }
+        if self.inbox.withdraw(id).await.map_err(inbox_error)? {
+            return Err(HarvestSqliteError::FrontTimeout {
+                key: self.key.clone(),
+            });
+        }
+        // The driver marked the row DONE, or claimed it, before the
+        // withdraw. A claimed row applies, so its answer follows.
+        self.wait_answer(id, &mut wake)
+            .await?
+            .ok_or_else(|| HarvestSqliteError::FrontUnanswered {
+                key: self.key.clone(),
+            })
+    }
+
+    /// Wait up to [`DEADLINE`] for the answer of the row `id`. Returns
+    /// `None` when the row holds no answer at the deadline.
+    async fn wait_answer(
+        &self,
+        id: &str,
+        wake: &mut super::control_watch::ControlWake,
+    ) -> Result<Option<FrontAnswer>, HarvestSqliteError> {
         let deadline = Instant::now() + DEADLINE;
         loop {
             if let Some(answer) = self.answer(id).await? {
-                return Ok(answer);
+                return Ok(Some(answer));
             }
             if Instant::now() >= deadline {
-                if self.inbox.withdraw(id).await.map_err(inbox_error)? {
-                    return Err(HarvestSqliteError::FrontTimeout {
-                        key: self.key.clone(),
-                    });
-                }
-                // The driver marked the row DONE before the withdraw.
-                return self
-                    .answer(id)
-                    .await?
-                    .ok_or_else(|| HarvestSqliteError::FrontTimeout {
-                        key: self.key.clone(),
-                    });
+                return Ok(None);
             }
             tokio::select! {
                 () = tokio::time::sleep(POLL) => {}

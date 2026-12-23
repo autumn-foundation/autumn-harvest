@@ -568,9 +568,11 @@ directory `app.harvest-slots`.
   driver of this build or later refuses an op that it does not know at
   once.
 - **A front answers for what lives in the memory of the driver.**
-  `GET /admin/retention` answers no shard and `placed_elsewhere: true`, as
-  a Postgres process with no janitor does. `GET /admin/circuits` answers
-  `503` and names the worker that drives the file.
+  `GET /admin/retention` answers no shard. With retention on, it adds
+  `placed_elsewhere: true`, as a Postgres process with no janitor does.
+  `POST /admin/retention/run-now` answers `503` with a failed audit row,
+  because a front runs no pass. `GET /admin/circuits` answers `503` and
+  names the worker that drives the file.
 
 ### Signal, cancel and await between slot files
 
