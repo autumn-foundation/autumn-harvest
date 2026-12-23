@@ -45,7 +45,8 @@ use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest::types::ShardId;
 use autumn_harvest_plugin::HarvestPlugin;
 use autumn_harvest_plugin::sqlite::{
-    ExecutionFilter, HarvestFleet, HarvestSqlite, tenant_harvest_file,
+    ControlWatch, ExecutionFilter, FLEET_INBOX_SCHEMA_SQL, HarvestFleet, HarvestSqlite,
+    tenant_harvest_file,
 };
 use autumn_harvest_sqlite::SqliteReader;
 use autumn_web::config::{AutumnConfig, DatabaseConfig};
@@ -379,6 +380,11 @@ impl Sibling {
     /// Start the child in `mode` on `dir`, with a run on each of `slots`,
     /// and wait until it is ready.
     fn spawn(dir: &Path, mode: &str, slots: &[ShardId]) -> Self {
+        Self::spawn_with(dir, mode, slots, &[])
+    }
+
+    /// As [`spawn`](Self::spawn), with the extra environment `envs`.
+    fn spawn_with(dir: &Path, mode: &str, slots: &[ShardId], envs: &[(&str, &str)]) -> Self {
         let raw: Vec<String> = slots.iter().map(|slot| slot.as_i32().to_string()).collect();
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
@@ -394,6 +400,7 @@ impl Sibling {
                 "AUTUMN_HARVEST__WORKER_ENABLED",
                 if mode == "front" { "false" } else { "true" },
             )
+            .envs(envs.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -972,4 +979,152 @@ async fn a_front_start_with_an_idempotency_key_returns_the_existing_run() {
     let file = slot_file(&client, slot);
     assert_eq!(workflow_ids_in(&file, "park_flow"), vec![workflow_id]);
     fleet_of(&client).database_fleet().close_all().await;
+}
+
+// ── The wake-up across processes ─────────────────────────────────────────────
+
+/// The tick of a slow driver: the ceiling of `harvest.sqlite.tick_ms`. A
+/// write that waits for a tick of that driver misses each bound below.
+const SLOW_TICK: (&str, &str) = ("AUTUMN_HARVEST_SQLITE__TICK_MS", "60000");
+
+/// How long a wake may take after its commit.
+const WAKE_WITHIN: Duration = Duration::from_secs(5);
+
+/// The Harvest file in `dir` that holds `exec`.
+fn file_holding(dir: &Path, exec: &str) -> Option<PathBuf> {
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = file_holding(&path, exec) {
+                return Some(found);
+            }
+        } else if path.to_string_lossy().ends_with(".harvest.db") && state_in(&path, exec).is_some()
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// A front start reaches an idle driver within one second, though the
+/// driver ticks once a minute. The watcher of the control database wakes
+/// the inbox drain of the driver and the wait of the front. Twin of the
+/// Postgres worker that a `NOTIFY` wakes before its next poll.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_start_reaches_an_idle_driver_within_one_second_with_a_60_second_tick() {
+    let dir = tempfile::tempdir().unwrap();
+    let _driver = Sibling::spawn_with(dir.path(), "drive", &[], &[SLOW_TICK]);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let slot = fleet_slot_shards(N).unwrap()[1];
+    let start_body =
+        |prefix: &str| json!({ "workflow_id": id_on("park_flow", slot, prefix), "input": null });
+
+    // The first start creates the slot file. The later writes find it open.
+    let (status, body) = front.call(
+        "POST",
+        "/harvest/workflows/park_flow/start",
+        &start_body("warm"),
+    );
+    assert_eq!(status, 201, "{body}");
+    let began = Instant::now();
+    let (status, body) = front.call(
+        "POST",
+        "/harvest/workflows/park_flow/start",
+        &start_body("woken"),
+    );
+    let elapsed = began.elapsed();
+    assert_eq!(status, 201, "{body}");
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "the start took {elapsed:?}"
+    );
+    let exec = body["execution_id"].as_str().expect("an id").to_owned();
+
+    let began = Instant::now();
+    let (status, body) = front.call(
+        "POST",
+        &format!("/harvest/workflows/{exec}/signal/go"),
+        &Value::Null,
+    );
+    let elapsed = began.elapsed();
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(body["signal_delivered"], true, "{body}");
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "the signal took {elapsed:?}"
+    );
+    let file = file_holding(dir.path(), &exec).expect("the slot file of the run");
+    eventually(Duration::from_secs(10), "the run completes", || {
+        state_in(&file, &exec).as_deref() == Some("COMPLETED")
+    })
+    .await;
+    assert_replays(history_in(&file, &exec), park_flow_info()).await;
+}
+
+/// A control database with the inbox table, and no process on it.
+fn bare_control(dir: &Path) -> (PathBuf, rusqlite::Connection) {
+    let path = dir.join("control.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+    conn.execute_batch(FLEET_INBOX_SCHEMA_SQL).unwrap();
+    (path, conn)
+}
+
+/// Post one inbox row through `conn`.
+fn post_row(conn: &rusqlite::Connection, id: &str) {
+    conn.execute(
+        "INSERT INTO harvest_fleet_inbox (delivery_id, target_key, routing_slot, op, posted_at) \
+         VALUES (?1, 'slot:1', 1, '{}', 0)",
+        [id],
+    )
+    .unwrap();
+}
+
+/// A post that rolls back sends no wake. A later post that commits wakes
+/// the watcher, so the watcher was live. Twin of the Postgres
+/// `a_rolled_back_write_sends_no_wake`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rolled_back_post_sends_no_wake() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, mut conn) = bare_control(dir.path());
+    let watch = ControlWatch::open(&path).expect("a watch");
+    let mut wake = watch.subscribe();
+
+    let tx = conn.transaction().unwrap();
+    post_row(&tx, "rolled-back");
+    tx.rollback().unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), wake.changed())
+            .await
+            .is_err(),
+        "a rolled-back post sends no wake"
+    );
+
+    post_row(&conn, "committed");
+    tokio::time::timeout(WAKE_WITHIN, wake.changed())
+        .await
+        .expect("a committed post wakes the watcher");
+}
+
+/// A post wakes the watcher after its commit, and not before. Twin of the
+/// Postgres `a_registered_pool_wakes_after_commit_and_not_before`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wake_arrives_after_commit_and_not_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, mut conn) = bare_control(dir.path());
+    let watch = ControlWatch::open(&path).expect("a watch");
+    let mut wake = watch.subscribe();
+
+    let tx = conn.transaction().unwrap();
+    post_row(&tx, "row");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), wake.changed())
+            .await
+            .is_err(),
+        "no wake may arrive before commit"
+    );
+    tx.commit().unwrap();
+    tokio::time::timeout(WAKE_WITHIN, wake.changed())
+        .await
+        .expect("a wake after commit");
 }
