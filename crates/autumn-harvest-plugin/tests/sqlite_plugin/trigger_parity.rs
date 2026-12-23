@@ -364,6 +364,155 @@ async fn a_connector_signal_with_start_dedupes_a_redelivery() {
     assert_eq!(signals, 1, "one signal for two deliveries: {history}");
 }
 
+// ── Start provenance ─────────────────────────────────────────────────────────
+
+/// The `start_source` and the `start_source_ref` of the run `exec`, as the
+/// run describe reads them. A run with no reference has no ref field.
+async fn provenance(client: &TestClient, exec: &str) -> (Value, Value) {
+    let body: Value = client
+        .get(&format!("/harvest/workflows/{exec}"))
+        .send()
+        .await
+        .json();
+    let execution = &body["execution"];
+    (
+        execution["start_source"].clone(),
+        execution
+            .get("start_source_ref")
+            .cloned()
+            .unwrap_or(Value::Null),
+    )
+}
+
+/// The one run of `workflow`, after `count` acked messages.
+async fn the_run_after_acks(
+    client: &TestClient,
+    source: &MockSource,
+    workflow: &str,
+    count: usize,
+) -> String {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while source.acked().len() < count {
+        assert!(Instant::now() < deadline, "the message is never acked");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let runs = eventually(
+        client,
+        &format!("/harvest/workflows?workflow_name={workflow}"),
+        |body| body.as_array().is_some_and(|runs| runs.len() == 1),
+    )
+    .await;
+    runs[0]["id"].as_str().unwrap().to_owned()
+}
+
+/// Twin of `webhook_start_records_webhook_source`. A webhook start reads
+/// `webhook`, with no reference, as the Postgres start of the receiver.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_webhook_start_reads_the_webhook_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = TestApp::new()
+        .config(hook_config(dir.path()))
+        .profile("dev")
+        .plugin(base().webhooks(webhooks![map_order, map_approval]))
+        .build();
+
+    let event = json!({ "id": "dlv-src", "order_id": "o-src" });
+    let started = post_hook(&client, "/hooks/orders", "dlv-src", &event).await;
+    started.assert_status(202);
+    let exec = started.json::<Value>()["workflow_exec_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    assert_eq!(
+        provenance(&client, &exec).await,
+        (json!("webhook"), Value::Null)
+    );
+}
+
+/// Twin of `webhook_signal_with_start_records_webhook_source`. A webhook
+/// signal-with-start reads `webhook`. The reference is the namespaced
+/// delivery key, as on Postgres.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_webhook_signal_with_start_reads_the_webhook_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = TestApp::new()
+        .config(hook_config(dir.path()))
+        .profile("dev")
+        .plugin(base().webhooks(webhooks![map_order, map_approval]))
+        .build();
+
+    let event = json!({ "id": "dlv-sws", "decision": "yes" });
+    let started = post_hook(&client, "/hooks/approvals", "dlv-sws", &event).await;
+    started.assert_status(202);
+    let exec = started.json::<Value>()["workflow_exec_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    assert_eq!(
+        provenance(&client, &exec).await,
+        (json!("webhook"), json!("/hooks/approvals:approval:dlv-sws"))
+    );
+}
+
+/// Twin of `a_broker_started_execution_records_broker_provenance`. A
+/// connector start reads `broker`, and the reference is the rendered
+/// coordinates of the message.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connector_start_reads_the_broker_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = Arc::new(MockSource::new("orders"));
+    let binding = SourceBinding::starts("orders", "orders", "order_flow")
+        .map_raw(order_mapper)
+        .idempotency_mode(IdempotencyMode::WorkflowId);
+    let client = TestApp::new()
+        .config(super::config(dir.path()))
+        .profile("dev")
+        .plugin(base().connector(binding, Arc::clone(&source) as _))
+        .build();
+
+    source.push_kafka(3, 91, br#"{"order_id":"o-src"}"#);
+    let exec = the_run_after_acks(&client, &source, "order_flow", 1).await;
+
+    assert_eq!(
+        provenance(&client, &exec).await,
+        (json!("broker"), json!("orders:3:91"))
+    );
+}
+
+/// Twin of `a_broker_signal_with_start_records_broker_provenance`. A
+/// connector signal-with-start reads `broker`. The reference is the
+/// rendered coordinates, not the derived key, as on Postgres.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connector_signal_with_start_reads_the_broker_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = Arc::new(MockSource::new("approvals"));
+    let binding =
+        SourceBinding::signals_with_start("approvals", "approvals", "approval_flow", "approval")
+            .map_raw(|ctx: &MessageCtx| {
+                let payload: Value = serde_json::from_slice(&ctx.raw_body)
+                    .map_err(|e| MappingError::Deserialize(e.to_string()))?;
+                Ok(MappedMessage {
+                    workflow_id: WorkflowId::new("approval-src"),
+                    payload,
+                })
+            });
+    let client = TestApp::new()
+        .config(super::config(dir.path()))
+        .profile("dev")
+        .plugin(base().connector(binding, Arc::clone(&source) as _))
+        .build();
+
+    source.push_kafka(2, 17, br#"{"decision":"go"}"#);
+    let exec = the_run_after_acks(&client, &source, "approval_flow", 1).await;
+
+    assert_eq!(
+        provenance(&client, &exec).await,
+        (json!("broker"), json!("approvals:2:17"))
+    );
+}
+
 /// A `Starts` binding in `BrokerCoordinates` mode, the default, needs a
 /// start-idempotency table that SQLite does not have. The build says so.
 #[test]

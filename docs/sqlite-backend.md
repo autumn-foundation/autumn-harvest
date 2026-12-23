@@ -378,9 +378,10 @@ reference in `start_source_ref`:
 
 | Start path | `start_source` | `start_source_ref` |
 |------------|----------------|--------------------|
-| `StartOptions::start_source` | the value it names | none |
-| The HTTP start route | `api` | none |
+| `StartOptions::start_source` and `start_source_ref` | the value it names | the value it names, else none |
+| The HTTP start route, the MCP start tool | `api` | none |
 | A schedule tick or a manual trigger | `schedule` | the schedule id |
+| A DAG trigger, from the route or the MCP tool | `schedule` | the DAG schedule id |
 | A schedule backfill | `backfill` | the schedule id |
 | A child | `child` | the parent run |
 | A continue-as-new successor | `continue_as_new` | the predecessor run |
@@ -388,16 +389,15 @@ reference in `start_source_ref`:
 | Signal-with-start, update-with-start | `signal_with_start`, `update_with_start` | the idempotency key, else the workflow id |
 | A batch start item | `batch` | none |
 | A reset, a fork, a rerun, a completion trigger | `reset`, `fork`, `rerun`, `completion_trigger` | the source run |
+| A webhook start | `webhook` | none |
+| A webhook signal-with-start | `webhook` | the delivery key `{path}:{signal}:{delivery}`, else the workflow id |
+| A broker connector start or signal-with-start | `broker` | the rendered coordinates of the message, such as `orders:3:91` |
+| An outbox relay start | `outbox` | none |
 
 A held start keeps the source of its admission until its fire. A start
 through `start_workflow` or a `StartOptions` with no source records none,
 as a Postgres client start with no source records `unknown`. A read shows a
 run with no source as `unknown`.
-
-The gap: a webhook start, a broker connector start, an outbox relay start
-and a DAG trigger record no source on this backend. A read shows each as
-`unknown`. Postgres records `webhook`, `broker`, `outbox` and `schedule`
-for these.
 
 A start input, memo, signal payload or update input nested over
 `MAX_PAYLOAD_DEPTH` (100) levels is rejected with `SqliteError::PayloadTooDeep` before anything is
@@ -3192,7 +3192,9 @@ A Postgres worker polls only its own queues. Each driving process of a slot
 fleet serves the queues of its `WorkerConfig::queues` in the same way. The
 driver of a file claims inline only the tasks of those queues, and each
 session task. It hands each other ready activity task to the task market,
-the table `harvest_fleet_tasks` on the control database.
+the table `harvest_fleet_tasks` on the control database. It decides only
+the runs of those queues. A decision of another run goes to the market as
+a row of kind `decision`.
 
 ```text
 driver pass ──► publish: the task goes RUNNING as a remote task
@@ -3230,8 +3232,37 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   process opens a closed file of its own slots when the market holds a
   settled row of it.
 
+- **A decision goes to a process that serves its queue.** The driver
+  publishes one decision for each tail of the run. The row holds the
+  encoded history, the planned signals and the tail seq: the largest
+  `seq` of the stored history. A serving process that registers the
+  workflow type runs the cycle with the core executor and posts the
+  command batch. The driver applies the batch only while the run shows the
+  same tail seq, the same planned signals and the same cancel request.
+  Otherwise the batch changes nothing, and the next drive publishes a
+  fresh decision. The write fence of the slot guards each commit of the
+  apply, as it guards a local cycle.
+- **A decision of a dead claimant returns.** The sweep returns it as it
+  returns an activity claim. At the poison-pill threshold the driver fails
+  the run as a poison pill, with a dead letter, as the Postgres reclaimer
+  does.
+
 A process with no control database, a front, a single-file deployment and a
-per-tenant deployment have no market. Their drivers claim each queue.
+per-tenant deployment have no market. With no `[harvest.worker] queues`
+and no role pin, their drivers claim and decide each queue. With either
+one, a driver claims and decides only the polled queues, as a Postgres
+worker does. A run of another queue then waits for a process that serves
+it.
+
+#### `[harvest.worker] queues` (issue #2479)
+
+The SQLite boot resolves the polled queues as the Postgres runner does:
+the code declares the queues, and `[harvest.worker] queues` or the role
+pin narrows them. A queue that the code does not declare stops the boot
+with its name and the declared list. `GET /admin/config` reports
+`queues`, `declared_queues` and `queue_source`. The boot warns once when no
+live worker serves a declared queue. The worker row names the polled
+queues.
 
 ### Front processes (issue #2948)
 
@@ -3467,11 +3498,10 @@ implementation does not ship. The silent gaps follow the list.
   it, and retention honours the tenant ages. The cost hold runs, and each
   workflow write route writes its Postgres audit rows. Each agent option
   runs, also with a Harvest per tenant.
-- The queue of a workflow task, the `[harvest.worker] queues` key,
-  several workers on one database, the forward of a request to the
+- Several workers on one database, the forward of a request to the
   process that drives its file and crash recovery across hosts: #2948.
-  The activity tasks of a queue go to the processes that serve it,
-  through the task market of slot mode. The worker registry records no
+  The activity tasks and the decisions of a queue go to the processes
+  that serve it, through the task market of slot mode. The worker registry records no
   task statistics, so the workers block of `GET /admin/status` lists no
   outliers.
 - Sharding and the Vantage write pages: #2949. The runtime stores,

@@ -1083,6 +1083,7 @@ mod query;
 mod queue;
 mod rate_limit_admin;
 mod refusal;
+pub mod remote_decision;
 pub mod remote_task;
 mod rerun;
 mod reset;
@@ -1169,6 +1170,7 @@ pub use crate::overlay_log::SqliteOverlayLog;
 pub use crate::payload_scope::{PayloadRefScope, PayloadScopeError, PayloadScopeFuture};
 pub use crate::query::{DEFAULT_QUERY_TIMEOUT, ReplayInput};
 pub use crate::rate_limit_admin::{RateLimitBucketRow, RatePacing};
+pub use crate::remote_decision::{RemoteDecision, RemoteVerdict};
 pub use crate::remote_task::{RemoteKey, RemoteResult, RemoteRunning, RemoteTask};
 pub use crate::retention::{PURGE_BATCH, PurgeCursor, PurgePolicy, PurgeReport};
 pub use crate::retention_archive::{

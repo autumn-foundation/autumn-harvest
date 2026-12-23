@@ -142,6 +142,7 @@ const SEND_FUNCTIONS: &[SendFunction] = &[
     send("send_signal_as_of", Form::Any, 0),
     send("send_signal_by_workflow_id", Form::Any, 0),
     send("signal_with_start", Form::Method, 0),
+    send("signal_with_start_sourced", Form::Method, 0),
     // The plugin SQLite handle and its shared reply.
     send("signal", Form::Method, 4),
     send("signal_routed", Form::Any, 0),
@@ -375,6 +376,20 @@ const SITES: &[Site] = &[
         "a handle method of the embedder API",
     ),
     site(
+        "sqlite/handle.rs",
+        "HarvestSqlite::signal_by_key",
+        "signal_by_key",
+        EmbedderApi,
+        "a handle method of the embedder API; a front handle sends the call to the driver",
+    ),
+    site(
+        "sqlite/front.rs",
+        "apply",
+        "signal_by_key",
+        EmbedderApi,
+        "the driver runs a front write that a handle method of a front process sent",
+    ),
+    site(
         "sqlite/driver.rs",
         "handle",
         "signal_by_workflow_id",
@@ -391,7 +406,7 @@ const SITES: &[Site] = &[
     site(
         "sqlite/driver.rs",
         "signal_with_start",
-        "signal_with_start",
+        "signal_with_start_sourced",
         EmbedderApi,
         "the driver runs a command that a handle method sent",
     ),

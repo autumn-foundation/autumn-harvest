@@ -154,6 +154,10 @@ pub struct StartOptions {
     /// the Postgres start does. `None` stores no source, which a read shows
     /// as `unknown`. A held start keeps it until its fire.
     pub start_source: Option<autumn_harvest::types::StartSource>,
+    /// What the new run started from, as the Postgres `start_source_ref`
+    /// column records it. A broker start names the coordinates of its
+    /// message. `None` stores no reference. A held start keeps it.
+    pub start_source_ref: Option<String>,
 }
 
 impl StartOptions {
@@ -228,6 +232,14 @@ impl StartOptions {
     #[must_use]
     pub const fn start_source(mut self, source: autumn_harvest::types::StartSource) -> Self {
         self.start_source = Some(source);
+        self
+    }
+
+    /// Set the start source reference of the new run, as the
+    /// `start_source_ref` field documents it.
+    #[must_use]
+    pub fn start_source_ref(mut self, reference: impl Into<String>) -> Self {
+        self.start_source_ref = Some(reference.into());
         self
     }
 }

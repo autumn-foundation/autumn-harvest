@@ -124,6 +124,30 @@ async fn a_triggered_dag_runs_and_shows_its_graph() {
     );
 }
 
+/// Twin of `dag_trigger_records_schedule_source_referencing_schedule_id`. A
+/// DAG trigger reads `schedule`. The reference is the id of the DAG
+/// schedule, as the Postgres trigger records it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dag_trigger_reads_the_schedule_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+
+    let exec = trigger(&client, "plugin_etl", &json!({})).await;
+
+    let detail: Value = client
+        .get(&format!("/harvest/workflows/{exec}"))
+        .send()
+        .await
+        .json();
+    let schedule_id = autumn_harvest_sqlite::schedule_id("plugin_etl").to_string();
+    assert_eq!(detail["execution"]["start_source"], "schedule", "{detail}");
+    assert_eq!(
+        detail["execution"]["start_source_ref"],
+        json!(schedule_id),
+        "{detail}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_of_another_dag_or_an_unknown_dag_is_a_404() {
     let dir = tempfile::tempdir().unwrap();
@@ -384,6 +408,10 @@ async fn the_mcp_start_tool_triggers_the_dag() {
     let exec = body["execution_id"].as_str().unwrap();
     let run = super::wait_completed(&client, exec).await;
     assert_eq!(run["input"], json!({ "day": 2 }));
+    // The tool shares the trigger, so it records the source of a trigger.
+    let schedule_id = autumn_harvest_sqlite::schedule_id("plugin_etl").to_string();
+    assert_eq!(run["start_source"], "schedule", "{run}");
+    assert_eq!(run["start_source_ref"], json!(schedule_id), "{run}");
 }
 
 /// A DAG starts through its trigger route only. The workflow start routes

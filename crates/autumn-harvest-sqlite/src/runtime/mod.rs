@@ -43,6 +43,7 @@ mod queries;
 mod rate_limits;
 mod read;
 mod register;
+mod remote_decisions;
 mod remote_tasks;
 mod rerun;
 mod reset;
@@ -288,6 +289,9 @@ pub struct SqliteRuntime {
     /// The served queue list as a JSON array. `None`, the default, serves
     /// each queue. See [`set_served_queues`](Self::set_served_queues).
     served_queues: Option<String>,
+    /// The decision cycles of the runs of unserved queues. See
+    /// [`set_decision_market`](Self::set_decision_market).
+    remote_decisions: remote_decisions::Decisions,
 }
 
 impl Drop for SqliteRuntime {

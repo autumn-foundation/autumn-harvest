@@ -133,8 +133,8 @@ pub async fn dispatch(
 /// SQLite, so it never reaches here. The queue of the binding reaches the
 /// run, as on Postgres. A `Starts` binding dedupes on
 /// the mapped `workflow_id`. A `SignalsWithStart` binding dedupes on the
-/// derived key. SQLite stores no start provenance, so the coordinates stay
-/// in the dead-letter record only.
+/// derived key. A new run of each binding records the `broker` source, and
+/// the rendered coordinates as its reference, as on Postgres.
 #[cfg(feature = "sqlite")]
 async fn sqlite_dispatch(
     files: &crate::sqlite::StartFiles,
@@ -142,6 +142,10 @@ async fn sqlite_dispatch(
     workflow_id: String,
 ) -> axum::response::Response {
     let workflow = request.target.workflow();
+    let provenance = crate::sqlite::triggers::Provenance {
+        source: autumn_harvest::StartSource::Broker,
+        source_ref: Some(request.coordinates.to_owned()),
+    };
     match request.target {
         ConnectorTarget::Starts { .. } => {
             crate::sqlite::triggers::start(
@@ -150,6 +154,7 @@ async fn sqlite_dispatch(
                 Some(workflow_id),
                 request.payload,
                 request.queue,
+                provenance,
             )
             .await
         }
@@ -162,6 +167,7 @@ async fn sqlite_dispatch(
                 request.payload,
                 Some(request.idempotency_key.to_string()),
                 request.queue,
+                provenance,
             )
             .await
         }

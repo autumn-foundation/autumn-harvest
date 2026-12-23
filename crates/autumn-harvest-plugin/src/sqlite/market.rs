@@ -34,6 +34,13 @@
 //! - A remote task with no row after the grace returns to `PENDING` too. A
 //!   crash between the publish and the upsert leaves such a task.
 //! - A session task never comes here. Its session lives on the driver.
+//! - A run of a queue that the driver does not serve sends its decisions
+//!   here too, as rows of kind `decision`. A row holds the history, the
+//!   planned signals and the tail seq. A serving process that registers the
+//!   workflow type runs the cycle with the core executor and posts the
+//!   command batch. The driver applies the batch only while the run shows
+//!   the same tail seq and the same planned signals. Otherwise it publishes
+//!   a fresh decision.
 //! - Each commit on the control database wakes the drivers with remote
 //!   tasks, and each serving process. The poll interval stays the floor.
 
@@ -45,7 +52,8 @@ use autumn_harvest::dlq_model::DeadLetterReason;
 use autumn_harvest::info::ActivityHandlerFn;
 use autumn_harvest::poison_pill::{OrphanClaim, OrphanWitness, ReclaimAction, quarantine_decision};
 use autumn_harvest_sqlite::{
-    ContextFn, RemoteKey, RemoteResult, RemoteRunning, RemoteTask, SqliteRuntime,
+    ContextFn, RemoteDecision, RemoteKey, RemoteResult, RemoteRunning, RemoteTask, RemoteVerdict,
+    SqliteRuntime,
 };
 use autumn_web::db::RuntimeConnection;
 use diesel::sql_types::{BigInt, Integer, Nullable, Text};
@@ -81,6 +89,8 @@ CREATE TABLE IF NOT EXISTS harvest_fleet_tasks (
                   CHECK (state IN ('PENDING', 'RUNNING', 'DONE', 'RETURNED', 'QUARANTINED')),
     claimant      TEXT,
     claimed_at    BIGINT,
+    kind          TEXT    NOT NULL DEFAULT 'activity'
+                  CHECK (kind IN ('activity', 'decision')),
     crash_strikes INTEGER NOT NULL DEFAULT 0,
     heartbeat     TEXT,
     result        TEXT,
@@ -90,28 +100,30 @@ CREATE TABLE IF NOT EXISTS harvest_fleet_tasks (
     PRIMARY KEY (target_key, task_id)
 );
 CREATE INDEX IF NOT EXISTS idx_harvest_fleet_tasks_state
-    ON harvest_fleet_tasks (state, queue, posted_at);";
+    ON harvest_fleet_tasks (state, kind, queue, posted_at);";
 
 /// Upsert a published task as `PENDING`. A row of the same attempt keeps
 /// its crash strikes. A new attempt starts at none.
 const PUBLISH_SQL: &str = "INSERT INTO harvest_fleet_tasks \
-     (target_key, task_id, attempt, reclaims, name, queue, task, state, posted_at, updated_at) \
-     VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?) \
+     (target_key, task_id, attempt, reclaims, name, queue, kind, task, state, posted_at, \
+      updated_at) \
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?) \
      ON CONFLICT (target_key, task_id) DO UPDATE SET \
       crash_strikes = CASE WHEN harvest_fleet_tasks.attempt = excluded.attempt \
                       THEN harvest_fleet_tasks.crash_strikes ELSE 0 END, \
       attempt = excluded.attempt, reclaims = excluded.reclaims, name = excluded.name, \
-      queue = excluded.queue, task = excluded.task, state = 'PENDING', claimant = NULL, \
+      queue = excluded.queue, kind = excluded.kind, task = excluded.task, state = 'PENDING', \
+      claimant = NULL, \
       claimed_at = NULL, heartbeat = NULL, result = NULL, error = NULL, \
       posted_at = excluded.posted_at, updated_at = excluded.updated_at";
 
 /// The rows of one file.
-const ROWS_SQL: &str = "SELECT target_key, task_id, attempt, reclaims, state, claimant, \
+const ROWS_SQL: &str = "SELECT target_key, task_id, attempt, reclaims, kind, state, claimant, \
      claimed_at, crash_strikes, heartbeat, result, error, updated_at \
      FROM harvest_fleet_tasks WHERE target_key = ?";
 
 /// The claimed rows, for the sweep.
-const RUNNING_SQL: &str = "SELECT target_key, task_id, attempt, reclaims, state, claimant, \
+const RUNNING_SQL: &str = "SELECT target_key, task_id, attempt, reclaims, kind, state, claimant, \
      claimed_at, crash_strikes, heartbeat, result, error, updated_at \
      FROM harvest_fleet_tasks WHERE state = 'RUNNING'";
 
@@ -147,6 +159,9 @@ struct Row {
     attempt: i64,
     #[diesel(sql_type = BigInt)]
     reclaims: i64,
+    /// `activity` or `decision`.
+    #[diesel(sql_type = Text)]
+    kind: String,
     #[diesel(sql_type = Text)]
     state: String,
     #[diesel(sql_type = Nullable<Text>)]
@@ -192,12 +207,78 @@ struct KeyRow {
     target_key: String,
 }
 
-/// One claim that this process holds.
+/// One activity claim that this process holds.
 pub struct Claim {
     target_key: String,
     task: RemoteTask,
     claimant: String,
 }
+
+impl Claim {
+    /// The fence of this claim.
+    fn fence(&self) -> ClaimFence<'_> {
+        ClaimFence {
+            target_key: &self.target_key,
+            key: self.task.key(),
+            claimant: &self.claimant,
+        }
+    }
+}
+
+/// One decision claim that this process holds.
+struct DecisionClaim {
+    target_key: String,
+    decision: RemoteDecision,
+    claimant: String,
+}
+
+impl DecisionClaim {
+    /// The fence of this claim.
+    fn fence(&self) -> ClaimFence<'_> {
+        ClaimFence {
+            target_key: &self.target_key,
+            key: self.decision.key(),
+            claimant: &self.claimant,
+        }
+    }
+}
+
+/// The fence of a claim: its file, its row key and its claimant.
+struct ClaimFence<'a> {
+    target_key: &'a str,
+    key: RemoteKey,
+    claimant: &'a str,
+}
+
+/// The work that one driver pass hands to the market.
+#[derive(Clone, Copy)]
+struct Fresh<'a> {
+    /// The published activity tasks.
+    tasks: &'a [RemoteTask],
+    /// The published decisions.
+    decisions: &'a [RemoteDecision],
+}
+
+/// One row to upsert as `PENDING`.
+struct Published<'a> {
+    /// The file of the row.
+    key: &'a str,
+    /// The row key and its fence.
+    fence: &'a RemoteKey,
+    /// The activity name or the workflow type.
+    name: &'a str,
+    queue: &'a str,
+    /// [`ACTIVITY`] or [`DECISION`].
+    kind: &'static str,
+    /// The published work as JSON.
+    text: String,
+}
+
+/// The kind of a row of an activity task.
+const ACTIVITY: &str = "activity";
+
+/// The kind of a row of a decision cycle.
+const DECISION: &str = "decision";
 
 /// The task market of one process.
 pub struct Market {
@@ -346,13 +427,15 @@ impl Market {
                 tracing::warn!(%error, "harvest-sqlite cannot publish its remote tasks");
                 Vec::new()
             });
-        let running = match runtime.remote_running_tasks() {
+        let decisions = runtime.take_remote_decisions();
+        let mut running = match runtime.remote_running_tasks() {
             Ok(running) => running,
             Err(error) => {
                 tracing::warn!(%error, "harvest-sqlite cannot read its remote tasks");
                 return;
             }
         };
+        running.extend(runtime.remote_decisions_running());
         let was_active = {
             let mut drivers = self.drivers.lock().unwrap_or_else(PoisonError::into_inner);
             let was = drivers.contains_key(&key);
@@ -363,7 +446,7 @@ impl Market {
             }
             was
         };
-        if published.is_empty() && running.is_empty() && !was_active {
+        if published.is_empty() && decisions.is_empty() && running.is_empty() && !was_active {
             return;
         }
         self.syncing
@@ -373,7 +456,11 @@ impl Market {
         let market = Arc::clone(self);
         let own = own.clone();
         tokio::spawn(async move {
-            if let Err(error) = market.sync(&key, &published, &running, &own).await {
+            let fresh = Fresh {
+                tasks: &published,
+                decisions: &decisions,
+            };
+            if let Err(error) = market.sync(&key, fresh, &running, &own).await {
                 tracing::warn!(%error, file = %key, "harvest-sqlite task market sync failed");
             }
             let again = market
@@ -388,18 +475,21 @@ impl Market {
         });
     }
 
-    /// Upsert the tasks of `published`, then settle each row of the file
-    /// `key` against the remote tasks of `running`.
+    /// Upsert the tasks and the decisions of `fresh`, then settle each row
+    /// of the file `key` against the remote work of `running`.
     async fn sync(
         &self,
         key: &str,
-        published: &[RemoteTask],
+        fresh: Fresh<'_>,
         running: &[RemoteRunning],
         own: &mpsc::WeakSender<Command>,
     ) -> Result<(), String> {
         self.ready().await?;
-        for task in published {
+        for task in fresh.tasks {
             self.publish(key, task).await?;
+        }
+        for decision in fresh.decisions {
+            self.publish_decision(key, decision).await?;
         }
         let rows = self.rows_of(key).await?;
         let now = now_ms();
@@ -414,7 +504,11 @@ impl Market {
                 Some(row) => self.settle(row, own).await?,
                 None if now.saturating_sub(remote.published_at) > grace => {
                     let key = remote.key.clone();
-                    run_on(own, move |runtime| runtime.return_remote_task(&key)).await;
+                    if RemoteDecision::is_decision_id(&key.task_id) {
+                        run_on(own, move |runtime| Ok(runtime.return_remote_decision(&key))).await;
+                    } else {
+                        run_on(own, move |runtime| runtime.return_remote_task(&key)).await;
+                    }
                 }
                 None => {}
             }
@@ -436,6 +530,9 @@ impl Market {
     /// Settle `row`, whose task is a remote task of its file, through the
     /// driver `own`.
     async fn settle(&self, row: &Row, own: &mpsc::WeakSender<Command>) -> Result<(), String> {
+        if row.kind == DECISION {
+            return self.settle_decision(row, own).await;
+        }
         let key = row.key();
         match row.state.as_str() {
             "DONE" => {
@@ -479,6 +576,46 @@ impl Market {
         Ok(())
     }
 
+    /// Settle the decision `row` through the driver `own`. A verdict goes
+    /// to the driver, which applies it only on the tail that it read.
+    async fn settle_decision(
+        &self,
+        row: &Row,
+        own: &mpsc::WeakSender<Command>,
+    ) -> Result<(), String> {
+        let key = row.key();
+        match row.state.as_str() {
+            "DONE" => {
+                let Some(verdict) = row
+                    .result
+                    .as_deref()
+                    .and_then(|text| serde_json::from_str::<RemoteVerdict>(text).ok())
+                else {
+                    return self.delete(row).await;
+                };
+                if apply_decision_on(own, verdict).await.is_some() {
+                    self.delete(row).await?;
+                }
+            }
+            "RETURNED" => {
+                run_on(own, move |runtime| Ok(runtime.return_remote_decision(&key))).await;
+            }
+            "QUARANTINED" => {
+                let error = row.error.clone().unwrap_or_default();
+                if run_on(own, move |runtime| {
+                    runtime.quarantine_remote_decision(&key, &error)
+                })
+                .await
+                .is_some()
+                {
+                    self.delete(row).await?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Poke each driver of this process with remote tasks.
     fn poke_drivers(&self) {
         let drivers: Vec<_> = self
@@ -498,17 +635,46 @@ impl Market {
     /// Upsert `task` of the file `key` as `PENDING`.
     async fn publish(&self, key: &str, task: &RemoteTask) -> Result<(), String> {
         let text = serde_json::to_string(task).map_err(|error| error.to_string())?;
+        let row = Published {
+            key,
+            fence: &task.key(),
+            name: &task.name,
+            queue: &task.queue,
+            kind: ACTIVITY,
+            text,
+        };
+        self.publish_row(row).await
+    }
+
+    /// Upsert `decision` of the file `key` as `PENDING`. Its name is the
+    /// workflow type, so only a process that registers the type claims it.
+    async fn publish_decision(&self, key: &str, decision: &RemoteDecision) -> Result<(), String> {
+        let text = serde_json::to_string(decision).map_err(|error| error.to_string())?;
+        let row = Published {
+            key,
+            fence: &decision.key(),
+            name: &decision.workflow_name,
+            queue: &decision.queue,
+            kind: DECISION,
+            text,
+        };
+        self.publish_row(row).await
+    }
+
+    /// Upsert one published row as `PENDING`.
+    async fn publish_row(&self, row: Published<'_>) -> Result<(), String> {
         let now = now_ms();
         let mut conn = self.conn().await?;
         diesel::sql_query(PUBLISH_SQL)
             .into_boxed::<autumn_web::db::RuntimeBackend>()
-            .bind::<Text, _>(key.to_owned())
-            .bind::<Text, _>(task.task_id.clone())
-            .bind::<BigInt, _>(i64::from(task.attempt))
-            .bind::<BigInt, _>(i64::from(task.reclaims))
-            .bind::<Text, _>(task.name.clone())
-            .bind::<Text, _>(task.queue.clone())
-            .bind::<Text, _>(text)
+            .bind::<Text, _>(row.key.to_owned())
+            .bind::<Text, _>(row.fence.task_id.clone())
+            .bind::<BigInt, _>(i64::from(row.fence.attempt))
+            .bind::<BigInt, _>(i64::from(row.fence.reclaims))
+            .bind::<Text, _>(row.name.to_owned())
+            .bind::<Text, _>(row.queue.to_owned())
+            .bind::<Text, _>(row.kind.to_owned())
+            .bind::<Text, _>(row.text)
             .bind::<BigInt, _>(now)
             .bind::<BigInt, _>(now)
             .execute(&mut conn)
@@ -547,9 +713,48 @@ impl Market {
         Ok(())
     }
 
-    /// Claim the oldest `PENDING` row of a served queue whose body is in
-    /// `names`, for `claimant`.
+    /// Claim the oldest `PENDING` activity row of a served queue whose body
+    /// is in `names`, for `claimant`.
     async fn claim(&self, names: &[String], claimant: &str) -> Result<Option<Claim>, String> {
+        let Some(row) = self.claim_row(ACTIVITY, names, claimant).await? else {
+            return Ok(None);
+        };
+        let task: RemoteTask =
+            serde_json::from_str(&row.task).map_err(|error| format!("task market row: {error}"))?;
+        Ok(Some(Claim {
+            target_key: row.target_key,
+            task,
+            claimant: claimant.to_owned(),
+        }))
+    }
+
+    /// Claim the oldest `PENDING` decision of a served queue whose workflow
+    /// type is in `names`, for `claimant`.
+    async fn claim_decision(
+        &self,
+        names: &[String],
+        claimant: &str,
+    ) -> Result<Option<DecisionClaim>, String> {
+        let Some(row) = self.claim_row(DECISION, names, claimant).await? else {
+            return Ok(None);
+        };
+        let decision: RemoteDecision =
+            serde_json::from_str(&row.task).map_err(|error| format!("task market row: {error}"))?;
+        Ok(Some(DecisionClaim {
+            target_key: row.target_key,
+            decision,
+            claimant: claimant.to_owned(),
+        }))
+    }
+
+    /// Claim the oldest `PENDING` row of `kind` of a served queue whose name
+    /// is in `names`, for `claimant`.
+    async fn claim_row(
+        &self,
+        kind: &str,
+        names: &[String],
+        claimant: &str,
+    ) -> Result<Option<ClaimedRow>, String> {
         if names.is_empty() || self.served.is_empty() {
             return Ok(None);
         }
@@ -558,7 +763,7 @@ impl Market {
             "UPDATE harvest_fleet_tasks SET state = 'RUNNING', claimant = ?, claimed_at = ?, \
              heartbeat = NULL, updated_at = ? \
              WHERE (target_key, task_id) = (SELECT target_key, task_id FROM harvest_fleet_tasks \
-               WHERE state = 'PENDING' AND queue IN ({}) AND name IN ({}) \
+               WHERE state = 'PENDING' AND kind = ? AND queue IN ({}) AND name IN ({}) \
                ORDER BY posted_at LIMIT 1) \
              AND state = 'PENDING' RETURNING target_key, task",
             placeholders(self.served.len()),
@@ -569,7 +774,8 @@ impl Market {
             .into_boxed::<autumn_web::db::RuntimeBackend>()
             .bind::<Text, _>(claimant.to_owned())
             .bind::<BigInt, _>(now)
-            .bind::<BigInt, _>(now);
+            .bind::<BigInt, _>(now)
+            .bind::<Text, _>(kind.to_owned());
         for queue in &self.served {
             query = query.bind::<Text, _>(queue.clone());
         }
@@ -581,16 +787,7 @@ impl Market {
             .load(&mut conn)
             .await
             .map_err(|error| format!("task market claim: {error}"))?;
-        let Some(row) = rows.into_iter().next() else {
-            return Ok(None);
-        };
-        let task: RemoteTask =
-            serde_json::from_str(&row.task).map_err(|error| format!("task market row: {error}"))?;
-        Ok(Some(Claim {
-            target_key: row.target_key,
-            task,
-            claimant: claimant.to_owned(),
-        }))
+        Ok(rows.into_iter().next())
     }
 
     /// Write the latest heartbeat of `claim`. Returns `false` when the
@@ -603,7 +800,7 @@ impl Market {
             .bind::<Text, _>(details.to_string())
             .bind::<BigInt, _>(now_ms());
         let mut conn = self.conn().await?;
-        let changed = fenced(query, claim)
+        let changed = fenced(query, &claim.fence())
             .execute(&mut conn)
             .await
             .map_err(|error| format!("task market heartbeat: {error}"))?;
@@ -614,6 +811,22 @@ impl Market {
     /// no longer current: the late result then changes nothing.
     async fn post(&self, claim: &Claim, result: &RemoteResult) -> Result<bool, String> {
         let text = serde_json::to_string(result).map_err(|error| error.to_string())?;
+        self.post_done(&claim.fence(), text).await
+    }
+
+    /// Post `verdict` of `claim` as `DONE`. Returns `false` when the claim
+    /// is no longer current.
+    async fn post_verdict(
+        &self,
+        claim: &DecisionClaim,
+        verdict: &RemoteVerdict,
+    ) -> Result<bool, String> {
+        let text = serde_json::to_string(verdict).map_err(|error| error.to_string())?;
+        self.post_done(&claim.fence(), text).await
+    }
+
+    /// Post the result `text` of the claim `fence` as `DONE`.
+    async fn post_done(&self, fence: &ClaimFence<'_>, text: String) -> Result<bool, String> {
         let sql = format!(
             "UPDATE harvest_fleet_tasks SET state = 'DONE', result = ?, updated_at = ? WHERE {FENCE}"
         );
@@ -622,7 +835,7 @@ impl Market {
             .bind::<Text, _>(text)
             .bind::<BigInt, _>(now_ms());
         let mut conn = self.conn().await?;
-        let changed = fenced(query, claim)
+        let changed = fenced(query, fence)
             .execute(&mut conn)
             .await
             .map_err(|error| format!("task market post: {error}"))?;
@@ -759,7 +972,13 @@ impl Market {
 /// The witness key of the claim of `row` by `claimant`.
 fn orphan_claim(row: &Row, claimant: String) -> OrphanClaim {
     OrphanClaim {
-        task_id: uuid::Uuid::parse_str(&row.task_id).unwrap_or_default(),
+        // A decision id ends with its own UUID, after the run and the tail.
+        task_id: row
+            .task_id
+            .rsplit(':')
+            .next()
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .unwrap_or_default(),
         worker_id: claimant,
         crash_strikes: row.crash_strikes,
         attempt: i32::try_from(row.attempt).unwrap_or(i32::MAX),
@@ -769,25 +988,25 @@ fn orphan_claim(row: &Row, claimant: String) -> OrphanClaim {
     }
 }
 
-/// Bind the fence of `claim` after the other binds of `query`.
+/// Bind `fence` after the other binds of `query`.
 fn fenced<'a>(
     query: diesel::query_builder::BoxedSqlQuery<
         'a,
         autumn_web::db::RuntimeBackend,
         diesel::query_builder::SqlQuery,
     >,
-    claim: &Claim,
+    fence: &ClaimFence<'_>,
 ) -> diesel::query_builder::BoxedSqlQuery<
     'a,
     autumn_web::db::RuntimeBackend,
     diesel::query_builder::SqlQuery,
 > {
     query
-        .bind::<Text, _>(claim.target_key.clone())
-        .bind::<Text, _>(claim.task.task_id.clone())
-        .bind::<BigInt, _>(i64::from(claim.task.attempt))
-        .bind::<BigInt, _>(i64::from(claim.task.reclaims))
-        .bind::<Text, _>(claim.claimant.clone())
+        .bind::<Text, _>(fence.target_key.to_owned())
+        .bind::<Text, _>(fence.key.task_id.clone())
+        .bind::<BigInt, _>(i64::from(fence.key.attempt))
+        .bind::<BigInt, _>(i64::from(fence.key.reclaims))
+        .bind::<Text, _>(fence.claimant.to_owned())
 }
 
 /// `n` bind placeholders, comma separated.
@@ -857,6 +1076,27 @@ async fn apply_on(own: &mpsc::WeakSender<Command>, result: RemoteResult) -> Opti
     }
 }
 
+/// Apply `verdict` on the driver `own`. `None` when the driver is gone or
+/// the apply failed.
+async fn apply_decision_on(
+    own: &mpsc::WeakSender<Command>,
+    verdict: RemoteVerdict,
+) -> Option<bool> {
+    let sender = own.upgrade()?;
+    let (reply, answer) = oneshot::channel();
+    sender
+        .send(Command::ApplyRemoteDecision { verdict, reply })
+        .await
+        .ok()?;
+    match answer.await.ok()? {
+        Ok(applied) => Some(applied),
+        Err(error) => {
+            tracing::warn!(%error, "harvest-sqlite cannot apply a remote decision");
+            None
+        }
+    }
+}
+
 /// The serving loops of one process: the claims of its queues and the
 /// sweep of the market.
 pub struct Serving {
@@ -868,13 +1108,68 @@ pub struct Serving {
     /// The worker id of this process. Each claim names it.
     pub worker_id: String,
     pub fleet: Arc<OnceLock<HarvestFleet>>,
+    /// The runtime that decides the claimed decisions, with each workflow
+    /// type of the process. `None` claims no decision. The lock keeps
+    /// `&Serving` shareable: the run takes the runtime out once.
+    pub decider: std::sync::Mutex<Option<SqliteRuntime>>,
 }
 
 impl Serving {
     /// Serve and sweep until `stop`. A claim in flight at the stop drops. Its
     /// claimant row goes `Stopped`, so the sweep returns the claim.
     pub(crate) async fn run(self, stop: CancellationToken) {
-        tokio::join!(self.serve(&stop), self.sweep_loop(&stop));
+        let decider = self
+            .decider
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        tokio::join!(
+            self.serve(&stop),
+            self.serve_decisions(decider, &stop),
+            self.sweep_loop(&stop)
+        );
+    }
+
+    /// Claim and decide one decision at a time, as a Postgres worker polls
+    /// the workflow tasks of its queues apart from its activity tasks.
+    async fn serve_decisions(&self, decider: Option<SqliteRuntime>, stop: &CancellationToken) {
+        let Some(mut decider) = decider else {
+            return;
+        };
+        let mut names = decider.workflow_names();
+        names.sort_unstable();
+        let mut wake = self.market.wake();
+        loop {
+            if stop.is_cancelled() {
+                return;
+            }
+            match self.market.claim_decision(&names, &self.worker_id).await {
+                Ok(Some(claim)) => {
+                    let verdict = tokio::select! {
+                        () = stop.cancelled() => return,
+                        verdict = decider.decide_remote(&claim.decision) => verdict,
+                    };
+                    match self.market.post_verdict(&claim, &verdict).await {
+                        Ok(true) => {}
+                        Ok(false) => tracing::debug!(
+                            decision = %claim.decision.decision_id,
+                            "a remote verdict lost its claim and changes nothing"
+                        ),
+                        Err(error) => {
+                            tracing::warn!(%error, "harvest-sqlite task market post failed");
+                        }
+                    }
+                    continue;
+                }
+                Ok(None) => {}
+                Err(error) => tracing::warn!(%error, "harvest-sqlite decision claim failed"),
+            }
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = tokio::time::sleep(POLL) => {}
+                () = wake.changed() => {}
+            }
+        }
     }
 
     /// Claim and run one task at a time.

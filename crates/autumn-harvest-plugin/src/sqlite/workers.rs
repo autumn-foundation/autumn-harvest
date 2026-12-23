@@ -211,6 +211,36 @@ impl Workers {
             .collect())
     }
 
+    /// The declared queues that no live worker row serves, with `own` as
+    /// the queues that this process serves.
+    ///
+    /// A decision or a task of such a queue waits until a process that
+    /// serves it starts.
+    ///
+    /// # Errors
+    ///
+    /// A message when the registry read fails.
+    pub(super) async fn unserved_queues(
+        &self,
+        declared: &[String],
+        own: &[String],
+        threshold: Duration,
+    ) -> Result<Vec<String>, String> {
+        let rows = self.registry.rows().await?;
+        let mut served: std::collections::HashSet<String> = own.iter().cloned().collect();
+        for row in rows.iter().filter(|row| {
+            row.status != WorkerStatus::Stopped.as_str()
+                && self.health(row, threshold) == WorkerHealth::Healthy
+        }) {
+            served.extend(serde_json::from_str::<Vec<String>>(&row.queues).unwrap_or_default());
+        }
+        Ok(declared
+            .iter()
+            .filter(|queue| !served.contains(*queue))
+            .cloned()
+            .collect())
+    }
+
     /// The time when `row` goes stale, on the clocks of this process.
     fn live_until(&self, row: &Stored, threshold: Duration) -> jiff::Timestamp {
         self.witness

@@ -63,6 +63,7 @@ impl From<StartOptions> for StoredOptions {
             context_headers: options.context_headers,
             queue: options.queue,
             start_source: options.start_source,
+            start_source_ref: options.start_source_ref,
         }
     }
 }
@@ -114,7 +115,7 @@ fn start_held(
         context_headers: options.context_headers.as_ref(),
         queue: options.queue.as_deref(),
         start_source: options.start_source.as_ref().map(StartSource::as_str),
-        start_source_ref: None,
+        start_source_ref: options.start_source_ref.as_deref(),
     };
     let outcome = start_in_tx(
         tx,
@@ -355,6 +356,7 @@ impl SqliteRuntime {
             context_headers,
             queue,
             start_source,
+            start_source_ref,
         } = options;
         let fields = RunFields {
             memo: memo.as_ref(),
@@ -364,7 +366,7 @@ impl SqliteRuntime {
             context_headers: context_headers.as_ref(),
             queue: queue.as_deref(),
             start_source: start_source.as_ref().map(StartSource::as_str),
-            start_source_ref: None,
+            start_source_ref: start_source_ref.as_deref(),
         };
         self.start_checked(
             workflow_name,

@@ -2135,7 +2135,8 @@ pub(super) async fn start(
     options.completion_callbacks = request.completion_callbacks;
     options.context_headers = request.context_headers;
     // The run stores the queue of the body. A body with no queue runs on
-    // `default`: the build refuses worker queues, so Postgres picks it too.
+    // `default`. A Postgres start takes the first declared queue, which is
+    // `default` unless the code declares another queue first.
     options.queue = request.queue;
     // The binding layer sets the verified tenant, and the new run keeps it.
     // The body cannot set a tenant (issue #1977).
@@ -2378,22 +2379,23 @@ async fn signal_with_start(
             .await;
         return Ok(response);
     }
-    let workflow_id = body.workflow_id.clone();
     let request = SignalWithStartParams {
         workflow_name: workflow_name.clone(),
-        workflow_id: body.workflow_id,
+        workflow_id: body.workflow_id.clone(),
         input: body.start_input.unwrap_or(Value::Null),
         reuse_policy,
         signal_name: body.signal_name,
         signal_payload: body.signal_payload.unwrap_or(Value::Null),
         idempotency_key: body.idempotency_key.clone(),
         queue: body.queue,
+        start_source: None,
+        start_source_ref: None,
     };
     let result = handle.signal_with_start_state(request).await;
     if let Some(row) = signal_with_start_row(&workflow_name, &result) {
         audit.write(&state, &headers, &row).await;
     }
-    Ok(signal_with_start_answer(&workflow_name, &workflow_id, result).0)
+    Ok(signal_with_start_answer(&workflow_name, &body.workflow_id, result).0)
 }
 
 /// Run a signal-with-start, and answer the Postgres response.
