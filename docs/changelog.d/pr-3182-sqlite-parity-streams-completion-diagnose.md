@@ -765,3 +765,17 @@ the keep window. Tests:
 `an_erasure_tombstones_the_update_output_of_an_applied_front_answer`.
 Postgres applies each write on the shard of the run, so it has no such
 copy.
+
+**A late DONE write keeps no output of an erased SQLite run.** A drain can
+apply an await, hold the outcome, and write DONE after the erase route ran.
+The row was still PENDING at the erasure, so the route found no outcome,
+and the late write put the output back. The erase route now records each
+erased run in `harvest_fleet_inbox_erased`, in the transaction of its
+tombstones. Each DONE write checks the record in its own transaction and
+tombstones the row before its commit. Both are immediate transactions, so
+SQLite runs them in turn, and no order leaves the output. The prune removes
+a record after the keep window. A relayed signal that the drain answers
+after the erasure loses its payload in the same way. Tests:
+`a_done_write_after_an_erasure_holds_no_output_of_the_erased_run` and
+`an_erasure_tombstones_the_payload_of_a_relayed_signal`.
+Postgres has no inbox, so this has no Postgres twin.

@@ -549,6 +549,7 @@ apply. An erasure of a run tombstones each payload copy of it in the inbox
 and in the applied set of its file. These are the input of a front start,
 the payload of a signal, the input and the output of an update, and the
 output of an await. Each row stays, so a second post still changes nothing.
+A DONE write that comes after the erasure tombstones its row too.
 [The inbox of the control database](sqlite-backend.md#the-inbox-of-the-control-database)
 has the rules.
 

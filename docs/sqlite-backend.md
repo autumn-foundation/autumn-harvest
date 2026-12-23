@@ -2511,6 +2511,14 @@ row keeps its delivery id, so a second post still changes nothing. Each
 reader still parses the row. A re-apply after a takeover delivers the
 tombstone.
 
+A drain can apply an op before the erasure and write DONE after it. So the
+erase route records each erased run in `harvest_fleet_inbox_erased`, in the
+transaction of its tombstones. Each DONE write checks that record in its
+own transaction, and tombstones the row of an erased run before its commit.
+Both are immediate transactions on the control database, so SQLite runs
+them in turn. In either order, the row keeps no payload of the run. The
+prune removes a record after `rpo_secs + lease_secs`.
+
 A row that an older build wrote names no run, and a start that a debounce,
 a batch or a throttle holds names none either. Such a row keeps its
 payload until the prune removes it, after `rpo_secs + lease_secs`.
