@@ -228,3 +228,38 @@ async fn fire_gc_does_nothing_in_dry_run() {
 
     assert_eq!(fire_sources(&path), [kept]);
 }
+
+/// The fire GC reads at most the configured batch size in one write
+/// transaction, as the Postgres GC does with `RetentionConfig::batch_size`.
+#[tokio::test]
+async fn fire_gc_honours_the_configured_batch_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("batch.db");
+    let mut rt = runtime(&path);
+    let now = Timestamp::now();
+    for _ in 0..5 {
+        insert_orphan_fire(&path, old(now));
+    }
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(0_u32));
+    let sink = std::sync::Arc::clone(&seen);
+    rt.observe_statements(move |trace| {
+        if trace
+            .sql
+            .contains("FROM harvest_completion_trigger_fires f")
+        {
+            *sink.lock().unwrap() += 1;
+        }
+    })
+    .unwrap();
+
+    rt.purge_expired_summaries_in_batches_as_of(now, &hourly(), false, 2)
+        .unwrap();
+    rt.stop_observing_statements().unwrap();
+
+    assert!(fire_sources(&path).is_empty(), "each expired fire goes");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        3,
+        "five fires in batches of two take three reads"
+    );
+}

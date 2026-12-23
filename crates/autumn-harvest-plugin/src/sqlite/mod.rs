@@ -2783,4 +2783,18 @@ mod tests {
         );
         assert_eq!(policy.max_age, None);
     }
+
+    /// The purge takes the Postgres batch size: the runs of one write
+    /// transaction.
+    #[test]
+    fn the_purge_policy_takes_the_postgres_batch_size() {
+        use autumn_harvest::retention::RetentionConfig;
+        let config = RetentionConfig {
+            max_age_secs: Some(60),
+            batch_size: 7,
+            ..RetentionConfig::default()
+        };
+        let policy = driver::purge_policy(&config).expect("an age is set");
+        assert_eq!(policy.batch_size, Some(7));
+    }
 }
