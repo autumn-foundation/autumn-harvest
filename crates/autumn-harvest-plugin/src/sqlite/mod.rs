@@ -1382,17 +1382,14 @@ async fn start(
         spread,
         inbox: inbox.clone(),
     };
-    match runtime {
-        Some(ControlOpen::Opened(runtime)) => boot.drive(*runtime).await?,
-        Some(ControlOpen::Sibling) => boot.stand_by(),
-        None => boot.front()?,
-    }
+    let handoff = boot.begin(runtime).await?;
 
     let boot = FilesBoot {
         registry,
         tick,
         inbox,
         front,
+        handoff,
     };
     if let Some(spread) = boot.start(state, slot, files, tenant_replica).await? {
         let _ = handles.fleet.set(spread);
@@ -1521,6 +1518,8 @@ struct FilesBoot {
     inbox: Option<Arc<inbox::Inbox>>,
     /// Whether this process is a front: it drives no file.
     front: bool,
+    /// The wait for the schedule handoff, on a standby in slot mode.
+    handoff: Option<HandoffGate>,
 }
 
 impl FilesBoot {
@@ -1537,6 +1536,7 @@ impl FilesBoot {
             tick,
             inbox,
             front,
+            handoff,
         } = self;
         Ok(Some(match files {
             Files::Single => return Ok(None),
@@ -1548,6 +1548,9 @@ impl FilesBoot {
                 start_tenants(state, slot, fleet, registry, tick, tenant_replica, inbox).await?
             }
             Files::Slots(fleet, placement) => {
+                if let Some(handoff) = handoff {
+                    handoff.wait().await?;
+                }
                 start_slots(state, slot, fleet, placement, registry, tick, inbox).await?
             }
         }))
@@ -1955,11 +1958,13 @@ enum ControlOpen {
 }
 
 /// Open the control file on a blocking thread, with its code schedules. In
-/// slot mode the code schedules leave the control file instead.
+/// slot mode the code schedules leave the control file instead. Outside
+/// slot mode the open deletes the mark of a complete handoff, because the
+/// control file holds the code schedules again.
 ///
 /// A sibling process that drives the control file keeps it. The probe of
-/// its lock never waits. This process then loads the moved schedules read
-/// only, so its slot files take their state, and it stands by.
+/// its lock never waits. This process then stands by. Its slot files wait
+/// for the handoff of the sibling: see [`HandoffGate`].
 async fn open_control(
     path: PathBuf,
     registry: Arc<Registry>,
@@ -1968,23 +1973,25 @@ async fn open_control(
     tokio::task::spawn_blocking(move || {
         let sibling = || autumn_harvest_sqlite::held_by_another_process(&path).unwrap_or(false);
         if sibling() {
-            return Ok(standby_spread(&spread, &path));
+            return Ok(ControlOpen::Sibling);
         }
         let mut runtime = match Driver::open(&path, &registry) {
             Ok(runtime) => runtime,
             // The sibling took the lock after the probe.
-            Err(_) if sibling() => return Ok(standby_spread(&spread, &path)),
+            Err(_) if sibling() => return Ok(ControlOpen::Sibling),
             Err(error) => return Err(error),
         };
         // No router goes in: the control file mints its own ids.
         runtime.set_fleet_occupancy(spread.occupancy);
-        match &spread.carried {
-            Some(carried) => {
-                boot_hook::reach(&path, boot_hook::BootStep::ControlLocked);
-                slot_schedules::sync_control_schedules(&mut runtime, &registry, carried)?;
-                boot_hook::reach(&path, boot_hook::BootStep::ControlHandedOff);
-            }
-            None => Driver::upsert_code_schedules(&mut runtime, &registry)?,
+        if let Some(carried) = &spread.carried {
+            boot_hook::reach(&path, boot_hook::BootStep::ControlLocked);
+            slot_schedules::sync_control_schedules(&mut runtime, &registry, carried)?;
+            boot_hook::reach(&path, boot_hook::BootStep::ControlHandedOff);
+        } else {
+            Driver::upsert_code_schedules(&mut runtime, &registry)?;
+            runtime.clear_schedule_handoff_mark().map_err(|error| {
+                format!("cannot clear the schedule handoff mark of the control file: {error}")
+            })?;
         }
         Ok::<_, String>(ControlOpen::Opened(Box::new(runtime)))
     })
@@ -1993,16 +2000,74 @@ async fn open_control(
     .map_err(AutumnError::service_unavailable_msg)
 }
 
-/// Load the moved schedules of the control file at `path` read only, for
-/// the slot files of a standby process.
-fn standby_spread(spread: &ControlSpread, path: &Path) -> ControlOpen {
-    if let Some(carried) = &spread.carried
-        && let Err(error) = slot_schedules::load_carried(carried, path)
-    {
-        tracing::warn!(%error, "the slot files of the standby start without the moved schedules");
+/// The wait of a standby process for the handoff of the code schedules.
+///
+/// The sibling that drives the control file moves the code schedules off
+/// it. The standby can see the lock of the sibling before the moves
+/// commit. So its slot files open only after it loads the complete
+/// handoff set. A read error does not end the wait. The takeover of the
+/// control file also ends it, because the takeover writes the mark too.
+struct HandoffGate {
+    control: PathBuf,
+    registry: Arc<Registry>,
+    carried: Arc<slot_schedules::CarriedSchedules>,
+    /// The stop of the standby loop. The shutdown hook fires it.
+    stop: CancellationToken,
+}
+
+impl HandoffGate {
+    /// The first pause between two reads.
+    const FIRST_PAUSE: Duration = Duration::from_millis(20);
+    /// The longest pause between two reads.
+    const MAX_PAUSE: Duration = Duration::from_secs(2);
+    /// How often a long wait logs a warning.
+    const WARN_EVERY: Duration = Duration::from_secs(30);
+
+    /// Wait until the handoff of the control file is complete, and load it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the shutdown comes first. The slot files then
+    /// do not open.
+    async fn wait(self) -> autumn_web::AutumnResult<()> {
+        let mut pause = Self::FIRST_PAUSE;
+        let mut warned = tokio::time::Instant::now();
+        loop {
+            let (control, registry, carried) = (
+                self.control.clone(),
+                Arc::clone(&self.registry),
+                Arc::clone(&self.carried),
+            );
+            let read = tokio::task::spawn_blocking(move || {
+                let read = slot_schedules::load_when_complete(&carried, &control, &registry);
+                boot_hook::reach(&control, boot_hook::BootStep::StandbyRead);
+                read
+            })
+            .await
+            .map_err(|error| AutumnError::service_unavailable_msg(error.to_string()))?;
+            let waiting = match read {
+                Ok(true) => return Ok(()),
+                Ok(false) => "the sibling process has not moved the code schedules yet".to_owned(),
+                Err(error) => error,
+            };
+            if warned.elapsed() >= Self::WARN_EVERY {
+                warned = tokio::time::Instant::now();
+                tracing::warn!(
+                    reason = %waiting,
+                    "the slot files of the standby wait for the schedule handoff of the control file"
+                );
+            }
+            tokio::select! {
+                () = self.stop.cancelled() => {
+                    return Err(AutumnError::service_unavailable_msg(
+                        "the shutdown came before the schedule handoff of the control file",
+                    ));
+                }
+                () = tokio::time::sleep(pause) => {}
+            }
+            pause = (pause * 2).min(Self::MAX_PAUSE);
+        }
     }
-    boot_hook::reach(path, boot_hook::BootStep::StandbyRead);
-    ControlOpen::Sibling
 }
 
 /// Open the token and audit store and the sampling policy store of the
@@ -2071,6 +2136,40 @@ struct ControlBoot {
 }
 
 impl ControlBoot {
+    /// Drive the control file of `runtime`, stand by beside its driver, or
+    /// serve it as a front when `runtime` is `None`.
+    ///
+    /// A standby in slot mode returns the wait of its slot files for the
+    /// schedule handoff of the sibling.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the driver start, or of a front with no
+    /// control database.
+    async fn begin(
+        &self,
+        runtime: Option<ControlOpen>,
+    ) -> autumn_web::AutumnResult<Option<HandoffGate>> {
+        match runtime {
+            Some(ControlOpen::Opened(runtime)) => self.drive(*runtime).await.map(|()| None),
+            Some(ControlOpen::Sibling) => {
+                let stop = self.stand_by();
+                Ok(self
+                    .spread
+                    .carried
+                    .clone()
+                    .filter(|_| self.registry.scheduler_enabled)
+                    .map(|carried| HandoffGate {
+                        control: self.path.clone(),
+                        registry: Arc::clone(&self.registry),
+                        carried,
+                        stop,
+                    }))
+            }
+            None => self.front().map(|()| None),
+        }
+    }
+
     /// Install a front handle of the control file. Its reads open a reader
     /// for each call. Its writes go to the driver process of the control
     /// file through the inbox.
@@ -2190,7 +2289,8 @@ impl ControlBoot {
     ///
     /// The slot files of this process still relay their requests. So the
     /// relay gets a front handle of the control file until the takeover.
-    fn stand_by(&self) {
+    /// Returns the stop of the loop, which the shutdown hook fires.
+    fn stand_by(&self) -> CancellationToken {
         tracing::info!(
             path = %self.path.display(),
             "a sibling process drives the control Harvest file: this process stands by"
@@ -2203,7 +2303,8 @@ impl ControlBoot {
         self.slot
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .standby = Some((stop, task));
+            .standby = Some((stop.clone(), task));
+        stop
     }
 
     /// The standby loop. It ends at the takeover, or when `stop` fires.

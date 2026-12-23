@@ -686,6 +686,20 @@ impl SqliteReader {
         crate::schedule_handoff::list(&self.conn)
     }
 
+    /// The mark of a complete handoff, the schedule names and the handoff
+    /// rows of this file, from one snapshot.
+    ///
+    /// A standby process reads it while a sibling drives the file. Its slot
+    /// files take the moved state only once the handoff is complete.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Corrupt`] for a stored value that does not
+    /// parse, and [`SqliteError::Sqlite`] if the query fails.
+    pub fn schedule_handoff_state(&self) -> SqliteResult<crate::ScheduleHandoffState> {
+        crate::schedule_handoff::state(&self.conn)
+    }
+
     /// One page of the event history of `exec`, oldest first (issue #2489).
     ///
     /// It follows the Postgres cursor contract. See

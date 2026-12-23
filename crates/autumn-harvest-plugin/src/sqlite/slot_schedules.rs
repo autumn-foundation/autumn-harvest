@@ -28,6 +28,22 @@
 //! slot file, one transaction ────── apply the state, and record the take
 //! ```
 //!
+//! The moves of one boot and the mark of a complete handoff commit in one
+//! transaction, also when no schedule moves. A standby process can see the
+//! lock of the owner before that commit. So it waits for the mark, and its
+//! slot files open only after it loads the complete handoff set:
+//!
+//! ```text
+//! standby ── read the control file ─┬─ complete ──── load, then open slots
+//!                                   ├─ not yet ───── wait, then read again
+//!                                   └─ read error ── wait, then read again
+//! ```
+//!
+//! A file whose owner predates the mark has no mark row. Its handoff is
+//! complete when the control file holds no row of a code schedule of the
+//! slot files. Each move deletes its row in the transaction that writes
+//! the handoff row, so that state is never half done.
+//!
 //! Each slot file that the schedule targets registers it, then takes the
 //! pause and the override of the old row. So a paused `all_writable_shards`
 //! schedule stays paused on every slot. A crash at any step loses no state.
@@ -62,8 +78,9 @@ pub struct CarriedSchedules {
     router: ShardRouter,
     /// The slot set, in ascending order.
     slots: Vec<ShardId>,
-    /// The handoff rows of the control file.
-    handoffs: Mutex<HashMap<String, ScheduleHandoff>>,
+    /// The handoff rows of the control file. `None` until a complete set
+    /// loads, so no slot takes a schedule before then.
+    handoffs: Mutex<Option<HashMap<String, ScheduleHandoff>>>,
 }
 
 impl CarriedSchedules {
@@ -85,24 +102,41 @@ impl CarriedSchedules {
             .collect()
     }
 
-    /// Replace the loaded handoffs with `handoffs`.
+    /// Replace the loaded handoffs with `handoffs`, the complete set of the
+    /// control file.
     fn load(&self, handoffs: Vec<ScheduleHandoff>) {
         let handoffs = handoffs
             .into_iter()
             .map(|handoff| (handoff.workflow_name.clone(), handoff))
             .collect();
-        *self.handoffs.lock().unwrap_or_else(PoisonError::into_inner) = handoffs;
+        *self.handoffs.lock().unwrap_or_else(PoisonError::into_inner) = Some(handoffs);
     }
 
     /// The handoff of `name`, if it targets `slot`. A slot that a later
     /// widening adds is no target, so it keeps the code value.
-    fn for_slot(&self, name: &str, slot: ShardId) -> Option<ScheduleHandoff> {
+    ///
+    /// # Errors
+    ///
+    /// Returns a message that names the schedule when no complete set has
+    /// loaded. The state of the schedule is then not known, so the slot
+    /// must not run it with the code values.
+    fn for_slot(&self, name: &str, slot: ShardId) -> Result<Option<ScheduleHandoff>, String> {
         self.handoffs
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(name)
-            .filter(|handoff| handoff.targets.contains(&slot))
-            .cloned()
+            .as_ref()
+            .map(|handoffs| {
+                handoffs
+                    .get(name)
+                    .filter(|handoff| handoff.targets.contains(&slot))
+                    .cloned()
+            })
+            .ok_or_else(|| {
+                format!(
+                    "the slot holds the schedule of {name}: the moved schedules of the control \
+                     file are not loaded"
+                )
+            })
     }
 }
 
@@ -124,8 +158,10 @@ fn slot_code<'a>(registry: &'a Registry, name: &str) -> Option<&'a WorkflowSched
 /// each other code schedule of `registry` off it, into a handoff row. Then
 /// load every handoff row into `carried`.
 ///
-/// Each move commits before any slot file registers the schedule. A
-/// disabled scheduler moves none, as it registers none.
+/// The moves and the mark of a complete handoff commit in one transaction,
+/// before any slot file registers a schedule. The mark commits also when no
+/// schedule moves. A disabled scheduler moves none and writes no mark, as
+/// it registers none.
 ///
 /// # Errors
 ///
@@ -150,14 +186,17 @@ pub fn sync_control_schedules(
     let rows = runtime
         .list_schedules()
         .map_err(|error| cannot("each workflow", error))?;
-    for row in rows {
-        let name = row.workflow_name;
-        let Some(schedule) = slot_code(registry, &name) else {
-            continue;
-        };
-        runtime
-            .hand_off_schedule(&name, &carried.targets(schedule))
-            .map_err(|error| cannot(&name, error))?;
+    let moves: Vec<(String, Vec<ShardId>)> = rows
+        .into_iter()
+        .filter_map(|row| {
+            let targets = carried.targets(slot_code(registry, &row.workflow_name)?);
+            Some((row.workflow_name, targets))
+        })
+        .collect();
+    runtime
+        .hand_off_schedules(&moves)
+        .map_err(|error| cannot("each workflow", error))?;
+    for (name, _) in &moves {
         tracing::info!(schedule = %name, "the code schedule moves off the control file");
     }
     let handoffs = runtime
@@ -168,21 +207,34 @@ pub fn sync_control_schedules(
 }
 
 /// Load every handoff row of the control file at `control` into
-/// `carried`, read only.
+/// `carried`, read only, once the handoff is complete.
 ///
 /// A standby process uses it: a sibling process drives the control file and
-/// moved the code schedules off it. The slot files of the standby then take
-/// the same state.
+/// moves the code schedules off it. The slot files of the standby then take
+/// the same state. Returns `false`, and loads nothing, while the handoff is
+/// not complete. The [module docs](self) say when it is.
 ///
 /// # Errors
 ///
-/// Returns a message when the read fails.
-pub fn load_carried(carried: &CarriedSchedules, control: &std::path::Path) -> Result<(), String> {
-    let handoffs = autumn_harvest_sqlite::SqliteReader::open(control)
-        .and_then(|reader| reader.schedule_handoffs())
+/// Returns a message when the read fails. The caller then waits, as for an
+/// incomplete handoff.
+pub fn load_when_complete(
+    carried: &CarriedSchedules,
+    control: &std::path::Path,
+    registry: &Registry,
+) -> Result<bool, String> {
+    let state = autumn_harvest_sqlite::SqliteReader::open(control)
+        .and_then(|reader| reader.schedule_handoff_state())
         .map_err(|error| format!("cannot read the moved schedules of the control file: {error}"))?;
-    carried.load(handoffs);
-    Ok(())
+    let unmoved = state
+        .schedules
+        .iter()
+        .any(|name| slot_code(registry, name).is_some());
+    if !state.marked && unmoved {
+        return Ok(false);
+    }
+    carried.load(state.handoffs);
+    Ok(true)
 }
 
 /// Register the code schedules of the slot file of `slot`, before its
@@ -238,14 +290,16 @@ pub fn sync_slot_schedules(
 ///
 /// # Errors
 ///
-/// Returns a message that names the schedule when the take fails.
+/// Returns a message that names the schedule when the take fails, or when
+/// no complete handoff set has loaded. The slot then does not open, so its
+/// driver does not run the schedule with the code values.
 fn restore(
     runtime: &mut SqliteRuntime,
     name: &str,
     carried: &CarriedSchedules,
     slot: ShardId,
 ) -> Result<(), String> {
-    let Some(handoff) = carried.for_slot(name, slot) else {
+    let Some(handoff) = carried.for_slot(name, slot)? else {
         return Ok(());
     };
     let taken = runtime.take_schedule_handoff(&handoff).map_err(|error| {
@@ -268,10 +322,24 @@ mod tests {
     use autumn_harvest::canary::CANARY_WORKFLOW_NAME_PREFIX;
     use autumn_harvest::policy::{Schedule, WorkflowSchedule};
 
-    use super::on_slots;
+    use autumn_harvest::shard::ShardRouter;
+    use autumn_harvest::types::ShardId;
+
+    use super::{CarriedSchedules, on_slots};
 
     fn every_minute(name: &str) -> WorkflowSchedule {
         WorkflowSchedule::new(name, Schedule::Interval(Duration::from_secs(60)))
+    }
+
+    #[test]
+    fn a_slot_holds_a_schedule_until_the_handoff_set_loads() {
+        let slot = ShardId::new(0);
+        let carried =
+            CarriedSchedules::new(ShardRouter::new(vec![slot], vec![slot], slot), vec![slot]);
+        let held = carried.for_slot("nightly_report", slot);
+        assert!(held.is_err(), "{held:?}");
+        carried.load(Vec::new());
+        assert!(matches!(carried.for_slot("nightly_report", slot), Ok(None)));
     }
 
     #[test]

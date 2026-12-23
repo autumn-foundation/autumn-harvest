@@ -954,3 +954,19 @@ Postgres attributes a task through its own `worker_id` and
 `sticky_worker_id` columns, and a reclaim clears both. So a Postgres row
 never names the work of another worker, and Postgres needs no change.
 
+
+**A SQLite standby waits for the schedule handoff before its slots open.**
+At the first boot in slot mode, a standby process could see the lock of
+the owner before the owner committed the move of the code schedules. It
+then loaded an empty or partial handoff set, and its slots ran a paused
+schedule with the code values. The owner now moves each schedule and
+writes a mark of a complete handoff in one transaction, also when no
+schedule moves. The standby reads the control file with a capped backoff
+until it sees the mark, and only then opens its slot files. A read error
+keeps it waiting. A control file whose owner predates the mark is complete
+when it holds no code schedule of the slot files. A slot also refuses to
+open while no complete handoff set has loaded. A boot outside slot mode
+deletes the mark. Tests: `a_standby_waits_for_the_handoff_of_the_code_schedules`,
+`the_mark_commits_with_the_moves`, `a_failed_move_writes_no_mark` and
+`a_slot_holds_a_schedule_until_the_handoff_set_loads`. The slot fleet and
+its standby exist only in SQLite, so this has no Postgres twin.

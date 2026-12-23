@@ -600,8 +600,11 @@ its slot:
 
 **The first boot in slot mode moves each code schedule off the control
 file.** One transaction on the control file keeps the pause and the
-override of the old row in a handoff row, and deletes the old row. Each
-boot reads the handoff rows before any slot file opens. Each slot file that
+override of the old row in a handoff row, and deletes the old row. The
+same transaction writes the mark of a complete handoff. Each boot reads the
+handoff rows before any slot file opens. A standby process waits for the
+handoff to commit before its slot files open, also when it sees the lock of
+the owner first. Each slot file that
 the schedule targets registers it. Then one transaction applies the pause
 and the override, and records the take. So a crash loses no operator state,
 and a restart does not restore an old pause over a later change. A crash
