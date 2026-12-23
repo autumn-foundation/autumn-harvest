@@ -1303,3 +1303,17 @@ feature, so both backends share them. Tests: the `build_routing_parity`
 module of the SQLite plugin suite,
 `a_driver_of_an_incompatible_build_leaves_the_decision_to_a_compatible_worker`
 and `a_front_writes_the_build_routing_as_the_driver_process`.
+
+**The SQLite backend honours start idempotency keys.** Each Harvest file
+holds a `harvest_start_idempotency` table, and the claim commits with the
+start. The start route reads the `Idempotency-Key` header or the
+`idempotency_key` body field, with the Postgres checks and the
+`started_fresh` and `deduplicated` flags. In slot mode a keyed start with
+no workflow id goes to the file of its key. A front sends the key with the
+start, MCP task creates and triggers pass theirs, and the driver sweeps
+expired claims each tick. A `Starts` connector binding in the default
+`BrokerCoordinates` mode now builds on SQLite. Tests: the
+`start_idempotency` module of the SQLite integration suite, the
+`start_idempotency_parity` module of the SQLite plugin suite,
+`a_broker_coordinates_redelivery_on_another_process_starts_one_run` and
+`a_front_keyed_start_dedups_on_the_driver_process`.

@@ -326,9 +326,9 @@ async fn verified_tenant_scope(
 /// id. The start handler then applies its own body limit.
 const SLOT_START_BODY_LIMIT: usize = 64 * 1024 * 1024;
 
-/// The fields of a start body that pick its slot: the workflow id, the
-/// idempotency key, and the input that resolves the key of a deferred
-/// start.
+/// The fields of a start body that pick its slot. These are the workflow
+/// id, the idempotency key, and the input. The input resolves the key of a
+/// deferred start.
 #[derive(Deserialize)]
 struct SqliteSlotStartProbe {
     workflow_id: Option<String>,

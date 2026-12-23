@@ -451,6 +451,30 @@ tenant-bound credential. Never set it from caller input.
 History never holds the tenant, so replay does not depend on it. An old
 file gains the column on open, and its rows have no tenant.
 
+### Start idempotency keys
+
+`StartOptions::idempotency_key` dedups a start, as the Postgres start key
+does (issue #808). Two starts with one key and one workflow name return
+one run for the window. The second one returns that run with
+`created: false` and `deduplicated: true`, and writes nothing.
+
+- The scope is `(workflow_name, idempotency_key)`, whatever the workflow
+  id. The check comes before the reuse policy of the workflow id.
+- The window is 24 hours by default.
+  `SqliteRuntime::set_start_idempotency_window` changes it. A claim past
+  the window does not dedup, and the next start of its key writes over it.
+- The claim commits in the start transaction. A start that fails leaves no
+  claim, so a retry starts fresh.
+- A claim whose run retention removed is taken over by the next start.
+- `SqliteRuntime::sweep_expired_start_idempotency` deletes one batch of
+  expired claims. The plugin driver calls it each tick.
+- A tenant start that finds a claim of another tenant returns
+  `SqliteError::TenantConflict`.
+- A key with a debounce, a batch or a throttle start returns
+  `SqliteError::InvalidAdmission`, as the Postgres route refuses it.
+
+The key changes no event, so replay does not see it.
+
 ### Workflow admission options
 
 The runtime honors each admission option of `#[workflow(...)]`, as Postgres

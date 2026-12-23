@@ -1984,6 +1984,37 @@ Four rules differ:
 - An update with no handler writes nothing. Postgres admits it and then
   fails it. The answer is the same `409`.
 
+### Start idempotency
+
+`POST /workflows/{workflow_name}/start` takes a start key in the
+`Idempotency-Key` header or the `idempotency_key` body field. The header
+wins. The checks are the Postgres ones: an empty key, a key over 512
+bytes or a key with the reserved `conn:` prefix is a `400`. A key with a
+throttle, a debounce or a batch is a `400` too.
+
+Two starts with one key and one workflow name return one run for the
+window, 24 hours by default. `HarvestBuilder::start_idempotency_window`
+sets it. A keyed answer carries `started_fresh` and `deduplicated`, as on
+Postgres. A start with no key omits both. A dedup comes before the reuse
+policy, so `reject_duplicate` answers the first run with `200`. A key that
+another tenant committed is a `409` that names no run. The audit row of
+the start records the key.
+
+Each Harvest file holds its own `harvest_start_idempotency` table. The
+claim and the start commit in one transaction, so a failed start leaves
+no claim. A claim whose run retention removed is taken over by the next
+start. The driver deletes expired claims each tick, one batch at a time.
+
+In slot mode a keyed start with no `workflow_id` goes to the file that
+the key picks, so each start of one key reaches one file. A start with a
+`workflow_id` goes to the file of that id, as on Postgres. A key that
+comes with a different workflow id each time can then reach two files.
+A front sends the key with the start through the control inbox, and the
+driver of the file claims it.
+
+On this backend the plugin checks the input schema of a keyed retry before
+the dedup. Postgres answers a committed key first.
+
 ### Activity routes
 
 Each route answers the Postgres body, status codes and texts, and writes
@@ -2467,8 +2498,8 @@ ones.
 - **MCP tasks.** A task reads its live run and its open signal waits from
   the file. An answer is delivered with its input key as the signal key, so
   a retried answer is a no-op. A start key in `Idempotency-Key` or the task
-  `_meta` is refused, as on the start route. SQLite has no start-idempotency
-  table, so a retried start would run twice.
+  `_meta` dedups the start, as on the start route, so a retried create
+  returns the first task.
 - **Webhooks.** A delivery starts or signals through the handle, and
   answers the Postgres envelope. A `SignalsWithStart` target dedupes on the
   binding and the delivery id. The `queue` of the binding is the queue of
@@ -2478,11 +2509,10 @@ ones.
   before it. The `queue` of a binding is the queue of a new run, as on
   Postgres. A poison message lands in `harvest_connector_dead_letters` in
   the Harvest file. A redelivery adds no second record. The loops record no
-  metric, because SQLite has no telemetry registry.
-
-| Refused at build | Why |
-| --- | --- |
-| a `Starts` connector binding in `BrokerCoordinates` mode, the default | SQLite has no start-idempotency table. Set `IdempotencyMode::WorkflowId` |
+  metric, because SQLite has no telemetry registry. A `Starts` binding in
+  `BrokerCoordinates` mode, the default, passes the key of the coordinates
+  as a start key. So a redelivery starts no second run, also when the
+  mapper gives it another workflow id, as on Postgres.
 
 Before startup each surface answers `503`, never the Postgres path. A
 webhook `503` releases its replay key, so the provider retries.
@@ -2518,7 +2548,7 @@ Postgres, and that page is one of those that stay off.
 - A route refuses a query parameter that it does not read with a `400`.
   Postgres ignores it. `/history` ignores it, as on Postgres. `/result`
   refuses it on both backends. A start option this backend cannot honour, such as
-  `priority`, `start_at` or the `Idempotency-Key` header, is a `400`
+  `priority` or `start_at`, is a `400`
   that names it. Neither is ever an empty `200`.
 - An empty request body is the default body. Postgres needs a JSON body.
 - A signal idempotency key dedupes across the whole run chain. Postgres
@@ -2644,7 +2674,6 @@ no-op would let an app believe a protection or a feature is on.
 
 | Option or mode | Issue |
 | --- | --- |
-| A `Starts` connector binding in `BrokerCoordinates` mode | [#2948](https://github.com/autumn-foundation/autumn-harvest/issues/2948): see [MCP, webhooks and connectors](#mcp-webhooks-and-connectors) |
 | `harvest.sqlite.path`, `sqlite_per_tenant()` or `sqlite_slots` with `harvest.mode = "split"` / `"external"` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472): no effect in that mode |
 | `sqlite_slots` together with `sqlite_per_tenant()` | both modes write slot keys to one wake table. See [Slot mode](#slot-mode) |
 | `sqlite_per_tenant()` in an app with no `[database.fleet]` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472) |
@@ -2665,8 +2694,7 @@ These options do nothing on SQLite, because they tune Postgres machinery that
 this backend does not have: `worker(..)` other than
 `max_concurrent_sessions`, `labels`, `cost_hold`, `build_id` and
 `max_workflow_pause_duration`,
-`load_shed`, `ramp_guard`,
-`start_idempotency_window`, the durable-route limits, the status
+`load_shed`, `ramp_guard`, the durable-route limits, the status
 thresholds and `harvest.outbox.claim_ttl_ms`.
 
 ## Tests
