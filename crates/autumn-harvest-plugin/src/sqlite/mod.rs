@@ -1483,6 +1483,7 @@ impl WorkersBoot {
             in_use_sessions: 0,
             owner,
             pid: i64::from(std::process::id()),
+            driven_files: "[]".to_owned(),
         };
         let heartbeat = workers::Heartbeat {
             workers: registry,

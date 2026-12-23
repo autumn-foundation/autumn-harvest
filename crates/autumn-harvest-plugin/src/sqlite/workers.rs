@@ -14,6 +14,10 @@
 //!
 //! - `shard_assignments` holds the slots that the process drives now. The
 //!   control file is shard `65535` in slot mode, and shard `0` otherwise.
+//! - `driven_files` names each file that the process drives now: the
+//!   control file, each slot file and each tenant file. A tenant file has
+//!   no shard, so only this column names it. The detail and the pinned list
+//!   read the files that it names.
 //! - A slot file that a drain closes has no driver. A sibling process then
 //!   opens it on its next request or wake, as after any close.
 //! - The control file keeps its driver through a drain. A standby takes it
@@ -81,6 +85,26 @@ const PINNED_PAGE: u32 = 500;
 
 /// The most task ids that a worker detail names per file.
 const ACTIVE_TASK_LIMIT: u32 = 1000;
+
+/// The name of the control file in `driven_files`.
+const CONTROL_FILE: &str = "control";
+
+/// One file that a process drives, as `driven_files` stores it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct DrivenFile {
+    /// [`CONTROL_FILE`], or the fleet key name of a slot or tenant file.
+    file: String,
+}
+
+/// One file that this process drives now.
+struct Driven {
+    /// The shard of the file. A tenant file has none.
+    shard: Option<i32>,
+    /// The name of the file in `driven_files`.
+    file: DrivenFile,
+    /// The Harvest file.
+    path: PathBuf,
+}
 
 /// The registry, the beat witness and what the routes read.
 pub struct Workers {
@@ -240,11 +264,31 @@ impl Workers {
         path.exists().then_some(path)
     }
 
-    /// The files of the shards of `stored`.
+    /// The Harvest file of a stored file name, if it exists.
+    fn path_of(&self, state: &ApiState, file: &DrivenFile) -> Option<PathBuf> {
+        let path = if file.file == CONTROL_FILE {
+            self.control_path.clone()
+        } else {
+            let fleet = state.fleet.get()?.database_fleet();
+            let key = fleet.key_for_name(&file.file).ok()?;
+            tenant_harvest_file(&fleet.path_of(&key))
+        };
+        path.exists().then_some(path)
+    }
+
+    /// The files that `stored` drives. A row of an older build names no
+    /// file, so its shards name them.
     fn files_of(&self, state: &ApiState, stored: &Stored) -> Vec<PathBuf> {
-        shards_of(&stored.shard_assignments)
-            .into_iter()
-            .filter_map(|shard| self.file_of(state, shard))
+        let files = driven_files_of(&stored.driven_files);
+        if files.is_empty() {
+            return shards_of(&stored.shard_assignments)
+                .into_iter()
+                .filter_map(|shard| self.file_of(state, shard))
+                .collect();
+        }
+        files
+            .iter()
+            .filter_map(|file| self.path_of(state, file))
             .collect()
     }
 }
@@ -300,6 +344,12 @@ fn timestamp(ms: i64) -> jiff::Timestamp {
 /// The JSON of a stored text column, or `fallback` when it does not parse.
 fn json_of(text: &str, fallback: Value) -> Value {
     serde_json::from_str(text).unwrap_or(fallback)
+}
+
+/// The files of a stored `driven_files` text. A text that does not parse
+/// names none.
+fn driven_files_of(text: &str) -> Vec<DrivenFile> {
+    serde_json::from_str(text).unwrap_or_default()
 }
 
 /// The shard ids of a stored `shard_assignments` text.
@@ -396,15 +446,17 @@ impl Heartbeat {
 
     /// Write one beat, and act on a drain of an operator.
     async fn tick(&self, drain_seen: &mut Option<i64>) -> Result<Flow, String> {
-        let driven = self.driven();
-        let in_flight = in_flight(driven.iter().map(|(_, path)| path.clone()).collect()).await;
+        let driven = driven(&self.state);
+        let in_flight = in_flight(driven.iter().map(|file| file.path.clone()).collect()).await;
         let now = jiff::Timestamp::now().as_millisecond();
-        let mut shards: Vec<i32> = driven.iter().filter_map(|(shard, _)| *shard).collect();
+        let mut shards: Vec<i32> = driven.iter().filter_map(|file| file.shard).collect();
         shards.sort_unstable();
         shards.dedup();
+        let files: Vec<&DrivenFile> = driven.iter().map(|file| &file.file).collect();
         let beat = Beat {
             now,
             shard_assignments: json!(shards).to_string(),
+            driven_files: json!(files).to_string(),
             in_flight_count: in_flight,
             ..self.template.clone()
         };
@@ -438,28 +490,38 @@ impl Heartbeat {
         tracing::info!(worker_id = %row.worker_id, "the drained worker released its files");
         Ok(Flow::Stopped)
     }
+}
 
-    /// The files that this process drives now, each with its shard. A
-    /// tenant file has no shard.
-    fn driven(&self) -> Vec<(Option<i32>, PathBuf)> {
-        let mut driven = Vec::new();
-        // A front process runs no heartbeat, so the control handle here
-        // is a driver.
-        if let Some(handle) = self.state.handle.get() {
-            driven.push((Some(control_shard(&self.state)), handle.path().to_owned()));
-        }
-        if let Some(fleet) = self.state.fleet.get() {
-            for key in fleet.open_tenants() {
-                let path = tenant_harvest_file(&fleet.database_fleet().path_of(&key));
-                let shard = match key {
-                    FleetDbKey::Slot(slot) => Some(i32::from(slot)),
-                    FleetDbKey::Tenant { .. } => None,
-                };
-                driven.push((shard, path));
-            }
-        }
-        driven
+/// The files that the process of `state` drives now. A tenant file has no
+/// shard.
+fn driven(state: &ApiState) -> Vec<Driven> {
+    let mut driven = Vec::new();
+    // A front process runs no heartbeat, so the control handle here
+    // is a driver.
+    if let Some(handle) = state.handle.get() {
+        driven.push(Driven {
+            shard: Some(control_shard(state)),
+            file: DrivenFile {
+                file: CONTROL_FILE.to_owned(),
+            },
+            path: handle.path().to_owned(),
+        });
     }
+    if let Some(fleet) = state.fleet.get() {
+        for key in fleet.open_tenants() {
+            let path = tenant_harvest_file(&fleet.database_fleet().path_of(&key));
+            let shard = match key {
+                FleetDbKey::Slot(slot) => Some(i32::from(slot)),
+                FleetDbKey::Tenant { .. } => None,
+            };
+            driven.push(Driven {
+                shard,
+                file: DrivenFile { file: key.name() },
+                path,
+            });
+        }
+    }
+    driven
 }
 
 /// The `RUNNING` tasks of the files at `paths`.
@@ -833,6 +895,7 @@ mod tests {
             in_use_sessions: 0,
             owner: "h".to_owned(),
             beat,
+            driven_files: "[]".to_owned(),
         }
     }
 

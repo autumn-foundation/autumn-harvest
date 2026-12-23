@@ -891,3 +891,15 @@ the run, and the pinned row takes it with the stored state. A file from
 before the column reads `default`. Test:
 `pinned_names_the_queue_of_each_run`. The Postgres handler reads the stored
 queue already, so the fix is on SQLite only.
+
+**A SQLite worker names the work of its tenant files.** In a per-tenant
+deployment the heartbeat counts the tasks of each open tenant file, but a
+tenant file has no shard. `GET /workers/{worker_id}` and its pinned list
+read the files of the shards only, so they read the control file and named
+no tenant work. The registry row now keeps a `driven_files` list with each
+driven file, the tenant files included, and the routes read it. An open of
+a control database from an older build adds the column, and an open that
+loses the race to add it still starts. Tests:
+`a_worker_names_the_work_of_each_tenant_file_it_drives` and
+`a_column_add_after_a_stale_check_still_opens_the_registry`. Tenant files
+exist only in SQLite, so this has no Postgres twin.

@@ -2021,6 +2021,11 @@ and the drain audit rows follow Postgres.
 - **`shard_assignments` names the files that the process drives.** Each
   slot file adds its shard, and the control file adds `65535` in slot mode.
   A single file is shard `0`. A tenant file adds no shard.
+- **`driven_files` names each driven file, the tenant files included.**
+  The row keeps the control file, each slot file and each tenant file.
+  `GET /workers/{id}` and `GET /workers/{id}/pinned` read the files that it
+  names, so a tenant run counts on the worker that drives its file. A row
+  from an older build names no file, so the routes read its shards.
 - **A row goes stale on two signs.** Its heartbeat is older than twice the
   heartbeat interval, and its beat counter stays the same for that window
   on the monotonic clock of the reader. So a step of a wall clock does not
