@@ -286,6 +286,7 @@ impl Workers {
             .map(|row| OwnedRow {
                 row: self.row_of(row, threshold),
                 owner: row.owner.clone(),
+                scheduler: row.fires_schedules(),
             })
             .collect())
     }
@@ -403,6 +404,46 @@ impl Workers {
     }
 }
 
+/// The worker that drives one Harvest file now, as the registry shows it.
+#[derive(Debug, Clone)]
+pub(super) struct FileDriver {
+    /// The worker id of the driving process.
+    pub(super) worker_id: String,
+    /// The labels of the worker.
+    pub(super) labels: HashMap<String, String>,
+}
+
+impl Workers {
+    /// The worker that drives the Harvest file at `path` now, or `None`.
+    ///
+    /// A row names the file only on the signs that the module docs list.
+    /// So a stale row, a `Stopped` row and a row whose slot lease lapsed name
+    /// no driver. A failed read of the registry names none.
+    pub(super) async fn driver_of(&self, state: &ApiState, path: &Path) -> Option<FileDriver> {
+        let rows = self.registry.rows().await.ok()?;
+        for row in &rows {
+            if self
+                .current_files(state, row)
+                .await
+                .iter()
+                .any(|file| file == path)
+            {
+                return Some(FileDriver {
+                    worker_id: row.worker_id.clone(),
+                    labels: serde_json::from_str(&row.labels).unwrap_or_default(),
+                });
+            }
+        }
+        None
+    }
+}
+
+/// The worker that drives the Harvest file at `path` now, as the registry
+/// of `state` shows it. `None` before the registry opens.
+pub(super) async fn driver_of(state: &ApiState, path: &Path) -> Option<FileDriver> {
+    state.workers.get()?.driver_of(state, path).await
+}
+
 /// The files that one row names, with its worker and its heartbeat.
 struct Claim {
     worker_id: String,
@@ -510,6 +551,8 @@ pub(super) struct OwnedRow {
     pub(super) row: WorkerRow,
     /// The slot owner of the host, or the host name.
     pub(super) owner: String,
+    /// Whether the process fires schedules.
+    pub(super) scheduler: bool,
 }
 
 /// How a claimant of the task market looks to this process.
@@ -1169,6 +1212,7 @@ mod tests {
             owner: "h".to_owned(),
             beat,
             driven_files: "[]".to_owned(),
+            scheduler: 1,
         }
     }
 

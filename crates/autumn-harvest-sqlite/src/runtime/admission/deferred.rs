@@ -54,6 +54,11 @@ pub(super) struct StoredOptions {
     /// `default`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) queue: Option<String>,
+    /// The start source of the admission. The fire records it. A row held
+    /// before this field records none, or the `batch` source of a batch
+    /// start item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) start_source: Option<autumn_harvest::types::StartSource>,
 }
 
 /// The callback targets of two admissions of one held start: the targets

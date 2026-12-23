@@ -1,5 +1,6 @@
 //! The start transaction and the start matrix.
 
+use autumn_harvest::types::StartSource;
 use autumn_harvest::{
     ExecutionId, WorkflowCommand, WorkflowEvent, WorkflowIdReusePolicy, WorkflowInfo,
 };
@@ -209,6 +210,7 @@ pub(super) fn start_slot(
 ) -> SqliteResult<SlotStart> {
     let key = schedule::schedule_key(workflow_name, fresh.mint.schedule_slot());
     let workflow_id = schedule::slot_workflow_id(&key, slot);
+    let mint = fresh.mint;
     match start_in_tx(
         conn,
         workflow_name,
@@ -226,6 +228,13 @@ pub(super) fn start_slot(
                 schedule::ORIGIN_SCHEDULED,
                 Some(slot.saturating_mul(1000)),
             )?;
+            stamp_schedule_source(
+                conn,
+                outcome.exec_id,
+                workflow_name,
+                schedule::ORIGIN_SCHEDULED,
+                mint,
+            )?;
             Ok(SlotStart {
                 exec_id: outcome.exec_id,
                 state: "RUNNING".to_string(),
@@ -242,6 +251,29 @@ pub(super) fn start_slot(
         }),
         Err(err) => Err(err),
     }
+}
+
+/// Record the start source of `exec`, a run of the schedule of
+/// `workflow_name` with the dispatch origin `origin`.
+///
+/// A backfill records the `backfill` source. A tick and a manual trigger
+/// record the `schedule` source. The reference is the schedule id, as the
+/// Postgres fire records it. The id names the schedule row of the slot of
+/// `mint`.
+pub(super) fn stamp_schedule_source(
+    conn: &Connection,
+    exec: autumn_harvest::ExecutionId,
+    workflow_name: &str,
+    origin: &str,
+    mint: IdMint<'_>,
+) -> SqliteResult<()> {
+    let source = if origin == crate::schedule_backfill::ORIGIN_BACKFILL {
+        StartSource::Backfill
+    } else {
+        StartSource::Schedule
+    };
+    let schedule_id = schedule::schedule_id_on(workflow_name, mint.schedule_slot()).to_string();
+    store::stamp_start_source(conn, exec, source.as_str(), Some(&schedule_id))
 }
 
 /// Apply the `(workflow_name, workflow_id)` reuse matrix inside the caller's

@@ -64,3 +64,17 @@ backend = ["postgres", "sqlite"]
 kind = ["ddl"]
 tables = ["harvest_fleet_workers"]
 measured = "unmeasured"
+
+["has_scheduler_column"]
+driver = "setup"
+backend = ["postgres", "sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_workers"]
+measured = "unmeasured"
+
+["add_missing_scheduler_column"]
+driver = "setup"
+backend = ["postgres", "sqlite"]
+kind = ["ddl"]
+tables = ["harvest_fleet_workers"]
+measured = "unmeasured"

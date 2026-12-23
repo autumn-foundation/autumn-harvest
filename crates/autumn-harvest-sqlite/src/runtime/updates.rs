@@ -1,6 +1,7 @@
 //! Update ingress.
 
 use autumn_harvest::context::WorkflowContext;
+use autumn_harvest::types::StartSource;
 use autumn_harvest::{
     ExecutionId, HistoryMatch, HistoryMatcher, UpdateHandlerInfo, UpdateId, WorkflowEvent,
     WorkflowHistoryPolicy,
@@ -352,7 +353,13 @@ impl SqliteRuntime {
             FreshRun {
                 config: &config,
                 started_at: now,
-                fields: RunFields::default(),
+                // The reference is the idempotency key, or else the workflow
+                // id, as on Postgres.
+                fields: RunFields {
+                    start_source: Some(StartSource::UpdateWithStart.as_str()),
+                    start_source_ref: Some(idempotency_key.unwrap_or(workflow_id)),
+                    ..RunFields::default()
+                },
                 input_check: None,
                 admission,
                 gated: false,

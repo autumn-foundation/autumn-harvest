@@ -368,7 +368,11 @@ impl HarvestFleet {
                 ))
             })?;
         let codecs = registry.codecs.clone();
+        // The retention of a front runs no pass. It keeps the archiver of
+        // the app, so the archived-history read of a front reads the same
+        // archive.
         let retention = Retention::for_tenant(&registry.retention)
+            .with_archiver(&registry)
             .in_tenant_file(key.tenant().map(ToString::to_string));
         drop(registry);
         let front =

@@ -666,7 +666,7 @@ pub(crate) fn open_reader(
 ///
 /// The canary registers its probe workflows, its activity, its schedules
 /// and a retention override, as on Postgres. Each schedule has the single
-/// writer shape that the file stores.
+/// writer shape, so the probe starts on the `default` queue of the file.
 fn with_canary(
     builder: HarvestBuilder,
     cfg: Option<&crate::canary::CanaryConfig>,
@@ -1491,6 +1491,7 @@ impl WorkersBoot {
             owner,
             pid: i64::from(std::process::id()),
             driven_files: "[]".to_owned(),
+            scheduler: self.registry.scheduler_enabled,
         };
         self.serve_market(&registry, slot, handles);
         let heartbeat = workers::Heartbeat {
@@ -2344,6 +2345,9 @@ impl ControlBoot {
     /// A front handle of the control file, or `None` with no control
     /// database. Its reads open a reader for each call. Its writes go
     /// through the inbox to the driver process of the control file.
+    ///
+    /// Its retention runs no pass. It keeps the archiver of the app, so the
+    /// archived-history read of a front reads the same archive.
     fn front_handle(&self) -> Option<HarvestSqlite> {
         let inbox = self.inbox.as_ref()?;
         let registry = &self.registry;
@@ -2352,7 +2356,7 @@ impl ControlBoot {
             self.path.clone(),
             Arc::clone(&self.catalog),
             registry.codecs.clone(),
-            Arc::new(Retention::new(&registry.retention)),
+            Arc::new(Retention::new(&registry.retention).with_archiver(registry)),
             front,
         ))
     }

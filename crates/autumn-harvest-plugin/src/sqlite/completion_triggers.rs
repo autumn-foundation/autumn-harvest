@@ -34,15 +34,15 @@ pub fn routes(flags: &HarvestApiState) -> Router<ApiState> {
 }
 
 /// `GET /admin/completion-triggers`: each trigger of the file, the oldest
-/// first.
+/// first. The reader serves it, so a front process lists the triggers that
+/// the driver of the file stores.
 async fn list(
     State(state): State<ApiState>,
 ) -> Result<Json<Vec<CompletionTriggerView>>, AutumnError> {
     let triggers = state
         .handle()?
-        .run(|runtime| runtime.completion_triggers())
+        .read(autumn_harvest_sqlite::SqliteReader::completion_triggers)
         .await
-        .and_then(|read| read.map_err(HarvestSqliteError::Sqlite))
         .map_err(map_error)?;
     Ok(Json(triggers))
 }

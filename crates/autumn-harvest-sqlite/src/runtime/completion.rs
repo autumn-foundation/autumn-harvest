@@ -676,3 +676,17 @@ impl super::SqliteRuntime {
         self.forget_sealed_strikes()
     }
 }
+
+impl crate::SqliteReader {
+    /// The triggers of this file, the oldest first, as
+    /// [`SqliteRuntime::completion_triggers`](super::SqliteRuntime::completion_triggers)
+    /// reads them. A process that does not drive the file reads them here.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error, or [`SqliteError::Corrupt`] for a
+    /// damaged row.
+    pub fn completion_triggers(&self) -> SqliteResult<Vec<CompletionTriggerView>> {
+        stored::list(&self.conn)
+    }
+}

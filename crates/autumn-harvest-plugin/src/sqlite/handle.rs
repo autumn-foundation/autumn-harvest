@@ -1009,11 +1009,14 @@ impl HarvestSqlite {
 
     /// Every held queue with its held backlog, oldest hold first.
     ///
+    /// The reader serves it, so a front handle reads the holds that the
+    /// driver of the file stores.
+    ///
     /// # Errors
     ///
-    /// Returns a persistence error or [`HarvestSqliteError::Stopped`].
+    /// Returns a persistence error.
     pub async fn list_paused_queues(&self) -> Result<Vec<PausedQueue>, HarvestSqliteError> {
-        Ok(self.run(|runtime| runtime.list_paused_queues()).await??)
+        self.read(SqliteReader::list_paused_queues).await
     }
 
     /// Call a query handler. The replay runs on this task, not the driver.
@@ -1477,6 +1480,9 @@ pub struct Catalog {
     pub worker_labels: HashMap<String, String>,
     /// The `requires` of each `#[activity]` that declares one, by name.
     pub requirements: HashMap<String, String>,
+    /// The activities that a circuit breaker of the driver tracks, sorted.
+    /// A local activity runs inline, so no breaker tracks it.
+    pub breaker_tracked: Vec<String>,
     /// The configuration that `GET /admin/config` reports.
     pub effective_config:
         Option<std::sync::Arc<autumn_harvest::effective_config::EffectiveConfigView>>,
@@ -1586,6 +1592,17 @@ impl Catalog {
                 .iter()
                 .filter_map(|info| Some((info.name.to_owned(), info.requires?.to_owned())))
                 .collect(),
+            breaker_tracked: {
+                let mut tracked: Vec<String> = registry
+                    .activities
+                    .iter()
+                    .filter(|info| info.circuit_breaker.is_some() && !info.is_local)
+                    .map(|info| info.name.to_owned())
+                    .collect();
+                tracked.sort();
+                tracked.dedup();
+                tracked
+            },
             effective_config: registry.effective_config.clone(),
             state: Arc::downgrade(&registry.state),
         }

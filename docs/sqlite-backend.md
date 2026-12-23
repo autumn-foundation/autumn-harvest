@@ -369,9 +369,35 @@ An oversized start input (over the 2 MiB default cap) is rejected with
 
 `ctx.info().start_source` is `Unknown` on this backend, and
 `ctx.info().continued_from` is `None` (issue #2082). The worker does not read
-the `start_source` column. The store sets that column for a batch, a fork, a
-reset and a re-run only, and it records no continue-as-new predecessor. So
-`Entity::run` keeps the input of every start, from any caller.
+the `start_source` column. So `Entity::run` keeps the input of every start,
+from any caller.
+
+The store sets the `start_source` column with the Postgres values. A list
+and a describe read it. Each start path below records its source and its
+reference in `start_source_ref`:
+
+| Start path | `start_source` | `start_source_ref` |
+|------------|----------------|--------------------|
+| `StartOptions::start_source` | the value it names | none |
+| The HTTP start route | `api` | none |
+| A schedule tick or a manual trigger | `schedule` | the schedule id |
+| A schedule backfill | `backfill` | the schedule id |
+| A child | `child` | the parent run |
+| A continue-as-new successor | `continue_as_new` | the predecessor run |
+| A workflow retry | the source of the failed run | its reference |
+| Signal-with-start, update-with-start | `signal_with_start`, `update_with_start` | the idempotency key, else the workflow id |
+| A batch start item | `batch` | none |
+| A reset, a fork, a rerun, a completion trigger | `reset`, `fork`, `rerun`, `completion_trigger` | the source run |
+
+A held start keeps the source of its admission until its fire. A start
+through `start_workflow` or a `StartOptions` with no source records none,
+as a Postgres client start with no source records `unknown`. A read shows a
+run with no source as `unknown`.
+
+The gap: a webhook start, a broker connector start, an outbox relay start
+and a DAG trigger record no source on this backend. A read shows each as
+`unknown`. Postgres records `webhook`, `broker`, `outbox` and `schedule`
+for these.
 
 A start input, memo, signal payload or update input nested over
 `MAX_PAYLOAD_DEPTH` (100) levels is rejected with `SqliteError::PayloadTooDeep` before anything is

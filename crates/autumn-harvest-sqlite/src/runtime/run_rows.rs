@@ -89,6 +89,12 @@ pub(super) struct RunFields<'a> {
     /// The task queue of a caller start. The start copies it into the
     /// [`store::RunConfig`] of the run, which stores it.
     pub(super) queue: Option<&'a str>,
+    /// How the run started, as the Postgres `start_source` column records
+    /// it. `None` stores no source.
+    pub(super) start_source: Option<&'a str>,
+    /// The run or the key that the run started from, as the Postgres
+    /// `start_source_ref` column records it.
+    pub(super) start_source_ref: Option<&'a str>,
 }
 
 /// Insert a `RUNNING` row for `exec` and its `WorkflowStarted` event. A
@@ -128,6 +134,9 @@ pub(super) fn insert_run(
             context_headers: fresh.fields.context_headers,
         },
     )?;
+    if let Some(source) = fresh.fields.start_source {
+        store::stamp_start_source(conn, exec, source, fresh.fields.start_source_ref)?;
+    }
     store::append_event(
         conn,
         exec,
@@ -355,6 +364,9 @@ pub(super) fn start_retry(
     // A retry is the same logical run. It keeps the memo, the search
     // attributes (issue #2027) and the schedule (issue #2031), as on Postgres.
     store::copy_inherited_fields(conn, exec, successor)?;
+    // A retry also keeps the start source and its reference, as on Postgres.
+    // It is not a new start of its own.
+    store::copy_start_source(conn, exec, successor)?;
     queue::move_all_signals_to_retry(conn, exec, successor)?;
     store::append_event(
         conn,

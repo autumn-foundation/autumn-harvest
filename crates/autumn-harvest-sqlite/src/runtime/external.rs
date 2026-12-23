@@ -287,3 +287,20 @@ impl SqliteRuntime {
         external_task::list(&self.conn, filter)
     }
 }
+
+impl crate::SqliteReader {
+    /// The external handoffs that `filter` selects, as
+    /// [`SqliteRuntime::list_external_handoffs`](super::SqliteRuntime::list_external_handoffs)
+    /// reads them. A process that does not drive the file reads them here.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error, or [`SqliteError::Corrupt`] for a row
+    /// that does not decode.
+    pub fn list_external_handoffs(
+        &self,
+        filter: &ExternalHandoffFilter,
+    ) -> SqliteResult<Vec<ExternalHandoff>> {
+        external_task::list(&self.conn, filter)
+    }
+}
