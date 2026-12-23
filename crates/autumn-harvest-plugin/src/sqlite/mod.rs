@@ -661,7 +661,7 @@ pub(crate) fn open_reader(
 ///
 /// The canary registers its probe workflows, its activity, its schedules
 /// and a retention override, as on Postgres. Each schedule has the single
-/// writer shape that the file stores.
+/// writer shape, so the probe starts on the `default` queue of the file.
 fn with_canary(
     builder: HarvestBuilder,
     cfg: Option<&crate::canary::CanaryConfig>,

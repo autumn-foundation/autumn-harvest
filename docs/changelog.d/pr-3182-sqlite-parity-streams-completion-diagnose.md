@@ -915,3 +915,11 @@ compares it with the nearest float of the bound. The SQLite docs state
 that limit. Tests: `a_bound_keeps_every_digit_against_a_stored_integer`,
 `a_decimal_reads_its_integer_neighbours_exactly` and the list tests
 above.
+
+**The canary tests read the SQLite schedule contract.** SQLite now stores
+the Postgres probe schedule, which asks for every writable shard. One file
+fires it once. A plugin test still expected a refusal. It now stores both
+shapes, fires one slot of each and compares the runs. The SQLite canary
+keeps its own shape, because that shape starts the probe on the `default`
+queue. Tests: `the_single_writer_schedule_opens_on_a_sqlite_runtime` and
+`each_probe_shape_fires_once_on_a_sqlite_file`.

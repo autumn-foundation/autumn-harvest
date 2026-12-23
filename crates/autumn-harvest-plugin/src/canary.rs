@@ -476,10 +476,10 @@ pub enum ProbeSchedule {
 /// [`register_canary`] with the probe schedule of a backend.
 ///
 /// The probe workflows, the activity and the retention overrides are the
-/// same on each backend. Only the schedule shape differs. A SQLite file has
-/// one writer and no shard, and its schedules run on the `default` queue.
-/// The probe input still names the probe queue, so the probe dispatches its
-/// activity there.
+/// same on each backend. Only the schedule shape differs. A SQLite file
+/// stores both shapes, and each one fires once per slot on one file. The
+/// SQLite shape starts the probe on the `default` queue. The probe input
+/// still names the probe queue, so the probe dispatches its activity there.
 #[must_use]
 pub fn register_canary_on(
     mut builder: HarvestBuilder,
@@ -518,8 +518,8 @@ pub fn register_canary_on(
         // Schedule the probe so that it never piles up (AC6), with a per-run
         // deadline (AC6). The input carries the queue so the probe workflow
         // dispatches its activity there. On Postgres the schedule fires on
-        // every writable shard (AC4), on the probe queue. A SQLite file has
-        // one writer, so its schedule fires once, on the `default` queue.
+        // every writable shard (AC4), on the probe queue. A SQLite file is
+        // one writable shard, so each shape fires once there.
         let mut ws = WorkflowSchedule::new(wf_name.clone(), Schedule::Interval(cfg.interval()))
             .with_overlap_policy(OverlapPolicy::Skip)
             .with_execution_timeout(per_probe_timeout)
@@ -1265,8 +1265,9 @@ mod tests {
         assert_eq!(s.queue_name, "default");
     }
 
-    /// A SQLite runtime stores each schedule of the SQLite shape. It
-    /// refuses the Postgres shape, which asks for every writable shard.
+    /// A SQLite runtime stores each schedule of the SQLite shape. It also
+    /// stores the Postgres shape, which asks for every writable shard: one
+    /// file is one writable shard, so it stores one row of that schedule.
     #[cfg(feature = "sqlite")]
     #[test]
     fn the_single_writer_schedule_opens_on_a_sqlite_runtime() {
@@ -1282,10 +1283,88 @@ mod tests {
             rt.upsert_schedule(schedule).unwrap();
         }
         let postgres = register_canary(HarvestBuilder::default(), &cfg);
-        assert!(
-            rt.upsert_schedule(&postgres.workflow_schedules()[0])
-                .is_err()
-        );
+        let shape = &postgres.workflow_schedules()[0];
+        assert!(shape.all_writable_shards);
+        rt.upsert_schedule(shape).unwrap();
+        let rows = rt.list_schedules().unwrap();
+        assert_eq!(rows.len(), 2, "one row for each probe");
+        let row = rows
+            .iter()
+            .find(|row| row.workflow_name == shape.workflow_name)
+            .expect("the row of the Postgres shape");
+        assert_eq!(row.config.queue_name, shape.queue_name);
+    }
+
+    /// The runs that one slot of the probe schedules of `builder` starts on
+    /// one SQLite file, with the stored schedule of `name`.
+    #[cfg(feature = "sqlite")]
+    async fn one_slot_on_a_file(
+        builder: &HarvestBuilder,
+        name: &str,
+    ) -> (
+        Vec<autumn_harvest_sqlite::ExecutionSummary>,
+        autumn_harvest_sqlite::ScheduleSummary,
+    ) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicI64, Ordering};
+
+        let clock = Arc::new(AtomicI64::new(1_700_000_040_000));
+        let mut rt = autumn_harvest_sqlite::SqliteRuntime::open_in_memory().unwrap();
+        let now = Arc::clone(&clock);
+        rt.set_clock(move || Timestamp::from_millisecond(now.load(Ordering::SeqCst)).unwrap());
+        for info in builder.workflow_infos() {
+            rt.register_workflow(info);
+        }
+        for info in builder.activity_infos() {
+            rt.register_activity(info);
+        }
+        for schedule in builder.workflow_schedules() {
+            rt.upsert_schedule(schedule).unwrap();
+        }
+        let find = |rt: &autumn_harvest_sqlite::SqliteRuntime| {
+            rt.list_schedules()
+                .unwrap()
+                .into_iter()
+                .find(|row| row.workflow_name == name)
+                .unwrap_or_else(|| panic!("a stored schedule for {name}"))
+        };
+        let due = find(&rt).next_run_at.expect("a due slot");
+        clock.store(due.as_millisecond(), Ordering::SeqCst);
+        rt.poll_once().await.unwrap();
+        let runs = rt
+            .list_executions(&autumn_harvest_sqlite::ExecutionFilter::new().workflow_name(name))
+            .unwrap()
+            .executions;
+        let stored = find(&rt);
+        (runs, stored)
+    }
+
+    /// A SQLite runtime stores the Postgres shape, which asks for every
+    /// writable shard. One file is one writable shard, so the schedule
+    /// fires once per slot, as the SQLite shape does. The two shapes differ
+    /// in the queue of the stored row only: the Postgres shape keeps the
+    /// probe queue, and the SQLite shape keeps `default`.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn each_probe_shape_fires_once_on_a_sqlite_file() {
+        let cfg = CanaryConfig::new(Duration::from_secs(30))
+            .with_queues(vec!["default".to_string(), "email".to_string()]);
+        let name = "__harvest_canary_probe__email";
+        let single =
+            register_canary_on(HarvestBuilder::default(), &cfg, ProbeSchedule::SingleWriter);
+        let postgres = register_canary(HarvestBuilder::default(), &cfg);
+        assert!(canary_schedule(&postgres, name).all_writable_shards);
+
+        let (single_runs, single_row) = one_slot_on_a_file(&single, name).await;
+        let (postgres_runs, postgres_row) = one_slot_on_a_file(&postgres, name).await;
+        assert_eq!(single_runs.len(), 1, "one fire of the SQLite shape");
+        assert_eq!(postgres_runs.len(), 1, "one fire of the Postgres shape");
+        for row in [&single_row, &postgres_row] {
+            assert_eq!(row.input, serde_json::json!({ "queue": "email" }));
+            assert!(matches!(row.overlap_policy, OverlapPolicy::Skip));
+        }
+        assert_eq!(single_row.config.queue_name, "default");
+        assert_eq!(postgres_row.config.queue_name, "email");
     }
 
     // ── build_canary_report (pure read-model, no DB) ─────────────────────────
