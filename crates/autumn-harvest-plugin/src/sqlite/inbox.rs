@@ -1419,6 +1419,82 @@ mod tests {
         driver.shutdown().await;
     }
 
+    /// A single-file deployment drains the control file only, through its
+    /// control loop. That loop prunes too. Once the keep window passes, a
+    /// DONE front row and its applied row go. A PENDING row stays.
+    ///
+    /// The window outlasts the wait of the front for its answer. A shorter
+    /// window could prune the DONE row before the front reads it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_control_loop_prunes_done_rows_and_their_applied_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = Arc::new(
+            Inbox::open(control(dir.path()), Duration::from_secs(2))
+                .await
+                .expect("the inbox table"),
+        );
+        let (harvest, driver) = file(&dir.path().join("control.harvest.db"), 1);
+        let live = target(&harvest).await;
+        let waiting = InboxOp::Await {
+            await_id: autumn_harvest::types::ExternalAwaitId::new(),
+            target: live,
+        };
+        inbox
+            .post_to("waiting", CONTROL_KEY, -1, &waiting)
+            .await
+            .expect("post");
+        let stop = CancellationToken::new();
+        let task = ControlInbox::new(harvest.clone(), Arc::clone(&inbox))
+            .spawn(Duration::from_millis(20), stop.clone());
+
+        let signalled_run = target(&harvest).await;
+        let front = super::super::front::Front::new(Arc::clone(&inbox), CONTROL_KEY.to_owned(), -1);
+        let routed = front
+            .signal(signalled_run, "go".to_owned(), json!("front"), None)
+            .await
+            .expect("the front signal");
+        assert!(routed.delivered);
+
+        let rows = |state: &'static str| {
+            let path = dir.path().join("control.db");
+            move || {
+                rusqlite::Connection::open(&path)
+                    .unwrap()
+                    .query_row(
+                        "SELECT COUNT(*) FROM harvest_fleet_inbox WHERE state = ?1",
+                        [state],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .unwrap()
+            }
+        };
+        let applied = || {
+            let harvest = harvest.clone();
+            async move {
+                harvest
+                    .run(|runtime: &mut SqliteRuntime| runtime.inbox_applied_before(i64::MAX, 100))
+                    .await
+                    .expect("the driver")
+                    .expect("the read")
+            }
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while rows("DONE")() > 0 || applied().await.iter().any(|id| id.starts_with("front:")) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the control loop never pruned the DONE row: {} DONE, applied {:?}",
+                rows("DONE")(),
+                applied().await,
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(rows("PENDING")(), 1, "the waiting row stays");
+        assert!(inbox.outcome("waiting").await.unwrap().is_none());
+        stop.cancel();
+        task.await.expect("the control loop");
+        driver.shutdown().await;
+    }
+
     /// The driver applies a row, and its process dies before the row is
     /// DONE. The next drain reads the applied set of the file. It marks the
     /// row DONE with the stored outcome and applies nothing again.
