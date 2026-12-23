@@ -2329,6 +2329,10 @@ jobs:
       # crate once.
       - name: Clippy autumn-harvest-plugin (sqlite feature)
         run: cargo clippy -p autumn-harvest-plugin --features sqlite,oidc,mcp,webhooks,connectors --lib --test sqlite_plugin --test sqlite_plugin_fleet --test sqlite_plugin_fleet_replica --test sqlite_plugin_fleet_wake --test sqlite_plugin_split --test sqlite_plugin_agent --test sqlite_plugin_slots --test sqlite_plugin_processes --test inbound_pq_tls -- -D warnings
+      # The test profile turns on `cfg(test)`, so this step checks the unit
+      # tests of the SQLite modules. The step above checks the library only.
+      - name: Clippy autumn-harvest-plugin (sqlite feature, unit tests)
+        run: cargo clippy -p autumn-harvest-plugin --features sqlite,oidc,mcp,webhooks,connectors --lib --profile test -- -D warnings
       # The same targets with no `oidc` and no trigger features, for the
       # code that those features turn off.
       - name: Clippy autumn-harvest-plugin (sqlite feature only)
