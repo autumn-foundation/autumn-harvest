@@ -263,6 +263,24 @@ pub(super) fn write_targets(
     Ok(targets)
 }
 
+/// The files of a fan-out write that `scope` selects: every file, or the
+/// file of the shard `scope`. A scope that no file serves selects no file,
+/// as a Postgres pool with no such shard does. A write never creates a
+/// missing slot file, which holds no row.
+pub(super) fn scoped_files(state: &ApiState, scope: Option<i32>) -> FanOut<'_> {
+    let mut targets = files(state, false);
+    targets.shards = scoped_shards(state, scope).into_iter();
+    targets
+}
+
+/// The shards that [`scoped_files`] visits, in ascending order.
+pub(super) fn scoped_shards(state: &ApiState, scope: Option<i32>) -> Vec<i32> {
+    expected(state)
+        .into_iter()
+        .filter(|shard| scope.is_none_or(|wanted| wanted == *shard))
+        .collect()
+}
+
 /// The open files of a reader that visits the shards in any order.
 #[derive(Default)]
 struct Held {

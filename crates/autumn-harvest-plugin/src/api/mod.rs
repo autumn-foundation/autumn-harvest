@@ -179,6 +179,8 @@ pub(crate) use dlq::{
     DlqBulkSelector, ParsedBulkDlqRequest, RedriveApiBody, dlq_bulk_empty_filter_response,
     dlq_bulk_flash, dlq_form_redirect, parse_bulk_dlq_request, parse_bulk_replay_request,
 };
+#[cfg(feature = "sqlite")]
+pub(crate) use dlq_bulk::{fan_out_rows, fan_out_spread_secs};
 pub use eligibility::{
     EligibilityShardError, EligibilitySummary, EligibleWorkerInfo, IneligibleWorkerInfo,
     QueueEligibilityResponse, ShardEligibilityResponse, TaskEligibilityResponse,

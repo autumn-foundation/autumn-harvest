@@ -183,22 +183,13 @@ impl SqliteRuntime {
     ///
     /// Returns a persistence error.
     pub fn count_bulk_filter_matches(&self, selection: &DeadLetterSelection) -> SqliteResult<i64> {
-        Ok(i64::try_from(self.bulk_matches(selection)?.0).unwrap_or(i64::MAX))
+        count_bulk_matches(&self.conn, selection)
     }
 
-    /// The match count of `selection` and the ids of its rows, oldest
-    /// first, up to its limit. A cause dimension filters before the limit,
-    /// as on Postgres.
+    /// The match count of `selection` and the ids of its rows. See
+    /// [`bulk_matches`].
     fn bulk_matches(&self, selection: &DeadLetterSelection) -> SqliteResult<(usize, Vec<Uuid>)> {
-        let filter = &selection.filter;
-        let rows: Vec<Uuid> = stored::bulk_candidates(&self.conn, selection)?
-            .into_iter()
-            .filter(|(_, error)| filter.cause_matches(error))
-            .map(|(id, _)| id)
-            .collect();
-        let limit = usize::try_from(filter.effective_limit()).unwrap_or(usize::MAX);
-        let matched = rows.len();
-        Ok((matched, rows.into_iter().take(limit).collect()))
+        bulk_matches(&self.conn, selection)
     }
 
     /// Replay the dead letters that `selection` matches, as the Postgres
@@ -291,8 +282,7 @@ impl SqliteRuntime {
     ///
     /// Returns a persistence error.
     pub fn count_redrive_filter_matches(&self, filter: &RedriveFilter) -> SqliteResult<i64> {
-        let rows = stored::redrive_candidates(&self.conn, filter)?;
-        Ok(i64::try_from(rows.len()).unwrap_or(i64::MAX))
+        count_redrive_matches(&self.conn, filter)
     }
 
     /// Redrive the dead letter `id`, as the Postgres `redrive_dead_letter`
@@ -500,6 +490,67 @@ impl SqliteReader {
     ) -> SqliteResult<DlqAggregatePartial> {
         aggregate(&self.conn, params)
     }
+
+    /// The dead letter `id`, or `None` when this file does not hold it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error, or a corrupt stored value.
+    pub fn dead_letter(&self, id: Uuid) -> SqliteResult<Option<DeadLetter>> {
+        stored::get(&self.conn, id)
+    }
+
+    /// The number of rows that `selection` matches, as
+    /// [`SqliteRuntime::count_bulk_filter_matches`] counts them.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub fn count_bulk_filter_matches(&self, selection: &DeadLetterSelection) -> SqliteResult<i64> {
+        count_bulk_matches(&self.conn, selection)
+    }
+
+    /// The number of rows that `filter` matches, as
+    /// [`SqliteRuntime::count_redrive_filter_matches`] counts them.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub fn count_redrive_filter_matches(&self, filter: &RedriveFilter) -> SqliteResult<i64> {
+        count_redrive_matches(&self.conn, filter)
+    }
+}
+
+/// The match count of `selection` on `conn` and the ids of its rows, oldest
+/// first, up to its limit. A cause dimension filters before the limit, as
+/// on Postgres.
+fn bulk_matches(
+    conn: &rusqlite::Connection,
+    selection: &DeadLetterSelection,
+) -> SqliteResult<(usize, Vec<Uuid>)> {
+    let filter = &selection.filter;
+    let rows: Vec<Uuid> = stored::bulk_candidates(conn, selection)?
+        .into_iter()
+        .filter(|(_, error)| filter.cause_matches(error))
+        .map(|(id, _)| id)
+        .collect();
+    let limit = usize::try_from(filter.effective_limit()).unwrap_or(usize::MAX);
+    let matched = rows.len();
+    Ok((matched, rows.into_iter().take(limit).collect()))
+}
+
+/// The number of rows on `conn` that `selection` matches, before its limit.
+fn count_bulk_matches(
+    conn: &rusqlite::Connection,
+    selection: &DeadLetterSelection,
+) -> SqliteResult<i64> {
+    Ok(i64::try_from(bulk_matches(conn, selection)?.0).unwrap_or(i64::MAX))
+}
+
+/// The number of rows on `conn` that `filter` matches, before its cap.
+fn count_redrive_matches(conn: &rusqlite::Connection, filter: &RedriveFilter) -> SqliteResult<i64> {
+    let rows = stored::redrive_candidates(conn, filter)?;
+    Ok(i64::try_from(rows.len()).unwrap_or(i64::MAX))
 }
 
 /// The aggregate of the dead letters on `conn`, as the Postgres

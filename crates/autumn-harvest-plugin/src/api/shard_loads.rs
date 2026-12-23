@@ -5,7 +5,7 @@ use super::errors::map_error;
 use super::list_query::observe_shards;
 use super::schedules::build_schedule_fanout;
 use super::state::HarvestApiState;
-use crate::shard_fanout::{FanoutRows, ShardObservation, collect_fanout_rows};
+use crate::shard_fanout::{FanoutRows, ShardObservation, collect_fanout_rows, newest_first};
 use autumn_harvest::dlq;
 use autumn_harvest::error::HarvestError;
 use autumn_harvest::models::{DeadLetter, HarvestSchedule};
@@ -65,23 +65,9 @@ pub(super) fn build_dead_letter_fanout(
     observations: Vec<ShardObservation<DeadLetter>>,
     limit: i64,
 ) -> FanoutRows<DeadLetter> {
-    let FanoutRows {
-        mut rows,
-        status,
-        unavailable_shards,
-    } = collect_fanout_rows(observations);
-    rows.sort_by(|left, right| {
-        right
-            .failed_at
-            .cmp(&left.failed_at)
-            .then_with(|| right.id.cmp(&left.id))
-    });
-    rows.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
-    FanoutRows {
-        rows,
-        status,
-        unavailable_shards,
-    }
+    newest_first(collect_fanout_rows(observations), limit, |row| {
+        (row.failed_at, row.id)
+    })
 }
 
 pub(super) async fn replay_dead_letter_from_shards(
