@@ -3020,18 +3020,26 @@ mod tests {
     #[test]
     fn an_unsupported_start_option_is_refused_by_name() {
         let request = SqliteStartBody {
-            queue: Some("q".into()),
             priority: Some(json!("high")),
+            fairness_key: Some("k".into()),
             ..SqliteStartBody::default()
         };
         let error = request.refuse_unsupported().unwrap_err();
         assert_eq!(error.status(), StatusCode::BAD_REQUEST);
         let message = error.to_string();
         assert!(
-            message.contains("queue") && message.contains("priority"),
+            message.contains("priority") && message.contains("fairness_key"),
             "{message}"
         );
         assert!(SqliteStartBody::default().refuse_unsupported().is_ok());
+        let queued = SqliteStartBody {
+            queue: Some("q".into()),
+            ..SqliteStartBody::default()
+        };
+        assert!(
+            queued.refuse_unsupported().is_ok(),
+            "a start queue is honored"
+        );
     }
 
     #[test]

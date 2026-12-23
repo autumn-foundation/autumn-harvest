@@ -22,11 +22,7 @@ use crate::schedule::{OVERRIDE_REFUSALS, SCHEDULE_REFUSALS};
 
 /// Each refused or ignored option of the runtime, with the issue that ports
 /// it. Remove an entry when its gap closes. Never add one.
-const RUNTIME_GAPS: &[(&str, u32)] = &[
-    ("ActivityInfo.default_queue", 2948),
-    ("WorkflowSchedule.queue_name", 2948),
-    ("WorkflowSchedulePatch.queue_name", 2948),
-];
+const RUNTIME_GAPS: &[(&str, u32)] = &[];
 
 /// Each refusal that Postgres makes too, with its reason. It is not a gap.
 const SHARED: &[(&str, &str)] = &[(

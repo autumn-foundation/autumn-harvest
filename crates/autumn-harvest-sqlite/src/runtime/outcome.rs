@@ -146,6 +146,10 @@ pub struct StartOptions {
     /// activities read them. A child and each successor run inherit them.
     /// `None` gives the run an empty map.
     pub context_headers: Option<HashMap<String, String>>,
+    /// The task queue of a new run. `None` runs it on `default`, as the
+    /// Postgres start does with no worker queue. A successor, a retry and a
+    /// child keep it.
+    pub queue: Option<String>,
 }
 
 impl StartOptions {
@@ -205,6 +209,13 @@ impl StartOptions {
     #[must_use]
     pub fn context_headers(mut self, headers: HashMap<String, String>) -> Self {
         self.context_headers = Some(headers);
+        self
+    }
+
+    /// Set the task queue of the new run, as the `queue` field documents it.
+    #[must_use]
+    pub fn queue(mut self, queue: impl Into<String>) -> Self {
+        self.queue = Some(queue.into());
         self
     }
 }

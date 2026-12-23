@@ -55,6 +55,10 @@ mod ops_parity;
 #[path = "sqlite_plugin/trigger_parity.rs"]
 mod trigger_parity;
 
+#[cfg(all(feature = "mcp", feature = "webhooks", feature = "connectors"))]
+#[path = "sqlite_plugin/queue_parity.rs"]
+mod queue_parity;
+
 #[path = "sqlite_plugin/outbox.rs"]
 mod outbox;
 

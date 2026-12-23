@@ -158,6 +158,7 @@ impl SqliteRuntime {
             tenant,
             completion_callbacks,
             context_headers,
+            queue: _,
         } = options;
         let fields = RunFields {
             memo: memo.as_ref(),

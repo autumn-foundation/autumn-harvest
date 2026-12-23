@@ -1823,8 +1823,8 @@ mod tests {
     use super::{ACTIVE_RUNS_SQL, OverrideFieldsJson, active_runs, slot_workflow_id};
     use crate::{schema, store};
 
-    /// A row from before the new keys still parses, and an unknown key is
-    /// damage.
+    /// A row from before the new keys still parses, a queue reads back, and
+    /// an unknown key is damage.
     #[test]
     fn an_old_override_row_still_parses() {
         let old: OverrideFieldsJson =
@@ -1832,7 +1832,9 @@ mod tests {
         let fields = old.into_fields();
         assert_eq!(fields.max_active_runs, Some(2));
         assert!(fields.input.is_none() && fields.calendar.is_none());
-        assert!(serde_json::from_str::<OverrideFieldsJson>(r#"{"queue_name":"q"}"#).is_err());
+        let queued: OverrideFieldsJson = serde_json::from_str(r#"{"queue_name":"q"}"#).unwrap();
+        assert_eq!(queued.into_fields().queue_name.as_deref(), Some("q"));
+        assert!(serde_json::from_str::<OverrideFieldsJson>(r#"{"queue":"q"}"#).is_err());
     }
 
     /// An absent key, a JSON null and a value read back apart. A null input

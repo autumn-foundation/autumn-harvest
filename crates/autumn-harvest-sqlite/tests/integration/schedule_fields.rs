@@ -24,7 +24,7 @@ use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest::types::ShardId;
 use autumn_harvest_sqlite::{
     ExecutionFilter, ExecutionSummary, ScheduleDecision, ScheduleSummary, ScheduleTrigger,
-    SqliteError, SqliteRuntime, Stored, schedule_id, schedule_id_on,
+    SqliteRuntime, Stored, schedule_id, schedule_id_on,
 };
 use jiff::Timestamp;
 use serde_json::json;
@@ -186,8 +186,8 @@ async fn assert_replays(history: Vec<WorkflowEvent>, name: &str) {
     );
 }
 
-// Each field that Postgres accepts is stored and reported. Only the queue
-// field stays refused.
+// Each field that Postgres accepts is stored and reported, the queue
+// included.
 #[tokio::test]
 async fn every_field_that_postgres_accepts_is_stored() {
     let mut rt = SqliteRuntime::open_in_memory().unwrap();
@@ -220,12 +220,9 @@ async fn every_field_that_postgres_accepts_is_stored() {
     assert_eq!(row.retry_policy.map(|p| p.max_attempts), Some(3));
     assert_eq!(row.runs_started, 0);
 
-    let refused = every_minute("tick").with_queue_name("other");
-    let err = rt.upsert_schedule(&refused).unwrap_err();
-    assert!(
-        matches!(&err, SqliteError::Unsupported(m) if m.starts_with("WorkflowSchedule.queue_name —")),
-        "{err}"
-    );
+    rt.upsert_schedule(&every_minute("tick").with_queue_name("other"))
+        .expect("a schedule queue is honored");
+    assert_eq!(summary(&rt, "tick").config.queue_name, "other");
     rt.upsert_schedule(&every_minute("tick").with_all_writable_shards())
         .expect("all_writable_shards is honored");
 }
