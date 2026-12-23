@@ -524,3 +524,13 @@ Postgres. A run that sleeps on a future timer stays out unless
 reason on both backends, so the rule has one copy. Slot mode merges the
 files. Tests: the `stalled_parity` module of the SQLite plugin suite,
 twins of `stalled_workflow_tests`.
+
+**SQLite stamps a signal arrival on the runtime clock.** Each SQLite signal
+call stamped `received_at` from the wall clock. The drive arms a deadline
+timer on the runtime clock that `set_clock` sets. So after `set_clock`, a
+signal sent before its deadline could lose to the timeout. `send_signal`,
+`send_signal_idempotent`, `send_signal_by_workflow_id` and
+`signal_with_start` now stamp from the runtime clock. Postgres has no
+settable clock, so its signal-before-deadline tests are the twins. Tests:
+the four `*_before_the_deadline_wins_under_a_runtime_clock` tests in the
+SQLite `signal_timeout` suite.
