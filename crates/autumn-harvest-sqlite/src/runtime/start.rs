@@ -161,6 +161,7 @@ impl SqliteRuntime {
             context_headers,
             queue,
             start_source,
+            start_source_ref,
         } = options;
         let fields = RunFields {
             memo: memo.as_ref(),
@@ -170,7 +171,7 @@ impl SqliteRuntime {
             context_headers: context_headers.as_ref(),
             queue: queue.as_deref(),
             start_source: start_source.as_ref().map(StartSource::as_str),
-            start_source_ref: None,
+            start_source_ref: start_source_ref.as_deref(),
         };
         self.start_workflow_with_policy_inner(
             workflow_name,

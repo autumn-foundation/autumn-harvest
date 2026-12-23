@@ -570,7 +570,11 @@ fn database(error: &diesel::result::Error) -> DrainError {
 }
 
 fn options_of(row: &DueRow) -> Result<StartOptions, String> {
-    let mut options = StartOptions::new().workflow_id(row.workflow_id.clone());
+    // The relay records the `outbox` source with no reference, as the
+    // Postgres dispatcher does.
+    let mut options = StartOptions::new()
+        .workflow_id(row.workflow_id.clone())
+        .start_source(autumn_harvest::StartSource::Outbox);
     if let Some(memo) = &row.memo {
         options.memo = Some(serde_json::from_str(memo).map_err(|error| format!("memo: {error}"))?);
     }

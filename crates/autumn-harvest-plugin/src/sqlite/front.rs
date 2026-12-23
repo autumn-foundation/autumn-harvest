@@ -95,6 +95,10 @@ pub struct WireStartOptions {
     /// stores no source, as the older build did.
     #[serde(default)]
     start_source: Option<autumn_harvest::StartSource>,
+    /// A row of an older build has no reference. It reads as `None`, which
+    /// stores no reference, as the older build did.
+    #[serde(default)]
+    start_source_ref: Option<String>,
 }
 
 impl From<StartOptions> for WireStartOptions {
@@ -109,6 +113,7 @@ impl From<StartOptions> for WireStartOptions {
             context_headers,
             queue,
             start_source,
+            start_source_ref,
         } = options;
         Self {
             workflow_id,
@@ -120,6 +125,7 @@ impl From<StartOptions> for WireStartOptions {
             context_headers,
             queue,
             start_source,
+            start_source_ref,
         }
     }
 }
@@ -136,6 +142,7 @@ impl From<WireStartOptions> for StartOptions {
             context_headers,
             queue,
             start_source,
+            start_source_ref,
         } = wire;
         Self {
             workflow_id,
@@ -147,6 +154,7 @@ impl From<WireStartOptions> for StartOptions {
             context_headers,
             queue,
             start_source,
+            start_source_ref,
         }
     }
 }
@@ -1688,7 +1696,8 @@ mod tests {
             .completion_callbacks(json!([{ "url": "https://example.test/done" }]))
             .context_headers([("trace".to_owned(), "t-1".to_owned())].into())
             .queue("bulk")
-            .start_source(autumn_harvest::StartSource::Api);
+            .start_source(autumn_harvest::StartSource::Api)
+            .start_source_ref("ref-1");
         let op = FrontOp::Start {
             workflow_name: "flow".to_owned(),
             input: Value::Null,
@@ -1709,6 +1718,7 @@ mod tests {
             context_headers,
             queue,
             start_source,
+            start_source_ref,
         } = options.into();
         assert_eq!(workflow_id, sent.workflow_id);
         assert_eq!(reuse_policy, sent.reuse_policy);
@@ -1719,5 +1729,6 @@ mod tests {
         assert_eq!(context_headers, sent.context_headers);
         assert_eq!(queue, sent.queue);
         assert_eq!(start_source, sent.start_source);
+        assert_eq!(start_source_ref, sent.start_source_ref);
     }
 }

@@ -847,6 +847,13 @@ pub struct SignalWithStartParams {
     pub idempotency_key: Option<String>,
     /// The task queue of a new run. `None` runs on `default`.
     pub queue: Option<String>,
+    /// The start source of a new run. `None` records
+    /// `signal_with_start`. A webhook or a broker trigger sets its own
+    /// source, as on Postgres.
+    pub start_source: Option<autumn_harvest::StartSource>,
+    /// The start source reference of a new run. `None` records the
+    /// idempotency key, else the workflow id, as on Postgres.
+    pub start_source_ref: Option<String>,
 }
 
 /// An owned update-with-start request. See [`UpdateWithStart`].
@@ -1943,17 +1950,23 @@ fn signal_with_start(
     runtime: &mut SqliteRuntime,
     request: SignalWithStartParams,
 ) -> SqliteResult<Started<SignalWithStartOutcome>> {
-    let outcome = runtime.signal_with_start(SignalWithStart {
-        workflow_name: &request.workflow_name,
-        workflow_id: &request.workflow_id,
-        input: request.input,
-        reuse_policy: request.reuse_policy,
-        signal_name: &request.signal_name,
-        signal_payload: request.signal_payload,
-        idempotency_key: request.idempotency_key.as_deref(),
-        tenant: None,
-        queue: request.queue.as_deref(),
-    })?;
+    let outcome = runtime.signal_with_start_sourced(
+        SignalWithStart {
+            workflow_name: &request.workflow_name,
+            workflow_id: &request.workflow_id,
+            input: request.input,
+            reuse_policy: request.reuse_policy,
+            signal_name: &request.signal_name,
+            signal_payload: request.signal_payload,
+            idempotency_key: request.idempotency_key.as_deref(),
+            tenant: None,
+            queue: request.queue.as_deref(),
+        },
+        request
+            .start_source
+            .unwrap_or(autumn_harvest::StartSource::SignalWithStart),
+        request.start_source_ref.as_deref(),
+    )?;
     Ok(Started::read(runtime, outcome.exec_id, outcome))
 }
 

@@ -378,9 +378,10 @@ reference in `start_source_ref`:
 
 | Start path | `start_source` | `start_source_ref` |
 |------------|----------------|--------------------|
-| `StartOptions::start_source` | the value it names | none |
-| The HTTP start route | `api` | none |
+| `StartOptions::start_source` and `start_source_ref` | the value it names | the value it names, else none |
+| The HTTP start route, the MCP start tool | `api` | none |
 | A schedule tick or a manual trigger | `schedule` | the schedule id |
+| A DAG trigger, from the route or the MCP tool | `schedule` | the DAG schedule id |
 | A schedule backfill | `backfill` | the schedule id |
 | A child | `child` | the parent run |
 | A continue-as-new successor | `continue_as_new` | the predecessor run |
@@ -388,16 +389,15 @@ reference in `start_source_ref`:
 | Signal-with-start, update-with-start | `signal_with_start`, `update_with_start` | the idempotency key, else the workflow id |
 | A batch start item | `batch` | none |
 | A reset, a fork, a rerun, a completion trigger | `reset`, `fork`, `rerun`, `completion_trigger` | the source run |
+| A webhook start | `webhook` | none |
+| A webhook signal-with-start | `webhook` | the delivery key `{path}:{signal}:{delivery}`, else the workflow id |
+| A broker connector start or signal-with-start | `broker` | the rendered coordinates of the message, such as `orders:3:91` |
+| An outbox relay start | `outbox` | none |
 
 A held start keeps the source of its admission until its fire. A start
 through `start_workflow` or a `StartOptions` with no source records none,
 as a Postgres client start with no source records `unknown`. A read shows a
 run with no source as `unknown`.
-
-The gap: a webhook start, a broker connector start, an outbox relay start
-and a DAG trigger record no source on this backend. A read shows each as
-`unknown`. Postgres records `webhook`, `broker`, `outbox` and `schedule`
-for these.
 
 A start input, memo, signal payload or update input nested over
 `MAX_PAYLOAD_DEPTH` (100) levels is rejected with `SqliteError::PayloadTooDeep` before anything is

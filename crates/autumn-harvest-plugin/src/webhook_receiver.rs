@@ -630,7 +630,8 @@ fn namespaced_key(path: &str, signal_name: &str, delivery_id: &str) -> String {
 /// signal-with-start response, so [`reshape_dispatch_response`] reads it
 /// unchanged. Before startup it answers `503`, which releases the replay
 /// key, so the provider retries. The queue of the binding reaches the run,
-/// as on Postgres.
+/// as on Postgres. A new run records the `webhook` source, as the
+/// Postgres delegation does.
 #[cfg(feature = "sqlite")]
 async fn sqlite_dispatch(
     api_state: &HarvestApiState,
@@ -660,6 +661,7 @@ async fn sqlite_dispatch(
                 Some(workflow_id),
                 payload.clone(),
                 queue,
+                webhook_provenance(),
             )
             .await
         }
@@ -675,10 +677,22 @@ async fn sqlite_dispatch(
                 payload.clone(),
                 delivery_id.map(|delivery_id| namespaced_key(path, signal_name, delivery_id)),
                 queue,
+                webhook_provenance(),
             )
             .await
         }
     })
+}
+
+/// The provenance of a webhook run on SQLite. A start records no
+/// reference. A signal-with-start records its namespaced delivery key, as
+/// on Postgres.
+#[cfg(feature = "sqlite")]
+const fn webhook_provenance() -> crate::sqlite::triggers::Provenance {
+    crate::sqlite::triggers::Provenance {
+        source: autumn_harvest::StartSource::Webhook,
+        source_ref: None,
+    }
 }
 
 /// The Postgres build has no SQLite handle.

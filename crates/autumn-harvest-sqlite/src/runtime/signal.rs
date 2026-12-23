@@ -229,6 +229,25 @@ impl SqliteRuntime {
         &mut self,
         request: SignalWithStart<'_>,
     ) -> SqliteResult<SignalWithStartOutcome> {
+        self.signal_with_start_sourced(request, StartSource::SignalWithStart, None)
+    }
+
+    /// [`signal_with_start`](Self::signal_with_start) for a start path with
+    /// its own source, as a webhook or a broker delegation on Postgres.
+    ///
+    /// A fresh run records `source`. Its reference is `source_ref`, else the
+    /// idempotency key, else the workflow id, as the Postgres core resolves
+    /// it. An attach records nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`signal_with_start`](Self::signal_with_start).
+    pub fn signal_with_start_sourced(
+        &mut self,
+        request: SignalWithStart<'_>,
+        source: StartSource,
+        source_ref: Option<&str>,
+    ) -> SqliteResult<SignalWithStartOutcome> {
         let SignalWithStart {
             workflow_name,
             workflow_id,
@@ -294,11 +313,9 @@ impl SqliteRuntime {
             FreshRun {
                 config: &config,
                 started_at: now,
-                // The reference is the idempotency key, or else the workflow
-                // id, as on Postgres.
                 fields: RunFields {
-                    start_source: Some(StartSource::SignalWithStart.as_str()),
-                    start_source_ref: Some(idempotency_key.unwrap_or(workflow_id)),
+                    start_source: Some(source.as_str()),
+                    start_source_ref: Some(source_ref.or(idempotency_key).unwrap_or(workflow_id)),
                     ..RunFields::default()
                 },
                 input_check: input_check.as_ref(),

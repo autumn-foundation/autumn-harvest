@@ -13,6 +13,7 @@ use autumn_harvest::policy::{OverlapPolicy, Schedule, WorkflowSchedule};
 use autumn_harvest::schedule_patch::{
     ScheduleOverrideFields, ScheduleOverridePatch, WorkflowSchedulePatch,
 };
+use autumn_harvest::types::StartSource;
 use autumn_harvest::{DagInfo, WorkflowIdReusePolicy};
 use serde_json::Value;
 
@@ -168,10 +169,19 @@ impl SqliteRuntime {
         let policy = self.workflow_policies.get(dag_name);
         let workflow_id = format!("{dag_name}-{}", uuid::Uuid::new_v4());
         let effects = super::completion::terminal_effects!(self);
+        // A trigger records the `schedule` source, as the Postgres trigger
+        // does. The reference is the id of the DAG schedule row.
+        let schedule_ref = scheduled
+            .as_ref()
+            .map(|_| schedule::schedule_id_on(dag_name, effects.mint.schedule_slot()).to_string());
         let fresh = FreshRun {
             config: &config,
             started_at: now,
-            fields: RunFields::default(),
+            fields: RunFields {
+                start_source: Some(StartSource::Schedule.as_str()),
+                start_source_ref: schedule_ref.as_deref(),
+                ..RunFields::default()
+            },
             input_check: None,
             admission: policy
                 .as_ref()

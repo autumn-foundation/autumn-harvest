@@ -1115,11 +1115,34 @@ records the Postgres source and reference. A backfill records `backfill`,
 a retry keeps the source of the run that it retries, and a held start
 keeps the source of its admission. `StartOptions::start_source` names the
 source of a caller start, and a front start carries it to the owner of
-the file. A webhook, a connector, an outbox relay and a DAG start still
-record no source, and the backend docs state that gap. Tests: the twins in
+the file. Tests: the twins in
 `start_provenance.rs`, `a_route_start_reads_the_api_source`,
 `a_route_start_on_each_slot_file_reads_the_api_source` and
 `a_front_start_keeps_each_start_option`.
+
+**The SQLite trigger start paths record their start source.** A webhook
+start, a broker connector start, an outbox relay start and a DAG trigger
+read `unknown` on SQLite. A webhook or broker signal-with-start read
+`signal_with_start`, with the derived key as the reference. Postgres
+records `webhook`, `broker`, `outbox` and `schedule`. Each SQLite path now
+records the Postgres source and reference. A webhook signal-with-start
+names its delivery key. A broker run names the rendered coordinates of its
+message, such as `orders:3:91`. A DAG trigger names the DAG schedule id, from
+the route and from the MCP tool. `StartOptions::start_source_ref` carries a
+caller reference, a held start keeps it, and a front start carries it to the
+owner of the file. `SqliteRuntime::signal_with_start_sourced` records the
+source of a delegated signal-with-start. Tests:
+`a_webhook_start_reads_the_webhook_source`,
+`a_webhook_signal_with_start_reads_the_webhook_source`,
+`a_connector_start_reads_the_broker_source`,
+`a_connector_signal_with_start_reads_the_broker_source`,
+`an_outbox_start_reads_the_outbox_source`,
+`a_dag_trigger_reads_the_schedule_source` and
+`the_mcp_start_tool_triggers_the_dag`. The new Postgres twins are
+`webhook_signal_with_start_records_webhook_source`,
+`a_broker_signal_with_start_records_broker_provenance`,
+`outbox_relay_records_outbox_source` and
+`dag_trigger_records_schedule_source_referencing_schedule_id`.
 
 **The stalled list reads `failure_cause` on both backends.** The list
 accepts the key, and the plain list and the history size list filter by
