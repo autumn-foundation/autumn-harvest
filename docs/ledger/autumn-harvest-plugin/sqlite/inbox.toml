@@ -89,6 +89,20 @@ measured = "unmeasured"
 ["add_target_column"]
 driver = "setup"
 backend = ["postgres", "sqlite"]
-kind = ["ddl", "read"]
+kind = ["ddl"]
+tables = ["harvest_fleet_inbox"]
+measured = "unmeasured"
+
+["has_target_column"]
+driver = "setup"
+backend = ["postgres", "sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_inbox"]
+measured = "unmeasured"
+
+["add_missing_target_column"]
+driver = "setup"
+backend = ["postgres", "sqlite"]
+kind = ["ddl"]
 tables = ["harvest_fleet_inbox"]
 measured = "unmeasured"

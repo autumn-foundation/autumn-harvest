@@ -625,3 +625,11 @@ drain before, and wraps to the oldest row at the end. The answer to a
 file with no run and the sweep over the files keep a cursor in the same
 way. Postgres has no inbox, so no twin changes. Test:
 `pending_awaits_beyond_one_drain_never_starve_a_later_signal`.
+
+**Two processes that upgrade the control database both start.** Each
+process of a fleet opens the shared control database. The inbox open
+checks for the `target_exec` column, then adds it. Two opens of an older
+table could both find the column missing, and only one add succeeded.
+The other process failed to start. A failed add is now a success when
+the column is then in place. Postgres has no inbox, so no twin changes.
+Test: `a_column_add_after_a_stale_check_still_opens_the_inbox`.
