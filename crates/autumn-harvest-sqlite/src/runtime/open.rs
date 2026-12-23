@@ -424,6 +424,7 @@ impl SqliteRuntime {
             progress_sink: None,
             change_notes: crate::change_notes::Recording::Off,
             callback_config: None,
+            served_queues: None,
         })
     }
 

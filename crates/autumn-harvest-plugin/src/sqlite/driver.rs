@@ -1057,6 +1057,11 @@ pub enum Command {
     },
     /// Run a [`Job`] on the runtime (issue #2471).
     Run(Job),
+    /// Apply the result of a remote attempt from the task market.
+    ApplyRemote {
+        result: autumn_harvest_sqlite::RemoteResult,
+        reply: oneshot::Sender<SqliteResult<bool>>,
+    },
     /// Answer at the next idle point: after a pass that made no progress.
     /// A wake sweep sends it to run a woken tenant until it blocks.
     Settle { reply: oneshot::Sender<()> },
@@ -1157,6 +1162,15 @@ impl Driver {
         .map_err(autumn_harvest::error::panic_message)?;
         runtime.set_schedules_enabled(registry.scheduler_enabled);
         runtime.set_max_concurrent_sessions(registry.max_sessions);
+        // With a task market, the driver claims only the served queues. The
+        // market takes each other task.
+        runtime.set_served_queues(
+            registry
+                .relay
+                .as_ref()
+                .and_then(|relay| relay.market())
+                .map(|market| market.served().to_vec()),
+        );
         runtime
             .set_worker_labels(registry.worker_labels.clone())
             .map_err(|error| format!("cannot set the worker labels: {error}"))?;
@@ -1482,14 +1496,18 @@ async fn drive(
 }
 
 /// Publish the change notes of a pass, then hand the outbox of the file to
-/// the relay. Returns `true` when the file is fenced, so the loop stops.
-fn after_pass(runtime: &SqliteRuntime, hub: &StreamHub, relay: Option<&Relayed>) -> bool {
+/// the relay, and its remote tasks to the task market. Returns `true` when
+/// the file is fenced, so the loop stops.
+fn after_pass(runtime: &mut SqliteRuntime, hub: &StreamHub, relay: Option<&Relayed>) -> bool {
     publish_notes(runtime, hub);
     if runtime.is_fenced() {
         return true;
     }
     if let Some((relay, own)) = relay {
         relay.pass(runtime, own);
+        if let Some(market) = relay.market() {
+            market.pass(runtime, own);
+        }
     }
     false
 }
@@ -1756,7 +1774,7 @@ async fn handle(runtime: &mut SqliteRuntime, command: Command) {
                 .await;
             let _ = reply.send(outcome);
         }
-        Command::Run(job) => run_job(runtime, job),
+        command @ (Command::Run(_) | Command::ApplyRemote { .. }) => job(runtime, command).await,
         // `drive_loop` takes a shutdown and a settle before it calls
         // `handle`.
         Command::Shutdown { .. } | Command::Settle { .. } => {}
@@ -1802,6 +1820,17 @@ fn handle_start(runtime: &mut SqliteRuntime, command: Command) {
 
 /// Run one job. A panic in it must not end the driver. The job's reply
 /// drops, so its caller gets `Stopped` for that call only.
+/// Handle a job: a closure, or the apply of a remote result.
+async fn job(runtime: &mut SqliteRuntime, command: Command) {
+    match command {
+        Command::Run(job) => run_job(runtime, job),
+        Command::ApplyRemote { result, reply } => {
+            let _ = reply.send(runtime.apply_remote_result(&result).await);
+        }
+        _ => {}
+    }
+}
+
 fn run_job(runtime: &mut SqliteRuntime, job: Job) {
     if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(runtime))) {
         tracing::error!(

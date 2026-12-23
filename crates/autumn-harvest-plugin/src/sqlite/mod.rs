@@ -62,6 +62,7 @@ mod inbox;
 mod layout;
 mod ledger;
 mod list_filter;
+mod market;
 #[cfg(feature = "mcp")]
 pub(crate) mod mcp;
 mod ops;
@@ -268,6 +269,8 @@ struct Slot {
     standby: Option<Relay>,
     /// The worker heartbeat. Its stop marks the worker row `Stopped`.
     heartbeat: Option<Relay>,
+    /// The claims and the sweep of the task market.
+    market: Option<Relay>,
     /// The broker connectors. The startup hook starts them after the
     /// driver. The shutdown hook stops them before it (issue #2471).
     #[cfg(feature = "connectors")]
@@ -740,6 +743,11 @@ fn lifecycle_hooks(
     })
 }
 
+/// Take the loop that `pick` names out of `slot`.
+fn take_loop(slot: &Mutex<Slot>, pick: impl FnOnce(&mut Slot) -> Option<Relay>) -> Option<Relay> {
+    pick(&mut slot.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
 /// Stop the loop `task` of the plugin, and wait for it. A loop that
 /// panicked logs a warning that names `what`.
 async fn stop_loop(task: Option<Relay>, what: &str) {
@@ -757,12 +765,10 @@ async fn stop_loop(task: Option<Relay>, what: &str) {
 /// The connectors and the relay stop first. Neither may send a start to a
 /// driver that is stopping.
 async fn stop(slot: &Mutex<Slot>) {
+    // The market claims stop first, so no claim starts on a stopping worker.
+    stop_loop(take_loop(slot, |slot| slot.market.take()), "task market").await;
     // The row goes `Stopped` first, so no reader counts a stopping worker.
-    let heartbeat = slot
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .heartbeat
-        .take();
+    let heartbeat = take_loop(slot, |slot| slot.heartbeat.take());
     stop_loop(heartbeat, "worker heartbeat").await;
     // A takeover in flight ends first. Its driver and loops then stop below.
     let standby = slot
@@ -1313,6 +1319,8 @@ async fn start(
     let effective_config = Arc::new(parts.effective_config(tick, choice.slots.as_ref()));
     let files = choose_files(state, choice, &handles.slots).await?;
     let audit = parts.audit_store();
+    // A front drives no file, so it gets no task market.
+    let market_pool = state.pool().filter(|_| !front);
     let registry = Arc::new(Registry {
         workflows: parts.workflows,
         activities: parts.activities,
@@ -1342,7 +1350,7 @@ async fn start(
         codec_rotation_batch_size: parts.worker_config.codec_rotation_batch_size,
         completion_triggers: parts.completion_triggers,
         completion_callbacks: parts.completion_callbacks,
-        relay: relay::Relay::of_slots(&files, handles, &parts.worker_config),
+        relay: relay::Relay::of_slots(&files, handles, &parts.worker_config, market_pool),
     });
     let spread = ControlSpread::of(&files);
     let workers = WorkersBoot::of(&parts.worker_config, &registry, &path, front);
@@ -1490,6 +1498,7 @@ impl WorkersBoot {
             owner,
             pid: i64::from(std::process::id()),
         };
+        self.serve_market(&registry, slot, handles);
         let heartbeat = workers::Heartbeat {
             workers: registry,
             state: api::ApiState {
@@ -1509,6 +1518,33 @@ impl WorkersBoot {
             .unwrap_or_else(PoisonError::into_inner)
             .heartbeat = Some((stop, task));
         Ok(())
+    }
+}
+
+impl WorkersBoot {
+    /// Start the claims and the sweep of the task market, if the fleet has
+    /// one. `workers` judges each claimant.
+    fn serve_market(&self, workers: &Arc<workers::Workers>, slot: &Mutex<Slot>, handles: &Handles) {
+        let relay = self.registry.relay.as_ref();
+        let Some(market) = relay.and_then(|relay| relay.market()) else {
+            return;
+        };
+        let serving = market::Serving {
+            market: Arc::clone(market),
+            workers: Arc::clone(workers),
+            handlers: self
+                .registry
+                .activities
+                .iter()
+                .map(|info| (info.name.to_owned(), info.handler))
+                .collect(),
+            state: Arc::clone(&self.registry.state),
+            worker_id: self.registry.worker_id.clone(),
+            fleet: Arc::clone(&handles.fleet),
+        };
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(serving.run(stop.clone()));
+        slot.lock().unwrap_or_else(PoisonError::into_inner).market = Some((stop, task));
     }
 }
 

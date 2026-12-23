@@ -894,3 +894,15 @@ workers block lists no outliers, because the SQLite worker registry records
 no task statistics (#2948). Tests: the `status_parity` modules of
 `sqlite_plugin` and `sqlite_plugin_slots`, and
 `admin_status_matches_the_postgres_contract`.
+
+**A SQLite slot fleet routes activity tasks by queue.** Each driving
+process serves the queues of its `WorkerConfig::queues`, as a Postgres
+worker polls only its own queues. The driver of a file claims inline the
+tasks of those queues and each session task. Each other activity task goes
+through the new task market `harvest_fleet_tasks` on the control database
+to a process that serves its queue. The driver applies each result, fenced
+by attempt and reclaim count. A claim of a dead claimant returns with a
+crash strike, and the last strike waits for a second sweep. The
+`[harvest.worker] queues` key stays refused. Tests: the `remote_tasks`
+module of the SQLite integration suite, the `market` tests of the plugin,
+and the task market tests of `sqlite_plugin_processes`.

@@ -65,6 +65,7 @@ use super::fleet::HarvestFleet;
 use super::front::CONTROL_KEY;
 use super::handle::HarvestSqlite;
 use super::inbox::{Inbox, Settled};
+use super::market::Market;
 use super::slots::{ExecTarget, exec_target, key_of};
 
 /// The most requests that one pass of a driver hands to the relay. Each
@@ -96,6 +97,9 @@ pub struct Relay {
     /// The requests whose last try posted to the inbox or read a pending
     /// row there, by delivery id.
     waiting: Mutex<HashSet<String>>,
+    /// The task market of the control database. A process with no control
+    /// database has none, and its drivers claim each queue.
+    market: Option<Arc<Market>>,
 }
 
 /// The state of one request in the relay.
@@ -209,7 +213,13 @@ impl Relay {
             turns: Mutex::new(HashMap::new()),
             inbox: OnceLock::new(),
             waiting: Mutex::new(HashSet::new()),
+            market: None,
         }
+    }
+
+    /// The task market of this process, if the fleet has one.
+    pub(crate) const fn market(&self) -> Option<&Arc<Market>> {
+        self.market.as_ref()
     }
 
     /// Give the relay the inbox of the control database.
@@ -219,6 +229,9 @@ impl Relay {
     /// outcome, and wakes the driver of its caller file. The task ends when
     /// the relay or the watcher is gone.
     pub(crate) fn set_inbox(self: &Arc<Self>, inbox: Arc<Inbox>) {
+        if let Some(market) = &self.market {
+            market.set_inbox(Arc::clone(&inbox));
+        }
         let mut wake = inbox.wake();
         if self.inbox.set(inbox).is_err() {
             return;
@@ -280,17 +293,26 @@ impl Relay {
 
     /// The relay of slot mode, over the cells of `handles`. It waits the
     /// grace window of `config`. Another layout gets no relay.
+    ///
+    /// A driving process with the control database `pool` also gets the
+    /// task market, with the queues of `config`. A front drives no file, so
+    /// it gets none.
     pub(super) fn of_slots(
         files: &super::Files,
         handles: &super::Handles,
         config: &autumn_harvest::builder::WorkerConfig,
+        pool: Option<
+            &diesel_async::pooled_connection::deadpool::Pool<autumn_web::db::RuntimeConnection>,
+        >,
     ) -> Option<Arc<Self>> {
         matches!(files, super::Files::Slots(..)).then(|| {
-            Arc::new(Self::new(
+            let mut relay = Self::new(
                 Arc::clone(&handles.fleet),
                 Arc::clone(&handles.control),
                 config.unknown_target_grace_window,
-            ))
+            );
+            relay.market = pool.map(|pool| Arc::new(Market::new(pool.clone(), config)));
+            Arc::new(relay)
         })
     }
 

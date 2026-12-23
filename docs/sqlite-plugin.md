@@ -512,6 +512,11 @@ directory `app.harvest-slots`.
   [Two processes on one volume](sqlite-backend.md#two-processes-on-one-volume-issue-2948)
   and
   [The wake-up across processes](sqlite-backend.md#the-wake-up-across-processes-issue-2948).
+- **Each driving process serves its own queues.** The driver of a file
+  claims inline the activity tasks of `WorkerConfig::queues` and each
+  session task. Each other activity task goes through the task market of
+  the control database to a process that serves its queue. See
+  [The task market](sqlite-backend.md#the-task-market-issue-2948).
 - **A process with `harvest.worker_enabled = false` is a front.** It drives
   no file and runs no task. It reads each file with a reader of its own,
   and it sends a start, a signal, a cancel, a terminate or an update to the

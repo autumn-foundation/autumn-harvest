@@ -2,9 +2,9 @@
 //!
 //! A Postgres worker claims only the tasks of the queues that it polls.
 //! A `SQLite` driver with a served queue list runs only those tasks inline.
-//! It hands each task of another queue to a remote worker: the publish
-//! marks the task `RUNNING` with a remote mark, and the plugin posts it to
-//! the task market. The driver applies the posted result in one fenced
+//! It hands each task of another queue to a remote worker. The publish
+//! marks the task `RUNNING` with a remote mark. The plugin posts it to the
+//! task market. The driver applies the posted result in one fenced
 //! finalize, as the Postgres worker finalizes a claim.
 //!
 //! Each history replays with `ReplaySucceeded` on the core.

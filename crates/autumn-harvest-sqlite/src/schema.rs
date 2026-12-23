@@ -736,10 +736,13 @@ CREATE TABLE IF NOT EXISTS harvest_tasks (
                                            -- such a row has no backoff left. A pacing change
                                            -- wakes it. A claim and each other move of
                                            -- `run_at` clear it.
-    result_writer INTEGER NOT NULL DEFAULT 0 -- 1 = a fan-out with the result writer scheduled
+    result_writer INTEGER NOT NULL DEFAULT 0, -- 1 = a fan-out with the result writer scheduled
                                            -- the task. The worker then stores
                                            -- the result in the PayloadStore, and history
                                            -- records a reference.
+    remote_at INTEGER                      -- The publish time of a task that another process
+                                           -- runs through the task market. NULL for each
+                                           -- task that this file runs inline.
 );
 
 -- Non-unique index on `harvest_tasks(seq)` so `MAX(seq)` (the next-`seq` allocation
@@ -1798,6 +1801,11 @@ use crate::error::SqliteResult;
 ///   nullable, so an old row has no target, and an erasure leaves it as it
 ///   is. Retention removes such a row once the inbox of the control
 ///   database no longer holds it.
+/// - **remote tasks** — `harvest_tasks.remote_at`, the publish time of a
+///   task that another process runs. It is nullable, so an old row runs
+///   inline. The partial index `idx_harvest_tasks_remote_running` holds
+///   the remote tasks in flight. The claim and the publish seek the run
+///   index, so a queue index has no use.
 ///
 /// # Errors
 ///
@@ -1908,7 +1916,24 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
     add_context_headers(conn)?;
     add_queue_name(conn)?;
     add_inbox_applied_target(conn)?;
+    add_remote_tasks(conn)?;
     widen_ledger_model_check(conn)
+}
+
+/// Add the remote mark of a task to an older file, then the partial index
+/// of the remote tasks in flight. An old row runs inline.
+fn add_remote_tasks(conn: &Connection) -> SqliteResult<()> {
+    add_column_if_absent(
+        conn,
+        "harvest_tasks",
+        "remote_at",
+        "ALTER TABLE harvest_tasks ADD COLUMN remote_at INTEGER",
+    )?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_harvest_tasks_remote_running \
+         ON harvest_tasks (seq) WHERE state = 'RUNNING' AND remote_at IS NOT NULL;",
+    )?;
+    Ok(())
 }
 
 /// Add the verified tenant of a run to an older file. An old row has no
@@ -3589,6 +3614,7 @@ mod tests {
                 "idx_harvest_tasks_parked",
                 "idx_harvest_tasks_pending_name",
                 "idx_harvest_tasks_pending_queue",
+                "idx_harvest_tasks_remote_running",
                 "idx_harvest_tasks_running_key",
                 "idx_harvest_tasks_seq"
             ],

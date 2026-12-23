@@ -602,6 +602,8 @@ impl SqliteRuntime {
         // A clone of the `Arc`, so the drive can borrow `self` mutably.
         let activity_defaults = std::sync::Arc::clone(self.run_defaults());
         let progress = self.activity_progress_sink();
+        // A clone, so the drive can borrow `self` mutably.
+        let served_queues = self.served_queues.clone();
         let owner = worker::RunOwner {
             workflow_id: &workflow_id,
             workflow_type: &workflow_name,
@@ -625,6 +627,7 @@ impl SqliteRuntime {
             }),
             metrics: &metrics,
             activity_defaults: &activity_defaults,
+            served_queues: served_queues.as_deref(),
             shard_label: self
                 .shard_identity
                 .as_ref()
