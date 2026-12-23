@@ -1007,6 +1007,45 @@ end and the last change of the beat on the clock of the reader. Tests:
 `a_moving_beat_keeps_the_live_end_ahead`. Postgres compares `sticky_until`
 with the database clock on each side, so it needs no change.
 
+**A front process diagnoses a run from the worker registry.** A process
+with `harvest.worker_enabled = false` asked its own driver for the
+liveness of the run, and it has none. So it reported an orphan or a
+stall for a run whose driver process was healthy. The front now takes
+the driver of the file from the worker registry, with the rules of the
+`/workers` routes, and reads no breaker phase. Tests:
+`a_front_diagnosis_of_a_running_activity_sees_the_live_driver` and
+`a_front_diagnosis_of_a_parked_run_matches_the_driver_process`. Postgres
+already reads the worker table, so it needs no change.
+
+**A front process lists the stored completion triggers.** The list asked
+the driver of the file and answered `503` on a front. It now reads the file
+through the reader. Test:
+`a_front_lists_the_completion_triggers_of_the_driver_process`. The front
+process exists only in SQLite, so this has no Postgres twin.
+
+**A front process serves the other stored reads of the driver process.**
+The gate list, the queue and activity holds, the external handoffs, the
+batch jobs and the batch preview read the file through the reader. The
+replay diagnosis and the replay canary use the replay settings that each
+runtime opens with. The archived history keeps the archiver of the app.
+Tests: the `a_front_` cases of `sqlite_plugin_processes`. The front process
+exists only in SQLite, so this has no Postgres twin.
+
+**A front process reports the driver of the file in its preflight.** The
+writer lock, shard availability and worker coverage checks failed on a
+front, or passed with no evidence. They now pass only when the worker
+registry names a healthy driver of the file. Test:
+`a_front_preflight_finds_the_writer_lock_of_the_driver_process`. Postgres
+already reads the worker table, so it needs no change.
+
+**A front process no longer reports a retention pass that it never ran.**
+`GET /admin/retention` answered the empty status of a pass that never
+runs on a front. It now answers no shard and `placed_elsewhere: true`, as
+a Postgres process with no janitor does. `GET /admin/circuits` names the
+worker that holds the breakers in memory. Tests:
+`a_front_retention_status_says_that_another_process_runs_it` and
+`a_front_circuit_read_names_the_worker_that_drives_the_file`.
+
 **A SQLite slot fleet routes activity tasks by queue.** Each driving
 process serves the queues of its `WorkerConfig::queues`, as a Postgres
 worker polls only its own queues. The driver of a file claims inline the

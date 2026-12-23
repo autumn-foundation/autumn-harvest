@@ -933,20 +933,84 @@ const DRIVER_ANSWER_BUDGET: std::time::Duration = std::time::Duration::from_secs
 /// The breakers of the driver, as a diagnosis reads them.
 ///
 /// `list` prunes the window of each breaker and reads its phase, but never
-/// moves it. Only a claim moves a breaker from open to half-open.
+/// moves it. Only a claim moves a breaker from open to half-open. With no
+/// registry, the report knows the tracked activities from the catalog, and
+/// no phase.
 fn driver_breakers(
     breakers: Option<&autumn_harvest::circuit_breaker::CircuitBreakerRegistry>,
+    catalog: &super::handle::Catalog,
 ) -> crate::diagnose_core::DiagnoseBreakers {
-    breakers.map_or_else(Default::default, |breakers| {
-        crate::diagnose_core::DiagnoseBreakers {
+    breakers.map_or_else(
+        || crate::diagnose_core::DiagnoseBreakers {
+            tracked: catalog.breaker_tracked.clone(),
+            phases: HashMap::new(),
+        },
+        |breakers| crate::diagnose_core::DiagnoseBreakers {
             tracked: breakers.tracked_activity_names().to_vec(),
             phases: breakers
                 .list(std::time::Instant::now())
                 .into_iter()
                 .map(|snap| (snap.activity_name.clone(), snap))
                 .collect(),
-        }
-    })
+        },
+    )
+}
+
+/// What a diagnosis knows of the driver of the file.
+struct DriverView {
+    /// Whether a driver of the file runs.
+    runs: bool,
+    /// The worker id of the driver.
+    worker_id: String,
+    /// The labels of the driver.
+    labels: HashMap<String, String>,
+    /// The breakers that the report reads.
+    breakers: crate::diagnose_core::DiagnoseBreakers,
+    /// Whether `breakers` holds the live phases of the driver.
+    breakers_live: bool,
+}
+
+/// The driver of the file of `handle`, as this process sees it.
+///
+/// A local driver answers for itself. A front handle has no driver in this
+/// process. Its view comes from the worker registry: the worker whose
+/// heartbeat names the file, as the worker routes resolve it. A Postgres
+/// API replica reads the worker table the same way. The breakers of that
+/// worker live in its memory, so the view reads no phase.
+async fn driver_view(state: &ApiState, handle: &HarvestSqlite) -> DriverView {
+    let catalog = handle.catalog();
+    if handle.is_front() {
+        let driver = super::workers::driver_of(state, handle.path()).await;
+        let runs = driver.is_some();
+        let (worker_id, labels) = driver.map_or_else(
+            || (catalog.worker_id.clone(), catalog.worker_labels.clone()),
+            |driver| (driver.worker_id, driver.labels),
+        );
+        return DriverView {
+            runs,
+            worker_id,
+            labels,
+            breakers: driver_breakers(None, catalog),
+            breakers_live: false,
+        };
+    }
+    let probe = tokio::time::timeout(
+        DRIVER_ANSWER_BUDGET,
+        handle.run(|runtime| runtime.circuit_breakers()),
+    )
+    .await;
+    let (runs, breakers) = match probe {
+        Ok(Ok(breakers)) => (true, Some(breakers)),
+        Ok(Err(_)) => (false, None),
+        Err(_) => (true, None),
+    };
+    DriverView {
+        runs,
+        worker_id: catalog.worker_id.clone(),
+        labels: catalog.worker_labels.clone(),
+        breakers: driver_breakers(breakers.as_deref(), catalog),
+        breakers_live: true,
+    }
 }
 
 /// `GET /workflows/{id}/diagnose` (issue #809). Admin only, as on Postgres.
@@ -966,20 +1030,10 @@ pub(super) async fn diagnose(
     let handle = state.handle()?;
     // This instant backs the event age only. It is never compared.
     let report_started_at = Timestamp::now();
-    let driver = tokio::time::timeout(
-        DRIVER_ANSWER_BUDGET,
-        handle.run(|runtime| runtime.circuit_breakers()),
-    )
-    .await;
-    let (driver_runs, breakers) = match driver {
-        Ok(Ok(breakers)) => (true, Some(breakers)),
-        Ok(Err(_)) => (false, None),
-        Err(_) => (true, None),
-    };
+    let driver = driver_view(&state, &handle).await;
     // `now` follows the breaker read at once. Each comparison of the report
     // uses it, so a cooldown that already ended reads as ended.
     let now = Timestamp::now();
-    let breakers = driver_breakers(breakers.as_deref());
     let facts = handle
         .read(move |reader| reader.diagnose_facts(exec, now))
         .await
@@ -994,9 +1048,10 @@ pub(super) async fn diagnose(
         })?;
     let catalog = handle.catalog();
     let liveness = super::diagnose::SqliteLiveness {
-        driver_runs,
-        worker_id: catalog.worker_id.clone(),
-        labels: catalog.worker_labels.clone(),
+        driver_runs: driver.runs,
+        worker_id: driver.worker_id,
+        labels: driver.labels,
+        breakers_live: driver.breakers_live,
         activities: catalog.activities.keys().cloned().collect(),
         workflow_registered: catalog
             .workflows
@@ -1005,7 +1060,7 @@ pub(super) async fn diagnose(
     };
     let mut snapshot =
         super::diagnose::snapshot(exec, facts, report_started_at, now, &catalog.requirements);
-    snapshot.breakers = breakers;
+    snapshot.breakers = driver.breakers;
     let replay_handle = handle.clone();
     let replay = move || async move { awaitables_report(&replay_handle, exec).await };
     let mut outcome = autumn_harvest::payload_codec::LossyDecodeOutcome::default();

@@ -526,6 +526,37 @@ directory `app.harvest-slots`.
   JSON body that the driver process answers, schema violations and quota
   fields included. A front needs a control database. See
   [Front processes](sqlite-backend.md#front-processes-issue-2948).
+- **A front reads what the driver process stores.** These routes read the
+  file through the reader of the front, so they answer as on the driver
+  process:
+  - `GET /admin/completion-triggers`, `GET /admin/gates` and
+    `GET /admin/queues/paused`.
+  - `GET /activities`, `GET /activities/{activity_name}`,
+    `GET /admin/external-handoffs` and its detail.
+  - `GET /batch-operations`, `GET /batch-operations/{id}` and the dry run
+    of `POST /batch-operations`.
+  - `POST /workflows/{id}/replay-diagnosis` and
+    `POST /admin/workflows/replay-canary`. A front replays with the history
+    policy and the query timeout that each runtime opens with.
+  - `GET /workflows/{id}/archived-history`. A front keeps the archiver of
+    the app, so it reads the same archive.
+- **A front reads the liveness of a file from the worker registry.** The
+  driver of a file is the worker whose heartbeat names the file. Its row
+  must be healthy and not `Stopped`, and under a slot owner its slot lease
+  must be live at the epoch of the file. The `/workers` routes resolve a
+  driver the same way. A Postgres API replica reads the worker table so.
+  - `GET /workflows/{id}/diagnose` takes the liveness, the worker id and
+    the labels of that driver. The breakers live in the memory of the
+    driver, so a front reads no breaker phase, as a Postgres replica with
+    no worker. For the same run, a front and the driver process answer the
+    same report while no breaker is open.
+  - `GET /admin/preflight` passes `writer_lock`, `shard_availability` and
+    `worker_coverage` when a healthy row drives the file, and names its
+    worker. With no such row, each of the three fails.
+- **A front answers for what lives in the memory of the driver.**
+  `GET /admin/retention` answers no shard and `placed_elsewhere: true`, as
+  a Postgres process with no janitor does. `GET /admin/circuits` answers
+  `503` and names the worker that drives the file.
 
 ### Signal, cancel and await between slot files
 

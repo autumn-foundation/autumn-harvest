@@ -1106,9 +1106,23 @@ fn force_of(query: Option<&str>) -> Result<bool, AutumnError> {
 
 /// `GET /admin/retention`: the config and the last pass, in the Postgres
 /// `RetentionStatus` shape. One file is one shard.
+///
+/// The driver of the file runs each pass and keeps its result in memory. A
+/// front process runs no pass. So its body has no shard and sets
+/// `placed_elsewhere`, as a Postgres process with no janitor answers.
 async fn retention_status(State(state): State<ApiState>) -> Result<Response, AutumnError> {
     let handle = state.handle()?;
-    Ok(Json(handle.retention().status()).into_response())
+    if !handle.is_front() {
+        return Ok(Json(handle.retention().status()).into_response());
+    }
+    let mut status = handle.retention().status();
+    status.per_shard.clear();
+    let mut body = serde_json::to_value(status)
+        .map_err(|error| AutumnError::internal_server_error_msg(error.to_string()))?;
+    if let Some(object) = body.as_object_mut() {
+        object.insert("placed_elsewhere".to_owned(), Value::Bool(true));
+    }
+    Ok(Json(body).into_response())
 }
 
 /// `POST /admin/retention/run-now`. It queues a pass, as on Postgres. The

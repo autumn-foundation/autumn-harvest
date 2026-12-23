@@ -341,7 +341,7 @@ async fn preflight(State(state): State<ApiState>) -> Result<Json<PreflightReport
     let file_checks = tokio::time::timeout(crate::preflight::DB_CHECK_BUDGET, async {
         (
             migrations(&handle, shard).await,
-            driver_checks(&handle, shard).await,
+            driver_checks(&state, &handle, shard).await,
             dlq_read_access(&handle, shard).await,
         )
     })
@@ -364,7 +364,7 @@ async fn preflight(State(state): State<ApiState>) -> Result<Json<PreflightReport
             json!({ "budget_secs": crate::preflight::DB_CHECK_BUDGET.as_secs() }),
         )),
     }
-    checks.push(worker_coverage(&handle));
+    checks.push(worker_coverage(&state, &handle, shard).await);
     checks.extend(dlq);
     checks.push(admin_auth_boundary);
     checks.push(crate::preflight::check_scanner_liveness());
@@ -434,20 +434,47 @@ async fn migrations(handle: &HarvestSqlite, shard: i32) -> PreflightCheckResult 
     }
 }
 
-/// The file reads, and its driver writes and holds the writer lock.
+/// The process that holds the writer lock of the file of `handle`.
+enum Writer {
+    /// The driver of this process.
+    Local,
+    /// The worker of another process, which the registry names.
+    Sibling(super::workers::FileDriver),
+}
+
+/// The holder of the writer lock of the file of `handle`, or the reason
+/// that no process holds it.
 ///
 /// The driver opens the file with the writer lock, and holds it while it
-/// runs. So a job that the driver runs proves both.
+/// runs. So a job that a local driver runs proves the lock. A front handle
+/// has no driver here. The worker registry then names the process whose
+/// heartbeat drives the file, as the worker routes resolve it.
+async fn writer_of(state: &ApiState, handle: &HarvestSqlite) -> Result<Writer, String> {
+    if !handle.is_front() {
+        return handle
+            .run(|_runtime| ())
+            .await
+            .map(|()| Writer::Local)
+            .map_err(|error| error.to_string());
+    }
+    super::workers::driver_of(state, handle.path())
+        .await
+        .map(Writer::Sibling)
+        .ok_or_else(|| "no live process of this volume drives the Harvest file".to_owned())
+}
+
+/// The file reads, and its driver writes and holds the writer lock.
 async fn driver_checks(
+    state: &ApiState,
     handle: &HarvestSqlite,
     shard: i32,
 ) -> (PreflightCheckResult, PreflightCheckResult) {
     let readable = handle
         .read(|reader| reader.missing_schema_tables().map(drop))
         .await;
-    let writable = handle.run(|_runtime| ()).await;
+    let writer = writer_of(state, handle).await;
     let read_error = readable.as_ref().err().map(ToString::to_string);
-    let write_error = writable.as_ref().err().map(ToString::to_string);
+    let write_error = writer.as_ref().err().cloned();
     let passed = read_error.is_none() && write_error.is_none();
     let status = if passed {
         PreflightStatus::Pass
@@ -472,28 +499,32 @@ async fn driver_checks(
             "error": read_error.as_ref().or(write_error.as_ref()),
         }] }),
     );
-    let writer_lock = write_error.map_or_else(
-        || {
-            check(
-                "writer_lock",
-                PreflightStatus::Pass,
-                "the driver of this process holds the writer lock of the Harvest file",
-                None,
-                Vec::new(),
-                json!({ "held": true }),
-            )
-        },
-        |error| {
-            check(
-                "writer_lock",
-                PreflightStatus::Fail,
-                "the driver of the Harvest file does not answer",
-                Some("Restart the app. One process may hold the writer lock of a file."),
-                vec![shard],
-                json!({ "held": false, "error": error }),
-            )
-        },
-    );
+    let writer_lock = match writer {
+        Ok(Writer::Local) => check(
+            "writer_lock",
+            PreflightStatus::Pass,
+            "the driver of this process holds the writer lock of the Harvest file",
+            None,
+            Vec::new(),
+            json!({ "held": true }),
+        ),
+        Ok(Writer::Sibling(driver)) => check(
+            "writer_lock",
+            PreflightStatus::Pass,
+            "the driver of another process on this volume holds the writer lock of the Harvest file",
+            None,
+            Vec::new(),
+            json!({ "held": true, "holder": driver.worker_id }),
+        ),
+        Err(error) => check(
+            "writer_lock",
+            PreflightStatus::Fail,
+            "the driver of the Harvest file does not answer",
+            Some("Restart the app. One process may hold the writer lock of a file."),
+            vec![shard],
+            json!({ "held": false, "error": error }),
+        ),
+    };
     (shards, writer_lock)
 }
 
@@ -544,14 +575,41 @@ async fn dlq_read_access(handle: &HarvestSqlite, shard_id: i32) -> PreflightChec
 /// The driver runs each registered queue.
 ///
 /// The driver of the file is the one worker. It claims every task of the
-/// file, so no queue lacks a worker.
-fn worker_coverage(handle: &HarvestSqlite) -> PreflightCheckResult {
-    check(
-        "worker_coverage",
-        PreflightStatus::Pass,
-        "the driver of the Harvest file runs every registered queue",
-        None,
-        Vec::new(),
-        json!({ "queues": queues(handle), "uncovered": [] }),
-    )
+/// file, so no queue lacks a worker while it runs. A local driver runs here.
+/// A front process asks the worker registry for the process that drives
+/// the file. With no such process, no queue has a worker, as a Postgres
+/// shard with no healthy worker fails this check.
+async fn worker_coverage(
+    state: &ApiState,
+    handle: &HarvestSqlite,
+    shard: i32,
+) -> PreflightCheckResult {
+    if !handle.is_front() {
+        return check(
+            "worker_coverage",
+            PreflightStatus::Pass,
+            "the driver of the Harvest file runs every registered queue",
+            None,
+            Vec::new(),
+            json!({ "queues": queues(handle), "uncovered": [] }),
+        );
+    }
+    match super::workers::driver_of(state, handle.path()).await {
+        Some(driver) => check(
+            "worker_coverage",
+            PreflightStatus::Pass,
+            "the driver of the Harvest file runs every registered queue",
+            None,
+            Vec::new(),
+            json!({ "queues": queues(handle), "uncovered": [], "driver": driver.worker_id }),
+        ),
+        None => check(
+            "worker_coverage",
+            PreflightStatus::Fail,
+            "no live process drives the Harvest file, so no registered queue has a worker",
+            Some("Start a process with harvest.worker_enabled = true on this volume."),
+            vec![shard],
+            json!({ "queues": queues(handle), "uncovered": queues(handle) }),
+        ),
+    }
 }

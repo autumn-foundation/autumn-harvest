@@ -2313,6 +2313,9 @@ impl ControlBoot {
     /// A front handle of the control file, or `None` with no control
     /// database. Its reads open a reader for each call. Its writes go
     /// through the inbox to the driver process of the control file.
+    ///
+    /// Its retention runs no pass. It keeps the archiver of the app, so the
+    /// archived-history read of a front reads the same archive.
     fn front_handle(&self) -> Option<HarvestSqlite> {
         let inbox = self.inbox.as_ref()?;
         let registry = &self.registry;
@@ -2321,7 +2324,7 @@ impl ControlBoot {
             self.path.clone(),
             Arc::clone(&self.catalog),
             registry.codecs.clone(),
-            Arc::new(Retention::new(&registry.retention)),
+            Arc::new(Retention::new(&registry.retention).with_archiver(registry)),
             front,
         ))
     }
