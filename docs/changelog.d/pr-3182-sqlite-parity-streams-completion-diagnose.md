@@ -854,3 +854,12 @@ the inbox only through the fleet of files, so it skipped these rows. The
 route now reads the inbox from its own state in each deployment shape.
 Test: `a_single_file_erasure_tombstones_the_inbox_copies_of_the_run`.
 Postgres has no inbox, so this has no Postgres twin.
+
+**A SQLite front start keeps its queue.** A front sends a start through
+the inbox in a wire form of its options. That form had no queue, so a
+start with `"queue": "bulk"` ran on `default`. The wire form now carries
+each start option. Each conversion names every field, so a new option
+does not compile until it crosses the wire. Tests:
+`a_front_start_keeps_the_queue_of_its_body` and
+`a_front_start_keeps_each_start_option`. Front handles exist only in
+SQLite, so this has no Postgres twin.
