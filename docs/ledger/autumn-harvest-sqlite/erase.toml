@@ -39,6 +39,27 @@ tables = ["harvest_executions"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/erase.md"
 
+["key_runs"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+
+["key_summaries"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_execution_summaries"]
+measured = "unmeasured"
+
+["run_tenant"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+
 ["scrub_activity_rows"]
 driver = "per_request"
 backend = ["sqlite"]
@@ -109,3 +130,10 @@ kind = ["write"]
 tables = ["harvest_execution_summaries"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/erase.md"
+
+["started_trigger_fires"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_completion_trigger_fires"]
+measured = "unmeasured"

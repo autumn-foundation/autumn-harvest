@@ -1171,8 +1171,8 @@ pub use crate::runtime::{
     ResumedWorkflowExecution, RetryActivityNowOutcome, RunCeilings, RunState, SignalDelivery,
     SignalWithStart, SignalWithStartOutcome, SqliteRerunRequest, SqliteRuntime, StartOptions,
     StartOutcome, ThrottleAdmission, ThrottleBacklog, ThrottleBucket, ThrottleOverride,
-    UNSUPPORTED_FEATURE_ERROR_TYPE, UpdateWithStart, UpdateWithStartOutcome,
-    admission_producer_contract, deliver_write_ledger_claim,
+    TriggerTargetElsewhere, UNSUPPORTED_FEATURE_ERROR_TYPE, UpdateWithStart,
+    UpdateWithStartOutcome, admission_producer_contract, deliver_write_ledger_claim,
 };
 pub use crate::schedule::{
     DecisionFilter, ScheduleDecision, ScheduleOverride, ScheduleSummary, ScheduleTrigger,

@@ -1,0 +1,8 @@
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/runtime/erase.rs`. See `docs/ledger/README.md`.
+
+["in_target_savepoint"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = []
+tables = []
+measured = "unmeasured"
