@@ -2149,7 +2149,11 @@ async fn a_front_preflight_finds_the_writer_lock_of_the_driver_process() {
     assert_eq!(status, 200, "{body}");
     let (_, from_driver) = driver.call("GET", "/harvest/admin/preflight", &Value::Null);
     for name in ["shard_availability", "writer_lock", "worker_coverage"] {
-        assert_eq!(status_of(&from_driver, name), "pass", "{name}: {from_driver}");
+        assert_eq!(
+            status_of(&from_driver, name),
+            "pass",
+            "{name}: {from_driver}"
+        );
         assert_eq!(status_of(&body, name), "pass", "{name}: {body}");
     }
 }
@@ -2172,7 +2176,11 @@ async fn a_front_lists_the_completion_triggers_of_the_driver_process() {
     assert_eq!(status, 201, "{body}");
 
     let from_driver = driver_get(&client, "/harvest/admin/completion-triggers").await;
-    assert_eq!(from_driver.1.as_array().map(Vec::len), Some(1), "{from_driver:?}");
+    assert_eq!(
+        from_driver.1.as_array().map(Vec::len),
+        Some(1),
+        "{from_driver:?}"
+    );
     let from_front = front.call("GET", "/harvest/admin/completion-triggers", &Value::Null);
     assert_eq!(from_front, from_driver);
     fleet_of(&client).database_fleet().close_all().await;
@@ -2253,7 +2261,11 @@ async fn a_front_lists_the_admission_gates_of_the_driver_process() {
     assert_eq!(status, 201, "{body}");
 
     let from_driver = driver_get(&client, "/harvest/admin/gates").await;
-    assert_eq!(from_driver.1["gates"].as_array().map(Vec::len), Some(1), "{from_driver:?}");
+    assert_eq!(
+        from_driver.1["gates"].as_array().map(Vec::len),
+        Some(1),
+        "{from_driver:?}"
+    );
     let from_front = front.call("GET", "/harvest/admin/gates", &Value::Null);
     assert_eq!(from_front, from_driver);
     fleet_of(&client).database_fleet().close_all().await;
@@ -2346,10 +2358,17 @@ async fn a_front_reads_the_archived_history_through_the_archiver_of_the_app() {
     assert_eq!(status, 201, "{body}");
     let exec = body["execution_id"].as_str().expect("an id").to_owned();
 
+    // Each answer names its own request, so the comparison drops that id.
+    let unnamed = |(status, mut body): (u16, Value)| {
+        if let Some(object) = body.as_object_mut() {
+            object.remove("request_id");
+        }
+        (status, body)
+    };
     let path = format!("/harvest/workflows/{exec}/archived-history");
-    let from_driver = driver_get(&client, &path).await;
+    let from_driver = unnamed(driver_get(&client, &path).await);
     assert_eq!(from_driver.0, 404, "{from_driver:?}");
-    let from_front = front.call("GET", &path, &Value::Null);
+    let from_front = unnamed(front.call("GET", &path, &Value::Null));
     assert_eq!(from_front, from_driver);
     fleet_of(&client).database_fleet().close_all().await;
 }
@@ -2364,7 +2383,10 @@ async fn a_front_retention_status_says_that_another_process_runs_it() {
 
     let (status, from_driver) = driver_get(&client, "/harvest/admin/retention").await;
     assert_eq!(status, 200, "{from_driver}");
-    assert!(from_driver.get("placed_elsewhere").is_none(), "{from_driver}");
+    assert!(
+        from_driver.get("placed_elsewhere").is_none(),
+        "{from_driver}"
+    );
     let (status, body) = front.call("GET", "/harvest/admin/retention", &Value::Null);
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["placed_elsewhere"], true, "{body}");
@@ -2381,7 +2403,10 @@ async fn a_front_circuit_read_names_the_worker_that_drives_the_file() {
     let client = boot(dir.path(), false);
     let mut front = Sibling::spawn(dir.path(), "front", &[]);
     let control = worker_driving(&client, ShardId::new(65535)).await;
-    let worker_id = control["worker_id"].as_str().expect("a worker id").to_owned();
+    let worker_id = control["worker_id"]
+        .as_str()
+        .expect("a worker id")
+        .to_owned();
 
     let deadline = Instant::now() + Duration::from_secs(15);
     let (status, body) = loop {

@@ -473,6 +473,27 @@ struct IdParams {
 /// backend stores no start source, so the snapshot carries none. The drive
 /// sets no build id, so the replay sets none. The history decodes under the
 /// read-path gate, as on Postgres. See [`diagnosis_history`].
+/// The history policy and the query timeout of a replay of `handle`.
+///
+/// A local driver gives the values of its runtime. A front handle has no
+/// runtime. The plugin never changes either value on a runtime. So a front
+/// uses the values that each runtime opens with, and both processes replay
+/// alike.
+async fn replay_settings(
+    handle: &HarvestSqlite,
+) -> Result<(autumn_harvest::WorkflowHistoryPolicy, std::time::Duration), super::HarvestSqliteError>
+{
+    if handle.is_front() {
+        return Ok((
+            autumn_harvest::WorkflowHistoryPolicy::default(),
+            autumn_harvest_sqlite::DEFAULT_QUERY_TIMEOUT,
+        ));
+    }
+    handle
+        .run(|runtime| (runtime.history_policy(), runtime.query_timeout()))
+        .await
+}
+
 async fn replay_diagnosis(
     State(state): State<ApiState>,
     Path(IdParams { id }): Path<IdParams>,
@@ -516,10 +537,7 @@ async fn replay_diagnosis(
         }));
     }
 
-    let (history_policy, query_timeout) = handle
-        .run(|runtime| (runtime.history_policy(), runtime.query_timeout()))
-        .await
-        .map_err(map_error)?;
+    let (history_policy, query_timeout) = replay_settings(&handle).await.map_err(map_error)?;
     let snapshot = snapshot(exec, workflow_id, &replay, events);
     let replayer = autumn_harvest::testing::WorkflowReplayer::new()
         .with_shared_state(catalog.state())
@@ -632,7 +650,7 @@ async fn run_replay_canary(
             (row.started_at, row.exec_id.as_uuid())
         });
 
-    let history_policy = handle.run(|runtime| runtime.history_policy()).await?;
+    let (history_policy, _) = replay_settings(handle).await?;
     let mut replayer = autumn_harvest::testing::WorkflowReplayer::new()
         .with_shared_state(catalog.state())
         .with_history_policy(history_policy);

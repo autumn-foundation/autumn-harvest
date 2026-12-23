@@ -144,7 +144,9 @@ async fn hold_rows(
     state: &ApiState,
 ) -> crate::shard_fanout::FanoutRows<(i32, autumn_harvest::activity_pause::PausedActivity)> {
     let observations = super::fanout::observe(state, |shard, handle| async move {
-        let rows = on_driver(&handle, |runtime| runtime.list_paused_activities()).await?;
+        let rows = handle
+            .read(autumn_harvest_sqlite::SqliteReader::list_paused_activities)
+            .await?;
         Ok::<_, HarvestSqliteError>(rows.into_iter().map(|row| (shard, row)).collect())
     })
     .await;
@@ -602,10 +604,9 @@ async fn handoff_rows(
     super::fanout::observe(state, |shard, handle| {
         let filter = filter.clone();
         async move {
-            let rows = on_driver(&handle, move |runtime| {
-                runtime.list_external_handoffs(&filter)
-            })
-            .await?;
+            let rows = handle
+                .read(move |reader| reader.list_external_handoffs(&filter))
+                .await?;
             Ok::<_, HarvestSqliteError>(
                 rows.into_iter()
                     .map(|row| operator_row(row, shard))

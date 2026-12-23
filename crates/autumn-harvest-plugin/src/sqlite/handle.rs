@@ -1009,11 +1009,14 @@ impl HarvestSqlite {
 
     /// Every held queue with its held backlog, oldest hold first.
     ///
+    /// The reader serves it, so a front handle reads the holds that the
+    /// driver of the file stores.
+    ///
     /// # Errors
     ///
-    /// Returns a persistence error or [`HarvestSqliteError::Stopped`].
+    /// Returns a persistence error.
     pub async fn list_paused_queues(&self) -> Result<Vec<PausedQueue>, HarvestSqliteError> {
-        Ok(self.run(|runtime| runtime.list_paused_queues()).await??)
+        self.read(SqliteReader::list_paused_queues).await
     }
 
     /// Call a query handler. The replay runs on this task, not the driver.

@@ -544,13 +544,16 @@ async fn preview(
         return Err(AutumnError::bad_request_msg(BATCH_EMPTY_FILTER_ERR));
     }
     let filter = request.filter;
-    let (count, sample_rows, filter) = on_driver(handle, move |rt| {
-        let count = rt.count_batch_targets(action, &filter)?;
-        let sample = rt.sample_batch_targets(action, &filter, BATCH_DRY_RUN_SAMPLE_CAP)?;
-        Ok((count, sample, filter))
-    })
-    .await
-    .map_err(map_error)?;
+    // The reader serves the preview, so a front process previews the file
+    // that the driver of the file holds.
+    let (count, sample_rows, filter) = handle
+        .read(move |reader| {
+            let count = reader.count_batch_targets(action, &filter)?;
+            let sample = reader.sample_batch_targets(action, &filter, BATCH_DRY_RUN_SAMPLE_CAP)?;
+            Ok((count, sample, filter))
+        })
+        .await
+        .map_err(map_error)?;
     let outcome = ShardPreviewOutcome::Counted {
         shard_id: shard,
         count,
@@ -587,7 +590,8 @@ async fn get_batch_operation(
         .parse::<uuid::Uuid>()
         .map_err(|_| AutumnError::bad_request_msg(format!("invalid batch job id '{id}'")))?;
     let handle = state.handle()?;
-    on_driver(&handle, move |rt| rt.batch_job(job))
+    handle
+        .read(move |reader| reader.batch_job(job))
         .await
         .map_err(map_error)?
         .map(Json)
@@ -617,7 +621,8 @@ async fn list_batch_operations(
         limit: query.limit.unwrap_or(50),
     };
     let handle = state.handle()?;
-    on_driver(&handle, move |rt| rt.list_batch_jobs(&filters))
+    handle
+        .read(move |reader| reader.list_batch_jobs(&filters))
         .await
         .map(Json)
         .map_err(map_error)

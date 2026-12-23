@@ -76,9 +76,8 @@ fn bad_request(message: &str) -> Response {
 async fn list(State(state): State<ApiState>) -> Result<Response, AutumnError> {
     let gates = state
         .handle()?
-        .run(|runtime| runtime.admission_gates())
+        .read(autumn_harvest_sqlite::SqliteReader::admission_gates)
         .await
-        .and_then(|read| read.map_err(HarvestSqliteError::Sqlite))
         .map_err(map_error)?;
     let views: Vec<AdmissionGateView> = gates.into_iter().map(AdmissionGateView::from).collect();
     let body = json!({ "gates": views, "producers": admission_producer_contract() });

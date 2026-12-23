@@ -271,3 +271,16 @@ impl SqliteRuntime {
         read_gates(&self.conn, None)
     }
 }
+
+impl crate::SqliteReader {
+    /// The gates that are not lifted, oldest first, as
+    /// [`SqliteRuntime::admission_gates`](crate::SqliteRuntime::admission_gates)
+    /// reads them. A process that does not drive the file reads them here.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error if the gates cannot be read.
+    pub fn admission_gates(&self) -> SqliteResult<Vec<AdmissionGate>> {
+        read_gates(&self.conn, None)
+    }
+}
