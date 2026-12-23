@@ -542,7 +542,8 @@ inbox. Each drain resumes after
 the last row of the drain before, so pending awaits of live runs never hide
 a later row. DONE rows stay for
 `rpo_secs + lease_secs`, so the first open after a takeover re-applies the
-ops that a restored file lacks. A takeover after that window can lose an
+ops that a restored file lacks. A single-file deployment prunes them, and
+their applied rows, in the drain loop of its control file. A takeover after that window can lose an
 apply. An erasure of a run tombstones the output that an await outcome of
 it keeps, in the inbox and in the applied set of its file.
 [The inbox of the control database](sqlite-backend.md#the-inbox-of-the-control-database)

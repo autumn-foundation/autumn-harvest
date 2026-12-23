@@ -854,6 +854,18 @@ impl Inbox {
         .await
     }
 
+    /// Prune the DONE rows older than `keep`, and log a failure.
+    ///
+    /// Each loop that drains the inbox calls it at the head of each pass.
+    /// So the slot sweep and the control loop share one cadence and one
+    /// keep window. The drain of the pass then forgets the applied rows
+    /// whose inbox rows went.
+    pub(crate) async fn prune_logged(&self) {
+        if let Err(error) = self.prune().await {
+            tracing::warn!(%error, "cannot prune the inbox");
+        }
+    }
+
     /// Run one write statement. Returns how many rows it changed.
     async fn write(
         &self,
@@ -972,9 +984,7 @@ impl InboxSweep {
     /// sweep before. A short page ends the pass, and the next sweep starts
     /// at the first file again.
     pub async fn sweep_once(&self) -> usize {
-        if let Err(error) = self.inbox.prune().await {
-            tracing::warn!(%error, "cannot prune the inbox");
-        }
+        self.inbox.prune_logged().await;
         let ranges = self.owned_ranges();
         if ranges.as_ref().is_some_and(Vec::is_empty) {
             return 0;
@@ -1089,12 +1099,17 @@ impl ControlInbox {
         Self { control, inbox }
     }
 
-    /// Drain the rows of the control file each `every`, and at each commit
-    /// on the control database, until `stop`.
+    /// Prune the old DONE rows, then drain the rows of the control file,
+    /// each `every` and at each commit on the control database, until
+    /// `stop`.
+    ///
+    /// A single-file deployment runs no slot sweep. So this loop prunes
+    /// too, or its DONE rows and their applied rows stay for good.
     pub fn spawn(self, every: Duration, stop: CancellationToken) -> JoinHandle<()> {
         tokio::spawn(async move {
             let mut wake = self.inbox.wake();
             loop {
+                self.inbox.prune_logged().await;
                 if let Err(error) = self.inbox.drain_named(&self.control, CONTROL_KEY).await {
                     tracing::warn!(%error, "cannot apply the inbox of the control file");
                 }

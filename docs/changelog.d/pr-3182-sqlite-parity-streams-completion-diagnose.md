@@ -716,3 +716,11 @@ text. Tests: `a_front_refusal_answers_the_body_of_the_driver_process`,
 `each_structured_refusal_crosses_the_wire_with_its_fields` and
 `an_older_build_reads_a_structured_refusal_as_its_status_and_text`.
 Postgres serves each request in its own process, so it has no such path.
+
+**A single-file SQLite deployment prunes its inbox.** Only the slot and
+tenant sweeps pruned the DONE rows of `harvest_fleet_inbox`. The drain
+loop of a single control file never did, so its DONE rows and their
+applied rows stayed for good. The control loop now prunes through the
+helper of the sweep, on the same tick and keep window. Test:
+`the_control_loop_prunes_done_rows_and_their_applied_rows`. Postgres has
+no inbox, so this has no Postgres twin.
