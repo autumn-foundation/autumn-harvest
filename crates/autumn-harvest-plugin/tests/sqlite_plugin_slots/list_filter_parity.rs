@@ -1,0 +1,168 @@
+//! The `GET /workflows` filter keys of Postgres over the slot files.
+//!
+//! A Postgres list reads each shard with the filters of the request, then
+//! merges the rows in one global order. Slot mode keeps that rule over its
+//! files, for each key and for each discovery path.
+
+use super::*;
+
+/// The workflow ids of `body`, a list as a bare array or in its envelope.
+fn workflow_ids(body: &Value) -> Vec<String> {
+    body.as_array()
+        .or_else(|| body["workflows"].as_array())
+        .unwrap_or_else(|| panic!("a workflow list: {body}"))
+        .iter()
+        .map(|row| row["workflow_id"].as_str().expect("workflow_id").to_owned())
+        .collect()
+}
+
+fn raw(path: &Path) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.busy_timeout(Duration::from_secs(5)).unwrap();
+    conn
+}
+
+async fn get(host: &Host, path: &str) -> (u16, Value) {
+    let response = host.client.get(&format!("/harvest{path}")).send().await;
+    let body = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+    (response.status.as_u16(), body)
+}
+
+/// A completed run of `slot_flow` on `slot`, with the business id `id`.
+async fn completed_on(host: &Host, slot: ShardId, prefix: &str) -> (String, String) {
+    let id = id_on(2, "slot_flow", slot, prefix);
+    let exec = start(&host.client, "slot_flow", &id, json!(false)).await;
+    wait_for(
+        &host.client,
+        &format!("/harvest/workflows/{exec}"),
+        |body| body["execution"]["state"] == "COMPLETED",
+    )
+    .await;
+    (id, exec)
+}
+
+/// Walk the pages of `query` with a page size of one, and return the
+/// workflow ids in the order of the walk.
+async fn walk(host: &Host, query: &str) -> Vec<String> {
+    let mut walked = Vec::new();
+    let mut path = format!("/workflows?{query}&page_size=1");
+    for _ in 0..10 {
+        let (status, page) = get(host, &path).await;
+        assert_eq!(status, 200, "{page}");
+        assert_eq!(page["status"], "complete", "{page}");
+        walked.extend(workflow_ids(&page));
+        let Some(cursor) = page["next_cursor"].as_str() else {
+            return walked;
+        };
+        path = format!("/workflows?{query}&page_size=1&cursor={cursor}");
+    }
+    panic!("the walk did not end: {walked:?}");
+}
+
+/// The merge keeps the global order of `order=asc` and of the default
+/// order, and the cursor walks each run once. `started_after`,
+/// `started_before` and `exec_id_prefix` filter each file. Twin of the
+/// Postgres `workflow_list_pagination_sharded_global_order`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_order_and_the_range_keys_keep_the_global_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 2, None);
+    let mut runs = Vec::new();
+    for (n, raw_slot) in [0, 8192, 0, 8192].into_iter().enumerate() {
+        let (id, exec) = completed_on(&host, slot(raw_slot), &format!("ord{n}")).await;
+        runs.push((slot(raw_slot), id, exec));
+    }
+    // Run `n` starts at minute `n`, so the order interleaves the files.
+    let base: jiff::Timestamp = "2026-03-01T00:00:00Z".parse().unwrap();
+    let at = |n: usize| base + jiff::SignedDuration::from_mins(i64::try_from(n).unwrap());
+    for (n, (on, _, exec)) in runs.iter().enumerate() {
+        raw(&host.slot_file(*on))
+            .execute(
+                "UPDATE harvest_executions SET started_at = ?2 WHERE exec_id = ?1",
+                rusqlite::params![exec, at(n).as_microsecond()],
+            )
+            .unwrap();
+    }
+    let ids: Vec<String> = runs.iter().map(|(_, id, _)| id.clone()).collect();
+    let reversed: Vec<String> = ids.iter().rev().cloned().collect();
+
+    assert_eq!(walk(&host, "workflow_name=slot_flow&order=asc").await, ids);
+    assert_eq!(walk(&host, "workflow_name=slot_flow").await, reversed);
+    assert_eq!(
+        walk(&host, "workflow_name=slot_flow&order=desc").await,
+        reversed
+    );
+
+    let after = at(1).to_string();
+    let before = at(2).to_string();
+    let (status, body) = get(
+        &host,
+        &format!(
+            "/workflows?workflow_name=slot_flow&started_after={after}&started_before={before}"
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(workflow_ids(&body), [ids[2].clone(), ids[1].clone()]);
+
+    let prefix = &runs[3].2[..13];
+    let (_, body) = get(&host, &format!("/workflows?exec_id_prefix={prefix}")).await;
+    assert_eq!(workflow_ids(&body), [ids[3].clone()]);
+    host.close_all().await;
+}
+
+/// Move each event of `exec` in the file at `path` back by `hours`. The
+/// guard of the event log refuses an update, so the fixture turns it off
+/// for one transaction.
+fn age(path: &Path, exec: &str, hours: i64) {
+    let shift = hours * 3_600 * 1_000_000;
+    autumn_harvest_sqlite::append_only::with_guard_off(&mut raw(path), |tx| {
+        tx.execute(
+            "UPDATE harvest_events SET recorded_at = recorded_at - ?2 WHERE exec_id = ?1",
+            rusqlite::params![exec, shift],
+        )
+    })
+    .unwrap();
+}
+
+/// A run of `slot_flow` on `slot` that waits for its signal.
+async fn parked_on(host: &Host, slot: ShardId, prefix: &str) -> (String, String) {
+    let id = id_on(2, "slot_flow", slot, prefix);
+    let exec = start(&host.client, "slot_flow", &id, json!(true)).await;
+    wait_for(
+        &host.client,
+        &format!("/harvest/workflows/{exec}/diagnose"),
+        |body| body["blocked_on"]["type"] == "awaiting_signal",
+    )
+    .await;
+    (id, exec)
+}
+
+/// `no_progress_minutes` reads each slot file and merges the stalls, the
+/// oldest first. A run that made progress stays out. Twin of the Postgres
+/// stalled fan-out of `load_stalled_workflows_from_shards`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_stalled_list_reads_each_slot_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 2, None);
+    let (near_id, near) = parked_on(&host, slot(0), "near").await;
+    let (far_id, far) = parked_on(&host, slot(8192), "far").await;
+    let (fresh_id, _) = parked_on(&host, slot(0), "fresh").await;
+    age(&host.slot_file(slot(0)), &near, 2);
+    age(&host.slot_file(slot(8192)), &far, 3);
+
+    let (status, body) = get(&host, "/workflows?no_progress_minutes=30").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.is_array(), "a complete list is a bare array: {body}");
+    assert_eq!(workflow_ids(&body), [far_id.clone(), near_id.clone()]);
+    for row in body.as_array().unwrap() {
+        assert_eq!(row["stall_reason"], "no_pending_work", "{row}");
+        assert!(row["last_event_age_seconds"].as_f64().unwrap() > 7000.0);
+    }
+    assert!(!workflow_ids(&body).contains(&fresh_id));
+
+    // The page size cuts the merged list, so the oldest stall stays.
+    let (_, body) = get(&host, "/workflows?no_progress_minutes=30&limit=1").await;
+    assert_eq!(workflow_ids(&body), [far_id]);
+    host.close_all().await;
+}
