@@ -1958,9 +1958,7 @@ enum ControlOpen {
 }
 
 /// Open the control file on a blocking thread, with its code schedules. In
-/// slot mode the code schedules leave the control file instead. Outside
-/// slot mode the open deletes the mark of a complete handoff, because the
-/// control file holds the code schedules again.
+/// slot mode the code schedules leave the control file instead.
 ///
 /// A sibling process that drives the control file keeps it. The probe of
 /// its lock never waits. This process then stands by. Its slot files wait
@@ -1989,9 +1987,6 @@ async fn open_control(
             boot_hook::reach(&path, boot_hook::BootStep::ControlHandedOff);
         } else {
             Driver::upsert_code_schedules(&mut runtime, &registry)?;
-            runtime.clear_schedule_handoff_mark().map_err(|error| {
-                format!("cannot clear the schedule handoff mark of the control file: {error}")
-            })?;
         }
         Ok::<_, String>(ControlOpen::Opened(Box::new(runtime)))
     })
@@ -2006,13 +2001,19 @@ async fn open_control(
 /// it. The standby can see the lock of the sibling before the moves
 /// commit. So its slot files open only after it loads the complete
 /// handoff set. A read error does not end the wait. The takeover of the
-/// control file also ends it, because the takeover writes the mark too.
+/// control file also ends it, because the takeover moves the rows too.
+///
+/// The wait runs in the startup hook. The app runs its shutdown hooks only
+/// after each startup hook ends. So the wait also ends on the shutdown
+/// signal of the app, which fires during the startup hooks too.
 struct HandoffGate {
     control: PathBuf,
     registry: Arc<Registry>,
     carried: Arc<slot_schedules::CarriedSchedules>,
     /// The stop of the standby loop. The shutdown hook fires it.
     stop: CancellationToken,
+    /// The shutdown signal of the app.
+    shutdown: CancellationToken,
 }
 
 impl HandoffGate {
@@ -2027,8 +2028,8 @@ impl HandoffGate {
     ///
     /// # Errors
     ///
-    /// Returns an error when the shutdown comes first. The slot files then
-    /// do not open.
+    /// Returns an error when the shutdown of the app or the stop of the
+    /// standby loop comes first. The slot files then do not open.
     async fn wait(self) -> autumn_web::AutumnResult<()> {
         let mut pause = Self::FIRST_PAUSE;
         let mut warned = tokio::time::Instant::now();
@@ -2058,15 +2059,19 @@ impl HandoffGate {
                 );
             }
             tokio::select! {
-                () = self.stop.cancelled() => {
-                    return Err(AutumnError::service_unavailable_msg(
-                        "the shutdown came before the schedule handoff of the control file",
-                    ));
-                }
+                () = self.stop.cancelled() => return Err(Self::shut_down()),
+                () = self.shutdown.cancelled() => return Err(Self::shut_down()),
                 () = tokio::time::sleep(pause) => {}
             }
             pause = (pause * 2).min(Self::MAX_PAUSE);
         }
+    }
+
+    /// The error of a wait that a shutdown ends.
+    fn shut_down() -> AutumnError {
+        AutumnError::service_unavailable_msg(
+            "the shutdown came before the schedule handoff of the control file",
+        )
     }
 }
 
@@ -2164,6 +2169,7 @@ impl ControlBoot {
                         registry: Arc::clone(&self.registry),
                         carried,
                         stop,
+                        shutdown: self.state.shutdown_token(),
                     }))
             }
             None => self.front().map(|()| None),

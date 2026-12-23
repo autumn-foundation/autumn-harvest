@@ -25,10 +25,9 @@ The first boot in slot mode moves each code schedule off the control file:
 
 1. One transaction on the control file copies the pause, its reason and the
    override of each old row into a handoff row, and deletes the old row.
-   The same transaction writes the mark of a complete handoff. The mark
-   commits also when no schedule moves.
+   The moves of one boot commit in one transaction.
 2. Each boot reads the handoff rows of the control file before any slot
-   file opens. A standby process waits for the mark first: see
+   file opens. A standby process waits for the moves first: see
    [Two processes at the first boot](#two-processes-at-the-first-boot).
 3. The slot file registers the schedule when it opens.
 4. One transaction on each slot file that the schedule targets applies the
@@ -67,23 +66,28 @@ slot files of the standby do not open until the handoff commits:
 - The standby reads the control file again and again, with a pause of up
   to two seconds. A read error does not end the wait. A wait of more than
   30 seconds logs a warning.
-- The handoff is complete when the control file holds the mark. A control
-  file with no mark is complete when it holds no code schedule of the slot
-  files. That covers a file whose owner predates the mark.
-- A takeover of the control file by the standby writes the mark too. So
+- The handoff is complete when the control file holds no row of a code
+  schedule of the slot files. A handoff of an earlier boot does not count,
+  because a later boot can still move a row. App code can write such a row
+  on the control file after a boot.
+- An owner with the scheduler off moves the rows too. So a standby with
+  the scheduler on does not wait for it.
+- A takeover of the control file by the standby moves the rows too. So
   the wait also ends when the first process dies.
-- A shutdown during the wait fails the boot.
+- An owner of another build can keep a row that the standby moves. One
+  case is a new code schedule with the name of an old row. The standby
+  then waits until the owner restarts on the new build or dies.
+- A shutdown of the app during the wait fails the boot. The shutdown
+  signal ends the wait also while the startup hooks run.
 - A slot file never runs a moved schedule with the code values while the
   handoff set is not loaded. Its open fails, and the next open tries again.
-
-A boot outside slot mode deletes the mark, because the control file holds
-the code schedules again. A later boot in slot mode then moves them again.
 
 ## Before you upgrade
 
 - Pause a schedule that must not fire during the move. The pause moves with
   it.
-- A boot with the scheduler off moves no schedule. The move then happens on
-  the first boot with the scheduler on.
+- A boot with the scheduler off moves the code schedules too, but it
+  registers none. Their state waits in the handoff rows. The slot files
+  take it at the first boot with the scheduler on.
 - The build now refuses `all_writable_shards` on a workflow schedule, on
   each backend. Only a DAG schedule takes it.

@@ -28,10 +28,9 @@
 //! slot file, one transaction ────── apply the state, and record the take
 //! ```
 //!
-//! The moves of one boot and the mark of a complete handoff commit in one
-//! transaction, also when no schedule moves. A standby process can see the
-//! lock of the owner before that commit. So it waits for the mark, and its
-//! slot files open only after it loads the complete handoff set:
+//! The moves of one boot commit in one transaction. A standby process can
+//! see the lock of the owner before that commit. So it waits, and its slot
+//! files open only after it loads the complete handoff set:
 //!
 //! ```text
 //! standby ── read the control file ─┬─ complete ──── load, then open slots
@@ -39,10 +38,17 @@
 //!                                   └─ read error ── wait, then read again
 //! ```
 //!
-//! A file whose owner predates the mark has no mark row. Its handoff is
-//! complete when the control file holds no row of a code schedule of the
-//! slot files. Each move deletes its row in the transaction that writes
-//! the handoff row, so that state is never half done.
+//! The handoff is complete when the control file holds no row of a code
+//! schedule of the slot files. Each move deletes its row in the transaction
+//! that writes the handoff row, so that state is never half done. The read
+//! does not trust a handoff of an earlier boot. A later boot can still move
+//! a row, such as a row that app code wrote after that boot.
+//!
+//! The owner moves the rows also when its scheduler is off. So a standby
+//! with the scheduler on does not wait for it. An owner of another build
+//! can keep a row that the standby moves. The standby then waits until the
+//! owner restarts or dies, as a slot must not run the row with the code
+//! values.
 //!
 //! Each slot file that the schedule targets registers it, then takes the
 //! pause and the override of the old row. So a paused `all_writable_shards`
@@ -158,10 +164,10 @@ fn slot_code<'a>(registry: &'a Registry, name: &str) -> Option<&'a WorkflowSched
 /// each other code schedule of `registry` off it, into a handoff row. Then
 /// load every handoff row into `carried`.
 ///
-/// The moves and the mark of a complete handoff commit in one transaction,
-/// before any slot file registers a schedule. The mark commits also when no
-/// schedule moves. A disabled scheduler moves none and writes no mark, as
-/// it registers none.
+/// The moves commit in one transaction, before any slot file registers a
+/// schedule. A disabled scheduler registers no schedule, but it still
+/// moves the code schedules of the slot files. Their state waits in the
+/// handoff rows, and a standby with the scheduler on does not wait.
 ///
 /// # Errors
 ///
@@ -171,10 +177,8 @@ pub fn sync_control_schedules(
     registry: &Registry,
     carried: &CarriedSchedules,
 ) -> Result<(), String> {
-    if !registry.scheduler_enabled {
-        return Ok(());
-    }
-    for schedule in registry.schedules.iter().filter(|s| !on_slots(s)) {
+    let control = registry.schedules.iter().filter(|s| !on_slots(s));
+    for schedule in control.filter(|_| registry.scheduler_enabled) {
         runtime.upsert_schedule(schedule).map_err(|error| {
             let name = &schedule.workflow_name;
             format!("cannot register the schedule of {name} on SQLite: {error}")
@@ -226,11 +230,12 @@ pub fn load_when_complete(
     let state = autumn_harvest_sqlite::SqliteReader::open(control)
         .and_then(|reader| reader.schedule_handoff_state())
         .map_err(|error| format!("cannot read the moved schedules of the control file: {error}"))?;
+    // A row to move means that a move has not committed yet.
     let unmoved = state
         .schedules
         .iter()
         .any(|name| slot_code(registry, name).is_some());
-    if !state.marked && unmoved {
+    if unmoved {
         return Ok(false);
     }
     carried.load(state.handoffs);
