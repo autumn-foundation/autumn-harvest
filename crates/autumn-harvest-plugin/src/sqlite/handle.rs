@@ -789,9 +789,8 @@ impl HarvestSqlite {
     /// [`signal_by_workflow_id`](Self::signal_by_workflow_id), with the run
     /// that the key resolved to in the same driver command.
     ///
-    /// A front handle sends the call to the driver of the file, so the
-    /// driver resolves the key and delivers the signal in one command
-    /// there.
+    /// A front handle sends the call to the driver of the file. The driver
+    /// then resolves the key and delivers the signal in one command.
     pub(crate) async fn signal_by_key(
         &self,
         workflow_name: &str,
