@@ -1432,9 +1432,29 @@ mod tests {
             .expect("the inbox table")
     }
 
+    /// How long the query `slow` of `slow_queried` takes.
+    const SLOW_QUERY: Duration = Duration::from_secs(3);
+
+    /// The answer of the query `slow`, after [`SLOW_QUERY`]. A query
+    /// handler records no event, so a wait here changes no history.
+    fn slow_answer() -> Value {
+        std::thread::sleep(SLOW_QUERY);
+        json!("slow")
+    }
+
+    /// Answers `ready` at once and `slow` after [`SLOW_QUERY`], and parks.
+    #[workflow]
+    async fn slow_queried(ctx: &WorkflowContext, _n: i64) -> Result<Value, String> {
+        ctx.register_query("ready", || json!(true));
+        ctx.register_query("slow", slow_answer);
+        ctx.wait_for_signal("go")
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     fn registry() -> Registry {
         Registry {
-            workflows: vec![waits_for_go_info()],
+            workflows: vec![waits_for_go_info(), slow_queried_info()],
             ..Registry::empty()
         }
     }
@@ -2114,5 +2134,115 @@ mod tests {
             .unwrap();
         let (op, _) = row_of(&inbox, "done").await;
         assert!(!op.contains("signal-payload"), "a second post: {op}");
+    }
+
+    /// A front op as the inbox holds it.
+    fn front_op(json: Value) -> FrontOp {
+        serde_json::from_value(json).expect("a front op")
+    }
+
+    /// Wait until the DONE row `id` holds an answer, or fail at `within`.
+    async fn answered(inbox: &Inbox, id: &str, within: Duration) -> InboxOutcome {
+        let deadline = std::time::Instant::now() + within;
+        loop {
+            if let Some(outcome) = inbox.outcome(id).await.expect("the outcome") {
+                return outcome;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{id}: no answer within {within:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// A slow front query never holds a later front write of the file. The
+    /// replay of a query runs off the drain, as the replay of a query on the
+    /// driver process runs on its own request task.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_slow_front_query_never_holds_a_later_write_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = Arc::new(inbox(dir.path()).await);
+        let (harvest, driver) = file(&dir.path().join("slot.harvest.db"), 1);
+        let queried = harvest
+            .run(|runtime: &mut SqliteRuntime| runtime.start_workflow("slow_queried", json!(0)))
+            .await
+            .expect("the driver")
+            .expect("a start");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while harvest.query(queried, "ready", Value::Null).await.is_err() {
+            assert!(std::time::Instant::now() < deadline, "no query handler");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let signalled_run = target(&harvest).await;
+        let query = front_op(json!({
+            "front": "query", "exec": queried, "name": "slow", "args": null,
+        }));
+        let write = front_op(json!({
+            "front": "signal", "exec": signalled_run, "name": "go",
+            "payload": "front", "idempotency_key": null,
+        }));
+        inbox
+            .post_front("front:query", CONTROL_KEY, -1, &query)
+            .await
+            .expect("post");
+        inbox
+            .post_front("front:signal", CONTROL_KEY, -1, &write)
+            .await
+            .expect("post");
+
+        let drain = {
+            let (inbox, harvest) = (Arc::clone(&inbox), harvest.clone());
+            tokio::spawn(async move { inbox.drain_named(&harvest, CONTROL_KEY).await })
+        };
+        answered(&inbox, "front:signal", SLOW_QUERY / 2).await;
+        assert_eq!(signalled(&harvest, signalled_run).await, 1);
+        let answer = answered(&inbox, "front:query", SLOW_QUERY * 3).await;
+        assert!(
+            format!("{answer:?}").contains("slow"),
+            "the query still answers: {answer:?}"
+        );
+        drain.await.expect("the drain task").expect("the drain");
+        driver.shutdown().await;
+    }
+
+    /// A front withdraws its row at its deadline and answers that the write
+    /// never applies. A drain that read the row before the withdraw must not
+    /// apply it after the withdraw.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_front_write_withdrawn_after_the_page_read_never_applies() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = Arc::new(inbox(dir.path()).await);
+        let (harvest, driver) = file(&dir.path().join("slot.harvest.db"), 1);
+        let run = target(&harvest).await;
+        let write = front_op(json!({
+            "front": "signal", "exec": run, "name": "go",
+            "payload": "front", "idempotency_key": null,
+        }));
+        inbox
+            .post_front("front:signal", CONTROL_KEY, -1, &write)
+            .await
+            .expect("post");
+
+        // The turn lock holds the drain between its page read and its apply.
+        let turn = inbox.front_turn(CONTROL_KEY);
+        let held = turn.lock().await;
+        let drain = {
+            let (inbox, harvest) = (Arc::clone(&inbox), harvest.clone());
+            tokio::spawn(async move { inbox.drain_named(&harvest, CONTROL_KEY).await })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let withdrawn = inbox.withdraw("front:signal").await.expect("the withdraw");
+        drop(held);
+        drain.await.expect("the drain task").expect("the drain");
+
+        assert!(withdrawn, "the drain holds no claim on the row yet");
+        assert_eq!(
+            signals_of(&harvest, run).await,
+            0,
+            "a withdrawn write never applies"
+        );
+        assert!(inbox.outcome("front:signal").await.unwrap().is_none());
+        driver.shutdown().await;
     }
 }

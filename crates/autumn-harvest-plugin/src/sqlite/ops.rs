@@ -1115,14 +1115,21 @@ async fn retention_status(State(state): State<ApiState>) -> Result<Response, Aut
     if !handle.is_front() {
         return Ok(Json(handle.retention().status()).into_response());
     }
-    let mut status = handle.retention().status();
+    front_retention_status(handle.retention().status()).map(|body| Json(body).into_response())
+}
+
+/// The body of `GET /admin/retention` on a front, from the status `status`
+/// of its own retention.
+fn front_retention_status(
+    mut status: autumn_harvest::retention::RetentionStatus,
+) -> Result<Value, AutumnError> {
     status.per_shard.clear();
     let mut body = serde_json::to_value(status)
         .map_err(|error| AutumnError::internal_server_error_msg(error.to_string()))?;
     if let Some(object) = body.as_object_mut() {
         object.insert("placed_elsewhere".to_owned(), Value::Bool(true));
     }
-    Ok(Json(body).into_response())
+    Ok(body)
 }
 
 /// `POST /admin/retention/run-now`. It queues a pass, as on Postgres. The
@@ -1149,6 +1156,37 @@ mod tests {
     use autumn_harvest_sqlite::schedule_id;
 
     use super::*;
+
+    /// A front adds `placed_elsewhere` only when retention is on, as a
+    /// Postgres process with no janitor does. With retention off, no
+    /// process runs a pass, so the body says nothing of another process.
+    #[test]
+    fn a_front_says_placed_elsewhere_only_when_retention_is_on() {
+        use autumn_harvest::retention::{RetentionConfig, RetentionStatus, RetentionTickResult};
+
+        let status = |config: RetentionConfig| RetentionStatus {
+            config,
+            per_shard: vec![RetentionTickResult::default()],
+        };
+        let on = RetentionConfig::default();
+        assert!(on.enabled(), "the stock config keeps audit rows 90 days");
+        let body = front_retention_status(status(on)).expect("a body");
+        assert_eq!(body["placed_elsewhere"], true, "{body}");
+        assert_eq!(body["per_shard"], json!([]), "{body}");
+
+        let mut off = RetentionConfig {
+            audit_retention_days: 0,
+            schedule_decision_retention_days: 0,
+            rate_limit_bucket_retention_secs: None,
+            terminal_task_retention_secs: None,
+            ..RetentionConfig::default()
+        };
+        off.partitions.enabled = false;
+        assert!(!off.enabled(), "every horizon is off");
+        let body = front_retention_status(status(off)).expect("a body");
+        assert!(body.get("placed_elsewhere").is_none(), "{body}");
+        assert_eq!(body["per_shard"], json!([]), "{body}");
+    }
 
     #[test]
     fn a_schedule_id_is_stable_and_differs_by_name() {

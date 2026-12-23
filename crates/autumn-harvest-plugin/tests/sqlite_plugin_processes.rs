@@ -2515,6 +2515,28 @@ async fn a_front_retention_status_says_that_another_process_runs_it() {
     fleet_of(&client).database_fleet().close_all().await;
 }
 
+/// A front runs no retention pass, so it refuses `run-now` with `503`, as
+/// a Postgres process with no janitor does. A `200` would report a pass
+/// that never runs. The driver process still queues one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_refuses_a_retention_run_now() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let path = "/harvest/admin/retention/run-now";
+
+    let (status, body) = front.call("POST", path, &json!({}));
+    assert_eq!(status, 503, "{body}");
+    assert!(
+        body.to_string().contains("drives no Harvest file"),
+        "the refusal names the cause: {body}"
+    );
+    let (status, body) = call(&client, path, &json!({})).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
 /// The breakers of a file live in the memory of its driver. A front refuses
 /// the read and names the worker that drives the file.
 #[tokio::test(flavor = "multi_thread")]
