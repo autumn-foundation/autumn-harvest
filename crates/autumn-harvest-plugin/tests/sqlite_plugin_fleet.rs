@@ -2463,3 +2463,88 @@ async fn a_tenant_erasure_reaches_the_trigger_target_in_the_tenant_file() {
         .unwrap();
     assert!(!input.contains(PII), "the target keeps no PII: {input}");
 }
+
+/// Set by a test to release each `tenant_held` run.
+static TENANT_RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets [`TENANT_RELEASED`] when it drops, so a failed test frees its
+/// driver.
+struct TenantRelease;
+
+impl Drop for TenantRelease {
+    fn drop(&mut self) {
+        TENANT_RELEASED.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Waits until a test sets [`TENANT_RELEASED`], so its task stays
+/// `RUNNING`.
+#[activity]
+async fn tenant_hold(_ctx: &ActivityContext, _input: Value) -> Result<(), String> {
+    while !TENANT_RELEASED.load(std::sync::atomic::Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Ok(())
+}
+
+/// Runs one `tenant_hold` task.
+#[workflow]
+async fn tenant_held(ctx: &WorkflowContext, _input: Value) -> Result<(), String> {
+    ctx.execute_activity(&tenant_hold_info(), json!(null))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// A worker names the work of each tenant file that it drives. The detail
+/// lists the `RUNNING` task of a tenant run, and the pinned list names the
+/// run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_names_the_work_of_each_tenant_file_it_drives() {
+    TENANT_RELEASED.store(false, std::sync::atomic::Ordering::Release);
+    let _release = TenantRelease;
+    let fx = boot_plugin(
+        "dev",
+        "tenant",
+        &[],
+        plugin()
+            .workflows(workflows![tenant_held])
+            .activities(activities![tenant_hold])
+            .worker(autumn_harvest::builder::WorkerConfig {
+                worker_heartbeat_interval: Duration::from_millis(100),
+                ..autumn_harvest::builder::WorkerConfig::default()
+            }),
+    );
+    provision(&fx.fleet, &["acme"]).await;
+    let response = fx
+        .client
+        .post("/harvest/tenants/acme/workflows/tenant_held/start")
+        .json(&json!({ "input": null }))
+        .send()
+        .await;
+    response.assert_status(201);
+    let body: Value = response.json();
+    let exec = body["execution_id"].as_str().unwrap().to_owned();
+    let rows = wait_for(&fx.client, "/harvest/workers", |body| {
+        body.as_array().is_some_and(|rows| !rows.is_empty())
+    })
+    .await;
+    let id = rows[0]["worker_id"].as_str().expect("an id").to_owned();
+
+    let pinned = wait_for(
+        &fx.client,
+        &format!("/harvest/workers/{id}/pinned"),
+        |body| body.as_array().is_some_and(|rows| !rows.is_empty()),
+    )
+    .await;
+    assert_eq!(pinned[0]["execution_id"], exec.as_str(), "{pinned}");
+    assert_eq!(pinned[0]["workflow_name"], "tenant_held", "{pinned}");
+    let detail = wait_for(&fx.client, &format!("/harvest/workers/{id}"), |body| {
+        body["active_task_ids"]
+            .as_array()
+            .is_some_and(|ids| !ids.is_empty())
+    })
+    .await;
+    assert_eq!(detail["worker_id"], id.as_str(), "{detail}");
+    TENANT_RELEASED.store(true, std::sync::atomic::Ordering::Release);
+    fx.fleet.close_all().await;
+}
