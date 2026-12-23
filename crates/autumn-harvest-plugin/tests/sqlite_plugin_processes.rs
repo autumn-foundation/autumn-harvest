@@ -4267,6 +4267,10 @@ async fn a_front_sets_and_clears_a_fairness_weight_as_the_driver_process() {
     fleet_of(&client).database_fleet().close_all().await;
 }
 
+/// One build routing write: its method, the paths and bodies of the driver
+/// and of the front, and the names that the two answers mask.
+type RoutingWrite<'a> = (&'a str, String, String, Value, Value, &'a [String]);
+
 /// A front writes the build routing of each file, as the driver process
 /// does. It sets a policy and a ramp, ends the ramp, and declares and
 /// revokes a compat pair.
@@ -4283,7 +4287,7 @@ async fn a_front_writes_the_build_routing_as_the_driver_process() {
     let ramp =
         |queue: &str| json!({ "queue_name": queue, "target_build_id": "next", "ramp_percent": 25 });
     let pair = |build: &str| json!({ "build_id": build, "compatible_with": "base" });
-    let writes: [(&str, String, String, Value, Value, &[String]); 5] = [
+    let writes: [RoutingWrite<'_>; 5] = [
         (
             "POST",
             "/harvest/admin/build-routing/policies".to_owned(),

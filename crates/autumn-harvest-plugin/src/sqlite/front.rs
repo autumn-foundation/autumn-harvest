@@ -430,6 +430,17 @@ front_writes! {
     SetFairnessWeight(forwarded::SetFairnessWeight),
     /// `DELETE /admin/queues/{queue_name}/fairness/{fairness_key}`.
     ClearFairnessWeight(forwarded::ClearFairnessWeight),
+    /// `POST /admin/build-routing/policies`, for each file.
+    SetBuildPolicy(forwarded::SetBuildPolicy),
+    /// `POST /admin/build-routing/ramp`, for each file.
+    SetBuildRamp(forwarded::SetBuildRamp),
+    /// `DELETE /admin/build-routing/ramp/{queue_name}`, for each file.
+    ClearBuildRamp(forwarded::ClearBuildRamp),
+    /// `POST /admin/build-routing/compat`, for each file.
+    DeclareBuildCompat(forwarded::DeclareBuildCompat),
+    /// `DELETE /admin/build-routing/compat/{build_id}/{compat_with}`, for
+    /// each file.
+    RevokeBuildCompat(forwarded::RevokeBuildCompat),
     /// `POST /workflows/{id}/activities/{activity_exec_id}/retry-now`.
     RetryActivityNow(forwarded::RetryActivityNow),
     /// `POST /workflows/{id}/activities/{activity_exec_id}/fail-now`.
@@ -1074,6 +1085,9 @@ enum Refusal {
     FairnessCapReached {
         text: String,
     },
+    BuildRoutingConflict {
+        text: String,
+    },
 }
 
 /// The features that can defer a start. The error holds a static name.
@@ -1157,6 +1171,9 @@ impl Refusal {
             SqliteError::FairnessCapReached(text) => {
                 Self::FairnessCapReached { text: text.clone() }
             }
+            SqliteError::BuildRoutingConflict(text) => {
+                Self::BuildRoutingConflict { text: text.clone() }
+            }
             _ => return None,
         })
     }
@@ -1226,6 +1243,7 @@ impl Refusal {
             Self::InvalidGate { text } => SqliteError::InvalidGate(text),
             Self::GateLimitReached { limit } => SqliteError::GateLimitReached { limit },
             Self::FairnessCapReached { text } => SqliteError::FairnessCapReached(text),
+            Self::BuildRoutingConflict { text } => SqliteError::BuildRoutingConflict(text),
         };
         Some(HarvestSqliteError::Sqlite(error))
     }

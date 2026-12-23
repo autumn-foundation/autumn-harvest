@@ -11,6 +11,7 @@
 
 use autumn_harvest::activity_pause::{ActivityPauseOutcome, ActivityResumeOutcome};
 use autumn_harvest::admission_gate::{AdmissionGateView, GateScope};
+use autumn_harvest::build_routing::{BuildCompatEntry, BuildPolicy};
 use autumn_harvest::queue_fairness::FairnessWeight;
 use autumn_harvest::queue_pause::{PauseOutcome, ResumeOutcome};
 use autumn_harvest::types::ExternalActivityToken;
@@ -275,6 +276,120 @@ impl Forward for ClearFairnessWeight {
         let Self { queue, key } = self;
         on_driver(file, move |runtime| {
             runtime.clear_fairness_weight(&queue, &key)
+        })
+        .await
+    }
+}
+
+// ── Build routing ────────────────────────────────────────────────────────────
+
+/// The base build of a queue. A write on a missing slot file creates it, so
+/// a run that starts there later reads the policy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetBuildPolicy {
+    pub queue: String,
+    pub build: String,
+    pub deployment: Option<String>,
+    pub ramp_id: uuid::Uuid,
+}
+
+impl Forward for SetBuildPolicy {
+    type Output = BuildPolicy;
+    const CREATES_FILE: bool = true;
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self {
+            queue,
+            build,
+            deployment,
+            ramp_id,
+        } = self;
+        on_driver(file, move |runtime| {
+            runtime.set_build_policy(&queue, &build, deployment.as_deref(), ramp_id)
+        })
+        .await
+    }
+}
+
+/// The ramp of the new starts of a queue to a target build.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetBuildRamp {
+    pub queue: String,
+    pub target: String,
+    pub percent: i32,
+    pub ramp_id: uuid::Uuid,
+}
+
+impl Forward for SetBuildRamp {
+    type Output = BuildPolicy;
+    const CREATES_FILE: bool = true;
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self {
+            queue,
+            target,
+            percent,
+            ramp_id,
+        } = self;
+        on_driver(file, move |runtime| {
+            runtime.set_build_ramp(&queue, &target, percent, ramp_id)
+        })
+        .await
+    }
+}
+
+/// The end of the ramp of a queue. The answer is `None` when the queue has
+/// no policy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClearBuildRamp {
+    pub queue: String,
+}
+
+impl Forward for ClearBuildRamp {
+    type Output = Option<BuildPolicy>;
+    const CREATES_FILE: bool = true;
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { queue } = self;
+        on_driver(file, move |runtime| runtime.clear_build_ramp(&queue)).await
+    }
+}
+
+/// A compat pair: a worker of `build` may run the runs of `with`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeclareBuildCompat {
+    pub build: String,
+    pub with: String,
+}
+
+impl Forward for DeclareBuildCompat {
+    type Output = BuildCompatEntry;
+    const CREATES_FILE: bool = true;
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { build, with } = self;
+        on_driver(file, move |runtime| {
+            runtime.declare_build_compat(&build, &with)
+        })
+        .await
+    }
+}
+
+/// The revoke of a compat pair. The answer says whether a pair went.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevokeBuildCompat {
+    pub build: String,
+    pub with: String,
+}
+
+impl Forward for RevokeBuildCompat {
+    type Output = bool;
+    const CREATES_FILE: bool = true;
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { build, with } = self;
+        on_driver(file, move |runtime| {
+            runtime.revoke_build_compat(&build, &with)
         })
         .await
     }
