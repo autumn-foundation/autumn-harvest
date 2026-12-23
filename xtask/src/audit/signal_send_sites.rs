@@ -375,6 +375,20 @@ const SITES: &[Site] = &[
         "a handle method of the embedder API",
     ),
     site(
+        "sqlite/handle.rs",
+        "HarvestSqlite::signal_by_key",
+        "signal_by_key",
+        EmbedderApi,
+        "a handle method of the embedder API; a front handle sends the call to the driver",
+    ),
+    site(
+        "sqlite/front.rs",
+        "apply",
+        "signal_by_key",
+        EmbedderApi,
+        "the driver runs a front write that a handle method of a front process sent",
+    ),
+    site(
         "sqlite/driver.rs",
         "handle",
         "signal_by_workflow_id",
