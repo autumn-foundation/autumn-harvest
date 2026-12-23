@@ -361,3 +361,57 @@ async fn a_fork_with_a_new_input_encodes_it() {
     );
     assert_replays(history).await;
 }
+
+/// Collects the log lines of the current thread while its guard lives.
+#[derive(Clone, Default)]
+struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logs {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logs {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self {
+        self.clone()
+    }
+}
+
+/// The `WARN` lines that `set_payload_codecs` logs for `codecs`.
+fn set_codecs_warnings(codecs: PayloadCodecs) -> String {
+    let (_dir, path) = temp_db();
+    let logs = Logs::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logs.clone())
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        let mut rt = SqliteRuntime::open(&path).unwrap();
+        rt.set_payload_codecs(codecs).unwrap();
+    });
+    String::from_utf8(logs.0.lock().unwrap().clone()).unwrap()
+}
+
+/// This backend does not encode the run columns yet. A runtime that gets
+/// codecs with column encoding on warns about it, so the plaintext columns
+/// come as no surprise. With column encoding off, it logs nothing.
+#[test]
+fn column_encoding_warns_that_the_run_columns_stay_plain() {
+    let on = reverse_codecs();
+    on.set_column_encoding(true);
+    let warned = set_codecs_warnings(on);
+    assert!(warned.contains("WARN"), "{warned}");
+    assert!(warned.contains("encode_payload_columns"), "{warned}");
+
+    let quiet = set_codecs_warnings(reverse_codecs());
+    assert!(!quiet.contains("encode_payload_columns"), "{quiet}");
+}
