@@ -1552,6 +1552,92 @@ async fn update_handler_inherits_start_provenance() {
     assert_eq!(result, Ok(serde_json::json!("signal_with_start")));
 }
 
+/// The writable shards of the router that an update handler resolves a
+/// child placement with, or `null` for no router.
+#[allow(clippy::needless_pass_by_value)]
+fn router_probe_handler(
+    ctx: std::sync::Arc<WorkflowContext>,
+    _input: Value,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send>> {
+    let shards = ctx.resolved_placement_router().map(|router| {
+        router
+            .writable_shards()
+            .iter()
+            .map(|shard| shard.as_i32())
+            .collect::<Vec<_>>()
+    });
+    Box::pin(async move { Ok(serde_json::json!(shards)) })
+}
+
+fn router_probe_info() -> crate::info::UpdateHandlerInfo {
+    crate::info::UpdateHandlerInfo {
+        name: "router_probe",
+        workflow: "wf",
+        module: "test",
+        input_type_hint: "",
+        output_type_hint: "",
+        has_validator: false,
+        handler: router_probe_handler,
+        validator: None,
+        mcp: false,
+        description: None,
+        arg_schema: None,
+        response_schema: None,
+    }
+}
+
+fn two_shard_router() -> ShardRouter {
+    ShardRouter::new(
+        vec![ShardId::new(0), ShardId::new(1)],
+        vec![ShardId::new(0), ShardId::new(1)],
+        ShardId::new(0),
+    )
+}
+
+/// An update handler resolves a child placement with the router that its
+/// context threads.
+#[tokio::test]
+async fn an_update_handler_keeps_the_threaded_placement_router() {
+    let ctx = WorkflowContext::for_replay(ExecutionId::new(), vec![started_event()])
+        .with_placement_router(Some(two_shard_router()));
+    ctx.register_declarative_update_handler(&router_probe_info());
+    let result = ctx
+        .invoke_update("router_probe", Value::Null)
+        .expect("handler registered")
+        .await;
+    assert_eq!(result, Ok(serde_json::json!([0, 1])));
+}
+
+/// An update handler also keeps a router that `with_shard_router` threads.
+/// It does not read the process router, which can be another topology.
+#[tokio::test]
+async fn an_update_handler_keeps_the_explicit_shard_router() {
+    let ctx = WorkflowContext::for_replay(ExecutionId::new(), vec![started_event()])
+        .with_shard_router(two_shard_router());
+    ctx.register_declarative_update_handler(&router_probe_info());
+    let result = ctx
+        .invoke_update("router_probe", Value::Null)
+        .expect("handler registered")
+        .await;
+    assert_eq!(result, Ok(serde_json::json!([0, 1])));
+}
+
+/// The fallback path of `invoke_update` keeps the threaded router too.
+#[tokio::test]
+async fn the_declarative_update_fallback_keeps_the_threaded_router() {
+    let ctx = WorkflowContext::for_replay(ExecutionId::new(), vec![started_event()])
+        .with_placement_router(Some(two_shard_router()));
+    ctx.declarative_updates
+        .lock()
+        .expect("declarative_updates lock poisoned")
+        .insert("router_probe".to_string(), router_probe_handler);
+    let result = ctx
+        .invoke_update("router_probe", Value::Null)
+        .expect("handler stored")
+        .await;
+    assert_eq!(result, Ok(serde_json::json!([0, 1])));
+}
+
 #[test]
 fn time_until_deadline_uses_recorded_clock() {
     let t0 = Timestamp::from_millisecond(1_700_000_000_000).unwrap();

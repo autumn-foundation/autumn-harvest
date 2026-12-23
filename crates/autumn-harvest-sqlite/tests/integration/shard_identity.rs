@@ -92,6 +92,19 @@ async fn slot_placed_parent(ctx: &WorkflowContext, n: i64) -> Result<Value, Stri
     }
 }
 
+/// Spawns `slot_echo` with a `Distributed` placement from an update of
+/// `slot_waits`. It answers the refusal text, so a test can read it.
+#[update(workflow = "slot_waits")]
+async fn slot_placed_update(ctx: &WorkflowContext, n: i64) -> Result<Value, String> {
+    match ctx
+        .spawn_child_workflow_raw_placed("slot_echo", json!(n), &ChildPlacement::Distributed)
+        .await
+    {
+        Ok(output) => Ok(json!({ "child": output })),
+        Err(error) => Ok(json!({ "refused": error.to_string() })),
+    }
+}
+
 /// Returns its input.
 #[activity]
 async fn slot_ping(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
@@ -528,6 +541,36 @@ async fn a_non_default_child_placement_is_refused_and_writes_nothing_to_the_pare
         "slot_placed_parent",
     )
     .await;
+}
+
+/// An update handler gets the router of the drive, as on Postgres. A drive
+/// has none, so a non-default placement from the handler gets the same
+/// `Config` refusal as the body, even when the runtime holds a router.
+#[tokio::test]
+async fn an_update_handler_keeps_the_placement_router_of_the_drive() {
+    let (_dir, path) = temp_db();
+    let mut rt = claimed(&path);
+    rt.register_update(&slot_placed_update_info());
+    let slots = fleet_slot_shards(4).unwrap();
+    rt.set_shard_router(Some(ShardRouter::new(
+        slots.clone(),
+        slots,
+        ShardId::new(0),
+    )));
+    let exec = rt.start_workflow("slot_waits", json!(1)).unwrap();
+    drive(&mut rt, exec).await;
+
+    let output = rt
+        .update(exec, "slot_placed_update", json!(2))
+        .await
+        .unwrap();
+    let refusal = output["refused"].as_str().unwrap_or_default();
+    assert!(
+        refusal.contains("requires an installed ShardRouter"),
+        "{output}"
+    );
+    assert!(child_of(&rt, exec).is_none(), "no child starts");
+    assert_eq!(run_rows(&path), 1, "the file holds the run only");
 }
 
 /// Each history of a claimed file replays on the core replayer.
