@@ -41,7 +41,7 @@ use autumn_harvest::ExecutionId;
 use autumn_harvest::payload_codec::{LossyDecodeOutcome, PayloadCodecs};
 use autumn_harvest_sqlite::{
     Admission, ExecutionDescription, ExecutionFilter, ExecutionSummary, HistoryFilter, ListCursor,
-    SignalWithStartOutcome, SqliteError, StartOptions, Stored,
+    ListOrder, SignalWithStartOutcome, SqliteError, StartOptions, Stored,
 };
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
@@ -1126,6 +1126,9 @@ struct ListQuery {
     /// With `no_progress_minutes`, also the runs that sleep on a future
     /// timer.
     include_sleeping: bool,
+    /// The keys that the Postgres list parses with the same function. See
+    /// [`crate::api::list_keys::parse_list_key`].
+    shared: crate::api::WorkflowFilters,
 }
 
 /// A blank value counts as absent, as on Postgres.
@@ -1171,6 +1174,9 @@ impl ListQuery {
                 "include_sleeping" => {
                     query.include_sleeping = value.trim().eq_ignore_ascii_case("true");
                 }
+                "started_after" | "started_before" | "exec_id_prefix" | "order" => {
+                    crate::api::list_keys::parse_list_key(&mut query.shared, &key, &value)?;
+                }
                 "state" => {
                     // The check is case sensitive, as on Postgres. A state that
                     // no run can have would otherwise list nothing with a `200`.
@@ -1211,6 +1217,8 @@ impl ListQuery {
                 }
             }
         }
+        // `order` asks for the envelope too, as on Postgres.
+        query.paginated |= query.shared.paginated;
         Ok(query)
     }
 
@@ -1242,6 +1250,18 @@ impl ListQuery {
         filter.sla_breached = self.sla_breached;
         filter.nd_blocked = self.nd_blocked;
         filter.before = self.cursor;
+        filter.started_after = self.shared.started_after;
+        // The Postgres bound is inclusive. A stored start time has whole
+        // microseconds, so the next microsecond is the exclusive bound.
+        filter.started_before = self.shared.started_before.map(|at| {
+            jiff::Timestamp::from_microsecond(at.as_microsecond().saturating_add(1))
+                .unwrap_or(jiff::Timestamp::MAX)
+        });
+        filter.exec_id_prefix = self.shared.exec_id_prefix;
+        filter.order = match self.shared.order {
+            crate::api::WorkflowSortOrder::Desc => ListOrder::NewestFirst,
+            crate::api::WorkflowSortOrder::Asc => ListOrder::OldestFirst,
+        };
         filter
     }
 }
@@ -1374,6 +1394,7 @@ async fn list_files(state: &ApiState, query: ListQuery) -> Result<Response, Autu
     let size = usize::try_from(query.page_size()).unwrap_or(usize::MAX);
     let positions = query.positions.clone().unwrap_or_default();
     let base = query.into_filter();
+    let order = base.order;
     let observations = super::fanout::observe(state, |shard, handle| {
         let mut filter = base.clone();
         filter.before = positions.get(&shard).copied();
@@ -1381,7 +1402,7 @@ async fn list_files(state: &ApiState, query: ListQuery) -> Result<Response, Autu
     })
     .await;
     let collected = crate::shard_fanout::collect_fanout_rows(observations);
-    let (rows, next) = super::fanout::merge_pages(collected.rows, positions, size);
+    let (rows, next) = super::fanout::merge_pages(collected.rows, positions, size, order);
     let rows: Vec<Value> = rows.iter().map(summary_json).collect();
     if paginated {
         return Ok(Json(json!({

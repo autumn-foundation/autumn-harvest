@@ -1116,7 +1116,7 @@ stores, so it can be a subset of the Postgres body.
 | Route | Notes |
 | --- | --- |
 | `GET /health`, `/health/live`, `/health/ready` | `/health` adds `backend: "sqlite"` and `path`. `/health/ready` reads the file |
-| `GET /workflows` | `workflow_name`, `workflow_id`, `workflow_id_prefix`, `state`, `owner`, `severity`, `legal_hold`, `sla_breached`, `nd_blocked`, `limit`, `page_size`, `cursor`, `no_progress_minutes`, `include_sleeping`. With `no_progress_minutes`, the list holds the open runs with no event for that many minutes, oldest stall first. Each row adds `last_event_at`, `last_event_age_seconds` and `stall_reason`, as on Postgres. Other Postgres keys answer `400` |
+| `GET /workflows` | `workflow_name`, `workflow_id`, `workflow_id_prefix`, `state`, `owner`, `severity`, `legal_hold`, `sla_breached`, `nd_blocked`, `limit`, `page_size`, `cursor`, `order`, `started_after`, `started_before`, `exec_id_prefix`, `no_progress_minutes`, `include_sleeping`. The Postgres parse reads `order`, `started_after`, `started_before` and `exec_id_prefix`, so a bad value answers the Postgres `400`. `order=asc` reads the oldest run first, and `order` asks for the `{ workflows, next_cursor }` envelope, as on Postgres. With `no_progress_minutes`, the list holds the open runs with no event for that many minutes, oldest stall first. Each row adds `last_event_at`, `last_event_age_seconds` and `stall_reason`, as on Postgres. In slot mode each key filters each slot file, and the merge keeps the global order. Other Postgres keys answer `400` |
 | `GET /workflows/registered` | |
 | `GET /workflows/{id}` | the run and the first 100 events |
 | `GET /workflows/{id}/history` | `after`, `limit`, `event_type` |

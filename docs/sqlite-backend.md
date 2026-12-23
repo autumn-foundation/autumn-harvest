@@ -2103,7 +2103,8 @@ let run = rt.describe(started.exec_id)?;
 ```
 
 - **Filters.** `workflow_name`, `exec_id`, `workflow_id` (exact),
-  `workflow_id_prefix`, `state` (repeat it for several states),
+  `workflow_id_prefix`, `exec_id_prefix` (any letter case, with the
+  wildcards of a SQL `LIKE`), `state` (repeat it for several states),
   `started_after` (inclusive), `started_before` (exclusive) and
   `search_attribute`. Set filters combine with AND. A filter holds at most
   64 states and 64 search attributes. A larger one is
@@ -2119,6 +2120,8 @@ let run = rt.describe(started.exec_id)?;
   apart.
 - **Pages.** A page holds `limit` rows: 100 by default, cut to the range 1 to
   1000. `next` is the cursor of the next page, or `None` at the end. The
+  newest row comes first. `order(ListOrder::OldestFirst)` reads the oldest
+  row first, and the cursor then reads the rows after it. The
   cursor is the table `rowid`. A `VACUUM` can renumber it, so do not keep a
   cursor across one.
 - **No payloads in a list.** `list_executions` returns no input, output or

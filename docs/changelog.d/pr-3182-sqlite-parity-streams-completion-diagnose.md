@@ -734,3 +734,13 @@ applied rows stayed for good. The control loop now prunes through the
 helper of the sweep, on the same tick and keep window. Test:
 `the_control_loop_prunes_done_rows_and_their_applied_rows`. Postgres has
 no inbox, so this has no Postgres twin.
+
+**The SQLite run list serves `order`, `started_after`, `started_before`
+and `exec_id_prefix`.** The SQLite `GET /workflows` refused these Postgres
+keys with `400`. One parse in `api::list_keys` now reads them for both
+backends, so a bad value answers the same `400`. `order=asc` reads the
+oldest run first and pages forward. The bound of `started_before` is
+inclusive, and `exec_id_prefix` ignores the letter case, as on Postgres.
+In slot mode the merge keeps the global order of the request. A new slot
+test also covers the stalled list over two slot files. Tests: the
+`list_filter_parity` modules of `sqlite_plugin` and `sqlite_plugin_slots`.
