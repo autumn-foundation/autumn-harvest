@@ -923,3 +923,15 @@ shapes, fires one slot of each and compares the runs. The SQLite canary
 keeps its own shape, because that shape starts the probe on the `default`
 queue. Tests: `the_single_writer_schedule_opens_on_a_sqlite_runtime` and
 `each_probe_shape_fires_once_on_a_sqlite_file`.
+
+**SQLite shard health reads the scheduler switch of each worker.**
+`GET /admin/shards/health` counted each live worker as a scheduler. A
+worker with `harvest.scheduler_enabled = false` fires no schedule, so the
+route reported a ready scheduler while scheduled work stayed unfired.
+Each row of `harvest_fleet_workers` now records the switch in a new
+`scheduler` column, and the route counts only the rows with the switch
+on. A shard with an active schedule and no such row reports
+`scheduler_not_running`, as Postgres does. The first open adds the column
+to an older table, and a process that loses the add race still starts.
+Tests: `a_worker_with_the_scheduler_off_is_no_scheduler_in_shard_health`
+and `a_column_add_after_a_stale_check_still_opens_the_registry`.

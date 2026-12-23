@@ -670,9 +670,13 @@ that this process cannot open is `unavailable` with `shard_unreachable`.
   drive the file: each process without slot owners, or a process with the
   owner of the slot. A SQLite driver claims each queue of its files, so a
   covering row covers each required queue.
-- **Scheduler.** The driver of a file fires its schedules. So the
-  scheduler of a shard runs while a live, active row covers it. Its last
-  tick is the latest heartbeat of those rows.
+- **Scheduler.** The driver of a file fires its schedules, unless its
+  process runs with `harvest.scheduler_enabled = false`. Each registry row
+  records that switch in its `scheduler` column. So the scheduler of a
+  shard runs while a live, active row with the switch on covers it. Its
+  last tick is the latest heartbeat of those rows. A shard with an active
+  schedule and no such row reports `scheduler_not_running`, as a Postgres
+  process with the scheduler off does. A row of an older build reads as on.
 
 #### Status summary
 
@@ -2038,7 +2042,10 @@ and the drain audit rows follow Postgres.
 - **Each process writes one row.** The table `harvest_fleet_workers` lives
   on the control database, or in memory when the app has none. A heartbeat
   task writes the row at `WorkerConfig::worker_heartbeat_interval`. A front
-  writes no row. The row also keeps the fleet owner and the process id.
+  writes no row. The row also keeps the fleet owner, the process id and the
+  scheduler switch. The first open of a new build adds the `scheduler`
+  column to an older table. Two processes can add it at the same time, and
+  both still start.
 - **`shard_assignments` names the files that the process drives.** Each
   slot file adds its shard, and the control file adds `65535` in slot mode.
   A single file is shard `0`. A tenant file adds no shard.

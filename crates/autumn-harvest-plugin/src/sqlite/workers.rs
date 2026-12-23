@@ -179,6 +179,7 @@ impl Workers {
             .map(|row| OwnedRow {
                 row: self.row_of(row, threshold),
                 owner: row.owner.clone(),
+                scheduler: row.fires_schedules(),
             })
             .collect())
     }
@@ -255,6 +256,8 @@ pub(super) struct OwnedRow {
     pub(super) row: WorkerRow,
     /// The slot owner of the host, or the host name.
     pub(super) owner: String,
+    /// Whether the process fires schedules.
+    pub(super) scheduler: bool,
 }
 
 /// The beat of each row as this process last saw it change.
@@ -830,6 +833,7 @@ mod tests {
             in_use_sessions: 0,
             owner: "h".to_owned(),
             beat,
+            scheduler: 1,
         }
     }
 

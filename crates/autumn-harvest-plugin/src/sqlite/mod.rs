@@ -1489,6 +1489,7 @@ impl WorkersBoot {
             in_use_sessions: 0,
             owner,
             pid: i64::from(std::process::id()),
+            scheduler: self.registry.scheduler_enabled,
         };
         let heartbeat = workers::Heartbeat {
             workers: registry,
