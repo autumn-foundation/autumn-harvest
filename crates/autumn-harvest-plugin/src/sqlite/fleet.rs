@@ -299,6 +299,12 @@ impl HarvestFleet {
         let _ = self.shared.inbox.set(inbox);
     }
 
+    /// The inbox of the control database, or `None` before the boot gives
+    /// it.
+    pub(crate) fn inbox(&self) -> Option<&Arc<super::inbox::Inbox>> {
+        self.shared.inbox.get()
+    }
+
     /// Make this fleet a front: it drives no file, and it serves each file
     /// through a front handle.
     pub(crate) fn set_front(&self) {

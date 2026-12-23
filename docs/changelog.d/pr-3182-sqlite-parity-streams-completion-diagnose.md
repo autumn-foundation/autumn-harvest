@@ -591,3 +591,18 @@ frame that polls the workflow body. Each one now makes it in a boxed
 frame, or in a plain function that returns before the poll. The agent op now needs
 341 KiB, the `agent_loop` run 217 KiB and the refine walk 394 KiB. No
 budget changes. Test: `a_durable_agent_op_fits_the_stack_budget`.
+
+**An erasure reaches the inbox copies of an await outcome.** In slot mode,
+a relayed await of a run in another host's file kept the output of that
+run in two places. They were `harvest_inbox_applied` in the target file
+and the DONE row of `harvest_fleet_inbox` on the control database. An
+erasure of the run left both. Each copy now names the run whose data it
+holds, in a new indexed column. The erasure of the file tombstones the
+output in its applied set. The erase route then tombstones the DONE row.
+Each row stays, so a retry of the relay or a second apply still reads a
+final outcome and changes nothing. Each drain also forgets the applied
+rows that are older than the keep window and that the inbox no longer
+holds. Before, the applied set grew with no bound. Postgres has no inbox,
+so no twin changes. Tests:
+`an_erasure_tombstones_the_applied_outcome_of_an_await_of_the_run` and
+`an_erasure_tombstones_the_inbox_outcomes_of_an_await_of_the_run`.

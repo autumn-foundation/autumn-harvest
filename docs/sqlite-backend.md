@@ -2475,8 +2475,15 @@ a retry posts the same row.
   Postgres applies the op on the shard of the target, so it has no such
   limit.
 
-The applied set of a file is never pruned. A PENDING row whose caller gave
-up stays, and its owner can still apply it.
+Each drain forgets the applied rows of its file that are older than
+`rpo_secs + lease_secs` and that the inbox no longer holds. The prune
+removed such a DONE row, so no takeover re-applies it. A PENDING row whose
+caller gave up stays, and its owner can still apply it.
+
+An await outcome holds the output of its target, in the applied set and in
+the DONE row. Each copy names that run. An erasure of the run tombstones the
+output in its file, and the erase route then tombstones the DONE row. Each
+row stays, so a second apply still changes nothing.
 
 **Children.** A child is a full run. Its `workflow_id` is its execution id.
 `ctx.info().parent_execution_id` names its parent. A child failure reaches

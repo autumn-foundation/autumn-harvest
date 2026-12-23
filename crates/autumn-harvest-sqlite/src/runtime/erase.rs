@@ -10,6 +10,11 @@
 //! input of each dead letter and the payload of each completion delivery.
 //! It deletes the log lines and the cost ledger rows.
 //!
+//! In slot mode, the applied set of the inbox keeps the outcome of each
+//! await of a run of this file. An erasure tombstones the output in each
+//! such outcome. The row stays, so a second apply of its inbox row still
+//! changes nothing. The plugin tombstones the copy on the control database.
+//!
 //! An erasure also deletes each completion-trigger start of the run that
 //! waits in the outbox, as on Postgres. Its fires row records
 //! `source_erased`, so the target never starts from the erased output.
@@ -281,6 +286,9 @@ fn scrub_node(
     crate::write_ledger::destroy_key(conn, exec)?;
     let entity_states_scrubbed = stored::scrub_entity_state(conn, exec)?;
     let trigger_outbox_rows_deleted = stored::drop_trigger_starts(conn, exec)?;
+    // The applied set of the inbox keeps the outcome of an await of the run.
+    // No field of the outcome counts these rows.
+    crate::outbox::erase_applied(conn, exec)?;
     // A run and its summary do not exist together. The scrub is harmless and
     // idempotent, as on Postgres.
     let summary_scrubbed = stored::scrub_summary(conn, exec)?;
@@ -334,8 +342,9 @@ fn scrub_payload_copies(conn: &Connection, exec: ExecutionId) -> SqliteResult<(u
 /// Postgres `erase_summary_only_node` does.
 ///
 /// The purge removed most rows of the run. It kept a waiting trigger start,
-/// a delivery that is not `DELIVERED` and a `CALLBACK` dead letter. So only
-/// the summary and those rows hold its data. Returns `None` when
+/// a delivery that is not `DELIVERED` and a `CALLBACK` dead letter. The
+/// applied set of the inbox can still hold an await outcome of the run. So
+/// only the summary and those rows hold its data. Returns `None` when
 /// `exec` has none of them and no child.
 fn summary_only_node(
     scope: &mut Scope<'_>,
@@ -351,6 +360,7 @@ fn summary_only_node(
     // holds a copy of the erased output.
     let trigger_outbox_rows_deleted = stored::drop_trigger_starts(conn, exec)?;
     let (completion_deliveries_scrubbed, dead_letters_scrubbed) = scrub_payload_copies(conn, exec)?;
+    let inbox_outcomes_scrubbed = crate::outbox::erase_applied(conn, exec)?;
     let (children, skipped_children, failures) = cascade(scope, exec, visited)?;
     // A summary keeps no tenant. A linked run of the key gives it.
     let targets = cascade_trigger_targets(scope, exec, &TargetTenant::Unknown, visited)?;
@@ -359,6 +369,7 @@ fn summary_only_node(
         && completion_deliveries_scrubbed == 0
         && dead_letters_scrubbed == 0
         && trigger_outbox_rows_deleted == 0
+        && inbox_outcomes_scrubbed == 0
         && children.is_empty()
         && skipped_children.is_empty()
         && targets.is_empty()

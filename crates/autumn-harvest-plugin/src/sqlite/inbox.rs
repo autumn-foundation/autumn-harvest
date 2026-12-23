@@ -37,11 +37,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use autumn_harvest::ExecutionId;
 use autumn_harvest_sqlite::{InboxOp, InboxOutcome};
 use autumn_web::db::RuntimeConnection;
 use autumn_web::db::fleet::FleetError;
 use autumn_web::fleet_layout::FleetDbKey;
-use diesel::sql_types::{BigInt, Text};
+use diesel::sql_types::{BigInt, Nullable, Text};
 use diesel_async::pooled_connection::deadpool::Pool;
 use diesel_async::{RunQueryDsl as _, SimpleAsyncConnection as _};
 use tokio::task::JoinHandle;
@@ -57,7 +58,9 @@ use super::handle::{HarvestSqlite, HarvestSqliteError};
 /// Times are epoch milliseconds. `target_key` names the file of the target,
 /// and `routing_slot` lets a host read the rows of its own slot ranges only.
 /// `op` and `outcome` hold JSON. `epoch` is the ownership epoch of the DONE
-/// write, or 0.
+/// write, or 0. `target_exec` names the run whose data the outcome holds, so
+/// an erasure of that run finds the row. [`Inbox::open`] adds it to an older
+/// table, and builds its index after it.
 pub const SCHEMA_SQL: &str = "\
 CREATE TABLE IF NOT EXISTS harvest_fleet_inbox (
     delivery_id  TEXT   PRIMARY KEY,
@@ -68,7 +71,8 @@ CREATE TABLE IF NOT EXISTS harvest_fleet_inbox (
     outcome      TEXT,
     epoch        BIGINT NOT NULL DEFAULT 0,
     posted_at    BIGINT NOT NULL,
-    done_at      BIGINT
+    done_at      BIGINT,
+    target_exec  TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_harvest_fleet_inbox_pending
     ON harvest_fleet_inbox (target_key, posted_at, delivery_id)
@@ -76,6 +80,26 @@ CREATE INDEX IF NOT EXISTS idx_harvest_fleet_inbox_pending
 CREATE INDEX IF NOT EXISTS idx_harvest_fleet_inbox_done
     ON harvest_fleet_inbox (target_key, done_at)
     WHERE state = 'DONE';";
+
+/// Whether the inbox table has the `target_exec` column. A table of an
+/// older build lacks it.
+const HAS_TARGET_SQL: &str = "SELECT COUNT(*) AS n FROM pragma_table_info('harvest_fleet_inbox') \
+     WHERE name = 'target_exec'";
+
+/// Add the `target_exec` column to a table of an older build.
+const ADD_TARGET_SQL: &str = "ALTER TABLE harvest_fleet_inbox ADD COLUMN target_exec TEXT";
+
+/// The index that an erasure reads. It needs the column, so it comes after
+/// the column add.
+const TARGET_INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS idx_harvest_fleet_inbox_target \
+     ON harvest_fleet_inbox (target_exec) WHERE target_exec IS NOT NULL";
+
+/// The outcomes that hold data of a run.
+const OF_TARGET_SQL: &str = "SELECT delivery_id, outcome FROM harvest_fleet_inbox \
+     WHERE target_exec = ? AND outcome IS NOT NULL";
+
+/// Replace the outcome of a row with its tombstoned form.
+const ERASE_SQL: &str = "UPDATE harvest_fleet_inbox SET outcome = ? WHERE delivery_id = ?";
 
 /// Post a row. A second post of the same delivery id changes nothing.
 const POST_SQL: &str = "INSERT INTO harvest_fleet_inbox \
@@ -89,7 +113,7 @@ const OUTCOME_SQL: &str =
 /// Mark a row DONE, under the epoch rule. An ownership epoch only grows.
 /// A write under an older epoch than the row changes nothing.
 const DONE_SQL: &str = "UPDATE harvest_fleet_inbox \
-     SET state = 'DONE', outcome = ?, epoch = ?, done_at = ? \
+     SET state = 'DONE', outcome = ?, target_exec = ?, epoch = ?, done_at = ? \
      WHERE delivery_id = ? AND epoch <= ?";
 
 /// One page of the PENDING rows of a file, after a cursor, oldest first.
@@ -196,6 +220,7 @@ impl Inbox {
         conn.batch_execute(SCHEMA_SQL)
             .await
             .map_err(|error| format!("inbox table: {error}"))?;
+        add_target_column(&mut conn).await?;
         drop(conn);
         // A watcher that fails to start costs latency only: each reader
         // still wakes on its tick.
@@ -312,8 +337,9 @@ impl Inbox {
     }
 
     /// Mark the row `id` DONE with `outcome`, under the ownership epoch
-    /// `epoch`. Returns `false` when a newer epoch holds the row, or no row
-    /// has the id.
+    /// `epoch`. `target` names the run whose data the outcome holds, if
+    /// any. Returns `false` when a newer epoch holds the row, or no row has
+    /// the id.
     ///
     /// # Errors
     ///
@@ -322,6 +348,7 @@ impl Inbox {
         &self,
         id: &str,
         outcome: &InboxOutcome,
+        target: Option<ExecutionId>,
         epoch: u64,
     ) -> Result<bool, String> {
         let outcome =
@@ -333,6 +360,7 @@ impl Inbox {
             diesel::sql_query(DONE_SQL)
                 .into_boxed::<autumn_web::db::RuntimeBackend>()
                 .bind::<Text, _>(outcome)
+                .bind::<Nullable<Text>, _>(target.map(|target| target.to_string()))
                 .bind::<BigInt, _>(epoch)
                 .bind::<BigInt, _>(now)
                 .bind::<Text, _>(id)
@@ -396,24 +424,29 @@ impl Inbox {
             let last = page.len() < usize::try_from(PAGE).unwrap_or(usize::MAX);
             for (id, op, posted_at) in page {
                 cursor = (posted_at, id.clone());
-                let outcome = match op {
+                let (outcome, target) = match op {
                     None => continue,
-                    Some(Posted::Front(op)) => self.apply_front(file, &name, &id, op).await?,
+                    Some(Posted::Front(op)) => {
+                        (self.apply_front(file, &name, &id, op).await?, None)
+                    }
                     Some(Posted::Relay(op)) => {
                         let row = id.clone();
-                        file.run(move |runtime| runtime.apply_inbox(&row, &op))
+                        file.run(move |runtime| runtime.apply_inbox_traced(&row, &op))
                             .await
                             .map_err(|error| error.to_string())?
                             .map_err(|error| error.to_string())?
                     }
                 };
-                if outcome.is_final() && self.mark_done(&id, &outcome, epoch).await? {
+                if outcome.is_final() && self.mark_done(&id, &outcome, target, epoch).await? {
                     changed += 1;
                 }
             }
             if last {
                 break;
             }
+        }
+        if let Err(error) = self.forget_applied(file).await {
+            tracing::warn!(%error, "cannot forget the old applied rows of a file");
         }
         Ok(changed)
     }
@@ -490,7 +523,7 @@ impl Inbox {
                         InboxOutcome::Front(value)
                     }
                 };
-                if self.mark_done(&id, &outcome, epoch).await? {
+                if self.mark_done(&id, &outcome, None, epoch).await? {
                     changed += 1;
                 }
             }
@@ -589,6 +622,111 @@ impl Inbox {
         Ok(rows.into_iter().map(|row| row.target_key).collect())
     }
 
+    /// Tombstone the payload of each outcome that holds data of a run of
+    /// `runs`. Returns how many rows changed.
+    ///
+    /// The erase route calls it after the erasure of the files. Each row
+    /// stays, so a later read of the relay still finds a final outcome.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when a read or a write fails, or an outcome is
+    /// corrupt.
+    pub async fn erase_outcomes(&self, runs: &[String]) -> Result<usize, String> {
+        #[derive(diesel::QueryableByName)]
+        struct Row {
+            #[diesel(sql_type = Text)]
+            delivery_id: String,
+            #[diesel(sql_type = Text)]
+            outcome: String,
+        }
+        let mut conn = self
+            .pool
+            .get()
+            .await
+            .map_err(|error| format!("inbox erase: no connection: {error}"))?;
+        let mut changed = 0;
+        for run in runs {
+            let rows: Vec<Row> = diesel::sql_query(OF_TARGET_SQL)
+                .bind::<Text, _>(run)
+                .load(&mut *conn)
+                .await
+                .map_err(|error| format!("inbox erase: {error}"))?;
+            for row in rows {
+                let mut outcome: serde_json::Value = serde_json::from_str(&row.outcome)
+                    .map_err(|error| format!("inbox outcome: {error}"))?;
+                if InboxOutcome::erase_json(&mut outcome) == 0 {
+                    continue;
+                }
+                changed += diesel::sql_query(ERASE_SQL)
+                    .bind::<Text, _>(outcome.to_string())
+                    .bind::<Text, _>(row.delivery_id)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(|error| format!("inbox erase: {error}"))?;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// The ids of `ids` that the inbox still holds.
+    async fn held(&self, ids: &[String]) -> Result<std::collections::HashSet<String>, String> {
+        #[derive(diesel::QueryableByName)]
+        struct Row {
+            #[diesel(sql_type = Text)]
+            delivery_id: String,
+        }
+        if ids.is_empty() {
+            return Ok(std::collections::HashSet::new());
+        }
+        let marks = vec!["?"; ids.len()].join(", ");
+        let mut query = diesel::sql_query(format!(
+            "SELECT delivery_id FROM harvest_fleet_inbox WHERE delivery_id IN ({marks})"
+        ))
+        .into_boxed::<autumn_web::db::RuntimeBackend>();
+        for id in ids {
+            query = query.bind::<Text, _>(id.clone());
+        }
+        let mut conn = self
+            .pool
+            .get()
+            .await
+            .map_err(|error| format!("inbox read: no connection: {error}"))?;
+        let rows: Vec<Row> = query
+            .load(&mut *conn)
+            .await
+            .map_err(|error| format!("inbox read: {error}"))?;
+        Ok(rows.into_iter().map(|row| row.delivery_id).collect())
+    }
+
+    /// Forget the applied rows of the file `file` that can never apply
+    /// again. Returns how many went.
+    ///
+    /// A row older than `keep` whose inbox row is gone is such a row. The
+    /// prune removed the DONE row, or a front withdrew it. A takeover
+    /// re-applies only the DONE rows that the inbox still holds, so the
+    /// applied set needs the row no more. One call reads one page, oldest
+    /// first. Each drain calls it, and each apply comes from a drain.
+    async fn forget_applied(&self, file: &HarvestSqlite) -> Result<usize, String> {
+        let keep = i64::try_from(self.keep.as_millis()).unwrap_or(i64::MAX);
+        let before = now_ms().saturating_sub(keep);
+        let limit = usize::try_from(PAGE).unwrap_or(usize::MAX);
+        let old = file
+            .run(move |runtime| runtime.inbox_applied_before(before, limit))
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
+        let held = self.held(&old).await?;
+        let gone: Vec<String> = old.into_iter().filter(|id| !held.contains(id)).collect();
+        if gone.is_empty() {
+            return Ok(0);
+        }
+        file.run(move |runtime| runtime.forget_inbox_applied(&gone))
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())
+    }
+
     /// Remove the DONE rows older than `keep`. Returns how many went.
     ///
     /// # Errors
@@ -638,6 +776,28 @@ fn parse_op(id: &str, json: &str) -> Option<Posted> {
 /// The wall clock in epoch milliseconds.
 fn now_ms() -> i64 {
     jiff::Timestamp::now().as_millisecond()
+}
+
+/// Add the `target_exec` column to an inbox table of an older build, then
+/// build its index.
+async fn add_target_column(conn: &mut RuntimeConnection) -> Result<(), String> {
+    #[derive(diesel::QueryableByName)]
+    struct Count {
+        #[diesel(sql_type = BigInt)]
+        n: i64,
+    }
+    let found: Vec<Count> = diesel::sql_query(HAS_TARGET_SQL)
+        .load(conn)
+        .await
+        .map_err(|error| format!("inbox table: {error}"))?;
+    if found.first().is_none_or(|count| count.n == 0) {
+        conn.batch_execute(ADD_TARGET_SQL)
+            .await
+            .map_err(|error| format!("inbox table: {error}"))?;
+    }
+    conn.batch_execute(TARGET_INDEX_SQL)
+        .await
+        .map_err(|error| format!("inbox table: {error}"))
 }
 
 /// The sweep that applies the inbox rows of the slots of this host.
@@ -941,9 +1101,9 @@ mod tests {
 
         let delivered = InboxOutcome::Signal(SignalAnswer::Delivered);
         let failed = InboxOutcome::Signal(SignalAnswer::Failed("late".to_owned()));
-        assert!(inbox.mark_done("row", &delivered, 5).await.unwrap());
+        assert!(inbox.mark_done("row", &delivered, None, 5).await.unwrap());
         assert!(
-            !inbox.mark_done("row", &failed, 3).await.unwrap(),
+            !inbox.mark_done("row", &failed, None, 3).await.unwrap(),
             "the old owner writes late, under epoch 3"
         );
         assert!(matches!(
@@ -956,11 +1116,58 @@ mod tests {
             inbox.outcome("row").await.unwrap(),
             Some(InboxOutcome::Signal(SignalAnswer::Delivered))
         ));
-        assert!(inbox.mark_done("row", &failed, 6).await.unwrap());
+        assert!(inbox.mark_done("row", &failed, None, 6).await.unwrap());
         assert!(matches!(
             inbox.outcome("row").await.unwrap(),
             Some(InboxOutcome::Signal(SignalAnswer::Failed(_)))
         ));
+    }
+
+    /// A drain forgets an applied row older than the keep window once the
+    /// inbox no longer holds it. A row that the inbox still holds stays, so
+    /// a re-apply after a takeover still finds it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_drain_forgets_an_old_applied_row_that_the_inbox_no_longer_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = Inbox::open(control(dir.path()), Duration::ZERO)
+            .await
+            .expect("the inbox table");
+        let (harvest, driver) = file(&dir.path().join("slot.harvest.db"), 1);
+        let exec = target(&harvest).await;
+        inbox
+            .post("kept", &slot_key(), &signal(exec))
+            .await
+            .expect("post");
+        assert_eq!(inbox.drain(&harvest, &slot_key()).await.expect("drain"), 1);
+        // A row that the inbox never held, as after a prune.
+        let gone = InboxOp::Cancel {
+            target: ExecutionId::new(),
+        };
+        harvest
+            .run(move |runtime: &mut SqliteRuntime| runtime.apply_inbox("gone", &gone))
+            .await
+            .expect("the driver")
+            .expect("the apply");
+        let applied = |id: &'static str| {
+            let harvest = harvest.clone();
+            async move {
+                harvest
+                    .run(move |runtime: &mut SqliteRuntime| runtime.inbox_applied(id))
+                    .await
+                    .expect("the driver")
+                    .expect("the read")
+                    .is_some()
+            }
+        };
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        inbox.drain(&harvest, &slot_key()).await.expect("drain");
+        assert!(!applied("gone").await, "the inbox holds no row of the id");
+        assert!(applied("kept").await, "the inbox still holds the DONE row");
+
+        assert_eq!(inbox.prune().await.expect("prune"), 1);
+        inbox.drain(&harvest, &slot_key()).await.expect("drain");
+        assert!(!applied("kept").await, "the prune removed the DONE row");
+        driver.shutdown().await;
     }
 
     /// The driver applies a row, and its process dies before the row is

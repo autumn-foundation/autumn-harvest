@@ -10,7 +10,8 @@
 //! - `POST /workflows/{id}/erase-payloads` tombstones the payloads of a
 //!   terminal run, of its terminal children and of each terminal trigger
 //!   target that it started. A legal hold refuses it. A target in another
-//!   slot file is erased in that file after the source file commits.
+//!   slot file is erased in that file after the source file commits. The
+//!   await outcomes of each erased run on the control database go last.
 //!
 //! Each route needs harvest admin, as on Postgres. The request and answer
 //! types are those of the Postgres routes, so the two backends cannot drift
@@ -269,6 +270,7 @@ async fn erase_payloads(
     match result {
         Ok((mut outcome, elsewhere)) => {
             super::erase_fleet::reach(&state, &mut outcome, elsewhere).await;
+            super::erase_fleet::erase_inbox_outcomes(&state, &mut outcome).await;
             audit_exec(&state, &headers, labels, exec, (STATUS_SUCCEEDED, None)).await;
             Ok(Json(outcome))
         }

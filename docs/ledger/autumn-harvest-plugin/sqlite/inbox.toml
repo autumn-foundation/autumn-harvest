@@ -71,3 +71,24 @@ backend = ["postgres", "sqlite"]
 kind = []
 tables = []
 measured = "unmeasured"
+
+["Inbox::erase_outcomes"]
+driver = "per_request"
+backend = ["postgres", "sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_fleet_inbox"]
+measured = "unmeasured"
+
+["Inbox::held"]
+driver = "per_tick"
+backend = ["postgres", "sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_inbox"]
+measured = "unmeasured"
+
+["add_target_column"]
+driver = "setup"
+backend = ["postgres", "sqlite"]
+kind = ["ddl", "read"]
+tables = ["harvest_fleet_inbox"]
+measured = "unmeasured"

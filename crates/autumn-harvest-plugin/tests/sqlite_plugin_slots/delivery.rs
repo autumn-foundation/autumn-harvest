@@ -480,9 +480,9 @@ fn await_outputs(rows: &[String]) -> Vec<Value> {
         .collect()
 }
 
-/// A relayed await of a run that another host owns leaves the outcome in
-/// the inbox of the control database and in the applied set of the target
-/// file. An erasure of that run through the route tombstones the output in
+/// A relayed await of a run that another host owns leaves its outcome in
+/// two places. They are the inbox of the control database and the applied
+/// set of the target file. An erasure of that run through the route tombstones the output in
 /// both places. Each row stays, so a retry of the relay still reads a
 /// final outcome.
 #[tokio::test(flavor = "multi_thread")]
@@ -513,7 +513,10 @@ async fn an_erasure_tombstones_the_inbox_outcomes_of_an_await_of_the_run() {
             .collect::<Result<_, _>>()
             .unwrap()
     };
-    assert_eq!(await_outputs(&control_rows(&control)), [secret.clone()]);
+    assert_eq!(
+        await_outputs(&control_rows(&control)),
+        std::slice::from_ref(&secret)
+    );
 
     let response = b
         .client
@@ -526,7 +529,7 @@ async fn an_erasure_tombstones_the_inbox_outcomes_of_an_await_of_the_run() {
     let erased = json!({ "_harvest_erased": true });
     assert_eq!(
         await_outputs(&control_rows(&control)),
-        [erased.clone()],
+        std::slice::from_ref(&erased),
         "the inbox of the control database holds no output of the erased run"
     );
     let file = rusqlite::Connection::open(b.slot_file(slot(8192))).unwrap();

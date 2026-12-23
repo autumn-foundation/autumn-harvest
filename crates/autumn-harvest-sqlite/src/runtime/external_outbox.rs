@@ -230,18 +230,37 @@ impl SqliteRuntime {
     ///
     /// Returns a persistence error if the transaction fails.
     pub fn apply_inbox(&mut self, id: &str, op: &InboxOp) -> SqliteResult<InboxOutcome> {
+        self.apply_inbox_traced(id, op).map(|(outcome, _)| outcome)
+    }
+
+    /// As [`apply_inbox`](Self::apply_inbox), and the run whose data the
+    /// outcome holds, if any.
+    ///
+    /// Only the outcome of an await holds data: the output or the error of
+    /// the last run of the chain of its target. The plugin stores that run
+    /// with the DONE row, so an erasure of the run finds the row.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error if the transaction fails.
+    pub fn apply_inbox_traced(
+        &mut self,
+        id: &str,
+        op: &InboxOp,
+    ) -> SqliteResult<(InboxOutcome, Option<ExecutionId>)> {
         let now = (self.now_fn)().as_millisecond();
         let tx = self.conn.transaction()?;
-        if let Some(stored) = outbox::applied_outcome(&tx, id)? {
+        if let Some(stored) = outbox::applied_row(&tx, id)? {
             return Ok(stored);
         }
         let effects = super::completion::terminal_effects!(self);
         let outcome = op_in(&tx, op, now, Fire::All(&effects))?;
+        let source = source_of(&tx, op, &outcome)?;
         if outcome.is_final() {
-            outbox::record_applied(&tx, id, &outcome, now)?;
+            outbox::record_applied(&tx, id, &outcome, source, now)?;
         }
         tx.commit()?;
-        Ok(outcome)
+        Ok((outcome, source))
     }
 
     /// The stored outcome of the inbox row `id`, when this file applied it.
@@ -255,7 +274,7 @@ impl SqliteRuntime {
     ///
     /// Returns a persistence error if the read fails, or a corrupt outcome.
     pub fn inbox_applied(&self, id: &str) -> SqliteResult<Option<InboxOutcome>> {
-        outbox::applied_outcome(&self.conn, id)
+        Ok(outbox::applied_row(&self.conn, id)?.map(|(outcome, _)| outcome))
     }
 
     /// Record that this file applied the inbox row `id` with `outcome`.
@@ -269,7 +288,33 @@ impl SqliteRuntime {
     /// set holds the row already.
     pub fn record_inbox_applied(&mut self, id: &str, outcome: &InboxOutcome) -> SqliteResult<()> {
         let now = (self.now_fn)().as_millisecond();
-        outbox::record_applied(&self.conn, id, outcome, now)
+        outbox::record_applied(&self.conn, id, outcome, None, now)
+    }
+
+    /// The ids of the applied rows of this file older than `before_ms`
+    /// epoch milliseconds, oldest first, at most `limit`.
+    ///
+    /// The plugin forgets each one that the inbox of the control database
+    /// no longer holds. Such a row can never apply again, so the applied
+    /// set needs it no more.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error if the read fails.
+    pub fn inbox_applied_before(&self, before_ms: i64, limit: usize) -> SqliteResult<Vec<String>> {
+        outbox::applied_before(&self.conn, before_ms, limit)
+    }
+
+    /// Delete the applied rows `ids` of this file. Returns how many went.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error if a delete fails.
+    pub fn forget_inbox_applied(&mut self, ids: &[String]) -> SqliteResult<usize> {
+        let tx = self.conn.transaction()?;
+        let deleted = outbox::forget_applied(&tx, ids)?;
+        tx.commit()?;
+        Ok(deleted)
     }
 
     /// The epoch of a re-apply that this open owes, if any.
@@ -306,13 +351,28 @@ impl SqliteRuntime {
         }
         let mut applied = 0;
         for (id, op) in rows {
-            if outbox::applied_outcome(&self.conn, id)?.is_none() {
+            if outbox::applied_row(&self.conn, id)?.is_none() {
                 self.apply_inbox(id, op)?;
                 applied += 1;
             }
         }
         outbox::raise_reapplied_epoch(&self.conn, epoch)?;
         Ok(applied)
+    }
+}
+
+/// The run whose data `outcome`, the outcome of `op`, holds. Only a final
+/// await outcome holds data, of the last run of the chain of its target.
+fn source_of(
+    tx: &rusqlite::Transaction<'_>,
+    op: &InboxOp,
+    outcome: &InboxOutcome,
+) -> SqliteResult<Option<ExecutionId>> {
+    match (op, outcome) {
+        (InboxOp::Await { target, .. }, InboxOutcome::Await(AwaitAnswer::Outcome(_))) => Ok(Some(
+            composition::await_source(tx, *target)?.unwrap_or(*target),
+        )),
+        _ => Ok(None),
     }
 }
 
