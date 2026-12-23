@@ -205,9 +205,12 @@ pub struct PurgePolicy {
     /// Where a call starts. `None` starts at the oldest run of the first
     /// scope.
     pub resume_from: Option<PurgeCursor>,
-    /// The runs of one write transaction, as the Postgres
-    /// `RetentionConfig::batch_size`. `None` takes [`PURGE_BATCH`].
+    /// The runs of one write transaction. `None` takes [`PURGE_BATCH`].
     pub batch_size: Option<u32>,
+    /// The most candidate runs of one call. `None` has no bound. The
+    /// Postgres tick reads at most `RetentionConfig::batch_size` candidates
+    /// on each shard. The SQLite plugin sets this bound from that size.
+    pub max_runs: Option<u64>,
 }
 
 impl PurgePolicy {
@@ -252,9 +255,11 @@ impl PurgePolicy {
         self
     }
 
-    /// Remove at most `rows` runs in one write transaction, as the Postgres
-    /// `RetentionConfig::batch_size` does. A size of zero counts as one, as
-    /// on Postgres. A size past `u32::MAX` counts as `u32::MAX`.
+    /// Remove at most `rows` runs in one write transaction. A size of zero
+    /// counts as one. A size past `u32::MAX` counts as `u32::MAX`.
+    ///
+    /// The size bounds the time that one transaction holds the write lock.
+    /// It does not bound a call. [`run_limit`](Self::run_limit) does that.
     #[must_use]
     pub fn batch_size(mut self, rows: usize) -> Self {
         self.batch_size = Some(u32::try_from(rows).unwrap_or(u32::MAX).max(1));
@@ -288,6 +293,20 @@ impl PurgePolicy {
     #[must_use]
     pub const fn batch_limit(mut self, batches: u32) -> Self {
         self.max_batches = Some(batches);
+        self
+    }
+
+    /// Stop each call after it reads `runs` candidate runs, kept or removed.
+    /// A bound of zero counts as one.
+    ///
+    /// The Postgres tick reads at most `RetentionConfig::batch_size`
+    /// candidates on each shard, and this bound does the same for one call.
+    /// A write transaction then reads at most the runs that are left. A call
+    /// that stops early names its position in [`PurgeReport::next_cursor`],
+    /// as [`batch_limit`](Self::batch_limit) does.
+    #[must_use]
+    pub const fn run_limit(mut self, runs: u64) -> Self {
+        self.max_runs = Some(if runs == 0 { 1 } else { runs });
         self
     }
 
@@ -345,6 +364,9 @@ pub struct PurgeReport {
     pub dry_run: bool,
     /// `false` when the batch limit stopped the call before its end.
     pub complete: bool,
+    /// The candidate runs that the call read, kept or removed.
+    /// [`PurgePolicy::run_limit`] bounds this count.
+    pub scanned: u64,
     /// The payload blobs that no run references after the purge.
     /// [`SqliteRuntime::release_blobs`](crate::SqliteRuntime::release_blobs)
     /// deletes them from the store. A dry run names none.
@@ -434,7 +456,10 @@ pub fn purge_terminal(
         cutoff_micros,
         &scope,
         origin(),
-        &mut None,
+        &mut Budget {
+            batches: None,
+            runs: None,
+        },
         &mut report,
     )?;
     Ok(report.removed)
@@ -462,7 +487,10 @@ pub fn purge_with(
     if !policy.dry_run {
         report.reclaimed_deliveries = reclaim_orphaned_deliveries(conn)?;
     }
-    let mut budget = policy.max_batches;
+    let mut budget = Budget {
+        batches: policy.max_batches,
+        runs: policy.max_runs,
+    };
     for pass in scopes(now_micros, policy)? {
         let stop = purge_scope(
             conn,
@@ -579,8 +607,9 @@ fn start_of(resume: Option<&PurgeCursor>, key: &ScopeKey) -> Option<Position> {
 /// `report.released_blobs`. Each summary row that the pass writes adds one
 /// to `report.summarized`.
 ///
-/// `budget` counts down one per full batch. At zero the pass stops and
-/// returns its position, because more may remain. It returns `None` when
+/// `budget` counts down one batch per full batch, and one run per read
+/// candidate. When either count is zero, the pass stops and returns its
+/// position, because more may remain. It returns `None` when
 /// the pass reaches the end of its scope. A run that the pass keeps still
 /// moves the position, so the next call starts past it. The Postgres tick
 /// moves its scan cursor the same way.
@@ -589,16 +618,17 @@ fn purge_scope(
     cutoff_micros: i64,
     scope: &Scope<'_>,
     from: Position,
-    budget: &mut Option<u32>,
+    budget: &mut Budget,
     report: &mut PurgeReport,
 ) -> SqliteResult<Option<Position>> {
     let mut cursor = from;
     loop {
-        if *budget == Some(0) {
+        if budget.spent() {
             return Ok(Some(cursor));
         }
+        let limit = budget.cap(scope.batch);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let rows = candidates(&tx, cutoff_micros, scope, &cursor, scope.batch)?;
+        let rows = candidates(&tx, cutoff_micros, scope, &cursor, limit)?;
         let Some(last) = rows.last().map(|(at, id, _)| (*at, id.clone())) else {
             return Ok(None);
         };
@@ -629,14 +659,51 @@ fn purge_scope(
             }
         }
         report.removed += count as u64;
-        if rows.len() < scope.batch as usize {
+        report.scanned += rows.len() as u64;
+        budget.read(rows.len() as u64);
+        if rows.len() < limit as usize {
             return Ok(None);
         }
-        if let Some(left) = budget {
+        if let Some(left) = &mut budget.batches {
             *left -= 1;
         }
         cursor = last;
     }
+}
+
+/// What is left of the bounds of one call.
+struct Budget {
+    /// The full batches that are left. `None` has no bound.
+    batches: Option<u32>,
+    /// The candidate runs that are left. `None` has no bound.
+    runs: Option<u64>,
+}
+
+impl Budget {
+    /// Whether either bound is at zero.
+    const fn spent(&self) -> bool {
+        matches!(self.batches, Some(0)) || matches!(self.runs, Some(0))
+    }
+
+    /// `batch`, cut to the runs that are left.
+    fn cap(&self, batch: u32) -> u32 {
+        cap_runs(batch, self.runs)
+    }
+
+    /// Take `rows` read candidates off the runs that are left.
+    const fn read(&mut self, rows: u64) {
+        if let Some(left) = &mut self.runs {
+            *left = left.saturating_sub(rows);
+        }
+    }
+}
+
+/// `batch`, cut to the `runs` that are left. `None` keeps `batch`.
+#[must_use]
+pub fn cap_runs(batch: u32, runs: Option<u64>) -> u32 {
+    runs.map_or(batch, |left| {
+        batch.min(u32::try_from(left).unwrap_or(u32::MAX))
+    })
 }
 
 /// One candidate row: its close time, its id and its workflow name.

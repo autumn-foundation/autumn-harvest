@@ -2097,8 +2097,9 @@ control Harvest gets the code schedules.
 | --- | --- |
 | `max_age_secs`, `overrides` | honoured: a type override wins, and a type with neither stays. A run under an active legal hold stays |
 | `tenant_overrides` | honoured: a tenant override wins over a type override and over `max_age_secs`, as on Postgres. A tenant override alone starts the pass. A run with no tenant takes the type and global ages |
-| `dry_run` | honoured: a pass counts and removes nothing. It counts at most 2,048 runs |
+| `dry_run` | honoured: a pass counts and removes nothing. It counts at most 2,048 runs, and at most `batch_size` |
 | `tick_interval_secs` | the interval of the pass. The first pass runs at boot |
+| `batch_size` | honoured: a pass reads at most `batch_size` candidate runs, as one Postgres tick does on each shard. The next pass starts where it stopped. A purge transaction keeps at most 256 runs. The summary GC deletes at most `batch_size` rows in each write transaction, as on Postgres |
 | `audit_retention_days` | honoured by the token and audit store |
 | `payload_orphan_grace_secs` | honoured: each pass sweeps the orphaned blobs of the payload store of the builder, as on Postgres. The grace alone starts the pass. With `sqlite_per_tenant`, the control file sweeps for every file |
 | `summary` | honoured: a pass demotes each removed run into a summary row, with the Postgres payload caps. Each pass then removes the rows past the summary age. A dry run writes and removes no row |

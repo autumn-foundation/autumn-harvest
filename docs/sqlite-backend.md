@@ -1554,9 +1554,13 @@ more than `older_than` ago, with its events, tasks, timers, signals,
 activity attempts and cost ledger rows. It returns the number of runs removed. It works in batches
 of 256 runs, one short transaction each. Indexes on `closed_at` and on each
 table's `exec_id` keep each batch a set of seeks. A damaged row is skipped.
-`PurgePolicy::batch_size` sets another batch size for `purge_with`, as
-`RetentionConfig::batch_size` does on Postgres. A size of zero counts as
-one. The SQLite plugin sets it from `batch_size`.
+`PurgePolicy::batch_size` sets another transaction size for `purge_with`.
+A size of zero counts as one. `PurgePolicy::run_limit` stops a call after
+it reads that many candidate runs. The SQLite plugin sets the run limit from
+`RetentionConfig::batch_size`, so one pass reads at most `batch_size`
+candidates, as one Postgres tick does on each shard. The next pass starts
+where the pass before stopped. Each transaction keeps at most 256 runs, so a
+large `batch_size` never makes a long write.
 
 - A `RUNNING` run is never removed.
 - Only the close time counts, as on Postgres. So an old run of a chain goes

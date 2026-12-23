@@ -1467,9 +1467,6 @@ fn build_query(
 /// literal of `CANARY_WORKFLOW_NAME_PREFIX`, as the Postgres list names it.
 pub const NOT_A_CANARY: &str = "substr(workflow_name, 1, 22) <> '__harvest_canary_probe'";
 
-/// Add the terms of the triage tags and the legal hold of `filter`.
-///
-/// `column` gives the name of a column, or `NULL` when the file lacks it.
 /// The term of `no_progress_since`: no event of the run is recorded at or
 /// after the bound.
 fn progress_term(filter: &ExecutionFilter, params: &mut Vec<Param>, terms: &mut Vec<String>) {
@@ -1482,6 +1479,9 @@ fn progress_term(filter: &ExecutionFilter, params: &mut Vec<Param>, terms: &mut 
     }
 }
 
+/// Add the terms of the triage tags and the legal hold of `filter`.
+///
+/// `column` gives the name of a column, or `NULL` when the file lacks it.
 fn triage_terms(
     column: &impl Fn(&str) -> String,
     filter: &ExecutionFilter,

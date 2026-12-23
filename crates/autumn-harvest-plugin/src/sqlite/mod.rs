@@ -3086,8 +3086,8 @@ mod tests {
         assert_eq!(policy.max_age, None);
     }
 
-    /// The purge takes the Postgres batch size: the runs of one write
-    /// transaction.
+    /// The purge takes the Postgres batch size: the candidate runs of one
+    /// pass. The write transaction keeps its default size.
     #[test]
     fn the_purge_policy_takes_the_postgres_batch_size() {
         use autumn_harvest::retention::RetentionConfig;
@@ -3097,6 +3097,7 @@ mod tests {
             ..RetentionConfig::default()
         };
         let policy = driver::purge_policy(&config).expect("an age is set");
-        assert_eq!(policy.batch_size, Some(7));
+        assert_eq!(policy.max_runs, Some(7));
+        assert_eq!(policy.batch_size, None);
     }
 }

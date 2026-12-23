@@ -674,3 +674,20 @@ SQLite clippy steps checked the library without `cfg(test)`, and the
 all-targets steps never turned on the `sqlite` feature. A new step runs
 clippy on the library with the test profile. The 20 findings that it
 showed are fixed in the test code. No production code changes.
+
+**SQLite retention reads `batch_size` as the budget of one pass.** The
+SQLite plugin made `RetentionConfig::batch_size` the size of each purge
+transaction. A driver step of eight batches then grew with the size, and
+the default of 1,000 held the write lock for 1,000 runs. Postgres reads
+`batch_size` as the candidate budget of one tick on each shard. The
+plugin now sets `PurgePolicy::run_limit` from it, so one pass reads at most
+`batch_size` candidates, and the next pass starts at its cursor. A purge
+transaction keeps at most 256 runs again. Tests:
+`a_retention_pass_reads_at_most_the_batch_size`,
+`a_large_batch_size_keeps_each_purge_transaction_short` and
+`the_purge_policy_takes_the_postgres_batch_size`. The Postgres twin is
+`retention_moves_past_more_pinned_sources_than_one_tick_reads`.
+
+**The SQLite list filter helpers keep their own doc comments.** The doc
+of `triage_terms` sat above `progress_term`, and `triage_terms` had none.
+Each function now has its own doc. No code changes.
