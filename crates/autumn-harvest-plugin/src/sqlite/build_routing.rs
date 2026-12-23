@@ -284,8 +284,8 @@ fn ramp_id_of(
 
 /// The worker counts of each build, from the worker registry.
 ///
-/// A row is active when it is `Active` and its beat is fresh, and stale
-/// when its beat is stale, as the Postgres worker count reads them.
+/// A row is active when it is `Active` and its beat is fresh. A row is
+/// stale when its beat is stale. The Postgres worker count reads them so.
 async fn worker_counts(state: &ApiState) -> Result<Vec<BuildReachability>, String> {
     let Some(workers) = state.workers.get() else {
         return Ok(Vec::new());

@@ -269,9 +269,9 @@ pub fn allowed_builds_of_run(
 }
 
 /// Whether a write retired the keyed ramp of `queue_name` to
-/// `target_build_id` with the request id `ramp_id`, as the Postgres check
-/// before a keyed ramp fan-out reads it. A queue with no policy holds no
-/// ramp.
+/// `target_build_id` with the request id `ramp_id`. The Postgres check
+/// before a keyed ramp fan-out reads the same ids. A queue with no policy
+/// holds no ramp.
 ///
 /// # Errors
 ///
@@ -355,8 +355,8 @@ fn begin(conn: &mut Connection) -> SqliteResult<Transaction<'_>> {
 /// Postgres `set_build_policy_with_ramp_id` does.
 ///
 /// A retained ramp gets the generation id of `ramp_id`, the new base and
-/// its target. A row that already holds this write stays as it is. A late
-/// retry of a request that a later write retired is a no-op when the row
+/// its target. A row that already holds this write stays as it is. A later
+/// write can retire a request. A late retry of it is a no-op when the row
 /// holds its build and deployment, and a conflict otherwise.
 ///
 /// # Errors

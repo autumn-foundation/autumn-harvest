@@ -14,9 +14,9 @@ impl SqliteRuntime {
     /// empty.
     ///
     /// The inline claim and the decisions of this runtime then take only
-    /// the runs that the build may run: a run with no build, a run of this
-    /// build, and a run of a build that a compat pair names for it. A
-    /// worker with no build runs no pinned run, as on Postgres. With a
+    /// the runs that the build may run. These are a run with no build, a
+    /// run of this build, and a run of a build that a compat pair names for
+    /// it. A worker with no build runs no pinned run, as on Postgres. With a
     /// served queue list, the market takes each other run.
     pub fn set_worker_build(&mut self, build_id: impl Into<String>) {
         self.worker_build = build_id.into();
