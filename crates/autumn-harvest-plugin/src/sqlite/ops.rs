@@ -1108,8 +1108,8 @@ fn force_of(query: Option<&str>) -> Result<bool, AutumnError> {
 /// `RetentionStatus` shape. One file is one shard.
 ///
 /// The driver of the file runs each pass and keeps its result in memory. A
-/// front process runs no pass. So its body has no shard and sets
-/// `placed_elsewhere`, as a Postgres process with no janitor answers.
+/// front process runs no pass. So its body has no shard. With retention on,
+/// it sets `placed_elsewhere`, as a Postgres process with no janitor does.
 async fn retention_status(State(state): State<ApiState>) -> Result<Response, AutumnError> {
     let handle = state.handle()?;
     if !handle.is_front() {
@@ -1120,25 +1120,44 @@ async fn retention_status(State(state): State<ApiState>) -> Result<Response, Aut
 
 /// The body of `GET /admin/retention` on a front, from the status `status`
 /// of its own retention.
+///
+/// Postgres adds `placed_elsewhere` only when retention is on. With
+/// retention off, no process runs a pass, so the body says nothing of
+/// another process.
 fn front_retention_status(
     mut status: autumn_harvest::retention::RetentionStatus,
 ) -> Result<Value, AutumnError> {
     status.per_shard.clear();
+    let elsewhere = status.config.enabled();
     let mut body = serde_json::to_value(status)
         .map_err(|error| AutumnError::internal_server_error_msg(error.to_string()))?;
-    if let Some(object) = body.as_object_mut() {
+    if elsewhere && let Some(object) = body.as_object_mut() {
         object.insert("placed_elsewhere".to_owned(), Value::Bool(true));
     }
     Ok(body)
 }
 
+/// The `503` of `run-now` on a front. A front runs no pass, as a Postgres
+/// process with no janitor runs none.
+const RUN_NOW_ON_FRONT: &str = "retention run-now unavailable: this process drives no Harvest \
+     file, so it runs no retention pass. Send the call to the process that drives the file";
+
 /// `POST /admin/retention/run-now`. It queues a pass, as on Postgres. The
 /// driver runs it on its next turn. `GET /admin/retention` shows the result.
+///
+/// A front refuses with `503` and a failed audit row, as a Postgres process
+/// with no janitor does. No loop of a front reads the request.
 async fn run_now(
     State(state): State<ApiState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, AutumnError> {
-    let outcome = state.handle().map(|handle| handle.retention().request());
+    let outcome = state.handle().and_then(|handle| {
+        if handle.is_front() {
+            return Err(AutumnError::service_unavailable_msg(RUN_NOW_ON_FRONT));
+        }
+        handle.retention().request();
+        Ok(())
+    });
     let row = Audit {
         operation: OP_RETENTION_RUN_NOW,
         target_type: TARGET_RETENTION,

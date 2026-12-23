@@ -74,6 +74,17 @@ pub enum HarvestSqliteError {
         /// The inbox key of the file.
         key: String,
     },
+    /// The driver of the file claimed a write of a front handle, but gave
+    /// no answer in time. The write can still apply, so a blind retry can
+    /// apply it twice.
+    #[error(
+        "{key}: the driver of its Harvest file took the write but gave no answer in time; \
+         the write can still apply"
+    )]
+    FrontUnanswered {
+        /// The inbox key of the file.
+        key: String,
+    },
     /// The driver of the file refused a write of a front handle. The
     /// status and the text are those of the refusal on the driver.
     #[error("{message}")]

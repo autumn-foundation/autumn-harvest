@@ -1056,8 +1056,8 @@ already reads the worker table, so it needs no change.
 
 **A front process no longer reports a retention pass that it never ran.**
 `GET /admin/retention` answered the empty status of a pass that never
-runs on a front. It now answers no shard and `placed_elsewhere: true`, as
-a Postgres process with no janitor does. `GET /admin/circuits` names the
+runs on a front. It now answers no shard. With retention on, it adds
+`placed_elsewhere: true`, as a Postgres process with no janitor does. `GET /admin/circuits` names the
 worker that holds the breakers in memory. Tests:
 `a_front_retention_status_says_that_another_process_runs_it` and
 `a_front_circuit_read_names_the_worker_that_drives_the_file`.
@@ -1155,3 +1155,28 @@ posts the signal to the inbox. The driver resolves the key and delivers
 the signal in one command, and the answer names the resolved run. An
 erasure tombstones the payload in the row. Test:
 `a_front_by_id_signal_reaches_the_run_of_the_driver_process`.
+
+**A slow front query no longer holds the writes of a SQLite file.** The
+inbox drain ran the replay of each forwarded query inline. Two slow
+queries held each later front write of the file past the front deadline,
+so a healthy driver answered `503`. The drain now answers a query on a
+task of its own, as a query on the driver process runs on its own request
+task. Test: `a_slow_front_query_never_holds_a_later_write_of_the_file`.
+
+**A withdrawn front write no longer applies.** A drain read a page of rows
+and then applied each one. A front that withdrew a row after the page read
+answered that the write never applies, and the drain still applied it. The
+drain now claims each front row before the apply, in the new
+`claimed_at` column of `harvest_fleet_inbox`. A withdraw leaves a claimed
+row, and the front then waits for the answer of the driver. A front with no
+answer after that wait answers `503` that says that the write can still
+apply. An open adds the column to the table of an older build. Test:
+`a_front_write_withdrawn_after_the_page_read_never_applies`.
+
+**A SQLite front refuses a retention run-now.**
+`POST /admin/retention/run-now` on a front answered `200` with a succeeded
+audit row, but no loop of a front reads the request. It now answers `503`
+with a failed audit row, as a Postgres process with no janitor does.
+`GET /admin/retention` on a front adds `placed_elsewhere` only when
+retention is on, as on Postgres. Tests: `a_front_refuses_a_retention_run_now` and
+`a_front_says_placed_elsewhere_only_when_retention_is_on`.

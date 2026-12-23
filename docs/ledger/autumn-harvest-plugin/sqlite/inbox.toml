@@ -16,7 +16,7 @@ kind = ["read"]
 tables = ["harvest_fleet_inbox"]
 measured = "unmeasured"
 
-["Inbox::mark_done"]
+["mark_done_in"]
 driver = "per_task"
 backend = ["postgres", "sqlite"]
 kind = ["read", "write"]
@@ -72,6 +72,13 @@ kind = ["write"]
 tables = ["harvest_fleet_inbox"]
 measured = "unmeasured"
 
+["Inbox::claim"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_inbox"]
+measured = "unmeasured"
+
 ["Inbox::discard"]
 driver = "per_request"
 backend = ["postgres", "sqlite"]
@@ -107,21 +114,21 @@ kind = ["read"]
 tables = ["harvest_fleet_inbox"]
 measured = "unmeasured"
 
-["add_target_column"]
+["add_columns"]
 driver = "setup"
 backend = ["postgres", "sqlite"]
 kind = ["ddl"]
 tables = ["harvest_fleet_inbox"]
 measured = "unmeasured"
 
-["has_target_column"]
+["has_column"]
 driver = "setup"
 backend = ["postgres", "sqlite"]
 kind = ["read"]
 tables = ["harvest_fleet_inbox"]
 measured = "unmeasured"
 
-["add_missing_target_column"]
+["add_missing_column"]
 driver = "setup"
 backend = ["postgres", "sqlite"]
 kind = ["ddl"]
