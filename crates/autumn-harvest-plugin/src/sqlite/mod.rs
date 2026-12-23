@@ -72,6 +72,7 @@ mod payload_scope;
 mod queue_metrics;
 mod rate_limits;
 mod reads;
+mod registry;
 mod relay;
 mod replica;
 mod reset;
@@ -91,6 +92,7 @@ mod type_defaults;
 mod ui;
 mod version_reads;
 mod wake;
+mod workers;
 mod write_audit;
 
 use std::path::{Path, PathBuf};
@@ -258,6 +260,8 @@ struct Slot {
     /// The standby loop, while a sibling process drives the control file
     /// (issue #2948). It takes the control file over when the lock frees.
     standby: Option<Relay>,
+    /// The worker heartbeat. Its stop marks the worker row `Stopped`.
+    heartbeat: Option<Relay>,
     /// The broker connectors. The startup hook starts them after the
     /// driver. The shutdown hook stops them before it (issue #2471).
     #[cfg(feature = "connectors")]
@@ -745,6 +749,13 @@ async fn stop_loop(task: Option<Relay>, what: &str) {
 /// The connectors and the relay stop first. Neither may send a start to a
 /// driver that is stopping.
 async fn stop(slot: &Mutex<Slot>) {
+    // The row goes `Stopped` first, so no reader counts a stopping worker.
+    let heartbeat = slot
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .heartbeat
+        .take();
+    stop_loop(heartbeat, "worker heartbeat").await;
     // A takeover in flight ends first. Its driver and loops then stop below.
     let standby = slot
         .lock()
@@ -881,6 +892,7 @@ fn api_router(
         api::ApiState {
             handle: handles.control,
             fleet: handles.fleet,
+            workers: handles.workers,
             flags: api_state.clone(),
         },
         &stack,
@@ -1146,6 +1158,9 @@ struct Handles {
     /// The slot fleet cell over `fleet`. The start surfaces outside the
     /// HTTP routes read it.
     slots: SlotCell,
+    /// The worker registry on the control database. The `/workers`
+    /// routes read it.
+    workers: Arc<OnceLock<Arc<workers::Workers>>>,
 }
 
 impl Handles {
@@ -1159,6 +1174,7 @@ impl Handles {
             control: Arc::default(),
             slots: SlotCell::new(Arc::clone(&fleet)),
             fleet,
+            workers: Arc::default(),
         };
         api_state.install_sqlite_run_tenants(RunTenants::new(
             Arc::clone(&handles.control),
@@ -1309,6 +1325,7 @@ async fn start(
         relay: relay::Relay::of_slots(&files, handles, &parts.worker_config),
     });
     let spread = ControlSpread::of(&files);
+    let workers = WorkersBoot::of(&parts.worker_config, &registry, &path, front);
     let inbox = control_inbox(state).await?;
     // A front opens no control runtime: it drives no file.
     let runtime = if front {
@@ -1357,7 +1374,120 @@ async fn start(
     if let Some(spread) = boot.start(state, slot, files, tenant_replica).await? {
         let _ = handles.fleet.set(spread);
     }
-    Ok(())
+    workers.start(state, slot, handles, api_state).await
+}
+
+/// What the boot of the worker registry needs.
+struct WorkersBoot {
+    worker_config: autumn_harvest::builder::WorkerConfig,
+    registry: Arc<Registry>,
+    control_path: PathBuf,
+    /// A front runs no task, so it writes no worker row.
+    front: bool,
+}
+
+impl WorkersBoot {
+    fn of(
+        worker_config: &autumn_harvest::builder::WorkerConfig,
+        registry: &Arc<Registry>,
+        control_path: &Path,
+        front: bool,
+    ) -> Self {
+        Self {
+            worker_config: worker_config.clone(),
+            registry: Arc::clone(registry),
+            control_path: control_path.to_owned(),
+            front,
+        }
+    }
+
+    /// Open the registry and start the heartbeat of this process.
+    ///
+    /// The stale window is twice the heartbeat interval, as on Postgres. A
+    /// drain with no deadline gets the worker shutdown timeout.
+    async fn start(
+        self,
+        state: &AppState,
+        slot: &Mutex<Slot>,
+        handles: &Handles,
+        api_state: &HarvestApiState,
+    ) -> autumn_web::AutumnResult<()> {
+        let config = &self.worker_config;
+        let interval = config.worker_heartbeat_interval;
+        api_state.set_worker_stale_threshold(interval.saturating_mul(2));
+        api_state.set_worker_shutdown_timeout(config.shutdown_timeout);
+        let slot_mode = handles
+            .fleet
+            .get()
+            .is_some_and(|fleet| fleet.slot_placement().is_some());
+        let owners = if slot_mode {
+            autumn_web::fleet::ownership_store(state)
+        } else {
+            None
+        };
+        let registry = workers::Workers::open(
+            state.pool().cloned(),
+            self.control_path.clone(),
+            &self.registry.activities,
+            owners,
+        )
+        .await
+        .map_err(|error| {
+            autumn_web::AutumnError::internal_server_error_msg(format!(
+                "the Harvest SQLite worker registry did not open: {error}"
+            ))
+        })?;
+        let registry = Arc::new(registry);
+        let _ = handles.workers.set(Arc::clone(&registry));
+        if self.front {
+            return Ok(());
+        }
+        let host = autumn_harvest::workers::local_hostname();
+        let owner = handles
+            .fleet
+            .get()
+            .and_then(|fleet| fleet.database_fleet().ownership())
+            .map_or_else(|| host.clone(), |ownership| ownership.owner().to_string());
+        let concurrency = config
+            .max_concurrent_workflows
+            .saturating_add(config.max_concurrent_activities);
+        let template = registry::Beat {
+            worker_id: self.registry.worker_id.clone(),
+            started_at: jiff::Timestamp::now().as_millisecond(),
+            now: 0,
+            queues: serde_json::json!(config.queues).to_string(),
+            shard_assignments: "[]".to_owned(),
+            max_concurrency: i32::try_from(concurrency).unwrap_or(i32::MAX),
+            in_flight_count: 0,
+            host,
+            version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            build_id: config.build_id.clone(),
+            deployment_name: config.deployment_name.clone(),
+            labels: serde_json::json!(self.registry.worker_labels).to_string(),
+            max_concurrent_sessions: config.max_concurrent_sessions,
+            in_use_sessions: 0,
+            owner,
+            pid: i64::from(std::process::id()),
+        };
+        let heartbeat = workers::Heartbeat {
+            workers: registry,
+            state: api::ApiState {
+                handle: Arc::clone(&handles.control),
+                fleet: Arc::clone(&handles.fleet),
+                workers: Arc::clone(&handles.workers),
+                flags: api_state.clone(),
+            },
+            template,
+            interval,
+            shutdown_timeout: config.shutdown_timeout,
+        };
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(heartbeat.run(stop.clone()));
+        slot.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .heartbeat = Some((stop, task));
+        Ok(())
+    }
 }
 
 /// What the boot of the tenant or slot files needs.

@@ -65,6 +65,9 @@ const MODE_VAR: &str = "HARVEST_PROCESSES_CHILD_MODE";
 /// The raw slots on which the child starts a run, comma separated.
 const SLOTS_VAR: &str = "HARVEST_PROCESSES_CHILD_SLOTS";
 
+/// The heartbeat interval of the child in milliseconds, if set.
+const BEAT_VAR: &str = "HARVEST_PROCESSES_CHILD_BEAT_MS";
+
 /// The slot count of each deployment.
 const N: u32 = 4;
 
@@ -168,6 +171,16 @@ fn plugin(dir: &Path, scheduled: bool) -> HarvestPlugin {
         .sqlite_slots(N)
         .sqlite_path(control_file(dir))
         .api("/harvest");
+    let plugin = match std::env::var(BEAT_VAR)
+        .ok()
+        .and_then(|raw| raw.parse().ok())
+    {
+        Some(ms) => plugin.worker(autumn_harvest::builder::WorkerConfig {
+            worker_heartbeat_interval: Duration::from_millis(ms),
+            ..autumn_harvest::builder::WorkerConfig::default()
+        }),
+        None => plugin,
+    };
     if scheduled {
         plugin.workflow_schedule(every_slot_each_second())
     } else {
@@ -616,6 +629,95 @@ async fn a_killed_process_slot_is_driven_by_the_survivor() {
         matches!(report.status, ReplayStatus::ReplaySucceeded),
         "{report}"
     );
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// The worker row of the process that drives `slot`, as `GET /workers`
+/// of `client` reads it.
+async fn worker_driving(client: &TestClient, slot: ShardId) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let response = client.get("/harvest/workers").send().await;
+        let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+        let row = body.as_array().and_then(|rows| {
+            rows.iter()
+                .find(|row| {
+                    row["shard_assignments"]
+                        .as_array()
+                        .is_some_and(|ids| ids.contains(&json!(slot.as_i32())))
+                })
+                .cloned()
+        });
+        if let Some(row) = row {
+            return row;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no worker drives {slot:?}: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Twin of `drain_release_tests::drain_joins_a_cooperative_activity_and_a_peer_retries_it`.
+/// A drained process closes its slot
+/// files at the deadline, so the sibling drives them. The run then ends on
+/// the sibling, and its history replays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drain_hands_its_slots_to_the_sibling() {
+    let dir = tempfile::tempdir().unwrap();
+    let slot = fleet_slot_shards(N).unwrap()[1];
+    let sibling = Sibling::spawn_with(dir.path(), "drive", &[slot], &[(BEAT_VAR, "100")]);
+    let exec = sibling.execs[0].1.clone();
+    let client = boot(dir.path(), false);
+    let file = slot_file(&client, slot);
+    assert!(autumn_harvest_sqlite::held_by_another_process(&file).expect("probe"));
+
+    let row = worker_driving(&client, slot).await;
+    let worker = row["worker_id"].as_str().expect("an id").to_owned();
+    let deadline = (jiff::Timestamp::now() + jiff::SignedDuration::from_secs(1)).to_string();
+    let response = client
+        .post(&format!("/harvest/workers/{worker}/drain"))
+        .json(&json!({ "deadline_at": deadline }))
+        .send()
+        .await;
+    response.assert_ok();
+    let body: Value = response.json();
+    assert_eq!(body["outcome"], "accepted", "{body}");
+    // The sibling booted first, so it drives the control file too.
+    assert_eq!(
+        body["shard_ids"],
+        json!([slot.as_i32(), ShardId::UNENCODED.as_i32()]),
+        "{body}"
+    );
+
+    eventually(
+        Duration::from_secs(20),
+        "the drained process lets go",
+        || !autumn_harvest_sqlite::held_by_another_process(&file).unwrap_or(true),
+    )
+    .await;
+    let response = client
+        .post(&format!("/harvest/workflows/{exec}/signal/go"))
+        .json(&Value::Null)
+        .send()
+        .await;
+    assert_eq!(response.status.as_u16(), 202);
+    eventually(Duration::from_secs(10), "the run ends here", || {
+        state_in(&file, &exec).as_deref() == Some("COMPLETED")
+    })
+    .await;
+    assert!(driven(&client).contains(&key_of(slot).name()));
+    let response = client
+        .get(&format!("/harvest/workers/{worker}"))
+        .send()
+        .await;
+    response.assert_ok();
+    let row: Value = response.json();
+    assert_eq!(row["status"], "Stopped", "{row}");
+    assert_eq!(row["shard_assignments"], json!([]), "{row}");
+    assert_replays(history_in(&file, &exec), park_flow_info()).await;
+    drop(sibling);
     fleet_of(&client).database_fleet().close_all().await;
 }
 

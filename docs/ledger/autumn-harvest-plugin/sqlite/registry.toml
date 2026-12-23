@@ -1,0 +1,52 @@
+# Ledger profiles for `crates/autumn-harvest-plugin/src/sqlite/registry.rs`. See `docs/ledger/README.md`.
+# Each query is diesel on the SQLite control database. The scan reads diesel
+# as Postgres, so `backend` lists both.
+
+["WorkerRegistry::beat"]
+driver = "per_tick"
+backend = ["postgres", "sqlite"]
+kind = ["write", "read"]
+tables = ["harvest_fleet_workers"]
+measured = "unmeasured"
+
+["WorkerRegistry::drain"]
+driver = "per_request"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_workers"]
+measured = "unmeasured"
+
+["WorkerRegistry::open"]
+driver = "setup"
+backend = ["postgres", "sqlite"]
+kind = ["ddl"]
+tables = ["harvest_fleet_workers"]
+measured = "unmeasured"
+
+["WorkerRegistry::row"]
+driver = "per_request"
+backend = ["postgres", "sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_workers"]
+measured = "unmeasured"
+
+["WorkerRegistry::rows"]
+driver = "per_request"
+backend = ["postgres", "sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_workers"]
+measured = "unmeasured"
+
+["WorkerRegistry::set_deadline"]
+driver = "per_request"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_workers"]
+measured = "unmeasured"
+
+["WorkerRegistry::stop"]
+driver = "per_tick"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_workers"]
+measured = "unmeasured"

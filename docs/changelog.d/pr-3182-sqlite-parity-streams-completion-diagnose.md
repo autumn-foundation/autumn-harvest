@@ -633,3 +633,13 @@ table could both find the column missing, and only one add succeeded.
 The other process failed to start. A failed add is now a success when
 the column is then in place. Postgres has no inbox, so no twin changes.
 Test: `a_column_add_after_a_stale_check_still_opens_the_inbox`.
+
+**SQLite serves the worker routes.** The SQLite plugin serves the
+`/workers` routes with the Postgres wire
+types. Each process writes a heartbeat row to `harvest_fleet_workers` on the
+control database. A row is stale only when its heartbeat is old and its beat
+counter stays the same on the monotonic clock of the reader. A drain stops
+new slot opens, and at the deadline the process closes its slot files, so a
+sibling takes them. A slot whose remote owner lease lapsed makes the list
+partial. Tests: `workers_parity` in the `sqlite_plugin` and
+`sqlite_plugin_slots` suites, and `a_drain_hands_its_slots_to_the_sibling`.

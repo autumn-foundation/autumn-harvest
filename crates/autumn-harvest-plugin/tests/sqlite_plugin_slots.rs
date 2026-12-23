@@ -43,6 +43,12 @@ mod shard_read_parity;
 #[path = "sqlite_plugin_slots/delivery.rs"]
 mod delivery;
 
+#[path = "sqlite_plugin_slots/workers_parity.rs"]
+mod workers_parity;
+
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 /// Names the slot whose driver runs it.
 /// Capped at 2 under its own key. No test runs it.
 #[activity(max_concurrent = 2)]
