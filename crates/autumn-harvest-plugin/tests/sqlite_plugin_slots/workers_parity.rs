@@ -250,3 +250,34 @@ async fn get_workers_partial_names_a_slot_whose_remote_owner_lapsed() {
     );
     host.close_all().await;
 }
+
+/// The pinned list names the queue that the start stored, as the Postgres
+/// list reads `queue_name` from the run.
+#[tokio::test(flavor = "multi_thread")]
+async fn pinned_names_the_queue_of_each_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot_beating(dir.path(), 4, None);
+    let driven = slot(4096);
+    let response = host
+        .client
+        .post("/harvest/workflows/slot_flow/start")
+        .json(&json!({
+            "workflow_id": id_on(4, "slot_flow", driven, "q"),
+            "input": true,
+            "queue": "bulk",
+        }))
+        .send()
+        .await;
+    response.assert_status(201);
+    let row = row_driving(&host, &[driven]).await;
+    let id = row["worker_id"].as_str().expect("an id").to_owned();
+    let pinned = wait_for(
+        &host.client,
+        &format!("/harvest/workers/{id}/pinned"),
+        |body| body.as_array().is_some_and(|rows| rows.len() == 1),
+    )
+    .await;
+    assert_eq!(pinned[0]["queue_name"], "bulk", "{pinned}");
+    assert_eq!(pinned[0]["state"], "RUNNING", "{pinned}");
+    host.close_all().await;
+}
