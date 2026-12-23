@@ -584,8 +584,10 @@ directory `app.harvest-slots`.
   - `POST /admin/retention/run-now`. The driver queues the pass.
 - **A front answers each write as the driver process does.** A refusal
   keeps the status and the JSON body that the driver process answers,
-  schema violations and quota fields included. The audit row keeps the
-  summary of the driver. A front needs a control database. See
+  schema violations and quota fields included. A refusal that the driver
+  renders keeps its problem code, its problem type and its field errors.
+  So a quota refusal of a fork or a rerun has the same body on each
+  process. The audit row keeps the summary of the driver. A front needs a control database. See
   [Front processes](sqlite-backend.md#front-processes-issue-2948).
 - **A front reads what the driver process stores.** These routes read the
   file through the reader of the front, so they answer as on the driver
@@ -617,8 +619,10 @@ directory `app.harvest-slots`.
   - `worker_coverage` reads the queues of each healthy row that is not
     `Stopped`: the driver of the file and each sibling that serves the
     task market. A queue that no such row names is uncovered, and the
-    check fails. A Postgres preflight reads the worker rows so. The
-    driver process and a front answer the same check.
+    check fails. A Postgres preflight reads the worker rows so. A driver
+    with no task market and no queue list serves each queue, so its row
+    names the queue of each activity too. The driver process and a front
+    answer the same check, in each layout.
 - **A front forwards each query to the driver process.** A query replays
   the run with the workflow code and the state of a runtime, which only
   the driver holds. So `GET` and `POST /workflows/{id}/query/{query_name}`,
@@ -667,7 +671,10 @@ their applied rows, in the drain loop of its control file. A takeover after that
 apply. An erasure of a run tombstones each payload copy of it in the inbox
 and in the applied set of its file. These are the input of a front start,
 the payload of a signal, the input and the output of an update, the args
-and the answer of a front query, and the output of an await. Each row stays, so a second post still changes nothing.
+and the answer of a front query, and the output of an await. A refused
+signal-with-start or update-with-start names the newest run of its key. A
+refused settle of an external token names the run of the token. So
+an erasure of that run finds the row of a refused write too. Each row stays, so a second post still changes nothing.
 A DONE write that comes after the erasure tombstones its row too, and so
 does a late record in the applied set. A single-file deployment with a
 control database erases the copies in its inbox in the same way.
@@ -1753,10 +1760,11 @@ cannot drift on a field.
   covers a file when its process drives the file, or may drive it. A
   paused queue goes to `excluded_paused_queues`, and a declared queue with
   no live poller goes to `unpolled_declared_queues`.
-- A driver whose queue list comes from the code also claims the tasks of a
-  queue that the code does not declare. Its registry row names only the
-  declared queues, so the report can name such a queue as uncovered while
-  the driver runs its tasks (#2948).
+- A driver with no task market and a queue list from the code claims each
+  queue, also a queue that the code does not declare. Its registry
+  row names the declared queues and the queue of each activity. A queue of
+  no activity is not in the row. So the report can name such a queue as
+  uncovered while the driver runs its tasks (#2948).
 - `GET /admin/queues/scaling` adds the task counts of each file. Its
   `active_workers` counts the healthy `Active` registry rows that name the
   queue, as on Postgres. `?format=prometheus` gives the text of

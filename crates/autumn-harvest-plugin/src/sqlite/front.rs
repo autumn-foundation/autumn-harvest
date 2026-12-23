@@ -74,6 +74,7 @@ use autumn_harvest::completion_trigger::{CompletionTrigger, CompletionTriggerVie
 use autumn_harvest::dlq_model::{BulkDlqFilter, BulkDlqResult, RedriveFilter, RedriveResult};
 use autumn_harvest::info::SchemaViolation;
 use autumn_harvest::quota::QuotaResource;
+use autumn_harvest::types::ExternalActivityToken;
 use autumn_harvest::{ExecutionId, WorkflowIdReusePolicy};
 use autumn_harvest_sqlite::{
     Admission, AdmittedUpdate, DeadLetterSelection, InboxOutcome, SignalDelivery,
@@ -293,6 +294,13 @@ pub trait Forward: Serialize + DeserializeOwned + Into<FrontWrite> + Send + 'sta
         None
     }
 
+    /// What finds the run of the write after a refusal. The default is the
+    /// run that the write names. The driver reads it before the apply,
+    /// because the apply takes the write.
+    fn reach(&self) -> Reach {
+        Reach::Run(self.exec())
+    }
+
     /// The run that `output` names, if any. An erasure of that run finds
     /// the inbox row.
     fn output_exec(_output: &Self::Output) -> Option<ExecutionId> {
@@ -322,15 +330,58 @@ pub trait Forward: Serialize + DeserializeOwned + Into<FrontWrite> + Send + 'sta
     ) -> impl Future<Output = Result<Self::Output, HarvestSqliteError>> + Send;
 }
 
+/// What finds the run of a refused write on the driver.
+///
+/// A refused write can still leave its payload in the inbox row. The row
+/// must name the run that the write reached, so an erasure of the run
+/// tombstones the payload. Some writes name no run before their answer.
+/// The driver then finds the run by the key or the token of the write.
+#[derive(Debug, Clone)]
+pub enum Reach {
+    /// The run that the write names, if any.
+    Run(Option<ExecutionId>),
+    /// The newest run of the key `(workflow_name, workflow_id)`.
+    Key {
+        workflow_name: String,
+        workflow_id: String,
+    },
+    /// The run of an external token.
+    Token(ExternalActivityToken),
+}
+
+impl Reach {
+    /// The run that a refused write reached, as the file `file` holds it
+    /// after the refusal. A failed read names no run.
+    async fn resolve(self, file: &HarvestSqlite) -> Option<ExecutionId> {
+        let found = match self {
+            Self::Run(exec) => return exec,
+            Self::Key {
+                workflow_name,
+                workflow_id,
+            } => {
+                file.run(move |runtime| runtime.newest_run_of_key(&workflow_name, &workflow_id))
+                    .await
+            }
+            Self::Token(token) => {
+                file.run(move |runtime| forwarded::token_exec(runtime, token))
+                    .await
+            }
+        };
+        found.ok().and_then(Result::ok).flatten()
+    }
+}
+
 /// The generic answer of the write `W`: its output, or its refusal.
-/// `exec` is the run that the write names before its answer.
+/// `exec` is the run that the write names before its answer. `refused`
+/// is the run that a refusal reached.
 fn wrote<W: Forward>(
     exec: Option<ExecutionId>,
     result: Result<W::Output, HarvestSqliteError>,
+    refused: Option<ExecutionId>,
 ) -> FrontAnswer {
     let output = match result {
         Ok(output) => output,
-        Err(error) => return FrontAnswer::Refused(WireError::of(error)),
+        Err(error) => return FrontAnswer::refused(WireError::of(error), refused),
     };
     match serde_json::to_value(&output) {
         Ok(value) => FrontAnswer::Wrote {
@@ -343,6 +394,22 @@ fn wrote<W: Forward>(
             message: format!("the answer of a front write has no JSON form: {error}"),
             refusal: None,
         }),
+    }
+}
+
+/// Run the write `write` on the driver handle `file`, and return its
+/// answer. A refusal names the run that the write reached.
+///
+/// The apply and the read of the run go on the heap. Each write has a
+/// future of its own size, and the drain holds the largest one.
+async fn applied<W: Forward>(write: W, file: &HarvestSqlite) -> FrontAnswer {
+    let (exec, reach) = (write.exec(), write.reach());
+    match Box::pin(write.apply(file)).await {
+        Ok(output) => wrote::<W>(exec, Ok(output), None),
+        Err(error) => {
+            let refused = Box::pin(reach.resolve(file)).await;
+            wrote::<W>(exec, Err(error), refused)
+        }
     }
 }
 
@@ -403,17 +470,17 @@ macro_rules! front_writes {
             /// The answer of the write in a file that does not exist.
             fn absent(&self) -> FrontAnswer {
                 match self {
-                    $(Self::$variant(write) => wrote::<$write>(write.exec(), write.absent())),+
+                    $(Self::$variant(write) => {
+                        wrote::<$write>(write.exec(), write.absent(), None)
+                    }),+
                 }
             }
 
-            /// Run the write on the driver handle `file`.
+            /// Run the write on the driver handle `file`. A refusal names
+            /// the run that the write reached.
             async fn apply(self, file: &HarvestSqlite) -> FrontAnswer {
                 match self {
-                    $(Self::$variant(write) => {
-                        let exec = write.exec();
-                        wrote::<$write>(exec, write.apply(file).await)
-                    }),+
+                    $(Self::$variant(write) => applied(write, file).await),+
                 }
             }
         }
@@ -542,6 +609,13 @@ impl Forward for SignalWithStartParams {
     const CREATES_FILE: bool = true;
     const PAYLOAD: &'static [&'static str] = &["/write/input", "/write/signal_payload"];
 
+    fn reach(&self) -> Reach {
+        Reach::Key {
+            workflow_name: self.workflow_name.clone(),
+            workflow_id: self.workflow_id.clone(),
+        }
+    }
+
     fn output_exec(output: &Self::Output) -> Option<ExecutionId> {
         Some(output.outcome.exec_id)
     }
@@ -562,6 +636,13 @@ impl Forward for UpdateWithStartParams {
     const CREATES_FILE: bool = true;
     const PAYLOAD: &'static [&'static str] = &["/write/input", "/write/update_input"];
     const OUTPUT_PAYLOAD: &'static [&'static str] = &["/output/result/Ok"];
+
+    fn reach(&self) -> Reach {
+        Reach::Key {
+            workflow_name: self.workflow_name.clone(),
+            workflow_id: self.workflow_id.clone(),
+        }
+    }
 
     fn output_exec(output: &Self::Output) -> Option<ExecutionId> {
         Some(output.exec_id)
@@ -966,6 +1047,12 @@ pub enum FrontAnswer {
         erase: Vec<String>,
     },
     Refused(WireError),
+    /// The refusal of a generic write that reached the run `exec`. The
+    /// row can hold a payload of that run, so the answer names it.
+    WriteRefused {
+        exec: ExecutionId,
+        error: WireError,
+    },
 }
 
 impl FrontAnswer {
@@ -983,9 +1070,19 @@ impl FrontAnswer {
         })
     }
 
+    /// The refusal `error` of a generic write, with the run `exec` that it
+    /// reached.
+    const fn refused(error: WireError, exec: Option<ExecutionId>) -> Self {
+        match exec {
+            Some(exec) => Self::WriteRefused { exec, error },
+            None => Self::Refused(error),
+        }
+    }
+
     /// The run that the answer names: the run that a start created or
-    /// returned, or the run that a write reached. A refusal and a start
-    /// that a debounce, a batch or a throttle holds name none.
+    /// returned, or the run that a write reached, refused or not. Another
+    /// refusal and a start that a debounce, a batch or a throttle holds
+    /// name none.
     pub const fn exec(&self) -> Option<ExecutionId> {
         match self {
             Self::Started { outcome, .. }
@@ -1001,7 +1098,8 @@ impl FrontAnswer {
             | Self::Stop { exec, .. }
             | Self::Update { exec, .. }
             | Self::Query { exec, .. }
-            | Self::QueryNames { exec, .. } => Some(*exec),
+            | Self::QueryNames { exec, .. }
+            | Self::WriteRefused { exec, .. } => Some(*exec),
             // The run that took the signal holds its payload.
             Self::SignalByKey {
                 delivery: Ok(delivery),
@@ -1801,7 +1899,7 @@ impl Front {
 
 /// The error of an answer of the wrong kind. A refusal is its own error.
 fn unexpected(answer: &FrontAnswer) -> HarvestSqliteError {
-    if let FrontAnswer::Refused(error) = answer {
+    if let FrontAnswer::Refused(error) | FrontAnswer::WriteRefused { error, .. } = answer {
         return error.clone().into_error();
     }
     inbox_error(format!("the driver answered another op: {answer:?}"))
@@ -2512,6 +2610,7 @@ mod tests {
     struct Served {
         harvest: HarvestSqlite,
         front: HarvestSqlite,
+        inbox: Arc<Inbox>,
         driver: Driver,
         stop: CancellationToken,
         task: tokio::task::JoinHandle<()>,
@@ -2559,11 +2658,12 @@ mod tests {
                 Front::new(Arc::clone(&inbox), CONTROL_KEY.to_owned(), -1),
             );
             let stop = CancellationToken::new();
-            let task = ControlInbox::new(harvest.clone(), inbox)
+            let task = ControlInbox::new(harvest.clone(), Arc::clone(&inbox))
                 .spawn(Duration::from_millis(20), stop.clone());
             Self {
                 harvest,
                 front,
+                inbox,
                 driver,
                 stop,
                 task,
@@ -2618,6 +2718,67 @@ mod tests {
         assert_eq!(
             served.start_source_of(started.outcome.exec_id),
             (Some("webhook".to_owned()), Some("delivery-7".to_owned()))
+        );
+        served.stop().await;
+    }
+
+    /// An update-with-start names no run before its answer. The driver
+    /// refuses it on a paused run that the key reached. The inbox row
+    /// still names that run, so its erasure tombstones the payloads of the
+    /// row.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_keyed_write_keeps_the_run_that_its_key_reached() {
+        let dir = tempfile::tempdir().unwrap();
+        let served = Served::start(dir.path()).await;
+        let exec = served
+            .harvest
+            .start("agent", json!(0), StartOptions::new().workflow_id("held"))
+            .await
+            .expect("the start")
+            .exec_id;
+        served
+            .harvest
+            .pause_workflow(exec, None, "operator")
+            .await
+            .expect("the pause");
+        let refused = served
+            .front
+            .update_with_start(UpdateWithStartParams {
+                workflow_name: "agent".to_owned(),
+                workflow_id: "held".to_owned(),
+                input: json!({ "secret": "start-input" }),
+                reuse_policy: WorkflowIdReusePolicy::AllowDuplicate,
+                update_name: "add".to_owned(),
+                update_input: json!({ "secret": "update-input" }),
+                update_id: autumn_harvest::UpdateId::new(),
+                idempotency_key: None,
+                queue: None,
+            })
+            .await
+            .expect_err("a paused run refuses the update");
+        assert!(
+            refused.to_string().contains("paused"),
+            "the refusal of the paused run: {refused}"
+        );
+
+        served
+            .inbox
+            .erase_outcomes(&[exec.to_string()])
+            .await
+            .expect("the erasure of the inbox copies");
+        let ops: Vec<String> = {
+            let conn = rusqlite::Connection::open(dir.path().join("control.db")).unwrap();
+            let mut statement = conn.prepare("SELECT op FROM harvest_fleet_inbox").unwrap();
+            statement
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        assert_eq!(ops.len(), 1, "{ops:?}");
+        assert!(
+            ops.iter().all(|op| !op.contains("secret")),
+            "the inbox keeps a payload of the erased run: {ops:?}"
         );
         served.stop().await;
     }
@@ -2687,7 +2848,7 @@ mod tests {
             "result": { "Ok": { "secret": 3 } },
         }))
         .expect("an outcome");
-        let answer = wrote::<UpdateWithStartParams>(None, Ok(outcome));
+        let answer = wrote::<UpdateWithStartParams>(None, Ok(outcome), None);
         assert_eq!(answer.exec(), Some(exec), "the answer names its run");
         let mut stored =
             serde_json::to_value(InboxOutcome::Front(serde_json::to_value(answer).unwrap()))

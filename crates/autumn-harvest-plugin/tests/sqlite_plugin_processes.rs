@@ -74,6 +74,10 @@ const BEAT_VAR: &str = "HARVEST_PROCESSES_CHILD_BEAT_MS";
 /// The queues that the child serves, comma separated, if set.
 const QUEUES_VAR: &str = "HARVEST_PROCESSES_CHILD_QUEUES";
 
+/// The layout of the child: `single` drives one file with no slots. The
+/// default is slot mode.
+const LAYOUT_VAR: &str = "HARVEST_PROCESSES_CHILD_LAYOUT";
+
 /// How long each body of [`pid_step`] sleeps in the child, in milliseconds.
 const SLEEP_VAR: &str = "HARVEST_PROCESSES_CHILD_SLEEP_MS";
 
@@ -509,10 +513,14 @@ fn plugin(dir: &Path, scheduled: bool, knobs: &Knobs) -> HarvestPlugin {
             built_step
         ])
         .dags(dags![proc_dag, fail_dag])
-        .sqlite_slots(N)
         .sqlite_path(control_file(dir))
         .history_archiver(EmptyArchive)
         .api("/harvest");
+    let plugin = if single_layout() {
+        plugin
+    } else {
+        plugin.sqlite_slots(N)
+    };
     let mut worker = autumn_harvest::builder::WorkerConfig::default();
     if let Some(ms) = knobs.beat_ms {
         worker.worker_heartbeat_interval = Duration::from_millis(ms);
@@ -662,7 +670,15 @@ async fn start_with(
 }
 
 /// The names of the slot files that this process drives now.
+/// Whether this process is a child that drives one file with no slots.
+fn single_layout() -> bool {
+    in_child() && std::env::var(LAYOUT_VAR).is_ok_and(|layout| layout == "single")
+}
+
 fn driven(client: &TestClient) -> BTreeSet<String> {
+    if single_layout() {
+        return BTreeSet::new();
+    }
     fleet_of(client)
         .open_tenants()
         .iter()
@@ -2494,6 +2510,37 @@ async fn a_front_preflight_finds_the_writer_lock_of_the_driver_process() {
         );
         assert_eq!(status_of(&body, name), "pass", "{name}: {body}");
     }
+}
+
+/// A driver of one file with no task market and no queue list serves each
+/// queue, the `remote` queue of an activity too. A front reads its worker
+/// row, so the front answers the same coverage check as the driver.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_preflight_credits_each_queue_to_a_driver_that_serves_each_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let single = (LAYOUT_VAR, "single");
+    let mut driver = Sibling::spawn_with(dir.path(), "drive", &[], &[(BEAT_VAR, "100"), single]);
+    let mut front = Sibling::spawn_with(dir.path(), "front", &[], &[single]);
+    let path = "/harvest/admin/preflight";
+    let (_, from_driver) = driver.call("GET", path, &Value::Null);
+    assert_eq!(
+        coverage_of(&from_driver),
+        (json!("pass"), json!([])),
+        "{from_driver}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let from_front = loop {
+        let (_, body) = front.call("GET", path, &Value::Null);
+        if coverage_of(&body).0 == "pass" || Instant::now() >= deadline {
+            break body;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(
+        coverage_of(&from_front),
+        coverage_of(&from_driver),
+        "the front answers as the driver: {from_front}"
+    );
 }
 
 /// A front lists the completion triggers that the driver process stores.

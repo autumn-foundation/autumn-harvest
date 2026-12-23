@@ -3398,7 +3398,8 @@ pin narrows them. A queue that the code does not declare stops the boot
 with its name and the declared list. `GET /admin/config` reports
 `queues`, `declared_queues` and `queue_source`. The boot warns once when no
 live worker serves a declared queue. The worker row names the polled
-queues.
+queues. A driver with no market that claims each queue also names the queue of
+each activity. So a front reads the same coverage as the driver.
 
 ### Front processes (issue #2948)
 
@@ -3449,7 +3450,9 @@ write ──► post (front id, file key, op) to harvest_fleet_inbox: PENDING
   fork, a rerun, a DAG retry, a triage patch, an erasure and a schedule
   write answers a refusal with a body and an audit summary of its own.
   The driver renders that answer and sends the status, the body and the
-  summary back. So the front answers and audits as the driver does.
+  summary back. A rendered error keeps its status, its text, its field
+  errors and its problem kind. So the front answers and audits as the
+  driver does.
 - **A write of many runs, or of no run, leaves no row.** An erasure finds
   the row of one run. A batch names many runs, and a schedule holds the
   input of no run. So the front removes the row of such a write once it
@@ -3482,7 +3485,10 @@ write ──► post (front id, file key, op) to harvest_fleet_inbox: PENDING
 - **An erasure reaches the inbox.** Each row of a front write names its
   run. An erasure of the run tombstones the input, the payload or the
   query args in the op, and the output of an update or a query in the
-  answer. See
+  answer. A refused write names the run that it reached. A
+  signal-with-start and an update-with-start name no run before the
+  answer, so the driver reads the newest run of the key after a refusal.
+  A settle of an external token reads the run of the token. See
   [The inbox of the control database](#the-inbox-of-the-control-database).
 - **A read sees a restore.** Each read opens a new reader, so a read after
   a restore reads the restored file, never the old inode.

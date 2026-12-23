@@ -1728,6 +1728,9 @@ impl HarvestSqlite {
     }
 }
 
+/// The queue of an activity that names none.
+pub(super) const DEFAULT_QUEUE: &str = "default";
+
 /// The registered definitions that the read routes need (issue #2468).
 ///
 /// The interface route lists the handlers. The awaitables route replays a
@@ -1844,7 +1847,7 @@ impl Catalog {
                 .iter()
                 .map(|info| {
                     let entry = crate::api::ActivityCatalogEntry {
-                        queue_name: info.default_queue.unwrap_or("default"),
+                        queue_name: info.default_queue.unwrap_or(DEFAULT_QUEUE),
                         is_local: info.is_local,
                     };
                     (info.name.to_owned(), entry)

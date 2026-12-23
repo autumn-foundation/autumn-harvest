@@ -1351,6 +1351,29 @@ the stale worker heartbeat. Tests: the `payload_codec_parity` module of
 the SQLite plugin suite and the `codec_keys` module of the SQLite
 integration suite.
 
+**A refused front write keeps the run that it reached.** A
+signal-with-start, an update-with-start and the settle of an external
+token name no run before the driver answers. When the driver refused one
+of them, the inbox row named no run. So an erasure of the run left the
+payload of the row in plaintext until the prune. The driver now reads the
+newest run of the key, or the run of the token, after the refusal, and the
+answer names it. Test:
+`a_refused_keyed_write_keeps_the_run_that_its_key_reached`.
+
+**A front answers the `worker_coverage` check of a driver that serves each
+queue.** A driver with no task market and no queue list claims each queue,
+but its worker row named only the configured queues. So a front failed the
+check on the queue of an activity that the driver passed. The row of such
+a driver now names the queue of each activity too. Test:
+`a_front_preflight_credits_each_queue_to_a_driver_that_serves_each_queue`.
+
+**A rendered refusal keeps its problem body across the inbox.** A fork, a
+rerun, a reset, a DAG retry, a schedule write and a triage patch render
+their refusal on the driver. The front kept only the status and the text,
+so a quota refusal lost its field errors, its code and its type. The wire
+form now keeps the field errors and the problem kind, and the front builds
+the same error. Test: `a_rendered_refusal_keeps_the_problem_body_of_the_driver`.
+
 **SQLite encodes the activity task columns.** With column encoding on, an
 activity task holds its input and its checkpoint in the column form, as
 the Postgres task row does. The attempt log holds the output of each
