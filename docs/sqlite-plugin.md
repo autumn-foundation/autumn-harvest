@@ -519,8 +519,8 @@ directory `app.harvest-slots`.
   [The task market](sqlite-backend.md#the-task-market-issue-2948).
 - **A process with `harvest.worker_enabled = false` is a front.** It drives
   no file and runs no task. It reads each file with a reader of its own,
-  and it sends a start, a signal, a cancel, a terminate or an update to the
-  driver process through the inbox. A front start keeps each start
+  and it sends a start, a signal, a signal by workflow id, a cancel, a
+  terminate or an update to the driver process through the inbox. A front start keeps each start
   option, the queue included. A write with no answer in ten seconds
   answers `503` with `Retry-After`. A refusal keeps the status and the
   JSON body that the driver process answers, schema violations and quota

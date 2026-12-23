@@ -98,6 +98,20 @@ fn describe_violations(violations: &[SchemaViolation]) -> String {
         .join("; ")
 }
 
+/// A signal by business key, with the run that the key resolved to.
+///
+/// The driver resolves the key and delivers the signal in one command.
+/// The refusal is lifted, as each write lifts it. A front gets the same
+/// value from the driver of the file.
+#[derive(Debug)]
+pub(crate) struct ByKeySignal {
+    /// The run that the key resolved to: the running run of the key, or
+    /// else the newest, as on Postgres. `None` when the key has no run.
+    pub resolved: Option<ExecutionId>,
+    /// The delivery, or the refusal.
+    pub delivery: Result<SignalDelivery, HarvestSqliteError>,
+}
+
 /// The client of the plugin's SQLite backend.
 ///
 /// The plugin builds one at startup when it runs on SQLite. It is cheap to
@@ -767,15 +781,17 @@ impl HarvestSqlite {
         payload: Value,
         idempotency_key: Option<String>,
     ) -> Result<SignalDelivery, HarvestSqliteError> {
-        Self::lift(
-            self.signal_by_key(workflow_name, workflow_id, name, payload, idempotency_key)
-                .await?
-                .delivery,
-        )
+        self.signal_by_key(workflow_name, workflow_id, name, payload, idempotency_key)
+            .await?
+            .delivery
     }
 
     /// [`signal_by_workflow_id`](Self::signal_by_workflow_id), with the run
     /// that the key resolved to in the same driver command.
+    ///
+    /// A front handle sends the call to the driver of the file, so the
+    /// driver resolves the key and delivers the signal in one command
+    /// there.
     pub(crate) async fn signal_by_key(
         &self,
         workflow_name: &str,
@@ -783,27 +799,31 @@ impl HarvestSqlite {
         name: &str,
         payload: Value,
         idempotency_key: Option<String>,
-    ) -> Result<KeyedSignal, HarvestSqliteError> {
+    ) -> Result<ByKeySignal, HarvestSqliteError> {
         let (workflow_name, workflow_id, name) = (
             workflow_name.to_owned(),
             workflow_id.to_owned(),
             name.to_owned(),
         );
-        self.call(|reply| Command::SignalByWorkflowId {
-            workflow_name,
-            workflow_id,
-            name,
-            payload,
-            idempotency_key,
-            reply,
+        if let Some(front) = &self.inner.front {
+            return front
+                .signal_by_key(workflow_name, workflow_id, name, payload, idempotency_key)
+                .await;
+        }
+        let KeyedSignal { resolved, delivery } = self
+            .call(|reply| Command::SignalByWorkflowId {
+                workflow_name,
+                workflow_id,
+                name,
+                payload,
+                idempotency_key,
+                reply,
+            })
+            .await?;
+        Ok(ByKeySignal {
+            resolved,
+            delivery: Self::lift(delivery),
         })
-        .await
-    }
-
-    /// Lift a runtime refusal, as each write does. A by-id route calls it
-    /// after it reads the resolved run.
-    pub(crate) fn lift_reply<T>(reply: Result<T, SqliteError>) -> Result<T, HarvestSqliteError> {
-        Self::lift(reply)
     }
 
     /// Ask a run to cancel. The next drive replays it with the reason set.

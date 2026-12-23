@@ -37,14 +37,14 @@ use autumn_harvest::info::SchemaViolation;
 use autumn_harvest::quota::QuotaResource;
 use autumn_harvest::{ExecutionId, WorkflowIdReusePolicy};
 use autumn_harvest_sqlite::{
-    Admission, AdmittedUpdate, DeadLetterSelection, InboxOutcome, SqliteError, StartOptions,
-    StartOutcome, tombstone_fields,
+    Admission, AdmittedUpdate, DeadLetterSelection, InboxOutcome, SignalDelivery, SqliteError,
+    StartOptions, StartOutcome, tombstone_fields,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::driver::{Admitted, RoutedSignal, RoutedUpdate, Started, StopAck};
-use super::handle::{HarvestSqlite, HarvestSqliteError};
+use super::handle::{ByKeySignal, HarvestSqlite, HarvestSqliteError};
 use super::inbox::Inbox;
 
 /// The inbox key of the control file. A fleet key name holds a colon, so
@@ -242,6 +242,15 @@ pub enum FrontOp {
         filter: RedriveFilter,
         reason: Option<String>,
     },
+    /// A signal to the run of a business key. The driver resolves the key
+    /// and delivers the signal in one command.
+    SignalByKey {
+        workflow_name: String,
+        workflow_id: String,
+        name: String,
+        payload: Value,
+        idempotency_key: Option<String>,
+    },
     /// A query of the run. It only reads, so it holds no applied row.
     Query {
         exec: ExecutionId,
@@ -272,6 +281,7 @@ impl FrontOp {
             | Self::Query { exec, .. }
             | Self::QueryNames { exec } => Some(*exec),
             Self::Start { .. }
+            | Self::SignalByKey { .. }
             | Self::ReplayDeadLetter { .. }
             | Self::BulkDeadLetters { .. }
             | Self::RedriveDeadLetters { .. } => None,
@@ -292,7 +302,8 @@ impl FrontOp {
     /// erasure of a run tombstones the same three columns, and clears the
     /// context headers. A signal holds its payload, and an update its
     /// input. The tag, the run, the names and the reasons stay, so the op
-    /// still parses. A query holds its args.
+    /// still parses. A signal by key holds its payload, and a query its
+    /// args.
     pub fn erase_json(op: &mut Value) -> usize {
         match op.get("front").and_then(Value::as_str) {
             Some("start") => {
@@ -314,7 +325,7 @@ impl FrontOp {
                 }
                 changed
             }
-            Some("signal") => tombstone_fields(op, &["payload"]),
+            Some("signal" | "signal_by_key") => tombstone_fields(op, &["payload"]),
             Some("update") => tombstone_fields(op, &["input"]),
             Some("query") => tombstone_fields(op, &["args"]),
             _ => 0,
@@ -337,6 +348,19 @@ impl FrontOp {
                 message: "the file of the start is missing".to_owned(),
                 refusal: None,
             }),
+            Self::SignalByKey {
+                workflow_name,
+                workflow_id,
+                ..
+            } => FrontAnswer::SignalByKey {
+                resolved: None,
+                delivery: Err(WireError::of(HarvestSqliteError::Sqlite(
+                    SqliteError::WorkflowIdNotFound {
+                        workflow_name: workflow_name.clone(),
+                        workflow_id: workflow_id.clone(),
+                    },
+                ))),
+            },
             Self::ReplayDeadLetter { id } => FrontAnswer::Refused(WireError::of(
                 HarvestSqliteError::Sqlite(SqliteError::DeadLetterNotFound(*id)),
             )),
@@ -373,6 +397,13 @@ pub struct WireStarted {
     workflow_id: Option<String>,
 }
 
+/// The delivery of a signal by key on the wire.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct WireDelivery {
+    exec_id: ExecutionId,
+    delivered: bool,
+}
+
 /// What the driver answered to a [`FrontOp`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "answer", rename_all = "snake_case")]
@@ -389,6 +420,12 @@ pub enum FrontAnswer {
     Signal {
         exec: ExecutionId,
         delivered: bool,
+    },
+    /// The answer of a signal by key: the run that the key resolved to,
+    /// and the delivery or its refusal.
+    SignalByKey {
+        resolved: Option<ExecutionId>,
+        delivery: Result<WireDelivery, WireError>,
     },
     Stop {
         exec: ExecutionId,
@@ -455,6 +492,12 @@ impl FrontAnswer {
             | Self::Update { exec, .. }
             | Self::Query { exec, .. }
             | Self::QueryNames { exec, .. } => Some(*exec),
+            // The run that took the signal holds its payload.
+            Self::SignalByKey {
+                delivery: Ok(delivery),
+                ..
+            } => Some(delivery.exec_id),
+            Self::SignalByKey { resolved, .. } => *resolved,
             Self::Admitted { .. }
             | Self::DeadLetterReplayed { .. }
             | Self::DeadLetterBulk { .. }
@@ -998,6 +1041,35 @@ impl Front {
         }
     }
 
+    pub async fn signal_by_key(
+        &self,
+        workflow_name: String,
+        workflow_id: String,
+        name: String,
+        payload: Value,
+        idempotency_key: Option<String>,
+    ) -> Result<ByKeySignal, HarvestSqliteError> {
+        let op = FrontOp::SignalByKey {
+            workflow_name,
+            workflow_id,
+            name,
+            payload,
+            idempotency_key,
+        };
+        match self.call(op).await? {
+            FrontAnswer::SignalByKey { resolved, delivery } => Ok(ByKeySignal {
+                resolved,
+                delivery: delivery
+                    .map(|WireDelivery { exec_id, delivered }| SignalDelivery {
+                        exec_id,
+                        delivered,
+                    })
+                    .map_err(WireError::into_error),
+            }),
+            other => Err(unexpected(&other)),
+        }
+    }
+
     pub async fn stop(
         &self,
         exec: ExecutionId,
@@ -1133,6 +1205,32 @@ pub async fn apply(file: &HarvestSqlite, op: FrontOp) -> FrontAnswer {
             .signal_routed(exec, &name, payload, idempotency_key)
             .await
             .map(|RoutedSignal { exec, delivered }| FrontAnswer::Signal { exec, delivered }),
+        FrontOp::SignalByKey {
+            workflow_name,
+            workflow_id,
+            name,
+            payload,
+            idempotency_key,
+        } => file
+            .signal_by_key(
+                &workflow_name,
+                &workflow_id,
+                &name,
+                payload,
+                idempotency_key,
+            )
+            .await
+            .map(
+                |ByKeySignal { resolved, delivery }| FrontAnswer::SignalByKey {
+                    resolved,
+                    delivery: delivery
+                        .map(|SignalDelivery { exec_id, delivered }| WireDelivery {
+                            exec_id,
+                            delivered,
+                        })
+                        .map_err(WireError::of),
+                },
+            ),
         FrontOp::Cancel { exec, reason } => file.cancel(exec, &reason).await.map(stopped),
         FrontOp::Terminate { exec, reason } => file.terminate(exec, &reason).await.map(stopped),
         FrontOp::Update { exec, name, input } => file
@@ -1649,6 +1747,16 @@ mod tests {
                     exec,
                     name: "echo".to_owned(),
                     args: json!({ "secret": "args" }),
+                },
+                1,
+            ),
+            (
+                FrontOp::SignalByKey {
+                    workflow_name: "order".to_owned(),
+                    workflow_id: "order-1".to_owned(),
+                    name: "go".to_owned(),
+                    payload: json!({ "secret": "payload" }),
+                    idempotency_key: None,
                 },
                 1,
             ),

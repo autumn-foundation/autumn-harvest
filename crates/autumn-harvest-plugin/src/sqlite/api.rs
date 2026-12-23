@@ -2785,7 +2785,7 @@ pub(super) async fn deliver_by_key(handle: &HarvestSqlite, signal: ByIdSignal<'_
             };
         }
     };
-    let delivery = match (HarvestSqlite::lift_reply(keyed.delivery), keyed.resolved) {
+    let delivery = match (keyed.delivery, keyed.resolved) {
         (Ok(delivery), _) => delivery,
         (Err(error), Some(resolved)) => {
             let text = delivery_error_text(&error);

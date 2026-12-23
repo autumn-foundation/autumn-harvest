@@ -3255,8 +3255,10 @@ write ──► post (front id, file key, op) to harvest_fleet_inbox: PENDING
 - **It needs a control database.** The inbox lives there. With no control
   database, the boot refuses `harvest.worker_enabled = false`, because the
   process could not write at all.
-- **The writes are start, signal, cancel, terminate and update.** Each one
-  runs on the driver through the same call as a request there. So the
+- **The writes are start, signal, signal by workflow id, cancel, terminate
+  and update.** Each one runs on the driver through the same call as a
+  request there. A signal by workflow id resolves its key on the driver, in
+  the command that delivers it. So the
   answer, a refusal included, is the answer of the driver.
 - **A query goes the same way.** A query and the list of query names
   replay the run with the workflow code of a runtime, so the front sends
