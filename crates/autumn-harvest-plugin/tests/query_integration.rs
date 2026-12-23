@@ -149,6 +149,27 @@ fn continue_as_new_workflow<'a>(
     })
 }
 
+/// Answers the `tier` query with its `tier` context header, then waits for
+/// `go`. A query replay without the row headers answers `null`.
+fn header_query_workflow<'a>(
+    ctx: &'a WorkflowContext,
+    _input: Value,
+) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>> {
+    Box::pin(async move {
+        let tier = ctx.header("tier").map(str::to_owned);
+        ctx.register_query("tier", move || json!(tier));
+        ctx.wait_for_signal("go").await.map_err(|e| e.to_string())
+    })
+}
+
+fn header_query_info() -> WorkflowInfo {
+    WorkflowInfo {
+        name: "header_query_wf",
+        handler: header_query_workflow,
+        ..progress_info()
+    }
+}
+
 fn progress_info() -> WorkflowInfo {
     WorkflowInfo {
         mcp_hints: autumn_harvest::McpHints::DEFAULT,
@@ -309,7 +330,12 @@ fn spin_info() -> WorkflowInfo {
 
 type HarvestApiApp = axum::Router;
 
-async fn setup_database() -> (String, ContainerAsync<Postgres>) {
+/// With `HARVEST_TEST_DATABASE_URL` set, the tests use that migrated
+/// database. Otherwise a fresh testcontainers Postgres backs them.
+async fn setup_database() -> (String, Option<ContainerAsync<Postgres>>) {
+    if let Ok(url) = std::env::var("HARVEST_TEST_DATABASE_URL") {
+        return (url, None);
+    }
     let container = Postgres::default()
         .with_init_sql(init_sql())
         .with_tag("16")
@@ -319,7 +345,7 @@ async fn setup_database() -> (String, ContainerAsync<Postgres>) {
     let host = container.get_host().await.unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-    (url, container)
+    (url, Some(container))
 }
 
 fn build_pool(url: &str) -> DbPool {
@@ -346,6 +372,7 @@ fn build_app_with_query_timeout(pool: &DbPool, query_timeout: Duration) -> Harve
                 continue_as_new_info(),
                 spin_info(),
                 deadline_probe_info(),
+                header_query_info(),
             ],
             vec![],
         )),
@@ -1016,4 +1043,41 @@ async fn deadline_probe_terminal_query_serves_not_gone() {
         json!(2),
         "the terminal query reports the final reconstructed count: {body:?}"
     );
+}
+
+/// A query replays the run with the context headers of its row, as the
+/// awaitables report and the SQLite query do. The handler reads its header.
+#[tokio::test]
+async fn a_query_replays_with_the_context_headers() {
+    let (url, _c) = setup_database().await;
+    let pool = build_pool(&url);
+    let app = build_app(&pool);
+
+    let exec_id = seed_execution(
+        &pool,
+        "header_query_wf",
+        "RUNNING",
+        Value::Null,
+        vec![WorkflowEvent::WorkflowStarted {
+            input: Value::Null,
+            timestamp: Timestamp::now(),
+            last_completion_result: None,
+            last_error: None,
+            scheduled_time: None,
+        }],
+        false,
+    )
+    .await;
+    let mut conn = pool.get().await.expect("pooled conn");
+    diesel::sql_query("UPDATE harvest_workflow_executions SET context_headers = $1 WHERE id = $2")
+        .bind::<diesel::sql_types::Jsonb, _>(json!({ "tier": "gold" }))
+        .bind::<diesel::sql_types::Uuid, _>(exec_id.as_uuid())
+        .execute(&mut conn)
+        .await
+        .expect("set the context headers");
+    drop(conn);
+
+    let (status, body) = get(&app, &format!("/workflows/{exec_id}/query/tier")).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(body, json!("gold"), "the replay reads the row headers");
 }
