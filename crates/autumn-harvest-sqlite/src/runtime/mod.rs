@@ -43,6 +43,7 @@ mod queries;
 mod rate_limits;
 mod read;
 mod register;
+mod remote_tasks;
 mod rerun;
 mod reset;
 mod run_default_cache;
@@ -284,6 +285,9 @@ pub struct SqliteRuntime {
     /// [`set_completion_callback_config`](Self::set_completion_callback_config).
     callback_config:
         Option<std::sync::Arc<autumn_harvest::completion_callback::CallbackRuntimeConfig>>,
+    /// The served queue list as a JSON array. `None`, the default, serves
+    /// each queue. See [`set_served_queues`](Self::set_served_queues).
+    served_queues: Option<String>,
 }
 
 impl Drop for SqliteRuntime {

@@ -28,10 +28,9 @@
 //! slot file, one transaction ────── apply the state, and record the take
 //! ```
 //!
-//! The moves of one boot and the mark of a complete handoff commit in one
-//! transaction, also when no schedule moves. A standby process can see the
-//! lock of the owner before that commit. So it waits for the mark, and its
-//! slot files open only after it loads the complete handoff set:
+//! The moves of one boot commit in one transaction. A standby process can
+//! see the lock of the owner before that commit. So it waits, and its slot
+//! files open only after it loads the complete handoff set:
 //!
 //! ```text
 //! standby ── read the control file ─┬─ complete ──── load, then open slots
@@ -39,10 +38,17 @@
 //!                                   └─ read error ── wait, then read again
 //! ```
 //!
-//! A file whose owner predates the mark has no mark row. Its handoff is
-//! complete when the control file holds no row of a code schedule of the
-//! slot files. Each move deletes its row in the transaction that writes
-//! the handoff row, so that state is never half done.
+//! The handoff is complete when the control file holds no row of a code
+//! schedule of the slot files. Each move deletes its row in the transaction
+//! that writes the handoff row, so that state is never half done. The read
+//! does not trust a handoff of an earlier boot. A later boot can still move
+//! a row, such as a row that app code wrote after that boot.
+//!
+//! The owner moves the rows also when its scheduler is off. So a standby
+//! with the scheduler on does not wait for it. An owner of another build
+//! can keep a row that the standby moves. The standby then waits until the
+//! owner restarts or dies, as a slot must not run the row with the code
+//! values.
 //!
 //! Each slot file that the schedule targets registers it, then takes the
 //! pause and the override of the old row. So a paused `all_writable_shards`
@@ -158,10 +164,10 @@ fn slot_code<'a>(registry: &'a Registry, name: &str) -> Option<&'a WorkflowSched
 /// each other code schedule of `registry` off it, into a handoff row. Then
 /// load every handoff row into `carried`.
 ///
-/// The moves and the mark of a complete handoff commit in one transaction,
-/// before any slot file registers a schedule. The mark commits also when no
-/// schedule moves. A disabled scheduler moves none and writes no mark, as
-/// it registers none.
+/// The moves commit in one transaction, before any slot file registers a
+/// schedule. A disabled scheduler registers no schedule, but it still
+/// moves the code schedules of the slot files. Their state waits in the
+/// handoff rows, and a standby with the scheduler on does not wait.
 ///
 /// # Errors
 ///
@@ -171,10 +177,8 @@ pub fn sync_control_schedules(
     registry: &Registry,
     carried: &CarriedSchedules,
 ) -> Result<(), String> {
-    if !registry.scheduler_enabled {
-        return Ok(());
-    }
-    for schedule in registry.schedules.iter().filter(|s| !on_slots(s)) {
+    let control = registry.schedules.iter().filter(|s| !on_slots(s));
+    for schedule in control.filter(|_| registry.scheduler_enabled) {
         runtime.upsert_schedule(schedule).map_err(|error| {
             let name = &schedule.workflow_name;
             format!("cannot register the schedule of {name} on SQLite: {error}")
@@ -226,11 +230,12 @@ pub fn load_when_complete(
     let state = autumn_harvest_sqlite::SqliteReader::open(control)
         .and_then(|reader| reader.schedule_handoff_state())
         .map_err(|error| format!("cannot read the moved schedules of the control file: {error}"))?;
+    // A row to move means that a move has not committed yet.
     let unmoved = state
         .schedules
         .iter()
         .any(|name| slot_code(registry, name).is_some());
-    if !state.marked && unmoved {
+    if unmoved {
         return Ok(false);
     }
     carried.load(state.handoffs);
@@ -317,18 +322,114 @@ fn restore(
 
 #[cfg(test)]
 mod tests {
+    // The `#[workflow]` macro needs an `async fn`.
+    #![allow(clippy::unused_async)]
+
     use std::time::Duration;
+
+    use autumn_harvest::prelude::*;
 
     use autumn_harvest::canary::CANARY_WORKFLOW_NAME_PREFIX;
     use autumn_harvest::policy::{Schedule, WorkflowSchedule};
 
     use autumn_harvest::shard::ShardRouter;
     use autumn_harvest::types::ShardId;
+    use autumn_harvest_sqlite::SqliteRuntime;
 
-    use super::{CarriedSchedules, on_slots};
+    use super::{CarriedSchedules, load_when_complete, on_slots, sync_control_schedules};
+    use crate::sqlite::driver::Registry;
 
     fn every_minute(name: &str) -> WorkflowSchedule {
         WorkflowSchedule::new(name, Schedule::Interval(Duration::from_secs(60)))
+    }
+
+    /// The workflow of the code schedule of each case.
+    #[workflow]
+    async fn report(_ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+        Ok(n)
+    }
+
+    /// The one slot of each case.
+    const SLOT: ShardId = ShardId::new(0);
+
+    /// No handoff yet, over the one slot.
+    fn carried() -> CarriedSchedules {
+        CarriedSchedules::new(ShardRouter::new(vec![SLOT], vec![SLOT], SLOT), vec![SLOT])
+    }
+
+    /// A registry with the code schedule `report` of the slot files.
+    fn registry(scheduler_enabled: bool) -> Registry {
+        Registry {
+            schedules: vec![every_minute("report")],
+            scheduler_enabled,
+            ..Registry::empty()
+        }
+    }
+
+    /// The control file at `path`, with a paused row of `report`. With
+    /// `earlier`, an earlier boot in slot mode committed a handoff first.
+    fn control_with_a_paused_row(path: &std::path::Path, earlier: bool) -> SqliteRuntime {
+        let mut runtime = SqliteRuntime::open(path).expect("open");
+        runtime.register_workflow(&report_info());
+        if earlier {
+            runtime.hand_off_schedules(&[]).expect("an earlier handoff");
+        }
+        runtime
+            .upsert_schedule(&every_minute("report"))
+            .expect("the row");
+        runtime
+            .pause_schedule_with_reason("report", Some("incident 7"))
+            .expect("the pause");
+        runtime
+    }
+
+    /// The handoff of an earlier boot does not complete a later move. The
+    /// standby waits while the row is on the control file. It loads the
+    /// pause once the owner moves the row.
+    #[test]
+    fn an_earlier_handoff_does_not_complete_a_later_move() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let control = dir.path().join("control.db");
+        let mut owner = control_with_a_paused_row(&control, true);
+        let standby = carried();
+        assert_eq!(
+            load_when_complete(&standby, &control, &registry(true)),
+            Ok(false),
+            "the standby loads a handoff set without the unmoved row"
+        );
+        assert!(standby.for_slot("report", SLOT).is_err());
+        sync_control_schedules(&mut owner, &registry(true), &carried()).expect("the move");
+        assert_eq!(
+            load_when_complete(&standby, &control, &registry(true)),
+            Ok(true)
+        );
+        let handoff = standby
+            .for_slot("report", SLOT)
+            .expect("a loaded set")
+            .expect("the handoff of report");
+        assert!(handoff.paused);
+        assert_eq!(handoff.pause_reason.as_deref(), Some("incident 7"));
+    }
+
+    /// An owner with the scheduler off still moves the code schedules of the
+    /// slot files. So a standby with the scheduler on does not wait for it.
+    #[test]
+    fn an_owner_with_the_scheduler_off_still_moves_the_code_schedules() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let control = dir.path().join("control.db");
+        let mut owner = control_with_a_paused_row(&control, false);
+        sync_control_schedules(&mut owner, &registry(false), &carried()).expect("the open");
+        let standby = carried();
+        assert_eq!(
+            load_when_complete(&standby, &control, &registry(true)),
+            Ok(true),
+            "the standby waits for an owner with the scheduler off"
+        );
+        let handoff = standby
+            .for_slot("report", SLOT)
+            .expect("a loaded set")
+            .expect("the handoff of report");
+        assert!(handoff.paused);
     }
 
     #[test]

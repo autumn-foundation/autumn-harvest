@@ -512,6 +512,11 @@ directory `app.harvest-slots`.
   [Two processes on one volume](sqlite-backend.md#two-processes-on-one-volume-issue-2948)
   and
   [The wake-up across processes](sqlite-backend.md#the-wake-up-across-processes-issue-2948).
+- **Each driving process serves its own queues.** The driver of a file
+  claims inline the activity tasks of `WorkerConfig::queues` and each
+  session task. Each other activity task goes through the task market of
+  the control database to a process that serves its queue. See
+  [The task market](sqlite-backend.md#the-task-market-issue-2948).
 - **A process with `harvest.worker_enabled = false` is a front.** It drives
   no file and runs no task. It reads each file with a reader of its own,
   and it sends a start, a signal, a cancel, a terminate or an update to the
@@ -600,11 +605,10 @@ its slot:
 
 **The first boot in slot mode moves each code schedule off the control
 file.** One transaction on the control file keeps the pause and the
-override of the old row in a handoff row, and deletes the old row. The
-same transaction writes the mark of a complete handoff. Each boot reads the
-handoff rows before any slot file opens. A standby process waits for the
-handoff to commit before its slot files open, also when it sees the lock of
-the owner first. Each slot file that
+override of the old row in a handoff row, and deletes the old row. Each
+boot reads the handoff rows before any slot file opens. A standby process
+waits until the control file holds no row to move before its slot files
+open, also when it sees the lock of the owner first. Each slot file that
 the schedule targets registers it. Then one transaction applies the pause
 and the override, and records the take. So a crash loses no operator state,
 and a restart does not restore an old pause over a later change. A crash
@@ -2087,9 +2091,11 @@ and the drain audit rows follow Postgres.
   owner row in the ownership store has an expired lease adds an
   unavailable shard. The list then answers the Postgres partial envelope.
 - **Pinned runs are the running runs of the driven files.** A SQLite file
-  has no sticky lease, so `sticky_until` is the heartbeat plus the stale
-  window, capped at the drain deadline. Once that time passes, the list is
-  empty, as a Postgres row past its sticky lease. Each row reads its
+  has no sticky lease. So `sticky_until` is the time when the worker goes
+  stale, capped at the drain deadline. The stale time follows the test of
+  the detail on the clocks of the reader, so a host clock that runs behind
+  does not empty the list of a live worker. Once that time passes, the list
+  is empty, as a Postgres row past its sticky lease. Each row reads its
   `state` and its `queue_name` from the run, as on Postgres.
 - `in_use_sessions` reads `0`. The session routes read the sessions of
   each file.

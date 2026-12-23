@@ -1,0 +1,73 @@
+# Ledger profiles for `crates/autumn-harvest-plugin/src/sqlite/market.rs`. See `docs/ledger/README.md`.
+# Each query is diesel on the SQLite control database. The scan reads diesel
+# as Postgres, so `backend` lists both.
+
+["Market::claim"]
+driver = "per_tick"
+backend = ["postgres", "sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["Market::delete"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["Market::heartbeat"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["Market::post"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["Market::publish"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["Market::ready"]
+driver = "setup"
+backend = ["postgres", "sqlite"]
+kind = ["ddl"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["Market::rows_of"]
+driver = "per_tick"
+backend = ["postgres", "sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["Market::running_rows"]
+driver = "per_tick"
+backend = ["postgres", "sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["Market::settled_keys"]
+driver = "per_tick"
+backend = ["postgres", "sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["Market::strike"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"

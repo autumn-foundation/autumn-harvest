@@ -363,3 +363,72 @@ async fn pinned_lists_the_runs_of_the_file_that_a_worker_drives() {
     let (status, none) = get(&client, "/harvest/workers/no-such-worker/pinned").await;
     assert_eq!((status, none), (200, json!([])));
 }
+
+/// The heartbeat time of `row`, as the route writes it.
+fn heartbeat_of(row: &Value) -> jiff::Timestamp {
+    row["last_heartbeat_at"]
+        .as_str()
+        .and_then(|at| at.parse().ok())
+        .unwrap_or_else(|| panic!("a heartbeat time: {row}"))
+}
+
+/// The host clock of a live worker runs one hour behind the clock of the
+/// reader. Its beat moves, so the worker still drives its file. Its pinned
+/// list keeps its run, pinned past the time of the read, as its detail
+/// keeps the task of the run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_host_clock_keeps_the_pinned_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let id = own_row(&client).await["worker_id"]
+        .as_str()
+        .expect("an id")
+        .to_owned();
+    let (status, started) = post(
+        &client,
+        "/harvest/workflows/worker_parked/start",
+        &json!({ "workflow_id": "pinned-slow-clock", "input": null }),
+    )
+    .await;
+    assert_eq!(status, 201, "{started}");
+    wait_for(&client, &format!("/harvest/workers/{id}/pinned"), |body| {
+        body.as_array().is_some_and(|rows| !rows.is_empty())
+    })
+    .await;
+
+    // Each beat now writes a heartbeat time one hour behind.
+    control(dir.path())
+        .execute_batch(
+            "CREATE TRIGGER slow_clock AFTER UPDATE OF beat ON harvest_fleet_workers \
+             BEGIN \
+               UPDATE harvest_fleet_workers \
+               SET last_heartbeat_at = NEW.last_heartbeat_at - 3600000 \
+               WHERE worker_id = NEW.worker_id; \
+             END;",
+        )
+        .expect("the trigger");
+    let half_hour = jiff::SignedDuration::from_secs(1800);
+    wait_for(&client, &format!("/harvest/workers/{id}"), |row| {
+        heartbeat_of(row) < jiff::Timestamp::now() - half_hour
+    })
+    .await;
+
+    let until = Instant::now() + BEAT * 8;
+    while Instant::now() < until {
+        let (status, row) = get(&client, &format!("/harvest/workers/{id}")).await;
+        assert_eq!(status, 200, "{row}");
+        assert_eq!(row["health"], "healthy", "a live beat is not stale: {row}");
+        let asked = jiff::Timestamp::now();
+        let (status, pinned) = get(&client, &format!("/harvest/workers/{id}/pinned")).await;
+        assert_eq!(status, 200, "{pinned}");
+        let rows = pinned.as_array().expect("a list");
+        assert_eq!(rows.len(), 1, "the live worker lost its run: {pinned}");
+        assert_eq!(rows[0]["workflow_id"], "pinned-slow-clock");
+        let sticky: jiff::Timestamp = rows[0]["sticky_until"]
+            .as_str()
+            .and_then(|at| at.parse().ok())
+            .expect("a sticky time");
+        assert!(sticky > asked, "{pinned}");
+        tokio::time::sleep(BEAT / 2).await;
+    }
+}

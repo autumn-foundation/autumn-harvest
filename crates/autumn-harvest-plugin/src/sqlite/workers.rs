@@ -179,6 +179,38 @@ impl Workers {
         self.witness.health(row, threshold, Instant::now())
     }
 
+    /// How each worker of `ids` looks to the task market of this process.
+    ///
+    /// A `Stopped` row is dead at once. An `Active` or `Draining` row is
+    /// dead when the witness reads it stale.
+    ///
+    /// # Errors
+    ///
+    /// A message when the registry read fails.
+    pub(super) async fn sightings(
+        &self,
+        ids: &std::collections::HashSet<String>,
+        threshold: Duration,
+    ) -> Result<HashMap<String, Sighting>, String> {
+        let rows = self.registry.rows().await?;
+        Ok(rows
+            .iter()
+            .filter(|row| ids.contains(&row.worker_id))
+            .map(|row| {
+                let dead = row.status == WorkerStatus::Stopped.as_str()
+                    || self.health(row, threshold) == WorkerHealth::Stale;
+                let sighting = if dead { Sighting::Dead } else { Sighting::Live };
+                (row.worker_id.clone(), sighting)
+            })
+            .collect())
+    }
+
+    /// The time when `row` goes stale, on the clocks of this process.
+    fn live_until(&self, row: &Stored, threshold: Duration) -> jiff::Timestamp {
+        self.witness
+            .live_until(row, threshold, Instant::now(), jiff::Timestamp::now())
+    }
+
     /// The Postgres row of `stored`.
     fn row_of(&self, stored: &Stored, threshold: Duration) -> WorkerRow {
         WorkerRow {
@@ -453,6 +485,17 @@ pub(super) struct OwnedRow {
     pub(super) scheduler: bool,
 }
 
+/// How a claimant of the task market looks to this process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Sighting {
+    /// The row is fresh, or its beat moves.
+    Live,
+    /// The row is `Stopped`, or stale on both signs.
+    Dead,
+    /// The registry has no row of the worker.
+    Absent,
+}
+
 /// The beat of each row as this process last saw it change.
 #[derive(Default)]
 struct Witness {
@@ -460,25 +503,59 @@ struct Witness {
 }
 
 impl Witness {
+    /// The time on the clock of this process when the beat of `row` last
+    /// changed. The first read of a row starts it at `now`.
+    fn since(&self, row: &Stored, now: Instant) -> Instant {
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        match seen.get(&row.worker_id) {
+            Some((beat, at)) if *beat == row.beat => *at,
+            _ => {
+                seen.insert(row.worker_id.clone(), (row.beat, now));
+                now
+            }
+        }
+    }
+
     /// `Stale` when the heartbeat time is stale and the beat stayed the
     /// same for `threshold` on the clock of this process.
     fn health(&self, row: &Stored, threshold: Duration, now: Instant) -> WorkerHealth {
-        let since = {
-            let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-            match seen.get(&row.worker_id) {
-                Some((beat, at)) if *beat == row.beat => *at,
-                _ => {
-                    seen.insert(row.worker_id.clone(), (row.beat, now));
-                    now
-                }
-            }
-        };
+        let since = self.since(row, now);
         let wall = WorkerHealth::classify(timestamp(row.last_heartbeat_at), threshold);
         if wall == WorkerHealth::Stale && now.saturating_duration_since(since) > threshold {
             WorkerHealth::Stale
         } else {
             WorkerHealth::Healthy
         }
+    }
+
+    /// The wall time when `row` goes stale, as [`health`](Self::health)
+    /// decides it. `now` and `wall` are the same moment on the two clocks
+    /// of this process.
+    ///
+    /// The row goes stale only when both signs hold. So the later of two
+    /// ends counts: the heartbeat time plus `threshold`, and the last change
+    /// of the beat plus `threshold`. The second end reads only the clocks of
+    /// this process, so a host clock that runs behind moves no live worker
+    /// into the past.
+    fn live_until(
+        &self,
+        row: &Stored,
+        threshold: Duration,
+        now: Instant,
+        wall: jiff::Timestamp,
+    ) -> jiff::Timestamp {
+        let span =
+            |duration: Duration| jiff::SignedDuration::try_from(duration).unwrap_or_default();
+        let window = span(threshold);
+        let by_heartbeat = timestamp(row.last_heartbeat_at)
+            .checked_add(window)
+            .unwrap_or(jiff::Timestamp::MAX);
+        let still = span(now.saturating_duration_since(self.since(row, now)));
+        let by_beat = wall
+            .checked_sub(still)
+            .and_then(|at| at.checked_add(window))
+            .unwrap_or(jiff::Timestamp::MAX);
+        by_heartbeat.max(by_beat)
     }
 
     /// Forget each worker that `rows` does not name.
@@ -858,8 +935,9 @@ async fn detail(
 /// run of it. So the list names the `RUNNING` runs of each file that the
 /// worker still drives. An unknown worker has an empty list, as on Postgres.
 ///
-/// A run stays with the driver until the heartbeat of the driver goes
-/// stale, or until the drain deadline. `sticky_until` is the earlier one.
+/// A run stays with the driver until the driver goes stale, or until the
+/// drain deadline. `sticky_until` is the earlier one. The stale time
+/// follows the test of the detail, on the clocks of this process.
 async fn pinned(
     State(state): State<ApiState>,
     UrlPath(worker_id): UrlPath<String>,
@@ -868,10 +946,7 @@ async fn pinned(
     let Some(stored) = stored_row(&workers, &worker_id).await? else {
         return Ok(Json(Vec::new()));
     };
-    let threshold = state.flags.worker_stale_threshold();
-    let lease_end = timestamp(stored.last_heartbeat_at)
-        .checked_add(jiff::SignedDuration::try_from(threshold).unwrap_or_default())
-        .unwrap_or(jiff::Timestamp::MAX);
+    let lease_end = workers.live_until(&stored, state.flags.worker_stale_threshold());
     let sticky_until = stored
         .drain_deadline_at
         .map_or(lease_end, |deadline| lease_end.min(timestamp(deadline)));
@@ -1105,6 +1180,34 @@ mod tests {
         assert_eq!(
             witness.health(&row, window, start + Duration::from_secs(5)),
             WorkerHealth::Healthy
+        );
+    }
+
+    /// A row goes stale at the later of two ends: its heartbeat time, or the
+    /// last change of its beat, each plus the window.
+    #[test]
+    fn a_moving_beat_keeps_the_live_end_ahead() {
+        let witness = Witness::default();
+        let window = Duration::from_secs(1);
+        let second = jiff::SignedDuration::from_secs(1);
+        let start = Instant::now();
+        let wall = jiff::Timestamp::now();
+        let old = Duration::from_secs(3600);
+        assert_eq!(
+            witness.live_until(&stored(1, old), window, start, wall),
+            wall + second
+        );
+        let later = start + Duration::from_secs(2);
+        let wall_later = wall + jiff::SignedDuration::from_secs(2);
+        assert_eq!(
+            witness.live_until(&stored(1, old), window, later, wall_later),
+            wall + second,
+            "a still beat keeps its end"
+        );
+        assert_eq!(
+            witness.live_until(&stored(2, old), window, later, wall_later),
+            wall_later + second,
+            "a new beat moves the end"
         );
     }
 

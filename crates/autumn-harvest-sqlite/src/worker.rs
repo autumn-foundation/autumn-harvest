@@ -312,6 +312,148 @@ pub async fn drain_ready(
     Ok(produced)
 }
 
+/// Run one remote attempt of `task` with `handler`, as a serving process.
+///
+/// The context is the one of an inline attempt, with the run facts that the
+/// task carries. `beat` gets the latest heartbeat of each poll. The result
+/// holds the last heartbeat, the real runtime and whether the attempt broke
+/// its heartbeat timeout. The driver of the file applies it with
+/// [`SqliteRuntime::apply_remote_result`](crate::SqliteRuntime::apply_remote_result).
+///
+/// The remote attempt has no circuit breaker, no capability labels, no LLM
+/// budget and no write ledger. A result past the depth cap fails here, as an
+/// inline result does.
+pub async fn run_remote_task(
+    task: &crate::remote_task::RemoteTask,
+    handler: &ContextFn,
+    state: &SharedState,
+    worker_id: &str,
+    beat: &mut (dyn FnMut(&Value) + Send),
+) -> crate::remote_task::RemoteResult {
+    let claimed = task.to_claimed();
+    let labels = HashMap::new();
+    let breakers = CircuitBreakerRegistry::empty();
+    let metrics: std::sync::Arc<dyn autumn_harvest::telemetry::MetricsRecorder> =
+        std::sync::Arc::new(autumn_harvest::telemetry::NoOpMetrics);
+    let defaults = autumn_harvest::run_defaults::RunDefaultsCache::new();
+    let owner = RunOwner {
+        workflow_id: &task.workflow_id,
+        workflow_type: &task.workflow_type,
+        tenant: task.tenant.as_deref(),
+        context_headers: &task.context_headers,
+        state,
+        sessions: session::SessionHost {
+            worker_id,
+            max_sessions: 0,
+        },
+        quota: None,
+        labels: &labels,
+        breakers: &breakers,
+        write_ledger: None,
+        cost_hold: None,
+        result_store: None,
+        metrics: &metrics,
+        activity_defaults: &defaults,
+        served_queues: None,
+        shard_label: 0,
+        progress: None,
+    };
+    let claim_now = Timestamp::now().as_millisecond();
+    let ctx = activity_context(task.exec_id, &owner, &claimed, claim_now, task.max_attempts);
+    let mut last = None;
+    let started = std::time::Instant::now();
+    let run = {
+        let mut sink = |details: &Value| {
+            last = Some(details.clone());
+            beat(details);
+        };
+        run_handler(&mut sink, handler, ctx, &claimed).await
+    };
+    let elapsed = started.elapsed();
+    crate::remote_task::RemoteResult {
+        task_id: task.task_id.clone(),
+        attempt: task.attempt,
+        reclaims: task.reclaims,
+        worker_id: worker_id.to_owned(),
+        outcome: autumn_harvest::payload_depth::refuse_deep_result(&task.name, run.result),
+        heartbeat: last,
+        elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+        silent: run.silent,
+    }
+}
+
+/// Read the task of the remote claim of `result`, and commit its start and
+/// its last heartbeat. `None` when the claim is no longer current.
+///
+/// A sync function, so no transaction lives across an await.
+fn start_remote(
+    conn: &mut Connection,
+    result: &crate::remote_task::RemoteResult,
+) -> SqliteResult<Option<(ExecutionId, ClaimedTask)>> {
+    let tx = conn.transaction()?;
+    let Some((exec_id, task)) = crate::remote_task::fenced(&tx, &result.key())? else {
+        return Ok(None);
+    };
+    append_start(&tx, exec_id, &task, &result.worker_id)?;
+    if let Some(details) = &result.heartbeat {
+        queue::record_heartbeat(&tx, &task.task_id, details)?;
+    }
+    tx.commit()?;
+    Ok(Some((exec_id, task)))
+}
+
+/// Finalize the result of a remote attempt in the file of `conn`.
+///
+/// The steps are those of an inline attempt after its body. The fence comes
+/// first: the task must be `RUNNING` as a remote task, at the attempt and
+/// the reclaim count of the result. A result of any other claim changes
+/// nothing. The start of the attempt, with the worker of the result, and
+/// its last heartbeat commit in one transaction. Then a silent attempt
+/// times out with `Heartbeat`, an overrun times out, and any other result
+/// takes the normal finalize. The finalize checks the claim again.
+///
+/// `store` is the payload store of the result writer. `failure_now` is the
+/// clock of the runtime. Returns the run of the task when the claim was
+/// current, else `None`.
+pub async fn apply_remote(
+    conn: &mut Connection,
+    activities: &HashMap<String, ActivitySpec>,
+    store: Option<ResultStore<'_>>,
+    result: &crate::remote_task::RemoteResult,
+    failure_now: &(dyn Fn() -> i64 + Send + Sync),
+) -> SqliteResult<Option<ExecutionId>> {
+    let Some((exec_id, mut task)) = start_remote(conn, result)? else {
+        return Ok(None);
+    };
+    if let Some(spec) = activities.get(&task.name) {
+        task.dispatch.max_result_bytes = spec.dispatch.max_result_bytes;
+    }
+    let max_attempts = task.max_attempts.unwrap_or(1).max(1);
+    let now = failure_now();
+    if result.silent {
+        finalize_heartbeat_timeout(conn, exec_id, &task, max_attempts, now, now)?;
+        return Ok(Some(exec_id));
+    }
+    let elapsed = std::time::Duration::from_millis(result.elapsed_ms);
+    if let Some(timeout) = post_body_timeout(elapsed, &task, now) {
+        finalize_activity_timeout(conn, exec_id, &task, timeout)?;
+        return Ok(Some(exec_id));
+    }
+    finalize_body_result(
+        conn,
+        exec_id,
+        store,
+        &task,
+        max_attempts,
+        (now, now, elapsed, failure_now),
+        result.outcome.clone(),
+        &[],
+        None,
+    )
+    .await?;
+    Ok(Some(exec_id))
+}
+
 /// Record the duration and the outcome of one attempt that returned.
 ///
 /// The Postgres worker records both for each attempt whose handler
@@ -402,7 +544,7 @@ fn resolved_max_attempts(task: &ClaimedTask, spec: &ActivitySpec) -> u32 {
 /// `ScheduleToStart`, once. A
 /// session acquire has no spec, so `session::acquire` checks its start
 /// bound before this check runs.
-fn passed_bound(task: &ClaimedTask, claim_now: i64) -> Option<TimeoutType> {
+pub fn passed_bound(task: &ClaimedTask, claim_now: i64) -> Option<TimeoutType> {
     if schedule_to_close_exceeded(claim_now, task.schedule_to_start_at) {
         return Some(TimeoutType::ScheduleToStart);
     }
@@ -473,6 +615,7 @@ fn claim_ready<'a>(
         breakers: owner.breakers,
         held: owner.cost_hold.filter(|hold| hold.holds()),
         overrides: owner.activity_defaults,
+        served: owner.served_queues,
     };
     if claim_sync == ClaimSync::Deferred {
         let mut relaxed = RelaxedSync::begin(conn)?;
@@ -507,6 +650,8 @@ struct ClaimScan<'a, 'b> {
     held: Option<&'b autumn_harvest::cost_hold::CostHold>,
     /// The run-default cache. A freeze applies its activity override.
     overrides: &'b autumn_harvest::run_defaults::RunDefaultsCache,
+    /// The served queue list as a JSON array. `None` serves each queue.
+    served: Option<&'b str>,
 }
 
 /// One claim transaction: the `RUNNING` flip and the freeze commit together.
@@ -528,7 +673,8 @@ fn claim_in_tx<'a>(
     let tx = queue::begin_claim(conn)?;
     let mut after_seq = -1;
     loop {
-        let Some((seq, mut task)) = queue::next_ready_task(&tx, scan.exec_id, scan.now, after_seq)?
+        let Some((seq, mut task)) =
+            queue::next_ready_task(&tx, scan.exec_id, scan.now, after_seq, scan.served)?
         else {
             tx.commit()?;
             return Ok(Claimed::Idle);
@@ -665,6 +811,9 @@ pub struct RunOwner<'a> {
     /// The run-default cache of the runtime. A late registration freezes
     /// the activity override of its map at the first claim.
     pub activity_defaults: &'a autumn_harvest::run_defaults::RunDefaultsCache,
+    /// The served queue list as a JSON array. A claim takes only the tasks
+    /// of these queues and the session tasks. `None` serves each queue.
+    pub served_queues: Option<&'a str>,
     /// The label of the slot of the file on the dispatch metric. Each claim
     /// counts once on it, as each Postgres dispatch counts on its shard. An
     /// unclaimed file counts on 0, the label of the Postgres default shard.
@@ -830,10 +979,8 @@ struct HandlerRun {
 ///
 /// It also returns the LLM calls that the body recorded on its context
 /// (issue #2275). The finalize writes them only for a completion.
-// The `&mut` is load-bearing: `&mut Connection` is `Send`, `&Connection` is not.
-#[allow(clippy::needless_pass_by_ref_mut)]
 async fn run_handler(
-    conn: &mut Connection,
+    sink: &mut HeartbeatSink<'_>,
     handler: &ContextFn,
     (ctx, mut heartbeats): (ActivityContext, Heartbeats),
     task: &ClaimedTask,
@@ -862,13 +1009,13 @@ async fn run_handler(
     let mut last_beat = std::time::Instant::now();
     let mut gap = false;
     let (beat, gapped) = (&mut last_beat, &mut gap);
-    // `move` takes the `&mut Connection` itself. A shared capture needs
-    // `Connection: Sync`, so the drive future would not be `Send`.
+    // `move` takes the `&mut` sink itself. A shared capture needs the sink
+    // to be `Sync`, so the drive future would not be `Send`.
     let result = std::future::poll_fn(move |cx| {
         let polled =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body.as_mut().poll(cx)));
         let wake = timeout.is_some().then_some(&mut *cx);
-        let sent = persist_heartbeats(conn, &task.task_id, &mut heartbeats, wake);
+        let sent = persist_heartbeats(sink, &task.task_id, &mut heartbeats, wake);
         if let Some(timeout) = timeout
             && !sent.is_empty()
         {
@@ -1247,7 +1394,7 @@ fn run_ledger_body(
 /// blocks after a heartbeat delivers it late. So the time of the drain is not
 /// the time of the heartbeat.
 fn persist_heartbeats(
-    conn: &Connection,
+    sink: &mut HeartbeatSink<'_>,
     task_id: &str,
     heartbeats: &mut Heartbeats,
     wake: Option<&mut std::task::Context<'_>>,
@@ -1278,12 +1425,25 @@ fn persist_heartbeats(
             take(details);
         }
     }
-    if let Some(details) = latest
-        && let Err(err) = queue::record_heartbeat(conn, task_id, &details)
-    {
-        tracing::warn!(task_id, error = %err, "failed to persist an activity heartbeat");
+    if let Some(details) = latest {
+        sink(&details);
     }
     sent
+}
+
+/// Where the latest heartbeat of an attempt goes. An inline attempt writes
+/// it to its task row. A remote attempt hands it to its serving process.
+type HeartbeatSink<'a> = dyn FnMut(&Value) + Send + 'a;
+
+/// The heartbeat sink of an inline attempt: the task row of `task_id`. A
+/// failed write logs a warning and keeps the attempt alive, as the Postgres
+/// flusher does.
+fn row_sink<'a>(conn: &'a mut Connection, task_id: &'a str) -> impl FnMut(&Value) + Send + 'a {
+    move |details| {
+        if let Err(err) = queue::record_heartbeat(conn, task_id, details) {
+            tracing::warn!(task_id, error = %err, "failed to persist an activity heartbeat");
+        }
+    }
 }
 
 /// True when a span with no heartbeat passes `timeout`.
@@ -1344,7 +1504,7 @@ fn silent_between(
 /// reclaimed it `PENDING`, and a re-registration could freeze a CHANGED spec.
 /// Now either both commit, or the row stays `PENDING` and unfrozen. Then the
 /// freeze uses the spec registered at the first successful claim.
-fn freeze_defaults_at_claim(
+pub fn freeze_defaults_at_claim(
     conn: &Connection,
     exec_id: ExecutionId,
     task: &mut ClaimedTask,
@@ -2212,7 +2372,7 @@ async fn run_body(
         ActivityRunner::Handler(handler) => {
             let ctx = activity_context(exec_id, owner, task, claim_now, max_attempts);
             let ctx = with_llm_budget(conn, exec_id, owner, ctx, claim_now)?;
-            let run = run_handler(conn, handler, ctx, task).await;
+            let run = run_handler(&mut row_sink(conn, &task.task_id), handler, ctx, task).await;
             llm_calls = run.llm_calls;
             staged_writes = run.staged_writes;
             silent = run.silent;
@@ -2221,7 +2381,8 @@ async fn run_body(
         ActivityRunner::Context(body) => {
             let ctx = activity_context(exec_id, owner, task, claim_now, max_attempts);
             let ctx = with_llm_budget(conn, exec_id, owner, ctx, claim_now)?;
-            let run = run_handler(conn, body.as_ref(), ctx, task).await;
+            let sink = &mut row_sink(conn, &task.task_id);
+            let run = run_handler(sink, body.as_ref(), ctx, task).await;
             llm_calls = run.llm_calls;
             staged_writes = run.staged_writes;
             silent = run.silent;
@@ -3025,6 +3186,7 @@ mod tests {
             result_store: None,
             metrics: &TEST_METRICS,
             activity_defaults: &TEST_RUN_DEFAULTS,
+            served_queues: None,
             shard_label: 0,
             write_ledger: None,
             progress: None,
@@ -4887,6 +5049,7 @@ mod tests {
             breakers: &TEST_BREAKERS,
             held: None,
             overrides: &TEST_RUN_DEFAULTS,
+            served: None,
         };
         let relaxed = super::claim_in_tx(&mut conn, &scan, true).unwrap();
         assert!(matches!(relaxed, super::Claimed::NeedsSync));

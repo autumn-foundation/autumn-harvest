@@ -1,0 +1,464 @@
+//! Activity tasks that run on another process of a fleet.
+//!
+//! A Postgres worker claims only the tasks of the queues that it polls. A
+//! `SQLite` runtime with a served queue list runs only those tasks inline.
+//! See [`SqliteRuntime::set_served_queues`](crate::SqliteRuntime::set_served_queues).
+//! Each other task goes to the task market of the fleet:
+//!
+//! 1. [`publish_remote_tasks`](crate::SqliteRuntime::publish_remote_tasks)
+//!    takes the ready tasks of the other queues. It freezes their defaults,
+//!    marks them `RUNNING` with a set `remote_at`, and returns them.
+//! 2. A serving process runs the body with [`run_remote_task`](crate::run_remote_task)
+//!    and posts a [`RemoteResult`].
+//! 3. [`apply_remote_result`](crate::SqliteRuntime::apply_remote_result)
+//!    finalizes the result in one fenced finalize, as the Postgres worker
+//!    finalizes its claim.
+//!
+//! A [`RemoteKey`] fences each step. It holds the task, the attempt and the
+//! reclaim count. A return adds one reclaim, so the result of a returned
+//! claim no longer matches, and it changes nothing.
+//!
+//! A session task never goes to the market. Its session lives on the worker
+//! of this runtime, as a Postgres session member is pinned to its worker.
+
+use std::collections::HashMap;
+
+use autumn_harvest::{ActivityExecId, ExecutionId};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::error::{SqliteError, SqliteResult};
+use crate::queue::{ClaimRow, ClaimedTask, claimed_task, read_claim_row};
+
+/// The fence of one remote claim.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RemoteKey {
+    /// The id of the task row.
+    pub task_id: String,
+    /// The attempts that the task consumed before this claim.
+    pub attempt: u32,
+    /// The reclaims of the task before this claim.
+    pub reclaims: u32,
+}
+
+/// One activity task that the market hands to a serving process.
+///
+/// It holds what the body and its `ActivityContext` need. The serving
+/// process does not read the file of the run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteTask {
+    /// The id of the task row.
+    pub task_id: String,
+    /// The run of the task.
+    pub exec_id: ExecutionId,
+    /// The activity id of the task in the history of its run.
+    pub activity_id: ActivityExecId,
+    /// The activity name.
+    pub name: String,
+    /// The queue of the task.
+    pub queue: String,
+    /// The input of the body.
+    pub input: Value,
+    /// The attempts that the task consumed before this claim.
+    pub attempt: u32,
+    /// The reclaims of the task before this claim.
+    pub reclaims: u32,
+    /// The resolved retry cap.
+    pub max_attempts: u32,
+    /// The start-to-close budget in milliseconds, if any.
+    pub start_to_close_ms: Option<i64>,
+    /// The total deadline in epoch milliseconds, if any.
+    pub schedule_to_close_at: Option<i64>,
+    /// The heartbeat timeout in milliseconds, if any.
+    pub heartbeat_timeout_ms: Option<i64>,
+    /// The last stored heartbeat of the task.
+    pub heartbeat_details: Option<Value>,
+    /// The error of the previous attempt.
+    pub last_error: Option<String>,
+    /// The business workflow id of the run.
+    pub workflow_id: String,
+    /// The workflow type of the run.
+    pub workflow_type: String,
+    /// The verified tenant of the run, if any.
+    pub tenant: Option<String>,
+    /// The ambient context headers of the run.
+    pub context_headers: HashMap<String, String>,
+    /// When the publish marked the task, in epoch milliseconds.
+    pub published_at: i64,
+}
+
+impl RemoteTask {
+    /// The claimed task that the body of a serving process sees.
+    pub(crate) fn to_claimed(&self) -> ClaimedTask {
+        ClaimedTask {
+            task_id: self.task_id.clone(),
+            activity_id: self.activity_id,
+            name: self.name.clone(),
+            input: self.input.clone(),
+            attempt: self.attempt,
+            max_attempts: Some(self.max_attempts),
+            retry_policy: None,
+            start_to_close_ms: self.start_to_close_ms,
+            scheduled_at: self.published_at,
+            schedule_to_close_at: self.schedule_to_close_at,
+            defaults_frozen: true,
+            queue: self.queue.clone(),
+            heartbeat_details: self.heartbeat_details.clone(),
+            last_error: self.last_error.clone(),
+            session_id: None,
+            session_worker_id: None,
+            schedule_to_start_at: None,
+            reclaims: self.reclaims,
+            start_credit_ms: 0,
+            close_credit_ms: 0,
+            dispatch: crate::dispatch::TaskDispatch {
+                heartbeat_timeout_ms: self.heartbeat_timeout_ms,
+                ..crate::dispatch::TaskDispatch::default()
+            },
+            held: false,
+            result_writer: false,
+        }
+    }
+
+    /// The fence of this claim.
+    #[must_use]
+    pub fn key(&self) -> RemoteKey {
+        RemoteKey {
+            task_id: self.task_id.clone(),
+            attempt: self.attempt,
+            reclaims: self.reclaims,
+        }
+    }
+}
+
+/// The outcome of one remote attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteResult {
+    /// The id of the task row.
+    pub task_id: String,
+    /// The attempts that the task consumed before this claim.
+    pub attempt: u32,
+    /// The reclaims of the task before this claim.
+    pub reclaims: u32,
+    /// The worker that ran the body. Its `ActivityStarted` names it.
+    pub worker_id: String,
+    /// The result of the body, or its encoded failure.
+    pub outcome: Result<Value, String>,
+    /// The last heartbeat of the attempt, if any.
+    pub heartbeat: Option<Value>,
+    /// The real runtime of the body in milliseconds.
+    pub elapsed_ms: u64,
+    /// `true` when the attempt broke its heartbeat timeout.
+    pub silent: bool,
+}
+
+impl RemoteResult {
+    /// The fence of the claim that produced this result.
+    #[must_use]
+    pub fn key(&self) -> RemoteKey {
+        RemoteKey {
+            task_id: self.task_id.clone(),
+            attempt: self.attempt,
+            reclaims: self.reclaims,
+        }
+    }
+}
+
+/// One remote task that is `RUNNING`, with its publish time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteRunning {
+    /// The fence of the claim.
+    pub key: RemoteKey,
+    /// When the publish marked the task, in epoch milliseconds.
+    pub published_at: i64,
+}
+
+/// The ready tasks of the unserved queues of the running runs, oldest
+/// first.
+///
+/// `?1` is the clock, `?2` the served queue list as a JSON array and `?3`
+/// the limit. The readiness rules are those of the inline claim. A session
+/// task and a reserved session step never match.
+const CANDIDATES_SQL: &str = concat!(
+    "SELECT ",
+    crate::queue::claim_columns_sql!(),
+    ", exec_id FROM harvest_tasks \
+     WHERE state = 'PENDING' AND run_at <= ?1 \
+     AND (parked = 0 OR schedule_to_start_at <= ?1 OR schedule_to_close_at <= ?1) \
+     AND (schedule_to_close_at <= ?1 OR NOT ",
+    crate::dispatch_pause::held_task_sql!("harvest_tasks"),
+    ") AND session_id IS NULL \
+     AND name NOT IN ('__harvest_session_acquire', '__harvest_session_release', \
+                      '__harvest_session_drop_release') \
+     AND queue NOT IN (SELECT value FROM json_each(?2)) \
+     AND exec_id IN (SELECT exec_id FROM harvest_executions \
+                     WHERE cast(state as blob) = cast('RUNNING' as blob)) \
+     ORDER BY seq LIMIT ?3"
+);
+
+/// The task row of a remote claim, read by its fence.
+const FENCED_SQL: &str = concat!(
+    "SELECT ",
+    crate::queue::claim_columns_sql!(),
+    ", exec_id FROM harvest_tasks \
+     WHERE task_id = ?1 AND state = 'RUNNING' AND remote_at IS NOT NULL \
+     AND attempt = ?2 AND reclaims = ?3"
+);
+
+/// Read the ready tasks of the unserved queues, with their runs.
+///
+/// # Errors
+///
+/// Returns a persistence error, or a corrupt row.
+pub(crate) fn candidates(
+    conn: &Connection,
+    served: &str,
+    now: i64,
+    limit: usize,
+) -> SqliteResult<Vec<(ExecutionId, ClaimedTask)>> {
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare_cached(CANDIDATES_SQL)?;
+    let rows = stmt
+        .query_map(params![now, served, limit], read_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter().map(parse_row).collect()
+}
+
+/// Read the task row of the remote claim `key`, if the claim is current.
+///
+/// # Errors
+///
+/// Returns a persistence error, or a corrupt row.
+pub(crate) fn fenced(
+    conn: &Connection,
+    key: &RemoteKey,
+) -> SqliteResult<Option<(ExecutionId, ClaimedTask)>> {
+    let row = conn
+        .prepare_cached(FENCED_SQL)?
+        .query_row(params![key.task_id, key.attempt, key.reclaims], read_row)
+        .optional()?;
+    row.map(parse_row).transpose()
+}
+
+/// Read a claim row and its run id.
+fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(ClaimRow, String)> {
+    Ok((read_claim_row(row)?, row.get(29)?))
+}
+
+/// Parse a claim row and its run id.
+fn parse_row((row, exec): (ClaimRow, String)) -> SqliteResult<(ExecutionId, ClaimedTask)> {
+    let exec = exec.parse().map_err(|_| SqliteError::corrupt("exec_id"))?;
+    let (_, task) = claimed_task(row)?;
+    Ok((exec, task))
+}
+
+/// Mark the task `task_id` `RUNNING` as a remote task published at `now`.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub(crate) fn mark_remote(conn: &Connection, task_id: &str, now: i64) -> SqliteResult<()> {
+    conn.prepare_cached(
+        "UPDATE harvest_tasks SET state = 'RUNNING', rate_deferred = 0, remote_at = ?2 \
+         WHERE task_id = ?1",
+    )?
+    .execute(params![task_id, now])?;
+    Ok(())
+}
+
+/// The remote tasks that are `RUNNING`, with their publish times.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub(crate) fn running(conn: &Connection) -> SqliteResult<Vec<RemoteRunning>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT task_id, attempt, reclaims, remote_at FROM harvest_tasks \
+         WHERE state = 'RUNNING' AND remote_at IS NOT NULL ORDER BY seq",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(3)?,
+        ))
+    })?;
+    let mut running = Vec::new();
+    for row in rows {
+        let (task_id, attempt, reclaims, published_at) = row?;
+        running.push(RemoteRunning {
+            key: RemoteKey {
+                task_id,
+                attempt: u32::try_from(attempt).map_err(|_| SqliteError::corrupt("attempt"))?,
+                reclaims: u32::try_from(reclaims).map_err(|_| SqliteError::corrupt("reclaims"))?,
+            },
+            published_at,
+        });
+    }
+    Ok(running)
+}
+
+/// Whether `exec_id` has a remote task that is `RUNNING`.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub(crate) fn has_running(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM harvest_tasks \
+             WHERE exec_id = ?1 AND state = 'RUNNING' AND remote_at IS NOT NULL)",
+        )?
+        .query_row(params![exec_id.to_string()], |row| row.get(0))?)
+}
+
+/// Put the remote task of `key` back to `PENDING` with one more reclaim.
+/// Returns `false` when the claim is no longer current.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub(crate) fn give_back(conn: &Connection, key: &RemoteKey) -> SqliteResult<bool> {
+    let changed = conn
+        .prepare_cached(
+            "UPDATE harvest_tasks SET state = 'PENDING', reclaims = reclaims + 1, \
+             remote_at = NULL \
+             WHERE task_id = ?1 AND state = 'RUNNING' AND remote_at IS NOT NULL \
+             AND attempt = ?2 AND reclaims = ?3",
+        )?
+        .execute(params![key.task_id, key.attempt, key.reclaims])?;
+    Ok(changed > 0)
+}
+
+/// Write the activity dead letter of the task `task_id`, with `error` at
+/// `failed_at` epoch microseconds. The row copies the triage tags, the type
+/// and the quota key of the run, as a run dead letter does.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub(crate) fn dead_letter(
+    conn: &Connection,
+    task_id: &str,
+    error: &str,
+    failed_at: i64,
+) -> SqliteResult<()> {
+    conn.prepare_cached(
+        "INSERT INTO harvest_dead_letters \
+           (id, original_task_id, queue_name, task_type, exec_id, activity_name, \
+            input_json, error, attempts, failed_at, owner, severity, workflow_name, \
+            quota_key) \
+         SELECT ?2, t.task_id, t.queue, 'activity', t.exec_id, t.name, t.input_json, ?3, \
+                t.attempt + 1, ?4, e.owner, e.severity, e.workflow_name, e.quota_key \
+           FROM harvest_tasks t JOIN harvest_executions e ON e.exec_id = t.exec_id \
+          WHERE t.task_id = ?1",
+    )?
+    .execute(params![
+        task_id,
+        uuid::Uuid::new_v4().to_string(),
+        error,
+        failed_at
+    ])?;
+    Ok(())
+}
+
+/// The business id, the type, the tenant and the context headers of a run.
+pub(crate) type RunFacts = (String, String, Option<String>, HashMap<String, String>);
+
+/// The run facts that a remote task carries: the business id, the type,
+/// the tenant and the context headers.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::ExecutionNotFound`] for an unknown run, or a
+/// persistence error.
+pub(crate) fn run_facts(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<RunFacts> {
+    let (workflow_id, workflow_type, tenant): (String, String, Option<String>) = conn
+        .prepare_cached(
+            "SELECT workflow_id, workflow_name, tenant FROM harvest_executions \
+             WHERE exec_id = ?1",
+        )?
+        .query_row(params![exec_id.to_string()], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .optional()?
+        .ok_or(SqliteError::ExecutionNotFound(exec_id))?;
+    let headers = crate::store::context_headers(conn, exec_id)?.unwrap_or_default();
+    Ok((workflow_id, workflow_type, tenant, headers))
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::Connection;
+
+    /// The query plan of `sql` with `params`, one step per line.
+    fn plan_of(conn: &Connection, sql: &str, params: impl rusqlite::Params) -> String {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let steps: Vec<String> = stmt
+            .query_map(params, |row| row.get(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        steps.join(" | ")
+    }
+
+    /// A fresh file with the full schema.
+    fn open() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::schema::SCHEMA).unwrap();
+        crate::schema::migrate(&conn).unwrap();
+        conn
+    }
+
+    /// The publish seeks the pending tasks of each running run, and the
+    /// in-flight read seeks the partial index. Neither scans the task table.
+    #[test]
+    fn the_market_reads_seek_their_indexes() {
+        let conn = open();
+        let plan = plan_of(
+            &conn,
+            super::CANDIDATES_SQL,
+            rusqlite::params![0, r#"["default"]"#, 8],
+        );
+        assert!(
+            plan.contains("USING INDEX idx_harvest_tasks_exec_state_seq (exec_id=? AND state=?)"),
+            "expected a seek on the run and the state: {plan}"
+        );
+        assert!(
+            !plan.contains("SCAN harvest_tasks"),
+            "expected no scan: {plan}"
+        );
+        let plan = plan_of(
+            &conn,
+            "SELECT task_id, attempt, reclaims, remote_at FROM harvest_tasks \
+             WHERE state = 'RUNNING' AND remote_at IS NOT NULL ORDER BY seq",
+            [],
+        );
+        assert!(
+            plan.contains("idx_harvest_tasks_remote_running"),
+            "expected the partial index: {plan}"
+        );
+    }
+
+    /// The served filter and the publish name the reserved session steps
+    /// by literal. They must match the core constants.
+    #[test]
+    fn the_reserved_names_match_the_core() {
+        for name in [
+            autumn_harvest::context::SESSION_ACQUIRE_ACTIVITY_NAME,
+            autumn_harvest::context::SESSION_RELEASE_ACTIVITY_NAME,
+            autumn_harvest::context::SESSION_DROP_RELEASE_ACTIVITY_NAME,
+        ] {
+            assert!(
+                super::CANDIDATES_SQL.contains(&format!("'{name}'")),
+                "{name}"
+            );
+            assert!(
+                crate::queue::served_task_sql!().contains(&format!("'{name}'")),
+                "{name}"
+            );
+        }
+    }
+}

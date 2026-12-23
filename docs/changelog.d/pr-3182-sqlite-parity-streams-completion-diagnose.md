@@ -959,17 +959,65 @@ never names the work of another worker, and Postgres needs no change.
 At the first boot in slot mode, a standby process could see the lock of
 the owner before the owner committed the move of the code schedules. It
 then loaded an empty or partial handoff set, and its slots ran a paused
-schedule with the code values. The owner now moves each schedule and
-writes a mark of a complete handoff in one transaction, also when no
-schedule moves. The standby reads the control file with a capped backoff
-until it sees the mark, and only then opens its slot files. A read error
-keeps it waiting. A control file whose owner predates the mark is complete
-when it holds no code schedule of the slot files. A slot also refuses to
-open while no complete handoff set has loaded. A boot outside slot mode
-deletes the mark. Tests: `a_standby_waits_for_the_handoff_of_the_code_schedules`,
-`the_mark_commits_with_the_moves`, `a_failed_move_writes_no_mark` and
+schedule with the code values. The owner now moves the schedules of one
+boot in one transaction. The standby reads the control file with a capped
+backoff until it holds no code schedule of the slot files, and only then
+opens its slot files. A read error keeps it waiting. A slot also refuses to
+open while no complete handoff set has loaded. Tests:
+`a_standby_waits_for_the_handoff_of_the_code_schedules`,
+`the_moves_of_a_boot_commit_together`, `a_failed_move_moves_nothing` and
 `a_slot_holds_a_schedule_until_the_handoff_set_loads`. The slot fleet and
 its standby exist only in SQLite, so this has no Postgres twin.
+
+**The app shutdown ends the wait of a SQLite standby for the handoff.**
+The wait runs in the startup hook, and only the stop of the standby loop
+ended it. The app runs that stop in a shutdown hook, after each startup
+hook ends. So a SIGTERM during the wait never ended it, and the process
+waited for the kill of its orchestrator. The wait now also ends on the
+shutdown signal of the app, and the boot fails. Test:
+`a_shutdown_ends_the_wait_for_the_schedule_handoff`. The standby exists
+only in SQLite, so this has no Postgres twin.
+
+**A handoff of an earlier boot no longer completes a later move.** The
+control file kept a mark of a complete handoff across boots. A standby
+that read the mark of an earlier boot loaded a handoff set without a row
+that the new owner still had to move. Its slot then ran that schedule with
+the code values, also when an operator had paused it. The mark is gone.
+The handoff is complete only when the control file holds no code schedule
+of the slot files, and each move commits atomically. An owner of another
+build can keep a row that the standby moves, and the standby then waits
+for a restart or a takeover. Test:
+`an_earlier_handoff_does_not_complete_a_later_move`. The slot fleet exists
+only in SQLite, so this has no Postgres twin.
+
+**An owner with the scheduler off moves the code schedules too.** It moved
+none, so a standby with the scheduler on waited with no deadline for a row
+that no one moved. The owner now moves the code schedules of the slot files
+whatever its scheduler switch. It still registers no schedule. Test:
+`an_owner_with_the_scheduler_off_still_moves_the_code_schedules`. The slot
+fleet exists only in SQLite, so this has no Postgres twin.
+
+**The pinned list of a SQLite worker no longer uses the host clock of the
+worker.** The list was empty when the heartbeat time plus the stale window
+was past on the clock of the reader. A worker host whose clock ran behind
+then had an empty list, although its detail named its tasks. The pinned
+list now ends at the stale time of the detail: the later of the heartbeat
+end and the last change of the beat on the clock of the reader. Tests:
+`a_slow_host_clock_keeps_the_pinned_runs` and
+`a_moving_beat_keeps_the_live_end_ahead`. Postgres compares `sticky_until`
+with the database clock on each side, so it needs no change.
+
+**A SQLite slot fleet routes activity tasks by queue.** Each driving
+process serves the queues of its `WorkerConfig::queues`, as a Postgres
+worker polls only its own queues. The driver of a file claims inline the
+tasks of those queues and each session task. Each other activity task goes
+through the new task market `harvest_fleet_tasks` on the control database
+to a process that serves its queue. The driver applies each result, fenced
+by attempt and reclaim count. A claim of a dead claimant returns with a
+crash strike, and the last strike waits for a second sweep. The
+`[harvest.worker] queues` key stays refused. Tests: the `remote_tasks`
+module of the SQLite integration suite, the `market` tests of the plugin,
+and the task market tests of `sqlite_plugin_processes`.
 
 **The canary tests read the SQLite schedule contract.** SQLite now stores
 the Postgres probe schedule, which asks for every writable shard. One file

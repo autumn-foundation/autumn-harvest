@@ -689,8 +689,8 @@ impl SqliteReader {
         crate::schedule_handoff::list(&self.conn)
     }
 
-    /// The mark of a complete handoff, the schedule names and the handoff
-    /// rows of this file, from one snapshot.
+    /// The schedule names and the handoff rows of this file, from one
+    /// snapshot.
     ///
     /// A standby process reads it while a sibling drives the file. Its slot
     /// files take the moved state only once the handoff is complete.

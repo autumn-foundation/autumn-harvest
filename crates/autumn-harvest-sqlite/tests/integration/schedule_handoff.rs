@@ -157,39 +157,35 @@ fn a_failed_handoff_or_take_writes_nothing() {
     assert!(slot.list_schedules().unwrap()[0].paused);
 }
 
-/// The moves of a boot and the mark commit together. A reader sees the
-/// mark only with each move, and an empty move set still marks the file.
+/// The moves of a boot commit together. A reader sees no row to move once
+/// they commit, and an empty move set changes nothing.
 #[test]
-fn the_mark_commits_with_the_moves() {
+fn the_moves_of_a_boot_commit_together() {
     let dir = tempfile::tempdir().unwrap();
     let control = dir.path().join("control.db");
     let mut rt = open(&control);
     paused_with_override(&mut rt);
 
     let before = rt_state(&control);
-    assert!(!before.marked);
     assert_eq!(before.schedules, vec!["moved_flow".to_owned()]);
     assert!(before.handoffs.is_empty());
 
     rt.hand_off_schedules(&[("moved_flow".to_owned(), vec![ShardId::new(0)])])
         .expect("hand off");
     let after = rt_state(&control);
-    assert!(after.marked);
     assert!(after.schedules.is_empty(), "{:?}", after.schedules);
     assert_eq!(after.handoffs.len(), 1);
     assert!(after.handoffs[0].paused);
 
-    // A boot outside slot mode clears the mark. A later boot that moves
-    // nothing marks the file again.
-    rt.clear_schedule_handoff_mark().expect("clear");
-    assert!(!rt_state(&control).marked);
     rt.hand_off_schedules(&[]).expect("an empty handoff");
-    assert!(rt_state(&control).marked);
+    let again = rt_state(&control);
+    assert!(again.schedules.is_empty(), "{:?}", again.schedules);
+    assert_eq!(again.handoffs.len(), 1);
 }
 
-/// A move that fails writes no mark and moves no other schedule.
+/// A move that fails moves no other schedule.
 #[test]
-fn a_failed_move_writes_no_mark() {
+fn a_failed_move_moves_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let control = dir.path().join("control.db");
     let mut rt = open(&control);
@@ -203,7 +199,6 @@ fn a_failed_move_writes_no_mark() {
         "{refused:?}"
     );
     let state = rt_state(&control);
-    assert!(!state.marked);
     assert_eq!(state.schedules, vec!["moved_flow".to_owned()]);
     assert!(state.handoffs.is_empty());
 }

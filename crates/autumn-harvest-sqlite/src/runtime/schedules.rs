@@ -225,12 +225,11 @@ impl SqliteRuntime {
         crate::schedule_handoff::hand_off(&self.conn, workflow_name, targets, now)
     }
 
-    /// Move each schedule of `moves` off this file, then mark the handoff
-    /// complete, in one transaction.
+    /// Move each schedule of `moves` off this file, in one transaction.
     ///
     /// Each move names a workflow and its target slots, as
-    /// [`hand_off_schedule`](Self::hand_off_schedule) takes them. The mark
-    /// commits also when `moves` is empty. A standby process reads it with
+    /// [`hand_off_schedule`](Self::hand_off_schedule) takes them. A standby
+    /// process reads the result with
     /// [`SqliteReader::schedule_handoff_state`](crate::SqliteReader::schedule_handoff_state).
     ///
     /// # Errors
@@ -244,18 +243,6 @@ impl SqliteRuntime {
     ) -> SqliteResult<()> {
         let now = (self.now_fn)().as_millisecond();
         crate::schedule_handoff::hand_off_all(&self.conn, moves, now)
-    }
-
-    /// Delete the mark of a complete handoff of this file.
-    ///
-    /// A boot outside slot mode calls it, because it registers the code
-    /// schedules on this file again.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SqliteError::Sqlite`] when the write fails.
-    pub fn clear_schedule_handoff_mark(&mut self) -> SqliteResult<()> {
-        crate::schedule_handoff::clear_mark(&self.conn)
     }
 
     /// Every schedule that moved off this file, by workflow name.
