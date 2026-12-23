@@ -157,6 +157,12 @@ impl SqliteRuntime {
         if let Some(state) = self.open_cycle_gate(exec, now, &row)? {
             return Ok(state);
         }
+        // A run of a queue that this process does not serve goes to the
+        // decision market, as a Postgres worker leaves the workflow task of
+        // another queue to the workers that poll it.
+        if self.decides_elsewhere(row.config.queue()) {
+            return self.publish_remote_cycle(exec, now, row);
+        }
 
         // The history comes from the warm cache when it holds the run. The
         // cycle gives it back, so the next cycle reads only the new events.
@@ -178,7 +184,7 @@ impl SqliteRuntime {
     ///
     /// A plain function keeps these locals out of the frame that polls the
     /// workflow body in a debug build.
-    fn open_cycle_gate(
+    pub(super) fn open_cycle_gate(
         &mut self,
         exec: ExecutionId,
         now: i64,
@@ -226,7 +232,7 @@ impl SqliteRuntime {
     ///
     /// A plain function keeps these locals out of the frame that polls the
     /// workflow body in a debug build.
-    fn close_open_cycle(
+    pub(super) fn close_open_cycle(
         &mut self,
         exec: ExecutionId,
         now: i64,
@@ -423,68 +429,19 @@ impl SqliteRuntime {
         } else {
             // A reload above can change the history, so count it again.
             let seen = loaded.events.len();
-            let declarative = self.declarative_updates(&workflow_name);
-            let declarative: Vec<&UpdateHandlerInfo> = declarative.iter().collect();
-            let input_cap = self.input_cap(&workflow_name);
-            let queries = self
-                .query_handlers
-                .get(&workflow_name)
-                .cloned()
-                .unwrap_or_default();
-            let queries: Vec<&QueryHandlerInfo> = queries.iter().collect();
             let lent = std::mem::take(&mut loaded.events);
-            // The closure reads the fields of `self` before the drive starts.
-            // So the future holds no `&self`, and it stays `Send`.
-            let cycle = boxed(|| {
-                run_workflow_lending_history_keep(
-                    exec,
-                    lent,
-                    handler,
-                    input,
-                    self.shared_state.clone(),
-                    // Issue #2023: the soft threshold for `should_continue_as_new`.
-                    self.history_policy,
-                    Some(&span_meta), // the sole seam carrying business workflow_id → ctx.info()
-                    &queries,         // declarative query handlers (issue #2468)
-                    &declarative,     // declarative update handlers (issue #2025)
-                    &workflow_name,   // the load-bearing name → ctx.info().workflow_type
-                    DEFAULT_MAX_ACTIVITY_INPUT_BYTES,
-                    // A declared input cap of an activity raises the global cap.
-                    &self.activity_input_caps,
-                    DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES,
-                    // The declared cap of the type raises the global cap.
-                    input_cap,
-                    DEFAULT_CURRENT_DETAILS_CAP_BYTES,
-                    // Issue #2468: the durable log sink. `None` keeps `ctx.logger()`
-                    // tracing only.
-                    self.log_policy,
-                    context_headers.clone(),
-                    // With a store, the writer check of a fan-out passes. No
-                    // payload exceeds the threshold, so nothing offloads inline.
-                    self.payload_offloader
-                        .as_ref()
-                        .map(|_| WRITER_ONLY_OFFLOAD_THRESHOLD),
-                    // Issue #3009: workflow metrics go to the recorder of the runtime.
-                    std::sync::Arc::clone(&self.metrics),
-                    // Issue #620: builder-level default activity retry/timeout floor. This
-                    // lightweight SQLite driver has no `HarvestBuilder` behind it, so there
-                    // is no fleet-wide default to thread. `None`/`None` keep the "no floor"
-                    // behavior; call-site and activity-level defaults still apply.
-                    None,
-                    None,
-                    keep,
-                    // The context gets no router. A non-default child
-                    // placement then keeps the `Config` refusal, and never
-                    // reads the Postgres process router. A `ParentShard`
-                    // child takes the slot of the file from `span_meta`.
-                    None,
-                    // A typed call resolves the operator override here, as on
-                    // a Postgres worker.
-                    Some(std::sync::Arc::clone(self.run_defaults())),
-                    counted,
-                )
-            })
-            .await;
+            let drive = ColdDrive {
+                exec,
+                lent,
+                handler,
+                input,
+                span_meta,
+                workflow_name: workflow_name.clone(),
+                context_headers: context_headers.clone(),
+                keep,
+                counted,
+            };
+            let cycle = boxed(|| self.cold_cycle(drive)).await;
             (cycle, seen)
         };
         if let Some(label) = outcome_label {
@@ -507,6 +464,97 @@ impl SqliteRuntime {
         boxed(|| self.settle_cycle(exec, now, failure_now, loaded, decided, cycle)).await
     }
 
+    /// The cold drive of one workflow body with the core executor.
+    ///
+    /// A driver runs it for a run of its own queues. A serving process runs
+    /// it for a decision of the market, so both sides decide alike.
+    ///
+    /// The function reads the fields of `self` before the drive starts. So
+    /// the future holds no `&self`, and it stays `Send`.
+    pub(super) fn cold_cycle(
+        &self,
+        drive: ColdDrive,
+    ) -> impl std::future::Future<Output = LentCycle> + Send + '_ {
+        let declarative = self.declarative_updates(&drive.workflow_name);
+        let input_cap = self.input_cap(&drive.workflow_name);
+        let queries = self
+            .query_handlers
+            .get(&drive.workflow_name)
+            .cloned()
+            .unwrap_or_default();
+        let state = self.shared_state.clone();
+        // Issue #2023: the soft threshold for `should_continue_as_new`.
+        let history_policy = self.history_policy;
+        // A declared input cap of an activity raises the global cap.
+        let activity_input_caps = &self.activity_input_caps;
+        // Issue #2468: the durable log sink. `None` keeps `ctx.logger()`
+        // tracing only.
+        let log_policy = self.log_policy;
+        // With a store, the writer check of a fan-out passes. No payload
+        // exceeds the threshold, so nothing offloads inline.
+        let offload = self
+            .payload_offloader
+            .as_ref()
+            .map(|_| WRITER_ONLY_OFFLOAD_THRESHOLD);
+        // Issue #3009: workflow metrics go to the recorder of the runtime.
+        let metrics = std::sync::Arc::clone(&self.metrics);
+        // A typed call resolves the operator override here, as on a
+        // Postgres worker.
+        let run_defaults = std::sync::Arc::clone(self.run_defaults());
+        async move {
+            let ColdDrive {
+                exec,
+                lent,
+                handler,
+                input,
+                span_meta,
+                workflow_name,
+                context_headers,
+                keep,
+                counted,
+            } = drive;
+            let declarative: Vec<&UpdateHandlerInfo> = declarative.iter().collect();
+            let queries: Vec<&QueryHandlerInfo> = queries.iter().collect();
+            run_workflow_lending_history_keep(
+                exec,
+                lent,
+                handler,
+                input,
+                state,
+                history_policy,
+                Some(&span_meta), // the sole seam carrying business workflow_id → ctx.info()
+                &queries,         // declarative query handlers (issue #2468)
+                &declarative,     // declarative update handlers (issue #2025)
+                &workflow_name,   // the load-bearing name → ctx.info().workflow_type
+                DEFAULT_MAX_ACTIVITY_INPUT_BYTES,
+                activity_input_caps,
+                DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES,
+                // The declared cap of the type raises the global cap.
+                input_cap,
+                DEFAULT_CURRENT_DETAILS_CAP_BYTES,
+                log_policy,
+                context_headers,
+                offload,
+                metrics,
+                // Issue #620: builder-level default activity retry/timeout floor. This
+                // lightweight SQLite driver has no `HarvestBuilder` behind it, so there
+                // is no fleet-wide default to thread. `None`/`None` keep the "no floor"
+                // behavior; call-site and activity-level defaults still apply.
+                None,
+                None,
+                keep,
+                // The context gets no router. A non-default child
+                // placement then keeps the `Config` refusal, and never
+                // reads the Postgres process router. A `ParentShard`
+                // child takes the slot of the file from `span_meta`.
+                None,
+                Some(run_defaults),
+                counted,
+            )
+            .await
+        }
+    }
+
     /// Persist the outcome of the drive of a loaded cycle.
     ///
     /// [`drive_loaded_cycle`](Self::drive_loaded_cycle) calls this once the
@@ -514,7 +562,7 @@ impl SqliteRuntime {
     /// all of its locals. So the settle is in another frame than the frame
     /// that polls the workflow body.
     #[allow(clippy::too_many_lines)] // the run owner of a suspension
-    async fn settle_cycle(
+    pub(super) async fn settle_cycle(
         &mut self,
         exec: ExecutionId,
         now: i64,
@@ -1116,26 +1164,48 @@ impl SqliteRuntime {
     }
 }
 
-/// The parts of a loaded cycle that its settle reads after the drive.
-struct Decided {
-    /// The timeout and retry settings of the run.
-    config: store::RunConfig,
+/// The inputs of one cold drive of a workflow body.
+pub(super) struct ColdDrive {
+    /// The run of the cycle.
+    pub(super) exec: ExecutionId,
+    /// The history that the executor reads and gives back.
+    pub(super) lent: Vec<WorkflowEvent>,
+    /// The body of the workflow type.
+    pub(super) handler: autumn_harvest::WorkflowHandlerFn,
+    /// The input of the run.
+    pub(super) input: Value,
+    /// The span meta, the sole seam of the business `workflow_id`.
+    pub(super) span_meta: autumn_harvest::executor::WorkflowExecuteSpanMeta,
     /// The workflow type.
-    workflow_name: String,
-    /// The business `workflow_id` of the run.
-    workflow_id: String,
+    pub(super) workflow_name: String,
     /// The ambient context headers of the run.
-    context_headers: std::collections::HashMap<String, String>,
+    pub(super) context_headers: std::collections::HashMap<String, String>,
+    /// Whether the drive keeps the parked workflow.
+    pub(super) keep: bool,
+    /// The byte count that a declined resident kept of the history.
+    pub(super) counted: Option<autumn_harvest::resident::CountedPrefix>,
+}
+
+/// The parts of a loaded cycle that its settle reads after the drive.
+pub(super) struct Decided {
+    /// The timeout and retry settings of the run.
+    pub(super) config: store::RunConfig,
+    /// The workflow type.
+    pub(super) workflow_name: String,
+    /// The business `workflow_id` of the run.
+    pub(super) workflow_id: String,
+    /// The ambient context headers of the run.
+    pub(super) context_headers: std::collections::HashMap<String, String>,
     /// The reason of a pending cancel request.
-    cancel_reason: Option<String>,
+    pub(super) cancel_reason: Option<String>,
     /// The history length at which the cleanup budget of a cancel ends.
-    budget_end: Option<usize>,
+    pub(super) budget_end: Option<usize>,
     /// The stored history before the cycle.
-    base: store::StoredMark,
+    pub(super) base: store::StoredMark,
     /// The planned signal events of the cycle.
-    ingest: worker::SignalIngest,
+    pub(super) ingest: worker::SignalIngest,
     /// The length of the history that the drive saw.
-    seen: usize,
+    pub(super) seen: usize,
 }
 
 /// The parts of a settled cycle that the outcome arms read.

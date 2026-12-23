@@ -152,7 +152,7 @@ impl WireCycle {
     /// A cycle that failed before the executor ran, such as a workflow
     /// type that the serving process does not register.
     #[must_use]
-    pub fn task_failed(error: String) -> Self {
+    pub const fn task_failed(error: String) -> Self {
         Self {
             outcome: WireOutcome::TaskFailed { error },
             pending: Vec::new(),

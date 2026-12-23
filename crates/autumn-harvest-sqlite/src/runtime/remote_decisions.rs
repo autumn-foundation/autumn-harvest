@@ -2,31 +2,97 @@
 //!
 //! See [`remote_decision`](crate::remote_decision) for the flow.
 
+use std::collections::HashMap;
+
+use autumn_harvest::executor::LentCycle;
+use autumn_harvest::frame::boxed;
+use autumn_harvest::resident::Residency;
+use autumn_harvest::{ExecutionId, WorkflowEvent};
+
 use crate::error::SqliteResult;
+use crate::history_cache::LoadedHistory;
 use crate::remote_decision::{RemoteDecision, RemoteVerdict, WireCycle};
 use crate::remote_task::{RemoteKey, RemoteRunning};
+use crate::{store, worker};
 
 use super::SqliteRuntime;
+use super::cancel_seal::CANCEL_CLEANUP_EVENT_BUDGET;
+use super::loaded_cycle::{ColdDrive, Decided};
+use super::outcome::RunState;
+use super::support::drive_span_meta;
+
+/// What a decision read: the tail seq, the planned events and the cancel
+/// request. A verdict applies only while the run still shows all three.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DecisionKey {
+    /// The largest `seq` of the stored history.
+    tail_seq: i64,
+    /// The planned events, encoded.
+    ingest: String,
+    /// The reason of a pending cancel request.
+    cancel: Option<String>,
+}
+
+impl DecisionKey {
+    /// The key of a run with the stored history `base`, the plan `ingest`
+    /// and the cancel request `cancel`.
+    fn of(
+        base: store::StoredMark,
+        ingest: &worker::SignalIngest,
+        cancel: Option<&str>,
+    ) -> SqliteResult<Self> {
+        let events: Vec<&WorkflowEvent> = ingest.events().collect();
+        Ok(Self {
+            tail_seq: base.next_seq.saturating_sub(1),
+            ingest: serde_json::to_string(&events)?,
+            cancel: cancel.map(ToOwned::to_owned),
+        })
+    }
+}
+
+/// The decision cycles of the runs of unserved queues.
+#[derive(Default)]
+pub(super) struct Decisions {
+    /// Whether a run of an unserved queue goes to the market.
+    market: bool,
+    /// The published decisions that wait for a verdict, by run.
+    outstanding: HashMap<ExecutionId, Outstanding>,
+    /// The decisions that the next market pass publishes.
+    outbox: Vec<RemoteDecision>,
+}
 
 /// One published decision that waits for its verdict.
 pub(super) struct Outstanding {
     /// The published decision.
-    pub(super) decision: RemoteDecision,
+    decision: RemoteDecision,
+    /// What the decision read.
+    key: DecisionKey,
 }
 
 impl SqliteRuntime {
     /// Send the decision cycles of the unserved queues to the market.
     ///
     /// Off by default. With it on and a served queue list, a drive of a run
-    /// on another queue publishes a [`RemoteDecision`] and waits. The plugin
-    /// turns it on when the fleet has a task market.
-    pub fn set_decision_market(&mut self, on: bool) {
-        self.decision_market = on;
+    /// on another queue publishes a [`RemoteDecision`] and waits. With it
+    /// off, such a run waits for a process that serves its queue, as a
+    /// Postgres run of a queue that no worker polls. The plugin turns it on
+    /// when the fleet has a task market.
+    pub const fn set_decision_market(&mut self, on: bool) {
+        self.remote_decisions.market = on;
+    }
+
+    /// Whether a run of `queue` is decided by another process: this runtime
+    /// has a served queue list, and the list does not hold `queue`.
+    pub(super) fn decides_elsewhere(&self, queue: &str) -> bool {
+        self.served_queues.as_deref().is_some_and(|served| {
+            serde_json::from_str::<Vec<String>>(served)
+                .is_ok_and(|served| !served.iter().any(|name| name == queue))
+        })
     }
 
     /// Take the decisions that wait for their publish.
     pub fn take_remote_decisions(&mut self) -> Vec<RemoteDecision> {
-        std::mem::take(&mut self.decision_outbox)
+        std::mem::take(&mut self.remote_decisions.outbox)
     }
 
     /// The fence and the publish time of each decision that waits for its
@@ -34,6 +100,7 @@ impl SqliteRuntime {
     #[must_use]
     pub fn remote_decisions_running(&self) -> Vec<RemoteRunning> {
         self.remote_decisions
+            .outstanding
             .values()
             .map(|outstanding| RemoteRunning {
                 key: outstanding.decision.key(),
@@ -42,34 +109,262 @@ impl SqliteRuntime {
             .collect()
     }
 
-    /// Run the cycle of `decision` with the core executor.
+    /// The cycle of a run that another process decides.
+    ///
+    /// The drive publishes one decision for each tail of the run, then
+    /// waits. A run whose tail did not move since the last publish waits
+    /// with no new decision.
+    pub(super) fn publish_remote_cycle(
+        &mut self,
+        exec: ExecutionId,
+        now: i64,
+        row: store::CycleRow,
+    ) -> SqliteResult<RunState> {
+        let mut loaded = self.history_cache.load(&self.conn, exec)?;
+        self.record_first_cycle(exec, &row.workflow_name, row.start_pending)?;
+        // A workflow that a local cycle parked never resumes here.
+        loaded.residence = None;
+        let result = self.publish_loaded(exec, now, row, &loaded);
+        self.close_open_cycle(exec, now, result, loaded)
+    }
+
+    /// The body of [`publish_remote_cycle`](Self::publish_remote_cycle).
+    fn publish_loaded(
+        &mut self,
+        exec: ExecutionId,
+        now: i64,
+        row: store::CycleRow,
+        loaded: &LoadedHistory,
+    ) -> SqliteResult<RunState> {
+        // Issue #2021: the cleanup of a cancel has a bounded budget, as in a
+        // local cycle.
+        if let Some((reason, from)) = &row.cancel
+            && loaded.events.len().saturating_sub(*from) >= CANCEL_CLEANUP_EVENT_BUDGET
+        {
+            return self.seal_cancelled(exec, reason, None, now);
+        }
+        let base = loaded.mark();
+        let ingest = self.plan_ingest(exec, now, loaded.events.len(), base.bytes)?;
+        let cancel_reason = row.cancel.as_ref().map(|(reason, _)| reason.clone());
+        let key = DecisionKey::of(base, &ingest, cancel_reason.as_deref())?;
+        if self
+            .remote_decisions
+            .outstanding
+            .get(&exec)
+            .is_some_and(|outstanding| outstanding.key == key)
+        {
+            return Ok(RunState::WaitingDelivery);
+        }
+        // With no market, no publish reaches a serving process.
+        if !self.remote_decisions.market {
+            return Ok(RunState::WaitingDelivery);
+        }
+        let (execution_timeout, deadline_at) = row.config.context_deadline();
+        let published_at = (self.now_fn)().as_millisecond();
+        let decision = RemoteDecision {
+            decision_id: RemoteDecision::id_of(exec, key.tail_seq),
+            exec_id: exec,
+            workflow_name: row.workflow_name,
+            workflow_id: row.workflow_id,
+            queue: row.config.queue().to_owned(),
+            input: serde_json::from_str(&row.input_json)?,
+            history: loaded.events.clone(),
+            ingest: ingest.events().cloned().collect(),
+            tail_seq: key.tail_seq,
+            cancel_reason,
+            parent: row.parent,
+            now,
+            execution_timeout_ms: execution_timeout
+                .map(|timeout| i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX)),
+            deadline_at: deadline_at.map(jiff::Timestamp::as_millisecond),
+            context_headers: row.context_headers.unwrap_or_default(),
+            context_shard: self.id_mint().context_shard(),
+            published_at,
+        };
+        self.remote_decisions.outbox.push(decision.clone());
+        self.remote_decisions
+            .outstanding
+            .insert(exec, Outstanding { decision, key });
+        Ok(RunState::WaitingDelivery)
+    }
+
+    /// Run the cycle of `decision` with the core executor, as a serving
+    /// process of its queue.
+    ///
+    /// The runtime reads no file for it. It needs only the registered
+    /// workflow type. A type that this process does not register gives a
+    /// failed task, as a cycle with no body does.
     pub async fn decide_remote(&mut self, decision: &RemoteDecision) -> RemoteVerdict {
+        let cycle = match self.workflows.get(&decision.workflow_name).copied() {
+            Some(handler) => {
+                let mut span_meta = drive_span_meta(
+                    &decision.workflow_name,
+                    &decision.workflow_id,
+                    decision.cancel_reason.clone(),
+                    decision.parent,
+                    decision.now,
+                    decision.context_shard,
+                );
+                span_meta.execution_timeout = decision
+                    .execution_timeout_ms
+                    .map(jiff::SignedDuration::from_millis);
+                span_meta.deadline_at = decision
+                    .deadline_at
+                    .map(autumn_harvest::time::from_millisecond_clamped);
+                decision.queue.clone_into(&mut span_meta.queue_name);
+                let mut lent = decision.history.clone();
+                lent.extend(decision.ingest.iter().cloned());
+                let drive = ColdDrive {
+                    exec: decision.exec_id,
+                    lent,
+                    handler,
+                    input: decision.input.clone(),
+                    span_meta,
+                    workflow_name: decision.workflow_name.clone(),
+                    context_headers: decision.context_headers.clone(),
+                    keep: false,
+                    counted: None,
+                };
+                let cycle = boxed(|| self.cold_cycle(drive)).await;
+                WireCycle::of(cycle.outcome, cycle.pending).unwrap_or_else(WireCycle::task_failed)
+            }
+            None => WireCycle::task_failed(format!(
+                "workflow type {} is not registered on this worker",
+                decision.workflow_name
+            )),
+        };
         RemoteVerdict {
             decision_id: decision.decision_id.clone(),
             exec_id: decision.exec_id,
             tail_seq: decision.tail_seq,
             worker_id: self.worker_id.clone(),
-            cycle: WireCycle::task_failed("not built".to_owned()),
+            cycle,
         }
     }
 
-    /// Settle the posted `verdict`.
+    /// Settle the posted `verdict` as a local cycle would.
+    ///
+    /// The settle runs only when the decision of the verdict still waits,
+    /// and the run still shows the tail seq, the planned events and the
+    /// cancel request that the decision read. Otherwise the verdict changes
+    /// nothing, and the next drive publishes a fresh decision. Returns
+    /// whether the verdict settled.
     ///
     /// # Errors
     ///
-    /// Returns a persistence error, or `Fenced` from the write fence.
+    /// Returns a persistence error, or [`SqliteError::Fenced`] when the
+    /// write fence refuses a commit of the settle.
     pub async fn apply_remote_decision(&mut self, verdict: RemoteVerdict) -> SqliteResult<bool> {
-        let _ = verdict;
-        Ok(false)
+        let exec = verdict.exec_id;
+        let current = self
+            .remote_decisions
+            .outstanding
+            .get(&exec)
+            .is_some_and(|outstanding| outstanding.decision.decision_id == verdict.decision_id);
+        if !current {
+            return Ok(false);
+        }
+        let Some(outstanding) = self.remote_decisions.outstanding.remove(&exec) else {
+            return Ok(false);
+        };
+        let now_fn = self.now_fn.clone();
+        let failure_now = move || now_fn().as_millisecond();
+        let now = outstanding.decision.now;
+        let result = boxed(|| self.settle_remote(outstanding, verdict.cycle, &failure_now)).await;
+        let applied = matches!(result, Ok(Some(_)));
+        let result = result.map(|state| state.unwrap_or(RunState::WaitingDelivery));
+        self.seal_after_error(exec, result, now, &failure_now)?;
+        self.forget_sealed_strikes()?;
+        Ok(applied)
     }
 
-    /// Publish the decision of `key` again, after its claimant died.
+    /// The settle of [`apply_remote_decision`](Self::apply_remote_decision).
+    /// `None` when the verdict read a stale tail.
+    async fn settle_remote(
+        &mut self,
+        outstanding: Outstanding,
+        cycle: WireCycle,
+        failure_now: &(dyn Fn() -> i64 + Send + Sync),
+    ) -> SqliteResult<Option<RunState>> {
+        let Outstanding { decision, key } = outstanding;
+        let exec = decision.exec_id;
+        let row = store::cycle_row(&self.conn, exec)?;
+        if row.state != "RUNNING" || !self.decides_elsewhere(row.config.queue()) {
+            return Ok(None);
+        }
+        if self.open_cycle_gate(exec, failure_now(), &row)?.is_some() {
+            return Ok(None);
+        }
+        let mut loaded = self.history_cache.load(&self.conn, exec)?;
+        loaded.residence = None;
+        let base = loaded.mark();
+        // The same clock gives the same plan, so a match means that no
+        // signal, timer or cancel arrived since the decision.
+        let ingest = self.plan_ingest(exec, decision.now, loaded.events.len(), base.bytes)?;
+        let cancel_reason = row.cancel.as_ref().map(|(reason, _)| reason.clone());
+        if DecisionKey::of(base, &ingest, cancel_reason.as_deref())? != key {
+            self.history_cache.keep(exec, loaded);
+            return Ok(None);
+        }
+        let store::CycleRow {
+            config,
+            cancel,
+            workflow_name,
+            workflow_id,
+            context_headers,
+            ..
+        } = row;
+        let budget_end = cancel
+            .as_ref()
+            .map(|(_, from)| from.saturating_add(CANCEL_CLEANUP_EVENT_BUDGET));
+        loaded.events.extend(ingest.events().cloned());
+        let seen = loaded.events.len();
+        let (outcome, pending) = cycle.into_core();
+        let lent = LentCycle {
+            outcome,
+            pending,
+            span: tracing::Span::none(),
+            router: None,
+            history: Some(std::mem::take(&mut loaded.events)),
+            residency: Residency::Unknown,
+        };
+        let decided = Decided {
+            config,
+            workflow_name,
+            workflow_id,
+            context_headers: context_headers.unwrap_or_default(),
+            cancel_reason,
+            budget_end,
+            base,
+            ingest,
+            seen,
+        };
+        let now = decision.now;
+        let result =
+            boxed(|| self.settle_cycle(exec, now, failure_now, &mut loaded, decided, lent)).await;
+        self.close_open_cycle(exec, now, result, loaded).map(Some)
+    }
+
+    /// Publish the decision of `key` again, after the sweep returned the
+    /// claim of a dead claimant. Returns `false` when it no longer waits.
     pub fn return_remote_decision(&mut self, key: &RemoteKey) -> bool {
-        let _ = key;
-        false
+        let Some(outstanding) = self
+            .remote_decisions
+            .outstanding
+            .values()
+            .find(|outstanding| outstanding.decision.decision_id == key.task_id)
+        else {
+            return false;
+        };
+        self.remote_decisions
+            .outbox
+            .push(outstanding.decision.clone());
+        true
     }
 
-    /// Fail the run of the decision of `key` as a poison pill.
+    /// Fail the run of the decision of `key` as a poison pill, with its
+    /// dead letter, as the Postgres reclaimer fails the run of a
+    /// quarantined workflow task. Returns `false` when it no longer waits.
     ///
     /// # Errors
     ///
@@ -79,7 +374,22 @@ impl SqliteRuntime {
         key: &RemoteKey,
         error: &str,
     ) -> SqliteResult<bool> {
-        let _ = (key, error);
-        Ok(false)
+        let Some(exec) = self
+            .remote_decisions
+            .outstanding
+            .iter()
+            .find(|(_, outstanding)| outstanding.decision.decision_id == key.task_id)
+            .map(|(exec, _)| *exec)
+        else {
+            return Ok(false);
+        };
+        self.remote_decisions.outstanding.remove(&exec);
+        if store::execution_state(&self.conn, exec)? != "RUNNING" {
+            return Ok(false);
+        }
+        let now = (self.now_fn)().as_millisecond();
+        self.fail_as_poison_pill(exec, error, now)?;
+        self.history_cache.forget(exec);
+        Ok(true)
     }
 }

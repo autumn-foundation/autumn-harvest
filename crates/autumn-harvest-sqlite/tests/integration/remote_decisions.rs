@@ -9,7 +9,10 @@
 //! The write fence guards each commit of that settle.
 //!
 //! Each history replays with `ReplaySucceeded` on the core.
-
+#![allow(
+    clippy::used_underscore_binding,
+    reason = "the workflow macro reads the unused input of a body"
+)]
 // The `#[workflow]` and `#[activity]` macros need an `async fn`.
 #![allow(clippy::unused_async)]
 
@@ -222,10 +225,10 @@ async fn a_remote_decision_on_a_stale_tail_is_discarded_and_runs_again() {
     let verdict: RemoteVerdict = far.decide_remote(&fresh).await;
     let again = verdict.clone();
     assert!(rt.apply_remote_decision(verdict).await.unwrap());
-    let state = rt.run_until_blocked(exec).await.unwrap();
+    let outcome = rt.run_until_blocked(exec).await.unwrap();
     assert!(
-        matches!(state, RunState::Completed(ref v) if v == &json!("signalled")),
-        "{state:?}"
+        matches!(outcome, RunState::Completed(ref v) if v == &json!("signalled")),
+        "{outcome:?}"
     );
     let after = stored(&path, exec);
     assert!(

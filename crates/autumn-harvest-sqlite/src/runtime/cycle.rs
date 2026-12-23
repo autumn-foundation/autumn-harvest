@@ -64,7 +64,7 @@ impl SqliteRuntime {
     ///
     /// The drive's error still returns to the caller, so the drive that seals
     /// the run reports why.
-    fn seal_after_error(
+    pub(super) fn seal_after_error(
         &mut self,
         exec: ExecutionId,
         result: SqliteResult<RunState>,
@@ -402,6 +402,21 @@ impl SqliteRuntime {
         let event = WorkflowEvent::workflow_failed(error.clone());
         self.seal_failed_with(exec, &event, &error, now, closed_at, DeadLetter::Write)?;
         Ok(RunState::Failed(error))
+    }
+
+    /// Fail `exec` as a poison pill with `error`, and write its dead letter
+    /// in the same transaction, as the Postgres reclaimer fails the run of
+    /// a quarantined workflow task.
+    pub(super) fn fail_as_poison_pill(
+        &mut self,
+        exec: ExecutionId,
+        error: &str,
+        now: i64,
+    ) -> SqliteResult<RunState> {
+        tracing::warn!(%exec, %error, "a decision of the run crashed its claimants; failing the run");
+        let event = WorkflowEvent::workflow_failed(error.to_owned());
+        self.seal_failed_with(exec, &event, error, now, now, DeadLetter::Write)?;
+        Ok(RunState::Failed(error.to_owned()))
     }
 
     /// Plan the staged signals of `exec` within the room the history caps

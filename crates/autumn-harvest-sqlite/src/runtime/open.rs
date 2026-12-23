@@ -425,9 +425,7 @@ impl SqliteRuntime {
             change_notes: crate::change_notes::Recording::Off,
             callback_config: None,
             served_queues: None,
-            decision_market: false,
-            remote_decisions: std::collections::HashMap::new(),
-            decision_outbox: Vec::new(),
+            remote_decisions: super::remote_decisions::Decisions::default(),
         })
     }
 

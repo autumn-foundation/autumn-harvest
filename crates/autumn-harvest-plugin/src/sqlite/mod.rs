@@ -1213,17 +1213,7 @@ impl Handles {
     }
 }
 
-/// Log the Autumn role pin. The SQLite driver runs each queue anyway.
-fn note_role_pin(role: &autumn_web::config::Role) {
-    if let Some(pin) = crate::worker_queues::role_pin(role) {
-        tracing::info!(
-            pin = ?pin,
-            "the Harvest SQLite driver runs each queue; the Autumn role pin does not narrow it"
-        );
-    }
-}
-
-/// Refuse a start that this build cannot serve, then note the role pin.
+/// Refuse a start that this build cannot serve.
 fn check_start_config(
     runtime_config: &HarvestRuntimeConfig,
     state: &AppState,
@@ -1241,8 +1231,6 @@ fn check_start_config(
         state.role(),
         state.pool().is_some(),
     )?;
-    refuse_worker_queues(&runtime_config.worker.queues)?;
-    note_role_pin(state.role());
     Ok(front)
 }
 
@@ -1306,11 +1294,7 @@ async fn start(
         // A second startup in one process keeps the running driver.
         return Ok(());
     };
-    // The plugin hold reads the cost signal of the app state, as on
-    // Postgres. `GET /admin/config` then reports the hold that runs.
-    parts.worker_config.cost_hold = parts
-        .cost_deferral
-        .resolve(parts.worker_config.cost_hold.take(), state);
+    let queues = start_worker_config(&mut parts, &runtime_config, state, front)?;
     let path = start_path(state, sqlite_config.path.as_deref(), code_path.as_deref())?;
     let choice = FileChoice {
         per_tenant,
@@ -1318,7 +1302,10 @@ async fn start(
         slots: slots::SlotSetup::resolve(&sqlite_config.slots, code_slots, &path),
     };
     let tick = Duration::from_millis(sqlite_config.tick_ms);
-    let effective_config = Arc::new(parts.effective_config(tick, choice.slots.as_ref()));
+    let effective_config = Arc::new(describe_queues(
+        parts.effective_config(tick, choice.slots.as_ref()),
+        &queues,
+    ));
     let files = choose_files(state, choice, &handles.slots).await?;
     let audit = parts.audit_store();
     // A front drives no file, so it gets no task market.
@@ -1353,9 +1340,10 @@ async fn start(
         completion_triggers: parts.completion_triggers,
         completion_callbacks: parts.completion_callbacks,
         relay: relay::Relay::of_slots(&files, handles, &parts.worker_config, market_pool),
+        served_queues: served_without_market(&queues),
     });
     let spread = ControlSpread::of(&files);
-    let workers = WorkersBoot::of(&parts.worker_config, &registry, &path, front);
+    let workers = WorkersBoot::of(&parts.worker_config, &registry, &path, front, &queues);
     let inbox = control_inbox(state).await?;
     handles.keep_inbox(inbox.as_ref());
     // A front opens no control runtime: it drives no file.
@@ -1412,6 +1400,9 @@ struct WorkersBoot {
     control_path: PathBuf,
     /// A front runs no task, so it writes no worker row.
     front: bool,
+    /// The queues that the code declares. The boot warns about each one
+    /// that no live worker serves.
+    declared_queues: Vec<String>,
 }
 
 impl WorkersBoot {
@@ -1420,12 +1411,14 @@ impl WorkersBoot {
         registry: &Arc<Registry>,
         control_path: &Path,
         front: bool,
+        queues: &crate::worker_queues::WorkerQueues,
     ) -> Self {
         Self {
             worker_config: worker_config.clone(),
             registry: Arc::clone(registry),
             control_path: control_path.to_owned(),
             front,
+            declared_queues: queues.declared().to_vec(),
         }
     }
 
@@ -1469,6 +1462,8 @@ impl WorkersBoot {
         if self.front {
             return Ok(());
         }
+        self.warn_unserved(&registry, interval.saturating_mul(2))
+            .await;
         let host = autumn_harvest::workers::local_hostname();
         let owner = handles
             .fleet
@@ -1521,6 +1516,30 @@ impl WorkersBoot {
 }
 
 impl WorkersBoot {
+    /// Warn once when no live worker serves a declared queue.
+    ///
+    /// The boot goes on, as on Postgres. A run of such a queue waits until
+    /// a process that serves it starts.
+    async fn warn_unserved(&self, workers: &workers::Workers, threshold: Duration) {
+        let unserved = match workers
+            .unserved_queues(&self.declared_queues, &self.worker_config.queues, threshold)
+            .await
+        {
+            Ok(unserved) => unserved,
+            Err(error) => {
+                tracing::warn!(%error, "harvest-sqlite cannot read the worker registry");
+                return;
+            }
+        };
+        if !unserved.is_empty() {
+            tracing::warn!(
+                unserved = ?unserved,
+                "no live Harvest SQLite worker serves these declared queues; their runs wait \
+                 until a process that serves them starts"
+            );
+        }
+    }
+
     /// Start the claims and the sweep of the task market, if the fleet has
     /// one. `workers` judges each claimant.
     fn serve_market(&self, workers: &Arc<workers::Workers>, slot: &Mutex<Slot>, handles: &Handles) {
@@ -1540,10 +1559,23 @@ impl WorkersBoot {
             state: Arc::clone(&self.registry.state),
             worker_id: self.registry.worker_id.clone(),
             fleet: Arc::clone(&handles.fleet),
+            decider: Mutex::new(self.decider()),
         };
         let stop = CancellationToken::new();
         let task = tokio::spawn(serving.run(stop.clone()));
         slot.lock().unwrap_or_else(PoisonError::into_inner).market = Some((stop, task));
+    }
+
+    /// The runtime that decides the claimed decisions of this process.
+    /// `None` claims no decision: a decider that does not open logs why.
+    fn decider(&self) -> Option<autumn_harvest_sqlite::SqliteRuntime> {
+        match Driver::decider(&self.registry) {
+            Ok(runtime) => Some(runtime),
+            Err(error) => {
+                tracing::warn!(%error, "harvest-sqlite cannot open its decision runtime");
+                None
+            }
+        }
     }
 }
 
@@ -2747,38 +2779,90 @@ fn apply_driver_check(
 
 /// Resolve the queues that the driver of this process decides and claims
 /// (issue #2479).
+///
+/// `explicit` is `[harvest.worker] queues`. It reads no file, so an
+/// undeclared queue stops the boot first, as on Postgres.
+///
+/// # Errors
+///
+/// Returns a 503 error that names each undeclared queue.
 fn resolve_worker_queues(
     worker: &autumn_harvest::builder::WorkerConfig,
     explicit: &[String],
     pin: Option<&[String]>,
 ) -> autumn_web::AutumnResult<crate::worker_queues::WorkerQueues> {
-    refuse_worker_queues(explicit)?;
-    crate::worker_queues::WorkerQueues::resolve(&worker.queues, &[], pin)
+    crate::worker_queues::WorkerQueues::resolve(&worker.queues, explicit, pin)
         .map_err(|error| AutumnError::service_unavailable_msg(error.to_string()))
 }
 
-/// Point the worker config of this process at the resolved queues.
+/// Resolve the cost hold and the queues of this process, log the queues,
+/// and narrow the worker config of `parts` to them.
+///
+/// # Errors
+///
+/// Returns a 503 error that names each undeclared queue.
+fn start_worker_config(
+    parts: &mut StartParts,
+    runtime_config: &HarvestRuntimeConfig,
+    state: &AppState,
+    front: bool,
+) -> autumn_web::AutumnResult<crate::worker_queues::WorkerQueues> {
+    // The plugin hold reads the cost signal of the app state, as on
+    // Postgres. `GET /admin/config` then reports the hold that runs.
+    parts.worker_config.cost_hold = parts
+        .cost_deferral
+        .resolve(parts.worker_config.cost_hold.take(), state);
+    // Issue #2479: config and the role pin narrow the declared queues, as on
+    // Postgres. An undeclared queue stops the boot before any file opens.
+    let pin = crate::worker_queues::role_pin(state.role());
+    let queues = resolve_worker_queues(
+        &parts.worker_config,
+        &runtime_config.worker.queues,
+        pin.as_deref(),
+    )?;
+    queues.log(!front);
+    narrow_worker_queues(&mut parts.worker_config, &queues);
+    Ok(queues)
+}
+
+/// `view` with the declared queues and the source, as the Postgres view
+/// reports them. The worker config already holds the polled queues.
+fn describe_queues(
+    mut view: autumn_harvest::effective_config::EffectiveConfigView,
+    queues: &crate::worker_queues::WorkerQueues,
+) -> autumn_harvest::effective_config::EffectiveConfigView {
+    queues
+        .declared()
+        .clone_into(&mut view.worker.declared_queues);
+    view.worker.queue_source = queues.source().as_str();
+    view
+}
+
+/// The queues that a driver with no task market serves.
+///
+/// A list from config or the role pin narrows the driver, as it narrows a
+/// Postgres worker. A run of another queue then waits for a process that
+/// serves it. With the declared queues of the code, the driver serves each
+/// queue, as one driver of a file did before the list.
+fn served_without_market(queues: &crate::worker_queues::WorkerQueues) -> Option<Vec<String>> {
+    (queues.source() != crate::worker_queues::QueueSource::Code).then(|| queues.polled().to_vec())
+}
+
+/// Point the worker config of this process at the resolved queues, as the
+/// Postgres runner does.
+///
+/// The task market of slot mode then serves the polled queues. The worker
+/// row and `GET /admin/config` name them. A weight of a queue that the
+/// driver does not serve is dropped.
 fn narrow_worker_queues(
     worker: &mut autumn_harvest::builder::WorkerConfig,
     queues: &crate::worker_queues::WorkerQueues,
 ) {
-    let _ = (worker, queues);
-}
-
-/// Refuse `[harvest.worker] queues` on the SQLite backend (issue #2479).
-///
-/// The one driver runs each queue. A list would narrow nothing, so it stops
-/// the boot. The role pin does not apply either.
-fn refuse_worker_queues(queues: &[String]) -> autumn_web::AutumnResult<()> {
-    if queues.is_empty() {
-        return Ok(());
-    }
-    Err(AutumnError::service_unavailable_msg(format!(
-        "{} ({}) is not supported on the SQLite backend: its one driver runs each queue. \
-         Unset it",
-        crate::worker_queues::WORKER_QUEUES_KEY,
-        crate::worker_queues::WORKER_QUEUES_ENV,
-    )))
+    let polled = queues.polled();
+    worker.queues = polled.to_vec();
+    worker
+        .queue_weights
+        .retain(|queue, _| polled.contains(queue));
 }
 
 /// What the SQLite backend does with the worker switch.
