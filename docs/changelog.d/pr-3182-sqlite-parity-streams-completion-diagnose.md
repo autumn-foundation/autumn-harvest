@@ -726,3 +726,24 @@ the declared default queue of the activity. The build and the schedule
 store no longer refuse a queue. One driver still drains every queue. Tests:
 `queues`, `default_queue_is_honored` and
 `a_webhook_queue_and_a_connector_queue_reach_the_run`.
+
+**A SQLite front write keeps the refusal body of the driver.** A front
+process, or a request for a file that a sibling drives, sends its write
+through the inbox. A refusal crossed as a status and a text only, so the
+front lost the `violations` of a signal schema, the flat quota body of a
+start and the `409` body of an update with no handler. The wire form now
+keeps the fields of each refusal that a route renders with a body of its
+own. The front rebuilds the same error, so it answers the body of the
+driver. An older build skips the new field and reads the status and the
+text. Tests: `a_front_refusal_answers_the_body_of_the_driver_process`,
+`each_structured_refusal_crosses_the_wire_with_its_fields` and
+`an_older_build_reads_a_structured_refusal_as_its_status_and_text`.
+Postgres serves each request in its own process, so it has no such path.
+
+**A single-file SQLite deployment prunes its inbox.** Only the slot and
+tenant sweeps pruned the DONE rows of `harvest_fleet_inbox`. The drain
+loop of a single control file never did, so its DONE rows and their
+applied rows stayed for good. The control loop now prunes through the
+helper of the sweep, on the same tick and keep window. Test:
+`the_control_loop_prunes_done_rows_and_their_applied_rows`. Postgres has
+no inbox, so this has no Postgres twin.

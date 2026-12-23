@@ -918,6 +918,18 @@ impl Inbox {
         .await
     }
 
+    /// Prune the DONE rows older than `keep`, and log a failure.
+    ///
+    /// Each loop that drains the inbox calls it at the head of each pass.
+    /// So the slot sweep and the control loop share one cadence and one
+    /// keep window. The drain of the pass then forgets the applied rows
+    /// whose inbox rows went.
+    pub(crate) async fn prune_logged(&self) {
+        if let Err(error) = self.prune().await {
+            tracing::warn!(%error, "cannot prune the inbox");
+        }
+    }
+
     /// Run one write statement. Returns how many rows it changed.
     async fn write(
         &self,
@@ -1036,9 +1048,7 @@ impl InboxSweep {
     /// sweep before. A short page ends the pass, and the next sweep starts
     /// at the first file again.
     pub async fn sweep_once(&self) -> usize {
-        if let Err(error) = self.inbox.prune().await {
-            tracing::warn!(%error, "cannot prune the inbox");
-        }
+        self.inbox.prune_logged().await;
         let ranges = self.owned_ranges();
         if ranges.as_ref().is_some_and(Vec::is_empty) {
             return 0;
@@ -1153,12 +1163,17 @@ impl ControlInbox {
         Self { control, inbox }
     }
 
-    /// Drain the rows of the control file each `every`, and at each commit
-    /// on the control database, until `stop`.
+    /// Prune the old DONE rows, then drain the rows of the control file,
+    /// each `every` and at each commit on the control database, until
+    /// `stop`.
+    ///
+    /// A single-file deployment runs no slot sweep. So this loop prunes
+    /// too, or its DONE rows and their applied rows stay for good.
     pub fn spawn(self, every: Duration, stop: CancellationToken) -> JoinHandle<()> {
         tokio::spawn(async move {
             let mut wake = self.inbox.wake();
             loop {
+                self.inbox.prune_logged().await;
                 if let Err(error) = self.inbox.drain_named(&self.control, CONTROL_KEY).await {
                     tracing::warn!(%error, "cannot apply the inbox of the control file");
                 }
@@ -1480,6 +1495,82 @@ mod tests {
         assert_eq!(inbox.prune().await.expect("prune"), 1);
         inbox.drain(&harvest, &slot_key()).await.expect("drain");
         assert!(!applied("kept").await, "the prune removed the DONE row");
+        driver.shutdown().await;
+    }
+
+    /// A single-file deployment drains the control file only, through its
+    /// control loop. That loop prunes too. Once the keep window passes, a
+    /// DONE front row and its applied row go. A PENDING row stays.
+    ///
+    /// The window outlasts the wait of the front for its answer. A shorter
+    /// window could prune the DONE row before the front reads it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_control_loop_prunes_done_rows_and_their_applied_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = Arc::new(
+            Inbox::open(control(dir.path()), Duration::from_secs(2))
+                .await
+                .expect("the inbox table"),
+        );
+        let (harvest, driver) = file(&dir.path().join("control.harvest.db"), 1);
+        let live = target(&harvest).await;
+        let waiting = InboxOp::Await {
+            await_id: autumn_harvest::types::ExternalAwaitId::new(),
+            target: live,
+        };
+        inbox
+            .post_to("waiting", CONTROL_KEY, -1, &waiting)
+            .await
+            .expect("post");
+        let stop = CancellationToken::new();
+        let task = ControlInbox::new(harvest.clone(), Arc::clone(&inbox))
+            .spawn(Duration::from_millis(20), stop.clone());
+
+        let signalled_run = target(&harvest).await;
+        let front = super::super::front::Front::new(Arc::clone(&inbox), CONTROL_KEY.to_owned(), -1);
+        let routed = front
+            .signal(signalled_run, "go".to_owned(), json!("front"), None)
+            .await
+            .expect("the front signal");
+        assert!(routed.delivered);
+
+        let rows = |state: &'static str| {
+            let path = dir.path().join("control.db");
+            move || {
+                rusqlite::Connection::open(&path)
+                    .unwrap()
+                    .query_row(
+                        "SELECT COUNT(*) FROM harvest_fleet_inbox WHERE state = ?1",
+                        [state],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .unwrap()
+            }
+        };
+        let applied = || {
+            let harvest = harvest.clone();
+            async move {
+                harvest
+                    .run(|runtime: &mut SqliteRuntime| runtime.inbox_applied_before(i64::MAX, 100))
+                    .await
+                    .expect("the driver")
+                    .expect("the read")
+            }
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while rows("DONE")() > 0 || applied().await.iter().any(|id| id.starts_with("front:")) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the control loop never pruned the DONE row: {} DONE, applied {:?}",
+                rows("DONE")(),
+                applied().await,
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(rows("PENDING")(), 1, "the waiting row stays");
+        assert!(inbox.outcome("waiting").await.unwrap().is_none());
+        stop.cancel();
+        task.await.expect("the control loop");
         driver.shutdown().await;
     }
 
