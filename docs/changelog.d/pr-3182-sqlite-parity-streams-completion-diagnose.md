@@ -935,3 +935,14 @@ on. A shard with an active schedule and no such row reports
 to an older table, and a process that loses the add race still starts.
 Tests: `a_worker_with_the_scheduler_off_is_no_scheduler_in_shard_health`
 and `a_column_add_after_a_stale_check_still_opens_the_registry`.
+
+**Each SQLite list row carries `start_source`.** A Postgres row of
+`GET /workflows` flattens the run, so it carries `start_source`, with
+`unknown` for a run with none, and `start_source_ref` only when it is set.
+The SQLite rows of the plain list, the slot fan-out list, the stalled list
+and the history size list now carry both fields with the same rules. The
+SQLite run describe now reads them with the same rules too, so a run with
+no source reads `unknown` there and not `null`. Tests:
+`each_list_row_carries_the_start_source`,
+`the_cause_and_source_keys_filter_each_slot_file` and the Postgres
+`history_bloat_min_events_returns_live_executions_sorted_by_size_descending`.

@@ -994,8 +994,12 @@ fn stored_json<T: serde::Serialize>(value: &Stored<T>) -> Value {
 }
 
 /// One run as a listing shows it. The names follow the Postgres row.
+///
+/// `start_source` and `start_source_ref` keep the Postgres null rules. A run
+/// with no source reads `unknown`, and a run with no reference has no
+/// `start_source_ref` key.
 pub(super) fn summary_json(summary: &ExecutionSummary) -> Value {
-    json!({
+    let mut row = json!({
         "id": stored_json(&summary.exec_id),
         "workflow_name": stored_json(&summary.workflow_name),
         "workflow_id": stored_json(&summary.workflow_id),
@@ -1009,7 +1013,12 @@ pub(super) fn summary_json(summary: &ExecutionSummary) -> Value {
         // The Postgres column is `NOT NULL DEFAULT 0`. An older file has no
         // column, so it reads `0` too.
         "nd_block_count": summary.nd_block_count.value().copied().unwrap_or(0),
-    })
+        "start_source": summary.start_source.value().map_or("unknown", String::as_str),
+    });
+    if let (Value::Object(fields), Some(reference)) = (&mut row, summary.start_source_ref.value()) {
+        fields.insert("start_source_ref".into(), Value::from(reference.clone()));
+    }
+    row
 }
 
 fn parse_stored_json(text: &Stored<String>) -> Value {
@@ -1024,14 +1033,6 @@ fn execution_json(description: &ExecutionDescription) -> Value {
         fields.insert("input".into(), parse_stored_json(&description.input_json));
         fields.insert("output".into(), parse_stored_json(&description.output_json));
         fields.insert("error".into(), stored_json(&description.error));
-        fields.insert(
-            "start_source".into(),
-            stored_json(&description.start_source),
-        );
-        fields.insert(
-            "start_source_ref".into(),
-            stored_json(&description.start_source_ref),
-        );
         // The triage tags and the hold, as the Postgres row serializes them.
         // Only `triage_note` is left out when it is not set.
         // The verified tenant, as the Postgres row serializes it: only when

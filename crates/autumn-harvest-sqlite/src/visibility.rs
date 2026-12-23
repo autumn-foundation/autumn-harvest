@@ -62,12 +62,10 @@ const OPTIONAL_COLUMNS: [&str; 25] = [
 
 /// The columns that a describe reads after the columns of a summary, in
 /// the order that `description` reads them.
-const PAYLOAD_COLUMNS: [&str; 17] = [
+const PAYLOAD_COLUMNS: [&str; 15] = [
     "input_json",
     "output_json",
     "error",
-    "start_source",
-    "start_source_ref",
     "owner",
     "severity",
     "triage_note",
@@ -422,6 +420,11 @@ pub struct ExecutionSummary {
     pub nd_block_reason: Stored<String>,
     /// The blocks since the last clean cycle. An older file has none.
     pub nd_block_count: Stored<i64>,
+    /// How the run started, such as `rerun` or `fork`. A run of an older
+    /// file has none.
+    pub start_source: Stored<String>,
+    /// The run or the schedule that this run started from, if any.
+    pub start_source_ref: Stored<String>,
 }
 
 impl ExecutionSummary {
@@ -1514,6 +1517,8 @@ fn build_query(
         column("nd_blocked_at"),
         column("nd_block_reason"),
         column("nd_block_count"),
+        column("start_source"),
+        column("start_source_ref"),
     ];
     if payloads {
         select.extend(PAYLOAD_COLUMNS.map(column));
@@ -1796,18 +1801,21 @@ fn summary(row: &Row<'_>) -> SqliteResult<ExecutionSummary> {
         nd_blocked_at: time(row.get_ref(9)?),
         nd_block_reason: text(row.get_ref(10)?),
         nd_block_count: integer(row.get_ref(11)?),
+        start_source: text(row.get_ref(12)?),
+        start_source_ref: text(row.get_ref(13)?),
     })
 }
 
 /// Read one visited row, with its payloads.
 fn description(row: &Row<'_>) -> SqliteResult<ExecutionDescription> {
+    let summary = summary(row)?;
     Ok(ExecutionDescription {
-        summary: summary(row)?,
-        input_json: text(row.get_ref(12)?),
-        output_json: text(row.get_ref(13)?),
-        error: text(row.get_ref(14)?),
-        start_source: text(row.get_ref(15)?),
-        start_source_ref: text(row.get_ref(16)?),
+        start_source: summary.start_source.clone(),
+        start_source_ref: summary.start_source_ref.clone(),
+        summary,
+        input_json: text(row.get_ref(14)?),
+        output_json: text(row.get_ref(15)?),
+        error: text(row.get_ref(16)?),
         owner: text(row.get_ref(17)?),
         severity: text(row.get_ref(18)?),
         triage_note: text(row.get_ref(19)?),
