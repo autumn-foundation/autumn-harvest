@@ -104,7 +104,7 @@ fn describe_violations(violations: &[SchemaViolation]) -> String {
 /// The refusal is lifted, as each write lifts it. A front gets the same
 /// value from the driver of the file.
 #[derive(Debug)]
-pub(crate) struct ByKeySignal {
+pub struct ByKeySignal {
     /// The run that the key resolved to: the running run of the key, or
     /// else the newest, as on Postgres. `None` when the key has no run.
     pub resolved: Option<ExecutionId>,
