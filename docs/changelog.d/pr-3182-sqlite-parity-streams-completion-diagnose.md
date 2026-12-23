@@ -137,9 +137,30 @@ the same. The fires row of the pair records the new resolved outcome
 reports no lost relay. `EraseOutcome` reports the new count
 `trigger_outbox_rows_deleted`. A static start that waits when its source
 is erased now never starts, because the row does not record its mapping.
-Erasure still does not reach a target that started before it. Tests:
-`completion_trigger::outbox` in the SQLite integration suite, and
+The next paragraph covers a target that started before the erasure.
+Tests: `completion_trigger::outbox` in the SQLite integration suite, and
 `erasure_dead_letter_db_tests` on Postgres.
+
+**An erasure reaches the trigger targets of its run.** Before, an inline
+target and a relayed target kept their copy of the source output after an
+erasure of the source, on both backends. Now `erase_workflow_payloads`
+also erases each run of the key `completion-trigger-{trigger}-{source}`
+that a started fire names, in the tenant of the source. A target takes the
+gates and the cascade of a child, and the cascade follows a chain of
+triggers and stops on a cycle. `EraseOutcome` gains two lists:
+`trigger_targets` holds each erased target with its trigger and its own
+outcome, and `skipped_trigger_targets` holds each target that is live or
+held. The source erasure still succeeds then. A target whose erasure
+fails rolls back to its own savepoint and joins `failures`. Postgres
+reaches a target on another shard through the sharded pool. On SQLite,
+the plugin erases a target that a fires row places in another slot file
+in that file. A call that cannot reach the target lists a failure that
+names the source. The agent erase report of the CLI counts the targets
+too. Tests: `erasure_trigger_target_db_tests` and the trigger target tests
+of `cross_shard_children_tests` on Postgres, `completion_trigger::erasure`
+in the SQLite integration suite, and the trigger target tests of
+`sqlite_plugin_slots`, `sqlite_plugin_fleet`, `erase_parity` and
+`erase_payloads_integration` in the plugin.
 
 **SQLite sends completion callbacks.** A delivery pump now sends the
 delivery rows of each SQLite file, with the Postgres claim, lease, retry,

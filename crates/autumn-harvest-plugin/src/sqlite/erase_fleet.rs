@@ -57,7 +57,7 @@ pub(super) async fn reach(
     let mut seen: HashSet<(ExecutionId, Uuid)> = HashSet::new();
     let mut work = elsewhere;
     while let Some(entry) = work.pop() {
-        if !seen.insert((entry.source, entry.trigger_id)) {
+        if !seen.insert((entry.source, entry.fire.trigger_id)) {
             continue;
         }
         let Some(fleet) = fleet else {

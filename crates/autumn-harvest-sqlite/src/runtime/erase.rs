@@ -47,15 +47,12 @@
 
 use std::collections::HashSet;
 
-use autumn_harvest::completion_trigger::target_workflow_id;
 use autumn_harvest::erase::{
-    EraseFailure, EraseOutcome, SkippedChild, StartedFire, TargetResolution, TargetTenant,
-    TriggerTargetCascade, target_shard_elsewhere, trigger_target_candidates,
-    unreached_target_failure,
+    EraseFailure, EraseOutcome, SkippedChild, StartedFire, TargetKey, TargetResolution,
+    TargetTenant, TriggerTargetCascade, target_shard_elsewhere,
 };
 use jiff::Timestamp;
 use rusqlite::Connection;
-use uuid::Uuid;
 
 use crate::ExecutionId;
 use crate::erase as stored;
@@ -72,12 +69,8 @@ use super::SqliteRuntime;
 pub struct TriggerTargetElsewhere {
     /// The source run that started the target.
     pub source: ExecutionId,
-    /// The trigger that started the target.
-    pub trigger_id: Uuid,
-    /// The type of the target run.
-    pub target_workflow_name: String,
-    /// The business id of the target run.
-    pub target_workflow_id: String,
+    /// The fire of the source, as its fires row records it.
+    pub fire: StartedFire,
     /// The slot of the file that holds the target run.
     pub target_shard: i32,
     /// The tenant that the cascade keeps to.
@@ -88,13 +81,9 @@ pub struct TriggerTargetElsewhere {
 }
 
 impl TriggerTargetElsewhere {
-    /// The fire of this target, as its fires row records it.
-    fn fire(&self) -> StartedFire {
-        StartedFire {
-            trigger_id: self.trigger_id,
-            target_workflow_name: self.target_workflow_name.clone(),
-            target_shard: Some(self.target_shard),
-        }
+    /// The target key of this entry.
+    fn key(&self) -> TargetKey<'_> {
+        TargetKey::new(self.source, &self.fire, &self.tenant)
     }
 
     /// Run `apply` on the node of `outcome` that erased the source of this
@@ -109,13 +98,7 @@ impl TriggerTargetElsewhere {
     /// Add to `outcome` the failure of a target that `why` keeps out of
     /// reach. The failure goes under the node of the source.
     pub fn report_unreached(&self, outcome: &mut EraseOutcome, why: &str) {
-        let failure = unreached_target_failure(
-            &self.source,
-            &self.fire(),
-            &self.target_workflow_id,
-            self.target_shard,
-            why,
-        );
+        let failure = self.key().unreached(self.target_shard, why);
         self.at_source_node(outcome, |node| node.failures.push(failure));
     }
 
@@ -226,17 +209,11 @@ impl SqliteRuntime {
         let tx = self.conn.transaction()?;
         let mut visited = HashSet::from([entry.source]);
         let mut scope = Scope::new(&tx, now, own_slot);
-        let key = TargetKey {
-            source: entry.source,
-            fire: &entry.fire(),
-            workflow_id: &entry.target_workflow_id,
-            tenant: &entry.tenant,
-        };
-        let (cascade, _) = erase_key(&mut scope, &key, &mut visited)?;
+        let pass = erase_key(&mut scope, &entry.key(), &mut visited)?;
         let elsewhere = scope.elsewhere;
         tx.commit()?;
         self.forget_erased(visited);
-        Ok((cascade, elsewhere))
+        Ok((pass.cascade, elsewhere))
     }
 
     /// The slot of this file, or `None` for a file with no slot identity.
@@ -466,18 +443,6 @@ fn resolve_node(
     )?)))
 }
 
-/// One target key of a started fire.
-struct TargetKey<'a> {
-    /// The source run of the fire.
-    source: ExecutionId,
-    /// The fire, as its fires row records it.
-    fire: &'a StartedFire,
-    /// The business id of the target run.
-    workflow_id: &'a str,
-    /// The tenant that the cascade keeps to.
-    tenant: &'a TargetTenant,
-}
-
 /// Erase each completion-trigger target that the run `source` started.
 ///
 /// A started fire names the target type. The target key is
@@ -496,41 +461,35 @@ fn cascade_trigger_targets(
 ) -> SqliteResult<TriggerTargetCascade> {
     let mut cascade = TriggerTargetCascade::default();
     for fire in stored::started_trigger_fires(scope.conn, source)? {
-        let workflow_id = target_workflow_id(fire.trigger_id, source);
-        let key = TargetKey {
-            source,
-            fire: &fire,
-            workflow_id: &workflow_id,
-            tenant,
-        };
-        let (local, local_found) = erase_key(scope, &key, visited)?;
-        cascade.extend(local);
+        let pass = erase_key(scope, &TargetKey::new(source, &fire, tenant), visited)?;
+        cascade.extend(pass.cascade);
         let Some(target_shard) = target_shard_elsewhere(scope.own_slot, &fire) else {
             continue;
         };
-        // The file of the target cannot read the source row. So the entry
-        // carries the tenant that this file resolved.
-        let runs = stored::key_runs(scope.conn, &fire.target_workflow_name, &workflow_id)?;
-        let tenant = tenant
-            .scope(source, &runs)
-            .map_or(TargetTenant::Unknown, |scope| {
-                TargetTenant::Known(scope.map(str::to_owned))
-            });
         scope.elsewhere.push(TriggerTargetElsewhere {
             source,
-            trigger_id: fire.trigger_id,
-            target_workflow_name: fire.target_workflow_name.clone(),
-            target_workflow_id: workflow_id,
+            fire,
             target_shard,
-            tenant,
-            local_found,
+            tenant: pass.tenant,
+            local_found: pass.found,
         });
     }
     Ok(cascade)
 }
 
-/// Erase each run of one target key in this file. Returns the cascade and
-/// `true` when the key has a run or a summary here in the tenant scope.
+/// What the pass of one target key in this file gave.
+struct KeyPass {
+    /// The erased, skipped and failed targets of the key.
+    cascade: TriggerTargetCascade,
+    /// `true` when the key has a run or a summary here in the tenant scope.
+    found: bool,
+    /// The tenant of the key, resolved over the runs in this file. The
+    /// file of a target in another slot cannot read the source row, so an
+    /// entry elsewhere carries this tenant.
+    tenant: TargetTenant,
+}
+
+/// Erase each run of one target key in this file.
 ///
 /// Each target runs in its own savepoint. An error rolls back only the
 /// writes of that target. It becomes a failure of that target, and the
@@ -540,11 +499,11 @@ fn erase_key(
     scope: &mut Scope<'_>,
     key: &TargetKey<'_>,
     visited: &mut HashSet<ExecutionId>,
-) -> SqliteResult<(TriggerTargetCascade, bool)> {
-    let name = key.fire.target_workflow_name.as_str();
-    let runs = stored::key_runs(scope.conn, name, key.workflow_id)?;
-    let summaries = stored::key_summaries(scope.conn, name, key.workflow_id)?;
-    let candidates = trigger_target_candidates(key.source, key.tenant, &runs, &summaries);
+) -> SqliteResult<KeyPass> {
+    let name = key.workflow_name();
+    let runs = stored::key_runs(scope.conn, name, &key.workflow_id)?;
+    let summaries = stored::key_summaries(scope.conn, name, &key.workflow_id)?;
+    let candidates = key.candidates(&runs, &summaries);
     let mut cascade = TriggerTargetCascade::default();
     for id in &candidates {
         let target = ExecutionId::from_uuid(*id);
@@ -565,7 +524,11 @@ fn erase_key(
             result.map_err(|error| error.to_string()),
         );
     }
-    Ok((cascade, !candidates.is_empty()))
+    Ok(KeyPass {
+        cascade,
+        found: !candidates.is_empty(),
+        tenant: key.tenant.resolved(key.source, &runs),
+    })
 }
 
 /// Run `body` inside the savepoint of one trigger target.
