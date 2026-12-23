@@ -16,7 +16,9 @@ use autumn_harvest_plugin::HarvestPlugin;
 use autumn_harvest_plugin::connector::{
     IdempotencyMode, MappedMessage, MappingError, MessageCtx, MockSource, SourceBinding,
 };
-use autumn_harvest_plugin::mcp_tasks::{CLIENT_CAPABILITIES_META, PAYLOAD_FIELD, TASKS_EXTENSION};
+use autumn_harvest_plugin::mcp_tasks::{
+    CLIENT_CAPABILITIES_META, PAYLOAD_FIELD, START_KEY_META, TASKS_EXTENSION,
+};
 use autumn_web::security::hmac_sha256_hex;
 use autumn_web::test::{TestApp, TestClient};
 use autumn_web::webhook::{WebhookConfig, WebhookEndpointConfig};
@@ -152,18 +154,6 @@ async fn post_hook(client: &TestClient, path: &str, delivery: &str, body: &Value
 }
 
 type TestResponse = autumn_web::test::TestResponse;
-
-fn build_panic(plugin: HarvestPlugin, dir: &Path) -> String {
-    let config = super::config(dir);
-    let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        TestApp::new().config(config).plugin(plugin)
-    }));
-    let payload = built.err().expect("the build refuses the option");
-    payload
-        .downcast_ref::<String>()
-        .cloned()
-        .unwrap_or_default()
-}
 
 // ── Webhooks ─────────────────────────────────────────────────────────────────
 
@@ -513,16 +503,49 @@ async fn a_connector_signal_with_start_reads_the_broker_source() {
     );
 }
 
-/// A `Starts` binding in `BrokerCoordinates` mode, the default, needs a
-/// start-idempotency table that SQLite does not have. The build says so.
-#[test]
-fn a_coordinate_dedupe_start_binding_fails_the_build() {
+/// A mapper whose `workflow_id` differs on each call, as in
+/// `connector_integration.rs`.
+fn drifting_id_mapper(ctx: &MessageCtx) -> Result<MappedMessage, MappingError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let payload: Value = serde_json::from_slice(&ctx.raw_body)
+        .map_err(|e| MappingError::Deserialize(e.to_string()))?;
+    let n = SEQ.fetch_add(1, Ordering::SeqCst);
+    Ok(MappedMessage {
+        workflow_id: WorkflowId::new(format!("drift-{n}")),
+        payload,
+    })
+}
+
+/// Twin of `broker_coordinate_dedupe_survives_a_mapper_whose_workflow_id_drifts`.
+/// A `Starts` binding in `BrokerCoordinates` mode, the default, keys each
+/// start on the broker coordinates. Three deliveries of one message start
+/// one run, although the mapper gives three workflow ids.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_coordinate_dedupe_survives_a_mapper_whose_workflow_id_drifts() {
     let dir = tempfile::tempdir().unwrap();
     let source = Arc::new(MockSource::new("orders"));
-    let binding = SourceBinding::starts("orders", "orders", "order_flow").map_raw(order_mapper);
-    let message = build_panic(base().connector(binding, source as _), dir.path());
-    assert!(message.contains("BrokerCoordinates"), "{message}");
-    assert!(message.contains("WorkflowId"), "{message}");
+    let binding =
+        SourceBinding::starts("orders", "orders", "order_flow").map_raw(drifting_id_mapper);
+    let client = TestApp::new()
+        .config(super::config(dir.path()))
+        .profile("dev")
+        .plugin(base().connector(binding, Arc::clone(&source) as _))
+        .build();
+
+    for acks in 1..=3 {
+        source.push_kafka(0, 404, br#"{"order_id":"o-drift"}"#);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while source.acked().len() < acks {
+            assert!(Instant::now() < deadline, "delivery {acks} is never acked");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    assert_eq!(
+        runs_of(&client, "order_flow").await.len(),
+        1,
+        "the broker coordinates dedupe all three deliveries"
+    );
 }
 
 // ── MCP tools ────────────────────────────────────────────────────────────────
@@ -620,6 +643,11 @@ fn declared() -> Value {
 }
 
 async fn rpc(client: &TestClient, method: &str, params: Value) -> Value {
+    rpc_with(client, method, params, None).await
+}
+
+/// One task call, with `key` in the `Idempotency-Key` header when set.
+async fn rpc_with(client: &TestClient, method: &str, params: Value, key: Option<&str>) -> Value {
     let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
     let name_key = if method == "tools/call" {
         "name"
@@ -632,6 +660,9 @@ async fn rpc(client: &TestClient, method: &str, params: Value) -> Value {
         .header("mcp-method", method);
     if let Some(name) = body["params"][name_key].as_str() {
         request = request.header("mcp-name", name);
+    }
+    if let Some(key) = key {
+        request = request.header("Idempotency-Key", key);
     }
     let out: Value = request.json(&body).send().await.json();
     assert!(out.get("error").is_none(), "{method}: {out}");
@@ -716,6 +747,50 @@ async fn an_mcp_task_asks_for_input_and_completes_on_sqlite() {
     )
     .await;
     task_until(&client, &second_id, |task| task["status"] == "cancelled").await;
+}
+
+/// A retried task create with the same start key starts one execution.
+/// The key can ride the `Idempotency-Key` header or the request `_meta`,
+/// and the header wins. Twin of the Postgres test of that name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retried_task_create_starts_one_execution() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = mcp_app(dir.path());
+    let call = json!({
+        "name": "start_approval_flow",
+        "arguments": { "body": "retry" },
+        "_meta": declared(),
+    });
+    let create = |params: Value, key: Option<&'static str>| {
+        let client = &client;
+        async move { rpc_with(client, "tools/call", params, key).await }
+    };
+
+    let first = create(call.clone(), Some("create-1")).await;
+    let retry = create(call.clone(), Some("create-1")).await;
+    assert_eq!(first["resultType"], "task", "{first}");
+    assert_eq!(first["taskId"], retry["taskId"]);
+    assert_eq!(runs_of(&client, "approval_flow").await.len(), 1);
+
+    let mut meta_call = call.clone();
+    meta_call["_meta"][START_KEY_META] = json!("create-2");
+    let first = create(meta_call.clone(), None).await;
+    let retry = create(meta_call, None).await;
+    assert_eq!(first["taskId"], retry["taskId"]);
+    assert_eq!(runs_of(&client, "approval_flow").await.len(), 2);
+
+    // A call with header `create-3` and `_meta` key `create-2` is a new task.
+    let mut both = call.clone();
+    both["_meta"][START_KEY_META] = json!("create-2");
+    let header_wins = create(both, Some("create-3")).await;
+    assert_ne!(header_wins["taskId"], first["taskId"]);
+    assert_eq!(runs_of(&client, "approval_flow").await.len(), 3);
+
+    // With no key, each call is a new task.
+    let a = create(call.clone(), None).await;
+    let b = create(call, None).await;
+    assert_ne!(a["taskId"], b["taskId"]);
+    assert_eq!(runs_of(&client, "approval_flow").await.len(), 5);
 }
 
 // ── Reserved signal namespaces (issue #2972) ─────────────────────────────────

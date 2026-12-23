@@ -129,10 +129,10 @@ pub async fn dispatch(
 
 /// Dispatch one message through the SQLite handle (issue #2471).
 ///
-/// The build refuses a `Starts` binding in `BrokerCoordinates` mode on
-/// SQLite, so it never reaches here. The queue of the binding reaches the
-/// run, as on Postgres. A `Starts` binding dedupes on
-/// the mapped `workflow_id`. A `SignalsWithStart` binding dedupes on the
+/// The queue of the binding reaches the run, as on Postgres. A `Starts`
+/// binding in `BrokerCoordinates` mode dedupes on the derived key, as the
+/// start idempotency key of its run. In `WorkflowId` mode it dedupes on the
+/// mapped `workflow_id`. A `SignalsWithStart` binding dedupes on the
 /// derived key. A new run of each binding records the `broker` source, and
 /// the rendered coordinates as its reference, as on Postgres.
 #[cfg(feature = "sqlite")]
@@ -148,11 +148,16 @@ async fn sqlite_dispatch(
     };
     match request.target {
         ConnectorTarget::Starts { .. } => {
+            let key = match request.idempotency_mode {
+                IdempotencyMode::BrokerCoordinates => Some(request.idempotency_key.to_string()),
+                IdempotencyMode::WorkflowId => None,
+            };
             crate::sqlite::triggers::start(
                 files,
                 workflow,
                 Some(workflow_id),
                 request.payload,
+                key,
                 request.queue,
                 provenance,
             )

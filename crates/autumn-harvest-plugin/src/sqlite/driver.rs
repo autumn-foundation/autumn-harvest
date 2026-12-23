@@ -193,6 +193,9 @@ pub struct Registry {
     /// `max_workflow_chain_timeout`. Each runtime applies them to its
     /// starts, as the Postgres registry does.
     pub run_ceilings: autumn_harvest_sqlite::RunCeilings,
+    /// `HarvestBuilder::start_idempotency_window`. Each runtime keeps a
+    /// start key for it, as the Postgres registry does.
+    pub start_idempotency_window: Duration,
     /// The run-default overrides of an operator. Each runtime applies them
     /// at each start. The control driver reloads them from the control file,
     /// so one change reaches each tenant within one TTL.
@@ -270,6 +273,8 @@ impl Registry {
             max_workflow_pause_duration:
                 autumn_harvest::builder::DEFAULT_MAX_WORKFLOW_PAUSE_DURATION,
             run_ceilings: autumn_harvest_sqlite::RunCeilings::default(),
+            start_idempotency_window:
+                autumn_harvest::start_idempotency::DEFAULT_START_IDEMPOTENCY_WINDOW,
             run_defaults: Arc::default(),
             worker_id: uuid::Uuid::new_v4().to_string(),
             retention: RetentionConfig::default(),
@@ -1210,6 +1215,7 @@ impl Driver {
         runtime.set_write_ledger(registry.write_ledger.clone());
         runtime.set_max_workflow_pause_duration(registry.max_workflow_pause_duration);
         runtime.set_run_ceilings(registry.run_ceilings);
+        runtime.set_start_idempotency_window(registry.start_idempotency_window);
         runtime.set_run_defaults(Arc::clone(&registry.run_defaults));
         runtime
             .set_payload_codecs(registry.codecs.clone())
@@ -1631,6 +1637,7 @@ async fn drive_loop(
         }
         if Instant::now() >= next_rotation {
             rotate_codec_keys(runtime);
+            sweep_start_keys(runtime);
             next_rotation = Instant::now() + tick;
         }
         let pass_started = jiff::Timestamp::now().as_millisecond();
@@ -1720,6 +1727,15 @@ fn rotate_codec_keys(runtime: &mut SqliteRuntime) {
     }
     if let Err(error) = runtime.sweep_codec_reencryption() {
         tracing::warn!(error = %error, "harvest-sqlite codec re-encryption batch failed");
+    }
+}
+
+/// Delete one batch of the start idempotency claims past their window. The
+/// Postgres timeout scanner sweeps its shards the same way. A failure only
+/// warns: an expired claim never dedups, so the next start writes over it.
+fn sweep_start_keys(runtime: &mut SqliteRuntime) {
+    if let Err(error) = runtime.sweep_expired_start_idempotency() {
+        tracing::warn!(error = %error, "harvest-sqlite start idempotency sweep failed");
     }
 }
 
@@ -1995,6 +2011,7 @@ fn start_once(
         return Ok(StartOutcome {
             exec_id,
             created: false,
+            deduplicated: false,
         });
     }
     runtime.start_workflow_undeferred(workflow_name, input, options)
@@ -2357,6 +2374,26 @@ mod tests {
             autumn_harvest::builder::DEFAULT_MAX_WORKFLOW_PAUSE_DURATION,
             "the default is the Postgres default"
         );
+    }
+
+    /// The open passes the start key window of the registry to the runtime.
+    #[test]
+    fn the_open_sets_the_start_idempotency_window() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let runtime = Driver::open(&path, &Registry::empty()).expect("open");
+        assert_eq!(
+            runtime.start_idempotency_window(),
+            autumn_harvest::start_idempotency::DEFAULT_START_IDEMPOTENCY_WINDOW,
+            "the default is the Postgres default"
+        );
+        drop(runtime);
+        let registry = Registry {
+            start_idempotency_window: Duration::from_secs(60),
+            ..Registry::empty()
+        };
+        let runtime = Driver::open(&path, &registry).expect("reopen");
+        assert_eq!(runtime.start_idempotency_window(), Duration::from_secs(60));
     }
 
     /// The open passes the run ceilings of the registry to the runtime.

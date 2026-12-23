@@ -145,6 +145,10 @@ pub struct WireStartOptions {
     /// stores no reference, as the older build did.
     #[serde(default)]
     start_source_ref: Option<String>,
+    /// A row of an older build has no key. It reads as `None`, which is
+    /// the keyless start that the older build ran.
+    #[serde(default)]
+    idempotency_key: Option<String>,
 }
 
 impl From<StartOptions> for WireStartOptions {
@@ -160,6 +164,7 @@ impl From<StartOptions> for WireStartOptions {
             queue,
             start_source,
             start_source_ref,
+            idempotency_key,
         } = options;
         Self {
             workflow_id,
@@ -172,6 +177,7 @@ impl From<StartOptions> for WireStartOptions {
             queue,
             start_source,
             start_source_ref,
+            idempotency_key,
         }
     }
 }
@@ -189,6 +195,7 @@ impl From<WireStartOptions> for StartOptions {
             queue,
             start_source,
             start_source_ref,
+            idempotency_key,
         } = wire;
         Self {
             workflow_id,
@@ -201,6 +208,7 @@ impl From<WireStartOptions> for StartOptions {
             queue,
             start_source,
             start_source_ref,
+            idempotency_key,
         }
     }
 }
@@ -2554,7 +2562,8 @@ mod tests {
             .context_headers([("trace".to_owned(), "t-1".to_owned())].into())
             .queue("bulk")
             .start_source(autumn_harvest::StartSource::Api)
-            .start_source_ref("ref-1");
+            .start_source_ref("ref-1")
+            .idempotency_key("key-1");
         let op = FrontOp::Start {
             workflow_name: "flow".to_owned(),
             input: Value::Null,
@@ -2576,6 +2585,7 @@ mod tests {
             queue,
             start_source,
             start_source_ref,
+            idempotency_key,
         } = options.into();
         assert_eq!(workflow_id, sent.workflow_id);
         assert_eq!(reuse_policy, sent.reuse_policy);
@@ -2587,6 +2597,7 @@ mod tests {
         assert_eq!(queue, sent.queue);
         assert_eq!(start_source, sent.start_source);
         assert_eq!(start_source_ref, sent.start_source_ref);
+        assert_eq!(idempotency_key, sent.idempotency_key);
     }
 
     /// Stands in for the durable agent: it takes one entity op and ends.

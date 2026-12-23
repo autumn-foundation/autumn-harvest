@@ -411,6 +411,9 @@ impl SqliteRuntime {
             activity_input_caps: HashMap::new(),
             max_workflow_pause_duration: DEFAULT_MAX_WORKFLOW_PAUSE_DURATION,
             run_ceilings: super::RunCeilings::default(),
+            start_idempotency_window_ms: super::start::window_ms(
+                autumn_harvest::start_idempotency::DEFAULT_START_IDEMPOTENCY_WINDOW,
+            ),
             payload_offloader: None,
             payload_ref_scope: None,
             payload_scope_off_logged: false,

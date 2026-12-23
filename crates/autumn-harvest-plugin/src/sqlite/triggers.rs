@@ -51,16 +51,19 @@ pub async fn start(
     workflow_name: &str,
     workflow_id: Option<String>,
     input: Value,
+    idempotency_key: Option<String>,
     queue: Option<&str>,
     provenance: Provenance,
 ) -> Response {
     if let Some(refusal) = ReservedWorkflowType::check(workflow_name) {
         return refusal.response();
     }
-    let handle = match files
-        .start(workflow_name, workflow_id.as_deref(), Some(&input))
-        .await
-    {
+    let route = super::slots::StartRoute {
+        workflow_id: workflow_id.as_deref(),
+        idempotency_key: idempotency_key.as_deref(),
+        input: Some(&input),
+    };
+    let handle = match files.start(workflow_name, route).await {
         Ok(handle) => handle,
         Err(error) => return error.into_response(),
     };
@@ -69,6 +72,7 @@ pub async fn start(
     options.queue = queue.map(str::to_owned);
     options.start_source = Some(provenance.source);
     options.start_source_ref = provenance.source_ref;
+    options.idempotency_key = idempotency_key;
     start_reply(&handle, workflow_name, input, options).await
 }
 

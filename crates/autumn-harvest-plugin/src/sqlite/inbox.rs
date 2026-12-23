@@ -270,7 +270,7 @@ impl Paging {
 pub enum Posted {
     /// A signal, a cancel or an await of the relay.
     Relay(InboxOp),
-    /// A write of a front process.
+    /// A write of a front process. It is boxed, as the larger variant.
     Front(Box<FrontOp>),
 }
 

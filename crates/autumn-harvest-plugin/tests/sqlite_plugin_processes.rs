@@ -88,6 +88,9 @@ const DECIDE_VAR: &str = "HARVEST_PROCESSES_CHILD_DECIDE_MS";
 /// The build id of the child, if set.
 const BUILD_VAR: &str = "HARVEST_PROCESSES_CHILD_BUILD";
 
+/// Set to bind the broker source [`orders_source`] to [`conn_flow`].
+const CONNECTOR_VAR: &str = "HARVEST_PROCESSES_CHILD_CONNECTOR";
+
 /// The config list of the child, as `[harvest.worker] queues` sets it.
 const WORKER_QUEUES_ENV: &str = "AUTUMN_HARVEST__WORKER__QUEUES";
 
@@ -146,6 +149,12 @@ async fn query_flow(ctx: &WorkflowContext, _input: Value) -> Result<(), String> 
         .await
         .map_err(|error| error.to_string())?;
     Ok(())
+}
+
+/// Ends at once. A broker message starts it.
+#[workflow]
+async fn conn_flow(_ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    Ok(input)
 }
 
 /// Waits for its signal, so its slot file stays open.
@@ -456,6 +465,8 @@ struct Knobs {
     sessions: bool,
     /// The build id of the process.
     build_id: Option<String>,
+    /// Whether the process binds [`orders_source`] to [`conn_flow`].
+    connector: bool,
 }
 
 impl Knobs {
@@ -470,6 +481,7 @@ impl Knobs {
                 .map(|raw| raw.split(',').map(ToOwned::to_owned).collect()),
             sessions: false,
             build_id: std::env::var(BUILD_VAR).ok(),
+            connector: std::env::var_os(CONNECTOR_VAR).is_some(),
         }
     }
 }
@@ -498,7 +510,8 @@ fn plugin(dir: &Path, scheduled: bool, knobs: &Knobs) -> HarvestPlugin {
             agent_compensation,
             backoff_flow,
             paced_flow,
-            built_flow
+            built_flow,
+            conn_flow
         ])
         .signals(vec![schema_go()])
         .activities(activities![
@@ -543,11 +556,60 @@ fn plugin(dir: &Path, scheduled: bool, knobs: &Knobs) -> HarvestPlugin {
     } else {
         plugin
     };
+    let plugin = with_connector(plugin, knobs);
     if scheduled {
         plugin.workflow_schedule(every_slot_each_second())
     } else {
         plugin
     }
+}
+
+/// The broker source of this process. It holds one message from its
+/// creation, so each process sees the same delivery.
+#[cfg(feature = "connectors")]
+fn orders_source() -> Arc<autumn_harvest_plugin::connector::MockSource> {
+    static SOURCE: OnceLock<Arc<autumn_harvest_plugin::connector::MockSource>> = OnceLock::new();
+    Arc::clone(SOURCE.get_or_init(|| {
+        let source = Arc::new(autumn_harvest_plugin::connector::MockSource::new("orders"));
+        source.push_kafka(0, 404, br#"{"order_id":"o-404"}"#);
+        source
+    }))
+}
+
+/// Maps each message to the run `conn-order`, with the message as input.
+#[cfg(feature = "connectors")]
+fn conn_mapper(
+    ctx: &autumn_harvest_plugin::connector::MessageCtx,
+) -> Result<
+    autumn_harvest_plugin::connector::MappedMessage,
+    autumn_harvest_plugin::connector::MappingError,
+> {
+    use autumn_harvest_plugin::connector::{MappedMessage, MappingError};
+    let payload: Value = serde_json::from_slice(&ctx.raw_body)
+        .map_err(|e| MappingError::Deserialize(e.to_string()))?;
+    Ok(MappedMessage {
+        workflow_id: WorkflowId::new("conn-order"),
+        payload,
+    })
+}
+
+/// Binds [`orders_source`] to [`conn_flow`] in the default
+/// `BrokerCoordinates` mode, when `knobs` asks for it.
+#[cfg(feature = "connectors")]
+fn with_connector(plugin: HarvestPlugin, knobs: &Knobs) -> HarvestPlugin {
+    use autumn_harvest_plugin::connector::SourceBinding;
+    if !knobs.connector {
+        return plugin;
+    }
+    let binding = SourceBinding::starts("orders", "orders", "conn_flow").map_raw(conn_mapper);
+    plugin.connector(binding, orders_source() as _)
+}
+
+/// A build with no connectors binds no source.
+#[cfg(not(feature = "connectors"))]
+const fn with_connector(plugin: HarvestPlugin, knobs: &Knobs) -> HarvestPlugin {
+    assert!(!knobs.connector, "a source needs the connectors feature");
+    plugin
 }
 
 fn control_pool(
@@ -1255,6 +1317,81 @@ async fn the_standby_takes_over_the_control_file_after_a_kill() {
     control.shutdown().await.expect("the control driver stops");
 }
 
+/// The runs of `workflow_name` in the file at `path`: each execution id
+/// and its state. A file that its driver has not built yet has no runs.
+#[cfg(feature = "connectors")]
+fn runs_in(path: &Path, workflow_name: &str) -> Vec<(String, String)> {
+    if !path.exists() {
+        return Vec::new();
+    }
+    let conn = rusqlite::Connection::open(path).expect("the slot file");
+    let Ok(mut statement) =
+        conn.prepare("SELECT exec_id, state FROM harvest_executions WHERE workflow_name = ?1")
+    else {
+        return Vec::new();
+    };
+    statement
+        .query_map([workflow_name], |row| Ok((row.get(0)?, row.get(1)?)))
+        .expect("the run rows")
+        .map(|row| row.expect("a run row"))
+        .collect()
+}
+
+/// The start idempotency claims of `workflow_name` in the file at `path`.
+fn claims_in(path: &Path, workflow_name: &str) -> i64 {
+    rusqlite::Connection::open(path)
+        .expect("the slot file")
+        .query_row(
+            "SELECT COUNT(*) FROM harvest_start_idempotency WHERE workflow_name = ?1",
+            [workflow_name],
+            |row| row.get(0),
+        )
+        .expect("the claim count")
+}
+
+/// A broker redelivery on another process starts no second run. The first
+/// process drives the control file, takes the message and starts the run,
+/// which ends. It dies before the ack reaches the broker. The standby takes
+/// the control file over, and the broker delivers the message again. The
+/// key of the coordinates dedups the start, so the slot file holds one run
+/// and one claim of that key.
+#[cfg(feature = "connectors")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broker_coordinates_redelivery_on_another_process_starts_one_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut sibling = Sibling::spawn_with(dir.path(), "drive", &[], &[(CONNECTOR_VAR, "1")]);
+    let knobs = Knobs {
+        connector: true,
+        ..Knobs::default()
+    };
+    let client = boot_knobs(dir.path(), false, &knobs);
+    let slot = router().pick_for_new_workflow("conn_flow", "conn-order");
+    let file = slot_file(&client, slot);
+    eventually(Duration::from_secs(30), "the end of the first run", || {
+        let runs = runs_in(&file, "conn_flow");
+        runs.len() == 1 && runs[0].1 == "COMPLETED"
+    })
+    .await;
+    let exec = runs_in(&file, "conn_flow")[0].0.clone();
+    assert!(
+        orders_source().acked().is_empty(),
+        "the standby takes no message"
+    );
+
+    sibling.kill();
+    let source = orders_source();
+    eventually(Duration::from_secs(30), "the ack of the redelivery", || {
+        !source.acked().is_empty()
+    })
+    .await;
+    let runs = runs_in(&file, "conn_flow");
+    assert_eq!(runs.len(), 1, "the redelivery starts no run: {runs:?}");
+    assert_eq!(runs[0].0, exec, "{runs:?}");
+    assert_eq!(claims_in(&file, "conn_flow"), 1, "one claim names the run");
+    assert_replays(history_in(&file, &exec), conn_flow_info()).await;
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
 /// Each slot fires its schedule once per slot time under two processes.
 /// The driver of each file fires it, and the survivor goes on after the
 /// sibling dies. Twin of the Postgres scheduler HA test, where two ticks on
@@ -1526,6 +1663,48 @@ async fn worker_enabled_false_boots_and_its_start_runs_on_the_driver_process() {
     );
     assert_eq!(status, 202, "{body}");
     assert_eq!(body["signal_delivered"], true, "{body}");
+    eventually(Duration::from_secs(10), "the run completes", || {
+        state_in(&file, &exec).as_deref() == Some("COMPLETED")
+    })
+    .await;
+    assert_replays(history_in(&file, &exec), park_flow_info()).await;
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A keyed start of a front reserves its key on the driver process. The key
+/// routes the start to one slot file, and the second start with that key
+/// answers the first run as a dedup. Twin of the Postgres API replica, whose
+/// keyed start a worker process dedups.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_keyed_start_dedups_on_the_driver_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let request = json!({ "input": null, "idempotency_key": "front-key-1" });
+
+    let (status, first) = front.call("POST", "/harvest/workflows/park_flow/start", &request);
+    assert_eq!(status, 201, "{first}");
+    assert_eq!(first["started_fresh"], true, "{first}");
+    assert_eq!(first["deduplicated"], false, "{first}");
+    let exec = first["execution_id"].as_str().expect("an id").to_owned();
+
+    let (status, second) = front.call("POST", "/harvest/workflows/park_flow/start", &request);
+    assert_eq!(status, 200, "{second}");
+    assert_eq!(second["execution_id"], exec.as_str(), "{second}");
+    assert_eq!(second["started_fresh"], false, "{second}");
+    assert_eq!(second["deduplicated"], true, "{second}");
+
+    let slot = router().pick_for_idempotency_key("park_flow", "front-key-1");
+    let file = slot_file(&client, slot);
+    assert_eq!(state_in(&file, &exec).as_deref(), Some("RUNNING"));
+    assert_eq!(claims_in(&file, "park_flow"), 1, "one claim of the key");
+
+    let (status, body) = front.call(
+        "POST",
+        &format!("/harvest/workflows/{exec}/signal/go"),
+        &Value::Null,
+    );
+    assert_eq!(status, 202, "{body}");
     eventually(Duration::from_secs(10), "the run completes", || {
         state_in(&file, &exec).as_deref() == Some("COMPLETED")
     })
@@ -2861,6 +3040,7 @@ const fn watching() -> Knobs {
         queues: None,
         sessions: false,
         build_id: None,
+        connector: false,
     }
 }
 
@@ -5092,6 +5272,7 @@ async fn a_front_preflight_credits_the_queues_that_live_processes_serve() {
         queues: Some(vec!["default".to_owned()]),
         sessions: false,
         build_id: None,
+        connector: false,
     };
     let client = boot_knobs(dir.path(), false, &knobs);
     let mut front = Sibling::spawn(dir.path(), "front", &[]);
