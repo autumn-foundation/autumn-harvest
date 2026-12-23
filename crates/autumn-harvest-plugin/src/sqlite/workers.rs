@@ -1179,7 +1179,7 @@ mod tests {
             now: 20,
         };
         let crashed = claim("crashed", "h", 30, vec![file("slot:04096", None)]);
-        assert!(kept(&crashed, &drivers).is_empty());
+        assert_eq!(kept(&crashed, &drivers), [] as [String; 0]);
         let reader = claim(
             "reader",
             "h",
@@ -1227,7 +1227,7 @@ mod tests {
             now: 40,
         };
         let worker = claim("a", "host-a", 30, vec![file("slot:04096", Some(3))]);
-        assert!(kept(&worker, &drivers).is_empty());
+        assert_eq!(kept(&worker, &drivers), [] as [String; 0]);
     }
 
     /// A file under a slot owner stays only on a live lease in the store.
@@ -1247,13 +1247,13 @@ mod tests {
         };
         assert_eq!(check(Some(&[lease("host-a", 3, 100)])), vec!["slot:04096"]);
         // Another owner claimed the slot.
-        assert!(check(Some(&[lease("host-b", 4, 100)])).is_empty());
+        assert_eq!(check(Some(&[lease("host-b", 4, 100)])), [] as [String; 0]);
         // The same owner claimed it again under a new epoch.
-        assert!(check(Some(&[lease("host-a", 4, 100)])).is_empty());
+        assert_eq!(check(Some(&[lease("host-a", 4, 100)])), [] as [String; 0]);
         // The lease lapsed.
-        assert!(check(Some(&[lease("host-a", 3, 40)])).is_empty());
+        assert_eq!(check(Some(&[lease("host-a", 3, 40)])), [] as [String; 0]);
         // The store cannot be read.
-        assert!(check(None).is_empty());
+        assert_eq!(check(None), [] as [String; 0]);
     }
 
     /// `driven_files` keeps the epoch only when the file has one, and a row
@@ -1267,6 +1267,6 @@ mod tests {
             json!([{ "file": "control" }, { "file": "slot:04096", "epoch": 3 }])
         );
         assert_eq!(driven_files_of(&text), files);
-        assert!(driven_files_of("nope").is_empty());
+        assert_eq!(driven_files_of("nope"), [] as [DrivenFile; 0]);
     }
 }
