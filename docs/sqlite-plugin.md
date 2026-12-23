@@ -1121,7 +1121,7 @@ stores, so it can be a subset of the Postgres body.
 | `GET /workflows/{id}` | the run and the first 100 events |
 | `GET /workflows/{id}/history` | `after`, `limit`, `event_type` |
 | `GET /workflows/{id}/result` | `wait` |
-| `POST /workflows/{workflow_name}/start` | `workflow_id`, `input`, `memo`, `search_attrs`, `reuse_policy`, `completion_callbacks`, `context_headers`. A value of `completion_callbacks` that does not decode answers `400`, and a target that the allowlist refuses answers `422`, as on Postgres. A start that a debounce, a batch or a throttle holds answers `202` with the Postgres body. A quota refusal answers `429`. A DAG answers `400`. Each call adds the Postgres audit row |
+| `POST /workflows/{workflow_name}/start` | `workflow_id`, `input`, `memo`, `search_attrs`, `reuse_policy`, `queue`, `completion_callbacks`, `context_headers`. A value of `completion_callbacks` that does not decode answers `400`, and a target that the allowlist refuses answers `422`, as on Postgres. A start that a debounce, a batch or a throttle holds answers `202` with the Postgres body. A quota refusal answers `429`. A DAG answers `400`. Each call adds the Postgres audit row |
 | `POST /workflows/{workflow_name}/signal-with-start` | A DAG answers `400`. Each call adds the Postgres audit row |
 | `POST /workflows/{id}/signal/{signal_name}` | `Idempotency-Key` header or `idempotency_key` query. Each call adds one audit row on the run that took the signal. A malformed id or an unknown run adds one failed row |
 | `POST /workflows/{id}/cancel`, `/terminate` | optional `reason`. Each call adds one audit row on the run that it stopped. A malformed id or an unknown run adds one failed row |
@@ -1585,9 +1585,9 @@ coverage. So the body has the Postgres shape.
   that no file serves reads no run. The shard is unavailable with the
   reason `shard pool is not configured`, and the status is `partial`, as on
   Postgres.
-- `queue_name` is `null`, and no start provenance is exported. The drive
-  of a run feeds neither to the workflow, so an export that carried one
-  would make a replay diverge.
+- `queue_name` is the stored queue of the run, as on Postgres. No start
+  provenance is exported. The drive of a run feeds none to the workflow, so
+  an export that carried one would make a replay diverge.
 - `context_headers` holds the stored headers of the run, as on Postgres. A
   run with no headers exports `null`. This backend stores the headers in
   the clear, so no codec decodes them.
@@ -1609,8 +1609,8 @@ reads it unchanged.
   keeps its whole in-flight count in the manifest.
 - A canary run never enters the sample. The read compares the core canary
   prefix as a prefix, never as a `LIKE` pattern.
-- A fixture carries the context headers of the run, but no queue name and
-  no start provenance, as on the batch export.
+- A fixture carries the context headers and the queue of the run, but no
+  start provenance, as on the batch export.
 - Each file is one shard, and the sample reads every file. A `shard_id`
   that no file serves reads as unavailable. The body status is then
   `partial`, and the manifest status is `unavailable`.
@@ -1736,8 +1736,8 @@ Four rules differ:
 
 - `wait_for_stage` takes `completed` only, and `timeout_secs` is refused.
   The update completes in the request, so there is nothing to wait for.
-- `queue`, `memo`, `search_attrs` and `execution_timeout_secs` are refused
-  by name, as on signal-with-start.
+- `memo`, `search_attrs` and `execution_timeout_secs` are refused by name,
+  as on signal-with-start. The `queue` of a fresh run is stored.
 - A fresh start of a workflow with a throttle or a batch is refused with
   `400`. The Postgres route refuses only a debounce. An attach passes on
   both backends.
@@ -2184,16 +2184,17 @@ ones.
   table, so a retried start would run twice.
 - **Webhooks.** A delivery starts or signals through the handle, and
   answers the Postgres envelope. A `SignalsWithStart` target dedupes on the
-  binding and the delivery id. Each dispatch writes one audit row to the
+  binding and the delivery id. The `queue` of the binding is the queue of
+  a new run, as on Postgres. Each dispatch writes one audit row to the
   Harvest file.
 - **Connectors.** The consumer loops start after the driver, and stop
-  before it. A poison message lands in `harvest_connector_dead_letters` in
+  before it. The `queue` of a binding is the queue of a new run, as on
+  Postgres. A poison message lands in `harvest_connector_dead_letters` in
   the Harvest file. A redelivery adds no second record. The loops record no
   metric, because SQLite has no telemetry registry.
 
 | Refused at build | Why |
 | --- | --- |
-| `#[webhook(queue = ..)]`, `SourceBinding::queue` | one writer drains every queue |
 | a `Starts` connector binding in `BrokerCoordinates` mode, the default | SQLite has no start-idempotency table. Set `IdempotencyMode::WorkflowId` |
 
 Before startup each surface answers `503`, never the Postgres path. A
@@ -2230,7 +2231,7 @@ Postgres, and that page is one of those that stay off.
 - A route refuses a query parameter that it does not read with a `400`.
   Postgres ignores it. `/history` ignores it, as on Postgres. `/result`
   refuses it on both backends. A start option this backend cannot honour, such as
-  `queue`, `priority`, `start_at` or the `Idempotency-Key` header, is a `400`
+  `priority`, `start_at` or the `Idempotency-Key` header, is a `400`
   that names it. Neither is ever an empty `200`.
 - An empty request body is the default body. Postgres needs a JSON body.
 - A signal idempotency key dedupes across the whole run chain. Postgres
@@ -2356,7 +2357,7 @@ no-op would let an app believe a protection or a feature is on.
 
 | Option or mode | Issue |
 | --- | --- |
-| A webhook or connector `queue`, and a `Starts` connector binding in `BrokerCoordinates` mode | [#2948](https://github.com/autumn-foundation/autumn-harvest/issues/2948): see [MCP, webhooks and connectors](#mcp-webhooks-and-connectors) |
+| A `Starts` connector binding in `BrokerCoordinates` mode | [#2948](https://github.com/autumn-foundation/autumn-harvest/issues/2948): see [MCP, webhooks and connectors](#mcp-webhooks-and-connectors) |
 | `harvest.sqlite.path`, `sqlite_per_tenant()` or `sqlite_slots` with `harvest.mode = "split"` / `"external"` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472): no effect in that mode |
 | `sqlite_slots` together with `sqlite_per_tenant()` | both modes write slot keys to one wake table. See [Slot mode](#slot-mode) |
 | `sqlite_per_tenant()` in an app with no `[database.fleet]` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472) |

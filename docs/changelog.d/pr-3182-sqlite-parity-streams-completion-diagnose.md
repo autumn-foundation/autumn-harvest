@@ -704,6 +704,16 @@ transaction keeps at most 256 runs again. Tests:
 of `triage_terms` sat above `progress_term`, and `triage_terms` had none.
 Each function now has its own doc. No code changes.
 
+**A SQLite run stores its queue.** A run on SQLite stores the queue of its
+start in a `queue_name` column, as on Postgres. The start route, the two
+with-start routes, a schedule, its override, a webhook and a connector
+binding set it. A successor, a retry, a child, a fork and a rerun keep it,
+and `ctx.queue_name()` reports it. An activity call with no queue takes
+the declared default queue of the activity. The build and the schedule
+store no longer refuse a queue. One driver still drains every queue. Tests:
+`queues`, `default_queue_is_honored` and
+`a_webhook_queue_and_a_connector_queue_reach_the_run`.
+
 **A SQLite front write keeps the refusal body of the driver.** A front
 process, or a request for a file that a sibling drives, sends its write
 through the inbox. A refusal crossed as a status and a text only, so the

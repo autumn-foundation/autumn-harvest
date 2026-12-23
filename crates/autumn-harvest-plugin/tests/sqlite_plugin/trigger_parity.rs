@@ -92,11 +92,6 @@ fn map_approval(_ctx: &WebhookCtx, _evt: Value) -> Result<WorkflowId, String> {
     Ok(WorkflowId::new("approval-shared"))
 }
 
-#[webhook(path = "/hooks/queued", starts = "order_flow", queue = "fast")]
-fn map_queued(_ctx: &WebhookCtx, evt: OrderEvent) -> Result<WorkflowId, String> {
-    Ok(WorkflowId::new(evt.order_id))
-}
-
 fn sign(body: &[u8]) -> String {
     format!("sha256={}", hmac_sha256_hex(SECRET.as_bytes(), body))
 }
@@ -249,14 +244,6 @@ async fn a_webhook_signal_with_start_dedupes_a_redelivery() {
     assert_eq!(runs_of(&client, "approval_flow").await.len(), 1);
 }
 
-/// A webhook `queue` has no SQLite meaning, so the build refuses it.
-#[test]
-fn a_webhook_queue_fails_the_build() {
-    let dir = tempfile::tempdir().unwrap();
-    let message = build_panic(base().webhooks(webhooks![map_queued]), dir.path());
-    assert!(message.contains("queue"), "{message}");
-}
-
 // ── Connectors ───────────────────────────────────────────────────────────────
 
 fn order_mapper(ctx: &MessageCtx) -> Result<MappedMessage, MappingError> {
@@ -375,19 +362,6 @@ async fn a_connector_signal_with_start_dedupes_a_redelivery() {
         .json();
     let signals = history.to_string().matches("SignalReceived").count();
     assert_eq!(signals, 1, "one signal for two deliveries: {history}");
-}
-
-/// A connector `queue` has no SQLite meaning, so the build refuses it.
-#[test]
-fn a_connector_queue_fails_the_build() {
-    let dir = tempfile::tempdir().unwrap();
-    let source = Arc::new(MockSource::new("orders"));
-    let binding = SourceBinding::starts("orders", "orders", "order_flow")
-        .map_raw(order_mapper)
-        .idempotency_mode(IdempotencyMode::WorkflowId)
-        .queue("fast");
-    let message = build_panic(base().connector(binding, source as _), dir.path());
-    assert!(message.contains("SourceBinding::queue"), "{message}");
 }
 
 /// A `Starts` binding in `BrokerCoordinates` mode, the default, needs a

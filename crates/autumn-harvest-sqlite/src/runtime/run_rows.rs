@@ -86,6 +86,9 @@ pub(super) struct RunFields<'a> {
     pub(super) completion_callbacks: Option<&'a Value>,
     /// The ambient context headers of a caller start.
     pub(super) context_headers: Option<&'a std::collections::HashMap<String, String>>,
+    /// The task queue of a caller start. The start copies it into the
+    /// [`store::RunConfig`] of the run, which stores it.
+    pub(super) queue: Option<&'a str>,
 }
 
 /// Insert a `RUNNING` row for `exec` and its `WorkflowStarted` event. A
@@ -193,6 +196,7 @@ pub(super) fn successor_config(
         tenant: config.tenant,
         chain_execution_timeout_ms: chain_ms,
         chain_deadline_at,
+        queue_name: config.queue_name,
     }
 }
 

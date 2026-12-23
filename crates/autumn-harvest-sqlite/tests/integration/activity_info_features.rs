@@ -622,3 +622,65 @@ async fn late_registered_activity_within_deadline_completes_normally() {
          resolution:\n{history:?}"
     );
 }
+
+// ── HONORED: default_queue ────────────────────────────────────────────────────
+//
+// A call with no queue runs on the default queue of the activity, as the
+// Postgres enqueue resolves it from the registry. A call with a queue keeps
+// its queue. The typed path sends the default queue on the command. An
+// activity with no default queue runs on `default`.
+#[activity(queue = "etl")]
+async fn etl_job(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+#[workflow]
+async fn default_queue_wf(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    let mut sum = 0;
+    for queue in ["", "reports"] {
+        sum += ctx
+            .execute_activity_raw("etl_job", json!(n), queue)
+            .await
+            .map_err(|e| e.to_string())?
+            .as_i64()
+            .unwrap_or_default();
+    }
+    sum += ctx
+        .execute_activity::<_, i64>(&etl_job_info(), n)
+        .await
+        .map_err(|e| e.to_string())?;
+    sum += ctx
+        .execute_activity_raw("plain_job", json!(n), "")
+        .await
+        .map_err(|e| e.to_string())?
+        .as_i64()
+        .unwrap_or_default();
+    Ok(sum)
+}
+
+#[tokio::test]
+async fn default_queue_is_honored() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, path) = super::dispatch_support::file_runtime(&dir);
+    rt.register_workflow(&default_queue_wf_info());
+    rt.register_activity_with_body(&etl_job_info(), Ok);
+    rt.register_activity_raw("plain_job", autumn_harvest_sqlite::ActivitySpec::new(1, Ok));
+    let exec = rt.start_workflow("default_queue_wf", json!(2)).unwrap();
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v.as_i64() == Some(8)),
+        "{state:?}"
+    );
+    let queues: Vec<String> = super::dispatch_support::task_column(&path, exec, "queue")
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect();
+    assert_eq!(queues, vec!["etl", "reports", "etl", "default"]);
+    let history = rt.load_history(exec).unwrap();
+    super::dispatch_support::assert_replays(
+        "default_queue_wf",
+        default_queue_wf_info().handler,
+        history,
+    )
+    .await;
+}

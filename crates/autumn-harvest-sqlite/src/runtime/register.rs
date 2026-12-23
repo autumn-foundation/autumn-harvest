@@ -142,8 +142,8 @@ impl SqliteRuntime {
     ///   to this registry entry at CLAIM time (issue #1069).
     ///   `default_start_to_close`: the TYPED path sends the command's
     ///   `start_to_close_override`, and the RAW path uses the same claim-time
-    ///   registry fallback. `default_queue` is recorded. Its routing is a gap,
-    ///   because one writer drains every queue.
+    ///   registry fallback. `default_queue` is the queue of a call with an
+    ///   empty queue, as on Postgres.
     ///   The dispatch options are honored as on Postgres:
     ///   `default_heartbeat_timeout`, `default_schedule_to_start`,
     ///   `circuit_breaker`, `rate_limit_*`, `max_concurrent`, `requires`, and
@@ -329,6 +329,7 @@ impl SqliteRuntime {
                 // at claim time too (class-audit sibling of `default_retry_policy`).
                 start_to_close: info.default_start_to_close,
                 dispatch,
+                default_queue: info.default_queue,
             },
         );
     }

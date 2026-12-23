@@ -158,6 +158,7 @@ impl SqliteRuntime {
             tenant,
             completion_callbacks,
             context_headers,
+            queue,
         } = options;
         let fields = RunFields {
             memo: memo.as_ref(),
@@ -165,6 +166,7 @@ impl SqliteRuntime {
             tenant: tenant.as_deref(),
             completion_callbacks: completion_callbacks.as_ref(),
             context_headers: context_headers.as_ref(),
+            queue: queue.as_deref(),
         };
         self.start_workflow_with_policy_inner(
             workflow_name,
@@ -281,8 +283,9 @@ impl SqliteRuntime {
             self.seal_key_if_overdue(workflow_name, id)?;
         }
         let now = (self.now_fn)().as_millisecond();
-        let mut config = self.start_config(workflow_name, now)?;
-        config.tenant = fields.tenant.map(str::to_owned);
+        let config = self
+            .start_config(workflow_name, now)?
+            .of_caller(fields.tenant, fields.queue);
         let tx = self.conn.transaction()?;
         let effects = super::completion::terminal_effects!(self);
         let outcome = start_in_tx(

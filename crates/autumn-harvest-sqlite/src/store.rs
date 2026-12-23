@@ -70,6 +70,9 @@ pub struct RunConfig {
     /// The epoch-millisecond chain deadline. It is anchored at the start of
     /// the first run of the chain. `None` = no chain deadline.
     pub chain_deadline_at: Option<i64>,
+    /// The task queue of the run. `None` stores `default`, the Postgres
+    /// column default. A successor, a retry and a child copy it.
+    pub queue_name: Option<String>,
 }
 
 /// Insert a `RUNNING` row with no timeout and no retry. The unit tests use it.
@@ -102,8 +105,9 @@ pub fn insert_execution_with_config(
         "INSERT INTO harvest_executions (exec_id, workflow_name, workflow_id, input_json, state, \
            execution_timeout_ms, deadline_at, start_at, workflow_attempt, retry_policy_json, \
            retry_of_exec_id, sla_ms, sla_deadline_at, tenant, start_pending, \
-           chain_execution_timeout_ms, chain_deadline_at) \
-         VALUES (?1, ?2, ?3, ?4, 'RUNNING', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1, ?14, ?15)",
+           chain_execution_timeout_ms, chain_deadline_at, queue_name) \
+         VALUES (?1, ?2, ?3, ?4, 'RUNNING', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1, ?14, ?15, \
+           COALESCE(?16, 'default'))",
     )?
     .execute(params![
         exec_id.to_string(),
@@ -121,6 +125,7 @@ pub fn insert_execution_with_config(
         config.tenant,
         config.chain_execution_timeout_ms,
         config.chain_deadline_at,
+        config.queue_name,
     ])?;
     Ok(())
 }
@@ -151,6 +156,23 @@ pub fn insert_child_execution(
 }
 
 impl RunConfig {
+    /// This config with the verified tenant and the queue of a caller
+    /// start. The run stores both.
+    #[must_use]
+    pub fn of_caller(self, tenant: Option<&str>, queue: Option<&str>) -> Self {
+        Self {
+            tenant: tenant.map(str::to_owned),
+            queue_name: queue.map(str::to_owned),
+            ..self
+        }
+    }
+
+    /// The queue of the run. A config with no queue runs on `default`, the
+    /// Postgres column default.
+    pub fn queue(&self) -> &str {
+        self.queue_name.as_deref().unwrap_or("default")
+    }
+
     /// The timeout and the deadline that a workflow context gets, so
     /// `ctx.deadline()` reads the same values on a drive, an update and a
     /// query.
@@ -241,7 +263,7 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
              retry_policy_json, retry_of_exec_id, local_retry_at, cancel_reason, \
              cancel_from_seq, input_json, workflow_name, workflow_id, parent_exec_id, \
              sla_ms, sla_deadline_at, start_pending, tenant, chain_execution_timeout_ms, \
-             chain_deadline_at, started_at, context_headers \
+             chain_deadline_at, started_at, context_headers, queue_name \
              FROM harvest_executions WHERE exec_id = ?1",
         )?
         .query_row(params![exec_id.to_string()], |r| {
@@ -260,6 +282,7 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
                     r.get::<_, Option<String>>(17)?,
                     r.get::<_, Option<i64>>(18)?,
                     r.get::<_, Option<i64>>(19)?,
+                    r.get::<_, String>(22)?,
                 ),
                 r.get::<_, Option<String>>(8)?,
                 r.get::<_, Option<i64>>(9)?,
@@ -396,6 +419,7 @@ type RunConfigColumns = (
     Option<String>,
     Option<i64>,
     Option<i64>,
+    String,
 );
 
 /// Build a [`RunConfig`] from its stored columns.
@@ -413,6 +437,7 @@ fn run_config_of(columns: RunConfigColumns) -> SqliteResult<RunConfig> {
         tenant,
         chain_execution_timeout_ms,
         chain_deadline_at,
+        queue_name,
     ) = columns;
     let retry_of = retry_of
         .map(|id| {
@@ -433,6 +458,7 @@ fn run_config_of(columns: RunConfigColumns) -> SqliteResult<RunConfig> {
         tenant,
         chain_execution_timeout_ms,
         chain_deadline_at,
+        queue_name: Some(queue_name),
     })
 }
 
@@ -442,7 +468,7 @@ pub fn run_config(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<RunCo
         .prepare_cached(
             "SELECT execution_timeout_ms, deadline_at, start_at, workflow_attempt, \
              retry_policy_json, retry_of_exec_id, local_retry_at, sla_ms, sla_deadline_at, \
-             tenant, chain_execution_timeout_ms, chain_deadline_at \
+             tenant, chain_execution_timeout_ms, chain_deadline_at, queue_name \
              FROM harvest_executions WHERE exec_id = ?1",
         )?
         .query_row(params![exec_id.to_string()], |r| {
@@ -459,6 +485,7 @@ pub fn run_config(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<RunCo
                 r.get::<_, Option<String>>(9)?,
                 r.get::<_, Option<i64>>(10)?,
                 r.get::<_, Option<i64>>(11)?,
+                r.get::<_, String>(12)?,
             ))
         })
         .optional()?
@@ -1763,6 +1790,7 @@ mod tests {
             tenant: Some("acme".to_string()),
             chain_execution_timeout_ms: Some(60_000),
             chain_deadline_at: Some(61_000),
+            queue_name: Some("bulk".to_string()),
         };
         super::insert_execution(&conn, parent, "wf", "order-1", &json!({"n": 1})).unwrap();
         super::insert_child_execution(&conn, child, "kid", &json!([2]), (parent, None), &config)

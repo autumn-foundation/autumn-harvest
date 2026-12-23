@@ -631,6 +631,7 @@ async fn an_update_with_start_records_its_start_once() {
             update_id: UpdateId::new(),
             idempotency_key: None,
             tenant: None,
+            queue: None,
         })
         .await
         .unwrap();
@@ -789,6 +790,7 @@ async fn a_signal_with_start_records_its_start_once() {
         signal_payload: json!(null),
         idempotency_key: None,
         tenant: None,
+        queue: None,
     };
     let first = f.rt.signal_with_start(request()).unwrap();
     assert!(first.started_fresh);

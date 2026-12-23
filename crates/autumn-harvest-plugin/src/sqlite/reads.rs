@@ -1253,6 +1253,7 @@ pub(super) async fn history_export(
         execution_timeout,
         deadline_at,
         context_headers: replay.context_headers().map(headers_value),
+        queue_name: Some(replay.queue_name().to_owned()),
         ..export_run_defaults(exec, shard)
     };
     let mut outcome = autumn_harvest::payload_codec::LossyDecodeOutcome::default();
@@ -1273,12 +1274,12 @@ pub(super) async fn history_export(
 }
 
 /// The export fields that this backend never stores, and no context
-/// headers.
+/// headers or queue.
 ///
-/// The drive of a run feeds no queue name and no start provenance to the
-/// workflow context. An export that carried one would make a replay diverge
-/// from the run, so each one stays `None`. Each caller sets the stored
-/// context headers of the run with [`headers_value`].
+/// The drive of a run feeds no start provenance to the workflow context. An
+/// export that carried one would make a replay diverge from the run, so it
+/// stays `None`. Each caller sets the stored queue of the run, and its
+/// context headers with [`headers_value`].
 const fn export_run_defaults(exec: ExecutionId, shard_id: i32) -> HistoryExportRun {
     HistoryExportRun {
         workflow_name: String::new(),
@@ -1429,6 +1430,7 @@ impl HistoryBundleSource for SqliteHistorySource<'_> {
                     state: row.state,
                     parent_execution_id: row.parent,
                     context_headers: row.context_headers.as_ref().map(headers_value),
+                    queue_name: Some(row.queue_name),
                     ..export_run_defaults(row.exec_id, shard_id)
                 },
                 last_history_event_at: row.last_history_event_at,
@@ -1477,6 +1479,7 @@ impl HistoryBundleSource for SqliteHistorySource<'_> {
                     state: row.state,
                     parent_execution_id: row.parent,
                     context_headers: row.context_headers.as_ref().map(headers_value),
+                    queue_name: Some(row.queue_name),
                     ..export_run_defaults(row.exec_id, shard_id)
                 },
                 started_at: row.started_at,

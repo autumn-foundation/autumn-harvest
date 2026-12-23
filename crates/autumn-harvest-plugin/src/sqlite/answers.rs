@@ -453,6 +453,7 @@ async fn compensation(
         signal_name: UNDO_REQUEST_TREE.to_owned(),
         signal_payload: payload,
         idempotency_key: None,
+        queue: None,
     };
     let (response, error) = signal_with_start_outcome(&handle, request).await;
     audit_delivery(&state, &audit, error.as_deref()).await;

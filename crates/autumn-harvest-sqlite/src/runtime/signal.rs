@@ -237,6 +237,7 @@ impl SqliteRuntime {
             signal_payload,
             idempotency_key,
             tenant,
+            queue,
         } = request;
         // The depth cap binds an attach too. Each check below recurses over a
         // payload, or drops it by recursion on a refusal.
@@ -256,8 +257,9 @@ impl SqliteRuntime {
         self.seal_key_if_overdue(workflow_name, workflow_id)?;
         let clock = (self.now_fn)();
         let now = clock.as_millisecond();
-        let mut config = self.start_config(workflow_name, now)?;
-        config.tenant = tenant.map(str::to_owned);
+        let config = self
+            .start_config(workflow_name, now)?
+            .of_caller(tenant, queue);
         // Checked only where they apply: the input when a run is created, the
         // signal after the key probe (issue #2467).
         let input_check = self.workflow_infos.get(workflow_name).cloned();

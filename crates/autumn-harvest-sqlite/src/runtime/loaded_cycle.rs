@@ -362,6 +362,9 @@ impl SqliteRuntime {
         );
         // Issue #2029: `ctx.deadline()` reports the stored deadline.
         (span_meta.execution_timeout, span_meta.deadline_at) = config.context_deadline();
+        // `ctx.queue_name()` reports the queue of the run, as the Postgres
+        // worker reports the queue of the claimed task.
+        config.queue().clone_into(&mut span_meta.queue_name);
         // The workflow drive and the suspension below go on the heap, so this
         // frame holds no copy of them in a debug build (issue #2752).
         // The executor reads the history and gives it back. So the cycle

@@ -105,6 +105,7 @@ async fn a_delivered_keyed_signal_stays_a_duplicate_after_the_schema_tightens() 
             signal_payload: json!(42),
             idempotency_key: Some("k1"),
             tenant: None,
+            queue: None,
         })
         .unwrap();
     assert!(!again.signal_delivered);
@@ -122,6 +123,7 @@ async fn signal_with_start_checks_the_input_only_when_it_creates_a_run() {
         signal_payload: json!({}),
         idempotency_key: None,
         tenant: None,
+        queue: None,
     };
     // A fresh run with an input that breaks the schema is refused, and
     // nothing is written.

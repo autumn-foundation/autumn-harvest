@@ -282,9 +282,9 @@ impl SqliteRuntime {
                 fields: RunFields {
                     memo: memo.as_ref(),
                     search_attrs: search_attrs.as_ref(),
-                    tenant: None,
                     completion_callbacks: completion_callbacks.as_ref(),
                     context_headers: source.context_headers.as_ref(),
+                    ..RunFields::default()
                 },
                 input_check: None,
                 admission,

@@ -304,6 +304,7 @@ impl SqliteRuntime {
             update_id,
             idempotency_key,
             tenant,
+            queue,
         } = request;
         // The depth cap binds an attach and a keyed retry too. Each check below
         // recurses over a payload, or drops it by recursion on a refusal.
@@ -333,8 +334,9 @@ impl SqliteRuntime {
         // An overdue prior ends first, so the call replaces it.
         self.seal_key_if_overdue(workflow_name, workflow_id)?;
         let now = (self.now_fn)().as_millisecond();
-        let mut config = self.start_config(workflow_name, now)?;
-        config.tenant = tenant.map(str::to_owned);
+        let config = self
+            .start_config(workflow_name, now)?
+            .of_caller(tenant, queue);
         let deferrable = self.refuse_deferrable(workflow_name, &input);
         let mut scope = StartScope::begin(self)?;
         let effects = super::completion::terminal_effects!(scope);
@@ -379,17 +381,9 @@ impl SqliteRuntime {
         if !started.created {
             // An attach writes nothing here. The plain update path admits.
             scope.end(true)?;
-            let admitted = self
-                .admit_update(exec, update_name, update_input, update_id)
-                .await?;
-            return Ok(UpdateWithStartOutcome {
-                exec_id: exec,
-                state: store::execution_state(&self.conn, exec)?,
-                started_fresh: false,
-                update_id,
-                update_admitted: true,
-                result: Some(admitted.result),
-            });
+            return self
+                .attach_update(exec, update_name, update_input, update_id)
+                .await;
         }
         // A caller can drop this future while the handler runs. The scope
         // then rolls the start back when it drops.
@@ -404,6 +398,26 @@ impl SqliteRuntime {
             update_id,
             update_admitted: true,
             result: Some(result?),
+        })
+    }
+
+    /// Admit the update `update_id` to the live run `exec` that an
+    /// update-with-start attached to.
+    async fn attach_update(
+        &mut self,
+        exec: ExecutionId,
+        name: &str,
+        input: Value,
+        update_id: UpdateId,
+    ) -> SqliteResult<UpdateWithStartOutcome> {
+        let admitted = self.admit_update(exec, name, input, update_id).await?;
+        Ok(UpdateWithStartOutcome {
+            exec_id: exec,
+            state: store::execution_state(&self.conn, exec)?,
+            started_fresh: false,
+            update_id,
+            update_admitted: true,
+            result: Some(admitted.result),
         })
     }
 
@@ -479,7 +493,8 @@ impl SqliteRuntime {
         let parent = store::parent_link(&self.conn, exec)?.map(|(parent, _)| parent);
         // The drive's deadline, so `ctx.deadline()` replays the same branch
         // (issue #2029).
-        let (timeout, deadline) = store::run_config(&self.conn, exec)?.context_deadline();
+        let config = store::run_config(&self.conn, exec)?;
+        let (timeout, deadline) = config.context_deadline();
         // The drive's headers, so a header branch replays the same path.
         let headers = store::context_headers(&self.conn, exec)?.unwrap_or_default();
         // The same policy as the drive, so `should_continue_as_new` replays the
@@ -497,6 +512,8 @@ impl SqliteRuntime {
         .with_execution_timeout(timeout)
         .with_deadline(deadline)
         .with_context_headers(headers)
+        // The queue of the run, as the drive reports it.
+        .with_queue_name(config.queue())
         // The same shard and router as the drive, so a child spawn replays
         // the same id and the same refusal.
         .with_current_shard_id(Some(self.id_mint().context_shard_id()))

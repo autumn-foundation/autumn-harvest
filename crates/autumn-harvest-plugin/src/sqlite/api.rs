@@ -9,8 +9,8 @@
 //! `tests/support/wire_contract.rs` holds the checks of the contract. The
 //! SQLite suite and the Postgres integration tests both run them.
 //!
-//! A request option that this backend cannot honour, such as `queue` or
-//! `start_at`, is a `400` for the same reason.
+//! A request option that this backend cannot honour, such as `start_at`,
+//! is a `400` for the same reason.
 //!
 //! The #1802 mutation gate wraps the router, as on Postgres. Outside `dev`, a
 //! mutating call needs a declared auth boundary, an admin session or the
@@ -1761,7 +1761,6 @@ struct SqliteStartBody {
 impl SqliteStartBody {
     fn refuse_unsupported(&self) -> Result<(), AutumnError> {
         refuse_unsupported(&[
-            ("queue", self.queue.is_some()),
             (
                 "execution_timeout_secs",
                 self.execution_timeout_secs.is_some(),
@@ -2023,6 +2022,9 @@ pub(super) async fn start(
     options.search_attributes = request.search_attrs.unwrap_or_default();
     options.completion_callbacks = request.completion_callbacks;
     options.context_headers = request.context_headers;
+    // The run stores the queue of the body. A body with no queue runs on
+    // `default`: the build refuses worker queues, so Postgres picks it too.
+    options.queue = request.queue;
     // The binding layer sets the verified tenant, and the new run keeps it.
     // The body cannot set a tenant (issue #1977).
     options.tenant = verified.map(|axum::Extension(tenant)| tenant.as_str().to_owned());
@@ -2237,7 +2239,6 @@ async fn signal_with_start(
         return Ok(response);
     }
     refuse_unsupported(&[
-        ("queue", body.queue.is_some()),
         ("memo", body.memo.is_some()),
         ("search_attrs", body.search_attrs.is_some()),
         (
@@ -2271,6 +2272,7 @@ async fn signal_with_start(
         signal_name: body.signal_name,
         signal_payload: body.signal_payload.unwrap_or(Value::Null),
         idempotency_key: body.idempotency_key.clone(),
+        queue: body.queue,
     };
     let result = handle.signal_with_start_state(request).await;
     if let Some(row) = signal_with_start_row(&workflow_name, &result) {
@@ -3020,18 +3022,26 @@ mod tests {
     #[test]
     fn an_unsupported_start_option_is_refused_by_name() {
         let request = SqliteStartBody {
-            queue: Some("q".into()),
             priority: Some(json!("high")),
+            fairness_key: Some("k".into()),
             ..SqliteStartBody::default()
         };
         let error = request.refuse_unsupported().unwrap_err();
         assert_eq!(error.status(), StatusCode::BAD_REQUEST);
         let message = error.to_string();
         assert!(
-            message.contains("queue") && message.contains("priority"),
+            message.contains("priority") && message.contains("fairness_key"),
             "{message}"
         );
         assert!(SqliteStartBody::default().refuse_unsupported().is_ok());
+        let queued = SqliteStartBody {
+            queue: Some("q".into()),
+            ..SqliteStartBody::default()
+        };
+        assert!(
+            queued.refuse_unsupported().is_ok(),
+            "a start queue is honored"
+        );
     }
 
     #[test]
