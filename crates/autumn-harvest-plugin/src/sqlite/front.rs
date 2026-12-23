@@ -2289,6 +2289,7 @@ mod tests {
                 path,
                 catalog,
                 registry.codecs,
+                registry.payload_offloader,
                 retention,
                 Front::new(Arc::clone(&inbox), CONTROL_KEY.to_owned(), -1),
             );
