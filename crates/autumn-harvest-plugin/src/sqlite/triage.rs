@@ -8,7 +8,9 @@
 //!   keeps a run under an active hold.
 //! - `POST /workflows/{id}/legal-hold/release` releases the hold.
 //! - `POST /workflows/{id}/erase-payloads` tombstones the payloads of a
-//!   terminal run and of its terminal children. A legal hold refuses it.
+//!   terminal run, of its terminal children and of each terminal trigger
+//!   target that it started. A legal hold refuses it. A target in another
+//!   slot file is erased in that file after the source file commits.
 //!
 //! Each route needs harvest admin, as on Postgres. The request and answer
 //! types are those of the Postgres routes, so the two backends cannot drift
@@ -241,6 +243,10 @@ async fn hold_reply(
 /// id is a `400` with no audit row. Every call that reaches the runtime
 /// writes one audit row. A run that is not terminal, or that is under an
 /// active legal hold, is a `409`. An unknown run is a `404`.
+///
+/// The erasure reaches each trigger target that the run started. A target
+/// that another slot file holds is erased there, by
+/// [`erase_fleet::reach`](super::erase_fleet::reach).
 async fn erase_payloads(
     State(state): State<ApiState>,
     Path(IdParams { id }): Path<IdParams>,
@@ -256,12 +262,13 @@ async fn erase_payloads(
     let exec = parse_exec(&id)?;
     let handle = state.handle()?;
     let result = handle
-        .run(move |runtime| runtime.erase_workflow_payloads(exec, &reason))
+        .run(move |runtime| runtime.erase_workflow_payloads_in_fleet(exec, &reason))
         .await
         .map_err(map_error)?;
     let labels = (OP_WORKFLOW_ERASE_PAYLOADS, ERASE_ROUTE);
     match result {
-        Ok(outcome) => {
+        Ok((mut outcome, elsewhere)) => {
+            super::erase_fleet::reach(&state, &mut outcome, elsewhere).await;
             audit_exec(&state, &headers, labels, exec, (STATUS_SUCCEEDED, None)).await;
             Ok(Json(outcome))
         }

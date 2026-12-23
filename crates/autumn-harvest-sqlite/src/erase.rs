@@ -5,9 +5,15 @@
 //! [`SqliteRuntime::erase_workflow_payloads`](crate::SqliteRuntime::erase_workflow_payloads).
 //! An event keeps its type, its `seq` and its append time. Only the payload
 //! fields under `data` change, under the `erase` sanction of the guard.
+//!
+//! The reads of the trigger target cascade are here too. They read the
+//! started fires and the tenant of a run, and the runs and the summaries of
+//! a target key.
 
 use autumn_harvest::append_only::EventRewrite;
-use autumn_harvest::erase::{EraseGate, erasure_tombstone, tombstone_payload_fields};
+use autumn_harvest::erase::{
+    EraseGate, KeyRun, StartedFire, erasure_tombstone, tombstone_payload_fields,
+};
 use autumn_harvest::time::from_microsecond_clamped;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
@@ -271,4 +277,92 @@ pub fn drop_trigger_starts(conn: &Connection, exec: ExecutionId) -> SqliteResult
     Ok(conn
         .prepare_cached("DELETE FROM harvest_completion_trigger_outbox WHERE source_exec_id = ?1")?
         .execute(params![source])?)
+}
+
+/// Each started fire of `exec`, in fire order.
+///
+/// Only a fires row with no outcome started a target. A row with no target
+/// type names no target, so the cascade skips it.
+pub fn started_trigger_fires(
+    conn: &Connection,
+    exec: ExecutionId,
+) -> SqliteResult<Vec<StartedFire>> {
+    let rows: Vec<(String, Option<i32>, String)> = conn
+        .prepare_cached(
+            "SELECT trigger_id, target_shard, target_workflow_name \
+             FROM harvest_completion_trigger_fires \
+             WHERE source_exec_id = ?1 AND outcome IS NULL AND target_workflow_name IS NOT NULL \
+             ORDER BY fired_at_us, trigger_id",
+        )?
+        .query_map(params![exec.to_string()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    rows.into_iter()
+        .map(|(trigger_id, target_shard, target_workflow_name)| {
+            Ok(StartedFire {
+                trigger_id: trigger_id
+                    .parse()
+                    .map_err(|_| SqliteError::corrupt("trigger_id"))?,
+                target_workflow_name,
+                target_shard,
+            })
+        })
+        .collect()
+}
+
+/// The tenant of the run `exec`. `None` for a run with no tenant, and for
+/// an unknown run.
+pub fn run_tenant(conn: &Connection, exec: ExecutionId) -> SqliteResult<Option<String>> {
+    Ok(conn
+        .prepare_cached("SELECT tenant FROM harvest_executions WHERE exec_id = ?1")?
+        .query_row(params![exec.to_string()], |r| r.get::<_, Option<String>>(0))
+        .optional()?
+        .flatten())
+}
+
+/// One stored run of a target key: the id, the tenant, the start source
+/// and the start source reference.
+type KeyRunRow = (String, Option<String>, Option<String>, Option<String>);
+
+/// Each run of the key `(name, workflow_id)`, in start order.
+pub fn key_runs(conn: &Connection, name: &str, workflow_id: &str) -> SqliteResult<Vec<KeyRun>> {
+    let rows: Vec<KeyRunRow> = conn
+        .prepare_cached(
+            "SELECT exec_id, tenant, start_source, start_source_ref FROM harvest_executions \
+             WHERE workflow_name = ?1 AND workflow_id = ?2 ORDER BY started_at, rowid",
+        )?
+        .query_map(params![name, workflow_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    rows.into_iter()
+        .map(|(id, tenant, start_source, start_source_ref)| {
+            Ok(KeyRun {
+                execution_id: id.parse().map_err(|_| SqliteError::corrupt("exec_id"))?,
+                tenant,
+                start_source,
+                start_source_ref,
+            })
+        })
+        .collect()
+}
+
+/// The id of each summary of the key `(name, workflow_id)`, in start
+/// order. A summary keeps no tenant.
+pub fn key_summaries(
+    conn: &Connection,
+    name: &str,
+    workflow_id: &str,
+) -> SqliteResult<Vec<uuid::Uuid>> {
+    let ids: Vec<String> = conn
+        .prepare_cached(
+            "SELECT exec_id FROM harvest_execution_summaries \
+             WHERE workflow_name = ?1 AND workflow_id = ?2 ORDER BY started_at, exec_id",
+        )?
+        .query_map(params![name, workflow_id], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    ids.into_iter()
+        .map(|id| id.parse().map_err(|_| SqliteError::corrupt("exec_id")))
+        .collect()
 }

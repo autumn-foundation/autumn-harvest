@@ -1668,6 +1668,18 @@ letter, so an erasure of a purged run tombstones both too.
 It deletes each completion-trigger start of the run that waits in the
 outbox, and the fires row of that pair records `source_erased`, as on
 Postgres. So the relay never starts the target from the erased output.
+The erasure then reaches each trigger target that the run started, as on
+Postgres. A fires row with no outcome names a started target. Each run of
+the key `completion-trigger-{trigger}-{source}` in the tenant of the source
+takes the gates and the cascade of a child. A summary of that key is
+erased too. A target that is not terminal, or under an active hold, is in
+`skipped_trigger_targets`. Each target runs in its own savepoint, so a
+target whose erasure fails is in `failures`, and the source still erases.
+The cascade follows a chain of triggers and stops on a cycle. A target
+starts in the file of its source. A fires row that names another slot is
+listed by `erase_workflow_payloads_in_fleet`, and the plugin erases that
+target in its own slot file. `erase_workflow_payloads` has no fleet, so it
+reports such a target as a failure that names the source.
 A summarized run keeps no marker, as on Postgres. `list_external_handoffs` then serves the tombstone.
 The Postgres handoff row holds no input, so its event scrub covers it. A run
 that is not terminal, or that is under an active legal hold, is refused with

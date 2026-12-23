@@ -1667,6 +1667,14 @@ See the PII erasure paragraph of
 or that is under an active legal hold, answers `409` with the Postgres
 text. A held child is a skip in the
 answer. A file has one residence, so the answer lists no prior residence.
+The erasure reaches each trigger target that the run started, and lists
+it in `trigger_targets`, as on Postgres. A live or held target is in
+`skipped_trigger_targets`. A target starts in the file of its source, so a
+tenant erasure reaches it in the tenant file. When a fires row names a
+target in another slot file, the route erases that target in its own file
+after the source file commits. A slot file that the route cannot open is
+a failure in `failures` that names the source, as an unreachable Postgres
+shard is.
 
 ### Codec key rotation
 
