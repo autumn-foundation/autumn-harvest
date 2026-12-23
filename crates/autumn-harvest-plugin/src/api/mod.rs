@@ -145,6 +145,8 @@ pub(crate) use batch_ops::{
     SubmitBatchOperationRequest, SubmitBatchOperationResponse, fold_batch_shard_previews,
 };
 pub(crate) use build_routing::derived_ramp_id;
+#[cfg(feature = "sqlite")]
+pub(crate) use build_routing::fan_out_ramp_id;
 pub(crate) use by_id::HEADER_EXECUTION_ID;
 pub(crate) use children::encode_workflow_list_cursor_raw;
 #[cfg(feature = "sqlite")]

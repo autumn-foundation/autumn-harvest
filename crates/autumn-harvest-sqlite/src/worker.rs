@@ -355,6 +355,7 @@ pub async fn run_remote_task(
         metrics: &metrics,
         activity_defaults: &defaults,
         served_queues: None,
+        worker_build: "",
         shard_label: 0,
         progress: None,
     };
@@ -616,6 +617,7 @@ fn claim_ready<'a>(
         held: owner.cost_hold.filter(|hold| hold.holds()),
         overrides: owner.activity_defaults,
         served: owner.served_queues,
+        build: owner.worker_build,
     };
     if claim_sync == ClaimSync::Deferred {
         let mut relaxed = RelaxedSync::begin(conn)?;
@@ -652,6 +654,8 @@ struct ClaimScan<'a, 'b> {
     overrides: &'b autumn_harvest::run_defaults::RunDefaultsCache,
     /// The served queue list as a JSON array. `None` serves each queue.
     served: Option<&'b str>,
+    /// The build id of the worker.
+    build: &'b str,
 }
 
 /// One claim transaction: the `RUNNING` flip and the freeze commit together.
@@ -673,8 +677,14 @@ fn claim_in_tx<'a>(
     let tx = queue::begin_claim(conn)?;
     let mut after_seq = -1;
     loop {
-        let Some((seq, mut task)) =
-            queue::next_ready_task(&tx, scan.exec_id, scan.now, after_seq, scan.served)?
+        let Some((seq, mut task)) = queue::next_ready_task(
+            &tx,
+            scan.exec_id,
+            scan.now,
+            after_seq,
+            scan.served,
+            scan.build,
+        )?
         else {
             tx.commit()?;
             return Ok(Claimed::Idle);
@@ -814,6 +824,9 @@ pub struct RunOwner<'a> {
     /// The served queue list as a JSON array. A claim takes only the tasks
     /// of these queues and the session tasks. `None` serves each queue.
     pub served_queues: Option<&'a str>,
+    /// The build id of the worker. A claim takes only the tasks of a run
+    /// that this build may run. See [`build_routing`](crate::build_routing).
+    pub worker_build: &'a str,
     /// The label of the slot of the file on the dispatch metric. Each claim
     /// counts once on it, as each Postgres dispatch counts on its shard. An
     /// unclaimed file counts on 0, the label of the Postgres default shard.
@@ -2110,7 +2123,7 @@ fn finalize_stored_result(
         &tx,
         exec_id,
         task,
-        output,
+        Completion::Stored(output),
         failure_now,
         llm_calls,
         staged_writes,
@@ -2119,25 +2132,44 @@ fn finalize_stored_result(
     Ok(produced)
 }
 
+/// The output of a completion, and whether it may go to the payload store.
+enum Completion {
+    /// A result that the store takes when it passes the offload threshold.
+    Value(serde_json::Value),
+    /// The reference of a stored result. It is already out of line, so it
+    /// stays inline, as on Postgres.
+    Stored(serde_json::Value),
+}
+
 /// Append `ActivityCompleted` for `task` and close its row, in the caller's
 /// transaction.
 fn record_completion(
     conn: &Connection,
     exec_id: ExecutionId,
     task: &ClaimedTask,
-    output: serde_json::Value,
+    output: Completion,
     failure_now: i64,
     llm_calls: &[LlmCall],
     staged_writes: Option<StagedWrites>,
 ) -> SqliteResult<bool> {
-    let seq = store::append_event_seq(
-        conn,
-        exec_id,
-        &WorkflowEvent::ActivityCompleted {
-            activity_id: task.activity_id,
-            output,
-        },
-    )?;
+    let seq = match output {
+        Completion::Value(output) => store::append_event_seq(
+            conn,
+            exec_id,
+            &WorkflowEvent::ActivityCompleted {
+                activity_id: task.activity_id,
+                output,
+            },
+        )?,
+        Completion::Stored(output) => store::append_event_seq_inline(
+            conn,
+            exec_id,
+            &WorkflowEvent::ActivityCompleted {
+                activity_id: task.activity_id,
+                output,
+            },
+        )?,
+    };
     // The ledger rows commit with the completion event, as on Postgres
     // (issue #2275). The key is the `seq` of that event.
     crate::llm_ledger::insert_rows(conn, exec_id, seq, &task.name, llm_calls, failure_now)?;
@@ -2215,6 +2247,10 @@ fn finalize_within_tx_with_writes(
     //
     // A result nested past the depth cap fails the same way (issue #2216).
     // Check the depth first, because the size check serializes the whole value.
+    //
+    // A result over the offload threshold goes to the payload store, and
+    // history keeps its reference. So the cap counts the reference and does
+    // not apply, as on Postgres.
     let cap = task
         .dispatch
         .max_result_bytes
@@ -2224,7 +2260,9 @@ fn finalize_within_tx_with_writes(
     let result = match autumn_harvest::payload_depth::refuse_deep_result(&task.name, result) {
         Ok(output) if cap > 0 => {
             let observed = serde_json::to_string(&output).map_or(0, |s| s.len() as u64);
-            if observed > cap {
+            if observed > cap
+                && crate::codec::offload_threshold(conn)?.is_none_or(|bytes| observed <= bytes)
+            {
                 Err(payload_too_large_activity_envelope(
                     &task.name, observed, cap,
                 ))
@@ -2243,7 +2281,7 @@ fn finalize_within_tx_with_writes(
             conn,
             exec_id,
             task,
-            output,
+            Completion::Value(output),
             failure_now,
             llm_calls,
             staged_writes,
@@ -3187,6 +3225,7 @@ mod tests {
             metrics: &TEST_METRICS,
             activity_defaults: &TEST_RUN_DEFAULTS,
             served_queues: None,
+            worker_build: "",
             shard_label: 0,
             write_ledger: None,
             progress: None,
@@ -5050,6 +5089,7 @@ mod tests {
             held: None,
             overrides: &TEST_RUN_DEFAULTS,
             served: None,
+            build: "",
         };
         let relaxed = super::claim_in_tx(&mut conn, &scan, true).unwrap();
         assert!(matches!(relaxed, super::Claimed::NeedsSync));

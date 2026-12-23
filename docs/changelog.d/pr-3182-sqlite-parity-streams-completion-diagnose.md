@@ -1294,3 +1294,31 @@ sibling that serves the task market covers its queues. Tests: the
 `sqlite_plugin_processes`, `run_now_with_retention_off_is_a_503` of
 `sqlite_plugin` and `retention_run_now_with_retention_off_is_a_503` of
 `api_scheduler_integration`.
+
+**SQLite moves a payload over the offload threshold to the payload
+store.** On Postgres, with a `PayloadStore`, each payload field over
+`payload_offload_threshold` goes to the store, and history keeps a small
+reference. On SQLite the store held fan-out writer results only, and the
+threshold had no effect. Now the codec function of each append encodes
+the event, then offloads each field over the threshold with the shared
+`PayloadOffloader`. The trigger `harvest_events_payload_refs_trg` records
+one `harvest_payload_refs` row for each reference, a fork and a reset copy
+included. Each replay load and each plugin reader inflate the field. The
+activity input, activity result, continue-as-new input and fork override
+caps count the reference, as on Postgres. A purge and the orphan sweep keep
+each referenced blob. Tests: the `payload_offload` module of the SQLite
+integration suite and `an_offloaded_payload_blob_is_never_swept`.
+
+**The SQLite plugin serves the build routing routes.** The eight
+`/admin/build-routing` routes keep the Postgres bodies, status codes and
+audit rows. Each Harvest file stores its policies, ramps, compat pairs and
+retired ramp ids, as each Postgres shard does. A run stores the build of
+its queue policy in `assigned_build_id`, and describe returns it. A driver
+decides and claims only a run that `[harvest.worker] build_id` may run.
+With a task market, it publishes each other decision and task with the
+builds that may take them. A front forwards each build routing write to
+the driver process. The pure policy rules now build without the `db`
+feature, so both backends share them. Tests: the `build_routing_parity`
+module of the SQLite plugin suite,
+`a_driver_of_an_incompatible_build_leaves_the_decision_to_a_compatible_worker`
+and `a_front_writes_the_build_routing_as_the_driver_process`.

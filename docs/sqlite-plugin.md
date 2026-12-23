@@ -545,6 +545,11 @@ directory `app.harvest-slots`.
     `POST /activities/{activity_name}/pause` and `/resume`. The hold
     reaches each file, as on the driver process.
   - `POST` and `DELETE /admin/queues/{queue_name}/fairness/{fairness_key}`.
+  - `POST /admin/build-routing/policies`, `POST /admin/build-routing/ramp`,
+    `DELETE /admin/build-routing/ramp/{queue_name}`,
+    `POST /admin/build-routing/compat` and
+    `DELETE /admin/build-routing/compat/{build_id}/{compat_with}`. Each
+    write reaches each file, as on the driver process.
   - `POST /workflows/{id}/activities/{activity_exec_id}/retry-now` and
     `/fail-now`.
   - `POST /activities/external/{token}/complete`, `/fail` and
@@ -1420,8 +1425,7 @@ schedules and calendars, erasure, the codec rotation, the metrics and the
 agent routes. A route that the plugin does not serve yet answers `501` and
 links the epic. These are the routes of these groups:
 
-- the build routing and task eligibility routes, and `PATCH /tasks/{id}`
-  (#2948).
+- the task eligibility routes and `PATCH /tasks/{id}` (#2948).
 
 The test `route_parity` in the SQLite plugin suite holds this list. It fails
 when a listed route is served, or when a route answers `501` and is not
@@ -1563,8 +1567,10 @@ steps. Each body names the shard of each file that it reads.
   builder. It enforces the engine defaults: 2 MiB for a workflow input, a
   memo, an activity input and an activity result, and 256 KiB for a signal
   payload. A workflow or activity type that declares a larger cap raises its
-  own cap. The runtime offloads no payload by size. So the cap and offload
-  fields report the configuration of the builder, not the limits that apply.
+  own cap. So the cap fields report the configuration of the builder, not
+  the limits that apply. The offload fields apply as reported: with a
+  payload store, a payload over the threshold goes to the store, and a cap
+  counts its reference, as on Postgres.
 - `GET /admin/overrides` lists the schedule, run-default and activity
   default overrides, each with its actor, reason and time, as on Postgres.
   The run-default overrides live in the control file. Each start applies them,
@@ -1763,6 +1769,31 @@ cannot drift on a field.
   `state` in the answer of `GET /admin/queues/{queue_name}/fairness` is
   always empty. The fair claim of a key is a gap (#2948).
 
+The plugin serves the eight `/admin/build-routing` routes with the Postgres
+bodies, status codes and audit rows. Each write needs an admin, as on
+Postgres. A policy, a ramp, a compat pair and a retired ramp id live in each
+Harvest file, as each Postgres shard keeps them. A write reaches each file
+and creates a missing slot file. A write that misses a file is a `207`. The
+reads merge the files and name the diverged queues and pairs.
+
+- A fresh start, a retry, a re-run and a fork at event 0 take the build of
+  the queue policy. A child, a continue-as-new, a reset and a later fork
+  keep the build of their source. Describe returns `assigned_build_id`.
+- `[harvest.worker] build_id` is the build of the process. A driver decides
+  and claims only a run that its build may run: a run with no build, a run
+  of its build, or a run of a build that a compat pair names for it. A
+  driver with no build runs no pinned run, as on Postgres.
+- With a task market, a driver publishes each other decision and task with
+  the builds that may take it. Only a process of such a build claims it.
+  With no market, the run waits until a compat pair or a policy change lets
+  the driver take it.
+- `POST /admin/build-routing/retire` counts the open runs and the pending
+  activity tasks of the build in each file. The worker counts come from the
+  registry. SQLite has no decision task rows, so a pending decision is not
+  counted.
+- A failed audit write logs a warning, as each SQLite audit row does. On
+  Postgres it is a `503`.
+
 Describe returns the SLA fields of the Postgres row: `sla` as
 `[seconds, nanoseconds]`, `sla_deadline_at`, `sla_breached` and
 `sla_breached_at`. `GET /workflows?sla_breached=true` lists the breached
@@ -1868,13 +1899,21 @@ So the stack read decodes no checkpoint.
 
 ### Payload store
 
-The plugin opens each SQLite file with the `PayloadStore` of the builder.
-A fan-out with the result writer then stores each result in it, as on
-Postgres, and the history records a small reference. Retention deletes
-the blobs of the runs it purges, and `payload_orphan_grace_secs` sweeps
-the orphaned blobs. This backend offloads no other payload by size, so
-the offload threshold has no effect here
-([#2945](https://github.com/autumn-foundation/autumn-harvest/issues/2945)).
+The plugin opens each SQLite file with the `PayloadStore` of the builder,
+behind its `payload_offload_threshold`. Each payload field over the
+threshold then goes to the store when the runtime appends its event, as on
+Postgres. The history keeps a small reference, and a cap counts that
+reference. A fan-out with the result writer stores each result in the store
+too. Each reader of the plugin reads an offloaded payload back from the
+store, so the history routes that decode payloads also inflate them. The
+history page serves the stored rows with their references, as the
+Postgres operator reads do. Retention deletes the blobs of the runs it
+purges, and `payload_orphan_grace_secs` sweeps the orphaned blobs.
+
+A store call runs to its end inside the write, so the file stays locked
+during an upload. On a current-thread Tokio runtime, a store call must
+finish without the reactor of that runtime. The plugin runs on a
+multi-thread runtime.
 
 With `sqlite_per_tenant`, the control file and every tenant file share
 the one store. A blob is deleted only when no file references it, as
@@ -2646,7 +2685,7 @@ that adds one. See
 
 These options do nothing on SQLite, because they tune Postgres machinery that
 this backend does not have: `worker(..)` other than
-`max_concurrent_sessions`, `labels`, `cost_hold` and
+`max_concurrent_sessions`, `labels`, `cost_hold`, `build_id` and
 `max_workflow_pause_duration`,
 `load_shed`, `ramp_guard`,
 `start_idempotency_window`, the durable-route limits, the status

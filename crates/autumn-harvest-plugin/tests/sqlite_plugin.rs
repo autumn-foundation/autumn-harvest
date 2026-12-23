@@ -199,6 +199,9 @@ mod list_filter_parity;
 #[path = "sqlite_plugin/queue_admin_parity.rs"]
 mod queue_admin_parity;
 
+#[path = "sqlite_plugin/build_routing_parity.rs"]
+mod build_routing_parity;
+
 /// A value given to `HarvestPlugin::state`. The activity reads it back.
 #[derive(Debug)]
 struct Prefix(&'static str);
@@ -383,7 +386,10 @@ async fn a_workflow_runs_end_to_end_over_http() {
 async fn an_unported_route_answers_501_and_names_the_epic() {
     let dir = tempfile::tempdir().unwrap();
     let client = app(dir.path(), "dev");
-    let response = client.get("/harvest/admin/build-routing").send().await;
+    let response = client
+        .get("/harvest/admin/queues/default/eligibility")
+        .send()
+        .await;
     response.assert_status(501);
     response.assert_body_contains("issues/2466");
 }

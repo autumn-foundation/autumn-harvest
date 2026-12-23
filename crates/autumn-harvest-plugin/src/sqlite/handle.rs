@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use autumn_harvest::activity_pause::{ActivityPauseOutcome, ActivityResumeOutcome};
+use autumn_harvest::build_routing::{BuildCompatEntry, BuildPolicy, BuildReachability};
 use autumn_harvest::info::{SchemaViolation, WorkflowInfo};
 use autumn_harvest::queue_fairness::FairnessWeight;
 use autumn_harvest::queue_pause::{PauseOutcome, PausedQueue, ResumeOutcome};
@@ -173,9 +174,13 @@ enum Reads {
     /// One read-only connection, which the driver of this process keeps
     /// fresh.
     Shared(Arc<Mutex<SqliteReader>>),
-    /// A new reader for each call, with these codecs. A front handle reads
-    /// this way, so a read after a restore sees the restored file.
-    PerCall(autumn_harvest::payload_codec::PayloadCodecs),
+    /// A new reader for each call, with these codecs and this payload
+    /// store. A front handle reads this way, so a read after a restore sees
+    /// the restored file.
+    PerCall(
+        autumn_harvest::payload_codec::PayloadCodecs,
+        Option<Arc<autumn_harvest::payload_store::PayloadOffloader>>,
+    ),
 }
 
 struct Inner {
@@ -244,6 +249,7 @@ impl HarvestSqlite {
         path: PathBuf,
         catalog: Arc<Catalog>,
         codecs: autumn_harvest::payload_codec::PayloadCodecs,
+        offloader: Option<Arc<autumn_harvest::payload_store::PayloadOffloader>>,
         retention: Arc<Retention>,
         front: super::front::Front,
     ) -> Self {
@@ -251,7 +257,7 @@ impl HarvestSqlite {
         let (sender, _) = mpsc::channel(1);
         let mut handle = Self::with_reads(
             sender,
-            Reads::PerCall(codecs),
+            Reads::PerCall(codecs, offloader),
             path,
             catalog,
             retention,
@@ -522,16 +528,18 @@ impl HarvestSqlite {
     ) -> Result<T, HarvestSqliteError> {
         let reader = match &self.inner.reads {
             Reads::Shared(reader) => Ok(Arc::clone(reader)),
-            Reads::PerCall(codecs) => Err((self.inner.path.clone(), codecs.clone())),
+            Reads::PerCall(codecs, offloader) => {
+                Err((self.inner.path.clone(), codecs.clone(), offloader.clone()))
+            }
         };
         tokio::task::spawn_blocking(move || match reader {
             Ok(reader) => {
                 let reader = reader.lock().unwrap_or_else(PoisonError::into_inner);
                 read(&reader)
             }
-            Err((path, codecs)) => {
+            Err((path, codecs, offloader)) => {
                 let reader = SqliteReader::open(&path)?;
-                reader.set_payload_codecs(codecs)?;
+                reader.set_payload_store(codecs, offloader)?;
                 read(&reader)
             }
         })
@@ -1120,6 +1128,147 @@ impl HarvestSqlite {
         let queue = queue_name.to_owned();
         self.read(move |reader| reader.list_fairness_weights(&queue))
             .await
+    }
+
+    /// The build policy of each queue of this file. The reader serves it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub async fn list_build_policies(&self) -> Result<Vec<BuildPolicy>, HarvestSqliteError> {
+        self.read(SqliteReader::list_build_policies).await
+    }
+
+    /// The compat pairs of this file. The reader serves it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub async fn list_build_compat(&self) -> Result<Vec<BuildCompatEntry>, HarvestSqliteError> {
+        self.read(SqliteReader::list_build_compat).await
+    }
+
+    /// The open runs and the pending tasks of each build of this file. The
+    /// worker counts are zero. The caller reads them from the registry.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub async fn build_reachability(&self) -> Result<Vec<BuildReachability>, HarvestSqliteError> {
+        self.read(SqliteReader::build_reachability).await
+    }
+
+    /// Whether a write on this file retired the keyed ramp of `queue_name`
+    /// to `target_build_id` with the request id `ramp_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub async fn ramp_retired(
+        &self,
+        queue_name: &str,
+        target_build_id: &str,
+        ramp_id: uuid::Uuid,
+    ) -> Result<bool, HarvestSqliteError> {
+        let (queue, target) = (queue_name.to_owned(), target_build_id.to_owned());
+        self.read(move |reader| reader.build_ramp_retired(&queue, &target, ramp_id))
+            .await
+    }
+
+    /// Set the base build of `queue_name`, as
+    /// `SqliteRuntime::set_build_policy` does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal or [`HarvestSqliteError::Stopped`].
+    pub async fn set_build_policy(
+        &self,
+        queue_name: &str,
+        build_id: &str,
+        deployment_name: Option<&str>,
+        ramp_id: uuid::Uuid,
+    ) -> Result<BuildPolicy, HarvestSqliteError> {
+        self.forward(super::forwarded::SetBuildPolicy {
+            queue: queue_name.to_owned(),
+            build: build_id.to_owned(),
+            deployment: deployment_name.map(str::to_owned),
+            ramp_id,
+        })
+        .await
+    }
+
+    /// Ramp the new starts of `queue_name`, as
+    /// `SqliteRuntime::set_build_ramp` does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal or [`HarvestSqliteError::Stopped`].
+    pub async fn set_build_ramp(
+        &self,
+        queue_name: &str,
+        target_build_id: &str,
+        percent: i32,
+        ramp_id: uuid::Uuid,
+    ) -> Result<BuildPolicy, HarvestSqliteError> {
+        self.forward(super::forwarded::SetBuildRamp {
+            queue: queue_name.to_owned(),
+            target: target_build_id.to_owned(),
+            percent,
+            ramp_id,
+        })
+        .await
+    }
+
+    /// End the ramp of `queue_name`, as `SqliteRuntime::clear_build_ramp`
+    /// does. `None` when the queue has no policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal or [`HarvestSqliteError::Stopped`].
+    pub async fn clear_build_ramp(
+        &self,
+        queue_name: &str,
+    ) -> Result<Option<BuildPolicy>, HarvestSqliteError> {
+        self.forward(super::forwarded::ClearBuildRamp {
+            queue: queue_name.to_owned(),
+        })
+        .await
+    }
+
+    /// Declare a compat pair, as `SqliteRuntime::declare_build_compat`
+    /// does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal or [`HarvestSqliteError::Stopped`].
+    pub async fn declare_build_compat(
+        &self,
+        build_id: &str,
+        compatible_with: &str,
+    ) -> Result<BuildCompatEntry, HarvestSqliteError> {
+        self.forward(super::forwarded::DeclareBuildCompat {
+            build: build_id.to_owned(),
+            with: compatible_with.to_owned(),
+        })
+        .await
+    }
+
+    /// Revoke a compat pair, as `SqliteRuntime::revoke_build_compat` does.
+    /// Returns `true` when a pair went.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal or [`HarvestSqliteError::Stopped`].
+    pub async fn revoke_build_compat(
+        &self,
+        build_id: &str,
+        compatible_with: &str,
+    ) -> Result<bool, HarvestSqliteError> {
+        self.forward(super::forwarded::RevokeBuildCompat {
+            build: build_id.to_owned(),
+            with: compatible_with.to_owned(),
+        })
+        .await
     }
 
     /// Every held queue with its held backlog, oldest hold first.

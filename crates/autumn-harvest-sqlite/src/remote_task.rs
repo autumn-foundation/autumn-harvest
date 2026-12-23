@@ -86,6 +86,11 @@ pub struct RemoteTask {
     pub context_headers: HashMap<String, String>,
     /// When the publish marked the task, in epoch milliseconds.
     pub published_at: i64,
+    /// The worker builds that may run the task: the build of its run and
+    /// each build that a compat pair names for it. `None` for a task that
+    /// any build runs. A publish from an older process has none.
+    #[serde(default)]
+    pub builds: Option<Vec<String>>,
 }
 
 impl RemoteTask {
@@ -191,10 +196,13 @@ const CANDIDATES_SQL: &str = concat!(
     ") AND session_id IS NULL \
      AND name NOT IN ('__harvest_session_acquire', '__harvest_session_release', \
                       '__harvest_session_drop_release') \
-     AND queue NOT IN (SELECT value FROM json_each(?2)) \
      AND exec_id IN (SELECT exec_id FROM harvest_executions \
                      WHERE cast(state as blob) = cast('RUNNING' as blob)) \
-     ORDER BY seq LIMIT ?3"
+     AND (queue NOT IN (SELECT value FROM json_each(?2)) \
+          OR exec_id IN (SELECT e.exec_id FROM harvest_executions e \
+                         WHERE cast(e.state as blob) = cast('RUNNING' as blob) AND NOT ",
+    crate::build_routing::eligible_build_sql!("?4", "e.assigned_build_id"),
+    ")) ORDER BY seq LIMIT ?3"
 );
 
 /// The task row of a remote claim, read by its fence.
@@ -206,7 +214,8 @@ const FENCED_SQL: &str = concat!(
      AND attempt = ?2 AND reclaims = ?3"
 );
 
-/// Read the ready tasks of the unserved queues, with their runs.
+/// Read the ready tasks of the unserved queues, with their runs. A task of
+/// a run that the worker build `build` may not run is a candidate too.
 ///
 /// # Errors
 ///
@@ -214,13 +223,14 @@ const FENCED_SQL: &str = concat!(
 pub(crate) fn candidates(
     conn: &Connection,
     served: &str,
+    build: &str,
     now: i64,
     limit: usize,
 ) -> SqliteResult<Vec<(ExecutionId, ClaimedTask)>> {
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     let mut stmt = conn.prepare_cached(CANDIDATES_SQL)?;
     let rows = stmt
-        .query_map(params![now, served, limit], read_row)?
+        .query_map(params![now, served, limit, build], read_row)?
         .collect::<Result<Vec<_>, _>>()?;
     rows.into_iter().map(parse_row).collect()
 }
@@ -420,7 +430,7 @@ mod tests {
         let plan = plan_of(
             &conn,
             super::CANDIDATES_SQL,
-            rusqlite::params![0, r#"["default"]"#, 8],
+            rusqlite::params![0, r#"["default"]"#, 8, "v1"],
         );
         assert!(
             plan.contains("USING INDEX idx_harvest_tasks_exec_state_seq (exec_id=? AND state=?)"),

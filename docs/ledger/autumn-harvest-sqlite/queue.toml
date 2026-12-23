@@ -176,7 +176,7 @@ plan = "docs/ledger/plans/autumn-harvest-sqlite/queue.md"
 driver = "per_task"
 backend = ["sqlite"]
 kind = ["read"]
-tables = ["harvest_activity_pauses", "harvest_queue_pauses", "harvest_tasks"]
+tables = ["harvest_activity_pauses", "harvest_build_compat", "harvest_executions", "harvest_queue_pauses", "harvest_tasks"]
 measured = "unmeasured"
 
 ["next_task_seq"]

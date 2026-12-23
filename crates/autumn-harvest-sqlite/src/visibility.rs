@@ -32,7 +32,7 @@ const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 ///
 /// `exec_id`, `workflow_name` and `state` are not here. Every file has them,
 /// so a query fails on a table without them.
-const OPTIONAL_COLUMNS: [&str; 26] = [
+const OPTIONAL_COLUMNS: [&str; 27] = [
     "workflow_id",
     "started_at",
     "closed_at",
@@ -59,11 +59,12 @@ const OPTIONAL_COLUMNS: [&str; 26] = [
     "sla_breached",
     "sla_breached_at",
     "tenant",
+    "assigned_build_id",
 ];
 
 /// The columns that a describe reads after the columns of a summary, in
 /// the order that `description` reads them.
-const PAYLOAD_COLUMNS: [&str; 15] = [
+const PAYLOAD_COLUMNS: [&str; 16] = [
     "input_json",
     "output_json",
     "error",
@@ -79,6 +80,7 @@ const PAYLOAD_COLUMNS: [&str; 15] = [
     "sla_breached",
     "sla_breached_at",
     "tenant",
+    "assigned_build_id",
 ];
 
 /// One stored field, read without failing its row.
@@ -480,6 +482,9 @@ pub struct ExecutionDescription {
     /// The verified tenant of the run (issue #1977). A run with no tenant
     /// has none.
     pub tenant: Stored<String>,
+    /// The build of the run, as the Postgres `assigned_build_id` holds it.
+    /// A run that any build runs has none.
+    pub assigned_build_id: Stored<String>,
 }
 
 /// One page of a listing, newest first.
@@ -532,6 +537,24 @@ impl SqliteReader {
         codecs: autumn_harvest::payload_codec::PayloadCodecs,
     ) -> SqliteResult<()> {
         crate::codec::install(&self.conn, codecs)
+    }
+
+    /// Set the payload codecs and the payload store of this reader.
+    ///
+    /// [`load_history`](Self::load_history) and
+    /// [`replay_input`](Self::replay_input) then also read each offloaded
+    /// payload back from the store, as a runtime with the same store does.
+    /// With no store, a reference stays as it is.
+    ///
+    /// # Errors
+    ///
+    /// As [`set_payload_codecs`](Self::set_payload_codecs).
+    pub fn set_payload_store(
+        &self,
+        codecs: autumn_harvest::payload_codec::PayloadCodecs,
+        offloader: Option<std::sync::Arc<autumn_harvest::payload_store::PayloadOffloader>>,
+    ) -> SqliteResult<()> {
+        crate::codec::install_with_store(&self.conn, codecs, offloader)
     }
 
     /// Decode one stored codec-column cell with the codecs of this reader.
@@ -1881,6 +1904,7 @@ fn description(row: &Row<'_>) -> SqliteResult<ExecutionDescription> {
         },
         sla_breached_at: time(row.get_ref(28)?),
         tenant: text(row.get_ref(29)?),
+        assigned_build_id: text(row.get_ref(30)?),
     })
 }
 

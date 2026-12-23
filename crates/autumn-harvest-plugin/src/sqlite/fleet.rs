@@ -368,6 +368,7 @@ impl HarvestFleet {
                 ))
             })?;
         let codecs = registry.codecs.clone();
+        let offloader = registry.payload_offloader.clone();
         // The retention of a front runs no pass. It keeps the archiver of
         // the app, so the archived-history read of a front reads the same
         // archive.
@@ -381,6 +382,7 @@ impl HarvestFleet {
             path,
             Arc::clone(&self.shared.catalog),
             codecs,
+            offloader,
             Arc::new(retention),
             front,
         )

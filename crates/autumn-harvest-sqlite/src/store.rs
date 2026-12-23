@@ -73,6 +73,21 @@ pub struct RunConfig {
     /// The task queue of the run. `None` stores `default`, the Postgres
     /// column default. A successor, a retry and a child copy it.
     pub queue_name: Option<String>,
+    /// The worker build of the run.
+    pub build: RunBuild,
+}
+
+/// The worker build of a new run, as the Postgres start paths pick it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum RunBuild {
+    /// The build of a fresh start: the build policy of the queue of the
+    /// run picks it, by the new execution id. A queue with no policy gives
+    /// no build.
+    #[default]
+    Policy,
+    /// The build of the source run. A successor, a reset and a child keep
+    /// it. `None` = any build.
+    Kept(Option<String>),
 }
 
 /// Insert a `RUNNING` row with no timeout and no retry. The unit tests use it.
@@ -101,13 +116,17 @@ pub fn insert_execution_with_config(
     input: &Value,
     config: &RunConfig,
 ) -> SqliteResult<()> {
+    let build = match &config.build {
+        RunBuild::Policy => crate::build_routing::assigned_build(conn, config.queue(), exec_id)?,
+        RunBuild::Kept(build) => build.clone(),
+    };
     conn.prepare_cached(
         "INSERT INTO harvest_executions (exec_id, workflow_name, workflow_id, input_json, state, \
            execution_timeout_ms, deadline_at, start_at, workflow_attempt, retry_policy_json, \
            retry_of_exec_id, sla_ms, sla_deadline_at, tenant, start_pending, \
-           chain_execution_timeout_ms, chain_deadline_at, queue_name) \
+           chain_execution_timeout_ms, chain_deadline_at, queue_name, assigned_build_id) \
          VALUES (?1, ?2, ?3, harvest_encode_column(?4), 'RUNNING', ?5, ?6, ?7, ?8, ?9, ?10, ?11, \
-           ?12, ?13, 1, ?14, ?15, COALESCE(?16, 'default'))",
+           ?12, ?13, 1, ?14, ?15, COALESCE(?16, 'default'), ?17)",
     )?
     .execute(params![
         exec_id.to_string(),
@@ -126,6 +145,7 @@ pub fn insert_execution_with_config(
         config.chain_execution_timeout_ms,
         config.chain_deadline_at,
         config.queue_name,
+        build,
     ])?;
     Ok(())
 }
@@ -171,6 +191,15 @@ impl RunConfig {
     /// Postgres column default.
     pub fn queue(&self) -> &str {
         self.queue_name.as_deref().unwrap_or("default")
+    }
+
+    /// The stored build of the run. `None` for a run that any build runs,
+    /// and for a config whose build the insert picks.
+    pub fn assigned_build(&self) -> Option<&str> {
+        match &self.build {
+            RunBuild::Kept(build) => build.as_deref(),
+            RunBuild::Policy => None,
+        }
     }
 
     /// The timeout and the deadline that a workflow context gets, so
@@ -264,7 +293,7 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
              cancel_from_seq, harvest_decode_column(input_json), workflow_name, workflow_id, \
              parent_exec_id, sla_ms, sla_deadline_at, start_pending, tenant, \
              chain_execution_timeout_ms, \
-             chain_deadline_at, started_at, context_headers, queue_name \
+             chain_deadline_at, started_at, context_headers, queue_name, assigned_build_id \
              FROM harvest_executions WHERE exec_id = ?1",
         )?
         .query_row(params![exec_id.to_string()], |r| {
@@ -284,6 +313,7 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
                     r.get::<_, Option<i64>>(18)?,
                     r.get::<_, Option<i64>>(19)?,
                     r.get::<_, String>(22)?,
+                    r.get::<_, Option<String>>(23)?,
                 ),
                 r.get::<_, Option<String>>(8)?,
                 r.get::<_, Option<i64>>(9)?,
@@ -421,6 +451,7 @@ type RunConfigColumns = (
     Option<i64>,
     Option<i64>,
     String,
+    Option<String>,
 );
 
 /// Build a [`RunConfig`] from its stored columns.
@@ -439,6 +470,7 @@ fn run_config_of(columns: RunConfigColumns) -> SqliteResult<RunConfig> {
         chain_execution_timeout_ms,
         chain_deadline_at,
         queue_name,
+        assigned_build_id,
     ) = columns;
     let retry_of = retry_of
         .map(|id| {
@@ -460,6 +492,7 @@ fn run_config_of(columns: RunConfigColumns) -> SqliteResult<RunConfig> {
         chain_execution_timeout_ms,
         chain_deadline_at,
         queue_name: Some(queue_name),
+        build: RunBuild::Kept(assigned_build_id),
     })
 }
 
@@ -469,7 +502,8 @@ pub fn run_config(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<RunCo
         .prepare_cached(
             "SELECT execution_timeout_ms, deadline_at, start_at, workflow_attempt, \
              retry_policy_json, retry_of_exec_id, local_retry_at, sla_ms, sla_deadline_at, \
-             tenant, chain_execution_timeout_ms, chain_deadline_at, queue_name \
+             tenant, chain_execution_timeout_ms, chain_deadline_at, queue_name, \
+             assigned_build_id \
              FROM harvest_executions WHERE exec_id = ?1",
         )?
         .query_row(params![exec_id.to_string()], |r| {
@@ -487,6 +521,7 @@ pub fn run_config(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<RunCo
                 r.get::<_, Option<i64>>(10)?,
                 r.get::<_, Option<i64>>(11)?,
                 r.get::<_, String>(12)?,
+                r.get::<_, Option<String>>(13)?,
             ))
         })
         .optional()?
@@ -1301,10 +1336,34 @@ pub fn append_event_seq(
     event: &WorkflowEvent,
 ) -> SqliteResult<i64> {
     let seq = next_seq(conn, exec_id)?;
-    // The codec function encodes each payload field.
+    // The codec function encodes each payload field, then moves each field
+    // over the offload threshold to the payload store.
     conn.prepare_cached(
         "INSERT INTO harvest_events (exec_id, seq, event_json, recorded_at) \
          VALUES (?1, ?2, harvest_encode_event(?3), ?4)",
+    )?
+    .execute(params![
+        exec_id.to_string(),
+        seq,
+        serde_json::to_string(event)?,
+        now_micros()
+    ])?;
+    Ok(seq)
+}
+
+/// [`append_event_seq`], but each payload field stays inline at any size.
+///
+/// The result writer records a reference that is already out of line. The
+/// Postgres worker skips the offload of that event in the same way.
+pub fn append_event_seq_inline(
+    conn: &Connection,
+    exec_id: ExecutionId,
+    event: &WorkflowEvent,
+) -> SqliteResult<i64> {
+    let seq = next_seq(conn, exec_id)?;
+    conn.prepare_cached(
+        "INSERT INTO harvest_events (exec_id, seq, event_json, recorded_at) \
+         VALUES (?1, ?2, harvest_encode_event_inline(?3), ?4)",
     )?
     .execute(params![
         exec_id.to_string(),
@@ -1828,6 +1887,7 @@ mod tests {
             chain_execution_timeout_ms: Some(60_000),
             chain_deadline_at: Some(61_000),
             queue_name: Some("bulk".to_string()),
+            build: super::RunBuild::Kept(Some("v7".to_string())),
         };
         super::insert_execution(&conn, parent, "wf", "order-1", &json!({"n": 1})).unwrap();
         super::insert_child_execution(&conn, child, "kid", &json!([2]), (parent, None), &config)

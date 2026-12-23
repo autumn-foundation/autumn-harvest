@@ -242,7 +242,9 @@ pub mod batch;
 /// Batch workflow start types: caps and per-item request/result structs (issue #357).
 pub mod batch_start;
 /// Worker build-id routing for safe rolling deploys (issue #171).
-#[cfg(feature = "db")]
+///
+/// The policy, ramp and compat rules build without `db`, so the SQLite
+/// backend shares them.
 pub mod build_routing;
 pub mod builder;
 pub mod cache;
