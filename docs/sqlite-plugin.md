@@ -525,7 +525,23 @@ directory `app.harvest-slots`.
   and it sends a start, a signal, a signal by workflow id, a cancel, a
   terminate or an update to the driver process through the inbox. A front start keeps each start
   option, the queue included. A write with no answer in ten seconds
-  answers `503` with `Retry-After`. A refusal keeps the status and the
+  answers `503` with `Retry-After`.
+- **A front forwards these writes too.** Each one runs on the driver
+  process through the same code as a request there. The answer, the
+  effect on the run and the audit row match those of the driver process:
+  - `POST /workflows/{workflow_name}/signal-with-start`, and the
+    signal-with-start of a webhook and of a connector. A new run keeps
+    the start source and the reference of its trigger.
+  - `POST /workflows/{workflow_name}/update-with-start`. The result of
+    the update handler comes back through the inbox.
+  - `POST /workflows/{id}/agent-compensation`, and `agent::send` and
+    `agent::delete` when the agent has no run yet.
+  - `POST /workflows/{id}/completion-deliveries/{delivery_id}/redrive`.
+  - `POST /admin/completion-triggers`.
+- **Other writes are not forwarded yet.** A pause, a resume, a reset, a
+  fork, a schedule edit and the other admin writes answer `503` on a
+  front, with no `Retry-After`, because a retry meets the same front.
+  Send them to the driver process. A refusal keeps the status and the
   JSON body that the driver process answers, schema violations and quota
   fields included. A front needs a control database. See
   [Front processes](sqlite-backend.md#front-processes-issue-2948).

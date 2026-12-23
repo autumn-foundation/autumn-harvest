@@ -3292,6 +3292,17 @@ write ──► post (front id, file key, op) to harvest_fleet_inbox: PENDING
   request there. A signal by workflow id resolves its key on the driver, in
   the command that delivers it. So the
   answer, a refusal included, is the answer of the driver.
+- **Later writes take one generic op.** The op `write` holds a typed
+  write, and its answer `wrote` holds the output of the driver. Each write
+  has one copy of its code, and both the driver and a front run it. The
+  op and the answer list the JSON pointers of their payload fields, and an
+  erasure tombstones each one. These writes take the generic op:
+  signal-with-start (the route, the webhook and connector triggers, the
+  compensation route and the agent API), update-with-start, the redrive
+  of a completion delivery and the registration of a completion trigger.
+  A driver of an older build refuses a write kind that it does not know
+  at once, with a `503` that names it, such as
+  `write:put_completion_trigger`.
 - **A query goes the same way.** A query and the list of query names
   replay the run with the workflow code of a runtime, so the front sends
   each one to the driver. A query only reads. The driver records no
@@ -3360,8 +3371,10 @@ Limits:
 - The first open after a takeover re-applies each relay row that a
   restored file lacks. It does not re-apply a front row. A front write
   that a lost file held is lost with it.
-- A pause, a resume, a reset and every other write on a front answers
-  `503`. So does a query, which replays on the driver.
+- Every write that a front does not forward answers `503` on a front,
+  such as a pause, a resume or a reset. That `503` has no `Retry-After`,
+  because a retry meets the same front. A file that moves between two
+  drivers answers `503` with `Retry-After`.
 
 ### The write fence of a fleet file
 

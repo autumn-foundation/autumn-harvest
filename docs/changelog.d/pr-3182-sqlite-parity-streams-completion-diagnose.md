@@ -1221,3 +1221,18 @@ Postgres, a DAG trigger stamps its run with the DAG schedule and the
 origin. So the origin filter of the schedule run history missed the run.
 `trigger_dag` now records the origin and no slot, as on Postgres. Test:
 `a_trigger_records_the_manual_trigger_origin`.
+
+**A SQLite front forwards the with-start writes and the completion
+writes.** A front answered `503` to signal-with-start, update-with-start,
+the compensation route, a completion redrive and a completion trigger, and
+so did the webhook and connector triggers and `agent::send` with no run.
+Each one now goes through the inbox as one generic `write` op. The driver
+runs the one copy of the write, so the answer, the effect on the run and
+the audit row match the driver process. An update-with-start brings the
+handler result back. A trigger keeps its start source and reference. The
+op and the answer list the pointers of their payload fields, and an
+erasure tombstones them. A driver of an older build refuses an unknown
+write kind at once, and names it. A `503` for a file between two drivers
+now has `Retry-After`. A front write that is not forwarded has none,
+because a retry meets the same front. Tests: the front write tests of
+`sqlite_plugin_processes` and the front unit tests.

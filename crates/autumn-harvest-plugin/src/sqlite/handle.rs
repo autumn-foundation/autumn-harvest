@@ -62,10 +62,16 @@ pub enum HarvestSqliteError {
     /// A sibling process on this volume drives the Harvest file of the key
     /// (issue #2948). The flock on `<file>.lock` elects one driver for each
     /// file. Retry later, or send the call to the sibling.
-    #[error("{key}: another process on this volume drives its Harvest file; retry later")]
+    #[error("{key}: another process on this volume drives its Harvest file{}", later(*retry))]
     DrivenElsewhere {
         /// The name of the fleet key.
         key: String,
+        /// Whether a retry can succeed. An open finds the lock of a
+        /// sibling, and the lock can move. A driver that refused a front
+        /// write has lost the file, and a retry reaches the new driver. A
+        /// front handle that does not forward the call meets the same
+        /// sibling on each retry.
+        retry: bool,
     },
     /// No driver answered a write of a front handle in time.
     /// The write never applies. Retry later.
@@ -94,6 +100,15 @@ pub enum HarvestSqliteError {
         /// The text of the refusal.
         message: String,
     },
+}
+
+/// The end of the text of [`HarvestSqliteError::DrivenElsewhere`].
+const fn later(retry: bool) -> &'static str {
+    if retry {
+        "; retry later"
+    } else {
+        "; this process does not send this call to it"
+    }
 }
 
 fn describe_violations(violations: &[SchemaViolation]) -> String {
@@ -327,6 +342,7 @@ impl HarvestSqlite {
         if let Some(front) = &self.inner.front {
             return HarvestSqliteError::DrivenElsewhere {
                 key: front.key().to_owned(),
+                retry: false,
             };
         }
         match &self.inner.fence {
@@ -442,7 +458,7 @@ impl HarvestSqlite {
         self.inner.infos.get(name)
     }
 
-    async fn call<T>(
+    pub(super) async fn call<T>(
         &self,
         command: impl FnOnce(oneshot::Sender<T>) -> Command,
     ) -> Result<T, HarvestSqliteError> {
@@ -456,7 +472,7 @@ impl HarvestSqlite {
     }
 
     /// A runtime reply, with a schema refusal lifted to its own variant.
-    fn lift<T>(reply: Result<T, SqliteError>) -> Result<T, HarvestSqliteError> {
+    pub(super) fn lift<T>(reply: Result<T, SqliteError>) -> Result<T, HarvestSqliteError> {
         reply.map_err(|error| match error {
             SqliteError::SignalPayloadInvalid { violations, .. } => {
                 HarvestSqliteError::InvalidSignal(violations)
@@ -700,10 +716,7 @@ impl HarvestSqlite {
         // the signal only after the key probe, as Postgres does (issue
         // #2467). So an attach needs no input, and a delivered keyed retry
         // stays a duplicate.
-        Self::lift(
-            self.call(|reply| Command::SignalWithStart { request, reply })
-                .await?,
-        )
+        self.forward(request).await
     }
 
     /// Start a run of the key, or attach to its live run, and admit one
@@ -721,10 +734,27 @@ impl HarvestSqlite {
         &self,
         request: UpdateWithStartParams,
     ) -> Result<UpdateWithStartOutcome, HarvestSqliteError> {
-        Self::lift(
-            self.call(|reply| Command::UpdateWithStart { request, reply })
-                .await?,
-        )
+        self.forward(request).await
+    }
+
+    /// Run the write `write` on the driver of the file.
+    ///
+    /// A driver handle runs it here. A front handle sends it through the
+    /// inbox, and the driver of the file runs the same
+    /// [`Forward::apply`](super::front::Forward::apply). So each process
+    /// answers the write as the driver does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of the write, or an error of the inbox.
+    pub(crate) async fn forward<W: super::front::Forward>(
+        &self,
+        write: W,
+    ) -> Result<W::Output, HarvestSqliteError> {
+        if let Some(front) = &self.inner.front {
+            return front.write(write).await;
+        }
+        write.apply(self).await
     }
 
     /// Signal one run. Returns `false` when the idempotency key was already

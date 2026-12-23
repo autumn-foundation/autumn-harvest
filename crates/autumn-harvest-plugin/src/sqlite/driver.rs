@@ -834,7 +834,11 @@ pub fn purge_policy(config: &RetentionConfig) -> Option<PurgePolicy> {
 }
 
 /// An owned signal-with-start request. See [`SignalWithStart`].
-#[derive(Debug, Clone)]
+///
+/// A front process sends it to the driver of the file in its JSON form.
+/// A field that a newer build adds needs `#[serde(default)]`, so the row
+/// of an older front still parses.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SignalWithStartParams {
     /// The registered workflow type.
     pub workflow_name: String,
@@ -862,7 +866,10 @@ pub struct SignalWithStartParams {
 }
 
 /// An owned update-with-start request. See [`UpdateWithStart`].
-#[derive(Debug, Clone)]
+///
+/// A front process sends it to the driver of the file in its JSON form,
+/// as [`SignalWithStartParams`] does.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct UpdateWithStartParams {
     /// The registered workflow type.
     pub workflow_name: String,
@@ -898,7 +905,7 @@ pub const MAX_RETRY_HOPS: usize = autumn_harvest::RETRY_CHAIN_MAX_DEPTH;
 /// The driver reads the state in the same command, so no drive runs between
 /// the write and the read. The response then reports the state that the
 /// write left, as on Postgres.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Started<T> {
     /// The outcome of the write.
     pub outcome: T,

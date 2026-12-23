@@ -22,6 +22,7 @@ use axum::{Json, Router};
 
 use super::HarvestSqliteError;
 use super::api::{ApiState, map_error};
+use super::front::PutCompletionTrigger;
 use crate::api::{CreateCompletionTriggerRequest, HarvestApiState, ReservedWorkflowType};
 
 /// The completion trigger routes.
@@ -83,10 +84,8 @@ async fn create(
         .columns()
         .map_err(|(column, e)| AutumnError::bad_request_msg(format!("invalid {column}: {e}")))?;
     let trigger = CompletionTrigger::from(registration);
-    let stored = handle
-        .run(move |runtime| runtime.put_completion_trigger(&trigger))
-        .await
-        .and_then(|put| put.map_err(HarvestSqliteError::Sqlite));
+    // A front sends the trigger to the driver of the file.
+    let stored = handle.forward(PutCompletionTrigger { trigger }).await;
     match stored {
         Ok(view) => Ok((StatusCode::CREATED, Json(view)).into_response()),
         Err(HarvestSqliteError::Sqlite(SqliteError::StaticCompletionTrigger(id))) => Err(

@@ -1376,7 +1376,10 @@ pub fn scoped<F: std::future::Future>(
 /// The refusal of an open of `key` whose Harvest file a sibling process
 /// drives. The sibling serves it. Retry after a tick, or on the sibling.
 pub fn driven_elsewhere(key: &FleetDbKey) -> HarvestSqliteError {
-    HarvestSqliteError::DrivenElsewhere { key: key.name() }
+    HarvestSqliteError::DrivenElsewhere {
+        key: key.name(),
+        retry: true,
+    }
 }
 
 /// The error of a background open of `key` with no room under `max_open`.

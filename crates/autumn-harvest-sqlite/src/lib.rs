@@ -1162,7 +1162,7 @@ pub use crate::operator::{
 };
 pub use crate::outbox::{
     AwaitAnswer, CancelAnswer, ExternalRequest, ExternalRequestKind, InboxOp, InboxOutcome,
-    SignalAnswer, grace_expired, tombstone_fields,
+    SignalAnswer, grace_expired, tombstone_fields, tombstone_listed, tombstone_pointer,
 };
 pub use crate::overlay_log::SqliteConnector;
 #[doc(hidden)]

@@ -3331,8 +3331,8 @@ async fn a_front_redrives_a_completion_delivery_as_the_driver_process() {
     assert_eq!(from_driver.0, 202, "{from_driver:?}");
     let from_front = front.call("POST", &redrive(&by_front), &Value::Null);
     assert_eq!(
-        masked(from_front, &[by_front.clone()]),
-        masked(from_driver, &[by_driver.clone()])
+        masked(from_front, std::slice::from_ref(&by_front)),
+        masked(from_driver, std::slice::from_ref(&by_driver))
     );
     for id in [&by_driver, &by_front] {
         assert_eq!(delivery_state(&file, id), "PENDING", "{id}");
