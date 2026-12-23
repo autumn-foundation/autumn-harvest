@@ -544,17 +544,14 @@ impl SqliteReader {
         crate::stalled::stalled(&self.conn, query)
     }
 
-    /// A stub of the capped stalled count. It counts nothing yet.
+    /// The number of runs that [`stalled`](Self::stalled) returns for
+    /// `query`, at most `cap`. The read stops at `cap`.
     ///
     /// # Errors
     ///
-    /// None yet.
-    pub const fn count_stalled(
-        &self,
-        _query: &crate::StalledQuery,
-        _cap: i64,
-    ) -> SqliteResult<i64> {
-        Ok(0)
+    /// The errors of [`stalled`](Self::stalled).
+    pub fn count_stalled(&self, query: &crate::StalledQuery, cap: i64) -> SqliteResult<i64> {
+        crate::stalled::count_stalled(&self.conn, query, cap)
     }
 
     /// The newest state snapshot of the entity key `(workflow_name,

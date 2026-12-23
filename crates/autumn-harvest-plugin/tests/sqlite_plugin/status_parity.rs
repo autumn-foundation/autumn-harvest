@@ -58,7 +58,14 @@ async fn status_napper(ctx: &WorkflowContext, _input: Value) -> Result<Value, St
     Ok(Value::Null)
 }
 
-/// Calls `charge_card`, which no app registers, so its task stays pending.
+/// Echoes its input. Only the restart of the backlog test registers it.
+#[activity]
+async fn charge_card(_ctx: &ActivityContext, input: Value) -> Result<Value, String> {
+    Ok(input)
+}
+
+/// Calls `charge_card`, which the first app does not register, so its task
+/// stays pending.
 #[workflow]
 async fn status_ghost(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
     ctx.execute_activity_raw("charge_card", input, "payments")
@@ -212,6 +219,16 @@ fn age(dir: &Path, exec: &str, hours: i64) {
         )
     })
     .expect("age the events");
+}
+
+/// Make each timer of the run `exec` due now, so the driver fires it.
+fn wake_timers(dir: &Path, exec: &str) {
+    raw(dir)
+        .execute(
+            "UPDATE harvest_timers SET fire_at = 0 WHERE exec_id = ?1",
+            rusqlite::params![exec],
+        )
+        .expect("wake the timers");
 }
 
 /// Store a dead letter of the run `exec` that failed `age_secs` ago.
@@ -387,13 +404,23 @@ async fn a_stalled_run_counts_and_a_sleeper_does_not() {
         "{stalled}"
     );
 
+    wake_timers(dir.path(), &napper);
+    wait_state(&client, &napper, "COMPLETED").await;
     assert_replays(&client, &napper, status_napper_info()).await;
+    let response = client
+        .post(&format!("/harvest/workflows/{waiter}/signal/approval"))
+        .json(&json!({ "decision": "ok" }))
+        .send()
+        .await;
+    response.assert_status(202);
+    wait_state(&client, &waiter, "COMPLETED").await;
     assert_replays(&client, &waiter, status_waiter_info()).await;
 }
 
 /// A claimable task with no worker that can claim it is critical, as the
 /// Postgres capacity check rules. A drain leaves the row `Draining`, so no
-/// worker can claim the pending task.
+/// worker can claim the pending task. A restart that registers the activity
+/// then completes the run.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_backlog_with_only_a_draining_worker_is_critical() {
     let dir = tempfile::tempdir().unwrap();
@@ -429,7 +456,18 @@ async fn a_backlog_with_only_a_draining_worker_is_critical() {
     assert_eq!(workers["drill_down"], "/workers/health", "{workers}");
     assert_eq!(body["status"], "critical", "{body}");
 
-    assert_replays(&client, &ghost, status_ghost_info()).await;
+    let handle = client
+        .state()
+        .extension::<HarvestSqlite>()
+        .expect("the Harvest");
+    handle.shutdown().await.expect("stop the driver");
+    let restarted = boot(
+        dir.path(),
+        "dev",
+        plugin(dir.path()).activities(activities![charge_card]),
+    );
+    wait_state(&restarted, &ghost, "COMPLETED").await;
+    assert_replays(&restarted, &ghost, status_ghost_info()).await;
 }
 
 /// `HarvestPlugin::with_status_thresholds` sets the thresholds of the

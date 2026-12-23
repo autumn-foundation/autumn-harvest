@@ -423,15 +423,18 @@ pub struct StatusBundleMerge {
 }
 
 /// Per-shard bundle observation (one shard's contribution to the merge).
-#[derive(Debug, Clone)]
-struct ShardBundle {
-    workers: Vec<WorkerRow>,
-    dlq_total: i64,
-    dlq_newest_age_secs: Option<i64>,
-    by_queue: BTreeMap<String, i64>,
-    stalled_count: i64,
+///
+/// The SQLite report fills one bundle per Harvest file, so both backends
+/// merge and classify the same numbers.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ShardBundle {
+    pub(crate) workers: Vec<WorkerRow>,
+    pub(crate) dlq_total: i64,
+    pub(crate) dlq_newest_age_secs: Option<i64>,
+    pub(crate) by_queue: BTreeMap<String, i64>,
+    pub(crate) stalled_count: i64,
     /// Task stats of the live workers in this shard (issue #1815).
-    task_stats: Vec<LiveWorkerTaskStats>,
+    pub(crate) task_stats: Vec<LiveWorkerTaskStats>,
 }
 
 /// Merge per-shard bundle observations into the cross-shard numbers (pure).
@@ -439,7 +442,7 @@ struct ShardBundle {
 /// Takes ownership so the merged collections can move each shard's owned
 /// `WorkerRow`s and queue-name `String`s in, rather than cloning them.
 #[must_use]
-fn merge_bundle(observations: Vec<ShardObservation<ShardBundle>>) -> StatusBundleMerge {
+pub(crate) fn merge_bundle(observations: Vec<ShardObservation<ShardBundle>>) -> StatusBundleMerge {
     // Summarize errors first (borrows), before the consuming loop moves the rows.
     let (_inspected, unavailable_shards) = shard_fanout::summarize_shard_errors(&observations);
     let incomplete = !unavailable_shards.is_empty();

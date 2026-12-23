@@ -478,13 +478,14 @@ impl SqliteReader {
         stored::count(&self.conn)
     }
 
-    /// A stub of the newest dead letter age. It reads nothing yet.
+    /// The age in whole seconds at `now` of the newest dead letter of this
+    /// file, rounded up. `None` when the file holds no dead letter.
     ///
     /// # Errors
     ///
-    /// None yet.
-    pub const fn dead_letter_newest_age_secs(&self, _now: Timestamp) -> SqliteResult<Option<i64>> {
-        Ok(None)
+    /// Returns a persistence error.
+    pub fn dead_letter_newest_age_secs(&self, now: Timestamp) -> SqliteResult<Option<i64>> {
+        stored::newest_age_secs(&self.conn, now)
     }
 
     /// The aggregate of the dead letters of this file, as
