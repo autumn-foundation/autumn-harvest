@@ -160,6 +160,41 @@ async fn cancel_id_flow(ctx: &WorkflowContext, id: String) -> Result<String, Str
     }
 }
 
+/// Waits for its `go` signal, whose payload must be an object.
+#[workflow]
+async fn schema_flow(ctx: &WorkflowContext, _input: Value) -> Result<(), String> {
+    ctx.wait_for_signal("go")
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// The object schema of the `go` signal of [`schema_flow`].
+fn object_schema() -> Value {
+    json!({ "type": "object" })
+}
+
+/// The `go` signal of [`schema_flow`], with its argument schema.
+const fn schema_go() -> autumn_harvest::SignalHandlerInfo {
+    autumn_harvest::SignalHandlerInfo {
+        name: "go",
+        workflow: "schema_flow",
+        module: module_path!(),
+        arg_type_hint: "serde_json::Value",
+        description: None,
+        arg_schema: Some(object_schema),
+    }
+}
+
+/// Waits for `go`, so it holds the one active run of its tenant quota.
+#[workflow(quota(key = "input.tenant", max_active_executions = 1))]
+async fn capped_flow(ctx: &WorkflowContext, _input: Value) -> Result<(), String> {
+    ctx.wait_for_signal("go")
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 /// The one step of [`proc_dag`].
 #[activity]
 async fn proc_step(_ctx: &ActivityContext) -> Result<Value, String> {
@@ -194,8 +229,11 @@ fn plugin(dir: &Path, scheduled: bool) -> HarvestPlugin {
             two_signal_flow,
             signal_flow,
             signal_id_flow,
-            cancel_id_flow
+            cancel_id_flow,
+            schema_flow,
+            capped_flow
         ])
+        .signals(vec![schema_go()])
         .activities(activities![stuck, proc_step])
         .dags(dags![proc_dag])
         .sqlite_slots(N)
@@ -1154,6 +1192,72 @@ async fn a_front_start_with_an_idempotency_key_returns_the_existing_run() {
     );
     let file = slot_file(&client, slot);
     assert_eq!(workflow_ids_in(&file, "park_flow"), vec![workflow_id]);
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// Send one request to the driver process, and return its status and body.
+async fn call(client: &TestClient, path: &str, body: &Value) -> (u16, Value) {
+    let response = client.post(path).json(body).send().await;
+    let status = response.status.as_u16();
+    let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+    (status, body)
+}
+
+/// A refusal of a front write is the refusal of the driver process, body
+/// included. A signal that breaks its schema keeps its `violations`, a
+/// start over its quota keeps the flat quota body, and an update with no
+/// handler keeps its `409` body. The update id is fresh for each call.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_refusal_answers_the_body_of_the_driver_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let slot = fleet_slot_shards(N).unwrap()[1];
+
+    let schema_id = id_on("schema_flow", slot, "schema");
+    let exec = start_with(&client, "schema_flow", &schema_id, Value::Null).await;
+    let signal = format!("/harvest/workflows/{exec}/signal/go");
+    let driver = call(&client, &signal, &json!(42)).await;
+    assert_eq!(driver.0, 400, "{}", driver.1);
+    assert!(driver.1["violations"].is_array(), "{}", driver.1);
+    assert_eq!(front.call("POST", &signal, &json!(42)), driver, "signal");
+
+    let tenant = json!({ "tenant": "t1" });
+    start_with(
+        &client,
+        "capped_flow",
+        &id_on("capped_flow", slot, "q0"),
+        tenant.clone(),
+    )
+    .await;
+    let start = "/harvest/workflows/capped_flow/start";
+    let driver = call(
+        &client,
+        start,
+        &json!({ "workflow_id": id_on("capped_flow", slot, "q1"), "input": tenant }),
+    )
+    .await;
+    assert_eq!(driver.0, 429, "{}", driver.1);
+    assert_eq!(driver.1["error"], "quota exceeded", "{}", driver.1);
+    let fronted = front.call(
+        "POST",
+        start,
+        &json!({ "workflow_id": id_on("capped_flow", slot, "q2"), "input": tenant }),
+    );
+    assert_eq!(fronted, driver, "quota");
+
+    let update = format!("/harvest/workflows/{exec}/update/nope");
+    let without_id = |(status, mut body): (u16, Value)| {
+        let id = body
+            .as_object_mut()
+            .and_then(|body| body.remove("update_id"));
+        assert!(id.is_some_and(|id| id.is_string()), "an update id: {body}");
+        (status, body)
+    };
+    let driver = without_id(call(&client, &update, &json!({ "input": null })).await);
+    assert_eq!(driver.0, 409, "{}", driver.1);
+    let fronted = without_id(front.call("POST", &update, &json!({ "input": null })));
+    assert_eq!(fronted, driver, "update");
     fleet_of(&client).database_fleet().close_all().await;
 }
 

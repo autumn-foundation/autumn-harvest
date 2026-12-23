@@ -613,3 +613,117 @@ fn stopped(ack: StopAck) -> FrontAnswer {
         newly: ack.newly,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use autumn_harvest::info::SchemaViolation;
+    use autumn_harvest::quota::QuotaResource;
+
+    use super::*;
+
+    fn violations() -> Vec<SchemaViolation> {
+        vec![
+            SchemaViolation {
+                message: "42 is not of type \"object\"".to_owned(),
+                field_path: None,
+            },
+            SchemaViolation {
+                message: "is required".to_owned(),
+                field_path: Some("/name".to_owned()),
+            },
+        ]
+    }
+
+    /// Each refusal that a route renders with its own fields, status or
+    /// audit summary.
+    fn structured(exec: ExecutionId, gate_id: uuid::Uuid) -> Vec<HarvestSqliteError> {
+        let sqlite = HarvestSqliteError::Sqlite;
+        let mut errors = vec![
+            HarvestSqliteError::InvalidInput(violations()),
+            HarvestSqliteError::InvalidSignal(violations()),
+            sqlite(SqliteError::UpdateInputInvalid {
+                execution_id: exec,
+                name: "rename".to_owned(),
+                violations: violations(),
+            }),
+            sqlite(SqliteError::QuotaExceeded {
+                workflow_name: "capped".to_owned(),
+                key: "t1".to_owned(),
+                resource: QuotaResource::ActiveExecutions,
+                limit: 1,
+                current: 1,
+            }),
+            sqlite(SqliteError::UpdateRejected {
+                execution_id: exec,
+                name: "rename".to_owned(),
+                reason: "too long".to_owned(),
+            }),
+            sqlite(SqliteError::UpdateHandlerNotFound {
+                execution_id: exec,
+                name: "nope".to_owned(),
+            }),
+            sqlite(SqliteError::UpdateTimedOut {
+                execution_id: exec,
+                name: "slow".to_owned(),
+            }),
+            sqlite(SqliteError::WorkflowPaused { execution_id: exec }),
+            sqlite(SqliteError::AlreadyExists {
+                existing_exec_id: exec,
+                existing_state: "RUNNING".to_owned(),
+            }),
+            sqlite(SqliteError::ExecutionNotFound(exec)),
+            sqlite(SqliteError::WorkflowNotRunning {
+                execution_id: exec,
+                state: "COMPLETED".to_owned(),
+            }),
+            sqlite(SqliteError::InvalidAdmission("two policies".to_owned())),
+            sqlite(SqliteError::AdmissionBlocked {
+                gate_id,
+                reason: "closed".to_owned(),
+            }),
+            HarvestSqliteError::DrivenElsewhere {
+                key: "slot:1".to_owned(),
+            },
+        ];
+        for feature in ["debounce", "throttle", "batch"] {
+            errors.push(sqlite(SqliteError::DeferrableStart {
+                workflow: "held".to_owned(),
+                feature,
+            }));
+        }
+        errors
+    }
+
+    /// `error` as a front reads it: its wire form, through JSON.
+    fn crossed(error: HarvestSqliteError) -> HarvestSqliteError {
+        let json = serde_json::to_string(&FrontAnswer::Refused(WireError::of(error))).unwrap();
+        match serde_json::from_str(&json).unwrap() {
+            FrontAnswer::Refused(wire) => wire.into_error(),
+            other => panic!("not a refusal: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn each_structured_refusal_crosses_the_wire_with_its_fields() {
+        let (exec, gate) = (ExecutionId::new(), uuid::Uuid::new_v4());
+        let sent = structured(exec, gate);
+        let read: Vec<HarvestSqliteError> =
+            structured(exec, gate).into_iter().map(crossed).collect();
+        assert_eq!(read.len(), sent.len());
+        for (sent, read) in sent.iter().zip(&read) {
+            assert_eq!(format!("{read:?}"), format!("{sent:?}"));
+        }
+    }
+
+    #[test]
+    fn a_refusal_with_no_structured_body_keeps_its_status_and_text() {
+        let error = HarvestSqliteError::Sqlite(SqliteError::InvalidFilter("bad".to_owned()));
+        let text = error.to_string();
+        match crossed(error) {
+            HarvestSqliteError::Remote { status, message } => {
+                assert_eq!((status, message), (400, text));
+            }
+            other => panic!("not a remote refusal: {other:?}"),
+        }
+    }
+}
