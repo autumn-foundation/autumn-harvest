@@ -2916,8 +2916,9 @@ rt.run_until_blocked(exec).await?;
   `max_active_runs` and the `AllowAll` choice of the DAG, and never fires.
   Each trigger refreshes it from the code and keeps its pause and override.
   A trigger never installs the cadence of a scheduled DAG, so a tenant file
-  gets no recurring runs from it. An unknown DAG is
-  `SqliteError::UnknownDag`.
+  gets no recurring runs from it. The run records the `manual_trigger`
+  origin and no slot, so the origin filter of `schedule_runs` finds it. An
+  unknown DAG is `SqliteError::UnknownDag`.
 - A `WorkflowSchedule` with a `dag_name` fires while the DAG is
   registered. An unregistered DAG parks the schedule, as on Postgres.
 

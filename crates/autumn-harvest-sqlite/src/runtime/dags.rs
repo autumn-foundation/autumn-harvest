@@ -112,6 +112,7 @@ impl SqliteRuntime {
     ///   never fires, but it holds the `max_active_runs` of the DAG. A
     ///   trigger never installs the cadence of a scheduled DAG.
     /// - The DAG's `execution_timeout` applies, from its shadow workflow.
+    /// - The run records the `manual_trigger` origin and no slot.
     ///
     /// # Errors
     ///
@@ -200,8 +201,16 @@ impl SqliteRuntime {
             StartMatrix::Plain,
             fresh,
         )?;
+        // The run records the `manual_trigger` origin and no slot, as the
+        // Postgres trigger does. The origin filter of the run history reads it.
         if scheduled.is_some() {
-            store::set_schedule_name(&tx, outcome.exec_id, dag_name)?;
+            store::set_schedule_run(
+                &tx,
+                outcome.exec_id,
+                dag_name,
+                schedule::ORIGIN_MANUAL_TRIGGER,
+                None,
+            )?;
         }
         tx.commit()?;
         Ok(outcome.exec_id)
