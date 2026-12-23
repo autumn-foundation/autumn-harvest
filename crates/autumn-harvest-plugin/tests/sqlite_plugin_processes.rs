@@ -1204,8 +1204,8 @@ async fn call(client: &TestClient, path: &str, body: &Value) -> (u16, Value) {
 }
 
 /// A refusal of a front write is the refusal of the driver process, body
-/// included. A signal that breaks its schema keeps its `violations`, a
-/// start over its quota keeps the flat quota body, and an update with no
+/// included. A signal that breaks its schema keeps its `violations`. A
+/// start over its quota keeps the flat quota body. An update with no
 /// handler keeps its `409` body. The update id is fresh for each call.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_front_refusal_answers_the_body_of_the_driver_process() {
