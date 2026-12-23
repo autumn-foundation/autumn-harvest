@@ -14,7 +14,6 @@ use autumn_harvest::payload_codec::{CodecError, PayloadCodec, PayloadCodecs};
 use autumn_harvest::prelude::*;
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest_plugin::HarvestPlugin;
-use autumn_harvest_plugin::mcp_tasks::{CLIENT_CAPABILITIES_META, TASKS_EXTENSION};
 use autumn_harvest_plugin::sqlite::HarvestSqlite;
 use autumn_web::test::{TestApp, TestClient};
 use serde_json::{Value, json};
@@ -515,111 +514,117 @@ async fn workflow_detail_ui_shows_the_stored_envelopes_when_the_flag_is_off() {
 
 // ── MCP tasks ───────────────────────────────────────────────────────────────
 
-const TASKS: &str = "/harvest/mcp/tasks";
+#[cfg(feature = "mcp")]
+mod mcp_tasks {
+    use super::*;
+    use autumn_harvest_plugin::mcp_tasks::{CLIENT_CAPABILITIES_META, TASKS_EXTENSION};
 
-fn declared() -> Value {
-    json!({
-        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-        CLIENT_CAPABILITIES_META: {
-            "extensions": {TASKS_EXTENSION: {}},
-            "elicitation": {},
-        },
-    })
-}
+    const TASKS: &str = "/harvest/mcp/tasks";
 
-async fn rpc(client: &TestClient, method: &str, params: Value) -> Value {
-    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-    let name_key = if method == "tools/call" {
-        "name"
-    } else {
-        "taskId"
-    };
-    let mut request = client
-        .post(TASKS)
-        .header("mcp-protocol-version", "2026-07-28")
-        .header("mcp-method", method);
-    if let Some(name) = body["params"][name_key].as_str() {
-        request = request.header("mcp-name", name);
-    }
-    let out: Value = request.json(&body).send().await.json();
-    assert!(out.get("error").is_none(), "{method}: {out}");
-    out["result"].clone()
-}
-
-/// Start `mcp_mirror` as a task with `input`. Wait for `completed`. Return
-/// the task id and the last `tasks/get` result.
-async fn completed_task(client: &TestClient, input: &Value) -> (String, Value) {
-    let created = rpc(
-        client,
-        "tools/call",
+    fn declared() -> Value {
         json!({
-            "name": "start_mcp_mirror",
-            "arguments": { "body": input },
-            "_meta": declared(),
-        }),
-    )
-    .await;
-    assert_eq!(created["resultType"], "task", "{created}");
-    let task_id = created["taskId"].as_str().unwrap().to_owned();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let task = rpc(
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            CLIENT_CAPABILITIES_META: {
+                "extensions": {TASKS_EXTENSION: {}},
+                "elicitation": {},
+            },
+        })
+    }
+
+    async fn rpc(client: &TestClient, method: &str, params: Value) -> Value {
+        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+        let name_key = if method == "tools/call" {
+            "name"
+        } else {
+            "taskId"
+        };
+        let mut request = client
+            .post(TASKS)
+            .header("mcp-protocol-version", "2026-07-28")
+            .header("mcp-method", method);
+        if let Some(name) = body["params"][name_key].as_str() {
+            request = request.header("mcp-name", name);
+        }
+        let out: Value = request.json(&body).send().await.json();
+        assert!(out.get("error").is_none(), "{method}: {out}");
+        out["result"].clone()
+    }
+
+    /// Start `mcp_mirror` as a task with `input`. Wait for `completed`. Return
+    /// the task id and the last `tasks/get` result.
+    async fn completed_task(client: &TestClient, input: &Value) -> (String, Value) {
+        let created = rpc(
             client,
-            "tasks/get",
-            json!({ "taskId": task_id, "_meta": declared() }),
+            "tools/call",
+            json!({
+                "name": "start_mcp_mirror",
+                "arguments": { "body": input },
+                "_meta": declared(),
+            }),
         )
         .await;
-        if task["status"] == "completed" {
-            return (task_id, task);
+        assert_eq!(created["resultType"], "task", "{created}");
+        let task_id = created["taskId"].as_str().unwrap().to_owned();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let task = rpc(
+                client,
+                "tasks/get",
+                json!({ "taskId": task_id, "_meta": declared() }),
+            )
+            .await;
+            if task["status"] == "completed" {
+                return (task_id, task);
+            }
+            assert!(Instant::now() < deadline, "task never completed: {task}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(Instant::now() < deadline, "task never completed: {task}");
-        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-}
 
-/// Twin of the Postgres `tasks/get` decode in `load_task_rows`.
-///
-/// For an admin with the flag on, `tasks/get` decodes the output of the
-/// live run. Each read that decodes writes one `MCP tasks/get` audit row.
-#[tokio::test(flavor = "multi_thread")]
-async fn mcp_tasks_get_decodes_the_output_for_an_admin() {
-    let dir = tempfile::tempdir().unwrap();
-    let client = app(
-        dir.path(),
-        "dev",
-        plugin(&harvest_file(dir.path()))
-            .mcp_tools()
-            .mcp_tasks()
-            .decode_payloads_on_read(),
-    );
-    let (task_id, task) = completed_task(&client, &lookalike()).await;
-    let text = task.to_string();
-    assert!(text.contains("_harvest_undecodable"), "{task}");
-    assert!(!text.contains("identity"), "{task}");
-    let rows = decode_audit_rows(&client, &task_id).await;
-    assert!(!rows.is_empty(), "{rows:?}");
-    for row in &rows {
-        assert_eq!(row["route_or_command"], "MCP tasks/get", "{row}");
-        assert!(!row.to_string().contains("plain-vendor"), "{row}");
+    /// Twin of the Postgres `tasks/get` decode in `load_task_rows`.
+    ///
+    /// For an admin with the flag on, `tasks/get` decodes the output of the
+    /// live run. Each read that decodes writes one `MCP tasks/get` audit row.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mcp_tasks_get_decodes_the_output_for_an_admin() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = app(
+            dir.path(),
+            "dev",
+            plugin(&harvest_file(dir.path()))
+                .mcp_tools()
+                .mcp_tasks()
+                .decode_payloads_on_read(),
+        );
+        let (task_id, task) = completed_task(&client, &lookalike()).await;
+        let text = task.to_string();
+        assert!(text.contains("_harvest_undecodable"), "{task}");
+        assert!(!text.contains("identity"), "{task}");
+        let rows = decode_audit_rows(&client, &task_id).await;
+        assert!(!rows.is_empty(), "{rows:?}");
+        for row in &rows {
+            assert_eq!(row["route_or_command"], "MCP tasks/get", "{row}");
+            assert!(!row.to_string().contains("plain-vendor"), "{row}");
+        }
     }
-}
 
-/// With the flag off, `tasks/get` carries the stored output and writes no
-/// audit row.
-#[tokio::test(flavor = "multi_thread")]
-async fn mcp_tasks_get_carries_the_stored_output_when_the_flag_is_off() {
-    let dir = tempfile::tempdir().unwrap();
-    let client = app(
-        dir.path(),
-        "dev",
-        plugin(&harvest_file(dir.path())).mcp_tools().mcp_tasks(),
-    );
-    let (task_id, task) = completed_task(&client, &lookalike()).await;
-    let text = task.to_string();
-    assert!(text.contains("identity"), "{task}");
-    assert!(!text.contains("_harvest_undecodable"), "{task}");
-    assert_eq!(
-        decode_audit_rows(&client, &task_id).await,
-        Vec::<Value>::new()
-    );
+    /// With the flag off, `tasks/get` carries the stored output and writes no
+    /// audit row.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mcp_tasks_get_carries_the_stored_output_when_the_flag_is_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = app(
+            dir.path(),
+            "dev",
+            plugin(&harvest_file(dir.path())).mcp_tools().mcp_tasks(),
+        );
+        let (task_id, task) = completed_task(&client, &lookalike()).await;
+        let text = task.to_string();
+        assert!(text.contains("identity"), "{task}");
+        assert!(!text.contains("_harvest_undecodable"), "{task}");
+        assert_eq!(
+            decode_audit_rows(&client, &task_id).await,
+            Vec::<Value>::new()
+        );
+    }
 }
