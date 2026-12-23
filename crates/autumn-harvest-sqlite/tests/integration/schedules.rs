@@ -436,25 +436,13 @@ async fn a_damaged_schedule_row_does_not_stop_the_others() {
     assert!(matches!(rt.list_schedules(), Err(SqliteError::Corrupt(_))));
 }
 
-// Each field this backend cannot honor is rejected by name. A bad spec and
-// an unknown workflow are rejected too. `schedule_fields` covers the fields
-// that Postgres honors.
+// A bad spec and an unknown workflow are rejected. `schedule_fields` covers
+// the fields that Postgres honors, the queue included.
 #[tokio::test]
-async fn unsupported_fields_are_rejected_by_name() {
+async fn a_bad_spec_and_an_unknown_workflow_are_rejected() {
     let mut rt = SqliteRuntime::open_in_memory().unwrap();
     rt.register_workflow(&tick_info());
     let base = || every_minute("tick");
-    let cases: Vec<(&str, WorkflowSchedule)> =
-        vec![("queue_name", base().with_queue_name("other"))];
-    for (field, schedule) in cases {
-        let err = rt.upsert_schedule(&schedule).unwrap_err();
-        assert!(
-            matches!(&err, SqliteError::Unsupported(m) if m.starts_with(&format!("WorkflowSchedule.{field} —"))),
-            "{field}: {err}"
-        );
-    }
-    assert!(rt.list_schedules().unwrap().is_empty(), "nothing is stored");
-
     let ok = base().with_catchup_policy(CatchupPolicy::SkipAll);
     rt.upsert_schedule(&ok).expect("catch-up off is supported");
 

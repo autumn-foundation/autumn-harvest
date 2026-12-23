@@ -101,6 +101,8 @@ impl SqliteRuntime {
                 self.run_ceilings,
             )?);
         }
+        // A backfill run takes the queue of the schedule, as a slot does.
+        config.queue_name = Some(row.config.queue_name.clone());
         let dag = row.dag_name.is_some();
         let dispatch = Dispatch {
             row: &row,
@@ -308,6 +310,7 @@ fn start_one(
                 retry: dispatch.row.retry_policy.as_ref(),
                 origin: ORIGIN_BACKFILL,
                 scheduled_for,
+                queue: Some(&dispatch.row.config.queue_name),
             },
             dispatch.now,
         )?;

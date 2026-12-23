@@ -437,6 +437,7 @@ async fn signal_with_start_applies_fleet_wide_chain_ceiling() {
             signal_payload: json!({ "v": 1 }),
             idempotency_key: None,
             tenant: None,
+            queue: None,
         })
         .unwrap();
     assert!(outcome.started_fresh);
@@ -1152,6 +1153,7 @@ async fn signal_with_start_replaces_a_run_past_its_chain_deadline() {
             signal_payload: json!(null),
             idempotency_key: None,
             tenant: None,
+            queue: None,
         })
         .unwrap();
     assert_ne!(outcome.exec_id, old);

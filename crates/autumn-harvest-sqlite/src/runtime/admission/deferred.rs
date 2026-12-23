@@ -50,6 +50,10 @@ pub(super) struct StoredOptions {
     /// the last admission, and a batch those of the first, as on Postgres.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) context_headers: Option<std::collections::HashMap<String, String>>,
+    /// The task queue of the start. A row held before this field runs on
+    /// `default`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) queue: Option<String>,
 }
 
 /// The callback targets of two admissions of one held start: the targets

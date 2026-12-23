@@ -813,6 +813,8 @@ pub struct SignalWithStartParams {
     pub signal_payload: Value,
     /// An optional idempotency key. An empty key is no key.
     pub idempotency_key: Option<String>,
+    /// The task queue of a new run. `None` runs on `default`.
+    pub queue: Option<String>,
 }
 
 /// An owned update-with-start request. See [`UpdateWithStart`].
@@ -834,6 +836,8 @@ pub struct UpdateWithStartParams {
     pub update_id: autumn_harvest::UpdateId,
     /// An optional idempotency key. An empty key is no key.
     pub idempotency_key: Option<String>,
+    /// The task queue of a new run. `None` runs on `default`.
+    pub queue: Option<String>,
 }
 
 /// The most continue-as-new hops that a `/result` walk follows, as on
@@ -1715,6 +1719,7 @@ async fn handle(runtime: &mut SqliteRuntime, command: Command) {
                     update_id: request.update_id,
                     idempotency_key: request.idempotency_key.as_deref(),
                     tenant: None,
+                    queue: request.queue.as_deref(),
                 })
                 .await;
             let _ = reply.send(outcome);
@@ -1886,6 +1891,7 @@ fn signal_with_start(
         signal_payload: request.signal_payload,
         idempotency_key: request.idempotency_key.as_deref(),
         tenant: None,
+        queue: request.queue.as_deref(),
     })?;
     Ok(Started::read(runtime, outcome.exec_id, outcome))
 }

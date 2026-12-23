@@ -266,8 +266,11 @@ pub fn start_child(
     if policy.is_none() {
         config.retry_policy_json = None;
     }
-    // A child belongs to the tenant of its parent (issue #1977).
-    config.tenant = store::run_tenant(conn, parent)?;
+    // A child belongs to the tenant of its parent (issue #1977). It runs on
+    // the queue of its parent, as on Postgres.
+    let parent_config = store::run_config(conn, parent)?;
+    config.tenant = parent_config.tenant;
+    config.queue_name = parent_config.queue_name;
     store::insert_child_execution(
         conn,
         child_id,

@@ -635,3 +635,13 @@ new slot opens, and at the deadline the process closes its slot files, so a
 sibling takes them. A slot whose remote owner lease lapsed makes the list
 partial. Tests: `workers_parity` in the `sqlite_plugin` and
 `sqlite_plugin_slots` suites, and `a_drain_hands_its_slots_to_the_sibling`.
+
+**A SQLite run stores its queue.** A run on SQLite stores the queue of its
+start in a `queue_name` column, as on Postgres. The start route, the two
+with-start routes, a schedule, its override, a webhook and a connector
+binding set it. A successor, a retry, a child, a fork and a rerun keep it,
+and `ctx.queue_name()` reports it. An activity call with no queue takes
+the declared default queue of the activity. The build and the schedule
+store no longer refuse a queue. One driver still drains every queue. Tests:
+`queues`, `default_queue_is_honored` and
+`a_webhook_queue_and_a_connector_queue_reach_the_run`.

@@ -60,6 +60,7 @@ impl From<StartOptions> for StoredOptions {
             scheduled_for: None,
             completion_callbacks: options.completion_callbacks,
             context_headers: options.context_headers,
+            queue: options.queue,
         }
     }
 }
@@ -94,6 +95,7 @@ fn start_held(
     let ceilings = effects.ceilings;
     let policy = effects.policies.get(workflow_name);
     let mut config = fresh_run_config(policy.as_ref(), ceilings, now)?;
+    config.queue_name.clone_from(&options.queue);
     // The retry policy of a schedule wins over the type policy.
     if let Some(retry) = &options.retry_policy {
         config.retry_policy_json = Some(stored_retry_json(
@@ -108,6 +110,7 @@ fn start_held(
         tenant: None,
         completion_callbacks: options.completion_callbacks.as_ref(),
         context_headers: options.context_headers.as_ref(),
+        queue: options.queue.as_deref(),
     };
     let outcome = start_in_tx(
         tx,
@@ -343,7 +346,7 @@ impl SqliteRuntime {
             tenant,
             completion_callbacks,
             context_headers,
-            queue: _,
+            queue,
         } = options;
         let fields = RunFields {
             memo: memo.as_ref(),
@@ -351,6 +354,7 @@ impl SqliteRuntime {
             tenant: tenant.as_deref(),
             completion_callbacks: completion_callbacks.as_ref(),
             context_headers: context_headers.as_ref(),
+            queue: queue.as_deref(),
         };
         self.start_checked(
             workflow_name,
@@ -814,6 +818,8 @@ pub(in crate::runtime) struct SlotRun<'a> {
     pub(in crate::runtime) origin: &'static str,
     /// The slot of the run in epoch microseconds. A trigger has none.
     pub(in crate::runtime) scheduled_for: Option<i64>,
+    /// The queue of the schedule.
+    pub(in crate::runtime) queue: Option<&'a str>,
 }
 
 /// Apply the start throttle of `policy` to the slot run `workflow_id`,
@@ -855,6 +861,7 @@ pub(in crate::runtime) fn gate_slot(
         retry_policy: run.retry.cloned(),
         schedule_origin: Some(run.origin.to_string()),
         scheduled_for: run.scheduled_for,
+        queue: run.queue.map(str::to_owned),
         ..StoredOptions::default()
     };
     let expires_at =

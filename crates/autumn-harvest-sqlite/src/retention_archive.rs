@@ -269,8 +269,8 @@ fn read_run(conn: &Connection, id: &str, name: &str) -> SqliteResult<ArchiveRun>
 /// The document fields of `exec`, and its stored history.
 ///
 /// The fields are those of the history export of this backend. The file is
-/// shard 0. The drive feeds no queue name and no start provenance to a run,
-/// so the document carries none. It carries the stored context headers, so
+/// shard 0. The drive feeds no start provenance to a run, so the document
+/// carries none. It carries the queue of the run, which the drive reports. It carries the stored context headers, so
 /// a replay of the archive sees the headers of the run.
 fn document(
     conn: &Connection,
@@ -281,7 +281,7 @@ fn document(
     let run = HistoryExportRun {
         workflow_name: replay.workflow_name().to_owned(),
         workflow_id: Some(replay.workflow_id().to_owned()),
-        queue_name: None,
+        queue_name: Some(replay.queue_name().to_owned()),
         execution_id: exec,
         shard_id: 0,
         state: crate::store::execution_state(conn, exec)?,

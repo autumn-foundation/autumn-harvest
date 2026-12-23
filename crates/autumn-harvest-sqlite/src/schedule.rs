@@ -11,8 +11,8 @@
 //!
 //! The backend honors each field of the core [`WorkflowSchedule`] that
 //! Postgres honors. These include catch-up, every overlap policy, jitter,
-//! calendars, the run bounds, the failure limit and the retry policy. It
-//! rejects, by name, `queue_name` other than `default`. One file is one
+//! calendars, the run bounds, the failure limit, the retry policy and the
+//! queue. A run of the schedule stores its queue. One file is one
 //! writable shard, so it stores one row of an `all_writable_shards`
 //! schedule. In slot mode, the plugin upserts that row on each slot file.
 //! `execution_timeout` and `chain_execution_timeout` are inert, as on
@@ -515,6 +515,8 @@ struct OverrideFieldsJson {
         skip_serializing_if = "Option::is_none"
     )]
     retry_policy: Option<Option<RetryPolicy>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    queue_name: Option<String>,
 }
 
 /// Read a present key as `Some`, so that a JSON `null` is `Some(None)` and
@@ -556,6 +558,7 @@ impl OverrideFieldsJson {
             max_runs: fields.max_runs,
             catchup_policy: fields.catchup_policy,
             retry_policy: fields.retry_policy.clone(),
+            queue_name: fields.queue_name.clone(),
         }
     }
 
@@ -563,8 +566,7 @@ impl OverrideFieldsJson {
         WorkflowSchedulePatch {
             schedule: self.schedule,
             input: self.input,
-            // `queue_name` is refused, so no stored override sets it.
-            queue_name: None,
+            queue_name: self.queue_name,
             catchup: self.catchup,
             max_active_runs: self.max_active_runs,
             jitter: self.jitter_secs.map(std::time::Duration::from_secs),
@@ -807,9 +809,9 @@ fn effective_under(
 /// Refuse each override field that this backend cannot honor, by name
 /// (issue #2390).
 ///
-/// The backend honors each field that Postgres honors, except `queue_name`.
-/// A queue override is refused, not dropped, so an operator never sees a
-/// silent no-op.
+/// The backend honors each field that Postgres honors, so the table is
+/// empty. A field that the backend cannot honor goes in the table. It is
+/// refused, not dropped, so an operator never sees a silent no-op.
 fn refuse_unsupported_override(patch: &WorkflowSchedulePatch) -> SqliteResult<()> {
     first(OVERRIDE_REFUSALS, patch).map_or(Ok(()), |refusal| {
         Err(SqliteError::Unsupported(format!(
@@ -820,8 +822,7 @@ fn refuse_unsupported_override(patch: &WorkflowSchedulePatch) -> SqliteResult<()
 }
 
 /// The override fields that this backend refuses, in report order.
-pub const OVERRIDE_REFUSALS: &[Refusal<WorkflowSchedulePatch>] =
-    &[Refusal::new("queue_name", |p| p.queue_name.is_some())];
+pub const OVERRIDE_REFUSALS: &[Refusal<WorkflowSchedulePatch>] = &[];
 
 /// Remove the schedule of `workflow_name`. Its runs keep running.
 pub fn delete(conn: &Connection, workflow_name: &str) -> SqliteResult<()> {
@@ -1686,6 +1687,8 @@ pub struct Manual {
     pub runs_started: u32,
     /// `true` once a tick has marked the schedule exhausted.
     pub exhausted: bool,
+    /// The queue of each run of the schedule.
+    pub queue_name: String,
 }
 
 impl Manual {
@@ -1745,6 +1748,7 @@ pub fn load_manual(conn: &Connection, workflow_name: &str) -> SqliteResult<Optio
         max_runs: cfg.max_runs,
         runs_started: count_of(runs, "harvest_schedules.runs_started")?,
         exhausted: exhausted.is_some(),
+        queue_name: cfg.queue_name,
     }))
 }
 
@@ -1795,8 +1799,7 @@ fn check_supported(schedule: &WorkflowSchedule) -> SqliteResult<()> {
 }
 
 /// The `WorkflowSchedule` fields that this backend refuses, in report order.
-pub const SCHEDULE_REFUSALS: &[Refusal<WorkflowSchedule>] =
-    &[Refusal::new("queue_name", |s| s.queue_name != "default")];
+pub const SCHEDULE_REFUSALS: &[Refusal<WorkflowSchedule>] = &[];
 
 /// The first slot of `schedule` after `now`, in epoch milliseconds.
 fn first_slot(schedule: &Schedule, now: i64) -> Option<i64> {

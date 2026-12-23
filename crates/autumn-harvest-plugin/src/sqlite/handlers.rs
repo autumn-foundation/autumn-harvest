@@ -392,7 +392,6 @@ async fn update_with_start(
         return Err(AutumnError::unauthorized_msg("authentication required"));
     }
     refuse_unsupported(&[
-        ("queue", body.queue.is_some()),
         ("memo", body.memo.is_some()),
         ("search_attrs", body.search_attrs.is_some()),
         (
@@ -446,6 +445,7 @@ async fn update_with_start(
         update_input: body.update_args.unwrap_or(Value::Null),
         update_id,
         idempotency_key: body.idempotency_key.clone(),
+        queue: body.queue,
     };
     // This backend never stores a run with a blank id, so no keyed retry
     // can need one.

@@ -732,6 +732,6 @@ fn snapshot(
         context_headers: replay.context_headers().cloned(),
         start_provenance: None,
         workflow_id: Some(workflow_id),
-        queue_name: None,
+        queue_name: Some(replay.queue_name().to_owned()),
     }
 }

@@ -405,6 +405,7 @@ fn signal_with_start(workflow_id: &str) -> SignalWithStart<'_> {
         signal_payload: json!(true),
         idempotency_key: None,
         tenant: None,
+        queue: None,
     }
 }
 
@@ -419,6 +420,7 @@ fn update_with_start(workflow_id: &str) -> UpdateWithStart<'_> {
         update_id: UpdateId::new(),
         idempotency_key: None,
         tenant: None,
+        queue: None,
     }
 }
 

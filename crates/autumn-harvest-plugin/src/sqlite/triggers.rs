@@ -23,6 +23,9 @@ use crate::api::{AnswerRouteForm, ReservedSignal, ReservedWorkflowType};
 /// `POST /workflows/{name}/start` response: `201` for a new run, `200` for
 /// an attach.
 ///
+/// `queue` is the queue of the binding. The run stores it, as the start
+/// route stores the `queue` of its body.
+///
 /// A reserved workflow type gets the `403` of the start route (issue
 /// #2972). On Postgres the trigger calls that route, which refuses it.
 pub async fn start(
@@ -30,6 +33,7 @@ pub async fn start(
     workflow_name: &str,
     workflow_id: Option<String>,
     input: Value,
+    queue: Option<&str>,
 ) -> Response {
     if let Some(refusal) = ReservedWorkflowType::check(workflow_name) {
         return refusal.response();
@@ -43,6 +47,7 @@ pub async fn start(
     };
     let mut options = StartOptions::new().reuse_policy(WorkflowIdReusePolicy::AllowDuplicate);
     options.workflow_id = workflow_id;
+    options.queue = queue.map(str::to_owned);
     start_reply(&handle, workflow_name, input, options).await
 }
 
@@ -52,6 +57,7 @@ pub async fn start(
 ///
 /// `idempotency_key` dedupes the signal across the run chain. A connector
 /// key keeps its reserved `conn:` prefix: only the HTTP route refuses one.
+/// `queue` is the queue of a new run.
 ///
 /// A reserved signal name or workflow type gets the `403` of the
 /// signal-with-start route (issue #2972). On Postgres the trigger calls
@@ -63,6 +69,7 @@ pub async fn signal_with_start(
     signal_name: String,
     payload: Value,
     idempotency_key: Option<String>,
+    queue: Option<&str>,
 ) -> Response {
     if let Some(refusal) = ReservedSignal::check(&signal_name, AnswerRouteForm::BusinessId) {
         return refusal.response();
@@ -82,6 +89,7 @@ pub async fn signal_with_start(
         signal_name,
         signal_payload: payload,
         idempotency_key,
+        queue: queue.map(str::to_owned),
     };
     signal_with_start_reply(&handle, request).await
 }

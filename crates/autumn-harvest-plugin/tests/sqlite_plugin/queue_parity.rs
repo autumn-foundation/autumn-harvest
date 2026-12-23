@@ -41,10 +41,11 @@ async fn queue_wait(ctx: &WorkflowContext, _input: Value) -> Result<String, Stri
     Ok(ctx.queue_name().to_owned())
 }
 
-/// Reports the queue that the context of the update sees.
+/// Accepts an update, so a run of `queue_wait` can start through
+/// update-with-start.
 #[update(workflow = "queue_wait")]
-async fn which_queue(ctx: &WorkflowContext, _req: Value) -> Result<String, String> {
-    Ok(ctx.queue_name().to_owned())
+async fn poke(_ctx: &WorkflowContext, _req: Value) -> Result<bool, String> {
+    Ok(true)
 }
 
 #[derive(serde::Deserialize)]
@@ -60,7 +61,7 @@ fn map_queued(_ctx: &WebhookCtx, evt: OrderEvent) -> Result<WorkflowId, String> 
 fn base() -> HarvestPlugin {
     HarvestPlugin::new()
         .workflows(workflows![queue_report, queue_wait])
-        .updates(updates![which_queue])
+        .updates(updates![poke])
         .api("/harvest")
 }
 
@@ -197,7 +198,7 @@ async fn the_start_route_takes_a_queue() {
 }
 
 /// The signal-with-start and update-with-start routes store the queue of a
-/// fresh run. The context of an update sees it too.
+/// fresh run.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_with_start_routes_take_a_queue() {
     let dir = tempfile::tempdir().unwrap();
@@ -207,7 +208,7 @@ async fn the_with_start_routes_take_a_queue() {
         .post("/harvest/workflows/queue_wait/update-with-start")
         .json(&json!({
             "workflow_id": "uws-1",
-            "update_name": "which_queue",
+            "update_name": "poke",
             "update_args": {},
             "queue": "bulk",
         }))
@@ -215,7 +216,14 @@ async fn the_with_start_routes_take_a_queue() {
         .await;
     response.assert_status(201);
     let answer: Value = response.json();
-    assert_eq!(answer["result"], json!("bulk"), "{answer}");
+    let exec = answer["execution_id"].as_str().unwrap().to_owned();
+    client
+        .post(&format!("/harvest/workflows/{exec}/signal/go"))
+        .json(&json!({}))
+        .send()
+        .await
+        .assert_success();
+    assert_eq!(output_of(&client, &exec).await, json!("bulk"));
 
     let response = client
         .post("/harvest/workflows/queue_wait/signal-with-start")

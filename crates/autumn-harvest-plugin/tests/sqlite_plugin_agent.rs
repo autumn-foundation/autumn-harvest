@@ -351,6 +351,7 @@ async fn an_entity_agent_runs_through_signal_with_start() {
             signal_name: ENTITY_OP_SIGNAL.to_owned(),
             signal_payload: Agent::payload(&AgentOp::message("hello")),
             idempotency_key: Some("m-1".to_owned()),
+            queue: None,
         })
         .await
         .unwrap();

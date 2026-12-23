@@ -254,6 +254,9 @@ pub struct UpdateWithStart<'a> {
     /// The verified tenant of a new run, as the `tenant` field of
     /// [`StartOptions`] documents it. `None` means no tenant.
     pub tenant: Option<&'a str>,
+    /// The task queue of a new run, as the `queue` field of
+    /// [`StartOptions`] documents it. An attach ignores it.
+    pub queue: Option<&'a str>,
 }
 
 /// The result of [`SqliteRuntime::update_with_start`](crate::SqliteRuntime::update_with_start).
@@ -305,6 +308,9 @@ pub struct SignalWithStart<'a> {
     /// The verified tenant of a new run, as the `tenant` field of
     /// [`StartOptions`] documents it. `None` means no tenant.
     pub tenant: Option<&'a str>,
+    /// The task queue of a new run, as the `queue` field of
+    /// [`StartOptions`] documents it. An attach ignores it.
+    pub queue: Option<&'a str>,
 }
 
 /// The result of [`SqliteRuntime::signal_with_start`](crate::SqliteRuntime::signal_with_start) (issue #2028).

@@ -382,11 +382,10 @@ async fn an_unsupported_start_option_is_a_400_not_a_silent_drop() {
     let client = app(dir.path(), "dev");
     let response = client
         .post("/harvest/workflows/greet/start")
-        .json(&json!({ "input": "bee", "queue": "fast", "start_at": "2030-01-01T00:00:00Z" }))
+        .json(&json!({ "input": "bee", "start_at": "2030-01-01T00:00:00Z" }))
         .send()
         .await;
     response.assert_status(400);
-    response.assert_body_contains("queue");
     response.assert_body_contains("start_at");
 
     // Postgres dedupes a start on this header. This backend does not, so a
@@ -443,37 +442,6 @@ async fn app_code_gets_the_handle_from_the_app_state() {
         .unwrap();
     let result = wait_completed(&client, &started.exec_id.to_string()).await;
     assert_eq!(result["output"]["shouted"], "hi ANT app=true");
-}
-
-/// A webhook queue for the refusal test. Each remaining refused option
-/// needs the webhook or connector feature.
-// The `#[webhook]` macro fixes the mapper signature: an owned event and a
-// `Result`.
-#[cfg(feature = "webhooks")]
-#[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
-#[webhook(path = "/hooks/greet", starts = "greet", queue = "fast")]
-fn queued_greet(_ctx: &WebhookCtx, evt: Value) -> Result<WorkflowId, String> {
-    Ok(WorkflowId::new(evt.to_string()))
-}
-
-#[cfg(feature = "webhooks")]
-#[test]
-fn an_option_with_no_sqlite_port_fails_the_build_and_names_its_issue() {
-    let dir = tempfile::tempdir().unwrap();
-    let built = std::panic::catch_unwind(|| {
-        TestApp::new()
-            .config(config(dir.path()))
-            .plugin(plugin().webhooks(webhooks![queued_greet]))
-    });
-    let payload = built.err().expect("the build refuses the option");
-    let message = payload
-        .downcast_ref::<String>()
-        .cloned()
-        .unwrap_or_default();
-    assert!(
-        message.contains("#[webhook(queue = ..)]: one SQLite writer drains every queue (#2948)"),
-        "{message}"
-    );
 }
 
 /// A workflow duration past the range of a Postgres interval fails the

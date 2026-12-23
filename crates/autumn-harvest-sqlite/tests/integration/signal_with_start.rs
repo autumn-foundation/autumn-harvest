@@ -142,6 +142,7 @@ fn sws<'a>(
         signal_payload: payload,
         idempotency_key: key,
         tenant: None,
+        queue: None,
     }
 }
 

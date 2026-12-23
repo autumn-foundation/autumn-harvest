@@ -530,8 +530,8 @@
 //! HONORED or REJECTED LOUDLY. So a declared setting never takes silently-wrong
 //! effect.
 //!
-//! - HONORED: `activity_id`/`name`/`input`, and `queue` (persisted, though
-//!   routing is a single-process no-op). Also `retry_policy_override`, which
+//! - HONORED: `activity_id`/`name`/`input`, and `queue` (persisted. An
+//!   empty queue takes the declared default queue, else `default`). Also `retry_policy_override`, which
 //!   carries the WHOLE `RetryPolicy`: `max_attempts`, backoff timing and
 //!   non-retryable classification. Also `start_to_close_override`, above.
 //!   Also `session_id` and `session_worker_id`: a member runs only on a
@@ -715,8 +715,8 @@
 //!     (a per-attempt post-execution `ActivityTimedOut { StartToClose }`). The
 //!     timeout is terminal here. Postgres retries it per the retry policy (issue
 //!     #1809, ADR 0005).
-//!   - `default_queue` — recorded on the task row. Its routing is a gap: one
-//!     writer drains every queue. Issue #2948 ports it.
+//!   - `default_queue` — the queue of a call with an empty queue, as on
+//!     Postgres.
 //!   - `is_local` — the body runs inline as a local activity (issue #2029).
 //!   - The dispatch options, as on Postgres. The claim scan gates each task.
 //!     - `default_heartbeat_timeout`: an attempt with no heartbeat in the
@@ -981,7 +981,7 @@
 //! Postgres tick, and honors each schedule field that Postgres honors.
 //! [`SqliteRuntime::schedule_decisions`] reads its decision log.
 //! [`SqliteRuntime::set_schedule_override`] overrides each schedule field
-//! that a Postgres override can set, except `queue_name`.
+//! that a Postgres override can set, `queue_name` included.
 //!
 //! [`SqliteRuntime::purge_terminal`] removes each terminal run closed before
 //! its window, with all its rows. It keeps every live run, and each run under

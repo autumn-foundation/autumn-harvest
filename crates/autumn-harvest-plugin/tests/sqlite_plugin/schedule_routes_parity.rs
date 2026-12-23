@@ -364,7 +364,6 @@ async fn a_create_takes_each_postgres_field() {
         ),
         ("skip_policy", json!("never"), "invalid skip_policy"),
         ("overlap_policy", json!("maybe"), "invalid overlap_policy"),
-        ("queue_name", json!("other"), "queue_name"),
     ] {
         let refused = client
             .post("/harvest/admin/schedules/workflow")
@@ -378,6 +377,17 @@ async fn a_create_takes_each_postgres_field() {
         refused.assert_status(400);
         refused.assert_body_contains(needle);
     }
+    // A queue is a Postgres field, and its runs store it.
+    client
+        .post("/harvest/admin/schedules/workflow")
+        .json(&json!({
+            "workflow_name": "tick",
+            "schedule_expr": "interval:60",
+            "queue_name": "other",
+        }))
+        .send()
+        .await
+        .assert_status(201);
 }
 
 /// A patch of an API schedule takes each Postgres field. An explicit `null`
@@ -467,13 +477,12 @@ async fn a_patch_takes_each_postgres_field() {
         .await;
     refused.assert_status(400);
     refused.assert_body_contains("calendar 'nope' not found");
-    let refused = client
+    client
         .patch(&at)
         .json(&json!({ "queue_name": "other" }))
         .send()
-        .await;
-    refused.assert_status(400);
-    refused.assert_body_contains("queue_name");
+        .await
+        .assert_status(200);
 }
 
 /// A patch of a code schedule sets an override of any Postgres field, the
