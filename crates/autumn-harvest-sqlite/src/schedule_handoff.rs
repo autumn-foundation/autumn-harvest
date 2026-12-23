@@ -25,18 +25,18 @@
 //! take rows make a kept handoff inert, and its target list keeps it off a
 //! slot that a later widening adds.
 //!
-//! The owner of the control file moves each schedule and writes the mark
-//! row of `harvest_schedule_handoff_marks` in one transaction. A standby
-//! process sees the lock of the owner before that transaction commits. So
-//! the standby reads [`state`] in one snapshot, and its slot files take
-//! the moved state only once the handoff is complete:
+//! The owner of the control file moves the schedules of one boot in one
+//! transaction. A standby process sees the lock of the owner before that
+//! transaction commits. So the standby reads [`state`] in one snapshot, and
+//! its slot files take the moved state only once the handoff is complete:
 //!
 //! ```text
-//! the mark row is there ───────────── complete, with each move
-//! no mark row, and no row of a ────── complete: an owner of an older
-//! schedule to move                    build moved each one, or none was there
-//! no mark row, and a row to move ──── not complete: wait for the owner
+//! no row of a schedule to move ───── complete, with each move
+//! a row of a schedule to move ────── not complete: wait for the owner
 //! ```
+//!
+//! The file keeps no mark of a complete handoff. A mark of an earlier boot
+//! would pass for a later boot that still has a row to move.
 
 use autumn_harvest::schedule_patch::WorkflowSchedulePatch;
 use autumn_harvest::types::ShardId;
@@ -99,12 +99,11 @@ pub fn hand_off(
     Ok(())
 }
 
-/// Move each schedule of `moves` off the file, as [`hand_off`] does, then
-/// mark the handoff complete, in one transaction at `now`.
+/// Move each schedule of `moves` off the file, as [`hand_off`] does, in one
+/// transaction at `now`.
 ///
-/// Each move names a workflow and its target slots. The mark commits with
-/// the moves, also when `moves` is empty. So a reader that sees the mark
-/// sees each move.
+/// Each move names a workflow and its target slots. A reader sees each
+/// move or none.
 ///
 /// # Errors
 ///
@@ -120,26 +119,7 @@ pub fn hand_off_all(
     for (workflow_name, targets) in moves {
         hand_off_in(&tx, workflow_name, targets, now)?;
     }
-    tx.prepare_cached(
-        "INSERT OR REPLACE INTO harvest_schedule_handoff_marks (id, completed_at) \
-         VALUES (1, ?1)",
-    )?
-    .execute([now])?;
     tx.commit()?;
-    Ok(())
-}
-
-/// Delete the mark of a complete handoff.
-///
-/// A file outside slot mode registers its code schedules again. So a later
-/// return to slot mode moves them again, and a standby waits for that move.
-///
-/// # Errors
-///
-/// Returns [`SqliteError::Sqlite`] when the write fails.
-pub fn clear_mark(conn: &Connection) -> SqliteResult<()> {
-    conn.prepare_cached("DELETE FROM harvest_schedule_handoff_marks")?
-        .execute([])?;
     Ok(())
 }
 
@@ -147,16 +127,14 @@ pub fn clear_mark(conn: &Connection) -> SqliteResult<()> {
 /// [module docs](self).
 #[derive(Debug, Clone)]
 pub struct ScheduleHandoffState {
-    /// The owner of the file committed a complete handoff.
-    pub marked: bool,
     /// The workflow names of the schedule rows that the file still holds.
     pub schedules: Vec<String>,
     /// Every handoff row of the file.
     pub handoffs: Vec<ScheduleHandoff>,
 }
 
-/// Read the mark, the schedule names and the handoff rows of the file in
-/// one snapshot.
+/// Read the schedule names and the handoff rows of the file in one
+/// snapshot.
 ///
 /// A table that an older file does not have reads as empty.
 ///
@@ -166,10 +144,6 @@ pub struct ScheduleHandoffState {
 /// parse, and [`SqliteError::Sqlite`] when the read fails.
 pub fn state(conn: &Connection) -> SqliteResult<ScheduleHandoffState> {
     let tx = conn.unchecked_transaction()?;
-    let marked = has_table(&tx, "harvest_schedule_handoff_marks")?
-        && tx
-            .prepare_cached("SELECT EXISTS (SELECT 1 FROM harvest_schedule_handoff_marks)")?
-            .query_row([], |row| row.get(0))?;
     let schedules = tx
         .prepare_cached("SELECT workflow_name FROM harvest_schedules ORDER BY workflow_name")?
         .query_map([], |row| row.get(0))?
@@ -181,7 +155,6 @@ pub fn state(conn: &Connection) -> SqliteResult<ScheduleHandoffState> {
     };
     tx.commit()?;
     Ok(ScheduleHandoffState {
-        marked,
         schedules,
         handoffs,
     })
