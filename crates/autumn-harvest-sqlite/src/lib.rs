@@ -1045,6 +1045,7 @@ pub mod append_only;
 pub mod audit_export;
 mod auth;
 mod batch;
+mod bloat;
 mod calendar;
 pub mod change_notes;
 mod codec;
@@ -1061,6 +1062,7 @@ mod erase;
 mod error;
 mod external_task;
 pub mod fence;
+mod filter_expr;
 pub mod fleet_epoch;
 pub mod fleet_occupancy;
 mod fork;
@@ -1129,6 +1131,7 @@ pub use crate::auth::{
     AuditFilter, AuditRow, MAX_AUDIT_PAGE, NewAuditRow, NewDeadLetter, NewToken, SqliteAuthStore,
     StoredToken, insert_audit_row,
 };
+pub use crate::bloat::{BloatQuery, BloatRun, sort_bloat_runs};
 pub use crate::calendar::{CalendarDetail, CalendarRow};
 pub use crate::dead_letter::{DeadLetter, DeadLetterSelection};
 pub use crate::diagnose::{DiagnoseFacts, DiagnoseRunRow, DiagnoseTaskRow};
@@ -1138,6 +1141,7 @@ pub use crate::external_task::{
     DEFAULT_HANDOFF_LIMIT, ExternalHandoff, ExternalHandoffFilter, ExternalTaskState,
     MAX_HANDOFF_LIMIT,
 };
+pub use crate::filter_expr::{FilterCmp, FilterColumn, FilterExpr};
 pub use crate::fleet_occupancy::{FleetOccupancy, ProbeScope, SlotFileOccupancy};
 pub use crate::history_cache::DEFAULT_HISTORY_CACHE_BYTES;
 pub use crate::history_cap::HistoryCapReason;

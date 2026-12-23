@@ -26,6 +26,24 @@ fn tombstone_text() -> String {
     erasure_tombstone().to_string()
 }
 
+/// `true` when an erasure tombstoned the run row of `exec`.
+///
+/// An erasure writes the tombstone over the input of the run row, and no
+/// other write does. A run with no row reads as `false`.
+///
+/// # Errors
+///
+/// Returns a persistence error if the read fails.
+pub fn run_erased(conn: &Connection, exec: ExecutionId) -> SqliteResult<bool> {
+    let input: Option<String> = conn
+        .prepare_cached("SELECT input_json FROM harvest_executions WHERE exec_id = ?1")?
+        .query_row([exec.to_string()], |row| row.get(0))
+        .optional()?;
+    Ok(input
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .is_some_and(|input| autumn_harvest::erase::execution_input_is_erased(&input)))
+}
+
 /// Read the state and the legal hold of `exec`. `None` for an unknown run.
 ///
 /// The erase transaction holds the write lock, so no hold can land between

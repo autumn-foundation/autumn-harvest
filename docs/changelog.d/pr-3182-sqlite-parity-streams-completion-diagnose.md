@@ -799,6 +799,40 @@ matches a run with no source. As on Postgres, the stalled list ignores
 `start_source_filters_the_list` and
 `the_cause_and_source_keys_filter_each_slot_file`.
 
+**The SQLite run list serves `min_history_events` and
+`history_bloat_min_events`.** The SQLite `GET /workflows` refused both
+keys with `400`. `min_history_events` keeps the runs with at least that
+many events, on the list and on the stalled list. `history_bloat_min_events`
+lists the live runs by history size, the largest first, and each row adds
+`history_event_count`. In slot mode the merge sorts the rows of all files
+by size. `api::list_keys::check_discovery_paths` now holds the two
+combination rules of both backends. Tests: `history_bloat_lists_the_live_runs_by_size`,
+`history_bloat_refuses_what_postgres_refuses`,
+`min_history_events_composes_with_state_and_pages`,
+`history_bloat_composes_with_the_cause_and_the_other_bound`,
+`the_stalled_list_reads_min_history_events_as_a_filter`,
+`history_bloat_merges_the_slot_files_by_size` and
+`the_discovery_paths_refuse_each_combination`.
+
+**The SQLite run list serves `search_attr`, `search_attr_filter` and
+`filter`.** The SQLite `GET /workflows` refused the three keys with
+`400`. The shared parse now reads them, and one module,
+`sqlite::list_filter`, translates the parsed tests into the new
+`FilterExpr` of the SQLite list. The SQLite crate compiles each test to
+JSON1 SQL with the Postgres meaning. A `filter` that names a canary
+workflow shows its runs, as on Postgres. The keys also filter the
+stalled list, the history size list and each slot file.
+`api::list_keys::check_filter_anchor` now holds the index rule of both
+backends. SQLite refuses an equality on a number of magnitude 2^63 or
+more, and more than 64 attribute tests in one request. Tests:
+`search_attr_filters_the_list`, `search_attr_filter_compares_and_tests_sets`,
+`the_filter_key_keeps_the_precedence_of_postgres`,
+`the_filter_key_refuses_what_postgres_refuses`,
+`the_attribute_keys_filter_the_stalled_and_the_bloat_lists`,
+`a_filter_that_names_a_canary_shows_it`,
+`the_attribute_keys_filter_each_slot_file` and
+`each_test_keeps_the_rows_of_its_postgres_twin`.
+
 **SQLite serves `GET /admin/shards/health`.** Each Harvest file is one
 shard: shard `0` for a single file, each slot and the control file in slot
 mode. The report has the Postgres shape and runs the Postgres gates on
@@ -821,6 +855,33 @@ file that holds the row. A front sends each of these writes through the
 inbox to the driver of the file. Tests: the `dlq_parity` module of
 `sqlite_plugin_slots`, and
 `a_front_replays_and_discards_the_dead_letters_of_a_driven_slot`.
+
+**A late applied record keeps no update output of an erased SQLite run.**
+The drain applies a front update, then records its answer in the applied
+set of the file in a second driver command. An erasure of the run could
+commit between the two, find no record, and leave the raw output in the
+late record. The record now reads the run row in its own transaction. When
+an erasure tombstoned the run, the record takes the tombstone in each
+payload field. Test:
+`a_front_record_after_an_erasure_holds_no_update_output_of_the_run`. The
+applied set exists only in SQLite slot mode, so this has no Postgres twin.
+
+**A single-file SQLite erasure tombstones the inbox copies of the run.** A
+single-file deployment with a control database opens the inbox, and a
+front sends its ops of the control file through it. The erase route found
+the inbox only through the fleet of files, so it skipped these rows. The
+route now reads the inbox from its own state in each deployment shape.
+Test: `a_single_file_erasure_tombstones_the_inbox_copies_of_the_run`.
+Postgres has no inbox, so this has no Postgres twin.
+
+**A SQLite front start keeps its queue.** A front sends a start through
+the inbox in a wire form of its options. That form had no queue, so a
+start with `"queue": "bulk"` ran on `default`. The wire form now carries
+each start option. Each conversion names every field, so a new option
+does not compile until it crosses the wire. Tests:
+`a_front_start_keeps_the_queue_of_its_body` and
+`a_front_start_keeps_each_start_option`. Front handles exist only in
+SQLite, so this has no Postgres twin.
 
 **SQLite serves `GET /admin/status`.** The report has the Postgres body and
 the Postgres verdicts. The shared `status_summary` builder merges three

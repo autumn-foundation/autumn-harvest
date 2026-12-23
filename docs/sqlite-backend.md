@@ -2110,10 +2110,16 @@ let run = rt.describe(started.exec_id)?;
   `workflow_id_prefix`, `exec_id_prefix` (any letter case, with the
   wildcards of a SQL `LIKE`), `state` (repeat it for several states),
   `started_after` (inclusive), `started_before` (exclusive),
-  `search_attribute` and `start_source` (`unknown` also matches a run with
-  no source). Set filters combine with AND. A filter holds at most
-  64 states and 64 search attributes. A larger one is
+  `search_attribute`, `start_source` (`unknown` also matches a run with
+  no source), `min_history_events`, `live_only` (no terminal state) and
+  `expression`. Set filters combine with AND. A `FilterExpr` joins search
+  attribute tests and column tests with `And` and `Or`, as the Postgres
+  `filter` key does. A filter holds at most
+  64 states, 64 search attributes and 64 expression tests. A larger one is
   `SqliteError::InvalidFilter`.
+- **History size.** `SqliteReader::history_bloat` returns the live runs
+  with at least `BloatQuery::min_events` events, the largest history first.
+  Each `BloatRun` carries `history_event_count`.
 - **Times.** `started_at` is the `WorkflowStarted` time, to the microsecond.
   `closed_at` is the time of the first terminal write. A later reuse-policy
   seal does not move it.
@@ -2526,6 +2532,17 @@ own transaction, and tombstones the row of an erased run before its commit.
 Both are immediate transactions on the control database, so SQLite runs
 them in turn. In either order, the row keeps no payload of the run. The
 prune removes a record after `rpo_secs + lease_secs`.
+
+The applied set of the file has the same race. The drain applies a front
+update, then records its answer in a second command on the driver. An
+erasure can commit between the two. So the record reads the run row in its
+own transaction. When an erasure tombstoned the input of the run, the
+record takes the tombstone in each payload field. The driver runs one
+command at a time, so in either order the applied set keeps no output.
+
+A single-file deployment has a control database and its inbox too. A front
+sends its ops of the control file through that inbox. The erase route
+tombstones those rows in the same way, with or without a fleet of files.
 
 A row that an older build wrote names no run, and a start that a debounce,
 a batch or a throttle holds names none either. Such a row keeps its
