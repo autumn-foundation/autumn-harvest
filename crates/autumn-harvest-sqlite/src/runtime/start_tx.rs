@@ -121,7 +121,7 @@ impl StartMatrix {
         // then drops the transaction, so the prior stays live.
         if fresh.gated {
             let owner = fresh.admission.and_then(|policy| policy.owner);
-            super::admission::gate::check(conn, workflow_name, owner)?;
+            super::admission::gate::check(conn, fresh.metrics, workflow_name, owner)?;
         }
         if self != Self::Plain {
             let cap = fresh.admission.map_or_else(

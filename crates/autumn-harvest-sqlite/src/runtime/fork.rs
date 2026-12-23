@@ -230,7 +230,7 @@ impl SqliteRuntime {
             .unwrap_or_else(|| source.input.clone());
         let config = fork_config(store::run_config(&tx, exec)?, now.as_millisecond());
         // A fork admits a new run, so the gate binds, as on Postgres.
-        super::admission::gate::check(&tx, &source.workflow_name, admission.owner)?;
+        super::admission::gate::check(&tx, &*self.metrics, &source.workflow_name, admission.owner)?;
         store::insert_execution_with_config(
             &tx,
             new_exec,

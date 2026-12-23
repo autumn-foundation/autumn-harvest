@@ -462,3 +462,16 @@ headers. Tests: `a_query_replays_with_the_context_headers` and
 `the_awaitables_replay_reads_the_context_headers` in
 `query_integration`, `awaitables_integration` and the
 `context_headers_parity` module of the SQLite plugin suite.
+
+**Each SQLite gate block counts `harvest.admission.blocked`.** A SQLite
+start, admission, signal-with-start, update-with-start, fork, rerun,
+manual trigger, DAG trigger and backfill slot that a gate refused counted
+nothing. The schedule tick skip, the held buffered drain and the held
+throttle fire counted nothing either. Each one now counts one block with
+the scope kind and the reason of the gate, as on Postgres. The reason
+label is cut to 64 characters by the new shared
+`admission_gate::reason_label`, which each producer of both backends now
+calls. Tests: `fleet_gate_leaves_zero_uncounted_admissions`,
+`scheduled_start_blocked_by_gate_counts_admission_blocked` and
+`a_held_throttle_fire_counts_admission_blocked` in the SQLite `admission`
+suite.

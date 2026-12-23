@@ -505,6 +505,11 @@ Each producer follows the Postgres contract:
 | Completion trigger | The start is dropped. The fires row records `admission_blocked`. |
 | Completion trigger outbox relay | The row is dropped. The fires row records `admission_blocked`. |
 
+Each refusal, skip, held drain pass and dropped start counts one
+`harvest.admission.blocked` on the recorder of `set_metrics`, as on
+Postgres. The labels are the scope kind of the gate and its reason, cut
+to 64 characters by `admission_gate::reason_label`.
+
 A continue-as-new, a retry and a child admit no new start, so no gate
 applies. `admission_producer_contract` lists the producers of this
 backend with their Postgres status. The plugin serves the gates on

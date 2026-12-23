@@ -679,7 +679,11 @@ async fn fleet_gate_leaves_zero_uncounted_admissions() {
     assert_eq!(report.failed, 1, "{report:?}");
 
     let blocked = spy.blocked();
-    assert_eq!(blocked.len(), 10, "one count per refused producer: {blocked:?}");
+    assert_eq!(
+        blocked.len(),
+        10,
+        "one count per refused producer: {blocked:?}"
+    );
     assert!(
         blocked
             .iter()
@@ -707,6 +711,28 @@ async fn scheduled_start_blocked_by_gate_counts_admission_blocked() {
     assert_eq!(
         spy.blocked(),
         vec![("workflow_name".to_string(), "r".repeat(64))]
+    );
+}
+
+/// A throttle fire that a gate holds counts one block per held pass, as
+/// the Postgres throttle scanner does.
+#[tokio::test]
+async fn a_held_throttle_fire_counts_admission_blocked() {
+    let (mut rt, clock, spy) = spied();
+    rt.admit_start("gated_paced", json!({"k": "a"}), keyed("t-1"))
+        .unwrap();
+    let held = rt
+        .admit_start("gated_paced", json!({"k": "a"}), keyed("t-2"))
+        .unwrap();
+    assert!(matches!(held, Admission::Throttled(_)), "{held:?}");
+    gate(&mut rt, &by_name("gated_paced"), "halt");
+
+    clock.set(2_000);
+    rt.run_until_idle().await.unwrap();
+    assert_eq!(throttle_rows(&rt), 1, "the gate holds the row");
+    assert_eq!(
+        spy.blocked(),
+        vec![("workflow_name".to_string(), "halt".to_string())]
     );
 }
 

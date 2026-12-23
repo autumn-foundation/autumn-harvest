@@ -490,10 +490,7 @@ async fn execute_schedule_trigger_ui(
         if let Some((gate_id, gate_reason, scope_kind)) =
             gate_cache.check(workflow_name, queue, exec_shard.as_i32(), wf_owner)
         {
-            let reason_label = match gate_reason.char_indices().nth(64) {
-                Some((idx, _)) => &gate_reason[..idx],
-                None => &gate_reason,
-            };
+            let reason_label = autumn_harvest::admission_gate::reason_label(&gate_reason);
             runtime
                 .registry()
                 .telemetry()

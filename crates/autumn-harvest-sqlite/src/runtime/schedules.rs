@@ -350,7 +350,7 @@ impl SqliteRuntime {
         let policy = overlap.unwrap_or(manual.overlap_policy);
         // The gate binds before the overlap check and before the trigger
         // spends a slot of the run budget, as on Postgres.
-        admission::gate::check(&tx, workflow_name, owner)?;
+        admission::gate::check(&tx, &*self.metrics, workflow_name, owner)?;
         if policy == OverlapPolicy::Skip
             && schedule::active_runs(&tx, workflow_name, now)? >= manual.max_active_runs
         {

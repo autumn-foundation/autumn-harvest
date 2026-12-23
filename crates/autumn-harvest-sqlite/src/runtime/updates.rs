@@ -327,7 +327,12 @@ impl SqliteRuntime {
         }
         // The Postgres route checks the gate before its attach decision. So
         // a matching gate refuses an attach to a live run too.
-        super::admission::gate::check(&self.conn, workflow_name, self.gate_owner(workflow_name))?;
+        super::admission::gate::check(
+            &self.conn,
+            &*self.metrics,
+            workflow_name,
+            self.gate_owner(workflow_name),
+        )?;
         // The Postgres route checks the input before the attach decision.
         self.check_input_schema(workflow_name, &input)?;
         // An overdue prior ends first, so the call replaces it.

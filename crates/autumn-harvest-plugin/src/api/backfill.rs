@@ -1054,10 +1054,7 @@ pub async fn schedule_backfill_inner(
                     runtime.router.default_shard().as_i32(),
                     owner,
                 ) {
-                    let reason_label = match gate_reason.char_indices().nth(64) {
-                        Some((idx2, _)) => &gate_reason[..idx2],
-                        None => &gate_reason,
-                    };
+                    let reason_label = autumn_harvest::admission_gate::reason_label(&gate_reason);
                     runtime
                         .registry
                         .telemetry()
@@ -1568,10 +1565,7 @@ pub async fn schedule_backfill_inner(
                         .gate_cache()
                         .check(&dag_name, dag_queue, shard_id.as_i32(), owner)
                 {
-                    let reason_label = match gate_reason.char_indices().nth(64) {
-                        Some((idx2, _)) => &gate_reason[..idx2],
-                        None => &gate_reason,
-                    };
+                    let reason_label = autumn_harvest::admission_gate::reason_label(&gate_reason);
                     runtime
                         .registry
                         .telemetry()

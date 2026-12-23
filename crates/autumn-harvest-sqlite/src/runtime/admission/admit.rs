@@ -276,7 +276,7 @@ impl SqliteRuntime {
         // A debounce and a batch fire later with no gate, so the gate binds
         // here, as at the Postgres start route.
         if debounce_key.is_some() || batch_key.is_some() {
-            super::gate::check(&self.conn, workflow_name, policy.owner)?;
+            super::gate::check(&self.conn, &*self.metrics, workflow_name, policy.owner)?;
         }
         if let (Some(debounce), Some(key)) = (policy.debounce, debounce_key) {
             return self.admit_debounced(workflow_name, &input, options, &key, debounce, now);
@@ -528,7 +528,12 @@ impl SqliteRuntime {
         // A fresh admission meets the gate before it takes a token or holds
         // a row. A retry of a held start finds its row above. The fire
         // checks the gate again.
-        super::gate::check(&self.conn, workflow_name, self.gate_owner(workflow_name))?;
+        super::gate::check(
+            &self.conn,
+            &*self.metrics,
+            workflow_name,
+            self.gate_owner(workflow_name),
+        )?;
         if key.len() > THROTTLE_KEY_MAX_BYTES {
             return Err(key_too_long("throttle", key, THROTTLE_KEY_MAX_BYTES));
         }
@@ -726,10 +731,12 @@ impl SqliteRuntime {
             .workflow_policies
             .get(&row.workflow_name)
             .and_then(|p| p.admission().owner);
-        if super::gate::blocking_gate(&tx, &row.workflow_name, owner)?.is_some() {
+        if let Some(gate) = super::gate::blocking_gate(&tx, &row.workflow_name, owner)? {
             let at = now.saturating_add(GATE_REDEFER_BACKOFF_MS);
             throttle::hold_until(&tx, row.id, at)?;
             tx.commit()?;
+            // The held fire counts the block, as the Postgres scanner does.
+            super::gate::count_block(&*self.metrics, &gate);
             return Ok(Some(false));
         }
         if !throttle::try_take(&tx, &row.bucket, now)? {
