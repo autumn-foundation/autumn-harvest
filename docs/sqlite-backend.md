@@ -3192,7 +3192,9 @@ A Postgres worker polls only its own queues. Each driving process of a slot
 fleet serves the queues of its `WorkerConfig::queues` in the same way. The
 driver of a file claims inline only the tasks of those queues, and each
 session task. It hands each other ready activity task to the task market,
-the table `harvest_fleet_tasks` on the control database.
+the table `harvest_fleet_tasks` on the control database. It decides only
+the runs of those queues. A decision of another run goes to the market as
+a row of kind `decision`.
 
 ```text
 driver pass ──► publish: the task goes RUNNING as a remote task
@@ -3230,8 +3232,37 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   process opens a closed file of its own slots when the market holds a
   settled row of it.
 
+- **A decision goes to a process that serves its queue.** The driver
+  publishes one decision for each tail of the run. The row holds the
+  encoded history, the planned signals and the tail seq: the largest
+  `seq` of the stored history. A serving process that registers the
+  workflow type runs the cycle with the core executor and posts the
+  command batch. The driver applies the batch only while the run shows the
+  same tail seq, the same planned signals and the same cancel request.
+  Otherwise the batch changes nothing, and the next drive publishes a
+  fresh decision. The write fence of the slot guards each commit of the
+  apply, as it guards a local cycle.
+- **A decision of a dead claimant returns.** The sweep returns it as it
+  returns an activity claim. At the poison-pill threshold the driver fails
+  the run as a poison pill, with a dead letter, as the Postgres reclaimer
+  does.
+
 A process with no control database, a front, a single-file deployment and a
-per-tenant deployment have no market. Their drivers claim each queue.
+per-tenant deployment have no market. With no `[harvest.worker] queues`
+and no role pin, their drivers claim and decide each queue. With either
+one, a driver claims and decides only the polled queues, as a Postgres
+worker does. A run of another queue then waits for a process that serves
+it.
+
+#### `[harvest.worker] queues` (issue #2479)
+
+The SQLite boot resolves the polled queues as the Postgres runner does:
+the code declares the queues, and `[harvest.worker] queues` or the role
+pin narrows them. A queue that the code does not declare stops the boot
+with its name and the declared list. `GET /admin/config` reports
+`queues`, `declared_queues` and `queue_source`. The boot warns once when no
+live worker serves a declared queue. The worker row names the polled
+queues.
 
 ### Front processes (issue #2948)
 
@@ -3255,8 +3286,10 @@ write ──► post (front id, file key, op) to harvest_fleet_inbox: PENDING
 - **It needs a control database.** The inbox lives there. With no control
   database, the boot refuses `harvest.worker_enabled = false`, because the
   process could not write at all.
-- **The writes are start, signal, cancel, terminate and update.** Each one
-  runs on the driver through the same call as a request there. So the
+- **The writes are start, signal, signal by workflow id, cancel, terminate
+  and update.** Each one runs on the driver through the same call as a
+  request there. A signal by workflow id resolves its key on the driver, in
+  the command that delivers it. So the
   answer, a refusal included, is the answer of the driver.
 - **A query goes the same way.** A query and the list of query names
   replay the run with the workflow code of a runtime, so the front sends
@@ -3461,11 +3494,10 @@ implementation does not ship. The silent gaps follow the list.
   it, and retention honours the tenant ages. The cost hold runs, and each
   workflow write route writes its Postgres audit rows. Each agent option
   runs, also with a Harvest per tenant.
-- The queue of a workflow task, the `[harvest.worker] queues` key,
-  several workers on one database, the forward of a request to the
+- Several workers on one database, the forward of a request to the
   process that drives its file and crash recovery across hosts: #2948.
-  The activity tasks of a queue go to the processes that serve it,
-  through the task market of slot mode. The worker registry records no
+  The activity tasks and the decisions of a queue go to the processes
+  that serve it, through the task market of slot mode. The worker registry records no
   task statistics, so the workers block of `GET /admin/status` lists no
   outliers.
 - Sharding and the Vantage write pages: #2949. The runtime stores,

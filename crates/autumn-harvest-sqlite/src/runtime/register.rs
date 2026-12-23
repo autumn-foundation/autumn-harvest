@@ -45,6 +45,12 @@ impl SqliteRuntime {
         self.register_workflow_inner(info, true);
     }
 
+    /// The name of each registered workflow type, in no set order.
+    #[must_use]
+    pub fn workflow_names(&self) -> Vec<String> {
+        self.workflows.keys().cloned().collect()
+    }
+
     /// Register a workflow for a caller that serves its `mcp` tools.
     ///
     /// This is [`register_workflow`](Self::register_workflow) without the

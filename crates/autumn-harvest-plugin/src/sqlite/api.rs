@@ -2135,7 +2135,8 @@ pub(super) async fn start(
     options.completion_callbacks = request.completion_callbacks;
     options.context_headers = request.context_headers;
     // The run stores the queue of the body. A body with no queue runs on
-    // `default`: the build refuses worker queues, so Postgres picks it too.
+    // `default`. A Postgres start takes the first declared queue, which is
+    // `default` unless the code declares another queue first.
     options.queue = request.queue;
     // The binding layer sets the verified tenant, and the new run keeps it.
     // The body cannot set a tenant (issue #1977).
@@ -2786,7 +2787,7 @@ pub(super) async fn deliver_by_key(handle: &HarvestSqlite, signal: ByIdSignal<'_
             };
         }
     };
-    let delivery = match (HarvestSqlite::lift_reply(keyed.delivery), keyed.resolved) {
+    let delivery = match (keyed.delivery, keyed.resolved) {
         (Ok(delivery), _) => delivery,
         (Err(error), Some(resolved)) => {
             let text = delivery_error_text(&error);

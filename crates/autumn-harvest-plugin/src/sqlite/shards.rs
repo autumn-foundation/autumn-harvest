@@ -27,9 +27,11 @@
 //!   drive each file. With slot owners, a process may drive each slot of
 //!   its owner. Only those slots are readable here.
 //!
-//! A SQLite driver claims the tasks of each queue of its files. The backend
-//! refuses `[harvest.worker] queues`. So a row that covers a shard covers
-//! each required queue of it.
+//! A row that covers a shard counts as a cover of each required queue of
+//! it. That holds for a driver with no queue list, which claims the tasks
+//! of each queue of its files. With `[harvest.worker] queues`, the task
+//! market hands a queue to a process that serves it. This view can then
+//! overstate the cover of a narrowed row.
 //!
 //! The driver of a file also fires its schedules, unless its process runs
 //! with `harvest.scheduler_enabled = false`. The registry row records that

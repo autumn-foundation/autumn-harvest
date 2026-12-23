@@ -237,6 +237,10 @@ pub struct Registry {
     /// The relay of the external requests between the files of slot mode.
     /// `None` outside slot mode, where one file resolves each request.
     pub relay: Option<Arc<super::relay::Relay>>,
+    /// The queues that `[harvest.worker] queues` names, when it names them.
+    /// A driver with no task market decides and claims only these, as a
+    /// Postgres worker polls only its queues. `None` serves each queue.
+    pub served_queues: Option<Vec<String>>,
 }
 
 impl Registry {
@@ -274,6 +278,7 @@ impl Registry {
             completion_triggers: Vec::new(),
             completion_callbacks: None,
             relay: None,
+            served_queues: None,
         }
     }
 }
@@ -1069,6 +1074,11 @@ pub enum Command {
         result: autumn_harvest_sqlite::RemoteResult,
         reply: oneshot::Sender<SqliteResult<bool>>,
     },
+    /// Apply the verdict of a remote decision from the task market.
+    ApplyRemoteDecision {
+        verdict: autumn_harvest_sqlite::RemoteVerdict,
+        reply: oneshot::Sender<SqliteResult<bool>>,
+    },
     /// Answer at the next idle point: after a pass that made no progress.
     /// A wake sweep sends it to run a woken tenant until it blocks.
     Settle { reply: oneshot::Sender<()> },
@@ -1169,15 +1179,15 @@ impl Driver {
         .map_err(autumn_harvest::error::panic_message)?;
         runtime.set_schedules_enabled(registry.scheduler_enabled);
         runtime.set_max_concurrent_sessions(registry.max_sessions);
-        // With a task market, the driver claims only the served queues. The
-        // market takes each other task.
+        // With a task market, the driver claims and decides only the served
+        // queues. The market takes each other task and decision.
+        let market = registry.relay.as_ref().and_then(|relay| relay.market());
         runtime.set_served_queues(
-            registry
-                .relay
-                .as_ref()
-                .and_then(|relay| relay.market())
-                .map(|market| market.served().to_vec()),
+            market
+                .map(|market| market.served().to_vec())
+                .or_else(|| registry.served_queues.clone()),
         );
+        runtime.set_decision_market(market.is_some());
         runtime
             .set_worker_labels(registry.worker_labels.clone())
             .map_err(|error| format!("cannot set the worker labels: {error}"))?;
@@ -1197,6 +1207,23 @@ impl Driver {
             .sync_completion_triggers(&registry.completion_triggers)
             .map_err(|error| format!("cannot sync the completion triggers: {error}"))?;
         runtime.set_completion_callback_config(registry.completion_callbacks.clone());
+        Ok(runtime)
+    }
+
+    /// A runtime in memory that decides the claimed decisions of the task
+    /// market, with each definition of `registry`. It drives no run.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of a definition, as a driver open does.
+    pub(crate) fn decider(registry: &Registry) -> Result<SqliteRuntime, String> {
+        let mut runtime = Self::prepare(
+            Path::new(":memory:"),
+            registry,
+            SqliteRuntime::open_in_memory(),
+        )?;
+        runtime.set_served_queues(None);
+        runtime.set_decision_market(false);
         Ok(runtime)
     }
 
@@ -1781,10 +1808,9 @@ async fn handle(runtime: &mut SqliteRuntime, command: Command) {
                 .await;
             let _ = reply.send(outcome);
         }
-        command @ (Command::Run(_) | Command::ApplyRemote { .. }) => job(runtime, command).await,
         // `drive_loop` takes a shutdown and a settle before it calls
-        // `handle`.
-        Command::Shutdown { .. } | Command::Settle { .. } => {}
+        // `handle`. `job` ignores both.
+        command => job(runtime, command).await,
     }
 }
 
@@ -1833,6 +1859,9 @@ async fn job(runtime: &mut SqliteRuntime, command: Command) {
         Command::Run(job) => run_job(runtime, job),
         Command::ApplyRemote { result, reply } => {
             let _ = reply.send(runtime.apply_remote_result(&result).await);
+        }
+        Command::ApplyRemoteDecision { verdict, reply } => {
+            let _ = reply.send(runtime.apply_remote_decision(verdict).await);
         }
         _ => {}
     }

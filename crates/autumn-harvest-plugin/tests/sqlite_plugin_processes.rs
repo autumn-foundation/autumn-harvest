@@ -76,6 +76,13 @@ const QUEUES_VAR: &str = "HARVEST_PROCESSES_CHILD_QUEUES";
 /// How long each body of [`pid_step`] sleeps in the child, in milliseconds.
 const SLEEP_VAR: &str = "HARVEST_PROCESSES_CHILD_SLEEP_MS";
 
+/// How long each decision of [`tail_flow`] sleeps in the child, in
+/// milliseconds.
+const DECIDE_VAR: &str = "HARVEST_PROCESSES_CHILD_DECIDE_MS";
+
+/// The config list of the child, as `[harvest.worker] queues` sets it.
+const WORKER_QUEUES_ENV: &str = "AUTUMN_HARVEST__WORKER__QUEUES";
+
 /// The queue that only a serving child serves.
 const REMOTE: &str = "remote";
 
@@ -299,6 +306,39 @@ async fn session_remote_flow(ctx: &WorkflowContext, _input: Value) -> Result<Str
     Ok(out.as_str().unwrap_or_default().to_owned())
 }
 
+/// Returns the queue of its run.
+#[workflow]
+async fn tier_flow(ctx: &WorkflowContext, _input: Value) -> Result<String, String> {
+    Ok(ctx.queue_name().to_string())
+}
+
+/// Reports whether `go` had arrived when its one cycle ran. A child with
+/// [`DECIDE_VAR`] sleeps in each decision first, so a signal can land
+/// while the decision is out.
+#[workflow]
+async fn tail_flow(ctx: &WorkflowContext, _input: Value) -> Result<String, String> {
+    hold_the_decision();
+    let go = ctx.try_wait_for_signal("go").map_err(|e| e.to_string())?;
+    Ok(if go.is_some() {
+        "signalled"
+    } else {
+        "unsignalled"
+    }
+    .to_owned())
+}
+
+/// In a child with [`DECIDE_VAR`], report the decision and hold it for
+/// that long. The hold changes no command, so each replay agrees.
+fn hold_the_decision() {
+    let ms = std::env::var(DECIDE_VAR)
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok());
+    if let Some(ms) = ms.filter(|_| in_child()) {
+        println!("PROBE:DECIDE");
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+}
+
 /// The worker knobs of one process.
 #[derive(Default)]
 struct Knobs {
@@ -342,7 +382,9 @@ fn plugin(dir: &Path, scheduled: bool, knobs: &Knobs) -> HarvestPlugin {
             schema_flow,
             capped_flow,
             remote_flow,
-            session_remote_flow
+            session_remote_flow,
+            tier_flow,
+            tail_flow
         ])
         .signals(vec![schema_go()])
         .activities(activities![stuck, proc_step, pid_step])
@@ -544,10 +586,14 @@ async fn process_child() {
     if mode == "handoff" {
         hold_the_handoff(&dir);
     }
+    if mode == "bootfail" {
+        return boot_fail_child(&dir);
+    }
     let client = boot(&dir, mode == "schedule" || mode == "handoff");
     if mode == "front" {
         return front_child(&client).await;
     }
+    print_worker_config(&client).await;
     let raw_slots: Vec<i32> = std::env::var(SLOTS_VAR)
         .unwrap_or_default()
         .split(',')
@@ -577,6 +623,27 @@ async fn process_child() {
     loop {
         tokio::time::sleep(Duration::from_secs(3600)).await;
     }
+}
+
+/// The boot of a child that must fail. It reports the panic text of the
+/// boot on one line after `PROBE:BOOT_FAILED`.
+fn boot_fail_child(dir: &Path) {
+    let booted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drop(boot(dir, false));
+    }));
+    let text = booted
+        .err()
+        .map(|payload| panic_text(&*payload))
+        .unwrap_or_default();
+    println!("PROBE:BOOT_FAILED");
+    println!("PROBE:BOOT_ERROR:{}", text.replace('\n', " "));
+}
+
+/// Report the `worker` section of `GET /admin/config` on one line.
+async fn print_worker_config(client: &TestClient) {
+    let response = client.get("/harvest/admin/config").send().await;
+    let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+    println!("PROBE:WORKER:{}", body["worker"]);
 }
 
 /// Hold the boot of the child at the lock of the control file, until a
@@ -681,6 +748,8 @@ struct Sibling {
     drives: BTreeSet<String>,
     /// Whether the child installed a control `HarvestSqlite`.
     control: Option<bool>,
+    /// The `worker` section of `GET /admin/config` of the child.
+    worker: Value,
 }
 
 impl Sibling {
@@ -742,6 +811,7 @@ impl Sibling {
             execs: Vec::new(),
             drives: BTreeSet::new(),
             control: None,
+            worker: Value::Null,
         };
         loop {
             let line = sibling
@@ -756,6 +826,8 @@ impl Sibling {
                 sibling.execs.push((raw.parse().unwrap(), exec.to_owned()));
             } else if let Some(rest) = line.strip_prefix("PROBE:CONTROL:") {
                 sibling.control = Some(rest == "true");
+            } else if let Some(rest) = line.strip_prefix("PROBE:WORKER:") {
+                sibling.worker = serde_json::from_str(rest).unwrap_or(Value::Null);
             } else if let Some(rest) = line.strip_prefix("PROBE:DRIVES:") {
                 sibling.drives = rest
                     .split(',')
@@ -2768,6 +2840,207 @@ async fn a_crashed_claimant_task_is_reclaimed_and_last_strike_waits_for_a_second
     fleet_of(&client).database_fleet().close_all().await;
 }
 
+// ── Decisions routed by queue ────────────────────────────────────────────────
+
+/// The market rows of kind `decision` in `state`.
+fn decision_rows(dir: &Path, state: &str) -> i64 {
+    let conn = rusqlite::Connection::open(dir.join("control.db")).expect("the control database");
+    conn.query_row(
+        "SELECT COUNT(*) FROM harvest_fleet_tasks WHERE kind = 'decision' AND state = ?1",
+        [state],
+        |row| row.get(0),
+    )
+    .unwrap_or(0)
+}
+
+/// The queue lists of the worker rows of the control database.
+fn worker_queue_rows(dir: &Path) -> Vec<Value> {
+    let conn = rusqlite::Connection::open(dir.join("control.db")).expect("the control database");
+    let Ok(mut statement) = conn.prepare("SELECT queues FROM harvest_fleet_workers") else {
+        return Vec::new();
+    };
+    statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .expect("the worker rows")
+        .map(|raw| serde_json::from_str(&raw.expect("a row")).expect("a queue list"))
+        .collect()
+}
+
+/// Start `workflow` on `queue` through the front `front`, and return the
+/// run and its file.
+fn start_on_queue(
+    dir: &Path,
+    front: &mut Sibling,
+    workflow: &str,
+    queue: &str,
+) -> (String, PathBuf) {
+    let (status, body) = front.call(
+        "POST",
+        &format!("/harvest/workflows/{workflow}/start"),
+        &json!({ "workflow_id": format!("tier-{queue}"), "input": null, "queue": queue }),
+    );
+    assert_eq!(status, 201, "{body}");
+    let exec = body["execution_id"].as_str().expect("an id").to_owned();
+    let file = file_holding(dir, &exec).expect("the file of the run");
+    (exec, file)
+}
+
+/// `[harvest.worker] queues` narrows the driver of a process. A tier of
+/// `priority` decides the `priority` run. The `default` run waits as a
+/// decision row of the market. A full tier then drains it. `GET
+/// /admin/config` and the worker row report the lists. Twin of
+/// `api_scheduler_integration.rs::a_worker_polls_only_the_queues_that_config_names`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_priority_tier_leaves_a_default_run_waiting_and_a_full_tier_drains_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tier = Sibling::spawn_with(
+        dir.path(),
+        "drive",
+        &[],
+        &[
+            (QUEUES_VAR, "default,priority"),
+            (WORKER_QUEUES_ENV, "priority"),
+        ],
+    );
+    assert_eq!(
+        tier.worker["queues"],
+        json!(["priority"]),
+        "{}",
+        tier.worker
+    );
+    assert_eq!(
+        tier.worker["declared_queues"],
+        json!(["default", "priority"]),
+        "{}",
+        tier.worker
+    );
+    assert_eq!(
+        tier.worker["queue_source"],
+        json!("explicit"),
+        "{}",
+        tier.worker
+    );
+    eventually(Duration::from_secs(10), "the worker row", || {
+        worker_queue_rows(dir.path()) == vec![json!(["priority"])]
+    })
+    .await;
+
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let (default_run, default_file) =
+        start_on_queue(dir.path(), &mut front, "tier_flow", "default");
+    let (priority_run, priority_file) =
+        start_on_queue(dir.path(), &mut front, "tier_flow", "priority");
+    completes(&priority_file, &priority_run, Duration::from_secs(30)).await;
+    assert_eq!(output_in(&priority_file, &priority_run), json!("priority"));
+    // The `default` run has had the same time. It must still wait.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        state_in(&default_file, &default_run).as_deref(),
+        Some("RUNNING"),
+        "the priority tier ran a default run"
+    );
+    assert_eq!(
+        decision_rows(dir.path(), "PENDING"),
+        1,
+        "the default decision waits"
+    );
+    tier.kill();
+    front.kill();
+
+    // A tier with no list decides each declared queue, so it drains `default`.
+    let knobs = Knobs {
+        queues: Some(vec!["default".to_owned(), "priority".to_owned()]),
+        ..Knobs::default()
+    };
+    let client = boot_knobs(dir.path(), false, &knobs);
+    completes(&default_file, &default_run, Duration::from_secs(30)).await;
+    assert_eq!(output_in(&default_file, &default_run), json!("default"));
+    for (file, exec) in [
+        (&default_file, &default_run),
+        (&priority_file, &priority_run),
+    ] {
+        assert_replays(history_in(file, exec), tier_flow_info()).await;
+    }
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A signal reaches the driver while the decision of its run is out. The
+/// verdict read a stale tail, so the driver discards it and publishes a
+/// fresh decision. The serving process decides again, with the signal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_decision_on_a_stale_tail_is_discarded_and_runs_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let decider = Sibling::spawn_with(
+        dir.path(),
+        "drive",
+        &[],
+        &[(QUEUES_VAR, "default,slow"), (DECIDE_VAR, "2000")],
+    );
+    let slot = fleet_slot_shards(N).unwrap()[2];
+    let response = client
+        .post("/harvest/workflows/tail_flow/start")
+        .json(&json!({
+            "workflow_id": id_on("tail_flow", slot, "tail"),
+            "input": null,
+            "queue": "slow",
+        }))
+        .send()
+        .await;
+    let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+    assert_eq!(response.status.as_u16(), 201, "{body}");
+    let exec = body["execution_id"].as_str().expect("an id").to_owned();
+    let file = slot_file(&client, slot);
+
+    decider.wait_for("PROBE:DECIDE", Duration::from_secs(30));
+    let (status, body) = call(
+        &client,
+        &format!("/harvest/workflows/{exec}/signal/go"),
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(status, 202, "{body}");
+    completes(&file, &exec, Duration::from_secs(30)).await;
+    assert_eq!(
+        output_in(&file, &exec),
+        json!("signalled"),
+        "the stale verdict never applies"
+    );
+    decider.wait_for("PROBE:DECIDE", Duration::from_secs(1));
+    let history = history_in(&file, &exec);
+    assert_eq!(signals_named(&history, "go"), 1, "{history:?}");
+    assert_replays(history, tail_flow_info()).await;
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A queue that code does not declare stops the boot, and the error names
+/// it and the declared queues. No worker row is written. Twin of
+/// `api_scheduler_integration.rs::an_undeclared_worker_queue_fails_the_boot_with_its_name`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_undeclared_worker_queue_fails_the_boot_with_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let child = Sibling::spawn_until(
+        dir.path(),
+        "bootfail",
+        &[],
+        &[
+            (QUEUES_VAR, "default,priority"),
+            (WORKER_QUEUES_ENV, "priorty"),
+        ],
+        "PROBE:BOOT_FAILED",
+    );
+    let line = child
+        .lines
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the boot error");
+    let message = line
+        .strip_prefix("PROBE:BOOT_ERROR:")
+        .expect("a boot error line");
+    assert!(message.contains("priorty"), "{message}");
+    assert!(message.contains("default, priority"), "{message}");
+    assert!(worker_queue_rows(dir.path()).is_empty(), "no worker row");
+}
+
 // ── Front queries ────────────────────────────────────────────────────────────
 
 /// Start a `query_flow` run through `client`, and wait until its query
@@ -2869,5 +3142,42 @@ async fn a_front_query_refusal_answers_as_the_driver_process() {
         let from_front = without_request_id(front.call("GET", path, &Value::Null));
         assert_eq!(from_front, from_driver, "{path}");
     }
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+// ── Front signals by workflow id ─────────────────────────────────────────────
+
+/// A front signals a run by its workflow id. The driver process resolves
+/// the key and delivers the signal, so the run completes. The answer names
+/// the run, as on the driver process. A key with no run answers the
+/// refusal of the driver process.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_by_id_signal_reaches_the_run_of_the_driver_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let slot = fleet_slot_shards(N).unwrap()[1];
+    let workflow_id = id_on("park_flow", slot, "keyed");
+    let exec = start_with(&client, "park_flow", &workflow_id, Value::Null).await;
+    let file = slot_file(&client, slot);
+
+    let path = format!("/harvest/workflows/by-id/park_flow/{workflow_id}/signal/go");
+    let (status, body) = front.call("POST", &path, &Value::Null);
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(
+        body,
+        json!({ "execution_id": exec, "ok": true, "signal_delivered": true })
+    );
+    eventually(Duration::from_secs(10), "the run completes", || {
+        state_in(&file, &exec).as_deref() == Some("COMPLETED")
+    })
+    .await;
+
+    let missing = id_on("park_flow", slot, "missing");
+    let path = format!("/harvest/workflows/by-id/park_flow/{missing}/signal/go");
+    let from_driver = without_request_id(call(&client, &path, &Value::Null).await);
+    assert_eq!(from_driver.0, 404, "{from_driver:?}");
+    let from_front = without_request_id(front.call("POST", &path, &Value::Null));
+    assert_eq!(from_front, from_driver);
     fleet_of(&client).database_fleet().close_all().await;
 }

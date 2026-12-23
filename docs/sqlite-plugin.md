@@ -514,13 +514,16 @@ directory `app.harvest-slots`.
   [The wake-up across processes](sqlite-backend.md#the-wake-up-across-processes-issue-2948).
 - **Each driving process serves its own queues.** The driver of a file
   claims inline the activity tasks of `WorkerConfig::queues` and each
-  session task. Each other activity task goes through the task market of
-  the control database to a process that serves its queue. See
+  session task. It decides only the runs of those queues. Each other
+  activity task and decision goes through the task market of the control
+  database to a process that serves its queue. `[harvest.worker] queues`
+  and the role pin narrow the declared queues, as on Postgres. An
+  undeclared queue stops the boot. See
   [The task market](sqlite-backend.md#the-task-market-issue-2948).
 - **A process with `harvest.worker_enabled = false` is a front.** It drives
   no file and runs no task. It reads each file with a reader of its own,
-  and it sends a start, a signal, a cancel, a terminate or an update to the
-  driver process through the inbox. A front start keeps each start
+  and it sends a start, a signal, a signal by workflow id, a cancel, a
+  terminate or an update to the driver process through the inbox. A front start keeps each start
   option, the queue included. A write with no answer in ten seconds
   answers `503` with `Retry-After`. A refusal keeps the status and the
   JSON body that the driver process answers, schema violations and quota
@@ -717,8 +720,9 @@ that this process cannot open is `unavailable` with `shard_unreachable`.
 - **Worker coverage.** It reads the worker registry on the control file. A
   row covers a shard when it drives the file now, or when its process may
   drive the file: each process without slot owners, or a process with the
-  owner of the slot. A SQLite driver claims each queue of its files, so a
-  covering row covers each required queue.
+  owner of the slot. A covering row counts as a cover of each required
+  queue. With `[harvest.worker] queues`, the task market serves a queue,
+  so this view can overstate the cover of a narrowed row.
 - **Scheduler.** The driver of a file fires its schedules, unless its
   process runs with `harvest.scheduler_enabled = false`. Each registry row
   records that switch in its `scheduler` column. So the scheduler of a

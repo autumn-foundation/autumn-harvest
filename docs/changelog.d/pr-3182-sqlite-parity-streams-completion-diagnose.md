@@ -1069,8 +1069,7 @@ tasks of those queues and each session task. Each other activity task goes
 through the new task market `harvest_fleet_tasks` on the control database
 to a process that serves its queue. The driver applies each result, fenced
 by attempt and reclaim count. A claim of a dead claimant returns with a
-crash strike, and the last strike waits for a second sweep. The
-`[harvest.worker] queues` key stays refused. Tests: the `remote_tasks`
+crash strike, and the last strike waits for a second sweep. Tests: the `remote_tasks`
 module of the SQLite integration suite, the `market` tests of the plugin,
 and the task market tests of `sqlite_plugin_processes`.
 
@@ -1169,3 +1168,24 @@ deadline. Tests: `a_front_query_answers_as_the_driver_process`,
 `a_front_query_refusal_answers_as_the_driver_process`,
 `a_front_query_round_trips_and_leaves_no_record` and
 `a_drain_refuses_a_front_op_of_a_newer_build`.
+
+**A SQLite front process forwards a signal by workflow id.** A front sent
+a signal by execution id to the driver process, but a signal by workflow
+id answered `503`. So the by-id signal route, the by-key agent answer
+routes and an agent send to a live run failed on a front. The front now
+posts the signal to the inbox. The driver resolves the key and delivers
+the signal in one command, and the answer names the resolved run. An
+erasure tombstones the payload in the row. Test:
+`a_front_by_id_signal_reaches_the_run_of_the_driver_process`.
+
+**A SQLite slot fleet routes decisions by queue, and the boot honours
+`[harvest.worker] queues`.** A driver decides only the runs of its served
+queues. A decision of another run goes to the task market with its history
+and its tail seq. A serving process runs the cycle with the core executor
+and posts the command batch. The driver applies the batch only on an
+unchanged tail, and else publishes a fresh decision. The boot resolves the
+queue list and the role pin as on Postgres. An undeclared queue stops the
+boot with its name. `GET /admin/config` reports `queues`, `declared_queues`
+and `queue_source`. The boot warns when no live worker serves a declared
+queue. Tests: the `remote_decisions` module of the SQLite integration suite
+and the queue tests of `sqlite_plugin_processes`.
