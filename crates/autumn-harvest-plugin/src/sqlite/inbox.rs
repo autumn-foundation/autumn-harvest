@@ -1420,7 +1420,7 @@ mod tests {
         let live = target(&harvest).await;
         for n in 0..AWAITS {
             let op = InboxOp::Await {
-                await_id: autumn_harvest::types::ExternalAwaitId::new(),
+                await_id: autumn_harvest::ExternalAwaitId::new(),
                 target: live,
             };
             inbox
@@ -1515,7 +1515,7 @@ mod tests {
         let (harvest, driver) = file(&dir.path().join("control.harvest.db"), 1);
         let live = target(&harvest).await;
         let waiting = InboxOp::Await {
-            await_id: autumn_harvest::types::ExternalAwaitId::new(),
+            await_id: autumn_harvest::ExternalAwaitId::new(),
             target: live,
         };
         inbox
@@ -1730,6 +1730,85 @@ mod tests {
             0,
             "the row stays DONE"
         );
+        driver.shutdown().await;
+    }
+
+    /// The output that the race test looks for.
+    const AWAIT_MARKER: &str = "await-output-marker";
+
+    /// A drain applies an await of an ended run and holds the outcome.
+    /// The erase route then erases the run, while the row is still
+    /// PENDING. The DONE write of the drain comes last. The control row
+    /// must still hold no output of the erased run.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_done_write_after_an_erasure_holds_no_output_of_the_erased_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = inbox(dir.path()).await;
+        let (harvest, driver) = file(&dir.path().join("slot.harvest.db"), 1);
+        let exec = target(&harvest).await;
+        let go = InboxOp::Signal {
+            target: exec,
+            by_id: false,
+            signal_name: "go".to_owned(),
+            payload: json!({ "secret": AWAIT_MARKER }),
+            key: "relay:caller:go".to_owned(),
+        };
+        harvest
+            .run(move |runtime: &mut SqliteRuntime| runtime.run_inbox_op(&go))
+            .await
+            .expect("the driver")
+            .expect("the signal");
+        let op = InboxOp::Await {
+            await_id: autumn_harvest::ExternalAwaitId::new(),
+            target: exec,
+        };
+        inbox.post("await", &slot_key(), &op).await.expect("post");
+
+        // The apply of the drain: the run ends, and the outcome holds its
+        // output.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let (outcome, source) = loop {
+            let applied = op.clone();
+            let (outcome, source) = harvest
+                .run(move |runtime: &mut SqliteRuntime| {
+                    runtime.apply_inbox_traced("await", &applied)
+                })
+                .await
+                .expect("the driver")
+                .expect("the apply");
+            if outcome.is_final() {
+                break (outcome, source);
+            }
+            assert!(std::time::Instant::now() < deadline, "the run never ends");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let held = serde_json::to_string(&outcome).unwrap();
+        assert!(held.contains(AWAIT_MARKER), "the outcome holds the output");
+
+        // The erase route: the file, then the control database.
+        harvest
+            .run(move |runtime: &mut SqliteRuntime| runtime.erase_workflow_payloads(exec, "gdpr"))
+            .await
+            .expect("the driver")
+            .expect("the erasure");
+        inbox
+            .erase_outcomes(&[exec.to_string()])
+            .await
+            .expect("the inbox erasure");
+
+        // The DONE write of the drain comes last.
+        assert!(
+            inbox
+                .mark_done("await", &outcome, source, 1)
+                .await
+                .unwrap()
+        );
+        let stored = serde_json::to_string(&inbox.outcome("await").await.unwrap()).unwrap();
+        assert!(
+            !stored.contains(AWAIT_MARKER),
+            "the control row holds the output of the erased run: {stored}"
+        );
+        assert!(stored.contains("_harvest_erased"), "{stored}");
         driver.shutdown().await;
     }
 }
