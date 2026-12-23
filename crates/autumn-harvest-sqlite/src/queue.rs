@@ -519,6 +519,18 @@ macro_rules! claim_columns_sql {
 }
 pub(crate) use claim_columns_sql;
 
+/// The filter that keeps a claim to the runs that the worker build `?5`
+/// may run. It reads the build of the run `?1` once.
+macro_rules! built_run_sql {
+    () => {
+        concat!(
+            "NOT EXISTS (SELECT 1 FROM harvest_executions e WHERE e.exec_id = ?1 AND NOT ",
+            crate::build_routing::eligible_build_sql!("?5", "e.assigned_build_id"),
+            ")"
+        )
+    };
+}
+
 /// The filter that keeps a claim to the served queues.
 ///
 /// `?4` is the served queue list as a JSON array, or `NULL` to serve each
@@ -560,6 +572,8 @@ const CLAIM_NEXT_READY_TASK_SQL: &str = concat!(
     crate::dispatch_pause::held_task_sql!("harvest_tasks"),
     ") AND ",
     served_task_sql!(),
+    " AND ",
+    built_run_sql!(),
     " ORDER BY seq LIMIT 1"
 );
 
@@ -585,18 +599,20 @@ fn parse_json_column<T: serde::de::DeserializeOwned>(
 /// at or past a deadline is ready too. The read writes nothing.
 ///
 /// `served` is the served queue list as a JSON array. `None` serves each
-/// queue. See [`served_task_sql`].
+/// queue. See [`served_task_sql`]. `build` is the build id of the worker.
+/// A run that it may not run has no ready task.
 pub fn next_ready_task(
     tx: &Connection,
     exec_id: ExecutionId,
     now: i64,
     after_seq: i64,
     served: Option<&str>,
+    build: &str,
 ) -> SqliteResult<Option<(i64, ClaimedTask)>> {
     let row = tx
         .prepare_cached(CLAIM_NEXT_READY_TASK_SQL)?
         .query_row(
-            params![exec_id.to_string(), now, after_seq, served],
+            params![exec_id.to_string(), now, after_seq, served, build],
             read_claim_row,
         )
         .optional()?;
@@ -799,7 +815,7 @@ pub fn claim_next_ready_task_tx(
     now: i64,
 ) -> SqliteResult<Option<(Transaction<'_>, ClaimedTask)>> {
     let tx = begin_claim(conn)?;
-    let Some((_, task)) = next_ready_task(&tx, exec_id, now, -1, None)? else {
+    let Some((_, task)) = next_ready_task(&tx, exec_id, now, -1, None, "")? else {
         // No ready task — commit the empty read tx to release the lock cleanly.
         tx.commit()?;
         return Ok(None);
@@ -1386,7 +1402,7 @@ mod tests {
             let plan = plan_of(
                 &conn,
                 super::CLAIM_NEXT_READY_TASK_SQL,
-                params![exec, 0, -1, served],
+                params![exec, 0, -1, served, "v1"],
             );
 
             assert!(

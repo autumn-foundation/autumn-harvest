@@ -83,6 +83,11 @@ pub struct RemoteDecision {
     pub context_shard: i64,
     /// When the driver published the decision, in epoch milliseconds.
     pub published_at: i64,
+    /// The worker builds that may decide the run: its build and each build
+    /// that a compat pair names for it. `None` for a run that any build
+    /// runs. A publish from an older process has none.
+    #[serde(default)]
+    pub builds: Option<Vec<String>>,
 }
 
 impl RemoteDecision {

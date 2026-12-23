@@ -8,6 +8,7 @@ mod batch_jobs;
 mod batch_reset;
 mod batch_start;
 mod block;
+mod build_routing;
 mod calendars;
 mod callback_delivery;
 mod callbacks;
@@ -290,6 +291,9 @@ pub struct SqliteRuntime {
     /// The served queue list as a JSON array. `None`, the default, serves
     /// each queue. See [`set_served_queues`](Self::set_served_queues).
     served_queues: Option<String>,
+    /// The build id of the worker of this runtime. Empty by default. See
+    /// [`set_worker_build`](Self::set_worker_build).
+    worker_build: String,
     /// The decision cycles of the runs of unserved queues. See
     /// [`set_decision_market`](Self::set_decision_market).
     remote_decisions: remote_decisions::Decisions,

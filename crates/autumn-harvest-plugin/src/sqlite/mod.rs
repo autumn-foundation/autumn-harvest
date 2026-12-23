@@ -40,6 +40,7 @@ mod audit_export;
 mod batch;
 #[doc(hidden)]
 pub mod boot_hook;
+mod build_routing;
 mod calendars;
 mod canary;
 mod circuits;
@@ -1344,6 +1345,7 @@ async fn start(
         completion_callbacks: parts.completion_callbacks,
         relay: relay::Relay::of_slots(&files, handles, &parts.worker_config, market_pool),
         served_queues: served_without_market(&queues),
+        worker_build: parts.worker_config.build_id.clone(),
     });
     let spread = ControlSpread::of(&files);
     let workers = WorkersBoot::of(&parts.worker_config, &registry, &path, front, &queues);

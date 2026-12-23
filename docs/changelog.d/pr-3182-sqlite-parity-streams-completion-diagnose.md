@@ -1304,3 +1304,15 @@ the SQLite worker registry advertises the codec capability of its
 process, as a Postgres worker row does. Tests: the `codec_keys` module of
 the SQLite integration suite, `codec_key_parity` of `sqlite_plugin_slots`
 and `the_worker_row_advertises_the_codec_capability`.
+
+**The SQLite plugin serves the build routing routes.** The eight
+`/admin/build-routing` routes keep the Postgres bodies, status codes and
+audit rows. Each Harvest file stores its policies, ramps, compat pairs and
+retired ramp ids, as each Postgres shard does. A run stores the build of
+its queue policy in `assigned_build_id`, and describe returns it. A driver
+decides and claims only a run that `[harvest.worker] build_id` may run.
+With a task market, it publishes each other decision and task with the
+builds that may take them. The pure policy rules now build without the
+`db` feature, so both backends share them. Tests: the
+`build_routing_parity` module of the SQLite plugin suite and
+`a_driver_of_an_incompatible_build_leaves_the_decision_to_a_compatible_worker`.

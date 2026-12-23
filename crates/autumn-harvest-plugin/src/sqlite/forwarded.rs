@@ -6,7 +6,7 @@
 //! [`super::front`] explains the design.
 //!
 //! A hold of a queue or of an activity type reaches each file of its
-//! scope, and a request open creates a missing slot file for it. So those
+//! scope. A request open creates a missing slot file for it. So those
 //! writes can create their file, as a start can.
 
 use autumn_harvest::activity_pause::{ActivityPauseOutcome, ActivityResumeOutcome};

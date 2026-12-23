@@ -151,8 +151,9 @@ impl SqliteRuntime {
         }
         // A run of a queue that this process does not serve goes to the
         // decision market. A Postgres worker also leaves the workflow task of
-        // another queue to the workers that poll it.
-        if self.decides_elsewhere(row.config.queue()) {
+        // another queue to the workers that poll it. A run of a build that
+        // this worker may not run goes there too.
+        if self.decides_elsewhere(&row.config)? {
             return self.publish_remote_cycle(exec, now, row);
         }
 
@@ -645,6 +646,7 @@ impl SqliteRuntime {
         let progress = self.activity_progress_sink();
         // A clone, so the drive can borrow `self` mutably.
         let served_queues = self.served_queues.clone();
+        let worker_build = self.worker_build.clone();
         let owner = worker::RunOwner {
             workflow_id: &workflow_id,
             workflow_type: &workflow_name,
@@ -669,6 +671,7 @@ impl SqliteRuntime {
             metrics: &metrics,
             activity_defaults: &activity_defaults,
             served_queues: served_queues.as_deref(),
+            worker_build: &worker_build,
             shard_label: self
                 .shard_identity
                 .as_ref()

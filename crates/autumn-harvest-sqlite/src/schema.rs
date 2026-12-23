@@ -77,6 +77,9 @@
 //!   Postgres. See [`dispatch_pause`](crate::dispatch_pause).
 //! - `harvest_fairness_weights` — the fairness weight overrides of the
 //!   operator, as on Postgres. See [`fairness`](crate::fairness).
+//! - `harvest_build_policies`, `harvest_build_compat` and
+//!   `harvest_ramp_retired_ids` — the build routing state, as on Postgres.
+//!   See [`build_routing`](crate::build_routing).
 //! - `harvest_batch_jobs` — the batch operations. One row per job, with its
 //!   progress, as on Postgres. See [`batch`](crate::batch).
 //! - `harvest_write_ledger`, `harvest_write_ledger_keys`,
@@ -611,9 +614,14 @@ CREATE TABLE IF NOT EXISTS harvest_executions (
                                            -- object of strings. NULL = no headers.
                                            -- A child and each successor copy it. An
                                            -- erasure clears it.
-    queue_name TEXT NOT NULL DEFAULT 'default' -- the task queue of the run, as on
+    queue_name TEXT NOT NULL DEFAULT 'default', -- the task queue of the run, as on
                                            -- Postgres. A successor, a retry and a
                                            -- child copy it.
+    assigned_build_id TEXT                 -- the worker build of the run, as on
+                                           -- Postgres. NULL = any build. A fresh
+                                           -- start takes it from the build policy
+                                           -- of its queue. A successor, a retry, a
+                                           -- reset and a child copy it.
 );
 
 -- Non-unique lookup index for the (workflow_name, workflow_id) reuse-policy probe
@@ -1261,6 +1269,38 @@ CREATE TABLE IF NOT EXISTS harvest_fairness_weights (
     updated_by   TEXT    NOT NULL,
     updated_at   INTEGER NOT NULL,
     PRIMARY KEY (queue_name, fairness_key)
+);
+
+-- The build policy of each queue, as on Postgres. A fresh start takes its
+-- build from this row. `ramp_id` and `ramp_caller_id` name the ramp that a
+-- keyed request set. The times hold epoch microseconds.
+CREATE TABLE IF NOT EXISTS harvest_build_policies (
+    id              TEXT    NOT NULL PRIMARY KEY,
+    queue_name      TEXT    NOT NULL UNIQUE,
+    build_id        TEXT    NOT NULL,
+    deployment_name TEXT,
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL,
+    target_build_id TEXT,
+    ramp_percent    INTEGER CHECK (ramp_percent BETWEEN 0 AND 100),
+    ramp_id         TEXT,
+    ramp_caller_id  TEXT
+);
+-- The compat pairs, as on Postgres. A worker of `build_id` may run the
+-- runs of `compatible_with`.
+CREATE TABLE IF NOT EXISTS harvest_build_compat (
+    id              TEXT    NOT NULL PRIMARY KEY,
+    build_id        TEXT    NOT NULL,
+    compatible_with TEXT    NOT NULL,
+    declared_at     INTEGER NOT NULL,
+    UNIQUE (build_id, compatible_with)
+);
+-- The ramp ids that a later write replaced or cleared, as on Postgres. A
+-- keyed retry of such a request is refused.
+CREATE TABLE IF NOT EXISTS harvest_ramp_retired_ids (
+    queue_name TEXT NOT NULL,
+    ramp_id    TEXT NOT NULL,
+    PRIMARY KEY (queue_name, ramp_id)
 );
 
 -- A pause counts the held tasks of its name, and a resume credits them. The
@@ -1988,6 +2028,7 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
     add_nd_block_columns(conn)?;
     add_context_headers(conn)?;
     add_queue_name(conn)?;
+    add_assigned_build(conn)?;
     add_inbox_applied_target(conn)?;
     add_remote_tasks(conn)?;
     widen_ledger_model_check(conn)
@@ -2069,6 +2110,18 @@ fn add_queue_name(conn: &Connection) -> SqliteResult<()> {
         "harvest_executions",
         "queue_name",
         "ALTER TABLE harvest_executions ADD COLUMN queue_name TEXT NOT NULL DEFAULT 'default'",
+    )?;
+    Ok(())
+}
+
+/// Add the worker build of a run to an older file. An old run reads NULL,
+/// so any build runs it, as a Postgres run from before build routing.
+fn add_assigned_build(conn: &Connection) -> SqliteResult<()> {
+    add_column_if_absent(
+        conn,
+        "harvest_executions",
+        "assigned_build_id",
+        "ALTER TABLE harvest_executions ADD COLUMN assigned_build_id TEXT",
     )?;
     Ok(())
 }

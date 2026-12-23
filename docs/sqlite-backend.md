@@ -901,6 +901,28 @@ succeeds. `SqliteReader::list_fairness_weights` reads them.
 A run on this backend takes no fairness key, so the claim reads no weight.
 The fair claim of a key is a gap (#2948).
 
+### Build routing
+
+`SqliteRuntime::set_build_policy`, `set_build_ramp`, `clear_build_ramp`,
+`declare_build_compat` and `revoke_build_compat` store the build routing
+state of the file in `harvest_build_policies`, `harvest_build_compat` and
+`harvest_ramp_retired_ids`. The rules are those of the Postgres
+`build_routing` module, and both backends share the pure parts. A keyed
+retry that a later write superseded is `SqliteError::BuildRoutingConflict`.
+So is a ramp on a queue with no policy.
+
+The insert of a run stores its build in `assigned_build_id`. A fresh start,
+a retry, a re-run and a fork at event 0 take the build of the queue policy.
+A child, a continue-as-new, a reset and a later fork keep the build of their
+source.
+
+`SqliteRuntime::set_worker_build` sets the build of the worker. A drive
+decides and claims only a run that this build may run. A run with no build
+runs on each worker. A worker with no build runs no pinned run. Otherwise
+the build must equal the build of the run, or a compat pair must name it.
+With a decision market, a drive publishes each other decision and task with
+the builds that may take them. With no market, the run waits.
+
 `SqliteReader::pending_queue_demand` counts the `PENDING` activity tasks of
 each queue, with five sample task ids and run ids. The queue coverage report
 of the plugin reads it, as the Postgres report reads its shard.
@@ -3587,7 +3609,8 @@ A replay divergence blocks the run, as on Postgres. The run row stamps
 `nd_blocked_at`, stores `nd_block_reason` and adds one to `nd_block_count`.
 The search attributes get the divergence diagnostic. Its keys are
 `failure_cause`, `event_index`, `expected`, `actual` and `workflow_type`. This
-backend has no build id, so the diagnostic has no `build_id`. The run waits a
+drive passes no worker build to the core executor, so the diagnostic has no
+`build_id`. The run waits a
 jittered backoff of `5s * 2^count`, capped at 300s. Both backends share the
 rule in `autumn_harvest::nd_block`. A drive in the backoff runs no cycle, and
 `next_wake_at` names the end of the backoff. The drive that blocks records

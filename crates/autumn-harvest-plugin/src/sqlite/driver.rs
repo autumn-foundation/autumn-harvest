@@ -243,6 +243,9 @@ pub struct Registry {
     /// A driver with no task market decides and claims only these, as a
     /// Postgres worker polls only its queues. `None` serves each queue.
     pub served_queues: Option<Vec<String>>,
+    /// The `[harvest.worker] build_id` of this process. A driver claims and
+    /// decides only the runs that this build may run. Empty by default.
+    pub worker_build: String,
 }
 
 impl Registry {
@@ -281,6 +284,7 @@ impl Registry {
             completion_callbacks: None,
             relay: None,
             served_queues: None,
+            worker_build: String::new(),
         }
     }
 }
@@ -1197,6 +1201,7 @@ impl Driver {
                 .or_else(|| registry.served_queues.clone()),
         );
         runtime.set_decision_market(market.is_some());
+        runtime.set_worker_build(registry.worker_build.clone());
         runtime
             .set_worker_labels(registry.worker_labels.clone())
             .map_err(|error| format!("cannot set the worker labels: {error}"))?;
@@ -1235,6 +1240,8 @@ impl Driver {
         )?;
         runtime.set_served_queues(None);
         runtime.set_decision_market(false);
+        // The market already matched the build of the claim.
+        runtime.set_worker_build(String::new());
         Ok(runtime)
     }
 

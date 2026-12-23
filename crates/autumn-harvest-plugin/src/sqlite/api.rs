@@ -597,6 +597,7 @@ fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         .merge(super::admin_reads::routes(flags))
         .merge(super::shards::routes(flags))
         .merge(super::queues::routes(flags))
+        .merge(super::build_routing::routes(flags))
         .merge(super::status::routes(flags))
         .merge(super::version_reads::routes(flags))
         // `AppBuilder::nest` drops a nested fallback, so a catch-all route
@@ -781,9 +782,9 @@ fn map_sqlite_error(error: SqliteError) -> AutumnError {
         SqliteError::ActivityTaskConflict(_) | SqliteError::TenantConflict { .. } => {
             AutumnError::bad_request_msg(message).with_status(StatusCode::CONFLICT)
         }
-        // Postgres answers an erase refusal with the bare `Config` text and
-        // status `409`.
-        SqliteError::EraseRefused(text) => {
+        // Postgres answers an erase refusal and a build routing conflict
+        // with the bare `Config` text and status `409`.
+        SqliteError::EraseRefused(text) | SqliteError::BuildRoutingConflict(text) => {
             AutumnError::bad_request_msg(text).with_status(StatusCode::CONFLICT)
         }
         // A paused DAG schedule or a full run limit is a `409` on Postgres.
@@ -1048,6 +1049,12 @@ fn execution_json(description: &ExecutionDescription) -> Value {
         }
         fields.insert("owner".into(), stored_json(&description.owner));
         fields.insert("severity".into(), stored_json(&description.severity));
+        // The build of the run, as the Postgres row serializes it: `null`
+        // for a run that any build runs.
+        fields.insert(
+            "assigned_build_id".into(),
+            stored_json(&description.assigned_build_id),
+        );
         if let Some(note) = description.triage_note.value() {
             fields.insert("triage_note".into(), Value::from(note.clone()));
         }

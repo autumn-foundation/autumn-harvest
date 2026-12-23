@@ -1051,6 +1051,7 @@ pub mod audit_export;
 mod auth;
 mod batch;
 mod bloat;
+mod build_routing;
 mod calendar;
 pub mod change_notes;
 mod codec;

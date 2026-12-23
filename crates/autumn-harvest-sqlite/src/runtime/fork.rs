@@ -44,11 +44,29 @@ use super::{ActivitySpec, SqliteRuntime};
 
 /// The run configuration of a fork. A fork is a new chain origin with no
 /// retry policy, as on Postgres.
-fn fork_config(source: store::RunConfig, now_ms: i64) -> store::RunConfig {
-    store::RunConfig {
+///
+/// A fork at event 0 carries no decision to replay. So the build policy of
+/// its queue picks its build, as for a fresh start. A carried prefix needs
+/// a build that can replay it, so a later fork keeps the source build. The
+/// Postgres `fork_build` has the same rule.
+fn fork_config(
+    conn: &rusqlite::Connection,
+    exec: ExecutionId,
+    now_ms: i64,
+    fork_event_id: i64,
+) -> SqliteResult<store::RunConfig> {
+    let source = store::run_config(conn, exec)?;
+    let config = successor_config(source, now_ms, None, 1, None, ChainMode::NewOrigin);
+    let build = if fork_event_id > 0 {
+        config.build
+    } else {
+        store::RunBuild::Policy
+    };
+    Ok(store::RunConfig {
         retry_policy_json: None,
-        ..successor_config(source, now_ms, None, 1, None, ChainMode::NewOrigin)
-    }
+        build,
+        ..config
+    })
 }
 
 /// The most fork ancestors that a lineage walk reads, as on Postgres.
@@ -227,7 +245,7 @@ impl SqliteRuntime {
             .input
             .clone()
             .unwrap_or_else(|| source.input.clone());
-        let config = fork_config(store::run_config(&tx, exec)?, now.as_millisecond());
+        let config = fork_config(&tx, exec, now.as_millisecond(), fork_event_id)?;
         // A fork admits a new run, so the gate binds, as on Postgres.
         super::admission::gate::check(&tx, &*self.metrics, &source.workflow_name, admission.owner)?;
         store::insert_execution_with_config(
