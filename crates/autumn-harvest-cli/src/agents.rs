@@ -718,7 +718,8 @@ fn is_terminal(run: &Value) -> bool {
 
 /// One report over the erase outcomes of every run of an agent.
 ///
-/// Each count sums the outcome of each run and of each child it erased.
+/// Each count sums the outcome of each run, of each child it erased and
+/// of each trigger target it erased.
 pub fn erase_report(agent_id: &str, stores: &StoresOutcome, outcomes: &[Value]) -> Value {
     let mut totals = Map::new();
     for key in ERASE_COUNTS {
@@ -726,6 +727,7 @@ pub fn erase_report(agent_id: &str, stores: &StoresOutcome, outcomes: &[Value]) 
     }
     let mut runs = 0_u64;
     let mut skipped = Vec::new();
+    let mut skipped_targets = Vec::new();
     let mut failures = Vec::new();
     let mut stack: Vec<&Value> = outcomes.iter().collect();
     while let Some(outcome) = stack.pop() {
@@ -737,6 +739,7 @@ pub fn erase_report(agent_id: &str, stores: &StoresOutcome, outcomes: &[Value]) 
         }
         for (key, into) in [
             ("skipped_children", &mut skipped),
+            ("skipped_trigger_targets", &mut skipped_targets),
             ("failures", &mut failures),
         ] {
             if let Some(items) = outcome.get(key).and_then(Value::as_array) {
@@ -745,6 +748,9 @@ pub fn erase_report(agent_id: &str, stores: &StoresOutcome, outcomes: &[Value]) 
         }
         if let Some(children) = outcome.get("children").and_then(Value::as_array) {
             stack.extend(children);
+        }
+        if let Some(targets) = outcome.get("trigger_targets").and_then(Value::as_array) {
+            stack.extend(targets.iter().filter_map(|target| target.get("outcome")));
         }
     }
     let mut report = Map::new();
@@ -767,6 +773,10 @@ pub fn erase_report(agent_id: &str, stores: &StoresOutcome, outcomes: &[Value]) 
     report.insert("runs_erased".to_owned(), json!(runs));
     report.extend(totals);
     report.insert("skipped_children".to_owned(), Value::Array(skipped));
+    report.insert(
+        "skipped_trigger_targets".to_owned(),
+        Value::Array(skipped_targets),
+    );
     report.insert("failures".to_owned(), Value::Array(failures));
     Value::Object(report)
 }

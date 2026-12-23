@@ -1337,6 +1337,8 @@ pub const fn management_api_response_fields()
                 "children",
                 "skipped_children",
                 "failures",
+                "trigger_targets",
+                "skipped_trigger_targets",
                 "prior_residences",
                 "retired_residences",
             ]),

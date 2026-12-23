@@ -20,8 +20,9 @@ use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest::types::{ExternalTarget, ShardId};
 use autumn_harvest::{WorkflowHandlerFn, WorkflowInfo};
 use autumn_harvest_sqlite::{
-    AwaitAnswer, ExecutionOutcome, ExternalRequest, ExternalRequestKind, FleetOccupancy, RunState,
-    SignalAnswer, SlotFileOccupancy, SqliteRuntime,
+    AwaitAnswer, CancelAnswer, ExecutionOutcome, ExternalRequest, ExternalRequestKind,
+    FleetOccupancy, InboxOp, InboxOutcome, RunState, SignalAnswer, SlotFileOccupancy,
+    SqliteRuntime,
 };
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
@@ -503,4 +504,194 @@ async fn each_relay_page_resumes_after_the_last_and_wraps_to_the_oldest() {
         all[PAGE - 2..],
         "the third page resumes after the wrap"
     );
+}
+
+/// The ownership epoch of a fenced open in a test. It admits each commit.
+struct EpochFence(u64);
+
+impl autumn_harvest_sqlite::fence::WriteFence for EpochFence {
+    fn admits(&self) -> bool {
+        true
+    }
+
+    fn epoch(&self) -> Option<u64> {
+        Some(self.0)
+    }
+}
+
+/// A runtime on the file of `OTHER`, opened under `epoch`.
+fn other_under(path: &PathBuf, epoch: u64) -> SqliteRuntime {
+    let mut rt = SqliteRuntime::open_fenced(path, Arc::new(EpochFence(epoch))).unwrap();
+    for info in fixtures() {
+        rt.register_workflow(&info);
+    }
+    rt.claim_shard(OTHER, &format!("slot-{:05}", OTHER.as_i32()))
+        .unwrap();
+    rt.set_shard_router(Some(router()));
+    rt
+}
+
+/// A signal op of the inbox to `target`.
+fn inbox_signal(target: ExecutionId) -> InboxOp {
+    InboxOp::Signal {
+        target,
+        by_id: false,
+        signal_name: "go".to_owned(),
+        payload: json!({ "from": "inbox" }),
+        key: "relay:caller:1".to_owned(),
+    }
+}
+
+/// An inbox row that the owner applies twice changes the target once. The
+/// apply records its outcome in its own transaction. The second apply reads
+/// that outcome and changes nothing, even after the target ended. A bare op
+/// with no record answers from the state of now, so a cancel of an ended run
+/// is `AlreadyTerminal` there.
+#[tokio::test]
+async fn an_inbox_row_applied_twice_changes_the_target_once() {
+    let mut fleet = fleet();
+    let target = fleet
+        .other
+        .start_workflow("waits_for_go", json!(0))
+        .unwrap();
+    fleet.other.run_until_blocked(target).await.unwrap();
+    let mut signal = inbox_signal(target);
+
+    let first = fleet.other.apply_inbox("signal-row", &signal).unwrap();
+    assert!(
+        matches!(first, InboxOutcome::Signal(SignalAnswer::Delivered)),
+        "{first:?}"
+    );
+    fleet.other.run_until_idle().await.unwrap();
+    assert_eq!(completed(&fleet.other, target), json!({ "from": "inbox" }));
+    let again = fleet.other.apply_inbox("signal-row", &signal).unwrap();
+    assert!(
+        matches!(again, InboxOutcome::Signal(SignalAnswer::Delivered)),
+        "the second apply returns the stored outcome: {again:?}"
+    );
+    let InboxOp::Signal { key, .. } = &mut signal else {
+        unreachable!("a signal op");
+    };
+    "relay:caller:2".clone_into(key);
+    let bare = fleet.other.run_inbox_op(&signal).unwrap();
+    assert!(
+        matches!(bare, InboxOutcome::Signal(SignalAnswer::Failed(_))),
+        "a bare op of a new request reads the ended run: {bare:?}"
+    );
+    let received = kinds(&fleet.other, target)
+        .iter()
+        .filter(|kind| **kind == "SignalReceived")
+        .count();
+    assert_eq!(received, 1, "the target got the signal once");
+
+    let doomed = fleet
+        .other
+        .start_workflow("waits_for_go", json!(1))
+        .unwrap();
+    fleet.other.run_until_blocked(doomed).await.unwrap();
+    let cancel = InboxOp::Cancel { target: doomed };
+    let first = fleet.other.apply_inbox("cancel-row", &cancel).unwrap();
+    assert!(matches!(
+        first,
+        InboxOutcome::Cancel(CancelAnswer::Cancelled)
+    ));
+    let again = fleet.other.apply_inbox("cancel-row", &cancel).unwrap();
+    assert!(
+        matches!(again, InboxOutcome::Cancel(CancelAnswer::Cancelled)),
+        "the second apply returns the stored outcome: {again:?}"
+    );
+    let bare = fleet.other.run_inbox_op(&cancel).unwrap();
+    assert!(matches!(
+        bare,
+        InboxOutcome::Cancel(CancelAnswer::AlreadyTerminal)
+    ));
+    let cancelled = kinds(&fleet.other, doomed)
+        .iter()
+        .filter(|kind| **kind == "WorkflowCancelled")
+        .count();
+    assert_eq!(cancelled, 1, "the cancel ended the run once");
+
+    assert_replays(
+        fleet.other.load_history(target).unwrap(),
+        target,
+        "waits_for_go",
+    )
+    .await;
+    assert_replays(
+        fleet.other.load_history(doomed).unwrap(),
+        doomed,
+        "waits_for_go",
+    )
+    .await;
+}
+
+/// A file that a takeover restores from an older copy lacks an apply. The
+/// first open under a new epoch re-applies each row that its applied set
+/// lacks, once. A later open under the same epoch re-applies nothing.
+#[tokio::test]
+async fn a_restored_file_takes_each_lost_apply_once_under_a_new_epoch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("other.db");
+    let copy = dir.path().join("copy.db");
+    let mut old = other_under(&path, 1);
+    let target = old.start_workflow("waits_for_go", json!(0)).unwrap();
+    old.run_until_blocked(target).await.unwrap();
+    assert_eq!(
+        old.inbox_reapply_epoch().unwrap(),
+        Some(1),
+        "a first open owes a re-apply"
+    );
+    assert_eq!(old.reapply_inbox(1, &[]).unwrap(), 0);
+    assert_eq!(old.inbox_reapply_epoch().unwrap(), None);
+    {
+        let snapshot = rusqlite::Connection::open(&path).unwrap();
+        snapshot
+            .execute("VACUUM INTO ?1", [copy.display().to_string()])
+            .unwrap();
+    }
+    let signal = inbox_signal(target);
+    let rows = vec![("signal-row".to_owned(), signal.clone())];
+    assert!(matches!(
+        old.apply_inbox("signal-row", &signal).unwrap(),
+        InboxOutcome::Signal(SignalAnswer::Delivered)
+    ));
+    drop(old);
+
+    // The takeover restores the older copy, which lacks the apply.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::rename(&copy, &path).unwrap();
+    let mut restored = other_under(&path, 2);
+    assert_eq!(restored.inbox_reapply_epoch().unwrap(), Some(2));
+    assert_eq!(
+        restored.reapply_inbox(2, &rows).unwrap(),
+        1,
+        "the lost apply"
+    );
+    assert_eq!(restored.inbox_reapply_epoch().unwrap(), None);
+    assert_eq!(
+        restored.reapply_inbox(2, &rows).unwrap(),
+        0,
+        "the epoch is done"
+    );
+    restored.run_until_idle().await.unwrap();
+    assert_eq!(completed(&restored, target), json!({ "from": "inbox" }));
+    drop(restored);
+
+    let again = other_under(&path, 2);
+    assert_eq!(again.inbox_reapply_epoch().unwrap(), None);
+    drop(again);
+    let mut later = other_under(&path, 3);
+    assert_eq!(later.inbox_reapply_epoch().unwrap(), Some(3));
+    assert_eq!(
+        later.reapply_inbox(3, &rows).unwrap(),
+        0,
+        "the applied set holds the row"
+    );
+    let received = kinds(&later, target)
+        .iter()
+        .filter(|kind| **kind == "SignalReceived")
+        .count();
+    assert_eq!(received, 1, "the target got the signal once");
+    later.run_until_idle().await.unwrap();
+    assert_replays(later.load_history(target).unwrap(), target, "waits_for_go").await;
 }

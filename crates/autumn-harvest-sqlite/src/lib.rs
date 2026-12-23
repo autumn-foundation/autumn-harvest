@@ -1156,7 +1156,8 @@ pub use crate::operator::{
     QueueTaskCounts, TimedEvent,
 };
 pub use crate::outbox::{
-    AwaitAnswer, CancelAnswer, ExternalRequest, ExternalRequestKind, SignalAnswer, grace_expired,
+    AwaitAnswer, CancelAnswer, ExternalRequest, ExternalRequestKind, InboxOp, InboxOutcome,
+    SignalAnswer, grace_expired,
 };
 pub use crate::overlay_log::SqliteConnector;
 #[doc(hidden)]

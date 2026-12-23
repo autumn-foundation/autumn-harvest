@@ -1395,7 +1395,10 @@ route. The `harvest_entity_state` table holds the latest state of each key
   in clear.
 - **Erasure is per run.** Erasure acts on one terminal run. It does not walk
   the continue-as-new chain, and it cannot act on a live entity. A delete
-  operation erases nothing.
+  operation erases nothing. A completion-trigger target is the one case that
+  erases more than one run of a key. The erasure of a source erases each
+  terminal run of the target key in the tenant of the source. See
+  [completion triggers](completion-triggers.md).
 - **`harvest.entity.stats` shows `last_error`.** A decode error can quote
   part of the bad payload. The field keeps at most 1024 bytes, marker
   included. A longer error is cut and ends with `... [truncated]`.

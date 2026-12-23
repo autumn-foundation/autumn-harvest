@@ -2416,8 +2416,11 @@ of a driver hands the pending rows to the relay of the plugin:
   outcome in one transaction of the caller file.
 - No run anywhere fails `target_unknown` only after
   `WorkerConfig::unknown_target_grace_window`, as on Postgres. A slot of
-  another host cannot be read, so the request stays pending. It never fails
-  `target_unknown`.
+  another host cannot be read, so a fan-out by workflow id that needs it
+  stays pending. It never fails `target_unknown`.
+- A target file that a sibling process or another host drives gets the op
+  through the inbox of the control database. See
+  [The inbox of the control database](#the-inbox-of-the-control-database).
 - A cancel by workflow id that ends a live run, or that a partial fan-out
   found, holds back `ExternalCancelDelivered`. A later complete fan-out
   records it, as the Postgres cancel outbox does.
@@ -2431,6 +2434,39 @@ of a driver hands the pending rows to the relay of the plugin:
 
 The relay runs in each process for the files that the process drives. A
 slot file with a pending request wakes about once a second for it.
+
+#### The inbox of the control database
+
+Only the driver of a file writes it. So a relay that must reach a file that
+a sibling process or another host drives posts the op to
+`harvest_fleet_inbox` on the control database. The control database is the
+app database, SQLite or Postgres, so each host of a fleet reads the same
+inbox. The row id is the delivery id of the request and the target run, so
+a retry posts the same row.
+
+- The owner sweep reads the rows of the slot ranges of its host, each
+  tick. It opens each target file, and applies each row in one transaction
+  of that file. The same transaction adds the row id to
+  `harvest_inbox_applied` in the file. So a crash before the DONE write
+  never applies a row twice.
+- The sweep marks the row DONE with the outcome and the epoch of the open.
+  A DONE write under an older epoch than the row changes nothing. So a host
+  that lost its range never overwrites the outcome of the new owner.
+- The relay reads the DONE outcome on a later try, and records it in the
+  caller file. An await of a live run is not final, so its row stays
+  PENDING until the run ends.
+- A slot that its owner holds no file for answers each row as a missing
+  run. The request then fails `target_unknown` after the grace window.
+- DONE rows stay for `rpo_secs + lease_secs`, from `[replication]` and
+  `[database.fleet.ownership]`. A takeover can restore a copy of a slot file
+  that lacks the last applies. The first open of the file under a new epoch
+  re-applies each DONE row that its applied set lacks. A takeover after the
+  window can lose such an apply. This is the RPO limit of the inbox.
+  Postgres applies the op on the shard of the target, so it has no such
+  limit.
+
+The applied set of a file is never pruned. A PENDING row whose caller gave
+up stays, and its owner can still apply it.
 
 **Children.** A child is a full run. Its `workflow_id` is its execution id.
 `ctx.info().parent_execution_id` names its parent. A child failure reaches

@@ -19,6 +19,7 @@
 use autumn_harvest::types::{ExternalAwaitId, ExternalCancelId, ExternalSignalId, ExternalTarget};
 use autumn_harvest::{ExecutionId, WorkflowEvent};
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{SqliteError, SqliteResult};
@@ -345,7 +346,8 @@ impl ExternalRequest {
 }
 
 /// What the target file answers to a signal delivery.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum SignalAnswer {
     /// The target staged the signal, or already held its dedup key.
@@ -358,7 +360,8 @@ pub enum SignalAnswer {
 }
 
 /// What the target file answers to a cancel delivery.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum CancelAnswer {
     /// The cancel ended a live run.
@@ -370,7 +373,8 @@ pub enum CancelAnswer {
 }
 
 /// What the target file answers to an await.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum AwaitAnswer {
     /// The current run of the target is still live.
@@ -382,6 +386,146 @@ pub enum AwaitAnswer {
     /// The chain of the target continued into a run that this file does not
     /// hold. Ask the file of that run.
     Moved(ExecutionId),
+}
+
+/// One write that the inbox of the control database carries to the file
+/// of its target, when another process or host drives that file.
+///
+/// The relay posts it. The driver of the target file applies it with
+/// [`SqliteRuntime::apply_inbox`](crate::SqliteRuntime::apply_inbox). The
+/// fields are those of the target-side calls of the relay.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum InboxOp {
+    /// A signal delivery. See
+    /// [`SqliteRuntime::deliver_external_signal`](crate::SqliteRuntime::deliver_external_signal).
+    Signal {
+        /// The run to signal.
+        target: ExecutionId,
+        /// A `(workflow_name, workflow_id)` key resolved the target.
+        by_id: bool,
+        /// The signal name.
+        signal_name: String,
+        /// The signal payload.
+        payload: Value,
+        /// The key that dedups the delivery in the target file.
+        key: String,
+    },
+    /// A cancel delivery. See
+    /// [`SqliteRuntime::cancel_external_target`](crate::SqliteRuntime::cancel_external_target).
+    Cancel {
+        /// The run to cancel.
+        target: ExecutionId,
+    },
+    /// A read of the outcome of an await. See
+    /// [`SqliteRuntime::external_await_answer`](crate::SqliteRuntime::external_await_answer).
+    Await {
+        /// The correlation id of the await.
+        await_id: ExternalAwaitId,
+        /// The run to read.
+        target: ExecutionId,
+    },
+}
+
+impl InboxOp {
+    /// The outcome of the op in a file that holds no run with the id.
+    #[must_use]
+    pub const fn not_found(&self) -> InboxOutcome {
+        match self {
+            Self::Signal { .. } => InboxOutcome::Signal(SignalAnswer::NotFound),
+            Self::Cancel { .. } => InboxOutcome::Cancel(CancelAnswer::NotFound),
+            Self::Await { .. } => InboxOutcome::Await(AwaitAnswer::NotFound),
+        }
+    }
+}
+
+/// What the target file answers to an [`InboxOp`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "answer", content = "value", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum InboxOutcome {
+    /// The answer to a signal.
+    Signal(SignalAnswer),
+    /// The answer to a cancel.
+    Cancel(CancelAnswer),
+    /// The answer to an await.
+    Await(AwaitAnswer),
+}
+
+impl InboxOutcome {
+    /// Whether the outcome is final. An await of a live run is not: the
+    /// inbox row stays pending, and the next sweep reads the run again.
+    #[must_use]
+    pub const fn is_final(&self) -> bool {
+        !matches!(self, Self::Await(AwaitAnswer::Pending))
+    }
+}
+
+/// The stored outcome of the inbox row `id`, when this file applied it.
+///
+/// # Errors
+///
+/// Returns a persistence error if the read fails, or a corrupt outcome.
+pub fn applied_outcome(conn: &Connection, id: &str) -> SqliteResult<Option<InboxOutcome>> {
+    let json: Option<String> = conn
+        .prepare_cached("SELECT outcome FROM harvest_inbox_applied WHERE delivery_id = ?1")?
+        .query_row([id], |row| row.get(0))
+        .optional()?;
+    json.map(|json| {
+        serde_json::from_str(&json).map_err(|_| SqliteError::corrupt("harvest_inbox_applied"))
+    })
+    .transpose()
+}
+
+/// Record that this file applied the inbox row `id` with `outcome`, at
+/// `at_ms` epoch milliseconds. Call it in the transaction of the apply.
+///
+/// # Errors
+///
+/// Returns a persistence error if the write fails.
+pub fn record_applied(
+    conn: &Connection,
+    id: &str,
+    outcome: &InboxOutcome,
+    at_ms: i64,
+) -> SqliteResult<()> {
+    conn.prepare_cached(
+        "INSERT INTO harvest_inbox_applied (delivery_id, outcome, applied_at) \
+         VALUES (?1, ?2, ?3)",
+    )?
+    .execute(params![id, serde_json::to_string(outcome)?, at_ms])?;
+    Ok(())
+}
+
+/// The newest ownership epoch under which this file re-applied the inbox,
+/// or 0.
+///
+/// # Errors
+///
+/// Returns a persistence error if the read fails.
+pub fn reapplied_epoch(conn: &Connection) -> SqliteResult<u64> {
+    let epoch: Option<i64> = conn
+        .prepare_cached("SELECT epoch FROM harvest_inbox_reapplied WHERE id = 1")?
+        .query_row([], |row| row.get(0))
+        .optional()?;
+    Ok(epoch.map_or(0, |epoch| u64::try_from(epoch).unwrap_or(0)))
+}
+
+/// Record that this file re-applied the inbox under `epoch`. It never
+/// lowers the stored epoch.
+///
+/// # Errors
+///
+/// Returns a persistence error if the write fails.
+pub fn raise_reapplied_epoch(conn: &Connection, epoch: u64) -> SqliteResult<()> {
+    let epoch = i64::try_from(epoch).unwrap_or(i64::MAX);
+    conn.prepare_cached(
+        "INSERT INTO harvest_inbox_reapplied (id, epoch) VALUES (1, ?1) \
+         ON CONFLICT (id) DO UPDATE SET epoch = max(epoch, excluded.epoch)",
+    )?
+    .execute([epoch])?;
+    Ok(())
 }
 
 /// Install the table, the outcome index and the triggers. A file that had
