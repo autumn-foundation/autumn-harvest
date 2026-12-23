@@ -568,9 +568,11 @@ impl SqliteRuntime {
         let config = match type_config {
             // A cross-type successor keeps the tenant of its run (issue #1977).
             // The chain cap belongs to the chain, not to a type. So it keeps
-            // both chain values verbatim, as on Postgres.
+            // both chain values verbatim, as on Postgres. It keeps the queue
+            // of its run, as the Postgres successor does.
             Some(config) => store::RunConfig {
                 tenant: prior.tenant,
+                queue_name: prior.queue_name,
                 chain_execution_timeout_ms: prior.chain_execution_timeout_ms,
                 chain_deadline_at: prior.chain_deadline_at,
                 ..config

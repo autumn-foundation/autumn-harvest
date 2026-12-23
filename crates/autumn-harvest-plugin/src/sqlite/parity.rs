@@ -18,8 +18,7 @@ use crate::HarvestPlugin;
 /// Each plugin option that the SQLite build refuses, by its key, with the
 /// issue that ports it. Remove an entry when its gap closes. Never add one.
 const OPTION_GAPS: &[(&str, u32)] = &[
-    ("#[webhook(queue = ..)]", 2948),
-    ("SourceBinding::queue", 2948),
+    // SQLite has no start idempotency table for a coordinate key.
     ("a Starts connector binding in BrokerCoordinates mode", 2948),
 ];
 

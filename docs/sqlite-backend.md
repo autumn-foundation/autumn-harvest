@@ -208,8 +208,8 @@ rt.register_activity(&reserve_inventory_info());
   declared `#[activity(...)]` defaults it can (`schedule_to_close`, the full
   `retry` policy — `max_attempts` + backoff + non-retryable classification —
   `start_to_close`, and each
-  [dispatch option](#activity-dispatch-options)) and records `queue`, with no
-  routing. It **panics** only for what Postgres refuses too. This keeps a
+  [dispatch option](#activity-dispatch-options)). A call with no queue
+  takes the declared `queue`, else `default`, as on Postgres. It **panics** only for what Postgres refuses too. This keeps a
   declared setting from taking silently-wrong effect. A `local = true`
   activity runs inline as a local activity (issue #2029). Like Postgres, it
   cannot declare `schedule_to_close`.
@@ -1520,7 +1520,7 @@ loop {
   `last_backfills` reads the newest row of each schedule.
 - `set_schedule_override` stores an operator override. It wins over the
   code value and survives a reopen. It can set each field that a Postgres
-  override sets, except `queue_name` (#2948). A JSON `null` on a nullable
+  override sets, `queue_name` included. A JSON `null` on a nullable
   field, such as `calendar` or `max_runs`, clears the code value. The stored
   jitter is whole seconds, as on Postgres. `clear_schedule_override`
   restores the code value.
@@ -1540,9 +1540,8 @@ loop {
   returned after the pass, as a run's error is.
 - `execution_timeout` and `chain_execution_timeout` are accepted and
   inert, as on Postgres. A run takes the deadlines of its type.
-- A `queue_name` other than `default` is rejected with
-  `SqliteError::Unsupported("WorkflowSchedule.queue_name — ...")`. Issue
-  #2948 ports it. A `dag_name` fires a registered DAG
+- `queue_name` is the queue of each run of the schedule, as on Postgres. A
+  backfill and a trigger take it too. A `dag_name` fires a registered DAG
   ([§9b](#9b-dags)).
 - `all_writable_shards` is accepted. One file is one writable shard, so it
   holds one row and fires once each slot. In slot mode the plugin puts a
@@ -3317,7 +3316,6 @@ backends, and each gap below has an issue under epic #2019. Most gaps are
 rejected by name until their issue ships. So a partial, silently-wrong
 implementation does not ship. The silent gaps follow the list.
 
-- A schedule `queue_name`: #2948.
 - The offload of an over-threshold payload to the payload store, the codec
   column encoding, and the activation and retirement of a codec key with
   the key state table: #2945.
@@ -3337,8 +3335,7 @@ implementation does not ship. The silent gaps follow the list.
   search, a batch operation, the dead-letter routes and a runtime schedule
   still use the control file only. Slot files have no replica.
 
-The silent gaps have issues too. An activity's `default_queue` routing
-(#2948) is accepted and ignored. Two retry rules differ as well. Postgres retries
+The silent gaps have issues too. Two retry rules differ. Postgres retries
 a start-to-close timeout per the retry policy, and this backend seals it.
 Postgres applies the jitter of a retry policy, and this backend waits the
 base delay. `GET /admin/preflight` runs

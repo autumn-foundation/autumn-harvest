@@ -146,6 +146,10 @@ pub struct StartOptions {
     /// activities read them. A child and each successor run inherit them.
     /// `None` gives the run an empty map.
     pub context_headers: Option<HashMap<String, String>>,
+    /// The task queue of a new run. `None` runs it on `default`, as the
+    /// Postgres start does with no worker queue. A successor, a retry and a
+    /// child keep it.
+    pub queue: Option<String>,
 }
 
 impl StartOptions {
@@ -207,6 +211,13 @@ impl StartOptions {
         self.context_headers = Some(headers);
         self
     }
+
+    /// Set the task queue of the new run, as the `queue` field documents it.
+    #[must_use]
+    pub fn queue(mut self, queue: impl Into<String>) -> Self {
+        self.queue = Some(queue.into());
+        self
+    }
 }
 
 /// An update that the runtime admitted (issue #2489). See
@@ -243,6 +254,9 @@ pub struct UpdateWithStart<'a> {
     /// The verified tenant of a new run, as the `tenant` field of
     /// [`StartOptions`] documents it. `None` means no tenant.
     pub tenant: Option<&'a str>,
+    /// The task queue of a new run, as the `queue` field of
+    /// [`StartOptions`] documents it. An attach ignores it.
+    pub queue: Option<&'a str>,
 }
 
 /// The result of [`SqliteRuntime::update_with_start`](crate::SqliteRuntime::update_with_start).
@@ -294,6 +308,9 @@ pub struct SignalWithStart<'a> {
     /// The verified tenant of a new run, as the `tenant` field of
     /// [`StartOptions`] documents it. `None` means no tenant.
     pub tenant: Option<&'a str>,
+    /// The task queue of a new run, as the `queue` field of
+    /// [`StartOptions`] documents it. An attach ignores it.
+    pub queue: Option<&'a str>,
 }
 
 /// The result of [`SqliteRuntime::signal_with_start`](crate::SqliteRuntime::signal_with_start) (issue #2028).

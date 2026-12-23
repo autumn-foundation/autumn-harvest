@@ -43,8 +43,6 @@ impl SqliteRuntime {
     /// - [`SqliteError::PayloadTooLarge`]: the input is over the workflow-input
     ///   cap.
     /// - [`SqliteError::InvalidSchedule`]: the spec does not validate.
-    /// - [`SqliteError::Unsupported`]: `queue_name` is not `default`. The
-    ///   message starts with `WorkflowSchedule.queue_name`.
     /// - [`SqliteError::Sqlite`]: the write fails.
     pub fn upsert_schedule(&mut self, schedule: &WorkflowSchedule) -> SqliteResult<()> {
         self.check_start(&schedule.workflow_name, &schedule.input)?;
@@ -148,14 +146,14 @@ impl SqliteRuntime {
     /// [`clear_schedule_override`](Self::clear_schedule_override).
     ///
     /// The backend can override each field that a Postgres override sets,
-    /// except `queue_name`. A change of cadence counts the next slot from
+    /// `queue_name` included. A change of cadence counts the next slot from
     /// now. The stored jitter is whole seconds, as on Postgres.
     ///
     /// # Errors
     ///
-    /// - [`SqliteError::Unsupported`]: `patch` sets `queue_name`, or the code
-    ///   value has a field that this backend cannot honor. The message names
-    ///   the field. Nothing is written.
+    /// - [`SqliteError::Unsupported`]: `patch` or the code value has a field
+    ///   that this backend cannot honor. The message names the field.
+    ///   Nothing is written.
     /// - [`SqliteError::PayloadTooDeep`]: `patch.input` nests past the depth
     ///   cap. This check comes first, and nothing is written.
     /// - [`SqliteError::ScheduleNotFound`]: no schedule exists.
@@ -361,8 +359,9 @@ impl SqliteRuntime {
             return Err(SqliteError::UnknownWorkflow(workflow_name.to_string()));
         }
         check_input_cap(&manual.input, cap)?;
-        // The retry policy of the schedule wins over the type policy, as on
-        // a slot.
+        // The retry policy of the schedule wins over the type policy, and
+        // the run takes the queue of the schedule, as on a slot.
+        config.queue_name = Some(manual.queue_name.clone());
         if let Some(retry) = &manual.retry_policy {
             config.retry_policy_json = Some(stored_retry_json(
                 retry,
@@ -391,6 +390,7 @@ impl SqliteRuntime {
                 retry: manual.retry_policy.as_ref(),
                 origin: schedule::ORIGIN_MANUAL_TRIGGER,
                 scheduled_for: None,
+                queue: Some(&manual.queue_name),
             },
             now,
         )?;

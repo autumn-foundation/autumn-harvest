@@ -49,6 +49,8 @@ pub struct ReplayInput {
     deadline: (Option<jiff::SignedDuration>, Option<jiff::Timestamp>),
     /// The ambient context headers of the run. `None` = the run has none.
     context_headers: Option<HashMap<String, String>>,
+    /// The queue of the run, so `ctx.queue_name()` matches the drive.
+    queue_name: String,
 }
 
 impl ReplayInput {
@@ -120,6 +122,7 @@ impl ReplayInput {
         } else {
             store::cancel_request(conn, exec)?.map(|(reason, _)| reason)
         };
+        let config = store::run_config(conn, exec)?;
         Ok(Self {
             exec,
             history: history(conn, exec)?,
@@ -130,7 +133,8 @@ impl ReplayInput {
             pending_cancel,
             // A child sees its parent here, as on a drive (issue #2026).
             parent: store::parent_link(conn, exec)?.map(|(parent, _)| parent),
-            deadline: store::run_config(conn, exec)?.context_deadline(),
+            deadline: config.context_deadline(),
+            queue_name: config.queue().to_owned(),
             // The drive gives the stored headers to its context, so the
             // replay sees them too.
             context_headers: store::context_headers(conn, exec)?,
@@ -180,6 +184,12 @@ impl ReplayInput {
         self.context_headers.as_ref()
     }
 
+    /// The queue of the run, as the drive gives it to the workflow context.
+    #[must_use]
+    pub fn queue_name(&self) -> &str {
+        &self.queue_name
+    }
+
     /// The declared execution timeout and the deadline of the run.
     #[must_use]
     pub const fn deadline(&self) -> (Option<jiff::SignedDuration>, Option<jiff::Timestamp>) {
@@ -189,7 +199,7 @@ impl ReplayInput {
     /// A replay context and the run input.
     ///
     /// The drive builds its context with the same name, id, parent, history
-    /// policy, pending cancel, deadline and context headers. A handler that
+    /// policy, pending cancel, deadline, context headers and queue. A handler that
     /// reads them then replays the same path.
     #[must_use]
     pub fn into_context(
@@ -209,7 +219,8 @@ impl ReplayInput {
         .with_pending_cancellation(self.pending_cancel)
         .with_execution_timeout(self.deadline.0)
         .with_deadline(self.deadline.1)
-        .with_context_headers(self.context_headers.unwrap_or_default());
+        .with_context_headers(self.context_headers.unwrap_or_default())
+        .with_queue_name(self.queue_name);
         (ctx, self.input)
     }
 }

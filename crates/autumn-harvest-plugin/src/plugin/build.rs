@@ -35,16 +35,7 @@ impl HarvestPlugin {
         let mut checks = vec![
             // MCP, webhooks and connectors start runs through the SQLite
             // handle. This build refuses a field that SQLite cannot honor.
-            Check::new(
-                "#[webhook(queue = ..)]: one SQLite writer drains every queue",
-                2948,
-                self.webhook_sets_a_queue(),
-            ),
-            Check::new(
-                "SourceBinding::queue: one SQLite writer drains every queue",
-                2948,
-                self.connector_sets_a_queue(),
-            ),
+            // A webhook queue and a connector queue reach the run.
             Check::new(
                 "a Starts connector binding in BrokerCoordinates mode: SQLite has no start \
                  idempotency table. Use IdempotencyMode::WorkflowId",
@@ -54,28 +45,6 @@ impl HarvestPlugin {
         ];
         checks.extend(crate::sqlite::builder_checks(&self.builder));
         checks
-    }
-
-    #[cfg(all(feature = "sqlite", feature = "webhooks"))]
-    fn webhook_sets_a_queue(&self) -> bool {
-        self.webhook_triggers.iter().any(|t| t.queue.is_some())
-    }
-
-    #[cfg(all(feature = "sqlite", not(feature = "webhooks")))]
-    #[expect(clippy::unused_self, reason = "the twin with the feature reads self")]
-    const fn webhook_sets_a_queue(&self) -> bool {
-        false
-    }
-
-    #[cfg(all(feature = "sqlite", feature = "connectors"))]
-    fn connector_sets_a_queue(&self) -> bool {
-        self.connectors.iter().any(|c| c.binding.queue.is_some())
-    }
-
-    #[cfg(all(feature = "sqlite", not(feature = "connectors")))]
-    #[expect(clippy::unused_self, reason = "the twin with the feature reads self")]
-    const fn connector_sets_a_queue(&self) -> bool {
-        false
     }
 
     #[cfg(all(feature = "sqlite", feature = "connectors"))]

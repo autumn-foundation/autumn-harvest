@@ -129,8 +129,9 @@ pub async fn dispatch(
 
 /// Dispatch one message through the SQLite handle (issue #2471).
 ///
-/// The build refuses a `queue` and a `Starts` binding in `BrokerCoordinates`
-/// mode on SQLite, so neither reaches here. A `Starts` binding dedupes on
+/// The build refuses a `Starts` binding in `BrokerCoordinates` mode on
+/// SQLite, so it never reaches here. The queue of the binding reaches the
+/// run, as on Postgres. A `Starts` binding dedupes on
 /// the mapped `workflow_id`. A `SignalsWithStart` binding dedupes on the
 /// derived key. SQLite stores no start provenance, so the coordinates stay
 /// in the dead-letter record only.
@@ -143,8 +144,14 @@ async fn sqlite_dispatch(
     let workflow = request.target.workflow();
     match request.target {
         ConnectorTarget::Starts { .. } => {
-            crate::sqlite::triggers::start(files, workflow, Some(workflow_id), request.payload)
-                .await
+            crate::sqlite::triggers::start(
+                files,
+                workflow,
+                Some(workflow_id),
+                request.payload,
+                request.queue,
+            )
+            .await
         }
         ConnectorTarget::SignalsWithStart { signal_name, .. } => {
             crate::sqlite::triggers::signal_with_start(
@@ -154,6 +161,7 @@ async fn sqlite_dispatch(
                 signal_name.to_string(),
                 request.payload,
                 Some(request.idempotency_key.to_string()),
+                request.queue,
             )
             .await
         }

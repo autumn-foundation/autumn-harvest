@@ -128,6 +128,11 @@ pub struct ActivitySpec {
     /// [`dispatch`](crate::dispatch).
     #[allow(clippy::redundant_pub_crate)]
     pub(crate) dispatch: crate::dispatch::DispatchSpec,
+    /// The declared default queue (`ActivityInfo::default_queue`). A call
+    /// with an empty queue takes it, as the Postgres enqueue does. Only the
+    /// info-based registration sets it. `None` falls back to `default`.
+    #[allow(clippy::redundant_pub_crate)]
+    pub(crate) default_queue: Option<&'static str>,
 }
 
 impl ActivitySpec {
@@ -152,6 +157,7 @@ impl ActivitySpec {
             default_retry_policy: None,
             start_to_close: None,
             dispatch: crate::dispatch::DispatchSpec::default(),
+            default_queue: None,
         }
     }
 
@@ -432,6 +438,7 @@ pub fn fresh_run_config(
         tenant: None,
         chain_execution_timeout_ms: chain_ms,
         chain_deadline_at: chain_ms.and_then(|ms| chain_deadline_at(now, ms)),
+        queue_name: None,
     })
 }
 

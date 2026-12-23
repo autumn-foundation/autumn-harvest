@@ -6,8 +6,8 @@
 //! - A schedule is keyed by its workflow name. Its `{id}` is a UUID v5 of
 //!   that name, so a client can keep the id that a list gave it.
 //! - A read uses the read-only connection. A write runs on the driver task.
-//! - A `queue_name` other than `default` is a `400` that names it. This
-//!   backend has one queue.
+//! - A `queue_name` is stored, as on Postgres. Each run of the schedule
+//!   runs on it.
 //! - A `PATCH` of a code schedule sets an operator override (issue #2390).
 //!   A `PATCH` of an API schedule edits it in place, as on Postgres.
 //! - Each write adds one audit row, as on Postgres.
@@ -715,8 +715,6 @@ async fn create_inner(
 }
 
 /// The spec of a create body, validated in the Postgres order.
-///
-/// The engine refuses a `queue_name` other than `default` by name.
 fn create_spec(
     request: &crate::api::CreateWorkflowScheduleRequest,
 ) -> Result<WorkflowSchedule, AutumnError> {

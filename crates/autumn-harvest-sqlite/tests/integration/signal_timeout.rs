@@ -511,6 +511,7 @@ async fn a_signal_with_start_before_the_deadline_wins_under_a_runtime_clock() {
             signal_payload: json!("alice"),
             idempotency_key: None,
             tenant: None,
+            queue: None,
         })
         .unwrap();
     assert_eq!(

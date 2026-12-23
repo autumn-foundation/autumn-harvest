@@ -716,3 +716,13 @@ before. Tests: `a_missed_inbox_row_applies_once_its_run_exists`,
 `a_miss_inside_the_grace_window_reaches_a_late_run` and
 `a_miss_after_the_grace_window_is_final`. The relay and the inbox exist
 only in SQLite slot mode, so Postgres has no twin.
+
+**A SQLite run stores its queue.** A run on SQLite stores the queue of its
+start in a `queue_name` column, as on Postgres. The start route, the two
+with-start routes, a schedule, its override, a webhook and a connector
+binding set it. A successor, a retry, a child, a fork and a rerun keep it,
+and `ctx.queue_name()` reports it. An activity call with no queue takes
+the declared default queue of the activity. The build and the schedule
+store no longer refuse a queue. One driver still drains every queue. Tests:
+`queues`, `default_queue_is_honored` and
+`a_webhook_queue_and_a_connector_queue_reach_the_run`.

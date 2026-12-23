@@ -85,6 +85,7 @@ async fn signal(
             signal_name: ENTITY_OP_SIGNAL.to_owned(),
             signal_payload: payload,
             idempotency_key: idempotency_key.map(ToOwned::to_owned),
+            queue: None,
         })
         .await
 }

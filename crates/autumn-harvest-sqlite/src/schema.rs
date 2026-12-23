@@ -572,10 +572,13 @@ CREATE TABLE IF NOT EXISTS harvest_executions (
     nd_block_reason TEXT,                  -- the divergence error of that block.
     nd_block_count INTEGER NOT NULL DEFAULT 0, -- the blocks since the last clean
                                            -- cycle. It sets the backoff.
-    context_headers TEXT                   -- the ambient context headers as a JSON
+    context_headers TEXT,                  -- the ambient context headers as a JSON
                                            -- object of strings. NULL = no headers.
                                            -- A child and each successor copy it. An
                                            -- erasure clears it.
+    queue_name TEXT NOT NULL DEFAULT 'default' -- the task queue of the run, as on
+                                           -- Postgres. A successor, a retry and a
+                                           -- child copy it.
 );
 
 -- Non-unique lookup index for the (workflow_name, workflow_id) reuse-policy probe
@@ -1903,6 +1906,7 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
     add_completion_callbacks(conn)?;
     add_nd_block_columns(conn)?;
     add_context_headers(conn)?;
+    add_queue_name(conn)?;
     add_inbox_applied_target(conn)?;
     widen_ledger_model_check(conn)
 }
@@ -1955,6 +1959,18 @@ fn add_context_headers(conn: &Connection) -> SqliteResult<()> {
         "harvest_executions",
         "context_headers",
         "ALTER TABLE harvest_executions ADD COLUMN context_headers TEXT",
+    )?;
+    Ok(())
+}
+
+/// Add the task queue of a run to an older file. An old run reads
+/// `default`, the Postgres column default.
+fn add_queue_name(conn: &Connection) -> SqliteResult<()> {
+    add_column_if_absent(
+        conn,
+        "harvest_executions",
+        "queue_name",
+        "ALTER TABLE harvest_executions ADD COLUMN queue_name TEXT NOT NULL DEFAULT 'default'",
     )?;
     Ok(())
 }

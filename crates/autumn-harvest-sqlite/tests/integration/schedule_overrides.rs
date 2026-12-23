@@ -5,8 +5,7 @@
 //! upserts the code value, as an app does on every start. So a value that
 //! survives the step survives a restart.
 //!
-//! The other tests cover the one field that this backend cannot honor,
-//! `queue_name`. It is refused by name, and nothing is written.
+//! The other tests cover the override queue and an unknown schedule.
 
 // The `#[workflow]` macro reads the unused `_n` input through its expansion.
 #![allow(clippy::used_underscore_binding)]
@@ -136,38 +135,27 @@ fn an_override_records_its_actor_and_reason() {
     );
 }
 
-/// Issue #2390 AC3: each field that this backend cannot honor is refused by
-/// name, and the refusal writes nothing. Only `queue_name` is left.
+/// The override queue is stored and read back, as on Postgres. The
+/// effective schedule takes it.
 #[test]
-fn an_unsupported_override_field_is_refused_by_name() {
+fn an_override_queue_is_stored() {
     let mut rt = SqliteRuntime::open_in_memory().expect("open");
     rt.register_workflow(&override_parity_flow_info());
     rt.upsert_schedule(&code(3600, 1)).expect("upsert");
 
-    let refused = [(
-        "queue_name",
-        WorkflowSchedulePatch {
-            queue_name: Some("other".to_string()),
-            ..WorkflowSchedulePatch::default()
-        },
-    )];
-    for (field, patch) in refused {
-        let error = rt
-            .set_schedule_override(SCHEDULED_WORKFLOW, &patch, "ops", None)
-            .expect_err(field);
-        let SqliteError::Unsupported(message) = &error else {
-            panic!("{field}: expected Unsupported, got {error:?}");
-        };
-        assert!(
-            message.starts_with(&format!("WorkflowSchedulePatch.{field} ")),
-            "{field}: {message}"
-        );
-        assert!(
-            rt.schedule_override(SCHEDULED_WORKFLOW)
-                .expect("read")
-                .is_none()
-        );
-    }
+    let patch = WorkflowSchedulePatch {
+        queue_name: Some("other".to_string()),
+        ..WorkflowSchedulePatch::default()
+    };
+    let effective = rt
+        .set_schedule_override(SCHEDULED_WORKFLOW, &patch, "ops", None)
+        .expect("Postgres honors the override queue");
+    assert_eq!(effective.queue_name, "other");
+    let stored = rt
+        .schedule_override(SCHEDULED_WORKFLOW)
+        .expect("read")
+        .expect("the override is stored");
+    assert_eq!(stored.fields.queue_name.as_deref(), Some("other"));
 }
 
 #[test]

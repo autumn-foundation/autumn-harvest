@@ -98,6 +98,7 @@ impl Launcher<'_> {
                 retry: due.cfg.retry_policy.as_ref(),
                 origin: schedule::ORIGIN_SCHEDULED,
                 scheduled_for: Some(slot.saturating_mul(1000)),
+                queue: Some(&due.cfg.queue_name),
             },
             self.now,
         )?;
@@ -281,9 +282,11 @@ impl SqliteRuntime {
     }
 
     /// The start options of a run of the schedule `due`. The retry policy
-    /// of the schedule wins over the type policy, as on Postgres.
+    /// of the schedule wins over the type policy, and the run takes the
+    /// queue of the schedule, as on Postgres.
     fn slot_config(&self, due: &Due, now: i64) -> SqliteResult<store::RunConfig> {
         let mut config = self.start_config(&due.workflow_name, now)?;
+        config.queue_name = Some(due.cfg.queue_name.clone());
         if let Some(retry) = &due.cfg.retry_policy {
             config.retry_policy_json = Some(stored_retry_json(
                 retry,
