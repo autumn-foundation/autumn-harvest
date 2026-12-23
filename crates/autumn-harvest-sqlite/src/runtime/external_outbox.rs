@@ -17,8 +17,10 @@ use serde_json::Value;
 
 use super::{Fire, SqliteRuntime};
 use crate::composition;
-use crate::error::SqliteResult;
-use crate::outbox::{self, AwaitAnswer, CancelAnswer, ExternalRequest, SignalAnswer};
+use crate::error::{SqliteError, SqliteResult};
+use crate::outbox::{
+    self, AwaitAnswer, CancelAnswer, ExternalRequest, InboxOp, InboxOutcome, SignalAnswer,
+};
 use crate::store;
 
 impl SqliteRuntime {
@@ -187,5 +189,54 @@ impl SqliteRuntime {
         key: &str,
     ) -> SqliteResult<Option<ExecutionId>> {
         store::find_signal_key_in_chain(&self.conn, workflow_name, workflow_id, key)
+    }
+    /// The ownership epoch of the open of this file, or `None` with no
+    /// ownership.
+    #[must_use]
+    pub const fn open_epoch(&self) -> Option<u64> {
+        match &self.fence {
+            Some(fence) => fence.epoch(),
+            None => None,
+        }
+    }
+
+    /// Run `op` in one transaction of this file, with no record.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error if the transaction fails.
+    pub fn run_inbox_op(&mut self, _op: &InboxOp) -> SqliteResult<InboxOutcome> {
+        Err(SqliteError::corrupt("the inbox is not built"))
+    }
+
+    /// Apply the inbox row `id` once.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error if the transaction fails.
+    pub fn apply_inbox(&mut self, _id: &str, _op: &InboxOp) -> SqliteResult<InboxOutcome> {
+        Err(SqliteError::corrupt("the inbox is not built"))
+    }
+
+    /// The epoch of a re-apply that this open owes, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error if the read fails.
+    pub fn inbox_reapply_epoch(&self) -> SqliteResult<Option<u64>> {
+        Err(SqliteError::corrupt("the inbox is not built"))
+    }
+
+    /// Re-apply each row of `rows` that the applied set lacks.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error if a transaction fails.
+    pub fn reapply_inbox(
+        &mut self,
+        _epoch: u64,
+        _rows: &[(String, InboxOp)],
+    ) -> SqliteResult<usize> {
+        Err(SqliteError::corrupt("the inbox is not built"))
     }
 }

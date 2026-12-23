@@ -55,6 +55,7 @@ mod fork_rerun;
 mod gates;
 mod handle;
 mod handlers;
+mod inbox;
 mod layout;
 mod ledger;
 #[cfg(feature = "mcp")]
