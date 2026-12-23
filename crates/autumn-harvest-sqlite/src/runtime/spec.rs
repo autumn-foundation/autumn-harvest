@@ -439,6 +439,7 @@ pub fn fresh_run_config(
         chain_execution_timeout_ms: chain_ms,
         chain_deadline_at: chain_ms.and_then(|ms| chain_deadline_at(now, ms)),
         queue_name: None,
+        build: store::RunBuild::Policy,
     })
 }
 

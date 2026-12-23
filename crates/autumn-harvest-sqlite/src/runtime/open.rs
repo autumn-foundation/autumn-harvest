@@ -425,6 +425,7 @@ impl SqliteRuntime {
             change_notes: crate::change_notes::Recording::Off,
             callback_config: None,
             served_queues: None,
+            worker_build: String::new(),
             remote_decisions: super::remote_decisions::Decisions::default(),
         })
     }

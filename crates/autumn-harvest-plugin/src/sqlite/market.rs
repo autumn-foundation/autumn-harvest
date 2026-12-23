@@ -75,7 +75,9 @@ use super::workers::{Sighting, Workers};
 /// Times are epoch milliseconds. `target_key` names the file of the task,
 /// as an inbox row does. `task` holds the published task as JSON, and
 /// `result` the posted result. `claimed_at` is the time of the claim, so
-/// each claim of one task has its own witness key.
+/// each claim of one task has its own witness key. `builds` holds the
+/// worker builds that may claim the row as a JSON array. `NULL` lets each
+/// build claim it.
 pub const SCHEMA_SQL: &str = "\
 CREATE TABLE IF NOT EXISTS harvest_fleet_tasks (
     target_key    TEXT    NOT NULL,
@@ -97,23 +99,32 @@ CREATE TABLE IF NOT EXISTS harvest_fleet_tasks (
     error         TEXT,
     posted_at     BIGINT  NOT NULL,
     updated_at    BIGINT  NOT NULL,
+    builds        TEXT,
     PRIMARY KEY (target_key, task_id)
 );
 CREATE INDEX IF NOT EXISTS idx_harvest_fleet_tasks_state
     ON harvest_fleet_tasks (state, kind, queue, posted_at);";
 
+/// Whether the market table has the `builds` column. A table of an older
+/// build lacks it.
+const HAS_BUILDS_SQL: &str = "SELECT COUNT(*) AS n FROM pragma_table_info('harvest_fleet_tasks') \
+     WHERE name = 'builds'";
+
+/// Add the `builds` column to a table of an older build.
+const ADD_BUILDS_SQL: &str = "ALTER TABLE harvest_fleet_tasks ADD COLUMN builds TEXT";
+
 /// Upsert a published task as `PENDING`. A row of the same attempt keeps
 /// its crash strikes. A new attempt starts at none.
 const PUBLISH_SQL: &str = "INSERT INTO harvest_fleet_tasks \
-     (target_key, task_id, attempt, reclaims, name, queue, kind, task, state, posted_at, \
-      updated_at) \
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?) \
+     (target_key, task_id, attempt, reclaims, name, queue, kind, task, builds, state, \
+      posted_at, updated_at) \
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?) \
      ON CONFLICT (target_key, task_id) DO UPDATE SET \
       crash_strikes = CASE WHEN harvest_fleet_tasks.attempt = excluded.attempt \
                       THEN harvest_fleet_tasks.crash_strikes ELSE 0 END, \
       attempt = excluded.attempt, reclaims = excluded.reclaims, name = excluded.name, \
       queue = excluded.queue, kind = excluded.kind, task = excluded.task, state = 'PENDING', \
-      claimant = NULL, \
+      builds = excluded.builds, claimant = NULL, \
       claimed_at = NULL, heartbeat = NULL, result = NULL, error = NULL, \
       posted_at = excluded.posted_at, updated_at = excluded.updated_at";
 
@@ -272,6 +283,50 @@ struct Published<'a> {
     kind: &'static str,
     /// The published work as JSON.
     text: String,
+    /// The worker builds that may claim the row, as a JSON array. `None`
+    /// lets each build claim it.
+    builds: Option<String>,
+}
+
+/// The builds of a published row as a JSON array. `None` lets each build
+/// claim it.
+fn builds_json(builds: Option<&[String]>) -> Result<Option<String>, String> {
+    builds
+        .map(|builds| serde_json::to_string(builds).map_err(|error| error.to_string()))
+        .transpose()
+}
+
+/// Add the `builds` column that a table of an older build lacks.
+///
+/// Each process of a fleet opens the shared control database. Another
+/// process can add the column between the check and the add. So a failed
+/// add is a success when the column is then in place.
+async fn add_builds(conn: &mut RuntimeConnection) -> Result<(), String> {
+    if has_builds(conn).await? {
+        return Ok(());
+    }
+    let Err(error) = conn.batch_execute(ADD_BUILDS_SQL).await else {
+        return Ok(());
+    };
+    if has_builds(conn).await? {
+        Ok(())
+    } else {
+        Err(format!("task market table: {error}"))
+    }
+}
+
+/// Whether the market table has the `builds` column.
+async fn has_builds(conn: &mut RuntimeConnection) -> Result<bool, String> {
+    #[derive(diesel::QueryableByName)]
+    struct Count {
+        #[diesel(sql_type = BigInt)]
+        n: i64,
+    }
+    let found: Vec<Count> = diesel::sql_query(HAS_BUILDS_SQL)
+        .load(conn)
+        .await
+        .map_err(|error| format!("task market table: {error}"))?;
+    Ok(found.first().is_some_and(|count| count.n > 0))
 }
 
 /// The kind of a row of an activity task.
@@ -287,6 +342,9 @@ pub struct Market {
     ready: tokio::sync::OnceCell<()>,
     /// `WorkerConfig::queues`: the queues that this process serves.
     served: Vec<String>,
+    /// `WorkerConfig::build_id`. A claim takes only a row that this build
+    /// may run.
+    build: String,
     /// `WorkerConfig::poison_pill_threshold`.
     poison_threshold: i32,
     /// The stale window of a worker: twice the heartbeat interval.
@@ -331,6 +389,7 @@ impl Market {
             pool,
             ready: tokio::sync::OnceCell::new(),
             served,
+            build: config.build_id.clone(),
             poison_threshold: config.poison_pill_threshold,
             stale,
             grace: stale.saturating_mul(2).max(MIN_GRACE),
@@ -383,7 +442,8 @@ impl Market {
                 let mut conn = self.conn().await?;
                 conn.batch_execute(SCHEMA_SQL)
                     .await
-                    .map_err(|error| format!("task market table: {error}"))
+                    .map_err(|error| format!("task market table: {error}"))?;
+                add_builds(&mut conn).await
             })
             .await?;
         Ok(())
@@ -642,6 +702,7 @@ impl Market {
             queue: &task.queue,
             kind: ACTIVITY,
             text,
+            builds: builds_json(task.builds.as_deref())?,
         };
         self.publish_row(row).await
     }
@@ -657,6 +718,7 @@ impl Market {
             queue: &decision.queue,
             kind: DECISION,
             text,
+            builds: builds_json(decision.builds.as_deref())?,
         };
         self.publish_row(row).await
     }
@@ -675,6 +737,7 @@ impl Market {
             .bind::<Text, _>(row.queue.to_owned())
             .bind::<Text, _>(row.kind.to_owned())
             .bind::<Text, _>(row.text)
+            .bind::<Nullable<Text>, _>(row.builds)
             .bind::<BigInt, _>(now)
             .bind::<BigInt, _>(now)
             .execute(&mut conn)
@@ -748,7 +811,8 @@ impl Market {
     }
 
     /// Claim the oldest `PENDING` row of `kind` of a served queue whose name
-    /// is in `names`, for `claimant`.
+    /// is in `names`, for `claimant`. A row with builds needs the build of
+    /// this process among them, as a Postgres claim needs an eligible build.
     async fn claim_row(
         &self,
         kind: &str,
@@ -764,6 +828,7 @@ impl Market {
              heartbeat = NULL, updated_at = ? \
              WHERE (target_key, task_id) = (SELECT target_key, task_id FROM harvest_fleet_tasks \
                WHERE state = 'PENDING' AND kind = ? AND queue IN ({}) AND name IN ({}) \
+               AND (builds IS NULL OR EXISTS (SELECT 1 FROM json_each(builds) WHERE value = ?)) \
                ORDER BY posted_at LIMIT 1) \
              AND state = 'PENDING' RETURNING target_key, task",
             placeholders(self.served.len()),
@@ -782,6 +847,7 @@ impl Market {
         for name in names {
             query = query.bind::<Text, _>(name.clone());
         }
+        query = query.bind::<Text, _>(self.build.clone());
         let mut conn = self.conn().await?;
         let rows: Vec<ClaimedRow> = query
             .load(&mut conn)
@@ -1343,6 +1409,7 @@ mod tests {
             tenant: None,
             context_headers: HashMap::new(),
             published_at: 0,
+            builds: None,
         }
     }
 
@@ -1526,5 +1593,58 @@ mod tests {
                 .is_none()
         );
         assert!(market.claim(&names(), "a").await.unwrap().is_some());
+    }
+
+    /// A row with builds needs the build of the claimant among them. A
+    /// worker with no build claims no such row, as on Postgres.
+    #[tokio::test]
+    async fn a_claim_takes_only_a_row_of_its_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = autumn_web::db::create_pool(&autumn_web::config::DatabaseConfig {
+            url: Some(format!(
+                "sqlite://{}",
+                dir.path().join("control.db").display()
+            )),
+            ..autumn_web::config::DatabaseConfig::default()
+        })
+        .unwrap()
+        .unwrap();
+        let of_build = |build: &str| {
+            let config = autumn_harvest::builder::WorkerConfig {
+                queues: vec!["remote".to_owned()],
+                build_id: build.to_owned(),
+                ..autumn_harvest::builder::WorkerConfig::default()
+            };
+            Market::new(pool.clone(), &config)
+        };
+        let (none, old, new) = (of_build(""), of_build("old"), of_build("new"));
+        new.ready().await.unwrap();
+        let pinned = RemoteTask {
+            builds: Some(vec!["new".to_owned(), "newer".to_owned()]),
+            ..task()
+        };
+        new.publish("slot-0", &pinned).await.unwrap();
+        assert!(none.claim(&names(), "a").await.unwrap().is_none());
+        assert!(old.claim(&names(), "a").await.unwrap().is_none());
+        assert!(new.claim(&names(), "a").await.unwrap().is_some());
+        new.publish("slot-1", &task()).await.unwrap();
+        assert!(none.claim(&names(), "b").await.unwrap().is_some());
+    }
+
+    /// The open adds the `builds` column to a table of an older build.
+    #[tokio::test]
+    async fn the_open_adds_the_builds_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let market = market(dir.path(), 3);
+        let old_schema = SCHEMA_SQL.replace("    builds        TEXT,\n", "");
+        assert_ne!(old_schema, SCHEMA_SQL);
+        let mut conn = market.conn().await.unwrap();
+        conn.batch_execute(&old_schema).await.unwrap();
+        assert!(!has_builds(&mut conn).await.unwrap());
+        drop(conn);
+        market.ready().await.unwrap();
+        let mut conn = market.conn().await.unwrap();
+        assert!(has_builds(&mut conn).await.unwrap());
+        market.publish("slot-0", &task()).await.unwrap();
     }
 }

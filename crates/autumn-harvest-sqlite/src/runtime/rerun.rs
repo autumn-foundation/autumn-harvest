@@ -91,8 +91,11 @@ fn rerun_config(
     let config = store::run_config(conn, exec)?;
     let retry_policy_json = rerun_retry_json(&config, exec, ceilings)?;
     let rerun = ChainMode::Rerun(ceilings);
+    // A Postgres rerun is a fresh start, so the build policy of its queue
+    // picks its build.
     Ok(store::RunConfig {
         retry_policy_json,
+        build: store::RunBuild::Policy,
         ..successor_config(config, now, None, 1, None, rerun)
     })
 }

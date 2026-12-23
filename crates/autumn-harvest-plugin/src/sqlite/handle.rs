@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use autumn_harvest::activity_pause::{ActivityPauseOutcome, ActivityResumeOutcome};
+use autumn_harvest::build_routing::{BuildCompatEntry, BuildPolicy, BuildReachability};
 use autumn_harvest::info::{SchemaViolation, WorkflowInfo};
 use autumn_harvest::queue_fairness::FairnessWeight;
 use autumn_harvest::queue_pause::{PauseOutcome, PausedQueue, ResumeOutcome};
@@ -1093,6 +1094,142 @@ impl HarvestSqlite {
         let queue = queue_name.to_owned();
         self.read(move |reader| reader.list_fairness_weights(&queue))
             .await
+    }
+
+    /// The build policy of each queue of this file. The reader serves it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub async fn list_build_policies(&self) -> Result<Vec<BuildPolicy>, HarvestSqliteError> {
+        self.read(SqliteReader::list_build_policies).await
+    }
+
+    /// The compat pairs of this file. The reader serves it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub async fn list_build_compat(&self) -> Result<Vec<BuildCompatEntry>, HarvestSqliteError> {
+        self.read(SqliteReader::list_build_compat).await
+    }
+
+    /// The open runs and the pending tasks of each build of this file. The
+    /// worker counts are zero. The caller reads them from the registry.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub async fn build_reachability(&self) -> Result<Vec<BuildReachability>, HarvestSqliteError> {
+        self.read(SqliteReader::build_reachability).await
+    }
+
+    /// Whether a write on this file retired the keyed ramp of `queue_name`
+    /// to `target_build_id` with the request id `ramp_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub async fn ramp_retired(
+        &self,
+        queue_name: &str,
+        target_build_id: &str,
+        ramp_id: uuid::Uuid,
+    ) -> Result<bool, HarvestSqliteError> {
+        let (queue, target) = (queue_name.to_owned(), target_build_id.to_owned());
+        self.read(move |reader| reader.build_ramp_retired(&queue, &target, ramp_id))
+            .await
+    }
+
+    /// Set the base build of `queue_name`, as
+    /// `SqliteRuntime::set_build_policy` does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal or [`HarvestSqliteError::Stopped`].
+    pub async fn set_build_policy(
+        &self,
+        queue_name: &str,
+        build_id: &str,
+        deployment_name: Option<&str>,
+        ramp_id: uuid::Uuid,
+    ) -> Result<BuildPolicy, HarvestSqliteError> {
+        let (queue, build) = (queue_name.to_owned(), build_id.to_owned());
+        let deployment = deployment_name.map(str::to_owned);
+        Ok(self
+            .run(move |runtime| {
+                runtime.set_build_policy(&queue, &build, deployment.as_deref(), ramp_id)
+            })
+            .await??)
+    }
+
+    /// Ramp the new starts of `queue_name`, as
+    /// `SqliteRuntime::set_build_ramp` does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal or [`HarvestSqliteError::Stopped`].
+    pub async fn set_build_ramp(
+        &self,
+        queue_name: &str,
+        target_build_id: &str,
+        percent: i32,
+        ramp_id: uuid::Uuid,
+    ) -> Result<BuildPolicy, HarvestSqliteError> {
+        let (queue, target) = (queue_name.to_owned(), target_build_id.to_owned());
+        Ok(self
+            .run(move |runtime| runtime.set_build_ramp(&queue, &target, percent, ramp_id))
+            .await??)
+    }
+
+    /// End the ramp of `queue_name`, as `SqliteRuntime::clear_build_ramp`
+    /// does. `None` when the queue has no policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal or [`HarvestSqliteError::Stopped`].
+    pub async fn clear_build_ramp(
+        &self,
+        queue_name: &str,
+    ) -> Result<Option<BuildPolicy>, HarvestSqliteError> {
+        let queue = queue_name.to_owned();
+        Ok(self
+            .run(move |runtime| runtime.clear_build_ramp(&queue))
+            .await??)
+    }
+
+    /// Declare a compat pair, as `SqliteRuntime::declare_build_compat`
+    /// does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal or [`HarvestSqliteError::Stopped`].
+    pub async fn declare_build_compat(
+        &self,
+        build_id: &str,
+        compatible_with: &str,
+    ) -> Result<BuildCompatEntry, HarvestSqliteError> {
+        let (build, with) = (build_id.to_owned(), compatible_with.to_owned());
+        Ok(self
+            .run(move |runtime| runtime.declare_build_compat(&build, &with))
+            .await??)
+    }
+
+    /// Revoke a compat pair, as `SqliteRuntime::revoke_build_compat` does.
+    /// Returns `true` when a pair went.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal or [`HarvestSqliteError::Stopped`].
+    pub async fn revoke_build_compat(
+        &self,
+        build_id: &str,
+        compatible_with: &str,
+    ) -> Result<bool, HarvestSqliteError> {
+        let (build, with) = (build_id.to_owned(), compatible_with.to_owned());
+        Ok(self
+            .run(move |runtime| runtime.revoke_build_compat(&build, &with))
+            .await??)
     }
 
     /// Every held queue with its held backlog, oldest hold first.

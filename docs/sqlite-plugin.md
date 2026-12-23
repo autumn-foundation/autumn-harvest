@@ -1359,8 +1359,7 @@ schedules and calendars, erasure, the codec rotation, the metrics and the
 agent routes. A route that the plugin does not serve yet answers `501` and
 links the epic. These are the routes of these groups:
 
-- the build routing and task eligibility routes, and `PATCH /tasks/{id}`
-  (#2948).
+- the task eligibility routes and `PATCH /tasks/{id}` (#2948).
 
 The test `route_parity` in the SQLite plugin suite holds this list. It fails
 when a listed route is served, or when a route answers `501` and is not
@@ -1701,6 +1700,31 @@ cannot drift on a field.
 - A run on SQLite takes no fairness key, so the claim reads no weight.
   `state` in the answer of `GET /admin/queues/{queue_name}/fairness` is
   always empty. The fair claim of a key is a gap (#2948).
+
+The plugin serves the eight `/admin/build-routing` routes with the Postgres
+bodies, status codes and audit rows. Each write needs an admin, as on
+Postgres. A policy, a ramp, a compat pair and a retired ramp id live in each
+Harvest file, as each Postgres shard keeps them. A write reaches each file
+and creates a missing slot file. A write that misses a file is a `207`. The
+reads merge the files and name the diverged queues and pairs.
+
+- A fresh start, a retry, a re-run and a fork at event 0 take the build of
+  the queue policy. A child, a continue-as-new, a reset and a later fork
+  keep the build of their source. Describe returns `assigned_build_id`.
+- `[harvest.worker] build_id` is the build of the process. A driver decides
+  and claims only a run that its build may run: a run with no build, a run
+  of its build, or a run of a build that a compat pair names for it. A
+  driver with no build runs no pinned run, as on Postgres.
+- With a task market, a driver publishes each other decision and task with
+  the builds that may take it. Only a process of such a build claims it.
+  With no market, the run waits until a compat pair or a policy change lets
+  the driver take it.
+- `POST /admin/build-routing/retire` counts the open runs and the pending
+  activity tasks of the build in each file. The worker counts come from the
+  registry. SQLite has no decision task rows, so a pending decision is not
+  counted.
+- A failed audit write logs a warning, as each SQLite audit row does. On
+  Postgres it is a `503`.
 
 Describe returns the SLA fields of the Postgres row: `sla` as
 `[seconds, nanoseconds]`, `sla_deadline_at`, `sla_breached` and
@@ -2585,7 +2609,7 @@ that adds one. See
 
 These options do nothing on SQLite, because they tune Postgres machinery that
 this backend does not have: `worker(..)` other than
-`max_concurrent_sessions`, `labels`, `cost_hold` and
+`max_concurrent_sessions`, `labels`, `cost_hold`, `build_id` and
 `max_workflow_pause_duration`,
 `load_shed`, `ramp_guard`,
 `start_idempotency_window`, the durable-route limits, the status

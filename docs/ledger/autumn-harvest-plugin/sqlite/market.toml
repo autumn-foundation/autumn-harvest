@@ -71,3 +71,17 @@ backend = ["postgres", "sqlite"]
 kind = ["write"]
 tables = ["harvest_fleet_tasks"]
 measured = "unmeasured"
+
+["add_builds"]
+driver = "setup"
+backend = ["postgres", "sqlite"]
+kind = ["ddl"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["has_builds"]
+driver = "setup"
+backend = ["postgres", "sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"

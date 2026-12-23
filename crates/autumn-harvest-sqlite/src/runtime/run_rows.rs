@@ -206,6 +206,7 @@ pub(super) fn successor_config(
         chain_execution_timeout_ms: chain_ms,
         chain_deadline_at,
         queue_name: config.queue_name,
+        build: config.build,
     }
 }
 
@@ -335,14 +336,19 @@ pub(super) fn start_retry(
 ) -> SqliteResult<()> {
     let successor = mint.exec_id();
     let input = store::execution_input(conn, exec)?;
-    let config = successor_config(
-        config,
-        plan.start_at,
-        Some(plan.start_at),
-        plan.attempt,
-        Some(exec),
-        ChainMode::Continue,
-    );
+    // A Postgres retry is a fresh start, so the build policy of its queue
+    // picks its build by the new execution id.
+    let config = store::RunConfig {
+        build: store::RunBuild::Policy,
+        ..successor_config(
+            config,
+            plan.start_at,
+            Some(plan.start_at),
+            plan.attempt,
+            Some(exec),
+            ChainMode::Continue,
+        )
+    };
     insert_run(
         conn,
         successor,

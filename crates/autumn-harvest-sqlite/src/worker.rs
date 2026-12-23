@@ -355,6 +355,7 @@ pub async fn run_remote_task(
         metrics: &metrics,
         activity_defaults: &defaults,
         served_queues: None,
+        worker_build: "",
         shard_label: 0,
         progress: None,
     };
@@ -616,6 +617,7 @@ fn claim_ready<'a>(
         held: owner.cost_hold.filter(|hold| hold.holds()),
         overrides: owner.activity_defaults,
         served: owner.served_queues,
+        build: owner.worker_build,
     };
     if claim_sync == ClaimSync::Deferred {
         let mut relaxed = RelaxedSync::begin(conn)?;
@@ -652,6 +654,8 @@ struct ClaimScan<'a, 'b> {
     overrides: &'b autumn_harvest::run_defaults::RunDefaultsCache,
     /// The served queue list as a JSON array. `None` serves each queue.
     served: Option<&'b str>,
+    /// The build id of the worker.
+    build: &'b str,
 }
 
 /// One claim transaction: the `RUNNING` flip and the freeze commit together.
@@ -673,8 +677,14 @@ fn claim_in_tx<'a>(
     let tx = queue::begin_claim(conn)?;
     let mut after_seq = -1;
     loop {
-        let Some((seq, mut task)) =
-            queue::next_ready_task(&tx, scan.exec_id, scan.now, after_seq, scan.served)?
+        let Some((seq, mut task)) = queue::next_ready_task(
+            &tx,
+            scan.exec_id,
+            scan.now,
+            after_seq,
+            scan.served,
+            scan.build,
+        )?
         else {
             tx.commit()?;
             return Ok(Claimed::Idle);
@@ -814,6 +824,9 @@ pub struct RunOwner<'a> {
     /// The served queue list as a JSON array. A claim takes only the tasks
     /// of these queues and the session tasks. `None` serves each queue.
     pub served_queues: Option<&'a str>,
+    /// The build id of the worker. A claim takes only the tasks of a run
+    /// that this build may run. See [`build_routing`](crate::build_routing).
+    pub worker_build: &'a str,
     /// The label of the slot of the file on the dispatch metric. Each claim
     /// counts once on it, as each Postgres dispatch counts on its shard. An
     /// unclaimed file counts on 0, the label of the Postgres default shard.
@@ -3187,6 +3200,7 @@ mod tests {
             metrics: &TEST_METRICS,
             activity_defaults: &TEST_RUN_DEFAULTS,
             served_queues: None,
+            worker_build: "",
             shard_label: 0,
             write_ledger: None,
             progress: None,
@@ -5050,6 +5064,7 @@ mod tests {
             held: None,
             overrides: &TEST_RUN_DEFAULTS,
             served: None,
+            build: "",
         };
         let relaxed = super::claim_in_tx(&mut conn, &scan, true).unwrap();
         assert!(matches!(relaxed, super::Claimed::NeedsSync));

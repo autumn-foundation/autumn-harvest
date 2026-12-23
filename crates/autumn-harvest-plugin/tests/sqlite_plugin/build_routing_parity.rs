@@ -4,8 +4,8 @@
 //! compat and retire rules of `api/build_routing.rs`. Each Harvest file
 //! keeps its own policies and compat pairs, as each Postgres shard does.
 //!
-//! The claim cases follow the Postgres claim rule: a run pinned to a build
-//! runs only on a worker of that build or of a build that an operator
+//! The claim cases follow the Postgres claim rule. A run pinned to a build
+//! runs only on a worker of that build, or of a build that an operator
 //! declared compatible. A worker with no build id runs no pinned run.
 
 use std::path::Path;
@@ -363,12 +363,12 @@ async fn a_compat_pair_declares_lists_and_revokes() {
     let declares = audit_rows(&client, "build_routing.compat.declare").await;
     assert_eq!(declares.len(), 2, "{declares:?}");
     assert_eq!(declares[0]["target_id"], "v2→v1", "{declares:?}");
-    let revokes = audit_rows(&client, "build_routing.compat.revoke").await;
-    assert_eq!(revokes.len(), 2, "{revokes:?}");
+    let revoke_rows = audit_rows(&client, "build_routing.compat.revoke").await;
+    assert_eq!(revoke_rows.len(), 2, "{revoke_rows:?}");
     assert_eq!(
-        revokes[0]["route_or_command"],
+        revoke_rows[0]["route_or_command"],
         "DELETE /admin/build-routing/compat/{build_id}/{compat_with}",
-        "{revokes:?}"
+        "{revoke_rows:?}"
     );
 }
 

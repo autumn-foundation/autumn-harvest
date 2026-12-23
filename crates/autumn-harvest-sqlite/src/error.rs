@@ -314,6 +314,15 @@ pub enum SqliteError {
     #[error("invalid configuration: {0}")]
     FairnessCapReached(String),
 
+    /// A build routing write conflicts with the stored state. Examples are
+    /// a ramp on a queue with no base policy, and a keyed retry that a later
+    /// write superseded.
+    ///
+    /// The text is the Postgres refusal, and the management API answers
+    /// `409`. The call stores nothing.
+    #[error("invalid configuration: {0}")]
+    BuildRoutingConflict(String),
+
     /// The workflow has no update handler with this name (issue #2025).
     ///
     /// The call writes no event.

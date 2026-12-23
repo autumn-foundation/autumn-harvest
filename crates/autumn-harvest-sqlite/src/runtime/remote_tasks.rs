@@ -54,13 +54,14 @@ impl SqliteRuntime {
         };
         let now = (self.now_fn)().as_millisecond();
         // A read with no write lock first. Most passes publish nothing.
-        if remote_task::candidates(&self.conn, &served, now, 1)?.is_empty() {
+        if remote_task::candidates(&self.conn, &served, &self.worker_build, now, 1)?.is_empty() {
             return Ok(Vec::new());
         }
         let defaults = Arc::clone(self.run_defaults());
         let tx = queue::begin_claim(&mut self.conn)?;
         let mut published = Vec::new();
-        for (exec, mut task) in remote_task::candidates(&tx, &served, now, limit)? {
+        let build = self.worker_build.clone();
+        for (exec, mut task) in remote_task::candidates(&tx, &served, &build, now, limit)? {
             let spec = self.activities.get(&task.name);
             match spec {
                 Some(spec) => worker::freeze_defaults_at_claim(
@@ -125,6 +126,7 @@ impl SqliteRuntime {
                 tenant,
                 context_headers,
                 published_at: now,
+                builds: crate::build_routing::allowed_builds_of_run(&tx, exec)?,
             });
         }
         tx.commit()?;

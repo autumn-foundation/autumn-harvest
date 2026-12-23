@@ -97,13 +97,20 @@ impl SqliteRuntime {
         self.remote_decisions.market = on;
     }
 
-    /// Whether a run of `queue` is decided by another process: this runtime
-    /// has a served queue list, and the list does not hold `queue`.
-    pub(super) fn decides_elsewhere(&self, queue: &str) -> bool {
-        self.served_queues.as_deref().is_some_and(|served| {
+    /// Whether a run with `config` is decided by another process.
+    ///
+    /// - This runtime has a served queue list, and the list does not hold
+    ///   the queue of the run.
+    /// - Or the worker build of this runtime may not run the build of the
+    ///   run. A Postgres worker also leaves such a workflow task to a
+    ///   worker of a compatible build.
+    pub(super) fn decides_elsewhere(&self, config: &store::RunConfig) -> SqliteResult<bool> {
+        let queue = config.queue();
+        let unserved = self.served_queues.as_deref().is_some_and(|served| {
             serde_json::from_str::<Vec<String>>(served)
                 .is_ok_and(|served| !served.iter().any(|name| name == queue))
-        })
+        });
+        Ok(unserved || !self.runs_build_of(config)?)
     }
 
     /// Take the decisions that wait for their publish.
@@ -176,6 +183,11 @@ impl SqliteRuntime {
             return Ok(RunState::WaitingDelivery);
         }
         let (execution_timeout, deadline_at) = row.config.context_deadline();
+        let builds = row
+            .config
+            .assigned_build()
+            .map(|build| crate::build_routing::allowed_builds(&self.conn, build))
+            .transpose()?;
         let published_at = (self.now_fn)().as_millisecond();
         let decision = RemoteDecision {
             decision_id: RemoteDecision::id_of(exec, key.tail_seq),
@@ -196,6 +208,7 @@ impl SqliteRuntime {
             context_headers: row.context_headers.unwrap_or_default(),
             context_shard: self.id_mint().context_shard(),
             published_at,
+            builds,
         };
         self.remote_decisions.outbox.push(decision.clone());
         self.remote_decisions
@@ -298,7 +311,7 @@ impl SqliteRuntime {
         let Outstanding { decision, key } = outstanding;
         let exec = decision.exec_id;
         let row = store::cycle_row(&self.conn, exec)?;
-        if row.state != "RUNNING" || !self.decides_elsewhere(row.config.queue()) {
+        if row.state != "RUNNING" || !self.decides_elsewhere(&row.config)? {
             return Ok(None);
         }
         if self.open_cycle_gate(exec, failure_now(), &row)?.is_some() {

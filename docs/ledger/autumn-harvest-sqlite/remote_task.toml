@@ -4,7 +4,7 @@
 driver = "per_tick"
 backend = ["sqlite"]
 kind = ["read"]
-tables = ["harvest_activity_pauses", "harvest_executions", "harvest_queue_pauses", "harvest_tasks"]
+tables = ["harvest_activity_pauses", "harvest_build_compat", "harvest_executions", "harvest_queue_pauses", "harvest_tasks"]
 measured = "unmeasured"
 
 ["dead_letter"]
