@@ -10,7 +10,7 @@
 #![allow(clippy::unused_async)]
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use autumn_harvest::codec_key_state::WorkerCapability;
@@ -668,6 +668,165 @@ async fn retirement_is_refused_while_a_codec_column_holds_the_key() {
     assert!(codecs.codec_for_key("k1").is_some());
 }
 
+// ── a sweep batch pins its target key ────────────────────────────────────────
+
+/// Mirrors `a_batch_pinned_to_a_key_blocks_its_retirement_through_a_double_rotation`.
+///
+/// A batch pins its target key before it writes a row. A double rotation
+/// then moves the active key away from the target. The census reads no row
+/// under the target, but the pin still refuses its retirement.
+#[tokio::test]
+async fn a_batch_pinned_to_a_key_blocks_its_retirement_through_a_double_rotation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (files, shards, path) = lone(dir.path());
+    let codecs = two_key_registry();
+    codecs.register_key("k3", Arc::new(XorCodec(0x33))).unwrap();
+    let exec = completed_run(&path, &codecs, json!({"ssn": "123-45-6789"})).await;
+    let retire_k2 = || {
+        files.retire_codec_key(
+            &shards,
+            &codecs,
+            "k2",
+            FleetWriteFence::ConfirmedByOperator,
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+    };
+
+    // 1. The batch resolves k2 as its target and pins it.
+    codecs.set_active_key("k2").unwrap();
+    let pin = codecs.pin_key_for_sweep("k2");
+
+    // 2. A double rotation moves the active key away from k2.
+    codecs.set_active_key("k1").unwrap();
+    codecs.set_active_key("k3").unwrap();
+
+    // 3. No row is under k2 yet, but the pin refuses the retirement.
+    match retire_k2().expect_err("a pinned key must not be retirable at a zero census") {
+        HarvestError::Config(message) => {
+            assert!(message.contains("pinned"), "{message:?}");
+        }
+        other => panic!("expected Config, got {other:?}"),
+    }
+    assert!(codecs.codec_for_key("k2").is_some());
+
+    // 4. The batch writes its rows under its pinned target, k2.
+    codecs.set_active_key("k2").unwrap();
+    sweep(&path, &codecs);
+    codecs.set_active_key("k3").unwrap();
+    let rt = runtime(&path, &codecs);
+    let history = rt.load_history(exec).unwrap();
+    drop(rt);
+    match &history[0] {
+        WorkflowEvent::WorkflowStarted { input, .. } => {
+            assert_eq!(input, &json!({"ssn": "123-45-6789"}));
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+    assert_replays(history).await;
+
+    // While the pin holds, the retirement stays refused.
+    assert!(retire_k2().is_err());
+
+    // Without the pin, the census refuses it: a row is under k2 now.
+    drop(pin);
+    assert!(!codecs.is_pinned_by_sweep("k2"));
+    let (key_id, remaining) = retirement_block(retire_k2().expect_err("a row is under k2 now"));
+    assert_eq!(key_id, "k2");
+    assert!(remaining[0].rows > 0, "{remaining:?}");
+    assert!(codecs.codec_for_key("k2").is_some());
+}
+
+/// A `k2` codec that acts as a second operator inside a sweep batch.
+///
+/// On its first encode, it moves the active key away from `k2` twice, then
+/// asks for the retirement of `k2`. It keeps the answer.
+#[derive(Debug)]
+struct RetiresMidBatch {
+    xor: XorCodec,
+    codecs: OnceLock<PayloadCodecs>,
+    files: OnceLock<(CodecKeyFiles, Vec<CodecKeyFile>)>,
+    answer: Mutex<Option<Result<(), String>>>,
+}
+
+impl RetiresMidBatch {
+    fn retire_k2(&self) -> Result<(), String> {
+        let codecs = self.codecs.get().expect("codecs set");
+        let (files, shards) = self.files.get().expect("files set");
+        codecs.set_active_key("k1").map_err(|e| e.to_string())?;
+        codecs.set_active_key("k3").map_err(|e| e.to_string())?;
+        files
+            .retire_codec_key(
+                shards,
+                codecs,
+                "k2",
+                FleetWriteFence::ConfirmedByOperator,
+                Duration::ZERO,
+                Duration::ZERO,
+            )
+            .map_err(|e| e.to_string())
+    }
+}
+
+impl PayloadCodec for RetiresMidBatch {
+    fn codec_id(&self) -> &'static str {
+        "xor"
+    }
+    fn encode(&self, raw: &[u8]) -> Result<Vec<u8>, CodecError> {
+        let mut answer = self.answer.lock().unwrap();
+        if answer.is_none() {
+            *answer = Some(self.retire_k2());
+        }
+        drop(answer);
+        self.xor.encode(raw)
+    }
+    fn decode(&self, encoded: &[u8]) -> Result<Vec<u8>, CodecError> {
+        self.xor.decode(encoded)
+    }
+}
+
+/// The `SQLite` sweep batch pins its own target key.
+///
+/// A retirement of the target that runs inside the batch, after a double
+/// rotation, is refused. Without the pin, it would read a zero census and
+/// drop the key that the batch then writes under.
+#[tokio::test]
+async fn the_sweep_batch_pins_its_target_key_while_it_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (files, shards, path) = lone(dir.path());
+    let operator = Arc::new(RetiresMidBatch {
+        xor: XorCodec(0x22),
+        codecs: OnceLock::new(),
+        files: OnceLock::new(),
+        answer: Mutex::new(None),
+    });
+    let codecs = PayloadCodecs::default();
+    codecs.register_key("k1", Arc::new(XorCodec(0x11))).unwrap();
+    codecs.register_key("k2", operator.clone()).unwrap();
+    codecs.register_key("k3", Arc::new(XorCodec(0x33))).unwrap();
+    codecs.set_active_key("k1").unwrap();
+    operator.codecs.set(codecs.clone()).unwrap();
+    operator.files.set((files.clone(), shards.clone())).unwrap();
+    let exec = completed_run(&path, &codecs, json!({"ssn": "123-45-6789"})).await;
+
+    codecs.set_active_key("k2").unwrap();
+    sweep(&path, &codecs);
+
+    let answer = operator.answer.lock().unwrap().clone();
+    let refusal = answer
+        .expect("the batch encoded under k2")
+        .expect_err("the batch pins k2, so its retirement is refused");
+    assert!(refusal.contains("pinned"), "{refusal}");
+    assert_eq!(codecs.active_key_id(), "k3");
+    assert!(codecs.codec_for_key("k2").is_some());
+    assert!(
+        !codecs.is_pinned_by_sweep("k2"),
+        "the batch releases its pin"
+    );
+    let rt = runtime(&path, &codecs);
+    assert_replays(rt.load_history(exec).unwrap()).await;
+}
+
 // ── the reader-capability handshake ──────────────────────────────────────────
 
 /// Mirrors `activation_is_refused_while_a_live_worker_cannot_read_the_keyed_envelope`.
@@ -756,6 +915,67 @@ async fn activation_is_refused_while_a_live_worker_lacks_the_target_key() {
         other => panic!("expected CodecKeyActivationBlocked, got {other:?}"),
     }
     assert_eq!(codecs.active_key_id(), "k1");
+}
+
+/// A registry of worker rows with their heartbeat times. It names a row as
+/// live only while its heartbeat is inside `stale_after`, as the Postgres
+/// liveness query does.
+struct HeartbeatRegistry {
+    rows: Vec<(WorkerCapability, Timestamp)>,
+    now: Timestamp,
+    stale_after: Duration,
+}
+
+impl LiveWorkers for HeartbeatRegistry {
+    fn live_workers(&self, _file: &CodecKeyFile) -> Result<Vec<WorkerCapability>, String> {
+        let window = SignedDuration::try_from(self.stale_after).map_err(|e| e.to_string())?;
+        Ok(self
+            .rows
+            .iter()
+            .filter(|(_, beat)| self.now.duration_since(*beat) <= window)
+            .map(|(worker, _)| worker.clone())
+            .collect())
+    }
+}
+
+/// Mirrors `activation_ignores_a_worker_whose_heartbeat_is_stale`.
+///
+/// On `SQLite`, the `LiveWorkers` source applies the liveness window. The
+/// activation asks it on each pass, so a stale row that it leaves out never
+/// blocks. The same row with a fresh heartbeat blocks.
+#[tokio::test]
+async fn activation_ignores_a_worker_whose_heartbeat_is_stale() {
+    let dir = tempfile::tempdir().unwrap();
+    let (files, shards, path) = lone(dir.path());
+    let now = Timestamp::now();
+    let dead = WorkerCapability {
+        worker_id: "worker-dead".to_string(),
+        host: "test-host".to_string(),
+        labels: json!({}),
+    };
+    let registry = |beat: Timestamp| HeartbeatRegistry {
+        rows: vec![(dead.clone(), beat)],
+        now,
+        stale_after: Duration::from_secs(60),
+    };
+
+    let codecs = two_key_registry();
+    let fresh = registry(now.checked_sub(SignedDuration::from_secs(5)).unwrap());
+    let err = files
+        .activate_codec_key(&shards, &codecs, "k2", &fresh)
+        .expect_err("a live version-1 worker blocks the activation");
+    assert!(
+        matches!(err, HarvestError::CodecKeyActivationBlocked { .. }),
+        "{err:?}"
+    );
+    assert_eq!(codecs.active_key_id(), "k1");
+
+    let stale = registry(now.checked_sub(SignedDuration::from_secs(999)).unwrap());
+    files
+        .activate_codec_key(&shards, &codecs, "k2", &stale)
+        .expect("a stale worker must not block activation");
+    assert_eq!(codecs.active_key_id(), "k2");
+    assert_eq!(key_state(&path, "k2").as_deref(), Some("active"));
 }
 
 /// The activation twin of `retirement_refuses_a_shard_list_that_omits_a_known_shard`.

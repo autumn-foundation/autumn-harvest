@@ -492,8 +492,9 @@ async fn replay_settings(
 /// The replay uses the history policy and the app state of the drive. The
 /// snapshot carries the stored context headers, as the drive does. This
 /// backend stores no start source, so the snapshot carries none. The drive
-/// sets no build id, so the replay sets none. The history decodes under the
-/// read-path gate, as on Postgres. See [`diagnosis_history`].
+/// sets no build id, so the replay sets none. The history reads each
+/// offloaded payload back and decodes under the read-path gate, as on
+/// Postgres. See [`diagnosis_history`].
 async fn replay_diagnosis(
     State(state): State<ApiState>,
     Path(IdParams { id }): Path<IdParams>,
@@ -526,8 +527,11 @@ async fn replay_diagnosis(
         }));
     };
 
-    let decoder = super::decode::decoder(&state, session).await;
-    let events = diagnosis_history(&state, &headers, exec, replay.history(), decoder).await?;
+    let read = DiagnosisRead {
+        offloader: catalog.payload_offloader.as_deref(),
+        decoder: super::decode::decoder(&state, session).await,
+    };
+    let events = diagnosis_history(&state, &headers, exec, replay.history(), read).await?;
     let reached_seal = autumn_harvest::executor::history_reached_terminal_seal(&events);
     let terminal = crate::api::is_terminal_state(&run_state);
     if terminal && !reached_seal {
@@ -685,6 +689,11 @@ const DIAGNOSIS_ROUTE: &str = "POST /workflows/{id}/replay-diagnosis";
 /// The history that a diagnosis replays, decoded from `stored`, as on
 /// Postgres.
 ///
+/// Each offloaded payload is first read back from the payload store, as the
+/// Postgres `load_history_inflated` reads it. That read is no decode, so it
+/// runs with the gate open or closed. A replay then never reads a reference
+/// in place of its payload.
+///
 /// With the read-path gate open, the codecs of the runtime decode it, as a
 /// drive does. The read then writes its audit row. With the gate closed,
 /// only the identity codec decodes. A history under another codec is then
@@ -694,10 +703,14 @@ async fn diagnosis_history(
     headers: &HeaderMap,
     exec: ExecutionId,
     stored: &[WorkflowEvent],
-    decoder: Option<PayloadCodecs>,
+    read: DiagnosisRead<'_>,
 ) -> Result<Vec<WorkflowEvent>, AutumnError> {
+    let DiagnosisRead { offloader, decoder } = read;
+    let inflated = inflate_history(offloader, stored)
+        .await
+        .map_err(crate::api::map_error)?;
     let Some(codecs) = decoder else {
-        return decode_all(&PayloadCodecs::default(), stored).map_err(|error| match error {
+        return decode_all(&PayloadCodecs::default(), inflated).map_err(|error| match error {
             HarvestError::UnknownPayloadCodec { .. } => {
                 crate::api::map_error(HarvestError::HistoryUnavailable {
                     exec_id: exec,
@@ -709,7 +722,7 @@ async fn diagnosis_history(
             error => crate::api::map_error(error),
         });
     };
-    let events = decode_all(&codecs, stored).map_err(crate::api::map_error)?;
+    let events = decode_all(&codecs, inflated).map_err(crate::api::map_error)?;
     // The count comes from a lossy pass over the stored values. It never
     // feeds the replay.
     let mut outcome = LossyDecodeOutcome::default();
@@ -722,14 +735,40 @@ async fn diagnosis_history(
     Ok(events)
 }
 
-/// Decode each stored event with `codecs`. The first failure ends it.
+/// The payload store and the decode gate of one diagnosis read.
+struct DiagnosisRead<'a> {
+    /// The payload store of the driver. `None` leaves each reference as it
+    /// is, as the Postgres load with no offloader does.
+    offloader: Option<&'a autumn_harvest::payload_store::PayloadOffloader>,
+    /// The codecs of the read-path gate, or `None` when the gate is closed.
+    decoder: Option<PayloadCodecs>,
+}
+
+/// The value of each event of `stored`, with each offloaded payload read
+/// back from `offloader`. With no store, each value is the stored value.
+async fn inflate_history(
+    offloader: Option<&autumn_harvest::payload_store::PayloadOffloader>,
+    stored: &[WorkflowEvent],
+) -> Result<Vec<serde_json::Value>, HarvestError> {
+    let mut values = Vec::with_capacity(stored.len());
+    for event in stored {
+        let mut value = serde_json::to_value(event)?;
+        if let Some(offloader) = offloader {
+            offloader.inflate_event_value(&mut value).await?;
+        }
+        values.push(value);
+    }
+    Ok(values)
+}
+
+/// Decode each event value with `codecs`. The first failure ends it.
 fn decode_all(
     codecs: &PayloadCodecs,
-    stored: &[WorkflowEvent],
+    values: Vec<serde_json::Value>,
 ) -> Result<Vec<WorkflowEvent>, HarvestError> {
-    stored
-        .iter()
-        .map(|event| codecs.decode_event(serde_json::to_value(event)?))
+    values
+        .into_iter()
+        .map(|value| codecs.decode_event(value))
         .collect()
 }
 

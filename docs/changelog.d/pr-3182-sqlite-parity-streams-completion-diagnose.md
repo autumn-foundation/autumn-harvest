@@ -1318,3 +1318,16 @@ feature, so both backends share them. Tests: the `build_routing_parity`
 module of the SQLite plugin suite,
 `a_driver_of_an_incompatible_build_leaves_the_decision_to_a_compatible_worker`
 and `a_front_writes_the_build_routing_as_the_driver_process`.
+
+**SQLite decodes the Vantage run page and MCP `tasks/get`, and shares the
+run field decode.** With `decode_payloads_on_read()` and an admin caller,
+the Vantage run page decodes the input, the output, the error and each
+event, and writes its audit row with the source `ui`. MCP `tasks/get`
+decodes the run fields and writes its audit row with the route
+`MCP tasks/get`. The two backends now share one decode of the run fields
+and one decode of a result. The replay diagnosis and the DAG run graph
+read each offloaded payload back before they decode, as on Postgres. The
+`codec_keys` suite gains the SQLite twins of the pinned sweep batch and
+the stale worker heartbeat. Tests: the `payload_codec_parity` module of
+the SQLite plugin suite and the `codec_keys` module of the SQLite
+integration suite.

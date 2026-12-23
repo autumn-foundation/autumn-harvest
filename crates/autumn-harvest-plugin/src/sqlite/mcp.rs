@@ -62,8 +62,14 @@ pub struct Run {
     pub workflow_id: String,
     /// The stored state.
     pub state: String,
+    /// The input of the run.
+    pub input: Option<Value>,
     /// The output of a completed run.
     pub output: Option<Value>,
+    /// The memo that the start set.
+    pub memo: Option<Value>,
+    /// The search attributes, as a JSON object.
+    pub search_attrs: Option<Value>,
     /// The error of a failed run.
     pub error: Option<String>,
     /// The start time. A row from before issue #2027 reads the epoch.
@@ -80,10 +86,20 @@ impl Run {
             workflow_name: text(&row.summary.workflow_name),
             workflow_id: text(&row.summary.workflow_id),
             state: text(&row.summary.state),
+            input: row
+                .input_json
+                .value()
+                .and_then(|raw| serde_json::from_str(raw).ok()),
             output: row
                 .output_json
                 .value()
                 .and_then(|raw| serde_json::from_str(raw).ok()),
+            memo: row.summary.memo.value().cloned(),
+            search_attrs: row
+                .summary
+                .search_attributes
+                .value()
+                .map(|attrs| Value::Object(attrs.clone())),
             error: row.error.value().cloned(),
             started_at: row
                 .summary
@@ -143,6 +159,50 @@ pub async fn live_run(handle: &HarvestSqlite, run: Run) -> Result<Run, HarvestSq
         return Ok(run);
     }
     Ok(read_run(handle, last).await?.unwrap_or(run))
+}
+
+impl crate::api::RunPayloadFields for Run {
+    fn input_cell(&mut self) -> Option<&mut Value> {
+        self.input.as_mut()
+    }
+
+    fn output_cell(&mut self) -> Option<&mut Value> {
+        self.output.as_mut()
+    }
+
+    fn memo_cell(&mut self) -> Option<&mut Value> {
+        self.memo.as_mut()
+    }
+
+    fn search_attrs_value(&mut self) -> Option<&mut Value> {
+        self.search_attrs.as_mut()
+    }
+
+    fn error_text(&mut self) -> Option<&mut String> {
+        self.error.as_mut()
+    }
+}
+
+/// The audit route of a decoded task read, as on Postgres.
+const TASKS_GET_ROUTE: &str = "MCP tasks/get";
+
+/// Decode the payload fields of `run`, the live run of the task `task`, for
+/// a `tasks/get` that the read-path gate admits.
+///
+/// The decode is the shared rule of the describe read. A read that decodes
+/// an envelope writes one `payload.decode_read` row. Its target is the task,
+/// as on Postgres.
+pub async fn decode_task_run(
+    flags: &HarvestApiState,
+    handle: &HarvestSqlite,
+    run: &mut Run,
+    task: ExecutionId,
+    decode: (&autumn_harvest::payload_codec::PayloadCodecs, &HeaderMap),
+) {
+    let (codecs, headers) = decode;
+    let outcome = crate::api::decode_run_payload_fields(run, codecs);
+    let state = api_state(handle.clone(), flags);
+    super::decode::audit_decoded(&state, headers, task, TASKS_GET_ROUTE, outcome).await;
 }
 
 /// The run of `id` when it is a run of `workflow`, then its live run.
@@ -453,7 +513,10 @@ mod tests {
             workflow_name: "greet".into(),
             workflow_id: "w-1".into(),
             state: "COMPLETED".into(),
+            input: None,
             output: Some(json!(3)),
+            memo: None,
+            search_attrs: None,
             error: None,
             started_at: Timestamp::UNIX_EPOCH,
             completed_at: Some(Timestamp::UNIX_EPOCH),

@@ -1844,7 +1844,16 @@ admin caller. These reads then decode their response copies:
   `redacted` export never decodes. The batch export and the sample write
   one audit row for the whole request.
 - `POST /workflows/{id}/replay-diagnosis`. With the gate closed, only the
-  identity codec decodes. Another codec then gives the Postgres `410`.
+  identity codec decodes. Another codec then gives the Postgres `410`. The
+  route reads each offloaded payload back from the store first, as on
+  Postgres.
+- The Vantage run page, `GET /ui/workflows/{id}`. It decodes the input,
+  the output, the error and the data of each event, and writes its audit
+  row with the source `ui`.
+
+The DAG run graph, `GET /dags/{dag_name}/runs/{run_exec_id}`, has no gate.
+It reads each offloaded payload back and decodes the events before it
+builds the graph, as on Postgres. Its answer holds no payload.
 
 A field that does not decode becomes an `_harvest_undecodable` marker, and
 the read still answers `200`. Each read that meets an envelope writes one
@@ -1863,6 +1872,12 @@ These reads decode the run columns under the same gate:
   search attributes and the error of the run.
 - `GET /workflows/{id}/result` and its by-id form decode the output and
   the error. A decoded read writes one audit row for the requested run.
+- MCP `tasks/get` decodes the input, the output, the memo, the search
+  attributes and the error of the run. A decoded read writes one audit row
+  with the route `MCP tasks/get`.
+
+The Postgres and the SQLite reads share one decode of the run fields, so
+the two backends decode the same fields.
 
 `HarvestSqlite::result` decodes the output with the codecs of the handle,
 as the Postgres `WorkflowHandle` does.
