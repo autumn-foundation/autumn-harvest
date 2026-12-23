@@ -174,6 +174,11 @@ const DONE_SINCE_SQL: &str = "SELECT delivery_id, op, done_at AS posted_at \
 const WITHDRAW_SQL: &str =
     "DELETE FROM harvest_fleet_inbox WHERE delivery_id = ? AND state = 'PENDING'";
 
+/// Remove a DONE row. A front removes the row of a read once it holds the
+/// answer.
+const DISCARD_SQL: &str =
+    "DELETE FROM harvest_fleet_inbox WHERE delivery_id = ? AND state = 'DONE'";
+
 /// Remove the DONE rows older than a time.
 const PRUNE_SQL: &str = "DELETE FROM harvest_fleet_inbox WHERE state = 'DONE' AND done_at < ?";
 
@@ -419,6 +424,22 @@ impl Inbox {
         .map(|changed| changed > 0)
     }
 
+    /// Remove the DONE row `id`. A front calls it for a read once it holds
+    /// the answer, so the row of a read keeps no answer.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the write fails.
+    pub(crate) async fn discard(&self, id: &str) -> Result<(), String> {
+        self.write(
+            diesel::sql_query(DISCARD_SQL)
+                .into_boxed::<autumn_web::db::RuntimeBackend>()
+                .bind::<Text, _>(id.to_owned()),
+        )
+        .await
+        .map(|_| ())
+    }
+
     /// Post the op JSON `op` for the file and routing slot `file`. `target`
     /// names the run of the op, if any. A row of the id that exists stays
     /// as it is.
@@ -638,9 +659,12 @@ impl Inbox {
             for (id, op, posted_at) in page {
                 cursor = (posted_at, id.clone());
                 let (outcome, target) = match op {
-                    None => continue,
-                    Some(Posted::Front(op)) => self.apply_front(file, &name, &id, op).await?,
-                    Some(Posted::Relay(op)) => {
+                    Pending::Unreadable => continue,
+                    Pending::UnknownFront(front) => refuse_unknown(&front)?,
+                    Pending::Op(Posted::Front(op)) => {
+                        self.apply_front(file, &name, &id, op).await?
+                    }
+                    Pending::Op(Posted::Relay(op)) => {
                         let row = id.clone();
                         file.run(move |runtime| runtime.apply_inbox_traced(&row, &op))
                             .await
@@ -679,6 +703,9 @@ impl Inbox {
         id: &str,
         op: FrontOp,
     ) -> Result<(InboxOutcome, Option<ExecutionId>), String> {
+        if op.is_read() {
+            return front_outcome(super::front::apply(file, op).await);
+        }
         let turn = self.front_turn(name);
         let _turn = turn.lock().await;
         let row = id.to_owned();
@@ -691,11 +718,7 @@ impl Inbox {
             let target = front_target(&stored);
             return Ok((stored, target));
         }
-        let answer = super::front::apply(file, op).await;
-        let target = answer.exec();
-        let value =
-            serde_json::to_value(answer).map_err(|error| format!("front answer: {error}"))?;
-        let outcome = InboxOutcome::Front(value);
+        let (outcome, target) = front_outcome(super::front::apply(file, op).await)?;
         let (row, record) = (id.to_owned(), outcome.clone());
         file.run(move |runtime| runtime.record_inbox_applied(&row, &record, target))
             .await
@@ -728,13 +751,14 @@ impl Inbox {
             for (id, op, posted_at) in page {
                 cursor = (posted_at, id.clone());
                 let outcome = match op {
-                    None => continue,
-                    Some(Posted::Relay(op)) => op.not_found(),
-                    Some(Posted::Front(op)) if op.creates_file() => {
+                    Pending::Unreadable => continue,
+                    Pending::UnknownFront(front) => refuse_unknown(&front)?.0,
+                    Pending::Op(Posted::Relay(op)) => op.not_found(),
+                    Pending::Op(Posted::Front(op)) if op.creates_file() => {
                         start = true;
                         continue;
                     }
-                    Some(Posted::Front(op)) => {
+                    Pending::Op(Posted::Front(op)) => {
                         let value = serde_json::to_value(op.absent())
                             .map_err(|error| format!("front answer: {error}"))?;
                         InboxOutcome::Front(value)
@@ -779,12 +803,12 @@ impl Inbox {
     }
 
     /// One page of the PENDING rows of the file `name` after `cursor`. A
-    /// row whose op does not parse gives `None`, so the cursor passes it.
+    /// row whose op does not parse is not an op, so the cursor passes it.
     async fn pending_page(
         &self,
         name: &str,
         cursor: &Cursor,
-    ) -> Result<Vec<(String, Option<Posted>, i64)>, String> {
+    ) -> Result<Vec<(String, Pending, i64)>, String> {
         let mut conn = self
             .pool
             .get()
@@ -802,7 +826,7 @@ impl Inbox {
         Ok(rows
             .into_iter()
             .map(|row| {
-                let op = parse_op(&row.delivery_id, &row.op);
+                let op = pending_of(&row.delivery_id, &row.op);
                 (row.delivery_id, op, row.posted_at)
             })
             .collect())
@@ -1030,6 +1054,49 @@ impl Inbox {
             .await
             .map_err(|error| format!("inbox write: {error}"))
     }
+}
+
+/// A PENDING row as this build reads it.
+#[derive(Debug)]
+enum Pending {
+    /// An op that this build reads.
+    Op(Posted),
+    /// A front op of a newer build: its tag names an op that this build
+    /// does not know. The drain answers it with a refusal.
+    UnknownFront(String),
+    /// A row that holds no op. The drain passes it.
+    Unreadable,
+}
+
+/// The op of the PENDING row `id`.
+///
+/// A row with a `front` tag that this build cannot read is the op of a
+/// newer front. It gets a refusal, so the front never waits for an answer
+/// that this build cannot give. Any other row that does not parse stays
+/// with a warning, as before.
+fn pending_of(id: &str, json: &str) -> Pending {
+    if let Some(op) = parse_op(id, json) {
+        return Pending::Op(op);
+    }
+    serde_json::from_str::<serde_json::Value>(json)
+        .ok()
+        .and_then(|value| value.get("front")?.as_str().map(ToOwned::to_owned))
+        .map_or(Pending::Unreadable, Pending::UnknownFront)
+}
+
+/// The outcome of the refusal of a front op `front` that this build does
+/// not know, with no run.
+fn refuse_unknown(front: &str) -> Result<(InboxOutcome, Option<ExecutionId>), String> {
+    front_outcome(super::front::FrontAnswer::unknown_op(front))
+}
+
+/// The outcome of the front answer `answer`, and the run that it names.
+fn front_outcome(
+    answer: super::front::FrontAnswer,
+) -> Result<(InboxOutcome, Option<ExecutionId>), String> {
+    let target = answer.exec();
+    let value = serde_json::to_value(answer).map_err(|error| format!("front answer: {error}"))?;
+    Ok((InboxOutcome::Front(value), target))
 }
 
 /// The op of the row `id`, or `None` with a warning when it does not parse.
@@ -1466,6 +1533,37 @@ mod tests {
         posted_at    BIGINT NOT NULL,
         done_at      BIGINT
     )";
+
+    /// A newer front posts an op that this build does not know. The drain
+    /// answers it with a refusal at once, so the front never waits to its
+    /// deadline. A row that holds no op at all stays as it is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_drain_refuses_a_front_op_of_a_newer_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = inbox(dir.path()).await;
+        let (harvest, driver) = file(&dir.path().join("control.harvest.db"), 1);
+        let newer = json!({ "front": "from_a_newer_build", "exec": ExecutionId::new() });
+        inbox
+            .post_json("newer", (CONTROL_KEY, -1), newer.to_string(), None)
+            .await
+            .expect("post");
+        inbox
+            .post_json("junk", (CONTROL_KEY, -1), "not json".to_owned(), None)
+            .await
+            .expect("post");
+        assert_eq!(inbox.drain_named(&harvest, CONTROL_KEY).await.unwrap(), 1);
+        let Some(InboxOutcome::Front(value)) = inbox.outcome("newer").await.unwrap() else {
+            panic!("the row of the newer op is not DONE");
+        };
+        let answer: super::super::front::FrontAnswer = serde_json::from_value(value).unwrap();
+        let super::super::front::FrontAnswer::Refused(refusal) = answer else {
+            panic!("not a refusal: {answer:?}");
+        };
+        let text = format!("{refusal:?}");
+        assert!(text.contains("from_a_newer_build"), "{text}");
+        assert!(inbox.outcome("junk").await.unwrap().is_none(), "junk stays");
+        driver.shutdown().await;
+    }
 
     /// Each process of a fleet opens the shared control database. Two
     /// opens can both find the column missing, and then only one add
