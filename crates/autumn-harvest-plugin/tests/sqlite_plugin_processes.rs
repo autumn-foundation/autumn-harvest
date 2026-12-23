@@ -13,6 +13,10 @@
 //! write through the inbox of the control database to the driver of the
 //! file. A request of a file that a sibling drives takes the same path.
 //!
+//! Each process watches `PRAGMA data_version` of the control database. A
+//! commit there wakes the inbox drain, the relay and each waiting front of
+//! every process, as a Postgres `NOTIFY` wakes its listeners.
+//!
 //! The parent test is one process. It starts this test binary again as the
 //! other process, filtered to `process_child`. The environment carries the
 //! directory and the mode. The child prints `PROBE:` markers on stdout, and
@@ -112,6 +116,19 @@ async fn park_flow(ctx: &WorkflowContext, _input: Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Signals the run `target` with `go` and reports the outcome.
+#[workflow]
+async fn signal_flow(ctx: &WorkflowContext, target: ExecutionId) -> Result<String, String> {
+    match ctx
+        .signal_external_workflow(target, "go", json!(null))
+        .await
+    {
+        Ok(()) => Ok("delivered".to_owned()),
+        Err(HarvestError::ExternalSignalFailed { reason_code, .. }) => Ok(reason_code),
+        Err(other) => Err(other.to_string()),
+    }
+}
+
 /// The one step of [`proc_dag`].
 #[activity]
 async fn proc_step(_ctx: &ActivityContext) -> Result<Value, String> {
@@ -140,7 +157,12 @@ fn control_file(dir: &Path) -> PathBuf {
 
 fn plugin(dir: &Path, scheduled: bool) -> HarvestPlugin {
     let plugin = HarvestPlugin::new()
-        .workflows(workflows![stuck_flow, park_flow, two_signal_flow])
+        .workflows(workflows![
+            stuck_flow,
+            park_flow,
+            two_signal_flow,
+            signal_flow
+        ])
         .activities(activities![stuck, proc_step])
         .dags(dags![proc_dag])
         .sqlite_slots(N)
@@ -1127,4 +1149,48 @@ async fn a_wake_arrives_after_commit_and_not_before() {
     tokio::time::timeout(WAKE_WITHIN, wake.changed())
         .await
         .expect("a wake after commit");
+}
+
+/// A signal to a run in a file of the sibling goes through the inbox. The
+/// commit of the sibling wakes the relay here, so the caller records the
+/// outcome before the retry wait of one second ends. Twin of the Postgres
+/// signal outbox, whose sweep a `NOTIFY` wakes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_reads_an_inbox_outcome_at_the_wake_of_the_sibling_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let slots = fleet_slot_shards(N).unwrap();
+    // This process drives the control file, so its relay runs. A standby
+    // relays nothing until it takes the control file over.
+    let client = boot(dir.path(), false);
+    let sibling = Sibling::spawn(dir.path(), "drive", &slots[1..2]);
+    let target = sibling.execs[0].1.clone();
+    assert!(!driven(&client).contains(&key_of(slots[1]).name()));
+
+    let began = Instant::now();
+    let response = client
+        .post("/harvest/workflows/signal_flow/start")
+        .json(&json!({ "workflow_id": id_on("signal_flow", slots[2], "caller"), "input": target }))
+        .send()
+        .await;
+    assert_eq!(response.status.as_u16(), 201);
+    let body: Value = response.json();
+    let caller = body["execution_id"].as_str().expect("an id").to_owned();
+    let caller_file = slot_file(&client, slots[2]);
+    eventually(Duration::from_secs(10), "the caller completes", || {
+        state_in(&caller_file, &caller).as_deref() == Some("COMPLETED")
+    })
+    .await;
+    let elapsed = began.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "the caller waited {elapsed:?} for the inbox outcome"
+    );
+    let target_file = slot_file(&client, slots[1]);
+    eventually(Duration::from_secs(10), "the target completes", || {
+        state_in(&target_file, &target).as_deref() == Some("COMPLETED")
+    })
+    .await;
+    assert_replays(history_in(&caller_file, &caller), signal_flow_info()).await;
+    assert_replays(history_in(&target_file, &target), park_flow_info()).await;
+    fleet_of(&client).database_fleet().close_all().await;
 }

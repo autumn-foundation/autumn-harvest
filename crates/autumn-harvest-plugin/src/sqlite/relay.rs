@@ -27,11 +27,15 @@
 //!   row at the end. Each Postgres sweep skips the rows that it has seen.
 //!   So awaits of runs that never end cannot hide a newer request.
 //!
+//! - A try that waits for an inbox outcome retries at the next commit on
+//!   the control database, through the wake of the inbox. The retry wait
+//!   stays the floor.
+//!
 //! The delivery id of a request comes from the caller history. A signal
 //! dedups on its own key, or else on that id, so a retry never stages the
 //! signal twice in one target run.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -79,15 +83,37 @@ pub struct Relay {
     /// The inbox of the control database. The boot fills it. Until then, a
     /// request to a file that another process or host drives stays pending.
     inbox: OnceLock<Arc<Inbox>>,
+    /// The requests whose last try posted to the inbox or read a pending
+    /// row there, by delivery id.
+    waiting: Mutex<HashSet<String>>,
 }
 
 /// The state of one request in the relay.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Turn {
-    /// A task delivers it now.
-    InFlight,
+    /// A task delivers it now. `woken` is `true` when the control database
+    /// changed during the delivery.
+    InFlight { woken: bool },
     /// It stays pending until this time.
     NotBefore(Instant),
+    /// It waits for an inbox outcome until this time, or until the next
+    /// commit on the control database. `own` reaches the driver of the
+    /// caller file.
+    Inboxed {
+        at: Instant,
+        own: mpsc::WeakSender<Command>,
+    },
+}
+
+/// How a delivery of a request ended.
+#[derive(Clone, Copy)]
+enum Ending {
+    /// The caller file recorded an outcome.
+    Resolved,
+    /// The request stays pending until its retry.
+    Pending,
+    /// The request waits for the outcome of an inbox row.
+    Inboxed,
 }
 
 /// What a delivery decides for its request.
@@ -128,12 +154,54 @@ impl Relay {
             grace,
             turns: Mutex::new(HashMap::new()),
             inbox: OnceLock::new(),
+            waiting: Mutex::new(HashSet::new()),
         }
     }
 
     /// Give the relay the inbox of the control database.
-    pub(crate) fn set_inbox(&self, inbox: Arc<Inbox>) {
-        let _ = self.inbox.set(inbox);
+    ///
+    /// A task then waits for each commit on the control database. Each
+    /// commit ends the retry wait of each request that waits for an inbox
+    /// outcome, and wakes the driver of its caller file. The task ends when
+    /// the relay or the watcher is gone.
+    pub(crate) fn set_inbox(self: &Arc<Self>, inbox: Arc<Inbox>) {
+        let mut wake = inbox.wake();
+        if self.inbox.set(inbox).is_err() {
+            return;
+        }
+        let relay = Arc::downgrade(self);
+        tokio::spawn(async move {
+            while wake.next().await {
+                let Some(relay) = relay.upgrade() else {
+                    return;
+                };
+                relay.woken();
+            }
+        });
+    }
+
+    /// End the retry wait of each request that waits for an inbox outcome,
+    /// and wake the driver of its caller file. A request in flight retries
+    /// at once when its delivery ends.
+    fn woken(&self) {
+        let mut owners = Vec::new();
+        {
+            let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
+            turns.retain(|_, turn| match turn {
+                Turn::InFlight { woken } => {
+                    *woken = true;
+                    true
+                }
+                Turn::Inboxed { own, .. } => {
+                    owners.push(own.clone());
+                    false
+                }
+                Turn::NotBefore(_) => true,
+            });
+        }
+        for own in owners {
+            poke(&own);
+        }
     }
 
     /// The relay of slot mode, over the cells of `handles`. It waits the
@@ -175,8 +243,8 @@ impl Relay {
             let relay = Arc::clone(self);
             let own = own.clone();
             tokio::spawn(async move {
-                let resolved = relay.relay(request, &own).await;
-                relay.end(&id, resolved);
+                let ending = relay.relay(request, &own).await;
+                relay.end(&id, ending, &own);
             });
         }
     }
@@ -185,23 +253,39 @@ impl Relay {
     fn begin(&self, id: &str, now: Instant) -> bool {
         let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
         match turns.get(id) {
-            Some(Turn::InFlight) => false,
-            Some(Turn::NotBefore(at)) if *at > now => false,
+            Some(Turn::InFlight { .. }) => false,
+            Some(Turn::NotBefore(at) | Turn::Inboxed { at, .. }) if *at > now => false,
             _ => {
-                turns.insert(id.to_owned(), Turn::InFlight);
+                turns.insert(id.to_owned(), Turn::InFlight { woken: false });
                 true
             }
         }
     }
 
     /// End the turn of `id`. A resolved request leaves the relay. A pending
-    /// one waits for its retry.
-    fn end(&self, id: &str, resolved: bool) {
+    /// one waits for its retry. A request that waits for an inbox outcome
+    /// also ends its wait at the next commit on the control database. When
+    /// that commit came during the delivery, it retries at once.
+    fn end(&self, id: &str, ending: Ending, own: &mpsc::WeakSender<Command>) {
         let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
-        if resolved {
-            turns.remove(id);
-        } else {
-            turns.insert(id.to_owned(), Turn::NotBefore(Instant::now() + RETRY));
+        let woken = matches!(turns.get(id), Some(Turn::InFlight { woken: true }));
+        let at = Instant::now() + RETRY;
+        match ending {
+            Ending::Resolved => {
+                turns.remove(id);
+            }
+            Ending::Pending => {
+                turns.insert(id.to_owned(), Turn::NotBefore(at));
+            }
+            Ending::Inboxed if woken => {
+                turns.remove(id);
+                drop(turns);
+                poke(own);
+            }
+            Ending::Inboxed => {
+                let own = own.clone();
+                turns.insert(id.to_owned(), Turn::Inboxed { at, own });
+            }
         }
     }
 
@@ -213,14 +297,17 @@ impl Relay {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|_, turn| match turn {
-                Turn::InFlight => true,
-                Turn::NotBefore(at) => now.saturating_duration_since(*at) < stale,
+                Turn::InFlight { .. } => true,
+                Turn::NotBefore(at) | Turn::Inboxed { at, .. } => {
+                    now.saturating_duration_since(*at) < stale
+                }
             });
     }
 
-    /// Deliver `request` and record its outcome. Returns `true` when the
-    /// caller file recorded an outcome.
-    async fn relay(&self, request: ExternalRequest, own: &mpsc::WeakSender<Command>) -> bool {
+    /// Deliver `request` and record its outcome. Returns how the delivery
+    /// ended.
+    async fn relay(&self, request: ExternalRequest, own: &mpsc::WeakSender<Command>) -> Ending {
+        let id = request.delivery_id();
         let decision = match &request.kind {
             ExternalRequestKind::Signal { .. } => self.signal(&request).await,
             ExternalRequestKind::Cancel { cancel_id, target } => {
@@ -231,12 +318,21 @@ impl Relay {
             }
             _ => Decision::Pending,
         };
+        let inboxed = self
+            .waiting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
         if matches!(decision, Decision::Pending) {
-            return false;
+            return if inboxed {
+                Ending::Inboxed
+            } else {
+                Ending::Pending
+            };
         }
         let grace = self.grace;
         let Some(sender) = own.upgrade() else {
-            return false;
+            return Ending::Pending;
         };
         let (reply, answer) = tokio::sync::oneshot::channel();
         let job = Box::new(move |runtime: &mut SqliteRuntime| {
@@ -248,10 +344,14 @@ impl Relay {
             let _ = reply.send(log_failure(recorded));
         });
         if sender.send(Command::Run(job)).await.is_err() {
-            return false;
+            return Ending::Pending;
         }
         drop(sender);
-        answer.await.unwrap_or(false)
+        if answer.await.unwrap_or(false) {
+            Ending::Resolved
+        } else {
+            Ending::Pending
+        }
     }
 
     /// Deliver a signal request.
@@ -456,6 +556,9 @@ impl Relay {
 
     /// The outcome of the inbox row `id`, once its owner applied it. Until
     /// then, post the row. A second post changes nothing.
+    ///
+    /// A pending row marks its request as waiting, so the next commit on
+    /// the control database ends the retry wait of the request.
     async fn through_inbox(
         &self,
         id: &str,
@@ -473,6 +576,13 @@ impl Relay {
         }
         if let Err(error) = inbox.post(id, key, op).await {
             tracing::warn!(%error, "the relay cannot post to the inbox");
+            return None;
+        }
+        if let Some((request, _)) = id.rsplit_once('@') {
+            self.waiting
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(request.to_owned());
         }
         None
     }
@@ -660,6 +770,16 @@ async fn fanout_read(
 /// row, and each hop of an await has its own row.
 fn inbox_id(request: &ExternalRequest, target: ExecutionId) -> String {
     format!("{}@{target}", request.delivery_id())
+}
+
+/// Wake the driver behind `own` with an empty job. The job runs a pass, and
+/// the pass hands the pending requests of its file to the relay again. A
+/// full queue needs no job: the driver is busy and passes soon.
+fn poke(own: &mpsc::WeakSender<Command>) {
+    if let Some(sender) = own.upgrade() {
+        let job: Box<dyn FnOnce(&mut SqliteRuntime) + Send> = Box::new(|_| {});
+        let _ = sender.try_send(Command::Run(job));
+    }
 }
 
 const fn delivered_signal(signal_id: autumn_harvest::types::ExternalSignalId) -> Decision {

@@ -8,7 +8,7 @@
 //!
 //! ```text
 //! relay: no driver here ──► post (delivery id, file key, op): PENDING
-//! owner sweep, each tick:
+//! owner sweep, each tick and at each commit on the control database:
 //!   the files of the owned slots with PENDING rows
 //!   open the file ──► apply_inbox: the op and the applied set, one tx
 //!   mark the row DONE with the outcome and the epoch of the open
@@ -29,6 +29,9 @@
 //!   sweep reads the run again.
 //! - A front process posts its writes here too, with a `front` op. The
 //!   driver applies each one through its own handle. See [`super::front`].
+//! - Each commit on the control database wakes the sweep, the relay and
+//!   each waiting front of every process. See [`super::control_watch`].
+//!   The tick stays the floor.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -44,6 +47,7 @@ use diesel_async::{RunQueryDsl as _, SimpleAsyncConnection as _};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use super::control_watch::{ControlWake, ControlWatch};
 use super::fleet::HarvestFleet;
 use super::front::{CONTROL_KEY, FrontOp};
 use super::handle::{HarvestSqlite, HarvestSqliteError};
@@ -164,6 +168,9 @@ pub struct Inbox {
     /// and the apply are two calls, so two drains of one file must not
     /// meet between them.
     fronts: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The watcher of the control database, or `None` for an in-memory
+    /// one. Its wake ends the wait of a drain, a relay and a front.
+    watch: Option<ControlWatch>,
 }
 
 impl std::fmt::Debug for Inbox {
@@ -190,11 +197,26 @@ impl Inbox {
             .await
             .map_err(|error| format!("inbox table: {error}"))?;
         drop(conn);
+        // A watcher that fails to start costs latency only: each reader
+        // still wakes on its tick.
+        let watch = ControlWatch::of_pool(&pool).await.unwrap_or_else(|error| {
+            tracing::warn!(%error, "no watcher of the control database: the inbox wakes on its tick");
+            None
+        });
         Ok(Self {
             pool,
             keep,
             fronts: std::sync::Mutex::default(),
+            watch,
         })
+    }
+
+    /// A wake that fires at each commit on the control database after this
+    /// call. With no watcher, it never fires.
+    pub(crate) fn wake(&self) -> ControlWake {
+        self.watch
+            .as_ref()
+            .map_or_else(ControlWake::never, ControlWatch::subscribe)
     }
 
     /// Post `op` for the file `key` under the delivery id `id`. A row of
@@ -629,14 +651,17 @@ impl InboxSweep {
         Self { fleet, inbox }
     }
 
-    /// Run a sweep each `every`, until `stop`.
+    /// Run a sweep each `every`, and at each commit on the control
+    /// database, until `stop`.
     pub fn spawn(self, every: Duration, stop: CancellationToken) -> JoinHandle<()> {
         tokio::spawn(async move {
+            let mut wake = self.inbox.wake();
             loop {
                 self.sweep_once().await;
                 tokio::select! {
                     () = stop.cancelled() => break,
                     () = tokio::time::sleep(every) => {}
+                    () = wake.changed() => {}
                 }
             }
         })
@@ -752,9 +777,11 @@ impl ControlInbox {
         Self { control, inbox }
     }
 
-    /// Drain the rows of the control file each `every`, until `stop`.
+    /// Drain the rows of the control file each `every`, and at each commit
+    /// on the control database, until `stop`.
     pub fn spawn(self, every: Duration, stop: CancellationToken) -> JoinHandle<()> {
         tokio::spawn(async move {
+            let mut wake = self.inbox.wake();
             loop {
                 if let Err(error) = self.inbox.drain_named(&self.control, CONTROL_KEY).await {
                     tracing::warn!(%error, "cannot apply the inbox of the control file");
@@ -762,6 +789,7 @@ impl ControlInbox {
                 tokio::select! {
                     () = stop.cancelled() => break,
                     () = tokio::time::sleep(every) => {}
+                    () = wake.changed() => {}
                 }
             }
         })

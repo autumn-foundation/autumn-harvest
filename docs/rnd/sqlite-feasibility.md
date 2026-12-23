@@ -70,7 +70,7 @@ prints how many modules use each one:
 | `raw-pg-sql` — *identified* Postgres-only syntax within that SQL (JSONB `#>>`/`@>`, `::TYPE` casts in either case, `EXTRACT(EPOCH …)`, `JOIN LATERAL`, `~` regex) | Mostly — but each is a hand rewrite, and `~` has no SQLite equivalent at all. |
 | `advisory-lock` (`pg_advisory_*` / `pg_try_advisory_*`) | Subsumed by the single write lock. |
 | `to_regclass` table-existence probes | Yes — `sqlite_master` lookup. |
-| `listen/notify` push wakeups | No — polling is a degradation, not a translation. |
+| `listen/notify` push wakeups | Partly — the plugin polls `PRAGMA data_version` of its control database every 25 ms and wakes on each commit (issue #2948). The tick stays the floor. |
 | `gen_random_uuid` server-side ids | Yes — mint application-side. |
 
 **Every migration** — well over a hundred — is also written in Postgres DDL
@@ -533,7 +533,7 @@ the `flock` of its lock file.
 
 ### Known capability losses
 
-Multi-worker, and several writer processes on one file; push wakeups (polling latency floor); per-key fleet
+Multi-worker, and several writer processes on one file; per-key fleet
 concurrency (#247); sticky routing (#235); poison-pill peer reclaim (#367);
 sharding; the Vantage write pages; and a cross-type
 continue-as-new (same-type `continue_as_new` shipped in #2023) — each
@@ -542,6 +542,8 @@ ignored. The management API shipped in #2941. External activities shipped in #26
 workflow mutex, `execution_timeout` and workflow retry shipped in #2029.
 Child workflows and signal, cancel and await between runs shipped in #2026.
 Worker sessions shipped in #2935.
+The plugin processes on one volume wake each other through a watcher of
+the control database since #2948. Polling stays the floor.
 Activity execution is
 **at-least-once** (a crash mid-body re-runs it on resume), so bodies must be
 idempotent.

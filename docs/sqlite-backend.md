@@ -60,7 +60,7 @@ would write, so it replays unchanged on the core `WorkflowReplayer`.
 
 **Reach for the Postgres core ([`autumn-harvest`](../crates/autumn-harvest)) today
 when** you need distributed / multi-worker execution, multi-server crash
-recovery, high throughput, `LISTEN`/`NOTIFY` push wake-ups,
+recovery, high throughput,
 sharding, or a management route that this backend does not serve yet.
 `HarvestPlugin` serves the core management routes on this backend: see
 [`sqlite-plugin.md`](sqlite-plugin.md) (epic #2466).
@@ -73,7 +73,7 @@ them.
 | --- | --- | --- |
 | Deployment | Embedded, no server | Postgres server(s) |
 | Writers | **One** (single process) | Many (a fleet) |
-| Wake-ups | Polling (you drive it) | `LISTEN`/`NOTIFY` push |
+| Wake-ups | Deadlines, and a watcher of the control database across processes | `LISTEN`/`NOTIFY` push |
 | Crash recovery | Single-process reopen | Multi-server heartbeat/reclaim |
 | Throughput | Modest, single-writer | High, horizontally scaled |
 | Schedules, retention | Yes (issue #2031) | Yes |
@@ -2433,7 +2433,10 @@ of a driver hands the pending rows to the relay of the plugin:
   a newer signal, cancel or await of the same file.
 
 The relay runs in each process for the files that the process drives. A
-slot file with a pending request wakes about once a second for it.
+slot file with a pending request wakes about once a second for it. A
+request that waits for an inbox outcome also retries at the next commit on
+the control database. See
+[The wake-up across processes](#the-wake-up-across-processes-issue-2948).
 
 #### The inbox of the control database
 
@@ -3084,10 +3087,11 @@ is the SQLite twin of a Postgres API replica.
 ```text
 read  ──► a reader of the file, opened for the call and closed after it
 write ──► post (front id, file key, op) to harvest_fleet_inbox: PENDING
-          driver of the file, each tick or at its open:
+          driver of the file, at the wake of the post, each tick or at
+          its open:
             the applied set of the file ──► the op through its own handle
             ──► the answer to the applied set ──► DONE with the answer
-          the front reads the DONE answer, or withdraws the row
+          the front reads the DONE answer at its wake, or withdraws the row
 ```
 
 - **A front drives nothing.** It opens no runtime, runs no task, writes no
@@ -3108,6 +3112,36 @@ write ──► post (front id, file key, op) to harvest_fleet_inbox: PENDING
   answers the stored outcome.
 - **A read sees a restore.** Each read opens a new reader, so a read after
   a restore reads the restored file, never the old inode.
+
+### The wake-up across processes (issue #2948)
+
+Postgres wakes a worker with `LISTEN` and `NOTIFY`. Each SQLite plugin
+process with a control database runs one watcher on that database instead.
+
+```text
+a post or a DONE write of any process ──► COMMIT
+  ──► PRAGMA data_version changes on every other connection
+watcher thread, each 25 ms: PRAGMA data_version on its own connection
+  changed ──► the inbox drain, the relay and each waiting front wake
+```
+
+- **A wake follows the commit.** `data_version` changes only when another
+  connection commits a change. A post that rolls back sends no wake. A post
+  wakes the watcher after its commit, and not before, as the Postgres
+  sender does.
+- **The inbox drain wakes.** The sweep of the slot and tenant files and the
+  drain of the control file run at each commit. So a front write reaches an
+  idle driver at once, also with the longest tick.
+- **Each waiting front wakes.** A front reads its answer at each commit,
+  and every 250 ms with no wake.
+- **The relay wakes.** A request that waits for an inbox outcome ends its
+  retry wait at the next commit. The relay then wakes the driver of the
+  caller file, and only that driver.
+- **The tick stays the floor.** A wake carries no row, and the woken code
+  reads its rows again. So a merged or a lost wake costs latency only.
+- **The watcher is on SQLite only.** The control database of the SQLite
+  plugin is a SQLite database. An in-memory control database has no other
+  process, so it gets no watcher.
 - **The driver drains the control file too.** A front write to a run of
   the control file goes to the key `control`. The driver of the control
   file drains it each tick.
@@ -3261,8 +3295,8 @@ implementation does not ship. The silent gaps follow the list.
   workflow write route writes its Postgres audit rows. Each agent option
   runs, also with a Harvest per tenant.
 - Queues, several workers on one database, the forward of a request to
-  the process that drives its file, crash recovery across hosts and push
-  wake-ups: #2948.
+  the process that drives its file and crash recovery across hosts:
+  #2948.
 - Sharding and the Vantage write pages: #2949. The runtime stores,
   replays and redrives dead letters, and the plugin serves their routes.
   Slot mode places each start on a slot file, from each start surface. It

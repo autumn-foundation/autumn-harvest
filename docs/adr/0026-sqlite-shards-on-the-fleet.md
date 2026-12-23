@@ -80,7 +80,10 @@ this record true.
    control file has a standby driver. A sibling probe never blocks. A
    crash frees the `flock`, the wake row is due, and the open reclaim
    runs. Across hosts, the lease lapses, another host claims the slot,
-   restores the file and reclaims.
+   restores the file and reclaims. Each process watches
+   `PRAGMA data_version` of the control database. A commit there wakes
+   the inbox drain, the relay and each waiting front. The tick stays the
+   floor.
 9. **The registry, the task market, build routing and the fairness weights
    live on the control database.** Queues stay a column in each file. A
    decision or a task of an unserved queue goes through the market. The

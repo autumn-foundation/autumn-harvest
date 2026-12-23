@@ -344,8 +344,7 @@
 //! This backend has no non-goals. Some features do not run here yet, and
 //! each has an issue:
 //!
-//! - multi-writer workers, push wake-ups and crash recovery across hosts
-//!   (#2948);
+//! - multi-writer workers and crash recovery across hosts (#2948);
 //! - sharding (#2949). Slot mode places runs and code schedules on slot
 //!   files, and an `all_writable_shards` schedule fires on each one.
 //!
