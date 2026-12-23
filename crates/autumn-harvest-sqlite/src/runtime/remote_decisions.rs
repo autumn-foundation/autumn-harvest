@@ -61,6 +61,22 @@ pub(super) struct Decisions {
     outbox: Vec<RemoteDecision>,
 }
 
+impl Decisions {
+    /// The waiting decision with the id `decision_id`.
+    fn waiting(&self, decision_id: &str) -> Option<&Outstanding> {
+        self.outstanding
+            .values()
+            .find(|outstanding| outstanding.decision.decision_id == decision_id)
+    }
+
+    /// Remove and return the waiting decision with the id `decision_id`.
+    /// A decision that a fresh one replaced is no longer waiting.
+    fn take(&mut self, decision_id: &str) -> Option<Outstanding> {
+        let exec = self.waiting(decision_id)?.decision.exec_id;
+        self.outstanding.remove(&exec)
+    }
+}
+
 /// One published decision that waits for its verdict.
 pub(super) struct Outstanding {
     /// The published decision.
@@ -255,18 +271,11 @@ impl SqliteRuntime {
     /// Returns a persistence error, or [`SqliteError::Fenced`] when the
     /// write fence refuses a commit of the settle.
     pub async fn apply_remote_decision(&mut self, verdict: RemoteVerdict) -> SqliteResult<bool> {
-        let exec = verdict.exec_id;
-        let current = self
-            .remote_decisions
-            .outstanding
-            .get(&exec)
-            .is_some_and(|outstanding| outstanding.decision.decision_id == verdict.decision_id);
-        if !current {
-            return Ok(false);
-        }
-        let Some(outstanding) = self.remote_decisions.outstanding.remove(&exec) else {
+        let Some(outstanding) = self.remote_decisions.take(&verdict.decision_id) else {
             return Ok(false);
         };
+        // The decision names the run. A verdict field never does.
+        let exec = outstanding.decision.exec_id;
         let now_fn = self.now_fn.clone();
         let failure_now = move || now_fn().as_millisecond();
         let now = outstanding.decision.now;
@@ -348,17 +357,11 @@ impl SqliteRuntime {
     /// Publish the decision of `key` again, after the sweep returned the
     /// claim of a dead claimant. Returns `false` when it no longer waits.
     pub fn return_remote_decision(&mut self, key: &RemoteKey) -> bool {
-        let Some(outstanding) = self
-            .remote_decisions
-            .outstanding
-            .values()
-            .find(|outstanding| outstanding.decision.decision_id == key.task_id)
-        else {
+        let Some(outstanding) = self.remote_decisions.waiting(&key.task_id) else {
             return false;
         };
-        self.remote_decisions
-            .outbox
-            .push(outstanding.decision.clone());
+        let decision = outstanding.decision.clone();
+        self.remote_decisions.outbox.push(decision);
         true
     }
 
@@ -374,16 +377,10 @@ impl SqliteRuntime {
         key: &RemoteKey,
         error: &str,
     ) -> SqliteResult<bool> {
-        let Some(exec) = self
-            .remote_decisions
-            .outstanding
-            .iter()
-            .find(|(_, outstanding)| outstanding.decision.decision_id == key.task_id)
-            .map(|(exec, _)| *exec)
-        else {
+        let Some(outstanding) = self.remote_decisions.take(&key.task_id) else {
             return Ok(false);
         };
-        self.remote_decisions.outstanding.remove(&exec);
+        let exec = outstanding.decision.exec_id;
         if store::execution_state(&self.conn, exec)? != "RUNNING" {
             return Ok(false);
         }
