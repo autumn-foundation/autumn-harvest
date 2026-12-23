@@ -278,3 +278,307 @@ async fn start_source_filters_the_list() {
         "invalid start_source 'bogus'; expected a known source or 'unknown'"
     );
 }
+
+/// Records `pads` side effects, then waits for a signal that no test sends.
+#[workflow]
+async fn lf_padded(ctx: &WorkflowContext, pads: i64) -> Result<i64, String> {
+    for pad in 0..pads {
+        ctx.side_effect(&format!("pad-{pad}"), || pad)
+            .map_err(|e| e.to_string())?;
+    }
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    Ok(pads)
+}
+
+fn bloat_app(dir: &Path) -> TestClient {
+    TestApp::new()
+        .config(super::config(dir))
+        .profile("dev")
+        .plugin(
+            HarvestPlugin::new()
+                .workflows(workflows![lf_quick, lf_padded])
+                .api("/harvest"),
+        )
+        .build()
+}
+
+/// A run of `lf_padded` with `pads` side effects that waits for its
+/// signal. Returns the execution id and the number of its events.
+async fn padded(dir: &Path, client: &TestClient, id: &str, pads: i64) -> (String, i64) {
+    let response = client
+        .post("/harvest/workflows/lf_padded/start")
+        .json(&json!({ "workflow_id": id, "input": pads }))
+        .send()
+        .await;
+    response.assert_status(201);
+    let started: Value = response.json();
+    let exec = started["execution_id"].as_str().unwrap().to_owned();
+    super::wait_for(
+        client,
+        &format!("/harvest/workflows/{exec}/diagnose"),
+        |body| body["blocked_on"]["type"] == "awaiting_signal",
+    )
+    .await;
+    let events = raw(dir)
+        .query_row(
+            "SELECT COUNT(*) FROM harvest_events WHERE exec_id = ?1",
+            rusqlite::params![exec],
+            |row| row.get(0),
+        )
+        .unwrap();
+    (exec, events)
+}
+
+/// Set the state of `exec` to `state`.
+fn force_state(dir: &Path, exec: &str, state: &str) {
+    raw(dir)
+        .execute(
+            "UPDATE harvest_executions SET state = ?2 WHERE exec_id = ?1",
+            rusqlite::params![exec, state],
+        )
+        .unwrap();
+}
+
+/// The `history_event_count` of the row of `id` in the bare array `body`.
+fn count_of(body: &Value, id: &str) -> Option<i64> {
+    body.as_array()
+        .unwrap_or_else(|| panic!("a bare array: {body}"))
+        .iter()
+        .find(|row| row["workflow_id"] == id)
+        .unwrap_or_else(|| panic!("no row {id} in {body}"))
+        .get("history_event_count")
+        .map(|count| count.as_i64().expect("a count"))
+}
+
+/// Twin of `history_bloat_min_events_returns_live_executions_sorted_by_size_descending`,
+/// `history_bloat_min_events_zero_returns_every_live_execution` and
+/// `history_bloat_min_events_excludes_every_terminal_state`.
+#[tokio::test(flavor = "multi_thread")]
+async fn history_bloat_lists_the_live_runs_by_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = bloat_app(dir.path());
+    let (_, small) = padded(dir.path(), &client, "hb-small", 1).await;
+    let (_, medium) = padded(dir.path(), &client, "hb-medium", 4).await;
+    let (_, large) = padded(dir.path(), &client, "hb-large", 7).await;
+    let (huge, _) = padded(dir.path(), &client, "hb-terminal-huge", 20).await;
+    force_state(dir.path(), &huge, "COMPLETED");
+    assert!(small < medium && medium < large, "{small} {medium} {large}");
+
+    let (status, body) = get(
+        &client,
+        &format!("/workflows?history_bloat_min_events={medium}"),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(workflow_ids(&body), ["hb-large", "hb-medium"]);
+    assert_eq!(count_of(&body, "hb-large"), Some(large));
+    assert_eq!(count_of(&body, "hb-medium"), Some(medium));
+
+    let (status, body) = get(&client, "/workflows?history_bloat_min_events=0").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(workflow_ids(&body), ["hb-large", "hb-medium", "hb-small"]);
+    assert_eq!(count_of(&body, "hb-small"), Some(small));
+
+    // The limit keeps the largest histories.
+    let (_, body) = get(&client, "/workflows?history_bloat_min_events=0&limit=1").await;
+    assert_eq!(workflow_ids(&body), ["hb-large"]);
+
+    // A state filter narrows the live runs, and a terminal state finds none.
+    let (_, body) = get(
+        &client,
+        "/workflows?history_bloat_min_events=0&state=COMPLETED",
+    )
+    .await;
+    assert_eq!(body, json!([]));
+
+    // Every other list omits the count, `min_history_events` included.
+    let (_, body) = get(&client, "/workflows?min_history_events=1").await;
+    assert!(count_of(&body, "hb-large").is_none(), "{body}");
+}
+
+/// Twin of the `400` tests of `history_bloat_integration.rs`: a bad value,
+/// a negative value, each pagination key and `no_progress_minutes`.
+#[tokio::test(flavor = "multi_thread")]
+async fn history_bloat_refuses_what_postgres_refuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = bloat_app(dir.path());
+    for (query, text) in [
+        (
+            "history_bloat_min_events=not_a_number",
+            "invalid history_bloat_min_events 'not_a_number'; expected a non-negative integer",
+        ),
+        (
+            "history_bloat_min_events=-5",
+            "invalid history_bloat_min_events '-5'; expected a non-negative integer",
+        ),
+        (
+            "min_history_events=x",
+            "invalid min_history_events 'x'; expected a non-negative integer",
+        ),
+        (
+            "history_bloat_min_events=1&page_size=10",
+            "history_bloat_min_events is not supported together with cursor/page_size/order \
+             pagination; results are sorted by current history size, which has no keyset cursor",
+        ),
+        (
+            "history_bloat_min_events=1&order=asc",
+            "history_bloat_min_events is not supported together with cursor/page_size/order \
+             pagination; results are sorted by current history size, which has no keyset cursor",
+        ),
+        (
+            "history_bloat_min_events=1&cursor=5",
+            "history_bloat_min_events is not supported together with cursor/page_size/order \
+             pagination; results are sorted by current history size, which has no keyset cursor",
+        ),
+        (
+            "history_bloat_min_events=1&no_progress_minutes=5",
+            "no_progress_minutes and history_bloat_min_events are two separate discovery paths \
+             (stalled-workflow vs. history-bloat) and cannot be combined in one request",
+        ),
+    ] {
+        let (status, body) = get(&client, &format!("/workflows?{query}")).await;
+        assert_eq!(status, 400, "{query}: {body}");
+        assert_eq!(detail(&body), text, "{query}");
+    }
+}
+
+/// Twin of `min_history_events_composes_with_state_including_terminal`,
+/// `min_history_events_composes_with_page_size_pagination`,
+/// `min_history_events_composes_with_order_pagination` and
+/// `min_history_events_exact_boundary_and_off_by_one_are_precise`.
+#[tokio::test(flavor = "multi_thread")]
+async fn min_history_events_composes_with_state_and_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = bloat_app(dir.path());
+    let (completed, large) = padded(dir.path(), &client, "mhe-completed-large", 9).await;
+    force_state(dir.path(), &completed, "COMPLETED");
+    let (_, small) = padded(dir.path(), &client, "mhe-running-small", 1).await;
+    padded(dir.path(), &client, "mhe-running-large", 9).await;
+
+    let (status, body) = get(
+        &client,
+        &format!("/workflows?state=COMPLETED&min_history_events={large}"),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.is_array(), "{body}");
+    assert_eq!(workflow_ids(&body), ["mhe-completed-large"]);
+
+    let (_, body) = get(
+        &client,
+        &format!("/workflows?min_history_events={large}&page_size=10"),
+    )
+    .await;
+    assert_eq!(
+        workflow_ids(&body),
+        ["mhe-running-large", "mhe-completed-large"]
+    );
+    let (_, body) = get(
+        &client,
+        &format!("/workflows?min_history_events={large}&order=asc"),
+    )
+    .await;
+    assert_eq!(
+        workflow_ids(&body),
+        ["mhe-completed-large", "mhe-running-large"]
+    );
+
+    // The bound is inclusive, and one more event is past it.
+    let (_, body) = get(&client, &format!("/workflows?min_history_events={small}")).await;
+    assert_eq!(workflow_ids(&body).len(), 3, "{body}");
+    let (_, body) = get(
+        &client,
+        &format!("/workflows?min_history_events={}", small + 1),
+    )
+    .await;
+    assert_eq!(workflow_ids(&body).len(), 2, "{body}");
+    let (_, body) = get(
+        &client,
+        &format!("/workflows?min_history_events={}", large + 1),
+    )
+    .await;
+    assert_eq!(body, json!([]));
+    // Zero is no bound.
+    let (_, body) = get(&client, "/workflows?min_history_events=0").await;
+    assert_eq!(workflow_ids(&body).len(), 3, "{body}");
+}
+
+/// Twin of `history_bloat_min_events_composes_with_failure_cause` and
+/// `history_bloat_min_events_composes_with_min_history_events`.
+#[tokio::test(flavor = "multi_thread")]
+async fn history_bloat_composes_with_the_cause_and_the_other_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = bloat_app(dir.path());
+    let (matching, count) = padded(dir.path(), &client, "hb-cause-match", 9).await;
+    let (other, _) = padded(dir.path(), &client, "hb-cause-other", 9).await;
+    let (_, smaller) = padded(dir.path(), &client, "hb-smaller", 4).await;
+    for (exec, cause) in [(&matching, "non_determinism"), (&other, "timeout")] {
+        raw(dir.path())
+            .execute(
+                "UPDATE harvest_executions SET search_attrs = ?2 WHERE exec_id = ?1",
+                rusqlite::params![exec, json!({ "failure_cause": cause }).to_string()],
+            )
+            .unwrap();
+    }
+
+    let (status, body) = get(
+        &client,
+        "/workflows?history_bloat_min_events=1&failure_cause=non_determinism",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(workflow_ids(&body), ["hb-cause-match"]);
+
+    // The stricter bound wins, whichever key sets it.
+    for query in [
+        format!("history_bloat_min_events=1&min_history_events={count}"),
+        format!("history_bloat_min_events={count}&min_history_events=1"),
+    ] {
+        let (_, body) = get(&client, &format!("/workflows?{query}")).await;
+        let mut ids = workflow_ids(&body);
+        ids.sort();
+        assert_eq!(ids, ["hb-cause-match", "hb-cause-other"], "{query}");
+    }
+    let (_, body) = get(
+        &client,
+        &format!("/workflows?history_bloat_min_events={smaller}&min_history_events={smaller}"),
+    )
+    .await;
+    assert_eq!(workflow_ids(&body).len(), 3, "{body}");
+}
+
+/// Move each event of `exec` back by `hours`. The guard of the event log
+/// refuses an update, so the fixture turns it off for one transaction.
+fn age(dir: &Path, exec: &str, hours: i64) {
+    let shift = hours * 3_600 * 1_000_000;
+    autumn_harvest_sqlite::append_only::with_guard_off(&mut raw(dir), |tx| {
+        tx.execute(
+            "UPDATE harvest_events SET recorded_at = recorded_at - ?2 WHERE exec_id = ?1",
+            rusqlite::params![exec, shift],
+        )
+    })
+    .unwrap();
+}
+
+/// Twin of
+/// `no_progress_minutes_composed_with_min_history_events_never_leaks_history_event_count`.
+/// The bound filters the stalled list, and its rows carry no count.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_stalled_list_reads_min_history_events_as_a_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = bloat_app(dir.path());
+    let (big, count) = padded(dir.path(), &client, "st-big", 6).await;
+    let (small, _) = padded(dir.path(), &client, "st-small", 0).await;
+    age(dir.path(), &big, 2);
+    age(dir.path(), &small, 2);
+
+    let (status, body) = get(
+        &client,
+        &format!("/workflows?no_progress_minutes=30&min_history_events={count}"),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(workflow_ids(&body), ["st-big"]);
+    assert!(count_of(&body, "st-big").is_none(), "{body}");
+    assert_eq!(body[0]["stall_reason"], "no_pending_work", "{body}");
+}

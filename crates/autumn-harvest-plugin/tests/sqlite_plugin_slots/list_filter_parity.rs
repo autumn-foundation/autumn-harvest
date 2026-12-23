@@ -228,3 +228,81 @@ async fn the_cause_and_source_keys_filter_each_slot_file() {
     assert_eq!(workflow_ids(&body), [id(3)]);
     host.close_all().await;
 }
+
+/// Records `pads` side effects, then waits for a signal that no test
+/// sends.
+#[workflow]
+async fn slot_padded(ctx: &WorkflowContext, pads: i64) -> Result<i64, String> {
+    for pad in 0..pads {
+        ctx.side_effect(&format!("pad-{pad}"), || pad)
+            .map_err(|e| e.to_string())?;
+    }
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    Ok(pads)
+}
+
+/// The workflows of this module, for the plugin of each host.
+pub fn workflows() -> Vec<WorkflowInfo> {
+    vec![slot_padded_info()]
+}
+
+/// A run of `slot_padded` with the business id `id` that waits for its
+/// signal.
+async fn padded_on(host: &Host, id: &str, pads: i64) -> String {
+    let exec = start(&host.client, "slot_padded", id, json!(pads)).await;
+    wait_for(
+        &host.client,
+        &format!("/harvest/workflows/{exec}/diagnose"),
+        |body| body["blocked_on"]["type"] == "awaiting_signal",
+    )
+    .await;
+    exec
+}
+
+/// The number of events of `exec` in the file at `path`.
+fn events_of(path: &Path, exec: &str) -> i64 {
+    raw(path)
+        .query_row(
+            "SELECT COUNT(*) FROM harvest_events WHERE exec_id = ?1",
+            rusqlite::params![exec],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// `history_bloat_min_events` reads each slot file and merges the rows by
+/// size, the largest first. The limit applies after the merge, so the
+/// largest history still shows. `min_history_events`
+/// filters each file. Twin of the Postgres
+/// `history_bloat_min_events_merges_and_sorts_globally_across_shards` and
+/// `history_bloat_min_events_limit_survives_per_shard_truncation_across_shards`.
+#[tokio::test(flavor = "multi_thread")]
+async fn history_bloat_merges_the_slot_files_by_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 2, None);
+    let near_id = id_on(2, "slot_padded", slot(0), "bnear");
+    let near = padded_on(&host, &near_id, 1).await;
+    let far_id = id_on(2, "slot_padded", slot(8192), "bfar");
+    let far = padded_on(&host, &far_id, 6).await;
+    let near_count = events_of(&host.slot_file(slot(0)), &near);
+    let far_count = events_of(&host.slot_file(slot(8192)), &far);
+    assert!(far_count > near_count, "{far_count} {near_count}");
+
+    let (status, body) = get(&host, "/workflows?history_bloat_min_events=1").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.is_array(), "a complete list is a bare array: {body}");
+    assert_eq!(workflow_ids(&body), [far_id.clone(), near_id.clone()]);
+    assert_eq!(body[0]["history_event_count"], far_count, "{body}");
+    assert_eq!(body[1]["history_event_count"], near_count, "{body}");
+
+    let (_, body) = get(&host, "/workflows?history_bloat_min_events=1&limit=1").await;
+    assert_eq!(workflow_ids(&body), [far_id.clone()]);
+
+    let (_, body) = get(
+        &host,
+        &format!("/workflows?workflow_name=slot_padded&min_history_events={far_count}"),
+    )
+    .await;
+    assert_eq!(workflow_ids(&body), [far_id]);
+    host.close_all().await;
+}

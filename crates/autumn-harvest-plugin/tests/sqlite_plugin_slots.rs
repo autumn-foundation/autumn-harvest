@@ -172,6 +172,7 @@ fn plugin(shard_count: u32, harvest_file: &Path) -> HarvestPlugin {
             into_slot_flow
         ])
         .workflows(delivery::workflows())
+        .workflows(list_filter_parity::workflows())
         .activities(activities![whereami, hold, slot_step, slot_capped])
         .updates(updates![poke])
         .dags(dags![slot_dag])
