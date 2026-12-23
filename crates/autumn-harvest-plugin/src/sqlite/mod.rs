@@ -1180,7 +1180,11 @@ fn check_start_config(
             runtime_config.mode
         )));
     }
-    apply_driver_check(runtime_config.worker_enabled, state.role())?;
+    apply_driver_check(
+        runtime_config.worker_enabled,
+        state.role(),
+        state.pool().is_some(),
+    )?;
     refuse_worker_queues(&runtime_config.worker.queues)?;
     note_role_pin(state.role());
     Ok(())
@@ -2231,12 +2235,16 @@ enum DriverCheck {
     RunAgainstRole,
     /// Refuse the boot.
     Refuse,
+    /// Boot a front: no driver, no task and no worker row.
+    #[expect(dead_code, reason = "the front boot lands in the next commit")]
+    Front,
 }
 
 /// Warn or refuse the boot after [`driver_check`].
 fn apply_driver_check(
     explicit: Option<bool>,
     role: &autumn_web::config::Role,
+    _control_db: bool,
 ) -> autumn_web::AutumnResult<()> {
     let check = driver_check(
         explicit,
@@ -2266,7 +2274,7 @@ fn apply_driver_check(
             );
             Ok(())
         }
-        DriverCheck::Refuse => Err(AutumnError::service_unavailable_msg(
+        DriverCheck::Refuse | DriverCheck::Front => Err(AutumnError::service_unavailable_msg(
             "harvest.worker_enabled = false is not supported on the SQLite backend: the app \
              process is the only writer, so it always runs the driver",
         )),
@@ -2409,13 +2417,16 @@ mod tests {
         assert_eq!(session_cap(4), 4);
     }
 
+    /// An explicit `false` boots a front on either role default. Only an app
+    /// with no control database refuses it: a front writes through the
+    /// inbox there.
     #[test]
     fn the_sqlite_driver_ignores_the_role_default() {
         use autumn_web::config::{ProcessRole, Role};
         for default in [true, false] {
             assert_eq!(
                 driver_check(Some(false), default),
-                DriverCheck::Refuse,
+                DriverCheck::Front,
                 "{default}"
             );
             assert_eq!(
@@ -2427,7 +2438,12 @@ mod tests {
         assert_eq!(driver_check(None, false), DriverCheck::RunAgainstRole);
         assert_eq!(driver_check(None, true), DriverCheck::Run);
         let worker = Role::from(ProcessRole::Worker);
-        assert!(apply_driver_check(Some(false), &worker).is_err());
+        assert!(apply_driver_check(Some(false), &worker, true).is_ok());
+        let refused = apply_driver_check(Some(false), &worker, false).unwrap_err();
+        assert!(
+            refused.to_string().contains("control database"),
+            "{refused}"
+        );
     }
 
     /// A named role that turns off `harvest.worker` gets the warning too.
@@ -2440,7 +2456,7 @@ mod tests {
              capabilities = { \"harvest.worker\" = false }\n",
         );
         let out = capture_logs(tracing::Level::WARN, || {
-            assert!(apply_driver_check(None, &cron).is_ok());
+            assert!(apply_driver_check(None, &cron, true).is_ok());
         });
         assert!(out.contains("role `cron`"), "{out}");
     }
@@ -2456,7 +2472,7 @@ mod tests {
         let run = |explicit, role: ProcessRole| {
             let role = autumn_web::config::Role::from(role);
             capture_logs(tracing::Level::INFO, || {
-                assert!(apply_driver_check(explicit, &role).is_ok());
+                assert!(apply_driver_check(explicit, &role, true).is_ok());
             })
         };
         let out = run(None, ProcessRole::Web);
