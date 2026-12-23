@@ -140,6 +140,16 @@ impl ListCursor {
     }
 }
 
+/// The order of a listing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ListOrder {
+    /// The newest row first.
+    #[default]
+    NewestFirst,
+    /// The oldest row first.
+    OldestFirst,
+}
+
 /// Which executions a listing returns. All set filters combine with AND.
 ///
 /// A name, a state and a workflow id are matched by their bytes. A value
@@ -154,6 +164,10 @@ pub struct ExecutionFilter {
     pub workflow_id: Option<String>,
     /// Only runs whose business workflow id starts with these bytes.
     pub workflow_id_prefix: Option<String>,
+    /// Only runs whose execution id starts with this text, in any letter
+    /// case. A `%` or a `_` in it matches as in a SQL `LIKE`, and a `\`
+    /// escapes the next character, as the Postgres `ILIKE` does.
+    pub exec_id_prefix: Option<String>,
     /// Only runs in one of these states. An empty list matches every state.
     pub states: Vec<String>,
     /// Only runs that started at or after this time.
@@ -165,6 +179,9 @@ pub struct ExecutionFilter {
     /// A value must be a JSON string, number, boolean or `null`. Numbers
     /// compare as numbers, so `1` matches `1.0`.
     pub search_attributes: Vec<(String, Value)>,
+    /// Only runs with this start source. `unknown` also matches a run
+    /// with no source, as the Postgres list does.
+    pub start_source: Option<String>,
     /// Only runs with exactly this triage owner.
     pub owner: Option<String>,
     /// Only runs with exactly this triage severity.
@@ -182,8 +199,11 @@ pub struct ExecutionFilter {
     /// Leave out the runs of the synthetic liveness canary, as the Postgres
     /// run list does. `false` keeps them.
     pub exclude_canaries: bool,
-    /// Only rows before this cursor. `None` reads from the newest row.
+    /// Only rows past this cursor, in the order of the listing. `None`
+    /// reads from the first row of that order.
     pub before: Option<ListCursor>,
+    /// The order of the rows. The default reads the newest row first.
+    pub order: ListOrder,
     /// The page size. `None` is [`DEFAULT_LIST_LIMIT`].
     pub limit: Option<u32>,
 }
@@ -220,6 +240,22 @@ impl ExecutionFilter {
     #[must_use]
     pub fn workflow_id_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.workflow_id_prefix = Some(prefix.into());
+        self
+    }
+
+    /// Only runs whose execution id starts with `prefix`, in any letter
+    /// case.
+    #[must_use]
+    pub fn exec_id_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.exec_id_prefix = Some(prefix.into());
+        self
+    }
+
+    /// Only runs with the start source `source`. `unknown` also matches a
+    /// run with no source.
+    #[must_use]
+    pub fn start_source(mut self, source: impl Into<String>) -> Self {
+        self.start_source = Some(source.into());
         self
     }
 
@@ -297,10 +333,17 @@ impl ExecutionFilter {
         self
     }
 
-    /// Only rows before `cursor`.
+    /// Only rows past `cursor`, in the order of the listing.
     #[must_use]
     pub const fn before(mut self, cursor: ListCursor) -> Self {
         self.before = Some(cursor);
+        self
+    }
+
+    /// Read the rows in `order`.
+    #[must_use]
+    pub const fn order(mut self, order: ListOrder) -> Self {
+        self.order = order;
         self
     }
 
@@ -1063,6 +1106,18 @@ impl SqliteReader {
         crate::operator::queue_task_counts(&self.conn, now)
     }
 
+    /// The claimable activity tasks of each queue, by queue name, as the
+    /// Postgres shard health report counts them. A task is claimable when it
+    /// is `PENDING`, due at `now`, inside its close deadline, not held, and
+    /// its run is not `PAUSED`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn claimable_pending_by_queue(&self, now: Timestamp) -> SqliteResult<Vec<(String, i64)>> {
+        crate::operator::claimable_pending_by_queue(&self.conn, now)
+    }
+
     /// The ids of the `RUNNING` activity tasks, in id order, at most
     /// `limit`.
     ///
@@ -1400,15 +1455,43 @@ fn build_query(
         select.extend(PAYLOAD_COLUMNS.map(column));
     }
 
-    let mut params = vec![Param::Integer(
-        filter.before.map_or(i64::MAX, ListCursor::raw),
-    )];
     // The cursor is a bound, and not `(? IS NULL OR rowid < ?)`. The planner
     // cannot seek on an `OR`. The largest `rowid` stands in for no cursor,
-    // and no insert counter reaches it.
-    let mut terms = vec!["rowid < ?1".to_string()];
+    // and no insert counter reaches it. An insert counter starts at 1, so
+    // zero stands in for no cursor of the oldest-first order.
+    let (start, past, direction) = match filter.order {
+        ListOrder::NewestFirst => (i64::MAX, "<", "DESC"),
+        ListOrder::OldestFirst => (0, ">", "ASC"),
+    };
+    let mut params = vec![Param::Integer(filter.before.map_or(start, ListCursor::raw))];
+    let mut terms = vec![format!("rowid {past} ?1")];
+    identity_terms(&column, filter, &mut params, &mut terms);
+    content_terms(&column, filter, &mut params, &mut terms)?;
+    triage_terms(&column, filter, &mut params, &mut terms);
+    progress_term(filter, &mut params, &mut terms);
+    let limit = bind(
+        &mut params,
+        Param::Integer(i64::from(page_size(filter)) + 1),
+    );
+    let sql = format!(
+        "SELECT {} FROM harvest_executions WHERE {} ORDER BY rowid {direction} LIMIT {limit}",
+        select.join(", "),
+        terms.join(" AND ")
+    );
+    Ok((sql, params))
+}
+
+/// Add the terms of the names, the ids and the states of `filter`.
+///
+/// `column` gives the name of a column, or `NULL` when the file lacks it.
+fn identity_terms(
+    column: &impl Fn(&str) -> String,
+    filter: &ExecutionFilter,
+    params: &mut Vec<Param>,
+    terms: &mut Vec<String>,
+) {
     if let Some(name) = &filter.workflow_name {
-        let p = bind(&mut params, Param::Text(name.clone()));
+        let p = bind(params, Param::Text(name.clone()));
         terms.push(format!("cast(workflow_name as blob) = cast({p} as blob)"));
     }
     if filter.exclude_canaries {
@@ -1416,11 +1499,17 @@ fn build_query(
     }
     if let Some(exec_id) = &filter.exec_id {
         // A plain compare, so the primary key answers it.
-        let p = bind(&mut params, Param::Text(exec_id.clone()));
+        let p = bind(params, Param::Text(exec_id.clone()));
         terms.push(format!("exec_id = {p}"));
     }
+    if let Some(prefix) = &filter.exec_id_prefix {
+        // The `LIKE` of SQLite ignores the case of ASCII letters, as the
+        // Postgres `ILIKE` does. Both read `%`, `_` and the escape alike.
+        let p = bind(params, Param::Text(format!("{}%", prefix.to_lowercase())));
+        terms.push(format!("exec_id LIKE {p} ESCAPE '\\'"));
+    }
     if let Some(id) = &filter.workflow_id {
-        let p = bind(&mut params, Param::Text(id.clone()));
+        let p = bind(params, Param::Text(id.clone()));
         terms.push(format!(
             "cast({} as blob) = cast({p} as blob)",
             column("workflow_id")
@@ -1428,8 +1517,8 @@ fn build_query(
     }
     if let Some(prefix) = &filter.workflow_id_prefix {
         let len = i64::try_from(prefix.len()).unwrap_or(i64::MAX);
-        let n = bind(&mut params, Param::Integer(len));
-        let p = bind(&mut params, Param::Text(prefix.clone()));
+        let n = bind(params, Param::Integer(len));
+        let p = bind(params, Param::Text(prefix.clone()));
         terms.push(format!(
             "substr(cast({} as blob), 1, {n}) = cast({p} as blob)",
             column("workflow_id")
@@ -1440,7 +1529,7 @@ fn build_query(
             .states
             .iter()
             .map(|state| {
-                let p = bind(&mut params, Param::Text(state.clone()));
+                let p = bind(params, Param::Text(state.clone()));
                 format!("cast({p} as blob)")
             })
             .collect();
@@ -1451,33 +1540,43 @@ fn build_query(
         let state = if any.len() == 1 { "state" } else { "+state" };
         terms.push(format!("cast({state} as blob) IN ({})", any.join(", ")));
     }
+}
+
+/// Add the terms of the start time, the search attributes and the start
+/// source of `filter`.
+///
+/// `column` gives the name of a column, or `NULL` when the file lacks it.
+fn content_terms(
+    column: &impl Fn(&str) -> String,
+    filter: &ExecutionFilter,
+    params: &mut Vec<Param>,
+    terms: &mut Vec<String>,
+) -> SqliteResult<()> {
     let started = column("started_at");
     if let Some(at) = filter.started_after {
-        let p = bind(&mut params, Param::Integer(at.as_microsecond()));
+        let p = bind(params, Param::Integer(at.as_microsecond()));
         terms.push(format!(
             "typeof({started}) = 'integer' AND {started} >= {p}"
         ));
     }
     if let Some(at) = filter.started_before {
-        let p = bind(&mut params, Param::Integer(at.as_microsecond()));
+        let p = bind(params, Param::Integer(at.as_microsecond()));
         terms.push(format!("typeof({started}) = 'integer' AND {started} < {p}"));
     }
     let attrs = column("search_attrs");
     for (key, value) in &filter.search_attributes {
-        terms.push(search_attr_term(&mut params, &attrs, key, value)?);
+        terms.push(search_attr_term(params, &attrs, key, value)?);
     }
-    triage_terms(&column, filter, &mut params, &mut terms);
-    progress_term(filter, &mut params, &mut terms);
-    let limit = bind(
-        &mut params,
-        Param::Integer(i64::from(page_size(filter)) + 1),
-    );
-    let sql = format!(
-        "SELECT {} FROM harvest_executions WHERE {} ORDER BY rowid DESC LIMIT {limit}",
-        select.join(", "),
-        terms.join(" AND ")
-    );
-    Ok((sql, params))
+    if let Some(source) = &filter.start_source {
+        let col = column("start_source");
+        let p = bind(params, Param::Text(source.clone()));
+        terms.push(if source == "unknown" {
+            format!("({col} IS NULL OR {col} = {p})")
+        } else {
+            format!("{col} = {p}")
+        });
+    }
+    Ok(())
 }
 
 /// The term that keeps the canary runs out of a list. The prefix is the
@@ -1697,7 +1796,7 @@ fn json(value: ValueRef<'_>) -> Stored<Value> {
 mod tests {
     use rusqlite::Connection;
 
-    use super::{ExecutionFilter, build_query, present_columns};
+    use super::{ExecutionFilter, ListOrder, build_query, present_columns};
     use crate::schema::SCHEMA;
 
     /// The page query seeks on the cursor and never sorts in a temporary
@@ -1715,10 +1814,12 @@ mod tests {
             .owner("alice")
             .severity("sev1")
             .legal_hold_at(jiff::Timestamp::now())
+            .exec_id_prefix("0a1b")
             .nd_blocked();
-        for payloads in [false, true] {
+        let oldest_first = filter.clone().order(ListOrder::OldestFirst);
+        for (filter, payloads) in [(&filter, false), (&filter, true), (&oldest_first, true)] {
             let (sql, params) =
-                build_query(&present_columns(&conn).unwrap(), &filter, payloads).unwrap();
+                build_query(&present_columns(&conn).unwrap(), filter, payloads).unwrap();
             let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
             let bound: Vec<&dyn rusqlite::ToSql> =
                 params.iter().map(|p| p as &dyn rusqlite::ToSql).collect();
@@ -1729,7 +1830,11 @@ mod tests {
                 .unwrap();
             let plan = plan.join("\n");
             assert!(!plan.contains("TEMP B-TREE"), "{plan}");
-            assert!(plan.contains("rowid<?"), "{plan}");
+            let seek = match filter.order {
+                ListOrder::NewestFirst => "rowid<?",
+                ListOrder::OldestFirst => "rowid>?",
+            };
+            assert!(plan.contains(seek), "{plan}");
         }
     }
 

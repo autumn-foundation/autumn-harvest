@@ -1201,7 +1201,7 @@ pub use crate::version_reads::{
 };
 pub use crate::visibility::{
     DEFAULT_LIST_LIMIT, ExecutionDescription, ExecutionFilter, ExecutionPage, ExecutionSummary,
-    ListCursor, MAX_FILTER_TERMS, MAX_LIST_LIMIT, SqliteReader, Stored,
+    ListCursor, ListOrder, MAX_FILTER_TERMS, MAX_LIST_LIMIT, SqliteReader, Stored,
 };
 pub use crate::workflow_log::{
     LogFilter, LogLine, WORKFLOW_LOG_TRUNCATION_MESSAGE, WORKFLOW_LOG_TRUNCATION_SEQ,

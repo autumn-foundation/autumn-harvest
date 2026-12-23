@@ -779,3 +779,32 @@ after the erasure loses its payload in the same way. Tests:
 `a_done_write_after_an_erasure_holds_no_output_of_the_erased_run` and
 `an_erasure_tombstones_the_payload_of_a_relayed_signal`.
 Postgres has no inbox, so this has no Postgres twin.
+
+**The SQLite run list serves `order`, `started_after`, `started_before`
+and `exec_id_prefix`.** The SQLite `GET /workflows` refused these Postgres
+keys with `400`. One parse in `api::list_keys` now reads them for both
+backends, so a bad value answers the same `400`. `order=asc` reads the
+oldest run first and pages forward. The bound of `started_before` is
+inclusive, and `exec_id_prefix` ignores the letter case, as on Postgres.
+In slot mode the merge keeps the global order of the request. A new slot
+test also covers the stalled list over two slot files. Tests: the
+`list_filter_parity` modules of `sqlite_plugin` and `sqlite_plugin_slots`.
+
+**The SQLite run list serves `failure_cause` and `start_source`.** The
+SQLite `GET /workflows` refused both keys with `400`. The shared parse now
+reads them, so a bad source answers the Postgres `400`. `failure_cause`
+matches the search attribute of that name. `start_source=unknown` also
+matches a run with no source. As on Postgres, the stalled list ignores
+`failure_cause`. Tests: `failure_cause_filters_the_list`,
+`start_source_filters_the_list` and
+`the_cause_and_source_keys_filter_each_slot_file`.
+
+**SQLite serves `GET /admin/shards/health`.** Each Harvest file is one
+shard: shard `0` for a single file, each slot and the control file in slot
+mode. The report has the Postgres shape and runs the Postgres gates on
+each file: schema, worker coverage by queue, the no-live-worker gate on
+claimable tasks, scheduler coverage and dead letters. A slot of another
+host is `unavailable`. `?candidate_shard=` names a missing shard, as on
+Postgres. Tests: `single_shard_ready_state_uses_shard_zero_response_shape`,
+`three_slot_rollout_gate_tracks_missing_added_and_stale_worker_coverage`
+and `an_undriven_slot_reports_stranded_pending`.

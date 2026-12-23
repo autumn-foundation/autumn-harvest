@@ -80,6 +80,7 @@ mod run_tenants;
 mod schedule_backfill;
 mod schedule_forecast;
 mod schedule_history;
+mod shards;
 mod slot_schedules;
 mod slots;
 mod stream_hub;
@@ -127,7 +128,7 @@ pub use wake::SCHEMA_SQL as TENANT_WAKES_SCHEMA_SQL;
 pub use autumn_harvest_sqlite::{
     Admission, AdmittedUpdate, BatchAdmission, DebounceAdmission, ExecutionDescription,
     ExecutionFilter, ExecutionPage, ExecutionSummary, HistoryFilter, HistoryPage, ListCursor,
-    PagedEvent, PausedWorkflowExecution, ResumedWorkflowExecution, SignalDelivery,
+    ListOrder, PagedEvent, PausedWorkflowExecution, ResumedWorkflowExecution, SignalDelivery,
     SignalWithStartOutcome, SqliteError, StartOptions, StartOutcome, Stored, ThrottleAdmission,
 };
 

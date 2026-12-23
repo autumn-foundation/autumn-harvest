@@ -586,3 +586,345 @@ async fn a_history_export_opens_each_slot_file_once() {
     assert_eq!(opens.of(&host, y), 1, "{body}");
     host.close_all().await;
 }
+
+// ── GET /admin/shards/health ─────────────────────────────────────────────────
+
+/// The heartbeat interval of a health test host. The stale window is twice
+/// as long.
+const HEALTH_BEAT: Duration = Duration::from_millis(100);
+
+/// Boot a host of `plugin` with a short heartbeat.
+fn boot_health(
+    dir: &Path,
+    name: &str,
+    plugin: HarvestPlugin,
+    ownership: Option<(&str, &str)>,
+) -> Host {
+    let plugin = plugin.worker(autumn_harvest::builder::WorkerConfig {
+        worker_heartbeat_interval: HEALTH_BEAT,
+        ..autumn_harvest::builder::WorkerConfig::default()
+    });
+    boot_with(dir, name, plugin, ownership, |_config| {})
+}
+
+/// The health report of `host`, once `done` accepts it.
+async fn health_until(host: &Host, done: impl Fn(&Value) -> bool) -> Value {
+    let body = wait_for(&host.client, "/harvest/admin/shards/health", done).await;
+    super::wire_contract::shard_health_shape(&body);
+    body
+}
+
+/// The row of `shard_id` in a health report.
+fn health_row(body: &Value, shard_id: i64) -> &Value {
+    body["shards"]
+        .as_array()
+        .expect("shards is a list")
+        .iter()
+        .find(|row| row["shard_id"] == shard_id)
+        .unwrap_or_else(|| panic!("missing shard {shard_id}: {body}"))
+}
+
+/// The text items of the array `field` of `row`.
+fn texts(row: &Value, field: &str) -> Vec<String> {
+    row[field]
+        .as_array()
+        .unwrap_or_else(|| panic!("{field} is a list: {row}"))
+        .iter()
+        .map(|item| item.as_str().expect("a string").to_owned())
+        .collect()
+}
+
+/// Whether `row` carries the reason code `code`.
+fn has_reason(row: &Value, code: &str) -> bool {
+    texts(row, "reason_codes")
+        .iter()
+        .any(|reason| reason == code)
+}
+
+/// The id of the registry row of `host`, once its first beat lands.
+async fn own_worker(host: &Host) -> String {
+    let rows = wait_for(&host.client, "/harvest/workers", |body| {
+        body.as_array().is_some_and(|rows| !rows.is_empty())
+    })
+    .await;
+    rows[0]["worker_id"].as_str().expect("an id").to_owned()
+}
+
+/// Drain the worker `id` of `host`, and wait until it stopped. Its slot
+/// files then have no driver.
+async fn drain_until_stopped(host: &Host, id: &str) {
+    let deadline = (jiff::Timestamp::now() + jiff::SignedDuration::from_millis(300)).to_string();
+    let response = host
+        .client
+        .post(&format!("/harvest/workers/{id}/drain"))
+        .json(&json!({ "deadline_at": deadline }))
+        .send()
+        .await;
+    response.assert_ok();
+    wait_for(&host.client, &format!("/harvest/workers/{id}"), |row| {
+        row["status"] == "Stopped"
+    })
+    .await;
+}
+
+/// A connection to the control database of `dir`.
+fn control_db(dir: &Path) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open(dir.join("control.db")).expect("control database");
+    conn.busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
+    conn
+}
+
+/// Add the registry row of a sibling process with a heartbeat at
+/// `heartbeat_ms`. It drives no slot now.
+fn seed_sibling(dir: &Path, worker_id: &str, heartbeat_ms: i64) {
+    control_db(dir)
+        .execute(
+            "INSERT INTO harvest_fleet_workers \
+             (worker_id, started_at, last_heartbeat_at, queues, shard_assignments, \
+              max_concurrency, in_flight_count, host, version, status, build_id, labels, \
+              max_concurrent_sessions, in_use_sessions, owner, pid, beat) \
+             VALUES (?1, ?2, ?2, '[\"default\"]', '[]', 4, 0, 'sibling', '0.0.0', 'Active', \
+              '', '{}', 0, 0, 'sibling', 1, 1)",
+            rusqlite::params![worker_id, heartbeat_ms],
+        )
+        .expect("seed a sibling row");
+}
+
+/// Twin of `shard_health_integration::three_shard_rollout_gate_tracks_missing_added_and_stale_worker_coverage`.
+///
+/// Two slots and the control file are three shards. Each is writable, so
+/// each gates the report. A live process may drive each slot of its owner,
+/// so it covers each shard. A drain leaves each queue uncovered. A live
+/// sibling covers the shards again. A stale sibling degrades them.
+#[tokio::test(flavor = "multi_thread")]
+async fn three_slot_rollout_gate_tracks_missing_added_and_stale_worker_coverage() {
+    let dir = tempfile::tempdir().unwrap();
+    let control = dir.path().join("a.harvest.db");
+    let host = boot_health(dir.path(), "a", plugin(2, &control), None);
+    let exec = start(
+        &host.client,
+        "slot_flow",
+        &id_on(2, "slot_flow", slot(8192), "gate"),
+        json!(false),
+    )
+    .await;
+    completed(&host, &exec).await;
+    assert_replays(
+        &slot_harvest(&host, slot(8192)).await,
+        &exec,
+        slot_flow_info(),
+    )
+    .await;
+
+    let body = health_until(&host, |body| body["overall_readiness"] == "ready").await;
+    let shard_ids: Vec<i64> = body["shards"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .filter_map(|row| row["shard_id"].as_i64())
+        .collect();
+    assert_eq!(shard_ids, vec![0, 8192, CONTROL], "{body}");
+    assert_eq!(
+        texts(health_row(&body, 0), "roles"),
+        vec!["readable", "writable", "default"],
+        "{body}"
+    );
+    assert_eq!(
+        texts(health_row(&body, 8192), "roles"),
+        vec!["readable", "writable"],
+        "{body}"
+    );
+    assert_eq!(
+        texts(health_row(&body, CONTROL), "roles"),
+        vec!["readable", "writable"],
+        "{body}"
+    );
+
+    let id = own_worker(&host).await;
+    drain_until_stopped(&host, &id).await;
+    let body = health_until(&host, |body| body["overall_readiness"] == "degraded").await;
+    for shard in [0, 8192, CONTROL] {
+        let row = health_row(&body, shard);
+        assert_eq!(row["readiness"], "degraded", "{row}");
+        assert!(has_reason(row, "worker_queue_uncovered"), "{row}");
+    }
+
+    let later = jiff::Timestamp::now().as_millisecond() + 3_600_000;
+    seed_sibling(dir.path(), "sibling-1", later);
+    let body = health_until(&host, |body| body["overall_readiness"] == "ready").await;
+    for shard in [0, 8192, CONTROL] {
+        assert_eq!(health_row(&body, shard)["readiness"], "ready", "{body}");
+    }
+
+    let earlier = jiff::Timestamp::now().as_millisecond() - 3_600_000;
+    control_db(dir.path())
+        .execute(
+            "UPDATE harvest_fleet_workers SET last_heartbeat_at = ?1 WHERE worker_id = 'sibling-1'",
+            [earlier],
+        )
+        .expect("age the sibling");
+    let body = health_until(&host, |body| {
+        body["overall_readiness"] == "degraded"
+            && body["shards"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().all(|row| row["stale_worker_count"] == 2))
+    })
+    .await;
+    for shard in [0, 8192, CONTROL] {
+        let row = health_row(&body, shard);
+        assert!(has_reason(row, "worker_health_stale"), "{row}");
+        assert!(has_reason(row, "worker_queue_uncovered"), "{row}");
+    }
+    host.close_all().await;
+}
+
+/// Add a `PENDING` task of the queue `default`, due now, to the closed slot
+/// file at `path`. No driver claims it.
+fn strand_task(path: &Path) {
+    let conn = rusqlite::Connection::open(path).expect("the slot file");
+    conn.busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
+    let now = jiff::Timestamp::now().as_millisecond() - 1000;
+    conn.execute(
+        "INSERT INTO harvest_tasks \
+         (task_id, exec_id, activity_id, name, input_json, queue, state, attempt, run_at, \
+          seq, scheduled_at) \
+         VALUES ('stranded-1', ?1, 'activity-1', 'whereami', 'null', 'default', 'PENDING', \
+          0, ?2, 1, ?2)",
+        rusqlite::params![uuid::Uuid::new_v4().to_string(), now],
+    )
+    .expect("a stranded task");
+}
+
+/// Twin of the Postgres stranded-pending gate, `no_live_worker`.
+///
+/// A drained host drives no slot. A slot with a claimable task and no live
+/// process that may drive it reports the stranded task. Its blocking
+/// reason asks to restore the worker, as on Postgres.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_undriven_slot_reports_stranded_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    let control = dir.path().join("a.harvest.db");
+    let host = boot_health(dir.path(), "a", plugin(2, &control), None);
+    let exec = start(
+        &host.client,
+        "slot_flow",
+        &id_on(2, "slot_flow", slot(8192), "strand"),
+        json!(false),
+    )
+    .await;
+    completed(&host, &exec).await;
+    let id = own_worker(&host).await;
+    drain_until_stopped(&host, &id).await;
+    strand_task(&host.slot_file(slot(8192)));
+
+    let body = health_until(&host, |body| {
+        body["shards"].as_array().is_some_and(|rows| {
+            rows.iter()
+                .any(|row| row["queue_depth"]["total_pending"] == 1)
+        })
+    })
+    .await;
+    let stranded = health_row(&body, 8192);
+    assert_eq!(
+        stranded["queue_depth"]["by_queue"]["default"], 1,
+        "{stranded}"
+    );
+    assert_eq!(stranded["readiness"], "degraded", "{stranded}");
+    assert!(has_reason(stranded, "no_live_worker"), "{stranded}");
+    assert!(
+        texts(stranded, "blocking_reasons")
+            .iter()
+            .any(|reason| reason.starts_with("1 claimable task(s) queued")),
+        "{stranded}"
+    );
+    let empty = health_row(&body, 0);
+    assert_eq!(empty["queue_depth"]["total_pending"], 0, "{empty}");
+    assert!(!has_reason(empty, "no_live_worker"), "{empty}");
+    host.close_all().await;
+}
+
+/// A slot that another host owns cannot be read here. It is an unavailable
+/// row, and the rows of this host still report. Twin of
+/// `shard_health_integration::unreachable_shard_returns_partial_health_for_reachable_shards`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slot_of_another_host_is_unreachable_and_the_rest_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = boot_health(
+        dir.path(),
+        "a",
+        plugin(2, &dir.path().join("a.harvest.db")),
+        Some(("host-a", "0-8191")),
+    );
+    let b = boot_health(
+        dir.path(),
+        "b",
+        plugin(2, &dir.path().join("b.harvest.db")),
+        Some(("host-b", "8192-16383")),
+    );
+    start(
+        &b.client,
+        "slot_flow",
+        &id_on(2, "slot_flow", slot(8192), "far"),
+        json!(false),
+    )
+    .await;
+
+    let body = health_until(&a, |body| {
+        health_row(body, 0)["readiness"] == "ready"
+            && health_row(body, 8192)["readiness"] == "unavailable"
+    })
+    .await;
+    assert_eq!(body["overall_readiness"], "unavailable", "{body}");
+    let near = health_row(&body, 0);
+    assert_eq!(near["reachable"], true, "{near}");
+    let far = health_row(&body, 8192);
+    assert_eq!(far["reachable"], false, "{far}");
+    assert_eq!(
+        texts(far, "reason_codes"),
+        vec!["shard_unreachable"],
+        "{far}"
+    );
+    a.close_all().await;
+    b.close_all().await;
+}
+
+/// A slot that holds an active schedule needs a live driver, as a Postgres
+/// shard with schedules needs a running scheduler. Twin of
+/// `shard_health_integration::stale_scheduler_coverage_makes_scheduled_writable_shard_degraded`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slot_with_schedules_needs_a_live_driver() {
+    let dir = tempfile::tempdir().unwrap();
+    let control = dir.path().join("a.harvest.db");
+    let host = boot_health(
+        dir.path(),
+        "a",
+        plugin(2, &control).workflow_schedule(dag_schedule(Duration::from_secs(3600))),
+        None,
+    );
+    let home = router(2).pick_for_dag("slot_dag").as_i32();
+    let body = health_until(&host, |body| {
+        health_row(body, i64::from(home))["scheduler"]["schedule_count"] == 1
+            && body["overall_readiness"] == "ready"
+    })
+    .await;
+    let row = health_row(&body, i64::from(home));
+    assert_eq!(row["scheduler"]["enabled"], true, "{row}");
+    assert_eq!(row["scheduler"]["running"], true, "{row}");
+
+    let id = own_worker(&host).await;
+    drain_until_stopped(&host, &id).await;
+    let body = health_until(&host, |body| {
+        health_row(body, i64::from(home))["scheduler"]["running"] == false
+    })
+    .await;
+    let row = health_row(&body, i64::from(home));
+    assert_eq!(row["scheduler"]["ready"], false, "{row}");
+    assert!(has_reason(row, "scheduler_not_running"), "{row}");
+    let other = if home == 0 { 8192 } else { 0 };
+    let quiet = health_row(&body, other);
+    assert_eq!(quiet["scheduler"]["enabled"], false, "{quiet}");
+    assert!(!has_reason(quiet, "scheduler_not_running"), "{quiet}");
+    host.close_all().await;
+}

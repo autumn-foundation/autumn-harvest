@@ -2501,3 +2501,83 @@ pub fn pinned_row_shape(row: &Value) {
         assert!(row[field].is_string(), "{field} is a string: {row}");
     }
 }
+
+// ── GET /admin/shards/health ─────────────────────────────────────────────────
+
+/// The fields of one row of `GET /admin/shards/health`, sorted.
+const SHARD_HEALTH_ROW_FIELDS: [&str; 16] = [
+    "active_worker_count",
+    "blocking_reasons",
+    "candidate",
+    "dlq",
+    "error_summary",
+    "last_health_sample_time",
+    "queue_depth",
+    "reachable",
+    "readiness",
+    "reason_codes",
+    "roles",
+    "scheduler",
+    "schema",
+    "shard_id",
+    "stale_worker_count",
+    "worker_coverage",
+];
+
+/// The body of `GET /admin/shards/health`: the five top-level fields of the
+/// Postgres contract, and one row per shard in ascending shard order.
+pub fn shard_health_shape(body: &Value) {
+    let object = body.as_object().expect("a health report is an object");
+    let mut fields: Vec<&str> = object.keys().map(String::as_str).collect();
+    fields.sort_unstable();
+    assert_eq!(
+        fields,
+        [
+            "candidate_shard",
+            "freshness_window_secs",
+            "observed_at",
+            "overall_readiness",
+            "shards",
+        ],
+        "{body}"
+    );
+    assert!(is_time(&body["observed_at"]), "{body}");
+    assert!(body["freshness_window_secs"].is_u64(), "{body}");
+    let readiness = ["ready", "degraded", "unavailable"];
+    assert!(
+        readiness.contains(&body["overall_readiness"].as_str().unwrap_or_default()),
+        "{body}"
+    );
+    let rows = body["shards"].as_array().expect("shards is a list");
+    let ids: Vec<i64> = rows
+        .iter()
+        .filter_map(|row| row["shard_id"].as_i64())
+        .collect();
+    assert_eq!(ids.len(), rows.len(), "each row names its shard: {body}");
+    assert!(ids.windows(2).all(|pair| pair[0] < pair[1]), "{body}");
+    for row in rows {
+        let object = row.as_object().expect("a shard row is an object");
+        let mut fields: Vec<&str> = object.keys().map(String::as_str).collect();
+        fields.sort_unstable();
+        assert_eq!(fields, SHARD_HEALTH_ROW_FIELDS, "{row}");
+        assert!(
+            readiness.contains(&row["readiness"].as_str().unwrap_or_default()),
+            "{row}"
+        );
+        for field in ["schema", "scheduler", "queue_depth", "dlq"] {
+            assert!(row[field].is_object(), "{field} is an object: {row}");
+        }
+        assert!(row["schema"]["ready"].is_boolean(), "{row}");
+        assert!(row["scheduler"]["ready"].is_boolean(), "{row}");
+        assert!(row["queue_depth"]["total_pending"].is_i64(), "{row}");
+        assert!(row["queue_depth"]["by_queue"].is_object(), "{row}");
+        for field in [
+            "roles",
+            "worker_coverage",
+            "reason_codes",
+            "blocking_reasons",
+        ] {
+            assert!(row[field].is_array(), "{field} is a list: {row}");
+        }
+    }
+}

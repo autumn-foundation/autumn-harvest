@@ -2103,9 +2103,11 @@ let run = rt.describe(started.exec_id)?;
 ```
 
 - **Filters.** `workflow_name`, `exec_id`, `workflow_id` (exact),
-  `workflow_id_prefix`, `state` (repeat it for several states),
-  `started_after` (inclusive), `started_before` (exclusive) and
-  `search_attribute`. Set filters combine with AND. A filter holds at most
+  `workflow_id_prefix`, `exec_id_prefix` (any letter case, with the
+  wildcards of a SQL `LIKE`), `state` (repeat it for several states),
+  `started_after` (inclusive), `started_before` (exclusive),
+  `search_attribute` and `start_source` (`unknown` also matches a run with
+  no source). Set filters combine with AND. A filter holds at most
   64 states and 64 search attributes. A larger one is
   `SqliteError::InvalidFilter`.
 - **Times.** `started_at` is the `WorkflowStarted` time, to the microsecond.
@@ -2119,6 +2121,8 @@ let run = rt.describe(started.exec_id)?;
   apart.
 - **Pages.** A page holds `limit` rows: 100 by default, cut to the range 1 to
   1000. `next` is the cursor of the next page, or `None` at the end. The
+  newest row comes first. `order(ListOrder::OldestFirst)` reads the oldest
+  row first, and the cursor then reads the rows after it. The
   cursor is the table `rowid`. A `VACUUM` can renumber it, so do not keep a
   cursor across one.
 - **No payloads in a list.** `list_executions` returns no input, output or
@@ -3357,7 +3361,8 @@ implementation does not ship. The silent gaps follow the list.
   Slot mode places each start on a slot file, from each start surface. It
   routes an exec id and a by-id lookup to their file. A list, the count,
   the admin views and the reports read every file, and each row names the
-  shard of its file. A queue or activity hold reaches every file. A
+  shard of its file. `GET /admin/shards/health` reports each file as a
+  shard. A queue or activity hold reaches every file. A
   search, a batch operation, the dead-letter routes and a runtime schedule
   still use the control file only. Slot files have no replica.
 

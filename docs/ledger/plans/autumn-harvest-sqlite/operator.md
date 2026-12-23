@@ -34,6 +34,14 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 |---|---|---|
 | 1 | `SELECT exec_id, parent_exec_id, workflow_name, workflow_id, state, started_at, closed_at, error, ...` | `harvest_executions`: Search on `idx_harvest_executions_parent` |
 
+## `claimable_pending_by_queue`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT t.queue, count(*) FROM harvest_tasks t WHERE t.state = 'PENDING' AND t.run_at <= ?1 AND (...` | `harvest_tasks`: full scan of partial index `idx_harvest_tasks_pending_queue`; `harvest_activity_pauses`: Search on `sqlite_autoindex_harvest_activity_pauses_1`; `harvest_queue_pauses`: Search on `sqlite_autoindex_harvest_queue_pauses_1`; `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
+
 ## `count`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: none.
