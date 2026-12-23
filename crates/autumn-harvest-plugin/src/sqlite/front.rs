@@ -275,6 +275,19 @@ pub trait Forward: Serialize + DeserializeOwned + Into<FrontWrite> + Send + 'sta
     /// root.
     const OUTPUT_PAYLOAD: &'static [&'static str] = &[];
 
+    /// Whether no erasure of one run finds the row. The write can name many
+    /// runs, as a batch does, or hold a payload of no run, as a schedule
+    /// does. The front removes the row of such a write once it holds the
+    /// answer, as it does for a read.
+    const MANY_RUNS: bool = false;
+
+    /// The JSON pointers of the payload fields of this op, from its root.
+    /// The default is [`Self::PAYLOAD`]. A write with a list of payloads
+    /// names one pointer for each item.
+    fn payload(&self) -> Vec<String> {
+        pointers(Self::PAYLOAD)
+    }
+
     /// The run that the write names before its answer, if any.
     fn exec(&self) -> Option<ExecutionId> {
         None
@@ -380,6 +393,13 @@ macro_rules! front_writes {
                 }
             }
 
+            /// Whether the write can name many runs.
+            const fn many_runs(&self) -> bool {
+                match self {
+                    $(Self::$variant(_) => <$write as Forward>::MANY_RUNS),+
+                }
+            }
+
             /// The answer of the write in a file that does not exist.
             fn absent(&self) -> FrontAnswer {
                 match self {
@@ -464,6 +484,46 @@ front_writes! {
     DeleteCalendar(forwarded::DeleteCalendar),
     /// One batch of a run-defaults job on one file.
     TypeDefaultsBatch(super::type_defaults::TypeDefaultsBatch),
+    /// `POST /workflows/batch_reset`.
+    BatchReset(super::batch::BatchReset),
+    /// `POST /workflows/batch_start`, or one slot group of it.
+    BatchStart(super::batch::BatchStart),
+    /// The checks of a slot-mode batch start on the control file.
+    BatchStartRejections(super::batch::BatchStartRejections),
+    /// `POST /batch-operations`.
+    SubmitBatchJob(super::batch::SubmitBatchJob),
+    /// `POST /workflows/{id}/reset`, its dry run and a DAG run retry.
+    ResetRun(super::reset::ResetRun),
+    /// `POST /workflows/{id}/fork`.
+    ForkRun(super::fork_rerun::ForkRun),
+    /// `POST /workflows/{id}/rerun`.
+    RerunRun(super::fork_rerun::RerunRun),
+    /// `PATCH /dags/{dag_name}`, the override fields.
+    DagOverride(super::dags::DagOverride),
+    /// `PATCH /dags/{dag_name}`, the `paused` field.
+    SetDagPaused(super::dags::SetDagPaused),
+    /// `POST /dags/{dag_name}/trigger` and the MCP `start_{dag}` tool.
+    TriggerDag(super::dags::TriggerDag),
+    /// `PATCH /workflows/{id}/triage`.
+    AnnotateWorkflow(super::triage::AnnotateWorkflow),
+    /// `POST /workflows/{id}/erase-payloads`.
+    EraseWorkflow(super::triage::EraseWorkflow),
+    /// The erasure of one trigger target key in the file of its slot.
+    EraseTriggerTarget(super::erase_fleet::EraseTriggerTarget),
+    /// `POST /admin/schedules/workflow`.
+    CreateSchedule(super::ops::CreateSchedule),
+    /// `PATCH /admin/schedules/{id}`.
+    PatchSchedule(super::ops::PatchSchedule),
+    /// `POST /admin/schedules/{id}/pause` and `/resume`.
+    SetSchedulePaused(super::ops::SetSchedulePaused),
+    /// `DELETE /admin/schedules/{id}`.
+    DeleteSchedule(super::ops::DeleteSchedule),
+    /// `POST /admin/schedules/{id}/trigger`.
+    TriggerSchedule(super::ops::TriggerSchedule),
+    /// `POST /admin/schedules/{id}/backfill`.
+    BackfillSchedule(super::schedule_backfill::BackfillSchedule),
+    /// `POST /admin/retention/run-now`.
+    RetentionRunNow(super::ops::RetentionRunNow),
 }
 
 impl Forward for SignalWithStartParams {
@@ -668,9 +728,19 @@ pub enum FrontOp {
 impl FrontOp {
     /// The generic op of the write `write`.
     pub fn write<W: Forward>(write: W) -> Self {
+        let erase = write.payload();
         Self::Write {
             write: write.into(),
-            erase: pointers(W::PAYLOAD),
+            erase,
+        }
+    }
+
+    /// Whether the front removes the row once it holds the answer: a read,
+    /// or a write that no erasure of one run finds.
+    const fn leaves_no_row(&self) -> bool {
+        match self {
+            Self::Write { write, .. } => write.is_read() || write.many_runs(),
+            other => other.is_read(),
         }
     }
 
@@ -1074,10 +1144,36 @@ enum Refusal {
     FairnessCapReached {
         text: String,
     },
+    InvalidBatch {
+        text: String,
+    },
+    BatchTooLarge {
+        text: String,
+    },
+    PayloadTooLarge {
+        payload: String,
+        observed_bytes: u64,
+        cap_bytes: u64,
+    },
+    Rerun {
+        text: String,
+    },
+    InvalidSchedule {
+        text: String,
+    },
+    ScheduleNotFound {
+        name: String,
+    },
+    Unsupported {
+        text: String,
+    },
 }
 
 /// The features that can defer a start. The error holds a static name.
 const DEFERRING_FEATURES: [&str; 3] = ["debounce", "throttle", "batch"];
+
+/// The ingress boundaries of a payload cap. The error holds a static name.
+const PAYLOAD_KINDS: [&str; 4] = ["workflow_input", "signal_payload", "memo", "quota_key"];
 
 impl Refusal {
     /// The fields of `error`, or `None` for an error with no body of its
@@ -1157,6 +1253,21 @@ impl Refusal {
             SqliteError::FairnessCapReached(text) => {
                 Self::FairnessCapReached { text: text.clone() }
             }
+            SqliteError::InvalidBatch(text) => Self::InvalidBatch { text: text.clone() },
+            SqliteError::BatchTooLarge(text) => Self::BatchTooLarge { text: text.clone() },
+            SqliteError::PayloadTooLarge {
+                kind,
+                observed_bytes,
+                cap_bytes,
+            } => Self::PayloadTooLarge {
+                payload: (*kind).to_owned(),
+                observed_bytes: *observed_bytes,
+                cap_bytes: *cap_bytes,
+            },
+            SqliteError::Rerun(text) => Self::Rerun { text: text.clone() },
+            SqliteError::InvalidSchedule(text) => Self::InvalidSchedule { text: text.clone() },
+            SqliteError::ScheduleNotFound(name) => Self::ScheduleNotFound { name: name.clone() },
+            SqliteError::Unsupported(text) => Self::Unsupported { text: text.clone() },
             _ => return None,
         })
     }
@@ -1226,6 +1337,21 @@ impl Refusal {
             Self::InvalidGate { text } => SqliteError::InvalidGate(text),
             Self::GateLimitReached { limit } => SqliteError::GateLimitReached { limit },
             Self::FairnessCapReached { text } => SqliteError::FairnessCapReached(text),
+            Self::InvalidBatch { text } => SqliteError::InvalidBatch(text),
+            Self::BatchTooLarge { text } => SqliteError::BatchTooLarge(text),
+            Self::PayloadTooLarge {
+                payload,
+                observed_bytes,
+                cap_bytes,
+            } => SqliteError::PayloadTooLarge {
+                kind: PAYLOAD_KINDS.into_iter().find(|known| *known == payload)?,
+                observed_bytes,
+                cap_bytes,
+            },
+            Self::Rerun { text } => SqliteError::Rerun(text),
+            Self::InvalidSchedule { text } => SqliteError::InvalidSchedule(text),
+            Self::ScheduleNotFound { name } => SqliteError::ScheduleNotFound(name),
+            Self::Unsupported { text } => SqliteError::Unsupported(text),
         };
         Some(HarvestSqliteError::Sqlite(error))
     }
@@ -1362,9 +1488,10 @@ impl Front {
     async fn call(&self, op: FrontOp) -> Result<FrontAnswer, HarvestSqliteError> {
         let id = format!("front:{}", uuid::Uuid::new_v4());
         let answer = self.exchange(&id, &op).await;
-        // A read leaves no row once the front holds its answer. The prune
-        // removes a row that this delete misses.
-        if op.is_read()
+        // A read leaves no row once the front holds its answer, and neither
+        // does a write of many runs. The prune removes a row that this
+        // delete misses.
+        if op.leaves_no_row()
             && answer.is_ok()
             && let Err(error) = self.inbox.discard(&id).await
         {
@@ -2050,7 +2177,20 @@ mod tests {
             sqlite(SqliteError::FairnessCapReached(
                 "queue has 64 keys".to_owned(),
             )),
+            sqlite(SqliteError::InvalidBatch("no items".to_owned())),
+            sqlite(SqliteError::BatchTooLarge("over 1000 items".to_owned())),
+            sqlite(SqliteError::Rerun("not terminal".to_owned())),
+            sqlite(SqliteError::InvalidSchedule("bad cron".to_owned())),
+            sqlite(SqliteError::ScheduleNotFound("gone".to_owned())),
+            sqlite(SqliteError::Unsupported("not on SQLite".to_owned())),
         ];
+        for kind in PAYLOAD_KINDS {
+            errors.push(sqlite(SqliteError::PayloadTooLarge {
+                kind,
+                observed_bytes: 9,
+                cap_bytes: 8,
+            }));
+        }
         for feature in ["debounce", "throttle", "batch"] {
             errors.push(sqlite(SqliteError::DeferrableStart {
                 workflow: "held".to_owned(),
@@ -2696,5 +2836,48 @@ mod tests {
         );
         assert!(started.elapsed() >= DEADLINE * 2, "the front waits twice");
         assert_eq!(inbox_rows(dir.path()), 1, "the claimed row stays");
+    }
+
+    /// A batch start lists the input and the search attributes of each
+    /// item, and a write of many runs leaves no row.
+    #[test]
+    fn a_batch_start_lists_the_payload_of_each_item() {
+        let item = autumn_harvest::batch_start::BatchStartItem {
+            workflow_name: "flow".to_owned(),
+            workflow_id: None,
+            input: Some(json!({ "secret": 1 })),
+            search_attributes: Some(json!({ "customer": "c-1" })),
+            idempotency_key: None,
+            context_headers: None,
+            priority: None,
+            fairness_key: None,
+        };
+        let request: autumn_harvest_sqlite::BatchStartRequest = serde_json::from_value(json!({
+            "items": [item.clone(), item],
+            "atomic": false,
+        }))
+        .unwrap();
+        let op = FrontOp::write(super::super::batch::BatchStart { request, at: None });
+        assert!(op.leaves_no_row());
+        let FrontOp::Write { erase, .. } = &op else {
+            panic!("not a write: {op:?}");
+        };
+        assert_eq!(
+            erase,
+            &[
+                "/write/request/items/0/input",
+                "/write/request/items/0/search_attributes",
+                "/write/request/items/1/input",
+                "/write/request/items/1/search_attributes",
+            ]
+        );
+        let mut row = serde_json::to_value(&op).unwrap();
+        assert_eq!(FrontOp::erase_json(&mut row), 4, "{row}");
+        assert!(
+            autumn_harvest::erase::is_erasure_tombstone(
+                &row["write"]["request"]["items"][0]["input"]
+            ),
+            "{row}"
+        );
     }
 }

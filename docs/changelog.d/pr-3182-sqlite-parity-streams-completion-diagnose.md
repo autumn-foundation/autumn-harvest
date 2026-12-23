@@ -1275,3 +1275,22 @@ as a shard and the worker registry for the pollers. Each file stores its
 own fairness weights, as each Postgres shard does. A run on SQLite takes
 no fairness key yet, so the claim reads no weight. Tests: the
 `queue_admin_parity` module of the SQLite plugin suite.
+
+**A SQLite front forwards the run and operator writes.** A front process
+sends each of these writes to the driver process through the inbox: a
+batch reset, a batch start in one file, a tenant file or slot mode, a
+batch operation, a reset and its dry run, a fork, a rerun, a DAG patch,
+trigger and retry, the MCP `start_{dag}` tool, a triage patch, an erasure
+and its trigger target cascade, each schedule write and backfill, and a
+retention run-now. The driver renders a refusal, so the status, the body
+and the audit row match those of the driver process. A write of many runs
+or of no run leaves no inbox row. A run-now with retention off answers
+`503` with the summary `no local retention runtime owner` on both
+backends. On SQLite it answered `200`. The `worker_coverage` preflight
+check credits a queue only to a healthy worker row that serves it, so a
+sibling that serves the task market covers its queues. Tests: the
+`a_front_*_as_the_driver_process` and
+`a_front_preflight_credits_the_queues_that_live_processes_serve` tests of
+`sqlite_plugin_processes`, `run_now_with_retention_off_is_a_503` of
+`sqlite_plugin` and `retention_run_now_with_retention_off_is_a_503` of
+`api_scheduler_integration`.

@@ -26,8 +26,10 @@ use autumn_harvest::audit::{
     STATUS_FAILED, STATUS_SUCCEEDED, TARGET_WORKFLOW,
 };
 use autumn_harvest::erase::EraseOutcome;
-use autumn_harvest::{ExecutionId, LegalHoldOutcome, TriagePatch};
-use autumn_harvest_sqlite::SqliteError;
+use autumn_harvest::{
+    ExecutionId, LegalHoldOutcome, TriageFieldChange, TriageOutcome, TriagePatch,
+};
+use autumn_harvest_sqlite::{SqliteError, TriggerTargetElsewhere};
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
 use axum::Json;
@@ -37,12 +39,13 @@ use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::middleware;
 use axum::routing::{patch, post};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-use super::HarvestSqliteError;
 use super::api::{ApiState, map_error, parse_exec};
-use super::forwarded::{ReleaseLegalHold, SetLegalHold};
+use super::forwarded::{Refused, ReleaseLegalHold, Rendered, SetLegalHold, Tri};
+use super::front::Forward;
 use super::ops::{Audit, audit_row};
+use super::{HarvestSqlite, HarvestSqliteError};
 use crate::api::{
     EraseWorkflowPayloadsRequest, HarvestApiState, SetLegalHoldRequest, TriageWorkflowRequest,
     TriageWorkflowResponse, triage_diff_summary, truncate_operator_reason,
@@ -100,10 +103,16 @@ async fn audit_exec(
     audit_row(state, headers, &row, summary.0, summary.1, None).await;
 }
 
-/// The answer of a refused runtime call, as `conflict_from` maps it on
-/// Postgres. An unknown run is a `404`.
-fn refusal(error: SqliteError) -> AutumnError {
-    map_error(HarvestSqliteError::from(error))
+/// The audit summary and the answer of a refused runtime call. The answer
+/// is the one that `conflict_from` gives on Postgres. An unknown run is a
+/// `404`.
+fn refusal(error: SqliteError) -> Refused {
+    let summary = error.to_string();
+    let answer = map_error(HarvestSqliteError::from(error));
+    Refused {
+        summary,
+        answer: Rendered::of_error(&answer),
+    }
 }
 
 /// `PATCH /workflows/{id}/triage`.
@@ -135,23 +144,28 @@ async fn annotate(
             return Err(AutumnError::bad_request_msg(summary));
         }
     };
-    let patch: TriagePatch = request.into();
-    let result = handle
-        .run(move |runtime| runtime.annotate_workflow(exec, patch))
-        .await
-        .map_err(map_error)?;
-    match result {
-        Ok(outcome) => {
-            let summary = triage_diff_summary(&outcome.changed_fields);
+    let write = AnnotateWorkflow {
+        exec,
+        patch: WireTriage::of(request.into()),
+    };
+    match handle.forward(write).await.map_err(map_error)? {
+        Ok(Annotated {
+            mut outcome,
+            changed,
+            summary,
+        }) => {
+            outcome.changed_fields = changed
+                .iter()
+                .filter_map(|field| change_of(field))
+                .collect();
             let status = (STATUS_SUCCEEDED, summary.as_deref());
             audit_exec(&state, &headers, labels, exec, status).await;
             Ok(Json(outcome.into()))
         }
-        Err(error) => {
-            let summary = error.to_string();
-            let status = (STATUS_FAILED, Some(summary.as_str()));
+        Err(refused) => {
+            let status = (STATUS_FAILED, Some(refused.summary.as_str()));
             audit_exec(&state, &headers, labels, exec, status).await;
-            Err(refusal(error))
+            Err(refused.answer.into_error())
         }
     }
 }
@@ -264,7 +278,7 @@ async fn erase_payloads(
     let exec = parse_exec(&id)?;
     let handle = state.handle()?;
     let result = handle
-        .run(move |runtime| runtime.erase_workflow_payloads_in_fleet(exec, &reason))
+        .forward(EraseWorkflow { exec, reason })
         .await
         .map_err(map_error)?;
     let labels = (OP_WORKFLOW_ERASE_PAYLOADS, ERASE_ROUTE);
@@ -275,11 +289,122 @@ async fn erase_payloads(
             audit_exec(&state, &headers, labels, exec, (STATUS_SUCCEEDED, None)).await;
             Ok(Json(outcome))
         }
-        Err(error) => {
-            let summary = error.to_string();
-            let status = (STATUS_FAILED, Some(summary.as_str()));
+        Err(refused) => {
+            let status = (STATUS_FAILED, Some(refused.summary.as_str()));
             audit_exec(&state, &headers, labels, exec, status).await;
-            Err(refusal(error))
+            Err(refused.answer.into_error())
         }
+    }
+}
+
+// ── Forwarded writes ─────────────────────────────────────────────────────────
+
+/// A triage patch on the wire.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireTriage {
+    owner: Tri<String>,
+    severity: Tri<String>,
+    note: Tri<String>,
+}
+
+impl WireTriage {
+    /// The wire form of `patch`.
+    fn of(patch: TriagePatch) -> Self {
+        Self {
+            owner: Tri::of(patch.owner),
+            severity: Tri::of(patch.severity),
+            note: Tri::of(patch.note),
+        }
+    }
+
+    /// The patch of this wire form.
+    fn into_patch(self) -> TriagePatch {
+        TriagePatch {
+            owner: self.owner.into_field(),
+            severity: self.severity.into_field(),
+            note: self.note.into_field(),
+        }
+    }
+}
+
+/// The triage fields of a run, as `annotate_workflow` names them.
+const TRIAGE_FIELDS: [&str; 3] = ["owner", "severity", "note"];
+
+/// The change of the triage field `field`, as the response lists it. The
+/// response names the field only.
+fn change_of(field: &str) -> Option<TriageFieldChange> {
+    let field = TRIAGE_FIELDS.into_iter().find(|known| *known == field)?;
+    Some(TriageFieldChange {
+        field,
+        old: None,
+        new: None,
+    })
+}
+
+/// A triage patch that the driver applied. The outcome keeps its changes
+/// off the wire. So the answer names each changed field and holds the
+/// audit summary of the changes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Annotated {
+    pub outcome: TriageOutcome,
+    pub changed: Vec<String>,
+    pub summary: Option<String>,
+}
+
+/// The triage fields of a run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnnotateWorkflow {
+    pub exec: ExecutionId,
+    pub patch: WireTriage,
+}
+
+impl Forward for AnnotateWorkflow {
+    type Output = Result<Annotated, Refused>;
+
+    fn exec(&self) -> Option<ExecutionId> {
+        Some(self.exec)
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { exec, patch } = self;
+        let patch = patch.into_patch();
+        let result = file
+            .run(move |runtime| runtime.annotate_workflow(exec, patch))
+            .await?;
+        Ok(result
+            .map(|outcome| Annotated {
+                summary: triage_diff_summary(&outcome.changed_fields),
+                changed: outcome
+                    .changed_fields
+                    .iter()
+                    .map(|change| change.field.to_owned())
+                    .collect(),
+                outcome,
+            })
+            .map_err(refusal))
+    }
+}
+
+/// The erasure of the payloads of a run, in its file. The answer lists
+/// each trigger target that another slot file holds.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EraseWorkflow {
+    pub exec: ExecutionId,
+    pub reason: String,
+}
+
+impl Forward for EraseWorkflow {
+    type Output = Result<(EraseOutcome, Vec<TriggerTargetElsewhere>), Refused>;
+
+    fn exec(&self) -> Option<ExecutionId> {
+        Some(self.exec)
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { exec, reason } = self;
+        let result = file
+            .run(move |runtime| runtime.erase_workflow_payloads_in_fleet(exec, &reason))
+            .await?;
+        Ok(result.map_err(refusal))
     }
 }

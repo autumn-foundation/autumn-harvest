@@ -35,7 +35,7 @@ pub const DIVERGENCE_SEARCH_ATTRS: [&str; 6] = [
 ];
 
 /// Outcome of a successful rerun (issue #777).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RerunOutcome {
     /// The brand-new execution started by the re-run.
     pub exec_id: ExecutionId,

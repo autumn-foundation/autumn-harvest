@@ -6,7 +6,7 @@
 //! [`super::front`] explains the design.
 //!
 //! A hold of a queue or of an activity type reaches each file of its
-//! scope, and a request open creates a missing slot file for it. So those
+//! scope. A request open creates a missing slot file for it. So those
 //! writes can create their file, as a start can.
 
 use autumn_harvest::activity_pause::{ActivityPauseOutcome, ActivityResumeOutcome};
@@ -20,6 +20,12 @@ use autumn_harvest_sqlite::{
     PausedWorkflowExecution, RatePacing, ResumedWorkflowExecution, RetryActivityNowOutcome,
     SqliteError, SqliteRuntime, ThrottleBucket, ThrottleOverride,
 };
+use autumn_web::error::AutumnError;
+use autumn_web::middleware::AutumnErrorInfo;
+use autumn_web::reexports::axum;
+use axum::Json;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -29,7 +35,7 @@ use super::handle::{HarvestSqlite, HarvestSqliteError};
 
 /// Run `job` on the driver task of `file`, and fold its store error into
 /// the backend error.
-async fn on_driver<T: Send + 'static>(
+pub(super) async fn on_driver<T: Send + 'static>(
     file: &HarvestSqlite,
     job: impl FnOnce(&mut SqliteRuntime) -> Result<T, SqliteError> + Send + 'static,
 ) -> Result<T, HarvestSqliteError> {
@@ -762,5 +768,139 @@ impl Forward for DeleteCalendar {
     async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
         let Self { name } = self;
         on_driver(file, move |runtime| runtime.delete_calendar(&name)).await
+    }
+}
+
+// ── Answers that a route renders on the driver ───────────────────────────────
+
+/// The HTTP answer of a refusal, in a form that crosses the inbox.
+///
+/// Some routes answer a refusal with a body of their own, or write its text
+/// to the audit row. The driver renders such a refusal, and the front
+/// answers the same status and body. An `AutumnError` keeps its status and
+/// its text. The front builds the error again, so the error filters of the
+/// app see it, as on the driver process.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "form", rename_all = "snake_case")]
+pub enum Rendered {
+    /// An `AutumnError`.
+    Problem { status: u16, message: String },
+    /// A JSON body.
+    Body { status: u16, body: Value },
+}
+
+impl Rendered {
+    /// The wire form of `error`.
+    pub fn of_error(error: &AutumnError) -> Self {
+        Self::Problem {
+            status: error.status().as_u16(),
+            message: error.message(),
+        }
+    }
+
+    /// The wire form of `response`. A body that is not JSON reads as
+    /// `null`. Each route that renders here answers JSON.
+    pub async fn of(response: Response) -> Self {
+        let status = response.status().as_u16();
+        if let Some(info) = response.extensions().get::<AutumnErrorInfo>() {
+            return Self::Problem {
+                status,
+                message: info.message.clone(),
+            };
+        }
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or(Value::Null);
+        Self::Body { status, body }
+    }
+
+    /// The error of this answer. A body keeps its status, and its JSON is
+    /// the text.
+    pub fn into_error(self) -> AutumnError {
+        match self {
+            Self::Problem { status, message } => problem(status, message),
+            Self::Body { status, body } => problem(status, body.to_string()),
+        }
+    }
+}
+
+impl IntoResponse for Rendered {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Problem { status, message } => problem(status, message).into_response(),
+            Self::Body { status, body } => (status_of(status), Json(body)).into_response(),
+        }
+    }
+}
+
+/// The status `status`, or `500` for a number that is not a status.
+fn status_of(status: u16) -> StatusCode {
+    StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// The error with `status` and `message`. The problem type of an
+/// `AutumnError` follows its status, so the body is that of the driver.
+fn problem(status: u16, message: String) -> AutumnError {
+    AutumnError::service_unavailable_msg(message).with_status(status_of(status))
+}
+
+/// A refusal that the driver renders, with the summary of its audit row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Refused {
+    pub summary: String,
+    pub answer: Rendered,
+}
+
+impl Refused {
+    /// The wire form of the audit summary and the answer of a route.
+    pub async fn render((summary, response): (String, Response)) -> Self {
+        Self {
+            summary,
+            answer: Rendered::of(response).await,
+        }
+    }
+
+    /// The audit summary and the answer, as the route writes them.
+    pub fn into_parts(self) -> (String, Response) {
+        (self.summary, self.answer.into_response())
+    }
+}
+
+/// One field of a tri-state patch on the wire.
+///
+/// Serde reads an absent field and a JSON `null` alike. So the wire form
+/// names each of the three states.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", content = "value", rename_all = "snake_case")]
+pub enum Tri<T> {
+    /// The field is absent: keep the stored value.
+    Keep,
+    /// The field is `null`: clear the stored value.
+    Clear,
+    /// The field has a value.
+    Set(T),
+}
+
+impl<T> Tri<T> {
+    /// The wire form of the tri-state field `field`.
+    #[allow(clippy::option_option)]
+    pub fn of(field: Option<Option<T>>) -> Self {
+        match field {
+            None => Self::Keep,
+            Some(None) => Self::Clear,
+            Some(Some(value)) => Self::Set(value),
+        }
+    }
+
+    /// The tri-state field of this wire form.
+    #[allow(clippy::option_option)]
+    pub fn into_field(self) -> Option<Option<T>> {
+        match self {
+            Self::Keep => None,
+            Self::Clear => Some(None),
+            Self::Set(value) => Some(Some(value)),
+        }
     }
 }

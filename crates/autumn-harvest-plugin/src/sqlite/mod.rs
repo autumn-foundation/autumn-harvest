@@ -1460,6 +1460,22 @@ impl WorkersBoot {
             ))
         })?
         .with_declared(self.declared_queues.clone());
+        // A driver serves the queues of its task market, or else the queues
+        // that its config names. With neither, it serves each queue.
+        let registry = if self.front {
+            registry
+        } else {
+            let market = self
+                .registry
+                .relay
+                .as_ref()
+                .and_then(|relay| relay.market());
+            registry.with_own(
+                market
+                    .map(|market| market.served().to_vec())
+                    .or_else(|| self.registry.served_queues.clone()),
+            )
+        };
         let registry = Arc::new(registry);
         let _ = handles.workers.set(Arc::clone(&registry));
         if self.front {

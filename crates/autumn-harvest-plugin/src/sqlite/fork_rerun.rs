@@ -40,11 +40,13 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::api::{ApiState, map_error, parse_exec, rejected_callback_target, write_error};
 use super::fleet::HarvestFleet;
+use super::forwarded::{Refused, on_driver};
+use super::front::Forward;
 use super::ops::{Audit, AuditOutcome, audit_outcome};
 use super::slots::OtherHolder;
 use super::{HarvestSqlite, HarvestSqliteError};
@@ -73,17 +75,6 @@ pub fn routes(flags: &HarvestApiState) -> Router<ApiState> {
 #[derive(Deserialize)]
 pub(super) struct IdParams {
     id: String,
-}
-
-/// Run a runtime call on the driver. A storage error and a refusal are both
-/// the error.
-async fn on_driver<T: Send + 'static>(
-    handle: &HarvestSqlite,
-    job: impl FnOnce(&mut autumn_harvest_sqlite::SqliteRuntime) -> Result<T, SqliteError>
-    + Send
-    + 'static,
-) -> Result<T, HarvestSqliteError> {
-    Ok(handle.run(job).await??)
 }
 
 /// The Postgres not-found error of an unknown source.
@@ -271,17 +262,16 @@ async fn fork_workflow(
             if let (Some(name), Some(source_id), Some(key)) =
                 (name, source_id, request.workflow_id.as_deref())
             {
-                other_files = match other_slot_holder(&state, exec, &name, &source_id, key).await {
-                    OtherHolder::Free => None,
-                    OtherHolder::Held(_) => Some(WorkflowForkError::WorkflowIdInUse {
-                        workflow_id: key.to_owned(),
-                    }),
-                    OtherHolder::Unchecked(files) => Some(unchecked_key_refusal(
-                        key,
-                        hash_slot(&state, exec, &name, key),
-                        &files,
-                    )),
-                };
+                other_files =
+                    match other_slot_holder(&state, exec, &name, &source_id, key).await {
+                        OtherHolder::Free => None,
+                        OtherHolder::Held(_) => Some(KeyRefusal::InUse {
+                            workflow_id: key.to_owned(),
+                        }),
+                        OtherHolder::Unchecked(files) => Some(KeyRefusal::of(
+                            unchecked_key_refusal(key, hash_slot(&state, exec, &name, key), &files),
+                        )),
+                    };
             }
         }
         Err(HarvestSqliteError::Sqlite(SqliteError::ExecutionNotFound(_))) => {}
@@ -291,24 +281,25 @@ async fn fork_workflow(
             return trail.refuse(&target, &summary, response).await;
         }
     }
-    match on_driver(&handle, move |rt| {
-        rt.fork_in_fleet(exec, request, other_files)
-    })
-    .await
-    {
-        Ok(result) => {
+    let write = ForkRun {
+        exec,
+        request,
+        other_files,
+    };
+    let refusal = match handle.forward(write).await {
+        Ok(Ok(result)) => {
             let outcome = AuditOutcome {
                 status: autumn_harvest::audit::STATUS_SUCCEEDED,
                 ..AuditOutcome::default()
             };
             trail.record(&target, outcome).await;
-            (StatusCode::CREATED, Json::<ForkResult>(result)).into_response()
+            return (StatusCode::CREATED, Json::<ForkResult>(result)).into_response();
         }
-        Err(error) => {
-            let (summary, response) = fork_failure(exec, error);
-            trail.refuse(&target, &summary, response).await
-        }
-    }
+        Ok(Err(refused)) => refused.into_parts(),
+        Err(error) => fork_failure(exec, error),
+    };
+    let (summary, response) = refusal;
+    trail.refuse(&target, &summary, response).await
 }
 
 // ── POST /workflows/{id}/rerun ───────────────────────────────────────────────
@@ -504,12 +495,18 @@ async fn rerun_workflow(
     } else {
         None
     };
-    let rerun = SqliteRerunRequest {
-        input_override,
+    let write = RerunRun {
+        exec,
+        input_override: input_override.map(|value| Overridden { value }),
         workflow_id_override: request.workflow_id,
         other_files_refusal,
     };
-    match on_driver(&handle, move |rt| rt.rerun(exec, rerun)).await {
+    let result = match handle.forward(write).await {
+        Ok(Ok(outcome)) => Ok(outcome),
+        Ok(Err(refused)) => Err(refused.into_parts()),
+        Err(error) => Err(rerun_failure(exec, error)),
+    };
+    match result {
         Ok(outcome) => {
             let detail = format!("reran from state {}", outcome.source_prior_state);
             // The row names the shard of the file of the source run.
@@ -522,10 +519,7 @@ async fn rerun_workflow(
             trail.record(&target, row).await;
             (StatusCode::CREATED, Json(rerun_response(outcome))).into_response()
         }
-        Err(error) => {
-            let (summary, response) = rerun_failure(exec, error);
-            trail.refuse(&target, &summary, response).await
-        }
+        Err((summary, response)) => trail.refuse(&target, &summary, response).await,
     }
 }
 
@@ -539,5 +533,126 @@ fn rerun_response(outcome: RerunOutcome) -> RerunWorkflowResponse {
         state: outcome.state,
         reran_from: outcome.reran_from.to_string(),
         source_prior_state: outcome.source_prior_state,
+    }
+}
+
+// ── Forwarded writes ─────────────────────────────────────────────────────────
+
+/// The refusal of a caller key that another slot file holds, or that the
+/// route could not check there.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum KeyRefusal {
+    InUse { workflow_id: String },
+    Refused { message: String },
+}
+
+impl KeyRefusal {
+    /// The wire form of the fork refusal `error`.
+    fn of(error: WorkflowForkError) -> Self {
+        match error {
+            WorkflowForkError::WorkflowIdInUse { workflow_id } => Self::InUse { workflow_id },
+            WorkflowForkError::ShardRefused { message } => Self::Refused { message },
+            other => Self::Refused {
+                message: other.to_string(),
+            },
+        }
+    }
+
+    /// The fork refusal of this wire form.
+    fn into_error(self) -> WorkflowForkError {
+        match self {
+            Self::InUse { workflow_id } => WorkflowForkError::WorkflowIdInUse { workflow_id },
+            Self::Refused { message } => WorkflowForkError::ShardRefused { message },
+        }
+    }
+}
+
+/// A fork of a run. The driver of the file of the source runs it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForkRun {
+    pub exec: ExecutionId,
+    pub request: WorkflowForkRequest,
+    pub other_files: Option<KeyRefusal>,
+}
+
+impl Forward for ForkRun {
+    type Output = Result<ForkResult, Refused>;
+
+    fn exec(&self) -> Option<ExecutionId> {
+        Some(self.exec)
+    }
+
+    fn output_exec(output: &Self::Output) -> Option<ExecutionId> {
+        output.as_ref().ok().map(|result| result.new_exec_id)
+    }
+
+    /// The input of the fork, and the output of each activity override.
+    fn payload(&self) -> Vec<String> {
+        let overrides = (0..self.request.activity_overrides.len())
+            .map(|index| format!("/write/request/activity_overrides/{index}/output"));
+        std::iter::once("/write/request/input".to_owned())
+            .chain(overrides)
+            .collect()
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self {
+            exec,
+            request,
+            other_files,
+        } = self;
+        let other_files = other_files.map(KeyRefusal::into_error);
+        match on_driver(file, move |rt| rt.fork_in_fleet(exec, request, other_files)).await {
+            Ok(result) => Ok(Ok(result)),
+            Err(error) => Ok(Err(Refused::render(fork_failure(exec, error)).await)),
+        }
+    }
+}
+
+/// An input override of a rerun. A JSON `null` is a real override, so the
+/// value has a field of its own.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Overridden {
+    pub value: serde_json::Value,
+}
+
+/// A rerun of a finished run. The driver of the file of the source runs it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RerunRun {
+    pub exec: ExecutionId,
+    pub input_override: Option<Overridden>,
+    pub workflow_id_override: Option<String>,
+    pub other_files_refusal: Option<String>,
+}
+
+impl Forward for RerunRun {
+    type Output = Result<RerunOutcome, Refused>;
+
+    const PAYLOAD: &'static [&'static str] = &["/write/input_override/value"];
+
+    fn exec(&self) -> Option<ExecutionId> {
+        Some(self.exec)
+    }
+
+    fn output_exec(output: &Self::Output) -> Option<ExecutionId> {
+        output.as_ref().ok().map(|outcome| outcome.exec_id)
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self {
+            exec,
+            input_override,
+            workflow_id_override,
+            other_files_refusal,
+        } = self;
+        let rerun = SqliteRerunRequest {
+            input_override: input_override.map(|overridden| overridden.value),
+            workflow_id_override,
+            other_files_refusal,
+        };
+        match on_driver(file, move |rt| rt.rerun(exec, rerun)).await {
+            Ok(outcome) => Ok(Ok(outcome)),
+            Err(error) => Ok(Err(Refused::render(rerun_failure(exec, error)).await)),
+        }
     }
 }

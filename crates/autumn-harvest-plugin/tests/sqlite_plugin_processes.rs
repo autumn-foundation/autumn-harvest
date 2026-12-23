@@ -2429,11 +2429,17 @@ async fn a_front_diagnosis_of_a_running_activity_sees_the_live_driver() {
 }
 
 /// A front preflight finds the writer lock with the sibling that drives the
-/// control file, and the queues that it runs.
+/// control file, and the queues that it runs. The driver serves each
+/// queue of the code, so each queue has a worker.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_front_preflight_finds_the_writer_lock_of_the_driver_process() {
     let dir = tempfile::tempdir().unwrap();
-    let mut driver = Sibling::spawn_with(dir.path(), "drive", &[], &[(BEAT_VAR, "100")]);
+    let mut driver = Sibling::spawn_with(
+        dir.path(),
+        "drive",
+        &[],
+        &[(BEAT_VAR, "100"), (QUEUES_VAR, "default,remote")],
+    );
     let mut front = Sibling::spawn(dir.path(), "front", &[]);
     let status_of = |body: &Value, name: &str| {
         body["checks"]
@@ -4750,9 +4756,10 @@ async fn a_front_triages_a_run_as_the_driver_process() {
     fleet_of(&client).database_fleet().close_all().await;
 }
 
-/// A front writes an API schedule as the driver process does: a create,
-/// an edit, a pause, a resume, a forced trigger, a dry-run backfill and a
-/// delete. Each answer and each audit row is that of the driver process.
+/// A front writes an API schedule as the driver process does. The writes
+/// are a create, an edit, a pause, a resume, a forced trigger, a dry-run
+/// backfill and a delete. Each answer and each audit row is that of the
+/// driver process.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_front_writes_an_api_schedule_as_the_driver_process() {
     let dir = tempfile::tempdir().unwrap();

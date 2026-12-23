@@ -145,6 +145,10 @@ pub struct Workers {
     /// The queues that the code declares. The queue coverage report names
     /// each one that no live worker polls.
     declared: Vec<String>,
+    /// The queues that this process serves when it drives a file. Its own
+    /// row names them only after its first heartbeat. `None` serves each
+    /// queue, as a driver with no task market and no queue list does.
+    own: Option<Vec<String>>,
 }
 
 impl Workers {
@@ -181,6 +185,7 @@ impl Workers {
             owners,
             self_id,
             declared: Vec::new(),
+            own: Some(Vec::new()),
         })
     }
 
@@ -194,6 +199,20 @@ impl Workers {
     /// The queues that the code declares.
     pub(super) fn declared(&self) -> &[String] {
         &self.declared
+    }
+
+    /// The registry with the queues that this process serves when it drives
+    /// a file. `None` serves each queue.
+    #[must_use]
+    pub(super) fn with_own(mut self, own: Option<Vec<String>>) -> Self {
+        self.own = own;
+        self
+    }
+
+    /// The queues that this process serves when it drives a file. `None`
+    /// serves each queue.
+    pub(super) fn own(&self) -> Option<&[String]> {
+        self.own.as_deref()
     }
 
     /// The health of `row` on the clock of this process.
