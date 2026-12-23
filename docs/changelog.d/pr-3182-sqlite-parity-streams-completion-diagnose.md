@@ -1007,6 +1007,22 @@ end and the last change of the beat on the clock of the reader. Tests:
 `a_moving_beat_keeps_the_live_end_ahead`. Postgres compares `sticky_until`
 with the database clock on each side, so it needs no change.
 
+**The lapsed worker test follows the stale rule of the SQLite registry.**
+`a_lapsed_worker_pins_no_run` read the pinned list of a crashed worker in
+its first read of the row. The first read starts the stale window on the
+clock of the reader, so the list still pinned the run for one window. The
+detail read the worker as healthy in that window too, so the two routes
+agreed, and the test was wrong. A first read must not flag a row on its
+heartbeat time alone, because the task market reads the same witness. A
+new process would then return the claims of a live worker whose host clock
+runs behind. The test now waits until the detail reads the worker as stale.
+It then asserts an empty task list, an empty pinned list and a run that is
+still `RUNNING`. The test host sets a stale window of two heartbeats.
+Postgres reads `sticky_until` and the heartbeat on the one database clock,
+so a crashed worker lapses there at once, and a live worker never does.
+SQLite has no shared clock. Its rule keeps the second guarantee and delays
+the first by one window, so Postgres needs no change.
+
 **A front process diagnoses a run from the worker registry.** A process
 with `harvest.worker_enabled = false` asked its own driver for the
 liveness of the run, and it has none. So it reported an orphan or a
@@ -1112,6 +1128,23 @@ copied that gap. Both stalled paths now apply the key, and Postgres uses
 one helper for the three loaders. Tests:
 `test_failure_cause_filters_the_stalled_list` and its SQLite twin
 `the_stalled_list_reads_failure_cause`.
+
+**A SQLite front process forwards each query to the driver process.** A
+query on a front handle sent a command that no driver task reads. So
+`GET` and `POST /workflows/{id}/query/{query_name}`, the two workflow-id
+query routes, `GET /workflows/{id}/queries` and the agent state read
+answered `503` while the driver process was healthy. A query replays the
+run with the workflow code of a runtime, so the front now posts it to the
+inbox, as a write goes. The answer and each refusal are those of the
+driver process. A query writes no applied row, and the front deletes its
+row once it reads the answer. An erasure tombstones the args and the
+answer of a query row that is still there. A driver now refuses a front op
+that its build does not know at once, so a newer front never waits to its
+deadline. Tests: `a_front_query_answers_as_the_driver_process`,
+`a_front_lists_the_query_names_of_the_driver_process`,
+`a_front_query_refusal_answers_as_the_driver_process`,
+`a_front_query_round_trips_and_leaves_no_record` and
+`a_drain_refuses_a_front_op_of_a_newer_build`.
 
 **A SQLite slot fleet routes decisions by queue, and the boot honours
 `[harvest.worker] queues`.** A driver decides only the runs of its served

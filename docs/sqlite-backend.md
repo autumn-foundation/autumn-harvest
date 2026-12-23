@@ -3289,6 +3289,14 @@ write ──► post (front id, file key, op) to harvest_fleet_inbox: PENDING
 - **The writes are start, signal, cancel, terminate and update.** Each one
   runs on the driver through the same call as a request there. So the
   answer, a refusal included, is the answer of the driver.
+- **A query goes the same way.** A query and the list of query names
+  replay the run with the workflow code of a runtime, so the front sends
+  each one to the driver. A query only reads. The driver records no
+  applied row for it, and the front deletes its row once it reads the
+  answer.
+- **A newer op gets a refusal.** A driver refuses at once a front op that
+  its build does not know, with `503`. A driver of a build before the
+  query op skips the row, so the front answers `503` at its deadline.
 - **A write waits ten seconds at most.** A front with no answer by then
   withdraws its row and answers `503` with `Retry-After`. A withdrawn row
   never applies. A row that the driver took before the withdraw still
@@ -3297,8 +3305,9 @@ write ──► post (front id, file key, op) to harvest_fleet_inbox: PENDING
   `harvest_inbox_applied` of the file before the DONE write. The next drain
   answers the stored outcome.
 - **An erasure reaches the inbox.** Each row of a front write names its
-  run. An erasure of the run tombstones the input or the payload in the op,
-  and the output of an update in the answer. See
+  run. An erasure of the run tombstones the input, the payload or the
+  query args in the op, and the output of an update or a query in the
+  answer. See
   [The inbox of the control database](#the-inbox-of-the-control-database).
 - **A read sees a restore.** Each read opens a new reader, so a read after
   a restore reads the restored file, never the old inode.

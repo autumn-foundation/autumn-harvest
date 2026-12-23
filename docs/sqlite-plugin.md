@@ -556,6 +556,17 @@ directory `app.harvest-slots`.
   - `GET /admin/preflight` passes `writer_lock`, `shard_availability` and
     `worker_coverage` when a healthy row drives the file, and names its
     worker. With no such row, each of the three fails.
+- **A front forwards each query to the driver process.** A query replays
+  the run with the workflow code and the state of a runtime, which only
+  the driver holds. So `GET` and `POST /workflows/{id}/query/{query_name}`,
+  the two workflow-id query routes, `GET /workflows/{id}/queries` and the
+  agent state read go through the inbox, as a write does. The answer and
+  each refusal are those of the driver process. The driver records no
+  applied row for a query, and the front removes its inbox row once it
+  reads the answer. A driver of an older build does not know the query
+  op, so the front answers `503` with `Retry-After` at its deadline. A
+  driver of this build or later refuses an op that it does not know at
+  once.
 - **A front answers for what lives in the memory of the driver.**
   `GET /admin/retention` answers no shard and `placed_elsewhere: true`, as
   a Postgres process with no janitor does. `GET /admin/circuits` answers
@@ -587,8 +598,8 @@ ops that a restored file lacks. A single-file deployment prunes them, and
 their applied rows, in the drain loop of its control file. A takeover after that window can lose an
 apply. An erasure of a run tombstones each payload copy of it in the inbox
 and in the applied set of its file. These are the input of a front start,
-the payload of a signal, the input and the output of an update, and the
-output of an await. Each row stays, so a second post still changes nothing.
+the payload of a signal, the input and the output of an update, the args
+and the answer of a front query, and the output of an await. Each row stays, so a second post still changes nothing.
 A DONE write that comes after the erasure tombstones its row too, and so
 does a late record in the applied set. A single-file deployment with a
 control database erases the copies in its inbox in the same way.
