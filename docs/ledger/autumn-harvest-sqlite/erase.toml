@@ -31,6 +31,13 @@ kind = ["read", "write"]
 tables = ["harvest_completion_trigger_fires", "harvest_completion_trigger_outbox"]
 measured = "unmeasured"
 
+["run_erased"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+
 ["gate_row"]
 driver = "per_request"
 backend = ["sqlite"]
