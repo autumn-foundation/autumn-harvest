@@ -1669,7 +1669,10 @@ async fn an_erasure_tombstones_the_inbox_copies_of_a_front_start_and_signal() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    assert!(body["failures"].as_array().is_none_or(Vec::is_empty), "{body}");
+    assert!(
+        body["failures"].as_array().is_none_or(Vec::is_empty),
+        "{body}"
+    );
 
     let rows = inbox_rows(dir.path());
     assert_eq!(rows.len(), 2, "each row stays: {rows:?}");

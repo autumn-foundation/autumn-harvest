@@ -21,11 +21,12 @@
 //! A tenant file and a lone file have no slot. They start each target in
 //! themselves, so their erasure lists no target elsewhere.
 //!
-//! The inbox of the control database keeps the outcome of each relayed
-//! await, with the output of its target. After the files, the route
-//! tombstones that output for each erased run, as each file does for its
-//! applied set. Each row stays, so a retry of the relay still reads a final
-//! outcome.
+//! The inbox of the control database keeps payload copies of a run. The op
+//! of a signal holds its payload, and the op of a front start or update
+//! holds its input. The outcome of an await or of a front update holds an
+//! output. After the files, the route tombstones those copies for each
+//! erased run, as each file does for its applied set. Each row stays, so a
+//! retry of the relay or of a front still reads a final outcome.
 
 use std::collections::HashSet;
 
@@ -81,8 +82,8 @@ pub(super) async fn reach(
     }
 }
 
-/// Tombstone the output that the inbox of the control database holds for
-/// each run that `outcome` erased.
+/// Tombstone the payload copies that the inbox of the control database
+/// holds for each run that `outcome` erased.
 ///
 /// A failure joins the failures of the root, so the caller sees that a copy
 /// of the output stays. An app with no inbox has nothing to erase.
@@ -95,7 +96,7 @@ pub(super) async fn erase_inbox_outcomes(state: &ApiState, outcome: &mut EraseOu
     if let Err(reason) = inbox.erase_outcomes(&runs).await {
         outcome.failures.push(EraseFailure {
             execution_id: outcome.execution_id.clone(),
-            reason: format!("the inbox of the control database keeps an await outcome: {reason}"),
+            reason: format!("the inbox of the control database keeps a payload copy: {reason}"),
         });
     }
 }

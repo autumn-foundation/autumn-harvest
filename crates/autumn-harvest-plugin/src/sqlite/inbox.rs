@@ -65,9 +65,10 @@ use super::handle::{HarvestSqlite, HarvestSqliteError};
 /// Times are epoch milliseconds. `target_key` names the file of the target,
 /// and `routing_slot` lets a host read the rows of its own slot ranges only.
 /// `op` and `outcome` hold JSON. `epoch` is the ownership epoch of the DONE
-/// write, or 0. `target_exec` names the run whose data the outcome holds, so
-/// an erasure of that run finds the row. [`Inbox::open`] adds it to an older
-/// table, and builds its index after it.
+/// write, or 0. `target_exec` names the run whose data the row holds, so an
+/// erasure of that run finds the row. A post sets it when the op names a
+/// run, and the DONE write sets it from the answer. [`Inbox::open`] adds it
+/// to an older table, and builds its index after it.
 pub const SCHEMA_SQL: &str = "\
 CREATE TABLE IF NOT EXISTS harvest_fleet_inbox (
     delivery_id  TEXT   PRIMARY KEY,
@@ -101,16 +102,17 @@ const ADD_TARGET_SQL: &str = "ALTER TABLE harvest_fleet_inbox ADD COLUMN target_
 const TARGET_INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS idx_harvest_fleet_inbox_target \
      ON harvest_fleet_inbox (target_exec) WHERE target_exec IS NOT NULL";
 
-/// The outcomes that hold data of a run.
-const OF_TARGET_SQL: &str = "SELECT delivery_id, outcome FROM harvest_fleet_inbox \
-     WHERE target_exec = ? AND outcome IS NOT NULL";
+/// The rows that hold data of a run, in either state.
+const OF_TARGET_SQL: &str = "SELECT delivery_id, op, outcome FROM harvest_fleet_inbox \
+     WHERE target_exec = ?";
 
-/// Replace the outcome of a row with its tombstoned form.
-const ERASE_SQL: &str = "UPDATE harvest_fleet_inbox SET outcome = ? WHERE delivery_id = ?";
+/// Replace the op and the outcome of a row with their tombstoned forms.
+const ERASE_SQL: &str = "UPDATE harvest_fleet_inbox SET op = ?, outcome = ? WHERE delivery_id = ?";
 
 /// Post a row. A second post of the same delivery id changes nothing.
 const POST_SQL: &str = "INSERT INTO harvest_fleet_inbox \
-     (delivery_id, target_key, routing_slot, op, posted_at) VALUES (?, ?, ?, ?, ?) \
+     (delivery_id, target_key, routing_slot, op, posted_at, target_exec) \
+     VALUES (?, ?, ?, ?, ?, ?) \
      ON CONFLICT (delivery_id) DO NOTHING";
 
 /// The outcome of a DONE row.
@@ -118,16 +120,18 @@ const OUTCOME_SQL: &str =
     "SELECT outcome FROM harvest_fleet_inbox WHERE delivery_id = ? AND state = 'DONE'";
 
 /// Mark a row DONE, under the epoch rule. An ownership epoch only grows.
-/// A write under an older epoch than the row changes nothing.
+/// A write under an older epoch than the row changes nothing. A write that
+/// names no run keeps the run of the post.
 const DONE_SQL: &str = "UPDATE harvest_fleet_inbox \
-     SET state = 'DONE', outcome = ?, target_exec = ?, epoch = ?, done_at = ? \
+     SET state = 'DONE', outcome = ?, target_exec = COALESCE(?, target_exec), epoch = ?, \
+     done_at = ? \
      WHERE delivery_id = ? AND epoch <= ?";
 
 /// Put a DONE miss back to PENDING. The row keeps its post time, so the
-/// drain cursor reaches it in its old place. The outcome check makes the
-/// write lose to any other DONE write.
+/// drain cursor reaches it in its old place. It keeps the run of the post
+/// too. The outcome check makes the write lose to any other DONE write.
 const REARM_SQL: &str = "UPDATE harvest_fleet_inbox \
-     SET state = 'PENDING', outcome = NULL, target_exec = NULL, done_at = NULL \
+     SET state = 'PENDING', outcome = NULL, done_at = NULL \
      WHERE delivery_id = ? AND state = 'DONE' AND outcome = ?";
 
 /// One page of the PENDING rows of a file, after a cursor, oldest first.
@@ -353,8 +357,9 @@ impl Inbox {
         slot: i64,
         op: &InboxOp,
     ) -> Result<(), String> {
+        let target = op.target();
         let op = serde_json::to_string(op).map_err(|error| format!("inbox post: {error}"))?;
-        self.post_json(id, name, slot, op).await
+        self.post_json(id, (name, slot), op, Some(target)).await
     }
 
     /// Post the front op `op` for the file `name`, whose routing slot is
@@ -370,8 +375,9 @@ impl Inbox {
         slot: i64,
         op: &FrontOp,
     ) -> Result<(), String> {
+        let target = op.exec();
         let op = serde_json::to_string(op).map_err(|error| format!("inbox post: {error}"))?;
-        self.post_json(id, name, slot, op).await
+        self.post_json(id, (name, slot), op, target).await
     }
 
     /// Withdraw the PENDING row `id`. Returns `false` when the row is DONE
@@ -390,9 +396,16 @@ impl Inbox {
         .map(|changed| changed > 0)
     }
 
-    /// Post the op JSON `op` for the file `name`. A row of the id that
-    /// exists stays as it is.
-    async fn post_json(&self, id: &str, name: &str, slot: i64, op: String) -> Result<(), String> {
+    /// Post the op JSON `op` for the file and routing slot `file`. `target`
+    /// names the run of the op, if any. A row of the id that exists stays
+    /// as it is.
+    async fn post_json(
+        &self,
+        id: &str,
+        (name, slot): (&str, i64),
+        op: String,
+        target: Option<ExecutionId>,
+    ) -> Result<(), String> {
         let (id, name) = (id.to_owned(), name.to_owned());
         let now = now_ms();
         self.write(
@@ -402,7 +415,8 @@ impl Inbox {
                 .bind::<Text, _>(name)
                 .bind::<BigInt, _>(slot)
                 .bind::<Text, _>(op)
-                .bind::<BigInt, _>(now),
+                .bind::<BigInt, _>(now)
+                .bind::<Nullable<Text>, _>(target.map(|target| target.to_string())),
         )
         .await
         .map(|_| ())
@@ -482,7 +496,7 @@ impl Inbox {
 
     /// Mark the row `id` DONE with `outcome`, under the ownership epoch
     /// `epoch`. `target` names the run whose data the outcome holds, if
-    /// any. Returns `false` when a newer epoch holds the row, or no row has
+    /// any. With no `target`, the row keeps the run of its post. Returns `false` when a newer epoch holds the row, or no row has
     /// the id.
     ///
     /// # Errors
@@ -572,9 +586,7 @@ impl Inbox {
                 cursor = (posted_at, id.clone());
                 let (outcome, target) = match op {
                     None => continue,
-                    Some(Posted::Front(op)) => {
-                        (self.apply_front(file, &name, &id, op).await?, None)
-                    }
+                    Some(Posted::Front(op)) => self.apply_front(file, &name, &id, op).await?,
                     Some(Posted::Relay(op)) => {
                         let row = id.clone();
                         file.run(move |runtime| runtime.apply_inbox_traced(&row, &op))
@@ -600,18 +612,20 @@ impl Inbox {
     }
 
     /// Apply the front row `id` of the file `name` once, through the driver
-    /// handle `file`, and return its outcome.
+    /// handle `file`. Returns its outcome and the run that the answer
+    /// names.
     ///
     /// The applied set of the file goes first. A row that it holds returns
     /// the stored outcome. Otherwise the op runs, and its answer goes to the
-    /// applied set before the DONE write.
+    /// applied set before the DONE write. Each copy names the run, so an
+    /// erasure of the run finds it.
     async fn apply_front(
         &self,
         file: &HarvestSqlite,
         name: &str,
         id: &str,
         op: FrontOp,
-    ) -> Result<InboxOutcome, String> {
+    ) -> Result<(InboxOutcome, Option<ExecutionId>), String> {
         let turn = self.front_turn(name);
         let _turn = turn.lock().await;
         let row = id.to_owned();
@@ -621,18 +635,20 @@ impl Inbox {
             .map_err(|error| error.to_string())?
             .map_err(|error| error.to_string())?;
         if let Some(stored) = stored {
-            return Ok(stored);
+            let target = front_target(&stored);
+            return Ok((stored, target));
         }
         let answer = super::front::apply(file, op).await;
+        let target = answer.exec();
         let value =
             serde_json::to_value(answer).map_err(|error| format!("front answer: {error}"))?;
         let outcome = InboxOutcome::Front(value);
         let (row, record) = (id.to_owned(), outcome.clone());
-        file.run(move |runtime| runtime.record_inbox_applied(&row, &record))
+        file.run(move |runtime| runtime.record_inbox_applied(&row, &record, target))
             .await
             .map_err(|error| error.to_string())?
             .map_err(|error| error.to_string())?;
-        Ok(outcome)
+        Ok((outcome, target))
     }
 
     /// The lock of the front applies of the file `name`.
@@ -797,51 +813,43 @@ impl Inbox {
         Ok(rows.into_iter().map(|row| row.target_key).collect())
     }
 
-    /// Tombstone the payload of each outcome that holds data of a run of
-    /// `runs`. Returns how many rows changed.
+    /// Tombstone each payload copy of a run of `runs`. A copy is in the op
+    /// or the outcome of a row of the run, in either state. Returns how
+    /// many rows changed.
     ///
     /// The erase route calls it after the erasure of the files. Each row
-    /// stays, so a later read of the relay still finds a final outcome.
+    /// stays with its delivery id. So a second post still changes nothing,
+    /// and a later read of the relay or of a front still finds a final
+    /// outcome. One immediate transaction reads and writes each row, so a
+    /// DONE write never meets a half-erased row.
     ///
     /// # Errors
     ///
-    /// Returns a message when a read or a write fails, or an outcome is
-    /// corrupt.
+    /// Returns a message when a read or a write fails, or a row is corrupt.
     pub async fn erase_outcomes(&self, runs: &[String]) -> Result<usize, String> {
-        #[derive(diesel::QueryableByName)]
-        struct Row {
-            #[diesel(sql_type = Text)]
-            delivery_id: String,
-            #[diesel(sql_type = Text)]
-            outcome: String,
-        }
+        let runs = runs.to_vec();
         let mut conn = self
             .pool
             .get()
             .await
             .map_err(|error| format!("inbox erase: no connection: {error}"))?;
-        let mut changed = 0;
-        for run in runs {
-            let rows: Vec<Row> = diesel::sql_query(OF_TARGET_SQL)
-                .bind::<Text, _>(run)
-                .load(&mut *conn)
-                .await
-                .map_err(|error| format!("inbox erase: {error}"))?;
-            for row in rows {
-                let mut outcome: serde_json::Value = serde_json::from_str(&row.outcome)
-                    .map_err(|error| format!("inbox outcome: {error}"))?;
-                if InboxOutcome::erase_json(&mut outcome) == 0 {
-                    continue;
+        conn.spawn_blocking(move |conn| {
+            conn.immediate_transaction(|conn| {
+                let mut changed = 0;
+                for run in &runs {
+                    let rows: Vec<Held> = diesel::RunQueryDsl::load(
+                        diesel::sql_query(OF_TARGET_SQL).bind::<Text, _>(run),
+                        conn,
+                    )?;
+                    for row in rows {
+                        changed += erase_held(conn, row)?;
+                    }
                 }
-                changed += diesel::sql_query(ERASE_SQL)
-                    .bind::<Text, _>(outcome.to_string())
-                    .bind::<Text, _>(row.delivery_id)
-                    .execute(&mut *conn)
-                    .await
-                    .map_err(|error| format!("inbox erase: {error}"))?;
-            }
-        }
-        Ok(changed)
+                Ok(changed)
+            })
+        })
+        .await
+        .map_err(|error| format!("inbox erase: {error}"))
     }
 
     /// The ids of `ids` that the inbox still holds.
@@ -958,6 +966,62 @@ fn parse_op(id: &str, json: &str) -> Option<Posted> {
             tracing::warn!(delivery_id = %id, %error, "an inbox row holds no op that this build reads");
         })
         .ok()
+}
+
+/// The op and the outcome of one row, as JSON text.
+#[derive(diesel::QueryableByName)]
+struct Held {
+    #[diesel(sql_type = Text)]
+    delivery_id: String,
+    #[diesel(sql_type = Text)]
+    op: String,
+    #[diesel(sql_type = Nullable<Text>)]
+    outcome: Option<String>,
+}
+
+/// Tombstone the payload fields of the row `row`, on the connection `conn`
+/// of an open transaction. Returns 1 when the row changed, else 0.
+///
+/// The op of a relay holds the payload of a signal. The op of a front holds
+/// the input of a start or an update, or the payload of a signal. The
+/// outcome holds the output of an await, or of an update of a front.
+fn erase_held(
+    conn: &mut diesel::SqliteConnection,
+    row: Held,
+) -> Result<usize, diesel::result::Error> {
+    let corrupt =
+        |error: serde_json::Error| diesel::result::Error::DeserializationError(Box::new(error));
+    let mut op: serde_json::Value = serde_json::from_str(&row.op).map_err(corrupt)?;
+    let mut outcome: Option<serde_json::Value> = row
+        .outcome
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(corrupt)?;
+    let mut changed = InboxOp::erase_json(&mut op) + FrontOp::erase_json(&mut op);
+    if let Some(outcome) = outcome.as_mut() {
+        changed += InboxOutcome::erase_json(outcome);
+    }
+    if changed == 0 {
+        return Ok(0);
+    }
+    diesel::RunQueryDsl::execute(
+        diesel::sql_query(ERASE_SQL)
+            .bind::<Text, _>(op.to_string())
+            .bind::<Nullable<Text>, _>(outcome.map(|outcome| outcome.to_string()))
+            .bind::<Text, _>(row.delivery_id),
+        conn,
+    )
+}
+
+/// The run that the front answer `outcome` names, if any.
+fn front_target(outcome: &InboxOutcome) -> Option<ExecutionId> {
+    let InboxOutcome::Front(value) = outcome else {
+        return None;
+    };
+    serde_json::from_value::<super::front::FrontAnswer>(value.clone())
+        .ok()
+        .and_then(|answer| answer.exec())
 }
 
 /// The wall clock in epoch milliseconds.
@@ -1797,12 +1861,7 @@ mod tests {
             .expect("the inbox erasure");
 
         // The DONE write of the drain comes last.
-        assert!(
-            inbox
-                .mark_done("await", &outcome, source, 1)
-                .await
-                .unwrap()
-        );
+        assert!(inbox.mark_done("await", &outcome, source, 1).await.unwrap());
         let stored = serde_json::to_string(&inbox.outcome("await").await.unwrap()).unwrap();
         assert!(
             !stored.contains(AWAIT_MARKER),

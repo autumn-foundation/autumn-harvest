@@ -747,3 +747,21 @@ applied rows stayed for good. The control loop now prunes through the
 helper of the sweep, on the same tick and keep window. Test:
 `the_control_loop_prunes_done_rows_and_their_applied_rows`. Postgres has
 no inbox, so this has no Postgres twin.
+
+**A SQLite erasure tombstones the inbox copies of a front write.** A front
+process sends its start, signal and update through the inbox of the control
+database. Each DONE row kept the input or the payload in its op, and the
+answer of an update kept its output. The drain named no run for a front
+row, so an erasure never found it. A post now names the run of its op, and
+the DONE write names the run of the answer. The erasure tombstones the op
+and the outcome of each row of the run, and the applied set of the file
+keeps the run of each front answer too. A relayed signal loses its payload
+in the same way. Each row keeps its delivery id, so a second post still
+changes nothing. A row of an older build names no run, and ages out with
+the keep window. Tests:
+`an_erasure_tombstones_the_inbox_copies_of_a_front_start_and_signal`,
+`the_erasure_form_of_a_front_op_keeps_the_op_readable`,
+`the_erasure_of_an_update_answer_finds_its_output` and
+`an_erasure_tombstones_the_update_output_of_an_applied_front_answer`.
+Postgres applies each write on the shard of the run, so it has no such
+copy.
