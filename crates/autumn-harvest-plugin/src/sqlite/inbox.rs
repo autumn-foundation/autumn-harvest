@@ -661,10 +661,8 @@ impl Inbox {
                 let (outcome, target) = match op {
                     Pending::Unreadable => continue,
                     Pending::UnknownFront(front) => refuse_unknown(&front)?,
-                    Pending::Op(Posted::Front(op)) => {
-                        self.apply_front(file, &name, &id, op).await?
-                    }
-                    Pending::Op(Posted::Relay(op)) => {
+                    Pending::Front(op) => self.apply_front(file, &name, &id, *op).await?,
+                    Pending::Relay(op) => {
                         let row = id.clone();
                         file.run(move |runtime| runtime.apply_inbox_traced(&row, &op))
                             .await
@@ -753,12 +751,12 @@ impl Inbox {
                 let outcome = match op {
                     Pending::Unreadable => continue,
                     Pending::UnknownFront(front) => refuse_unknown(&front)?.0,
-                    Pending::Op(Posted::Relay(op)) => op.not_found(),
-                    Pending::Op(Posted::Front(op)) if op.creates_file() => {
+                    Pending::Relay(op) => op.not_found(),
+                    Pending::Front(op) if op.creates_file() => {
                         start = true;
                         continue;
                     }
-                    Pending::Op(Posted::Front(op)) => {
+                    Pending::Front(op) => {
                         let value = serde_json::to_value(op.absent())
                             .map_err(|error| format!("front answer: {error}"))?;
                         InboxOutcome::Front(value)
@@ -1059,8 +1057,10 @@ impl Inbox {
 /// A PENDING row as this build reads it.
 #[derive(Debug)]
 enum Pending {
-    /// An op that this build reads.
-    Op(Posted),
+    /// A relay op.
+    Relay(InboxOp),
+    /// A front op that this build reads.
+    Front(Box<FrontOp>),
     /// A front op of a newer build: its tag names an op that this build
     /// does not know. The drain answers it with a refusal.
     UnknownFront(String),
@@ -1075,8 +1075,10 @@ enum Pending {
 /// that this build cannot give. Any other row that does not parse stays
 /// with a warning, as before.
 fn pending_of(id: &str, json: &str) -> Pending {
-    if let Some(op) = parse_op(id, json) {
-        return Pending::Op(op);
+    match parse_op(id, json) {
+        Some(Posted::Relay(op)) => return Pending::Relay(op),
+        Some(Posted::Front(op)) => return Pending::Front(Box::new(op)),
+        None => {}
     }
     serde_json::from_str::<serde_json::Value>(json)
         .ok()
