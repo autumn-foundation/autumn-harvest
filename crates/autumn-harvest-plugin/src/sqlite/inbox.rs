@@ -27,6 +27,10 @@
 //!   epoch re-applies each DONE row that the applied set of the file lacks.
 //! - An await of a live run is not final. Its row stays PENDING, and each
 //!   sweep reads the run again.
+//! - A drain reads a bounded number of rows. The next drain of the file
+//!   resumes after the last row, and wraps to the oldest row at the end. So
+//!   pending awaits of live runs never hide a later row. The sweep keeps a
+//!   cursor over the files in the same way.
 //! - A front process posts its writes here too, with a `front` op. The
 //!   driver applies each one through its own handle. See [`super::front`].
 //! - Each commit on the control database wakes the sweep, the relay and
@@ -161,7 +165,7 @@ const PAGES: usize = 64;
 
 /// The page bounds of each pass over the inbox.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Paging {
+pub struct Paging {
     /// The rows of one page.
     page: i64,
     /// The most pages that one pass reads.
@@ -225,7 +229,18 @@ pub struct Inbox {
     watch: Option<ControlWatch>,
     /// The page bounds of each pass.
     paging: Paging,
+    /// The position of the pass over the PENDING rows of each file, after
+    /// the last row that a bounded pass read. A file with no entry starts
+    /// at its oldest row.
+    cursors: std::sync::Mutex<HashMap<String, Cursor>>,
 }
+
+/// A position in the PENDING rows of a file: the post time and the id of
+/// the last row read.
+type Cursor = (i64, String);
+
+/// The position before the oldest row.
+const START: Cursor = (i64::MIN, String::new());
 
 impl std::fmt::Debug for Inbox {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -278,6 +293,7 @@ impl Inbox {
             fronts: std::sync::Mutex::default(),
             watch,
             paging,
+            cursors: std::sync::Mutex::default(),
         })
     }
 
@@ -421,7 +437,9 @@ impl Inbox {
     /// The first drain under a new epoch re-applies the DONE rows of the
     /// last `keep` that the applied set of the file lacks. The drain then
     /// applies each PENDING row once, and marks it DONE under the epoch of
-    /// the open.
+    /// the open. It reads a bounded number of rows, after the last row of
+    /// the drain before. A short page ends the pass, and the next drain
+    /// starts at the oldest row again.
     ///
     /// # Errors
     ///
@@ -463,7 +481,7 @@ impl Inbox {
             .await
             .map_err(|error| error.to_string())?
             .unwrap_or(0);
-        let mut cursor = (i64::MIN, String::new());
+        let mut cursor = self.cursor_of(&name);
         for _ in 0..self.paging.pages {
             let page = self.pending_page(&name, &cursor).await?;
             let last = self.paging.is_short(page.len());
@@ -487,9 +505,11 @@ impl Inbox {
                 }
             }
             if last {
+                cursor = START;
                 break;
             }
         }
+        self.keep_cursor(&name, cursor);
         if let Err(error) = self.forget_applied(file).await {
             tracing::warn!(%error, "cannot forget the old applied rows of a file");
         }
@@ -549,7 +569,7 @@ impl Inbox {
         let name = key.name();
         let mut changed = 0;
         let mut start = false;
-        let mut cursor = (i64::MIN, String::new());
+        let mut cursor = self.cursor_of(&name);
         for _ in 0..self.paging.pages {
             let page = self.pending_page(&name, &cursor).await?;
             let last = self.paging.is_short(page.len());
@@ -573,10 +593,37 @@ impl Inbox {
                 }
             }
             if last {
+                cursor = START;
                 break;
             }
         }
+        self.keep_cursor(&name, cursor);
         Ok((changed, start))
+    }
+
+    /// The position where the next pass over the file `name` starts.
+    fn cursor_of(&self, name: &str) -> Cursor {
+        self.cursors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(name)
+            .cloned()
+            .unwrap_or(START)
+    }
+
+    /// Keep `cursor` as the start of the next pass over the file `name`. A
+    /// pass that reached the end keeps no entry, so the next one starts at
+    /// the oldest row.
+    fn keep_cursor(&self, name: &str, cursor: Cursor) {
+        let mut cursors = self
+            .cursors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cursor == START {
+            cursors.remove(name);
+        } else {
+            cursors.insert(name.to_owned(), cursor);
+        }
     }
 
     /// One page of the PENDING rows of the file `name` after `cursor`. A
@@ -584,7 +631,7 @@ impl Inbox {
     async fn pending_page(
         &self,
         name: &str,
-        cursor: &(i64, String),
+        cursor: &Cursor,
     ) -> Result<Vec<(String, Option<Posted>, i64)>, String> {
         let mut conn = self
             .pool
@@ -849,11 +896,18 @@ async fn add_target_column(conn: &mut RuntimeConnection) -> Result<(), String> {
 pub struct InboxSweep {
     fleet: HarvestFleet,
     inbox: std::sync::Arc<Inbox>,
+    /// The last file key that a bounded sweep read. The next sweep resumes
+    /// after it. An empty key starts at the first file.
+    cursor: std::sync::Mutex<String>,
 }
 
 impl InboxSweep {
     pub const fn new(fleet: HarvestFleet, inbox: std::sync::Arc<Inbox>) -> Self {
-        Self { fleet, inbox }
+        Self {
+            fleet,
+            inbox,
+            cursor: std::sync::Mutex::new(String::new()),
+        }
     }
 
     /// Run a sweep each `every`, and at each commit on the control
@@ -874,6 +928,10 @@ impl InboxSweep {
 
     /// Prune the old DONE rows, then drain each file of the owned slots
     /// that has PENDING rows. Returns how many rows changed.
+    ///
+    /// A sweep reads a bounded number of files, after the last file of the
+    /// sweep before. A short page ends the pass, and the next sweep starts
+    /// at the first file again.
     pub async fn sweep_once(&self) -> usize {
         if let Err(error) = self.inbox.prune().await {
             tracing::warn!(%error, "cannot prune the inbox");
@@ -883,14 +941,18 @@ impl InboxSweep {
             return 0;
         }
         let mut changed = 0;
-        let mut cursor = String::new();
+        let mut cursor = self
+            .cursor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let paging = self.inbox.paging;
         for _ in 0..paging.pages {
             let page = match self.inbox.keys_page(&cursor, ranges.as_deref()).await {
                 Ok(page) => page,
                 Err(error) => {
                     tracing::warn!(%error, "cannot read the inbox");
-                    return changed;
+                    break;
                 }
             };
             let last = paging.is_short(page.len());
@@ -899,9 +961,14 @@ impl InboxSweep {
                 cursor = name;
             }
             if last {
+                cursor.clear();
                 break;
             }
         }
+        *self
+            .cursor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = cursor;
         changed
     }
 

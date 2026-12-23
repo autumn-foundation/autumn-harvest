@@ -2465,6 +2465,10 @@ a retry posts the same row.
 - The relay reads the DONE outcome on a later try, and records it in the
   caller file. An await of a live run is not final, so its row stays
   PENDING until the run ends.
+- A drain of a file reads 64 pages of 64 rows at most. The next drain
+  resumes after the last row, and wraps to the oldest row at the end. So
+  pending awaits of live runs never hide a later row. The sweep keeps a
+  cursor over the files in the same way.
 - A slot that its owner holds no file for answers each row as a missing
   run. The request then fails `target_unknown` after the grace window.
 - DONE rows stay for `rpo_secs + lease_secs`, from `[replication]` and

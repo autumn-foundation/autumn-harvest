@@ -23,7 +23,7 @@ kind = ["write"]
 tables = ["harvest_fleet_inbox"]
 measured = "unmeasured"
 
-["Inbox::open"]
+["Inbox::open_paged"]
 driver = "setup"
 backend = ["postgres", "sqlite"]
 kind = ["ddl"]

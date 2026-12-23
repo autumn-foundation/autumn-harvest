@@ -119,6 +119,6 @@ measured = "unmeasured"
 ["add_inbox_applied_target"]
 driver = "setup"
 backend = ["sqlite"]
-kind = ["ddl"]
+kind = ["ddl", "read"]
 tables = ["harvest_inbox_applied"]
 measured = "unmeasured"

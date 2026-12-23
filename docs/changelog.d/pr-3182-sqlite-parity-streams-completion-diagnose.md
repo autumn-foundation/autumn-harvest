@@ -606,3 +606,13 @@ holds. Before, the applied set grew with no bound. Postgres has no inbox,
 so no twin changes. Tests:
 `an_erasure_tombstones_the_applied_outcome_of_an_await_of_the_run` and
 `an_erasure_tombstones_the_inbox_outcomes_of_an_await_of_the_run`.
+
+**Pending awaits no longer starve the inbox of a file.** A drain of the
+inbox on the control database read 64 pages of 64 rows, from the oldest
+row each time. With that many pending awaits of live runs on one file,
+each drain read the same rows. A later signal, cancel or await of the
+file never applied. Each drain now resumes after the last row of the
+drain before, and wraps to the oldest row at the end. The answer to a
+file with no run and the sweep over the files keep a cursor in the same
+way. Postgres has no inbox, so no twin changes. Test:
+`pending_awaits_beyond_one_drain_never_starve_a_later_signal`.
