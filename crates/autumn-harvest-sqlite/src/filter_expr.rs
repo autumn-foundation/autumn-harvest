@@ -397,4 +397,17 @@ mod tests {
             assert_eq!(kept(&expr), expected, "{expr:?}");
         }
     }
+
+    /// Postgres binds an `IN` list as one array, so its length has no
+    /// limit. SQLite limits the depth of an expression to 1000. A list of
+    /// 600 values must still prepare and keep the rows of each type.
+    #[test]
+    fn a_long_in_list_keeps_the_rows_of_its_postgres_twin() {
+        let mut values: Vec<_> = (0..300).map(|i| json!(format!("v{i}"))).collect();
+        values.extend((2..300).map(|i| json!(i)));
+        values.push(json!("1"));
+        values.push(json!(1.0));
+        let expr = FilterExpr::AttrIn { key: key(), values };
+        assert_eq!(kept(&expr), ["int", "real", "text"]);
+    }
 }
