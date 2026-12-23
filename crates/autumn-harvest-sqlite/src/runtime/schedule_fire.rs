@@ -328,9 +328,8 @@ impl SqliteRuntime {
             return Ok(Outcome::default());
         };
         // A matching gate skips the slot before the tick, as on Postgres.
-        // The skip records its decision and moves the schedule to its next
-        // slot after `now`. It also counts one `harvest.admission.blocked`,
-        // as each gated producer does.
+        // The skip records its decision, counts the block and moves the
+        // schedule to its next slot after `now`.
         let owner = admission.and_then(|p| p.owner);
         if let Some(gate) = admission::gate::blocking_gate(&tx, name, owner)? {
             let detail = json!({ "gate_id": gate.id.to_string(), "reason": gate.reason.as_str() });
@@ -338,8 +337,7 @@ impl SqliteRuntime {
             let next = next_fire_after(&due.cfg.schedule, at(now));
             schedule::set_next(&tx, name, &due.cfg, millis(next))?;
             tx.commit()?;
-            self.record_fire(name, &Outcome::skipped("admission_blocked"));
-            admission::gate::count_block(&*self.metrics, &gate);
+            self.record_gate_skip(name, &gate);
             return Ok(Outcome::default());
         }
         let calendar = due
@@ -409,6 +407,13 @@ impl SqliteRuntime {
         tx.commit()?;
         self.record_fire(name, &outcome);
         Ok(outcome)
+    }
+
+    /// Record the skip of a slot that `gate` blocks: the skip metric and
+    /// one `harvest.admission.blocked`, as on Postgres.
+    fn record_gate_skip(&self, name: &str, gate: &autumn_harvest::admission_gate::AdmissionGate) {
+        self.record_fire(name, &Outcome::skipped("admission_blocked"));
+        admission::gate::count_block(&*self.metrics, gate);
     }
 
     /// Count the runs and the skip of one committed fire or drain, as the

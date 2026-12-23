@@ -1440,13 +1440,7 @@ fn build_query(
         terms.push(search_attr_term(&mut params, &attrs, key, value)?);
     }
     triage_terms(&column, filter, &mut params, &mut terms);
-    if let Some(since) = filter.no_progress_since {
-        let p = bind(&mut params, Param::Integer(since.as_microsecond()));
-        terms.push(format!(
-            "NOT EXISTS (SELECT 1 FROM harvest_events AS ev \
-             WHERE ev.exec_id = harvest_executions.exec_id AND ev.recorded_at >= {p})"
-        ));
-    }
+    progress_term(filter, &mut params, &mut terms);
     let limit = bind(
         &mut params,
         Param::Integer(i64::from(page_size(filter)) + 1),
@@ -1466,6 +1460,18 @@ pub const NOT_A_CANARY: &str = "substr(workflow_name, 1, 22) <> '__harvest_canar
 /// Add the terms of the triage tags and the legal hold of `filter`.
 ///
 /// `column` gives the name of a column, or `NULL` when the file lacks it.
+/// The term of `no_progress_since`: no event of the run is recorded at or
+/// after the bound.
+fn progress_term(filter: &ExecutionFilter, params: &mut Vec<Param>, terms: &mut Vec<String>) {
+    if let Some(since) = filter.no_progress_since {
+        let p = bind(params, Param::Integer(since.as_microsecond()));
+        terms.push(format!(
+            "NOT EXISTS (SELECT 1 FROM harvest_events AS ev \
+             WHERE ev.exec_id = harvest_executions.exec_id AND ev.recorded_at >= {p})"
+        ));
+    }
+}
+
 fn triage_terms(
     column: &impl Fn(&str) -> String,
     filter: &ExecutionFilter,

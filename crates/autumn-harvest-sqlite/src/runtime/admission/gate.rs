@@ -170,6 +170,17 @@ impl SqliteRuntime {
             .and_then(|policy| policy.admission().owner)
     }
 
+    /// [`check`] a new run of `workflow_name` with the owner of its policy,
+    /// on the file and the recorder of this runtime.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`check`].
+    pub(in crate::runtime) fn check_gate(&self, workflow_name: &str) -> SqliteResult<()> {
+        let owner = self.gate_owner(workflow_name);
+        check(&self.conn, &*self.metrics, workflow_name, owner)
+    }
+
     /// Create an admission gate, as the Postgres `create_gate` does.
     ///
     /// A gate blocks each new run that its scope matches until a lift or

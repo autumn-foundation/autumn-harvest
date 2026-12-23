@@ -143,9 +143,8 @@ fn stall_facts(
             ))
         })
         .optional()?;
-    Ok(
-        row.map_or((None, StallFacts::default()), |(newest, facts)| {
-            (newest.map(from_microsecond_clamped), facts)
-        }),
-    )
+    Ok(row.map_or_else(
+        || (None, StallFacts::default()),
+        |(newest, facts)| (newest.map(from_microsecond_clamped), facts),
+    ))
 }
