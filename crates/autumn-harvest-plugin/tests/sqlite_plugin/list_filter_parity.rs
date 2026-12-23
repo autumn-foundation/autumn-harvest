@@ -198,3 +198,83 @@ async fn the_ascending_order_pages_oldest_first() {
         "invalid order 'sideways'; expected 'asc' or 'desc'"
     );
 }
+
+/// Set the start source of `exec` to `source`, or to NULL.
+fn set_start_source(dir: &Path, exec: &str, source: Option<&str>) {
+    raw(dir)
+        .execute(
+            "UPDATE harvest_executions SET start_source = ?2 WHERE exec_id = ?1",
+            rusqlite::params![exec, source],
+        )
+        .unwrap();
+}
+
+/// Twin of `workflow_list_filter_failure_cause`. The key matches the
+/// `failure_cause` search attribute, and a blank value is no filter.
+#[tokio::test(flavor = "multi_thread")]
+async fn failure_cause_filters_the_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let nd = json!({ "search_attrs": {
+        "failure_cause": "non_determinism",
+        "event_index": 3,
+        "expected": "ActivityScheduled",
+        "actual": "TimerStarted",
+    }});
+    done(&client, "lf_quick", "wf-failed-nd", nd).await;
+    let other = json!({ "search_attrs": { "tenant": "acme" } });
+    done(&client, "lf_quick", "wf-failed-other", other).await;
+
+    let (status, body) = get(&client, "/workflows?failure_cause=non_determinism").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(workflow_ids(&body), ["wf-failed-nd"]);
+
+    let (_, body) = get(&client, "/workflows?failure_cause=timeout").await;
+    assert_eq!(body, json!([]));
+    let (_, body) = get(&client, "/workflows?failure_cause=+").await;
+    assert_eq!(workflow_ids(&body).len(), 2, "{body}");
+}
+
+/// Twin of `list_filter_by_start_source_narrows_results` and
+/// `list_filter_rejects_invalid_start_source_with_400`. `unknown` matches
+/// a run with no stored source and a stored `unknown`.
+#[tokio::test(flavor = "multi_thread")]
+async fn start_source_filters_the_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let mut sources = Vec::new();
+    for (id, source) in [
+        ("wf-s1", Some("schedule")),
+        ("wf-s2", Some("schedule")),
+        ("wf-a1", Some("api")),
+        // A run of a file older than the source column has none.
+        ("wf-u1", None),
+        ("wf-u2", Some("unknown")),
+    ] {
+        let exec = done(&client, "lf_quick", id, json!({})).await;
+        sources.push((exec, source));
+    }
+    for (exec, source) in &sources {
+        set_start_source(dir.path(), exec, *source);
+    }
+
+    let (status, body) = get(&client, "/workflows?start_source=schedule").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(workflow_ids(&body), ["wf-s2", "wf-s1"]);
+    // The value ignores the letter case, as on Postgres.
+    let (_, body) = get(&client, "/workflows?start_source=SCHEDULE").await;
+    assert_eq!(workflow_ids(&body), ["wf-s2", "wf-s1"]);
+    let (_, body) = get(&client, "/workflows?start_source=unknown").await;
+    assert_eq!(workflow_ids(&body), ["wf-u2", "wf-u1"]);
+    let (_, body) = get(&client, "/workflows?start_source=api").await;
+    assert_eq!(workflow_ids(&body), ["wf-a1"]);
+    let (_, body) = get(&client, "/workflows?start_source=+").await;
+    assert_eq!(workflow_ids(&body).len(), 5, "{body}");
+
+    let (status, body) = get(&client, "/workflows?start_source=bogus").await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(
+        detail(&body),
+        "invalid start_source 'bogus'; expected a known source or 'unknown'"
+    );
+}

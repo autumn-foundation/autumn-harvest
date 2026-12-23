@@ -166,3 +166,65 @@ async fn the_stalled_list_reads_each_slot_file() {
     assert_eq!(workflow_ids(&body), [far_id]);
     host.close_all().await;
 }
+
+/// `failure_cause` and `start_source` filter each slot file, and the merge
+/// keeps the newest run first. Twin of the Postgres fan-out filter test
+/// `workflow_list_filters_apply_across_shards`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_cause_and_source_keys_filter_each_slot_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 2, None);
+    let mut runs = Vec::new();
+    for (n, raw_slot) in [0, 8192, 0, 8192].into_iter().enumerate() {
+        let id = id_on(2, "slot_flow", slot(raw_slot), &format!("cause{n}"));
+        let cause = if n % 2 == 0 {
+            "non_determinism"
+        } else {
+            "timeout"
+        };
+        let response = host
+            .client
+            .post("/harvest/workflows/slot_flow/start")
+            .json(&json!({
+                "workflow_id": id,
+                "input": false,
+                "search_attrs": { "failure_cause": cause },
+            }))
+            .send()
+            .await;
+        response.assert_status(201);
+        let body: Value = response.json();
+        let exec = body["execution_id"].as_str().unwrap().to_owned();
+        wait_for(
+            &host.client,
+            &format!("/harvest/workflows/{exec}"),
+            |body| body["execution"]["state"] == "COMPLETED",
+        )
+        .await;
+        runs.push((slot(raw_slot), id, exec));
+    }
+    // Runs 0 and 1 come from a schedule. Runs 2 and 3 come from the API.
+    for (n, (on, _, exec)) in runs.iter().enumerate() {
+        let source = if n < 2 { "schedule" } else { "api" };
+        raw(&host.slot_file(*on))
+            .execute(
+                "UPDATE harvest_executions SET start_source = ?2 WHERE exec_id = ?1",
+                rusqlite::params![exec, source],
+            )
+            .unwrap();
+    }
+    let id = |n: usize| runs[n].1.clone();
+
+    let (status, body) = get(&host, "/workflows?failure_cause=non_determinism").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(workflow_ids(&body), [id(2), id(0)]);
+    let (_, body) = get(&host, "/workflows?start_source=schedule").await;
+    assert_eq!(workflow_ids(&body), [id(1), id(0)]);
+    let (_, body) = get(
+        &host,
+        "/workflows?start_source=api&failure_cause=timeout&order=asc",
+    )
+    .await;
+    assert_eq!(workflow_ids(&body), [id(3)]);
+    host.close_all().await;
+}
