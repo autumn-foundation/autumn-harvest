@@ -684,7 +684,12 @@ async fn a_drain_hands_its_slots_to_the_sibling() {
     response.assert_ok();
     let body: Value = response.json();
     assert_eq!(body["outcome"], "accepted", "{body}");
-    assert_eq!(body["shard_ids"], json!([slot.as_i32()]), "{body}");
+    // The sibling booted first, so it drives the control file too.
+    assert_eq!(
+        body["shard_ids"],
+        json!([slot.as_i32(), ShardId::UNENCODED.as_i32()]),
+        "{body}"
+    );
 
     eventually(
         Duration::from_secs(20),

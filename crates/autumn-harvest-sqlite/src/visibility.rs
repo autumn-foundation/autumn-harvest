@@ -1046,6 +1046,16 @@ impl SqliteReader {
         crate::operator::queue_task_counts(&self.conn, now)
     }
 
+    /// The ids of the `RUNNING` activity tasks, in id order, at most
+    /// `limit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn running_task_ids(&self, limit: u32) -> SqliteResult<Vec<String>> {
+        crate::operator::running_task_ids(&self.conn, limit)
+    }
+
     /// The child runs of each of `parents`, oldest start first, as on
     /// Postgres. `limit` caps the rows over all parents.
     ///

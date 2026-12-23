@@ -2,11 +2,14 @@
 //!
 //! Each process writes one row to `harvest_fleet_workers` on the control
 //! database, and a heartbeat task refreshes it. The routes read that table
-//! and answer with the Postgres wire types. A row is stale only when its
-//! heartbeat is old on the clock of the reader and its beat counter stayed
-//! the same for one stale window. So a step of a wall clock does not flag a
-//! live worker. Each case boots an app with a control database and a short
+//! and answer with the Postgres wire types. A row is stale only on two
+//! signs. Its heartbeat is old on the clock of the reader. Its beat counter
+//! stayed the same for one stale window. So a step of a wall clock does not
+//! flag a live worker. Each case boots an app with a control database and a short
 //! heartbeat interval.
+
+// The `#[workflow]` macro reads the unused `_input` through its expansion.
+#![allow(clippy::used_underscore_binding)]
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -20,15 +23,15 @@ use serde_json::{Value, json};
 
 use super::wire_contract as contract;
 
-/// The heartbeat interval of each app. The stale window is twice as long.
-const BEAT: Duration = Duration::from_millis(250);
-
 /// Waits for `go`, so its run stays live.
 #[workflow]
 async fn worker_parked(ctx: &WorkflowContext, _input: Value) -> Result<Value, String> {
     let go = ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
     Ok(json!({ "go": go }))
 }
+
+/// The heartbeat interval of each app. The stale window is twice as long.
+const BEAT: Duration = Duration::from_millis(250);
 
 fn control_pool(
     path: &Path,
