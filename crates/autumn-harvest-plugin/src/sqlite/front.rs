@@ -903,8 +903,8 @@ impl Front {
     /// # Errors
     ///
     /// Returns [`HarvestSqliteError::FrontTimeout`] when no driver takes
-    /// the write in time, [`HarvestSqliteError::FrontUnanswered`] when a
-    /// driver took it but gave no answer in time, or
+    /// the write in time. Returns [`HarvestSqliteError::FrontUnanswered`]
+    /// when a driver took it but gave no answer in time. Returns
     /// [`HarvestSqliteError::Remote`] when the inbox fails.
     async fn call(&self, op: FrontOp) -> Result<FrontAnswer, HarvestSqliteError> {
         let id = format!("front:{}", uuid::Uuid::new_v4());
