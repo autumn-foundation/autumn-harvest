@@ -544,8 +544,8 @@ async fn a_non_default_child_placement_is_refused_and_writes_nothing_to_the_pare
 }
 
 /// An update handler gets the router of the drive, as on Postgres. A drive
-/// has none, so a non-default placement from the handler gets the same
-/// `Config` refusal as the body, even when the runtime holds a router.
+/// has none. So a non-default placement from the handler gets the `Config`
+/// refusal of the body, even when the runtime holds a router.
 #[tokio::test]
 async fn an_update_handler_keeps_the_placement_router_of_the_drive() {
     let (_dir, path) = temp_db();

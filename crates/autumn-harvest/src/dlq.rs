@@ -495,11 +495,11 @@ pub async fn list_dead_letters(
 ///
 /// # Errors
 ///
-/// Returns [`HarvestError::NotFound`] if the DLQ entry does not exist,
-/// [`HarvestError::ExecutionNotFound`] if its run is gone,
-/// [`HarvestError::WorkflowNotRunning`] if its run is not running,
-/// [`HarvestError::Config`] if the stored task type is invalid, or
-/// [`HarvestError::Database`] if requeue/delete work fails.
+/// - [`HarvestError::NotFound`] if the DLQ entry does not exist.
+/// - [`HarvestError::ExecutionNotFound`] if its run is gone.
+/// - [`HarvestError::WorkflowNotRunning`] if its run is not running.
+/// - [`HarvestError::Config`] if the stored task type is invalid.
+/// - [`HarvestError::Database`] if requeue/delete work fails.
 pub async fn replay_dead_letter(
     conn: &mut AsyncPgConnection,
     dead_letter_id: Uuid,
