@@ -1,0 +1,349 @@
+//! Activity tasks of a queue that this process does not serve.
+//!
+//! A Postgres worker claims only the tasks of the queues that it polls.
+//! A `SQLite` driver with a served queue list runs only those tasks inline.
+//! It hands each task of another queue to a remote worker: the publish
+//! marks the task `RUNNING` with a remote mark, and the plugin posts it to
+//! the task market. The driver applies the posted result in one fenced
+//! finalize, as the Postgres worker finalizes a claim.
+//!
+//! Each history replays with `ReplaySucceeded` on the core.
+
+// The `#[workflow]` and `#[activity]` macros need an `async fn`.
+#![allow(clippy::unused_async)]
+
+use std::path::Path;
+use std::time::Duration;
+
+use autumn_harvest::WorkflowEvent;
+use autumn_harvest::policy::RetryPolicy;
+use autumn_harvest::prelude::*;
+use autumn_harvest_sqlite::{RemoteResult, RemoteTask, RunState, SqliteRuntime, run_remote_task};
+use serde_json::json;
+
+use super::dispatch_support::{assert_replays, file_runtime, task_states};
+
+/// Doubles its input on the `remote` queue.
+#[activity(queue = "remote")]
+async fn far(ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    ctx.heartbeat(json!({ "seen": n }))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(n * 2)
+}
+
+/// Adds one on the `default` queue.
+#[activity]
+async fn near(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n + 1)
+}
+
+/// Fails on its first attempt on the `remote` queue, then doubles.
+#[activity(queue = "remote", retry = RetryPolicy::fixed(3, Duration::ZERO))]
+async fn flaky(ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    if ctx.info().attempt == 1 {
+        return Err("first try".to_owned());
+    }
+    Ok(n * 2)
+}
+
+/// Runs [`near`] inline, then [`far`] on the market.
+#[workflow]
+async fn market_flow(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    let near = ctx
+        .execute_activity::<_, i64>(&near_info(), n)
+        .await
+        .map_err(|e| e.to_string())?;
+    ctx.execute_activity::<_, i64>(&far_info(), near)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Runs [`flaky`] on the market.
+#[workflow]
+async fn flaky_flow(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_activity::<_, i64>(&flaky_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// A runtime that serves only `default`.
+fn served(dir: &tempfile::TempDir) -> (SqliteRuntime, std::path::PathBuf) {
+    let (mut rt, path) = file_runtime(dir);
+    register(&mut rt);
+    rt.set_served_queues(Some(vec!["default".to_owned()]));
+    (rt, path)
+}
+
+fn register(rt: &mut SqliteRuntime) {
+    rt.register_workflow(&market_flow_info());
+    rt.register_workflow(&flaky_flow_info());
+    rt.register_activity(&near_info());
+    rt.register_activity(&far_info());
+    rt.register_activity(&flaky_info());
+}
+
+/// Start `market_flow` with 1 and drive it until it waits for [`far`].
+async fn waiting_run(rt: &mut SqliteRuntime) -> ExecutionId {
+    let exec = rt.start_workflow("market_flow", json!(1)).unwrap();
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        !matches!(state, RunState::Completed(_)),
+        "far must not run inline: {state:?}"
+    );
+    exec
+}
+
+/// Run `task` as a remote worker named `worker` would.
+async fn run_remote(task: &RemoteTask, worker: &str) -> RemoteResult {
+    let handler = match task.name.as_str() {
+        "far" => far_info().handler,
+        "flaky" => flaky_info().handler,
+        other => panic!("no remote body for {other}"),
+    };
+    let state = autumn_harvest::context::empty_shared_state();
+    let mut beats = 0;
+    let result = run_remote_task(task, &handler, &state, worker, &mut |_| beats += 1).await;
+    assert_eq!(
+        beats > 0,
+        result.heartbeat.is_some(),
+        "each heartbeat reaches the sink"
+    );
+    result
+}
+
+/// The count of `ActivityStarted` events that `worker` wrote.
+fn starts_by(history: &[WorkflowEvent], worker: &str) -> usize {
+    history
+        .iter()
+        .filter(|event| {
+            matches!(event, WorkflowEvent::ActivityStarted { worker_id, .. }
+                if worker_id.as_str() == worker)
+        })
+        .count()
+}
+
+/// Set one column of the `far` task by hand.
+fn set_far(path: &Path, column: &str, value: &str) {
+    let raw = rusqlite::Connection::open(path).unwrap();
+    raw.execute(
+        &format!("UPDATE harvest_tasks SET {column} = ?1 WHERE name = 'far'"),
+        [value],
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_unserved_task_waits_for_the_market() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, path) = served(&dir);
+    let exec = waiting_run(&mut rt).await;
+    assert_eq!(task_states(&path, exec), vec!["DONE", "PENDING"]);
+
+    let published = rt.publish_remote_tasks(16).unwrap();
+    assert_eq!(published.len(), 1, "{published:?}");
+    let task = &published[0];
+    assert_eq!(
+        (
+            task.name.as_str(),
+            task.queue.as_str(),
+            task.attempt,
+            task.reclaims
+        ),
+        ("far", "remote", 0, 0)
+    );
+    assert_eq!(task.input, json!(2));
+    assert_eq!(task.workflow_type, "market_flow");
+    assert_eq!(task_states(&path, exec), vec!["DONE", "RUNNING"]);
+    assert!(
+        rt.publish_remote_tasks(16).unwrap().is_empty(),
+        "a published task is not published twice"
+    );
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(state, RunState::WaitingDelivery),
+        "a run waits for its remote task: {state:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_served_queue_list_of_none_runs_every_queue_inline() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, _path) = file_runtime(&dir);
+    register(&mut rt);
+    let exec = rt.start_workflow("market_flow", json!(1)).unwrap();
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == &json!(4)),
+        "{state:?}"
+    );
+    assert_eq!(rt.publish_remote_tasks(16).unwrap(), Vec::new());
+}
+
+#[tokio::test]
+async fn a_remote_result_completes_the_run_and_replays() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, path) = served(&dir);
+    let exec = waiting_run(&mut rt).await;
+    let task = rt.publish_remote_tasks(16).unwrap().remove(0);
+
+    let result = run_remote(&task, "worker-b").await;
+    assert_eq!(result.outcome, Ok(json!(4)));
+    assert_eq!(result.heartbeat, Some(json!({ "seen": 2 })));
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+    assert_eq!(task_states(&path, exec), vec!["DONE", "DONE"]);
+
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == &json!(4)),
+        "{state:?}"
+    );
+    let history = rt.load_history(exec).unwrap();
+    assert_eq!(starts_by(&history, "worker-b"), 1, "{history:?}");
+    assert_replays("market_flow", market_flow_info().handler, history).await;
+}
+
+#[tokio::test]
+async fn a_stale_remote_result_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, path) = served(&dir);
+    let exec = waiting_run(&mut rt).await;
+    let task = rt.publish_remote_tasks(16).unwrap().remove(0);
+    let result = run_remote(&task, "worker-b").await;
+
+    let mut stale = result.clone();
+    stale.attempt += 1;
+    assert!(
+        !rt.apply_remote_result(&stale).await.unwrap(),
+        "a result of another attempt changes nothing"
+    );
+    assert_eq!(task_states(&path, exec), vec!["DONE", "RUNNING"]);
+
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+    assert!(
+        !rt.apply_remote_result(&result).await.unwrap(),
+        "a second apply of one result changes nothing"
+    );
+    let history = rt.load_history(exec).unwrap();
+    let completions = history
+        .iter()
+        .filter(|event| matches!(event, WorkflowEvent::ActivityCompleted { .. }))
+        .count();
+    assert_eq!(completions, 2, "near and far complete once each");
+}
+
+#[tokio::test]
+async fn a_failed_remote_attempt_is_published_again_at_the_next_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, _path) = served(&dir);
+    let exec = rt.start_workflow("flaky_flow", json!(3)).unwrap();
+    rt.run_until_blocked(exec).await.unwrap();
+    let first = rt.publish_remote_tasks(16).unwrap().remove(0);
+    let result = run_remote(&first, "worker-b").await;
+    assert!(result.outcome.is_err());
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+
+    let second = rt.publish_remote_tasks(16).unwrap().remove(0);
+    assert_eq!(
+        (second.task_id.as_str(), second.attempt),
+        (first.task_id.as_str(), 1)
+    );
+    assert_eq!(second.last_error.as_deref(), Some("first try"));
+    let result = run_remote(&second, "worker-b").await;
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == &json!(6)),
+        "{state:?}"
+    );
+    let history = rt.load_history(exec).unwrap();
+    assert_replays("flaky_flow", flaky_flow_info().handler, history).await;
+}
+
+#[tokio::test]
+async fn the_open_keeps_a_remote_task_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, path) = served(&dir);
+    let exec = waiting_run(&mut rt).await;
+    let task = rt.publish_remote_tasks(16).unwrap().remove(0);
+    drop(rt);
+
+    let mut rt = SqliteRuntime::open(&path).unwrap();
+    register(&mut rt);
+    rt.set_served_queues(Some(vec!["default".to_owned()]));
+    assert_eq!(
+        task_states(&path, exec),
+        vec!["DONE", "RUNNING"],
+        "only the remote worker or the market returns a remote task"
+    );
+    let running = rt.remote_running_tasks().unwrap();
+    assert_eq!(running.len(), 1);
+    assert_eq!(running[0].key, task.key());
+    let result = run_remote(&task, "worker-b").await;
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_returned_remote_task_is_published_again_with_one_more_reclaim() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, path) = served(&dir);
+    let exec = waiting_run(&mut rt).await;
+    let task = rt.publish_remote_tasks(16).unwrap().remove(0);
+
+    assert!(rt.return_remote_task(&task.key()).unwrap());
+    assert_eq!(task_states(&path, exec), vec!["DONE", "PENDING"]);
+    assert!(
+        !rt.return_remote_task(&task.key()).unwrap(),
+        "a second return changes nothing"
+    );
+    let again = rt.publish_remote_tasks(16).unwrap().remove(0);
+    assert_eq!((again.attempt, again.reclaims), (0, 1));
+
+    let first = run_remote(&task, "worker-a").await;
+    assert!(
+        !rt.apply_remote_result(&first).await.unwrap(),
+        "the result of the returned claim changes nothing"
+    );
+    let result = run_remote(&again, "worker-b").await;
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+    let history = rt.load_history(exec).unwrap();
+    assert_eq!(starts_by(&history, "worker-a"), 0);
+    assert_eq!(starts_by(&history, "worker-b"), 1);
+    assert_replays("market_flow", market_flow_info().handler, history).await;
+}
+
+#[tokio::test]
+async fn a_session_task_is_never_published() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, path) = served(&dir);
+    let exec = waiting_run(&mut rt).await;
+    set_far(&path, "session_id", &uuid::Uuid::new_v4().to_string());
+    assert!(
+        rt.publish_remote_tasks(16).unwrap().is_empty(),
+        "a session task goes only to its session worker"
+    );
+    assert_eq!(task_states(&path, exec), vec!["DONE", "PENDING"]);
+}
+
+#[tokio::test]
+async fn a_quarantined_remote_task_fails_its_activity_with_a_dead_letter() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, path) = served(&dir);
+    let exec = waiting_run(&mut rt).await;
+    let task = rt.publish_remote_tasks(16).unwrap().remove(0);
+
+    let error = "poison pill: crashed 3 workers";
+    assert!(rt.quarantine_remote_task(&task.key(), error).unwrap());
+    assert_eq!(task_states(&path, exec), vec!["DONE", "FAILED"]);
+    assert_eq!(rt.dead_letter_count().unwrap(), 1);
+    assert!(
+        !rt.quarantine_remote_task(&task.key(), error).unwrap(),
+        "a second quarantine changes nothing"
+    );
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::Failed(_)), "{state:?}");
+    let history = rt.load_history(exec).unwrap();
+    assert_replays("market_flow", market_flow_info().handler, history).await;
+}

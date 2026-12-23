@@ -312,6 +312,29 @@ pub async fn drain_ready(
     Ok(produced)
 }
 
+/// Run one remote attempt of `task` with `handler`, as a serving process.
+///
+/// `beat` gets each heartbeat of the body.
+pub async fn run_remote_task(
+    task: &crate::remote_task::RemoteTask,
+    handler: &ContextFn,
+    state: &SharedState,
+    worker_id: &str,
+    beat: &mut (dyn FnMut(&Value) + Send),
+) -> crate::remote_task::RemoteResult {
+    let _ = (handler, state, beat);
+    crate::remote_task::RemoteResult {
+        task_id: task.task_id.clone(),
+        attempt: task.attempt,
+        reclaims: task.reclaims,
+        worker_id: worker_id.to_owned(),
+        outcome: Err(String::new()),
+        heartbeat: None,
+        elapsed_ms: 0,
+        silent: false,
+    }
+}
+
 /// Record the duration and the outcome of one attempt that returned.
 ///
 /// The Postgres worker records both for each attempt whose handler

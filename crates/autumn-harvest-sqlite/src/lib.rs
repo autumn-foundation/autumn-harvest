@@ -1083,6 +1083,7 @@ mod query;
 mod queue;
 mod rate_limit_admin;
 mod refusal;
+pub mod remote_task;
 mod rerun;
 mod reset;
 mod retention;
@@ -1168,6 +1169,7 @@ pub use crate::overlay_log::SqliteOverlayLog;
 pub use crate::payload_scope::{PayloadRefScope, PayloadScopeError, PayloadScopeFuture};
 pub use crate::query::{DEFAULT_QUERY_TIMEOUT, ReplayInput};
 pub use crate::rate_limit_admin::{RateLimitBucketRow, RatePacing};
+pub use crate::remote_task::{RemoteKey, RemoteResult, RemoteRunning, RemoteTask};
 pub use crate::retention::{PURGE_BATCH, PurgeCursor, PurgePolicy, PurgeReport};
 pub use crate::retention_archive::{
     ARCHIVE_BATCH, ArchiveBatch, purge_with_archiver, purge_with_archiver_as_of,
@@ -1207,6 +1209,7 @@ pub use crate::visibility::{
     DEFAULT_LIST_LIMIT, ExecutionDescription, ExecutionFilter, ExecutionPage, ExecutionSummary,
     ListCursor, ListOrder, MAX_FILTER_TERMS, MAX_LIST_LIMIT, SqliteReader, Stored,
 };
+pub use crate::worker::run_remote_task;
 pub use crate::workflow_log::{
     LogFilter, LogLine, WORKFLOW_LOG_TRUNCATION_MESSAGE, WORKFLOW_LOG_TRUNCATION_SEQ,
 };

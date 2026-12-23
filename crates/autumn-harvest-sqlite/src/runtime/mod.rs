@@ -43,6 +43,7 @@ mod queries;
 mod rate_limits;
 mod read;
 mod register;
+mod remote_tasks;
 mod rerun;
 mod reset;
 mod run_default_cache;
