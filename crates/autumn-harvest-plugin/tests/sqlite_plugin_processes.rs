@@ -80,6 +80,9 @@ const SLEEP_VAR: &str = "HARVEST_PROCESSES_CHILD_SLEEP_MS";
 /// milliseconds.
 const DECIDE_VAR: &str = "HARVEST_PROCESSES_CHILD_DECIDE_MS";
 
+/// The build id of the child, if set.
+const BUILD_VAR: &str = "HARVEST_PROCESSES_CHILD_BUILD";
+
 /// The config list of the child, as `[harvest.worker] queues` sets it.
 const WORKER_QUEUES_ENV: &str = "AUTUMN_HARVEST__WORKER__QUEUES";
 
@@ -306,6 +309,20 @@ async fn session_remote_flow(ctx: &WorkflowContext, _input: Value) -> Result<Str
     Ok(out.as_str().unwrap_or_default().to_owned())
 }
 
+/// Adds one to its input, and names the process that runs it.
+#[activity]
+async fn built_step(_ctx: &ActivityContext, n: i64) -> Result<String, String> {
+    Ok(format!("{}:pid-{}", n + 1, std::process::id()))
+}
+
+/// Runs [`built_step`] on the `default` queue.
+#[workflow]
+async fn built_flow(ctx: &WorkflowContext, _input: Value) -> Result<String, String> {
+    ctx.execute_activity::<_, String>(&built_step_info(), 1)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Returns the queue of its run.
 #[workflow]
 async fn tier_flow(ctx: &WorkflowContext, _input: Value) -> Result<String, String> {
@@ -348,6 +365,8 @@ struct Knobs {
     queues: Option<Vec<String>>,
     /// Whether the process hosts worker sessions.
     sessions: bool,
+    /// The build id of the process.
+    build_id: Option<String>,
 }
 
 impl Knobs {
@@ -361,6 +380,7 @@ impl Knobs {
                 .ok()
                 .map(|raw| raw.split(',').map(ToOwned::to_owned).collect()),
             sessions: false,
+            build_id: std::env::var(BUILD_VAR).ok(),
         }
     }
 }
@@ -384,10 +404,11 @@ fn plugin(dir: &Path, scheduled: bool, knobs: &Knobs) -> HarvestPlugin {
             remote_flow,
             session_remote_flow,
             tier_flow,
-            tail_flow
+            tail_flow,
+            built_flow
         ])
         .signals(vec![schema_go()])
-        .activities(activities![stuck, proc_step, pid_step])
+        .activities(activities![stuck, proc_step, pid_step, built_step])
         .dags(dags![proc_dag])
         .sqlite_slots(N)
         .sqlite_path(control_file(dir))
@@ -403,7 +424,14 @@ fn plugin(dir: &Path, scheduled: bool, knobs: &Knobs) -> HarvestPlugin {
     if knobs.sessions {
         worker.max_concurrent_sessions = 4;
     }
-    let plugin = if knobs.beat_ms.is_some() || knobs.queues.is_some() || knobs.sessions {
+    if let Some(build_id) = &knobs.build_id {
+        worker.build_id.clone_from(build_id);
+    }
+    let plugin = if knobs.beat_ms.is_some()
+        || knobs.queues.is_some()
+        || knobs.sessions
+        || knobs.build_id.is_some()
+    {
         plugin.worker(worker)
     } else {
         plugin
@@ -2643,6 +2671,7 @@ const fn watching() -> Knobs {
         beat_ms: Some(200),
         queues: None,
         sessions: false,
+        build_id: None,
     }
 }
 
@@ -3201,5 +3230,58 @@ async fn a_front_by_id_signal_reaches_the_run_of_the_driver_process() {
     assert_eq!(from_driver.0, 404, "{from_driver:?}");
     let from_front = without_request_id(front.call("POST", &path, &Value::Null));
     assert_eq!(from_front, from_driver);
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+// ── Build routing ────────────────────────────────────────────────────────────
+
+/// The driver runs the build `old`. The `default` queue pins new runs to
+/// `new`, so the driver neither decides the run nor runs its task. Both
+/// wait in the market. A sibling of the build `new` then decides the run
+/// and runs its task, and the history replays. Twin of the build filter of
+/// the Postgres claim.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_driver_of_an_incompatible_build_leaves_the_decision_to_a_compatible_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let knobs = Knobs {
+        build_id: Some("old".to_owned()),
+        ..Knobs::default()
+    };
+    let client = boot_knobs(dir.path(), false, &knobs);
+    let response = client
+        .post("/harvest/admin/build-routing/policies")
+        .json(&json!({ "queue_name": "default", "build_id": "new" }))
+        .send()
+        .await;
+    assert_eq!(response.status.as_u16(), 200, "{:?}", response.body);
+    let slot = fleet_slot_shards(N).unwrap()[1];
+    let exec = start_with(
+        &client,
+        "built_flow",
+        &id_on("built_flow", slot, "build"),
+        Value::Null,
+    )
+    .await;
+    let file = slot_file(&client, slot);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(state_in(&file, &exec).as_deref(), Some("RUNNING"));
+    assert_eq!(
+        decision_rows(dir.path(), "PENDING"),
+        1,
+        "the decision waits for a worker of the build"
+    );
+
+    let sibling = Sibling::spawn_with(
+        dir.path(),
+        "drive",
+        &[],
+        &[(QUEUES_VAR, "default,remote"), (BUILD_VAR, "new")],
+    );
+    completes(&file, &exec, Duration::from_secs(30)).await;
+    assert_eq!(
+        output_in(&file, &exec),
+        json!(format!("2:pid-{}", sibling.child.id()))
+    );
+    assert_replays(history_in(&file, &exec), built_flow_info()).await;
     fleet_of(&client).database_fleet().close_all().await;
 }
