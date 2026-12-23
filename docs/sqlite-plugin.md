@@ -545,8 +545,11 @@ a later row. DONE rows stay for
 `rpo_secs + lease_secs`, so the first open after a takeover re-applies the
 ops that a restored file lacks. A single-file deployment prunes them, and
 their applied rows, in the drain loop of its control file. A takeover after that window can lose an
-apply. An erasure of a run tombstones the output that an await outcome of
-it keeps, in the inbox and in the applied set of its file.
+apply. An erasure of a run tombstones each payload copy of it in the inbox
+and in the applied set of its file. These are the input of a front start,
+the payload of a signal, the input and the output of an update, and the
+output of an await. Each row stays, so a second post still changes nothing.
+A DONE write that comes after the erasure tombstones its row too.
 [The inbox of the control database](sqlite-backend.md#the-inbox-of-the-control-database)
 has the rules.
 
@@ -1143,7 +1146,7 @@ stores, so it can be a subset of the Postgres body.
 | Route | Notes |
 | --- | --- |
 | `GET /health`, `/health/live`, `/health/ready` | `/health` adds `backend: "sqlite"` and `path`. `/health/ready` reads the file |
-| `GET /workflows` | `workflow_name`, `workflow_id`, `workflow_id_prefix`, `state`, `owner`, `severity`, `legal_hold`, `sla_breached`, `nd_blocked`, `limit`, `page_size`, `cursor`, `no_progress_minutes`, `include_sleeping`. With `no_progress_minutes`, the list holds the open runs with no event for that many minutes, oldest stall first. Each row adds `last_event_at`, `last_event_age_seconds` and `stall_reason`, as on Postgres. Other Postgres keys answer `400` |
+| `GET /workflows` | `workflow_name`, `workflow_id`, `workflow_id_prefix`, `state`, `owner`, `severity`, `legal_hold`, `sla_breached`, `nd_blocked`, `limit`, `page_size`, `cursor`, `order`, `started_after`, `started_before`, `exec_id_prefix`, `failure_cause`, `start_source`, `no_progress_minutes`, `include_sleeping`. The Postgres parse reads `order`, `started_after`, `started_before`, `exec_id_prefix`, `failure_cause` and `start_source`, so a bad value answers the Postgres `400`. `failure_cause` matches the search attribute of that name. `start_source=unknown` also matches a run with no source. As on Postgres, the stalled list ignores `failure_cause`. `order=asc` reads the oldest run first, and `order` asks for the `{ workflows, next_cursor }` envelope, as on Postgres. With `no_progress_minutes`, the list holds the open runs with no event for that many minutes, oldest stall first. Each row adds `last_event_at`, `last_event_age_seconds` and `stall_reason`, as on Postgres. In slot mode each key filters each slot file, and the merge keeps the global order. Other Postgres keys answer `400` |
 | `GET /workflows/registered` | |
 | `GET /workflows/{id}` | the run and the first 100 events |
 | `GET /workflows/{id}/history` | `after`, `limit`, `event_type` |

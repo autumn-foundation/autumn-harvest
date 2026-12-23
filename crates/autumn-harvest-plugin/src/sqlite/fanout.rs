@@ -25,7 +25,7 @@ use std::fmt::Display;
 use std::future::Future;
 
 use autumn_harvest::types::ShardId;
-use autumn_harvest_sqlite::{ExecutionPage, ExecutionSummary, ListCursor};
+use autumn_harvest_sqlite::{ExecutionPage, ExecutionSummary, ListCursor, ListOrder};
 use autumn_web::db::fleet::FleetError;
 use autumn_web::error::AutumnError;
 use autumn_web::fleet_layout::FleetDbKey;
@@ -442,17 +442,19 @@ fn encode_positions(positions: &BTreeMap<i32, ListCursor>) -> String {
         .join(",")
 }
 
-/// The newest `size` rows of the pages of each file, and the cursor of the
-/// next page.
+/// The first `size` rows of the pages of each file in `order`, and the
+/// cursor of the next page.
 ///
-/// The merge takes the newest head row of the pages each time. So it keeps
-/// the order of each file, and the position of a file is its last row taken.
+/// The merge takes the first head row of the pages in `order` each time.
+/// So it keeps the order of each file, and the position of a file is its
+/// last row taken.
 /// A file that gave no row keeps its old position. The next page exists
 /// when a page has a row left, or when a file has rows past its page.
 pub(super) fn merge_pages(
     pages: Vec<(i32, ExecutionPage)>,
     mut positions: BTreeMap<i32, ListCursor>,
     size: usize,
+    order: ListOrder,
 ) -> (Vec<ExecutionSummary>, Option<String>) {
     let mut heads: Vec<(i32, VecDeque<ExecutionSummary>, bool)> = pages
         .into_iter()
@@ -466,11 +468,16 @@ pub(super) fn merge_pages(
     };
     let mut rows = Vec::new();
     while rows.len() < size {
-        let newest = heads
-            .iter_mut()
-            .filter(|(_, rows, _)| !rows.is_empty())
-            .max_by(|(_, a, _), (_, b, _)| key(&a[0]).cmp(&key(&b[0])));
-        let Some((shard, page, _)) = newest else {
+        let heads = heads.iter_mut().filter(|(_, rows, _)| !rows.is_empty());
+        let first = match order {
+            ListOrder::NewestFirst => {
+                heads.max_by(|(_, a, _), (_, b, _)| key(&a[0]).cmp(&key(&b[0])))
+            }
+            ListOrder::OldestFirst => {
+                heads.min_by(|(_, a, _), (_, b, _)| key(&a[0]).cmp(&key(&b[0])))
+            }
+        };
+        let Some((shard, page, _)) = first else {
             break;
         };
         let Some(row) = page.pop_front() else {

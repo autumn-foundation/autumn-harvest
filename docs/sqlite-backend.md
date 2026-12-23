@@ -2107,9 +2107,11 @@ let run = rt.describe(started.exec_id)?;
 ```
 
 - **Filters.** `workflow_name`, `exec_id`, `workflow_id` (exact),
-  `workflow_id_prefix`, `state` (repeat it for several states),
-  `started_after` (inclusive), `started_before` (exclusive) and
-  `search_attribute`. Set filters combine with AND. A filter holds at most
+  `workflow_id_prefix`, `exec_id_prefix` (any letter case, with the
+  wildcards of a SQL `LIKE`), `state` (repeat it for several states),
+  `started_after` (inclusive), `started_before` (exclusive),
+  `search_attribute` and `start_source` (`unknown` also matches a run with
+  no source). Set filters combine with AND. A filter holds at most
   64 states and 64 search attributes. A larger one is
   `SqliteError::InvalidFilter`.
 - **Times.** `started_at` is the `WorkflowStarted` time, to the microsecond.
@@ -2123,6 +2125,8 @@ let run = rt.describe(started.exec_id)?;
   apart.
 - **Pages.** A page holds `limit` rows: 100 by default, cut to the range 1 to
   1000. `next` is the cursor of the next page, or `None` at the end. The
+  newest row comes first. `order(ListOrder::OldestFirst)` reads the oldest
+  row first, and the cursor then reads the rows after it. The
   cursor is the table `rowid`. A `VACUUM` can renumber it, so do not keep a
   cursor across one.
 - **No payloads in a list.** `list_executions` returns no input, output or
@@ -2500,10 +2504,32 @@ Each drain forgets the applied rows of its file that are older than
 removed such a DONE row, so no takeover re-applies it. A PENDING row whose
 caller gave up stays, and its owner can still apply it.
 
-An await outcome holds the output of its target, in the applied set and in
-the DONE row. Each copy names that run. An erasure of the run tombstones the
-output in its file, and the erase route then tombstones the DONE row. Each
-row stays, so a second apply still changes nothing.
+A row can hold a payload of a run. The op of a signal holds its payload,
+and the op of a front start or update holds its input. The outcome of an
+await holds the output of its target, and the answer of a front update
+holds the output of the update. The applied set of the file keeps the same
+outcomes. Each copy names its run. A post names the run of the op, and the
+DONE write names the run of the answer, such as the run that a front start
+created. An erasure of the run tombstones the copies in its file. The
+erase route then tombstones the op and the outcome of each row of the run,
+in either state. The tombstone is the one of the event log,
+`{"_harvest_erased": true}`. The memo and the search attributes of a front
+start become tombstones too, and its context headers become `null`. Each
+row keeps its delivery id, so a second post still changes nothing. Each
+reader still parses the row. A re-apply after a takeover delivers the
+tombstone.
+
+A drain can apply an op before the erasure and write DONE after it. So the
+erase route records each erased run in `harvest_fleet_inbox_erased`, in the
+transaction of its tombstones. Each DONE write checks that record in its
+own transaction, and tombstones the row of an erased run before its commit.
+Both are immediate transactions on the control database, so SQLite runs
+them in turn. In either order, the row keeps no payload of the run. The
+prune removes a record after `rpo_secs + lease_secs`.
+
+A row that an older build wrote names no run, and a start that a debounce,
+a batch or a throttle holds names none either. Such a row keeps its
+payload until the prune removes it, after `rpo_secs + lease_secs`.
 
 **Children.** A child is a full run. Its `workflow_id` is its execution id.
 `ctx.info().parent_execution_id` names its parent. A child failure reaches
@@ -3144,6 +3170,10 @@ write ──► post (front id, file key, op) to harvest_fleet_inbox: PENDING
 - **A lost DONE applies nothing again.** The driver records each answer in
   `harvest_inbox_applied` of the file before the DONE write. The next drain
   answers the stored outcome.
+- **An erasure reaches the inbox.** Each row of a front write names its
+  run. An erasure of the run tombstones the input or the payload in the op,
+  and the output of an update in the answer. See
+  [The inbox of the control database](#the-inbox-of-the-control-database).
 - **A read sees a restore.** Each read opens a new reader, so a read after
   a restore reads the restored file, never the old inode.
 

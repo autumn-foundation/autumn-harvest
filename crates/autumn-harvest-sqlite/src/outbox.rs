@@ -438,6 +438,51 @@ impl InboxOp {
             Self::Await { .. } => InboxOutcome::Await(AwaitAnswer::NotFound),
         }
     }
+
+    /// The run that the op names.
+    #[must_use]
+    pub const fn target(&self) -> ExecutionId {
+        match self {
+            Self::Signal { target, .. } | Self::Cancel { target } | Self::Await { target, .. } => {
+                *target
+            }
+        }
+    }
+
+    /// Tombstone each payload field that the JSON form `op` of an op holds.
+    /// Returns how many fields changed.
+    ///
+    /// Only a signal holds a payload. The tag, the target, the signal name
+    /// and the dedup key stay, so the op still parses. A re-apply after a
+    /// takeover then delivers the tombstone.
+    pub fn erase_json(op: &mut Value) -> usize {
+        if op.get("op").and_then(Value::as_str) != Some("signal") {
+            return 0;
+        }
+        tombstone_fields(op, &["payload"])
+    }
+}
+
+/// Replace each field of `keys` in the object `value` with the erasure
+/// tombstone. Returns how many fields changed.
+///
+/// A field that is missing, `null` or a tombstone already stays. So a
+/// second call changes nothing.
+pub fn tombstone_fields(value: &mut Value, keys: &[&str]) -> usize {
+    let Some(object) = value.as_object_mut() else {
+        return 0;
+    };
+    let mut changed = 0;
+    for key in keys {
+        if let Some(field) = object.get_mut(*key)
+            && !field.is_null()
+            && !autumn_harvest::erase::is_erasure_tombstone(field)
+        {
+            *field = autumn_harvest::erase::erasure_tombstone();
+            changed += 1;
+        }
+    }
+    changed
 }
 
 /// What the target file answers to an [`InboxOp`].
@@ -480,16 +525,24 @@ impl InboxOutcome {
     /// Tombstone each payload field that the JSON form `outcome` of an
     /// outcome holds. Returns how many fields changed.
     ///
-    /// Only an await outcome holds a payload: the output of the target. The
-    /// event type, the await id and the failure text stay, as an erasure of
-    /// a stored event keeps them. So a reader still parses a final outcome.
+    /// An await outcome holds the output of the target. The event type, the
+    /// await id and the failure text stay, as an erasure of a stored event
+    /// keeps them. So a reader still parses a final outcome.
+    ///
+    /// A front answer holds one payload: the output of an update, at
+    /// `update.result.Ok`. The plugin owns that shape, and a test there
+    /// pins the path. The error text of an update stays, as a failure text
+    /// does.
     pub fn erase_json(outcome: &mut Value) -> usize {
-        if outcome.get("answer").and_then(Value::as_str) != Some("await") {
-            return 0;
+        match outcome.get("answer").and_then(Value::as_str) {
+            Some("await") => outcome
+                .pointer_mut("/value/outcome")
+                .map_or(0, autumn_harvest::erase::tombstone_payload_fields),
+            Some("front") => outcome
+                .pointer_mut("/value/update/result")
+                .map_or(0, |result| tombstone_fields(result, &["Ok"])),
+            _ => 0,
         }
-        outcome
-            .pointer_mut("/value/outcome")
-            .map_or(0, autumn_harvest::erase::tombstone_payload_fields)
     }
 }
 
@@ -844,7 +897,12 @@ mod tests {
 
     use rusqlite::{Connection, StatementStatus, params};
 
-    use super::{BACKFILL, grace_expired, install};
+    use autumn_harvest::ExecutionId;
+
+    use super::{
+        BACKFILL, InboxOp, InboxOutcome, applied_row, erase_applied, grace_expired, install,
+        record_applied,
+    };
 
     /// The outcome lookup of the request trigger, with the run in `?1`, the
     /// request type in `?2` and the correlation id in `?3`.
@@ -977,6 +1035,76 @@ mod tests {
             "the request trigger reads the history: {short} steps after 2,000 events, \
              {long} steps after 8,000"
         );
+    }
+
+    /// The applied set of a file, as the schema has it.
+    fn applied_file() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE harvest_inbox_applied (delivery_id TEXT PRIMARY KEY, \
+             outcome TEXT NOT NULL, applied_at INTEGER NOT NULL, target TEXT);",
+        )
+        .unwrap();
+        conn
+    }
+
+    /// A front update answer keeps the output of the update. An erasure of
+    /// the run that the record names tombstones that output, and keeps the
+    /// rest of the answer. An answer of another run stays.
+    #[test]
+    fn an_erasure_tombstones_the_update_output_of_an_applied_front_answer() {
+        let conn = applied_file();
+        let (erased, kept) = (ExecutionId::new(), ExecutionId::new());
+        let answer = |exec: ExecutionId| {
+            InboxOutcome::Front(serde_json::json!({
+                "answer": "update",
+                "exec": exec,
+                "update": { "update_id": "u-1", "result": { "Ok": { "secret": "update" } } },
+            }))
+        };
+        record_applied(&conn, "front:a", &answer(erased), Some(erased), 1).unwrap();
+        record_applied(&conn, "front:b", &answer(kept), Some(kept), 1).unwrap();
+
+        assert_eq!(erase_applied(&conn, erased).unwrap(), 1);
+        assert_eq!(erase_applied(&conn, erased).unwrap(), 0, "a second pass");
+        let (outcome, target) = applied_row(&conn, "front:a").unwrap().unwrap();
+        assert_eq!(target, Some(erased));
+        let InboxOutcome::Front(value) = outcome else {
+            panic!("not a front answer: {outcome:?}");
+        };
+        assert_eq!(
+            value["update"]["result"]["Ok"],
+            serde_json::json!({ "_harvest_erased": true })
+        );
+        assert_eq!(value["update"]["update_id"], "u-1");
+        let (outcome, _) = applied_row(&conn, "front:b").unwrap().unwrap();
+        assert!(serde_json::to_string(&outcome).unwrap().contains("secret"));
+    }
+
+    /// A relay signal holds its payload in the op. The erasure form keeps
+    /// the rest of the op, so the op still parses.
+    #[test]
+    fn the_erasure_form_of_a_signal_op_keeps_the_op_readable() {
+        let op = InboxOp::Signal {
+            target: ExecutionId::new(),
+            by_id: true,
+            signal_name: "go".to_owned(),
+            payload: serde_json::json!({ "secret": "signal" }),
+            key: "relay:k".to_owned(),
+        };
+        let mut json = serde_json::to_value(&op).unwrap();
+        assert_eq!(InboxOp::erase_json(&mut json), 1);
+        assert_eq!(InboxOp::erase_json(&mut json), 0, "a second pass");
+        let InboxOp::Signal { payload, key, .. } = serde_json::from_value(json).unwrap() else {
+            panic!("not a signal");
+        };
+        assert_eq!(payload, serde_json::json!({ "_harvest_erased": true }));
+        assert_eq!(key, "relay:k");
+        let mut cancel = serde_json::to_value(InboxOp::Cancel {
+            target: op.target(),
+        })
+        .unwrap();
+        assert_eq!(InboxOp::erase_json(&mut cancel), 0);
     }
 
     #[test]

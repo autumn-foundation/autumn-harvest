@@ -19,15 +19,15 @@ measured = "unmeasured"
 ["Inbox::mark_done"]
 driver = "per_task"
 backend = ["postgres", "sqlite"]
-kind = ["write"]
-tables = ["harvest_fleet_inbox"]
+kind = ["read", "write"]
+tables = ["harvest_fleet_inbox", "harvest_fleet_inbox_erased"]
 measured = "unmeasured"
 
 ["Inbox::open_paged"]
 driver = "setup"
 backend = ["postgres", "sqlite"]
 kind = ["ddl"]
-tables = ["harvest_fleet_inbox"]
+tables = ["harvest_fleet_inbox", "harvest_fleet_inbox_erased"]
 measured = "unmeasured"
 
 ["Inbox::outcome"]
@@ -62,7 +62,7 @@ measured = "unmeasured"
 driver = "per_tick"
 backend = ["postgres", "sqlite"]
 kind = ["write"]
-tables = ["harvest_fleet_inbox"]
+tables = ["harvest_fleet_inbox", "harvest_fleet_inbox_erased"]
 measured = "unmeasured"
 
 ["Inbox::withdraw"]
@@ -83,6 +83,13 @@ measured = "unmeasured"
 driver = "per_request"
 backend = ["postgres", "sqlite"]
 kind = ["read", "write"]
+tables = ["harvest_fleet_inbox", "harvest_fleet_inbox_erased"]
+measured = "unmeasured"
+
+["erase_held"]
+driver = "per_request"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
 tables = ["harvest_fleet_inbox"]
 measured = "unmeasured"
 

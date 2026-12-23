@@ -38,7 +38,7 @@ use autumn_harvest::quota::QuotaResource;
 use autumn_harvest::{ExecutionId, WorkflowIdReusePolicy};
 use autumn_harvest_sqlite::{
     Admission, AdmittedUpdate, DeadLetterSelection, InboxOutcome, SqliteError, StartOptions,
-    StartOutcome,
+    StartOutcome, tombstone_fields,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -202,6 +202,56 @@ impl FrontOp {
         matches!(self, Self::Start { .. })
     }
 
+    /// The run that the op names. A start names none before its answer. A
+    /// dead-letter op names rows, not one run.
+    pub const fn exec(&self) -> Option<ExecutionId> {
+        match self {
+            Self::Signal { exec, .. }
+            | Self::Cancel { exec, .. }
+            | Self::Terminate { exec, .. }
+            | Self::Update { exec, .. } => Some(*exec),
+            Self::Start { .. }
+            | Self::ReplayDeadLetter { .. }
+            | Self::BulkDeadLetters { .. }
+            | Self::RedriveDeadLetters { .. } => None,
+        }
+    }
+
+    /// Tombstone each payload field that the JSON form `op` of a front op
+    /// holds. Returns how many fields changed.
+    ///
+    /// A start holds its input, its memo and its search attributes. The
+    /// erasure of a run tombstones the same three columns, and clears the
+    /// context headers. A signal holds its payload, and an update its
+    /// input. The tag, the run, the names and the reasons stay, so the op
+    /// still parses.
+    pub fn erase_json(op: &mut Value) -> usize {
+        match op.get("front").and_then(Value::as_str) {
+            Some("start") => {
+                let mut changed = tombstone_fields(op, &["input"]);
+                if let Some(options) = op.get_mut("options") {
+                    changed += tombstone_fields(options, &["memo"]);
+                    if options["search_attributes"]
+                        .as_object()
+                        .is_some_and(|attributes| !attributes.is_empty())
+                    {
+                        changed += tombstone_fields(options, &["search_attributes"]);
+                    }
+                    if let Some(headers) = options.get_mut("context_headers")
+                        && !headers.is_null()
+                    {
+                        *headers = Value::Null;
+                        changed += 1;
+                    }
+                }
+                changed
+            }
+            Some("signal") => tombstone_fields(op, &["payload"]),
+            Some("update") => tombstone_fields(op, &["input"]),
+            _ => 0,
+        }
+    }
+
     /// The answer of the op in a file that does not exist.
     pub fn absent(&self) -> FrontAnswer {
         match self {
@@ -289,6 +339,33 @@ pub enum FrontAnswer {
         result: RedriveResult,
     },
     Refused(WireError),
+}
+
+impl FrontAnswer {
+    /// The run that the answer names: the run that a start created or
+    /// returned, or the run that a write reached. A refusal and a start
+    /// that a debounce, a batch or a throttle holds name none.
+    pub const fn exec(&self) -> Option<ExecutionId> {
+        match self {
+            Self::Started { outcome, .. }
+            | Self::Admitted {
+                admission: Admission::Started(outcome),
+                ..
+            } => Some(outcome.exec_id),
+            Self::Admitted {
+                started: Some(started),
+                ..
+            } => Some(started.exec),
+            Self::Signal { exec, .. } | Self::Stop { exec, .. } | Self::Update { exec, .. } => {
+                Some(*exec)
+            }
+            Self::Admitted { .. }
+            | Self::DeadLetterReplayed { .. }
+            | Self::DeadLetterBulk { .. }
+            | Self::DeadLetterRedrive { .. }
+            | Self::Refused(_) => None,
+        }
+    }
 }
 
 /// A refusal of the driver on the wire.
@@ -1001,6 +1078,8 @@ fn stopped(ack: StopAck) -> FrontAnswer {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     fn violations() -> Vec<SchemaViolation> {
@@ -1137,6 +1216,94 @@ mod tests {
             "workflow": "held",
             "feature": "from_a_newer_build",
         })));
+    }
+
+    /// The erasure of an applied update answer in the SQLite crate reads
+    /// one path of this shape: `update.result.Ok`. The answer still parses
+    /// after the erasure, and keeps its run and its update id.
+    #[test]
+    fn the_erasure_of_an_update_answer_finds_its_output() {
+        let exec = ExecutionId::new();
+        let json = json!({
+            "answer": "update",
+            "exec": exec,
+            "update": {
+                "update_id": autumn_harvest::UpdateId::new(),
+                "result": { "Ok": { "secret": "update" } },
+            },
+        });
+        let answer: FrontAnswer = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(answer.exec(), Some(exec));
+        let value = serde_json::to_value(&answer).unwrap();
+        assert_eq!(value, json, "the wire shape of an update answer");
+        let mut outcome = serde_json::to_value(InboxOutcome::Front(value)).unwrap();
+        assert_eq!(InboxOutcome::erase_json(&mut outcome), 1);
+        let InboxOutcome::Front(value) = serde_json::from_value(outcome).unwrap() else {
+            panic!("not a front answer");
+        };
+        assert!(!value.to_string().contains("secret"), "{value}");
+        let FrontAnswer::Update { exec: read, update } = serde_json::from_value(value).unwrap()
+        else {
+            panic!("not an update answer");
+        };
+        assert_eq!(read, exec);
+        assert_eq!(update.result, Ok(json!({ "_harvest_erased": true })));
+    }
+
+    /// The erasure form of a front start keeps the op readable. Its input,
+    /// memo and search attributes are tombstones, and its context headers
+    /// are gone. A signal loses its payload, and an update its input.
+    #[test]
+    fn the_erasure_form_of_a_front_op_keeps_the_op_readable() {
+        let mut options = StartOptions::new();
+        options.workflow_id = Some("order-1".to_owned());
+        options.memo = Some(json!({ "secret": "memo" }));
+        options
+            .search_attributes
+            .insert("customer".to_owned(), json!("secret"));
+        options.context_headers = Some([("trace".to_owned(), "secret".to_owned())].into());
+        let start = FrontOp::Start {
+            workflow_name: "order".to_owned(),
+            input: json!({ "secret": "input" }),
+            options: options.into(),
+            mode: StartMode::Start,
+        };
+        let exec = ExecutionId::new();
+        let ops = [
+            (start, 4),
+            (
+                FrontOp::Signal {
+                    exec,
+                    name: "go".to_owned(),
+                    payload: json!("secret"),
+                    idempotency_key: Some("k".to_owned()),
+                },
+                1,
+            ),
+            (
+                FrontOp::Update {
+                    exec,
+                    name: "rename".to_owned(),
+                    input: json!("secret"),
+                },
+                1,
+            ),
+            (
+                FrontOp::Cancel {
+                    exec,
+                    reason: "operator".to_owned(),
+                },
+                0,
+            ),
+        ];
+        for (op, fields) in ops {
+            let mut json = serde_json::to_value(&op).unwrap();
+            assert_eq!(FrontOp::erase_json(&mut json), fields, "{json}");
+            assert_eq!(FrontOp::erase_json(&mut json), 0, "a second pass: {json}");
+            assert!(!json.to_string().contains("secret"), "{json}");
+            let read: FrontOp = serde_json::from_value(json).unwrap();
+            assert_eq!(read.exec(), op.exec());
+        }
     }
 
     #[test]
