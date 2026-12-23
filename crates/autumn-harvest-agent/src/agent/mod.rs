@@ -44,6 +44,7 @@ pub mod wake;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use autumn_harvest::entity::{ENTITY_OP_SIGNAL, Entity, EntityMessage, Wake};
@@ -75,6 +76,7 @@ use crate::reversibility::{
 };
 use crate::sampling::{OpSample, SampleFailure, sample_task};
 use crate::skill::SkillText;
+use crate::transcript::KeptWindow;
 use crate::types::{AgentStop, AgentTask, DEFAULT_APPROVAL_TIMEOUT_SECS, DEFAULT_MAX_STEPS};
 use crate::workflow::{
     DueReadbacks, Member, Outbox, Progress, Run, SteerBook, Tree, boxed_run_segment, deliver,
@@ -1398,6 +1400,11 @@ pub struct AgentState {
     /// them.
     #[serde(skip)]
     pub(crate) due_readbacks: DueReadbacks,
+    /// The messages of the window in `sent`, in memory only. The prefix
+    /// check of the next op reads them. No snapshot holds them, so a new run
+    /// starts with none.
+    #[serde(skip)]
+    pub(crate) kept_window: Option<Arc<KeptWindow>>,
 }
 
 /// Whether `value` is 0. A serde skip predicate.
@@ -1601,6 +1608,28 @@ fn boxed_load_run(
     Box::pin(load_run(ctx, id))
 }
 
+/// The entity loop of [`agent`], before it runs.
+///
+/// Each builder call moves the entity, and so its state. This frame ends
+/// before the first poll, so the moves add nothing to the frame of the
+/// workflow in a debug build (issue #2752).
+#[inline(never)]
+fn agent_entity(
+    ctx: &WorkflowContext,
+    input: serde_json::Value,
+    max_ops: Option<u64>,
+) -> Entity<'_, AgentState> {
+    let mut entity = Entity::<AgentState>::from_input(ctx, input);
+    if let Some(n) = max_ops {
+        entity = entity.max_ops_per_run(n);
+    }
+    // A replay decodes the state after each op from its snapshot.
+    entity.carry_unrecorded(|from: &mut AgentState, to: &mut AgentState| {
+        to.kept_window = from.kept_window.take();
+    });
+    entity
+}
+
 /// The durable agent workflow. The workflow id is the [`AgentId`].
 ///
 /// Each op runs one segment of the agent loop. See the [module
@@ -1620,11 +1649,7 @@ pub async fn agent(ctx: &WorkflowContext, input: serde_json::Value) -> Result<Ag
         .as_ref()
         .ok()
         .and_then(|profile| profile.max_ops_per_run);
-    let entity = Entity::<AgentState>::from_input(ctx, input);
-    let entity = match max_ops {
-        Some(n) => entity.max_ops_per_run(n),
-        None => entity,
-    };
+    let entity = agent_entity(ctx, input, max_ops);
     let profile = run.profile.as_ref().ok();
     // A good `Control::ReloadProfile` ends the run after its op. The next
     // run then reads the profile at its start.
@@ -2709,7 +2734,7 @@ impl AgentRun<'_> {
         progress.final_turn_rules = true;
         // The agent workflow is newer than the delta form, so it needs no gate.
         progress.delta = task.transcript_delta;
-        progress.sent = state.sent.take();
+        (progress.sent, progress.kept_window) = (state.sent.take(), state.kept_window.take());
         progress.chain = state.chain;
         // A steer counts as handled only when its segment keeps its turns.
         let (steered_before, rounds) = (state.steer.steered.clone(), state.rounds);
@@ -3187,6 +3212,7 @@ fn fold_segment(state: &mut AgentState, progress: &mut Progress, tree: Tree) -> 
     }
     state.steer = progress.steer.take().unwrap_or_default();
     state.sent = progress.sent.take();
+    state.kept_window = progress.kept_window.take();
     // A memory edit is part of the op, so it commits with the snapshot.
     if let Some(memory) = progress.memory.take() {
         state.memory = memory;

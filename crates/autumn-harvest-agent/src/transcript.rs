@@ -17,14 +17,15 @@
 //! workflow hashes each message once.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 use crate::error::AgentError;
-use crate::message::{ChatMessage, SessionId};
+use crate::message::{ChatMessage, ContentPart, SessionId};
 use crate::model::BoxFuture;
 
 /// The activity error type of a turn whose prefix the store does not hold.
@@ -344,6 +345,28 @@ impl Sent {
         window.len() >= self.len && chain(None, &window[..self.len]) == self.digest
     }
 
+    /// [`is_prefix_of`](Self::is_prefix_of) with the messages in `kept`, when
+    /// they are the window of this digest. The answer is the same.
+    ///
+    /// A replay of a durable agent checks each past segment. A compare costs
+    /// much less than a hash of the whole prefix. See
+    /// `docs/performance-agent-sqlite-drive.md`.
+    #[must_use]
+    pub(crate) fn is_prefix_of_with(
+        &self,
+        kept: Option<&KeptWindow>,
+        window: &[ChatMessage],
+    ) -> bool {
+        kept.filter(|kept| kept.sent == *self).map_or_else(
+            || self.is_prefix_of(window),
+            |kept| {
+                window
+                    .get(..self.len)
+                    .is_some_and(|prefix| same_messages(&kept.messages, prefix))
+            },
+        )
+    }
+
     /// The sent window after the turn that sent `window`. Within a segment
     /// a window only grows, so this hashes the added messages only.
     #[must_use]
@@ -355,9 +378,102 @@ impl Sent {
     }
 }
 
+/// The messages of the last sent window, in memory only.
+///
+/// It is a cache. History, the state and each request hold the digest of
+/// [`Sent`] alone, so a loss of this value costs one hash of the window.
+pub(crate) struct KeptWindow {
+    /// The digest of `messages`.
+    sent: Sent,
+    messages: Vec<ChatMessage>,
+}
+
+impl KeptWindow {
+    /// Keep `messages`, whose digest is `sent`.
+    ///
+    /// The entity loop copies the state for each op, and the `Arc` makes that
+    /// copy cheap. It also adds only a pointer to each frame that holds the
+    /// state (issue #2752).
+    pub(crate) fn new(sent: &Sent, messages: Vec<ChatMessage>) -> Arc<Self> {
+        Arc::new(Self {
+            sent: sent.clone(),
+            messages,
+        })
+    }
+}
+
+/// The state prints its transcript, so this leaves out the messages.
+impl std::fmt::Debug for KeptWindow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeptWindow")
+            .field("sent", &self.sent)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Two states with a different cache are the same state.
+impl PartialEq for KeptWindow {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// Whether `a` and `b` encode to the same JSON, and so to the same digest.
+fn same_messages(a: &[ChatMessage], b: &[ChatMessage]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| {
+            a.role == b.role
+                && a.content.len() == b.content.len()
+                && a.content
+                    .iter()
+                    .zip(&b.content)
+                    .all(|(a, b)| same_part(a, b))
+        })
+}
+
+fn same_part(a: &ContentPart, b: &ContentPart) -> bool {
+    match (a, b) {
+        (
+            ContentPart::ToolCall {
+                id,
+                name,
+                arguments,
+            },
+            ContentPart::ToolCall {
+                id: other_id,
+                name: other_name,
+                arguments: other_arguments,
+            },
+        ) => id == other_id && name == other_name && same_json(arguments, other_arguments),
+        _ => a == b,
+    }
+}
+
+/// Whether `a` and `b` have the same JSON text. `==` is not enough: it
+/// reads `0.0` and `-0.0` as equal, and their texts differ.
+fn same_json(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(a), Value::Number(b)) => {
+            a == b && (!a.is_f64() || a.as_f64().map(f64::to_bits) == b.as_f64().map(f64::to_bits))
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_json(a, b))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|((key, a), (other, b))| key == other && same_json(a, b))
+        }
+        _ => a == b,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
+
+    use serde_json::json;
 
     use super::*;
     use crate::message::ChatRole;
@@ -417,6 +533,99 @@ mod tests {
             !Sent::of(&all).is_prefix_of(&all[..2]),
             "a shorter window is not"
         );
+    }
+
+    /// One message with the tool call arguments `arguments`.
+    fn call(arguments: Value) -> ChatMessage {
+        ChatMessage {
+            role: ChatRole::Assistant,
+            content: vec![
+                ContentPart::Text("I look.".to_owned()),
+                ContentPart::ToolCall {
+                    id: "c1".to_owned(),
+                    name: "lookup".to_owned(),
+                    arguments,
+                },
+            ],
+        }
+    }
+
+    /// One message with the tool result `content` for the call `id`.
+    fn result(id: &str, content: &str) -> ChatMessage {
+        ChatMessage {
+            role: ChatRole::Tool,
+            content: vec![ContentPart::ToolResult {
+                tool_call_id: id.to_owned(),
+                content: content.to_owned(),
+            }],
+        }
+    }
+
+    #[test]
+    fn a_compare_with_the_kept_window_gives_the_answer_of_the_hash() {
+        let mut variants: Vec<ChatMessage> = [
+            json!({"a": 1}),
+            json!({"a": 1.0}),
+            json!({"a": 0.0}),
+            json!({"a": -0.0}),
+            json!({"a": -1}),
+            json!({"a": 1, "b": [true, null, "x"]}),
+            json!({"a": 1, "b": [true, null, "y"]}),
+            json!({"a": 1, "b": [true, null]}),
+            json!({"b": 1}),
+            json!({}),
+            json!([]),
+            json!(null),
+        ]
+        .into_iter()
+        .map(call)
+        .collect();
+        variants.extend([
+            result("c1", "found"),
+            result("c1", "lost"),
+            result("c2", "found"),
+            ChatMessage::text(ChatRole::User, "I look."),
+            ChatMessage::text(ChatRole::Assistant, "I look."),
+            ChatMessage {
+                role: ChatRole::User,
+                content: Vec::new(),
+            },
+        ]);
+        let window = |middle: &ChatMessage| {
+            let mut all = messages(3);
+            all[1] = middle.clone();
+            all
+        };
+        for (i, sent_message) in variants.iter().enumerate() {
+            let sent_window = window(sent_message);
+            let sent = Sent::of(&sent_window);
+            let kept = KeptWindow::new(&sent, sent_window);
+            for (j, message) in variants.iter().enumerate() {
+                let mut grown = window(message);
+                grown.push(ChatMessage::text(ChatRole::User, "next"));
+                let context = format!("{sent_message:?} and {message:?}");
+                assert_eq!(sent.is_prefix_of(&grown), i == j, "{context}");
+                assert_eq!(
+                    sent.is_prefix_of_with(Some(&kept), &grown),
+                    i == j,
+                    "{context}"
+                );
+            }
+            assert!(
+                !sent.is_prefix_of_with(Some(&kept), &messages(2)),
+                "a shorter window is not"
+            );
+        }
+    }
+
+    #[test]
+    fn a_kept_window_of_another_digest_is_not_read() {
+        let all = messages(4);
+        let stale = KeptWindow::new(&Sent::of(&all[..2]), all[..2].to_vec());
+        let sent = Sent::of(&all[..3]);
+        assert!(sent.is_prefix_of_with(Some(&stale), &all));
+        assert!(sent.is_prefix_of_with(None, &all));
+        assert!(!sent.is_prefix_of_with(Some(&stale), &all[1..]));
     }
 
     #[tokio::test]

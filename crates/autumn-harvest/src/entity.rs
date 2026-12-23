@@ -351,7 +351,11 @@ pub struct Entity<'a, S> {
     initial_state: Option<S>,
     trust_start_input: bool,
     raw_input: Option<Value>,
+    carry: Carry<S>,
 }
+
+/// Moves what no snapshot holds from the live state to the recorded one.
+type Carry<S> = fn(&mut S, &mut S);
 
 impl<'a, S> Entity<'a, S>
 where
@@ -367,6 +371,7 @@ where
             initial_state: None,
             trust_start_input: false,
             raw_input: None,
+            carry: |_, _| {},
         }
     }
 
@@ -418,6 +423,25 @@ where
     pub const fn max_ops_per_run(mut self, n: u64) -> Self {
         self.max_ops_per_run = Some(if n == 0 { 1 } else { n });
         self
+    }
+
+    /// Keep in memory what no snapshot of the state holds.
+    ///
+    /// A replay replaces the state after each op with the decoded snapshot.
+    /// A `#[serde(skip)]` field then holds its default. The loop calls
+    /// `carry` with the state before and the state after each such decode,
+    /// so `carry` can move that field over.
+    ///
+    /// Use it for a cache only. A new run starts without the value, so the
+    /// commands of the handler must not depend on it.
+    ///
+    /// `#[doc(hidden)]`: the agent crate calls it. Not a stable API.
+    ///
+    /// It takes `&mut self`, because a move copies the state. In a debug
+    /// build, each copy adds to the frame of the workflow (issue #2752).
+    #[doc(hidden)]
+    pub const fn carry_unrecorded(&mut self, carry: fn(&mut S, &mut S)) {
+        self.carry = carry;
     }
 
     /// Run the loop until a delete ends the entity.
@@ -563,6 +587,7 @@ where
             initial_state,
             trust_start_input,
             raw_input,
+            carry,
         } = self;
         let drops_input = !trust_start_input && ctx.start_source().carries_caller_input();
         if let Some(raw) = raw_input.filter(|_| !drops_input) {
@@ -579,7 +604,13 @@ where
         let mut waiting: VecDeque<Value> = std::mem::take(&mut checkpoint.pending).into();
         let mut run = RunCounters::default();
         // The first snapshot moves the projection to this run (issue #2259).
-        record_snapshot(ctx, &mut checkpoint, ENTITY_STATE_SIDE_EFFECT, &mut run)?;
+        record_snapshot(
+            ctx,
+            &mut checkpoint,
+            ENTITY_STATE_SIDE_EFFECT,
+            &mut run,
+            carry,
+        )?;
         let mut view = View::of(&checkpoint);
         register_queries(ctx, &view.shared);
         // A request stays until the checkpoint, also when a waiting op does
@@ -621,12 +652,7 @@ where
                         waiting.extend(ctx.drain_signals_raw(ENTITY_OP_SIGNAL)?);
                         view.flush(&checkpoint);
                         if waiting.is_empty() {
-                            return record_snapshot(
-                                ctx,
-                                &mut checkpoint,
-                                ENTITY_DELETED_SIDE_EFFECT,
-                                &mut run,
-                            );
+                            return record_deleted(ctx, &mut checkpoint, &mut run, carry);
                         }
                         checkpoint.state = S::default();
                     }
@@ -641,7 +667,7 @@ where
                 // Before the snapshot, so replay sees the same request.
                 requested |= take(&mut checkpoint.state);
                 run.ops += 1;
-                commit_op(ctx, &mut checkpoint, &mut run, &mut view, last)?;
+                commit_op(ctx, &mut checkpoint, &mut run, &mut view, last, carry)?;
 
                 if requested || checkpoint_due(ctx, &mut run, max_ops_per_run)? {
                     // Record the budget at each attempt. A cap that changes while a
@@ -760,6 +786,7 @@ fn record_snapshot<S: Serialize + DeserializeOwned>(
     checkpoint: &mut EntityCheckpoint<S>,
     name: &str,
     run: &mut RunCounters,
+    carry: Carry<S>,
 ) -> HarvestResult<()> {
     let live = || {
         Ok(serde_json::to_value(SnapshotRef {
@@ -778,7 +805,8 @@ fn record_snapshot<S: Serialize + DeserializeOwned>(
         Some(EntitySnapshot::<S>::deserialize(recorded))
     };
     match ctx.record_entity_snapshot(name, live, omitted, decode)? {
-        crate::context::EntitySnapshot::Recorded(Some(Ok(snapshot))) => {
+        crate::context::EntitySnapshot::Recorded(Some(Ok(mut snapshot))) => {
+            carry(&mut checkpoint.state, &mut snapshot.state);
             checkpoint.state = snapshot.state;
             checkpoint.stats = snapshot.stats;
         }
@@ -795,6 +823,16 @@ fn record_snapshot<S: Serialize + DeserializeOwned>(
     Ok(())
 }
 
+/// Record the last state of an entity before a delete ends it.
+fn record_deleted<S: Serialize + DeserializeOwned>(
+    ctx: &WorkflowContext,
+    checkpoint: &mut EntityCheckpoint<S>,
+    run: &mut RunCounters,
+    carry: Carry<S>,
+) -> HarvestResult<()> {
+    record_snapshot(ctx, checkpoint, ENTITY_DELETED_SIDE_EFFECT, run, carry)
+}
+
 /// Record the snapshot of an op, then mark the view stale.
 ///
 /// `last` is the view source of the op before. The loop keeps it while this
@@ -806,8 +844,9 @@ fn commit_op<S: Serialize + DeserializeOwned>(
     run: &mut RunCounters,
     view: &mut View,
     last: Option<(S, EntityStats)>,
+    carry: Carry<S>,
 ) -> HarvestResult<()> {
-    if let Err(error) = record_snapshot(ctx, checkpoint, ENTITY_STATE_SIDE_EFFECT, run) {
+    if let Err(error) = record_snapshot(ctx, checkpoint, ENTITY_STATE_SIDE_EFFECT, run, carry) {
         if let Some((state, stats)) = last {
             view.publish(&state, &stats);
         }
@@ -2300,6 +2339,55 @@ mod tests {
             json!(102),
             "replay adopts the recorded state, then applies the next op"
         );
+    }
+
+    /// A count with a cache that no snapshot holds.
+    #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+    struct CachedCount {
+        count: i64,
+        #[serde(skip)]
+        cache: i64,
+    }
+
+    // Only `a_replay_carries_the_unrecorded_cache` may use this list.
+    static CACHE_READS: std::sync::Mutex<Vec<i64>> = std::sync::Mutex::new(Vec::new());
+
+    /// A counter entity whose handler reads the cache of the last op.
+    fn cached_counter(ctx: &WorkflowContext, _input: Value) -> BoxedRun<'_> {
+        Box::pin(async move {
+            let mut entity = Entity::<CachedCount>::new(ctx, EntityCheckpoint::default());
+            entity.carry_unrecorded(|from, to| to.cache = from.cache);
+            let state = entity
+                .run(|mut state: CachedCount, op: CounterOp| async move {
+                    CACHE_READS.lock().unwrap().push(state.cache);
+                    state.count = apply(state.count, &op)?;
+                    state.cache = state.count;
+                    Ok(state)
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(json!(state.count))
+        })
+    }
+
+    /// A replay adopts each recorded snapshot and keeps the cache. The
+    /// snapshots do not hold the cache.
+    #[tokio::test]
+    async fn a_replay_carries_the_unrecorded_cache() {
+        let outcome = env_with(&[op(1), op(2), op(4), delete()])
+            .run(cached_counter, json!({}))
+            .await;
+        assert_eq!(outcome.result, Ok(json!(7)));
+        for (_, snapshot) in snapshots(outcome.events()) {
+            assert!(snapshot["state"].get("cache").is_none(), "{snapshot}");
+        }
+        CACHE_READS.lock().unwrap().clear();
+        let report = outcome.replay_check(cached_counter).await;
+        assert!(
+            matches!(report.status, ReplayStatus::ReplaySucceeded),
+            "{report}"
+        );
+        assert_eq!(*CACHE_READS.lock().unwrap(), [0, 1, 3]);
     }
 
     /// A decode that panics on a recorded snapshot leaves the matcher lock

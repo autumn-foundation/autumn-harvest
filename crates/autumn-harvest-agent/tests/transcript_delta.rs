@@ -22,7 +22,10 @@ use autumn_harvest_agent::{
     sqlite,
 };
 use autumn_harvest_sqlite::{ExecutionId, SqliteRuntime};
-use common::{MemStore, Reply, ScriptedModel, answer, calls, report, response_cache, runtime};
+use common::{
+    MemStore, Recorder, Reply, ScriptedModel, answer, calls, recorded_tool, report, response_cache,
+    runtime,
+};
 use serde_json::json;
 
 fn fresh_db() -> (tempfile::TempDir, std::path::PathBuf) {
@@ -307,6 +310,39 @@ async fn a_durable_agent_sends_deltas_across_its_ops() {
     // The model still read every earlier message.
     let last = model.requests().pop().unwrap();
     assert_eq!(last.messages.len(), 5, "a, one, b, two, c");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trim_after_a_delta_turn_sends_the_full_form() {
+    // The last turn of each op is a delta, so the run holds its window in
+    // memory. The trim after the second op then changes the prefix, and the
+    // check against the held window must see it.
+    let (_dir, db) = fresh_db();
+    let mut replies = Vec::new();
+    for op in 0..3 {
+        let id = format!("c{op}");
+        replies.push(calls(&[(id.as_str(), "lookup", json!({"q": op}))], 1));
+        replies.push(answer(&format!("answer {op}"), 1));
+    }
+    let model = ScriptedModel::new(replies);
+    let recorder = Arc::new(Recorder::default());
+    let harness = AgentHarness::new(model.clone())
+        .agent(AgentProfile::new("desk").window(4))
+        .tool(recorded_tool("lookup", ToolEffect::ReadOnly, &recorder));
+    let mut rt = runtime(&db, harness);
+    let desk = AgentId::new("desk", "d3").unwrap();
+    for text in ["a", "b", "c"] {
+        sqlite::send(&mut rt, &desk, &AgentOp::message(text), None).unwrap();
+        sqlite::drive(&mut rt, &desk).await.unwrap();
+    }
+    let exec = sqlite::current_run(&rt, &desk).unwrap().unwrap();
+    let deltas: Vec<bool> = model_inputs(&rt, exec)
+        .iter()
+        .map(|input| input.prefix.is_some())
+        .collect();
+    assert_eq!(deltas, [false, true, true, true, false, true]);
+    // The third op reads the messages of the second op and its own.
+    assert_eq!(model.requests()[4].messages.len(), 5);
 }
 
 #[tokio::test]
