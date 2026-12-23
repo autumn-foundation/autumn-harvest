@@ -1021,6 +1021,10 @@ impl HarvestSqlite {
 
     /// Call a query handler. The replay runs on this task, not the driver.
     ///
+    /// A front handle sends the query to the driver of the file. The
+    /// replay needs the workflow code and the state of a runtime, which
+    /// only the driver holds.
+    ///
     /// # Errors
     ///
     /// Returns the backend's refusal or [`HarvestSqliteError::Stopped`].
@@ -1031,6 +1035,9 @@ impl HarvestSqlite {
         args: Value,
     ) -> Result<Value, HarvestSqliteError> {
         let name = name.to_owned();
+        if let Some(front) = &self.inner.front {
+            return front.query(exec, name, args).await;
+        }
         let replay = self
             .call(|reply| Command::Query {
                 exec,
@@ -1045,6 +1052,10 @@ impl HarvestSqlite {
     /// List the query handler names of the live attempt of `exec`, sorted.
     /// The replay runs on this task, not the driver.
     ///
+    /// A front handle sends the call to the driver of the file, as a query
+    /// goes. The list holds the names that the body registers, so it needs
+    /// a replay too.
+    ///
     /// # Errors
     ///
     /// Returns the backend's refusal or [`HarvestSqliteError::Stopped`].
@@ -1052,6 +1063,9 @@ impl HarvestSqlite {
         &self,
         exec: ExecutionId,
     ) -> Result<Vec<String>, HarvestSqliteError> {
+        if let Some(front) = &self.inner.front {
+            return front.query_names(exec).await;
+        }
         let replay = self
             .run(move |runtime| {
                 super::driver::live_attempt(runtime, exec)

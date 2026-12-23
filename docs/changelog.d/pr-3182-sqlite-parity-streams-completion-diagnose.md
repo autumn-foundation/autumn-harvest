@@ -1129,3 +1129,20 @@ copied that gap. Both stalled paths now apply the key, and Postgres uses
 one helper for the three loaders. Tests:
 `test_failure_cause_filters_the_stalled_list` and its SQLite twin
 `the_stalled_list_reads_failure_cause`.
+
+**A SQLite front process forwards each query to the driver process.** A
+query on a front handle sent a command that no driver task reads. So
+`GET` and `POST /workflows/{id}/query/{query_name}`, the two workflow-id
+query routes, `GET /workflows/{id}/queries` and the agent state read
+answered `503` while the driver process was healthy. A query replays the
+run with the workflow code of a runtime, so the front now posts it to the
+inbox, as a write goes. The answer and each refusal are those of the
+driver process. A query writes no applied row, and the front deletes its
+row once it reads the answer. An erasure tombstones the args and the
+answer of a query row that is still there. A driver now refuses a front op
+that its build does not know at once, so a newer front never waits to its
+deadline. Tests: `a_front_query_answers_as_the_driver_process`,
+`a_front_lists_the_query_names_of_the_driver_process`,
+`a_front_query_refusal_answers_as_the_driver_process`,
+`a_front_query_round_trips_and_leaves_no_record` and
+`a_drain_refuses_a_front_op_of_a_newer_build`.

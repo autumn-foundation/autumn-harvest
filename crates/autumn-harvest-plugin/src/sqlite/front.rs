@@ -242,6 +242,16 @@ pub enum FrontOp {
         filter: RedriveFilter,
         reason: Option<String>,
     },
+    /// A query of the run. It only reads, so it holds no applied row.
+    Query {
+        exec: ExecutionId,
+        name: String,
+        args: Value,
+    },
+    /// The query names of the run. It only reads, as a query does.
+    QueryNames {
+        exec: ExecutionId,
+    },
 }
 
 impl FrontOp {
@@ -258,12 +268,21 @@ impl FrontOp {
             Self::Signal { exec, .. }
             | Self::Cancel { exec, .. }
             | Self::Terminate { exec, .. }
-            | Self::Update { exec, .. } => Some(*exec),
+            | Self::Update { exec, .. }
+            | Self::Query { exec, .. }
+            | Self::QueryNames { exec } => Some(*exec),
             Self::Start { .. }
             | Self::ReplayDeadLetter { .. }
             | Self::BulkDeadLetters { .. }
             | Self::RedriveDeadLetters { .. } => None,
         }
+    }
+
+    /// Whether the op only reads. A read changes no file, so the driver
+    /// records no applied row for it, and the front removes its row once
+    /// it reads the answer. A second apply of a read only reads again.
+    pub const fn is_read(&self) -> bool {
+        matches!(self, Self::Query { .. } | Self::QueryNames { .. })
     }
 
     /// Tombstone each payload field that the JSON form `op` of a front op
@@ -273,7 +292,7 @@ impl FrontOp {
     /// erasure of a run tombstones the same three columns, and clears the
     /// context headers. A signal holds its payload, and an update its
     /// input. The tag, the run, the names and the reasons stay, so the op
-    /// still parses.
+    /// still parses. A query holds its args.
     pub fn erase_json(op: &mut Value) -> usize {
         match op.get("front").and_then(Value::as_str) {
             Some("start") => {
@@ -297,6 +316,7 @@ impl FrontOp {
             }
             Some("signal") => tombstone_fields(op, &["payload"]),
             Some("update") => tombstone_fields(op, &["input"]),
+            Some("query") => tombstone_fields(op, &["args"]),
             _ => 0,
         }
     }
@@ -307,7 +327,9 @@ impl FrontOp {
             Self::Signal { exec, .. }
             | Self::Cancel { exec, .. }
             | Self::Terminate { exec, .. }
-            | Self::Update { exec, .. } => {
+            | Self::Update { exec, .. }
+            | Self::Query { exec, .. }
+            | Self::QueryNames { exec } => {
                 FrontAnswer::Refused(WireError::ExecutionNotFound { exec: *exec })
             }
             Self::Start { .. } => FrontAnswer::Refused(WireError::Status {
@@ -387,10 +409,33 @@ pub enum FrontAnswer {
     DeadLetterRedrive {
         result: RedriveResult,
     },
+    /// The answer of a query. The erasure of the run tombstones `result`.
+    Query {
+        exec: ExecutionId,
+        result: Value,
+    },
+    QueryNames {
+        exec: ExecutionId,
+        names: Vec<String>,
+    },
     Refused(WireError),
 }
 
 impl FrontAnswer {
+    /// The answer to a front op that this build does not know: the op of
+    /// a newer front. The newer front then gets a refusal, not a wait to
+    /// its deadline.
+    pub fn unknown_op(front: &str) -> Self {
+        Self::Refused(WireError::Status {
+            status: 503,
+            message: format!(
+                "the driver of the file runs an older build that does not know the front op \
+                 '{front}'; retry after the upgrade"
+            ),
+            refusal: None,
+        })
+    }
+
     /// The run that the answer names: the run that a start created or
     /// returned, or the run that a write reached. A refusal and a start
     /// that a debounce, a batch or a throttle holds name none.
@@ -405,9 +450,11 @@ impl FrontAnswer {
                 started: Some(started),
                 ..
             } => Some(started.exec),
-            Self::Signal { exec, .. } | Self::Stop { exec, .. } | Self::Update { exec, .. } => {
-                Some(*exec)
-            }
+            Self::Signal { exec, .. }
+            | Self::Stop { exec, .. }
+            | Self::Update { exec, .. }
+            | Self::Query { exec, .. }
+            | Self::QueryNames { exec, .. } => Some(*exec),
             Self::Admitted { .. }
             | Self::DeadLetterReplayed { .. }
             | Self::DeadLetterBulk { .. }
@@ -807,27 +854,41 @@ impl Front {
     /// in time, or [`HarvestSqliteError::Remote`] when the inbox fails.
     async fn call(&self, op: FrontOp) -> Result<FrontAnswer, HarvestSqliteError> {
         let id = format!("front:{}", uuid::Uuid::new_v4());
+        let answer = self.exchange(&id, &op).await;
+        // A read leaves no row once the front holds its answer. The prune
+        // removes a row that this delete misses.
+        if op.is_read()
+            && answer.is_ok()
+            && let Err(error) = self.inbox.discard(&id).await
+        {
+            tracing::warn!(%error, delivery_id = %id, "cannot remove the row of a front read");
+        }
+        answer
+    }
+
+    /// Post `op` as the row `id`, and wait for the answer of the driver.
+    async fn exchange(&self, id: &str, op: &FrontOp) -> Result<FrontAnswer, HarvestSqliteError> {
         // The wake comes first, so the DONE write of a fast driver is never
         // lost between a read and a wait.
         let mut wake = self.inbox.wake();
         self.inbox
-            .post_front(&id, &self.key, self.routing_slot, &op)
+            .post_front(id, &self.key, self.routing_slot, op)
             .await
             .map_err(inbox_error)?;
         let deadline = Instant::now() + DEADLINE;
         loop {
-            if let Some(answer) = self.answer(&id).await? {
+            if let Some(answer) = self.answer(id).await? {
                 return Ok(answer);
             }
             if Instant::now() >= deadline {
-                if self.inbox.withdraw(&id).await.map_err(inbox_error)? {
+                if self.inbox.withdraw(id).await.map_err(inbox_error)? {
                     return Err(HarvestSqliteError::FrontTimeout {
                         key: self.key.clone(),
                     });
                 }
                 // The driver marked the row DONE before the withdraw.
                 return self
-                    .answer(&id)
+                    .answer(id)
                     .await?
                     .ok_or_else(|| HarvestSqliteError::FrontTimeout {
                         key: self.key.clone(),
@@ -1014,6 +1075,25 @@ impl Front {
             other => Err(unexpected(&other)),
         }
     }
+
+    pub async fn query(
+        &self,
+        exec: ExecutionId,
+        name: String,
+        args: Value,
+    ) -> Result<Value, HarvestSqliteError> {
+        match self.call(FrontOp::Query { exec, name, args }).await? {
+            FrontAnswer::Query { result, .. } => Ok(result),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    pub async fn query_names(&self, exec: ExecutionId) -> Result<Vec<String>, HarvestSqliteError> {
+        match self.call(FrontOp::QueryNames { exec }).await? {
+            FrontAnswer::QueryNames { names, .. } => Ok(names),
+            other => Err(unexpected(&other)),
+        }
+    }
 }
 
 /// The error of an answer of the wrong kind. A refusal is its own error.
@@ -1071,6 +1151,14 @@ pub async fn apply(file: &HarvestSqlite, op: FrontOp) -> FrontAnswer {
             .redrive_dead_letters(filter, reason)
             .await
             .map(|result| FrontAnswer::DeadLetterRedrive { result }),
+        FrontOp::Query { exec, name, args } => file
+            .query(exec, &name, args)
+            .await
+            .map(|result| FrontAnswer::Query { exec, result }),
+        FrontOp::QueryNames { exec } => file
+            .query_names(exec)
+            .await
+            .map(|names| FrontAnswer::QueryNames { exec, names }),
     };
     answer.unwrap_or_else(|error| FrontAnswer::Refused(WireError::of(error)))
 }
@@ -1144,9 +1232,157 @@ fn stopped(ack: StopAck) -> FrontAnswer {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    // The `#[workflow]` macro needs an `async fn`, and reads an
+    // underscore-named input.
+    #![allow(clippy::unused_async, clippy::used_underscore_binding)]
 
+    use autumn_harvest::prelude::*;
+    use serde_json::json;
+    use tokio_util::sync::CancellationToken;
+
+    use super::super::driver::{Driver, Registry, Retention};
+    use super::super::handle::Catalog;
+    use super::super::inbox::ControlInbox;
     use super::*;
+
+    /// Answers the query `stage`, echoes the args of `echo`, and parks.
+    #[workflow]
+    async fn queried(ctx: &WorkflowContext, _n: i64) -> Result<(), String> {
+        ctx.register_query("stage", || json!("parked"));
+        ctx.register_query_handler::<Value, Value, _>("echo", |args: &Value| Ok(args.clone()));
+        ctx.wait_for_signal("go")
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    /// A driver handle of a fresh control file in `dir`, and its driver.
+    fn driven(dir: &std::path::Path) -> (HarvestSqlite, Driver) {
+        let registry = Registry {
+            workflows: vec![queried_info()],
+            ..Registry::empty()
+        };
+        let path = dir.join("control.harvest.db");
+        let runtime = Driver::open(&path, &registry).expect("open");
+        let retention = Arc::new(Retention::new(&registry.retention));
+        let driver = Driver::start(
+            runtime,
+            Duration::from_millis(20),
+            Arc::clone(&retention),
+            None,
+        );
+        let reader = autumn_harvest_sqlite::SqliteReader::open(&path).expect("a reader");
+        let harvest = HarvestSqlite::new(
+            driver.sender.clone(),
+            reader,
+            path,
+            Arc::new(Catalog::of(&registry)),
+            retention,
+            Arc::clone(&driver.hub),
+        );
+        (harvest, driver)
+    }
+
+    /// The rows of the inbox in `dir`.
+    fn inbox_rows(dir: &std::path::Path) -> i64 {
+        rusqlite::Connection::open(dir.join("control.db"))
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM harvest_fleet_inbox", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
+    /// A query of a front crosses the inbox to the driver and back. The
+    /// answer is the answer of the driver handle, refusal included. The
+    /// query writes nothing: the file records no applied row, and the
+    /// inbox keeps no row once the front reads its answer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_front_query_round_trips_and_leaves_no_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = autumn_web::db::create_pool(&autumn_web::config::DatabaseConfig {
+            url: Some(format!(
+                "sqlite://{}",
+                dir.path().join("control.db").display()
+            )),
+            ..autumn_web::config::DatabaseConfig::default()
+        })
+        .expect("pool")
+        .expect("a url gives a pool");
+        let inbox = Arc::new(
+            Inbox::open(pool, Duration::from_secs(40))
+                .await
+                .expect("the inbox table"),
+        );
+        let (harvest, driver) = driven(dir.path());
+        let exec = harvest
+            .run(|runtime| runtime.start_workflow("queried", json!(0)))
+            .await
+            .expect("the driver")
+            .expect("a start");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while harvest.query(exec, "stage", Value::Null).await.is_err() {
+            assert!(Instant::now() < deadline, "the query never answers");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let stop = CancellationToken::new();
+        let task = ControlInbox::new(harvest.clone(), Arc::clone(&inbox))
+            .spawn(Duration::from_millis(20), stop.clone());
+        let front = Front::new(Arc::clone(&inbox), CONTROL_KEY.to_owned(), -1);
+        let op = |json: Value| serde_json::from_value::<FrontOp>(json).expect("a front op");
+
+        let echoed = front
+            .call(op(json!({
+                "front": "query", "exec": exec, "name": "echo", "args": { "n": 7 },
+            })))
+            .await
+            .expect("the answer");
+        let echoed = serde_json::to_value(echoed).unwrap();
+        assert_eq!(echoed["answer"], "query", "{echoed}");
+        assert_eq!(echoed["result"], json!({ "n": 7 }), "{echoed}");
+
+        let names = front
+            .call(op(json!({ "front": "query_names", "exec": exec })))
+            .await
+            .expect("the answer");
+        let names = serde_json::to_value(names).unwrap();
+        assert_eq!(names["names"], json!(["echo", "stage"]), "{names}");
+
+        let refused = front
+            .call(op(json!({
+                "front": "query", "exec": exec, "name": "nope", "args": null,
+            })))
+            .await
+            .expect("the answer");
+        let FrontAnswer::Refused(refused) = refused else {
+            panic!("not a refusal: {refused:?}");
+        };
+        let expected = harvest
+            .query(exec, "nope", Value::Null)
+            .await
+            .expect_err("no handler");
+        assert_eq!(
+            format!("{:?}", refused.into_error()),
+            format!(
+                "{:?}",
+                HarvestSqliteError::Remote {
+                    status: 404,
+                    message: expected.to_string(),
+                }
+            )
+        );
+
+        let applied = harvest
+            .run(|runtime| runtime.inbox_applied_before(i64::MAX, 100))
+            .await
+            .expect("the driver")
+            .expect("the read");
+        assert_eq!(applied, [] as [String; 0], "a query records no applied row");
+        assert_eq!(inbox_rows(dir.path()), 0, "a query keeps no inbox row");
+        stop.cancel();
+        task.await.expect("the control loop");
+        driver.shutdown().await;
+    }
 
     fn violations() -> Vec<SchemaViolation> {
         vec![
@@ -1316,6 +1552,53 @@ mod tests {
         assert_eq!(update.result, Ok(json!({ "_harvest_erased": true })));
     }
 
+    /// The erasure of a query answer in the SQLite crate reads the path
+    /// `result`. The answer still parses after the erasure, and keeps its
+    /// run.
+    #[test]
+    fn the_erasure_of_a_query_answer_finds_its_result() {
+        let exec = ExecutionId::new();
+        let answer = FrontAnswer::Query {
+            exec,
+            result: json!({ "secret": "query" }),
+        };
+        let value = serde_json::to_value(&answer).unwrap();
+        assert_eq!(
+            value,
+            json!({ "answer": "query", "exec": exec, "result": { "secret": "query" } }),
+            "the wire shape of a query answer"
+        );
+        let mut outcome = serde_json::to_value(InboxOutcome::Front(value)).unwrap();
+        assert_eq!(InboxOutcome::erase_json(&mut outcome), 1);
+        assert_eq!(InboxOutcome::erase_json(&mut outcome), 0, "a second pass");
+        let InboxOutcome::Front(value) = serde_json::from_value(outcome).unwrap() else {
+            panic!("not a front answer");
+        };
+        assert!(!value.to_string().contains("secret"), "{value}");
+        let read: FrontAnswer = serde_json::from_value(value).unwrap();
+        assert_eq!(read.exec(), Some(exec));
+    }
+
+    /// A drain answers a front op of a newer build with a refusal. The
+    /// front then answers at once, not at its deadline.
+    #[test]
+    fn an_unknown_front_op_gets_a_refusal() {
+        let FrontAnswer::Refused(refusal) = FrontAnswer::unknown_op("from_a_newer_build") else {
+            panic!("not a refusal");
+        };
+        let json = serde_json::to_string(&FrontAnswer::Refused(refusal)).unwrap();
+        let FrontAnswer::Refused(read) = serde_json::from_str(&json).unwrap() else {
+            panic!("not a refusal: {json}");
+        };
+        match read.into_error() {
+            HarvestSqliteError::Remote { status, message } => {
+                assert_eq!(status, 503);
+                assert!(message.contains("from_a_newer_build"), "{message}");
+            }
+            other => panic!("not a remote refusal: {other:?}"),
+        }
+    }
+
     /// The erasure form of a front start keeps the op readable. Its input,
     /// memo and search attributes are tombstones, and its context headers
     /// are gone. A signal loses its payload, and an update its input.
@@ -1360,6 +1643,14 @@ mod tests {
                     reason: "operator".to_owned(),
                 },
                 0,
+            ),
+            (
+                FrontOp::Query {
+                    exec,
+                    name: "echo".to_owned(),
+                    args: json!({ "secret": "args" }),
+                },
+                1,
             ),
         ];
         for (op, fields) in ops {

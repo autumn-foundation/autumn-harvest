@@ -530,17 +530,25 @@ impl InboxOutcome {
     /// keeps them. So a reader still parses a final outcome.
     ///
     /// A front answer holds one payload: the output of an update, at
-    /// `update.result.Ok`. The plugin owns that shape, and a test there
-    /// pins the path. The error text of an update stays, as a failure text
-    /// does.
+    /// `update.result.Ok`, or the answer of a query, at `result`. The
+    /// plugin owns those shapes, and a test there pins each path. The
+    /// error text of an update stays, as a failure text does.
     pub fn erase_json(outcome: &mut Value) -> usize {
         match outcome.get("answer").and_then(Value::as_str) {
             Some("await") => outcome
                 .pointer_mut("/value/outcome")
                 .map_or(0, autumn_harvest::erase::tombstone_payload_fields),
-            Some("front") => outcome
-                .pointer_mut("/value/update/result")
-                .map_or(0, |result| tombstone_fields(result, &["Ok"])),
+            Some("front") => {
+                let Some(value) = outcome.get_mut("value") else {
+                    return 0;
+                };
+                if value.get("answer").and_then(Value::as_str) == Some("query") {
+                    return tombstone_fields(value, &["result"]);
+                }
+                value
+                    .pointer_mut("/update/result")
+                    .map_or(0, |result| tombstone_fields(result, &["Ok"]))
+            }
             _ => 0,
         }
     }
