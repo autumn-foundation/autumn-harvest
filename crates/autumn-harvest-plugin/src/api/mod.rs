@@ -308,7 +308,10 @@ pub(crate) use signal_with_start::signal_with_start_workflow;
 pub(crate) use start::start_workflow;
 pub(crate) use start_support::clamp_info_default_sla;
 #[cfg(feature = "sqlite")]
-pub(crate) use start_support::{reject_empty_workflow_id, reject_reserved_idempotency_key};
+pub(crate) use start_support::{
+    extract_start_idempotency_header_key, reject_empty_workflow_id,
+    reject_reserved_idempotency_key, validate_start_idempotency_key,
+};
 pub use state::{ActorExtractorFn, HarvestApiRuntime, HarvestApiState, HarvestRetentionRuntime};
 #[cfg(feature = "sqlite")]
 pub(crate) use timeline_logs::{

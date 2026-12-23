@@ -11,8 +11,6 @@ use crate::config::HarvestRuntimeConfig;
 use crate::ui::harvest_ui_router;
 use autumn_harvest::builder::HarvestBuilder;
 
-#[cfg(all(feature = "sqlite", feature = "connectors"))]
-use super::connectors::sqlite_coordinate_starts;
 #[cfg(feature = "connectors")]
 use super::connectors::validate_connectors;
 #[cfg(feature = "mcp")]
@@ -30,32 +28,11 @@ impl HarvestPlugin {
     /// The list holds each check, whatever the cargo features. Only its test
     /// reads a feature. So the parity guard sees every refusal on every build.
     #[cfg(feature = "sqlite")]
-    pub(crate) fn sqlite_option_checks(&self) -> Vec<crate::sqlite::OptionCheck> {
-        use crate::sqlite::OptionCheck as Check;
-        let mut checks = vec![
-            // MCP, webhooks and connectors start runs through the SQLite
-            // handle. This build refuses a field that SQLite cannot honor.
-            // A webhook queue and a connector queue reach the run.
-            Check::new(
-                "a Starts connector binding in BrokerCoordinates mode: SQLite has no start \
-                 idempotency table. Use IdempotencyMode::WorkflowId",
-                2948,
-                self.connector_coordinates_starts(),
-            ),
-        ];
-        checks.extend(crate::sqlite::builder_checks(&self.builder));
-        checks
-    }
-
-    #[cfg(all(feature = "sqlite", feature = "connectors"))]
-    fn connector_coordinates_starts(&self) -> bool {
-        sqlite_coordinate_starts(&self.connectors, self.builder.workflow_infos())
-    }
-
-    #[cfg(all(feature = "sqlite", not(feature = "connectors")))]
-    #[expect(clippy::unused_self, reason = "the twin with the feature reads self")]
-    const fn connector_coordinates_starts(&self) -> bool {
-        false
+    pub(crate) const fn sqlite_option_checks(&self) -> Vec<crate::sqlite::OptionCheck> {
+        // MCP, webhooks and connectors start runs through the SQLite
+        // handle. Each of their fields reaches the run, so none is checked
+        // here. A connector key dedups a start, as on Postgres.
+        crate::sqlite::builder_checks(&self.builder)
     }
 
     /// Build on the SQLite backend (issue #2467).

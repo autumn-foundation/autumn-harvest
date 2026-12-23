@@ -283,6 +283,15 @@ impl SqliteRuntime {
                 "a tenant-bound start cannot be throttled, debounced or batched".to_string(),
             ));
         }
+        // A keyed start needs one run to return at once. A held start has
+        // none yet, so the key is refused, as the Postgres start route does.
+        if options.idempotency_key.is_some()
+            && (debounce_key.is_some() || batch_key.is_some() || throttle_key.is_some())
+        {
+            return Err(SqliteError::InvalidAdmission(
+                "idempotency_key cannot be combined with throttle/debounce/batch start".to_string(),
+            ));
+        }
         let now = (self.now_fn)().as_millisecond();
         // A debounce and a batch fire later with no gate, so the gate binds
         // here, as at the Postgres start route.
@@ -357,7 +366,7 @@ impl SqliteRuntime {
             queue,
             start_source,
             start_source_ref,
-            idempotency_key: _,
+            idempotency_key,
         } = options;
         let fields = RunFields {
             memo: memo.as_ref(),
@@ -375,7 +384,10 @@ impl SqliteRuntime {
             input,
             reuse_policy,
             fields,
-            gated,
+            crate::runtime::start::Keyed {
+                gated,
+                key: idempotency_key.as_deref(),
+            },
         )
     }
 

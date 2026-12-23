@@ -245,6 +245,9 @@ pub struct SqliteRuntime {
     max_workflow_pause_duration: std::time::Duration,
     /// The fleet ceilings of the run timeouts. The default sets none.
     run_ceilings: RunCeilings,
+    /// The window of a start idempotency key, in milliseconds. A second
+    /// start of the key inside it returns the run of the first.
+    start_idempotency_window_ms: i64,
     /// The payload store of the fan-out result writer.
     /// `None` has no store, as a Postgres worker without one.
     payload_offloader: Option<std::sync::Arc<autumn_harvest::payload_store::PayloadOffloader>>,

@@ -4,9 +4,6 @@
 //! same routes and the same answers. Runs start in process, as on Postgres,
 //! through the Harvest handle. A run that a test starts waits for a signal,
 //! so it stays `RUNNING` like a Postgres run with no worker.
-//!
-//! One Postgres test has no twin yet. The `Idempotency-Key` header is
-//! refused on this backend by its own issue.
 
 // The `#[workflow]` macro reads the unused `_input` through its expansion.
 #![allow(clippy::used_underscore_binding)]
@@ -217,6 +214,7 @@ struct Call<'a> {
     body: Option<Value>,
     bearer: Option<&'a str>,
     tenant: Option<&'a str>,
+    key: Option<&'a str>,
 }
 
 impl<'a> Call<'a> {
@@ -227,7 +225,13 @@ impl<'a> Call<'a> {
             body: None,
             bearer: None,
             tenant: None,
+            key: None,
         }
+    }
+
+    const fn key(mut self, key: &'a str) -> Self {
+        self.key = Some(key);
+        self
     }
 
     fn body(mut self, body: Value) -> Self {
@@ -258,6 +262,9 @@ async fn send(app: &axum::Router, call: Call<'_>) -> (StatusCode, Value) {
     }
     if let Some(tenant) = call.tenant {
         builder = builder.header("x-harvest-tenant", tenant);
+    }
+    if let Some(key) = call.key {
+        builder = builder.header("idempotency-key", key);
     }
     let body = call
         .body
@@ -818,6 +825,61 @@ async fn tenant_start_conflict_leaks_no_execution() {
         assert_eq!(fx.run_state(globex).await, "RUNNING");
     }
     assert_eq!(fx.deny_summaries().len(), expected_rows);
+}
+
+/// A keyed start does not replay a key that another tenant committed. A
+/// replay writes a `succeeded` start audit row, so that row shows a leaked
+/// replay.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_start_does_not_replay_another_tenants_idempotency_key() {
+    let fx = boot(Mount::Standalone);
+    let globex = mint_for_tenant(&fx.app, "mutate", "globex").await;
+    let acme = mint_for_tenant(&fx.app, "mutate", "acme").await;
+    let start = format!("/workflows/{WORKFLOW}/start");
+    let key = unique("key");
+
+    let (status, body) = send(
+        &fx.app,
+        Call::new("POST", &start)
+            .bearer(&globex)
+            .key(&key)
+            .body(json!({ "input": {} })),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body:?}");
+    let owned = body["execution_id"].as_str().unwrap().to_string();
+
+    // A valid body and a malformed body take different paths.
+    for request in [json!({ "input": {} }), json!("not a start request")] {
+        let (status, resp) = send(
+            &fx.app,
+            Call::new("POST", &start)
+                .bearer(&acme)
+                .key(&key)
+                .body(request.clone()),
+        )
+        .await;
+        assert!(!status.is_success(), "{request}: {status}: {resp:?}");
+        assert!(
+            !resp.to_string().contains(&owned),
+            "{request}: the answer must not name the run: {resp:?}"
+        );
+    }
+
+    let replays = fx
+        .store()
+        .list_audit(&AuditFilter {
+            operation: Some("workflow.start".to_owned()),
+            limit: 500,
+            ..AuditFilter::default()
+        })
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.status == "succeeded" && row.target_id.as_deref() == Some(&owned))
+        .count();
+    assert_eq!(replays, 1, "only the globex start may succeed on its run");
+    let exec: ExecutionId = owned.parse().expect("execution id");
+    fx.assert_replays(exec).await;
 }
 
 /// A bad tenant header from a bound caller is `400`, before any lookup.

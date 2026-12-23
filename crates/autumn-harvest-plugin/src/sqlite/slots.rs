@@ -355,16 +355,46 @@ pub fn exec_target(slots: &[ShardId], exec: ExecutionId) -> ExecTarget {
     key_of(slots, shard).map_or(ExecTarget::Unknown(shard), ExecTarget::Slot)
 }
 
-/// The slot of a start of `workflow_name` with the body workflow id.
-pub fn start_slot(router: &ShardRouter, workflow_name: &str, workflow_id: Option<&str>) -> ShardId {
+/// The slot of a start of `workflow_name` with the body workflow id and
+/// the idempotency key. A keyed start with no workflow id routes by the
+/// key, so each start of one key reaches one file, as on Postgres.
+pub fn start_slot(
+    router: &ShardRouter,
+    workflow_name: &str,
+    workflow_id: Option<&str>,
+    idempotency_key: Option<&str>,
+) -> ShardId {
     let input = StartPlacementInput {
         workflow_name,
         workflow_id,
-        idempotency_key: None,
+        idempotency_key,
         placement: &ShardPlacement::Auto,
     };
     // An `Auto` placement never fails. The default shard is a safe answer.
     plan_start_shard(router, &input).map_or_else(|_| router.default_shard(), |plan| plan.shard)
+}
+
+/// The fields of a start that pick its file.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StartRoute<'a> {
+    /// The workflow id of the body, if it has one.
+    pub workflow_id: Option<&'a str>,
+    /// The idempotency key of the start, if it has one.
+    pub idempotency_key: Option<&'a str>,
+    /// The input that resolves the key of a deferred start.
+    pub input: Option<&'a Value>,
+}
+
+impl<'a> StartRoute<'a> {
+    /// The route of a start with the workflow id `workflow_id` only.
+    #[must_use]
+    pub const fn by_id(workflow_id: Option<&'a str>) -> Self {
+        Self {
+            workflow_id,
+            idempotency_key: None,
+            input: None,
+        }
+    }
 }
 
 /// The file that holds the run of a by-id key, after a fan-out.
@@ -673,10 +703,9 @@ pub async fn start_file(
     fleet: &HarvestFleet,
     control: &HarvestSqlite,
     workflow_name: &str,
-    workflow_id: Option<&str>,
-    input: Option<&Value>,
+    route: StartRoute<'_>,
 ) -> Result<HarvestSqlite, HarvestSqliteError> {
-    start_slot_file(fleet, workflow_name, workflow_id, input)
+    start_slot_file(fleet, workflow_name, route)
         .await
         .unwrap_or_else(|| Ok(control.clone()))
 }
@@ -691,9 +720,13 @@ pub async fn start_file(
 pub async fn start_slot_file(
     fleet: &HarvestFleet,
     workflow_name: &str,
-    workflow_id: Option<&str>,
-    input: Option<&Value>,
+    route: StartRoute<'_>,
 ) -> Option<Result<HarvestSqlite, HarvestSqliteError>> {
+    let StartRoute {
+        workflow_id,
+        idempotency_key,
+        input,
+    } = route;
     let (router, slots) = fleet.slot_placement()?;
     let info = fleet.workflow_info(workflow_name)?;
     // The start handler answers an empty id with `400`.
@@ -702,7 +735,7 @@ pub async fn start_slot_file(
     }
     let key = input.and_then(|input| deferred_key(info, input));
     let shard = key.map_or_else(
-        || start_slot(router, workflow_name, workflow_id),
+        || start_slot(router, workflow_name, workflow_id, idempotency_key),
         |key| router.pick_for_new_workflow(workflow_name, &key),
     );
     Some(open_slot(fleet, slots, shard).await)
@@ -737,9 +770,14 @@ pub async fn with_start_file(
     {
         return Ok(handle);
     }
-    start_file(fleet, control, workflow_name, Some(workflow_id), None)
-        .await
-        .map_err(super::api::map_error)
+    start_file(
+        fleet,
+        control,
+        workflow_name,
+        StartRoute::by_id(Some(workflow_id)),
+    )
+    .await
+    .map_err(super::api::map_error)
 }
 
 /// The home file of the DAG `dag_name`: the slot of `pick_for_dag`, as on
@@ -897,11 +935,10 @@ impl SlotCell {
         &self,
         control: &HarvestSqlite,
         workflow_name: &str,
-        workflow_id: Option<&str>,
-        input: Option<&Value>,
+        route: StartRoute<'_>,
     ) -> Result<HarvestSqlite, HarvestSqliteError> {
         match self.fleet()? {
-            Some(fleet) => start_file(&fleet, control, workflow_name, workflow_id, input).await,
+            Some(fleet) => start_file(&fleet, control, workflow_name, route).await,
             None => Ok(control.clone()),
         }
     }
@@ -925,11 +962,10 @@ impl StartFiles {
     pub async fn start(
         &self,
         workflow_name: &str,
-        workflow_id: Option<&str>,
-        input: Option<&Value>,
+        route: StartRoute<'_>,
     ) -> Result<HarvestSqlite, AutumnError> {
         match &self.fleet {
-            Some(fleet) => start_file(fleet, &self.control, workflow_name, workflow_id, input)
+            Some(fleet) => start_file(fleet, &self.control, workflow_name, route)
                 .await
                 .map_err(super::api::map_error),
             None => Ok(self.control.clone()),

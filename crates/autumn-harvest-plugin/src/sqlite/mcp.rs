@@ -182,10 +182,9 @@ pub async fn exec_handle(
 
 /// `start_{wf}`: the SQLite start route, with only the input set.
 ///
-/// A start key in the `Idempotency-Key` header is a `400`, as on the start
-/// route. SQLite has no start-idempotency table, so a retried start would
-/// run twice. In slot mode the start goes to the file that the HTTP start
-/// route picks.
+/// A start key in the `Idempotency-Key` header dedups the start, as on the
+/// start route. In slot mode the start goes to the file that the HTTP
+/// start route picks, so each start of one key reaches one file.
 pub async fn start_tool(
     files: super::StartFiles,
     flags: &HarvestApiState,
@@ -193,7 +192,17 @@ pub async fn start_tool(
     headers: HeaderMap,
     input: Value,
 ) -> Response {
-    let handle = match files.start(workflow, None, Some(&input)).await {
+    let key = headers
+        .get(autumn_harvest::audit::HEADER_IDEMPOTENCY_KEY)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|key| !key.is_empty());
+    let route = super::slots::StartRoute {
+        workflow_id: None,
+        idempotency_key: key,
+        input: Some(&input),
+    };
+    let handle = match files.start(workflow, route).await {
         Ok(handle) => handle,
         Err(error) => return error.into_response(),
     };

@@ -330,6 +330,8 @@ struct StartParts {
     max_workflow_pause_duration: Duration,
     /// The run timeout ceilings of the builder.
     run_ceilings: autumn_harvest_sqlite::RunCeilings,
+    /// The window of a start idempotency key, from the builder.
+    start_idempotency_window: Duration,
     /// The `HarvestPlugin::state` values. The startup hook adds `AppState`.
     state: autumn_harvest::context::SharedStateMap,
     /// The worker configuration, for `GET /admin/config`.
@@ -389,6 +391,9 @@ impl StartParts {
                 max_workflow_chain_timeout: builder.max_workflow_chain_timeout_config(),
                 max_workflow_attempts: builder.max_workflow_attempts_config(),
             },
+            start_idempotency_window: builder
+                .start_idempotency_window_config()
+                .unwrap_or(autumn_harvest::start_idempotency::DEFAULT_START_IDEMPOTENCY_WINDOW),
             worker_config: builder.worker_config().clone(),
             payload_caps: builder.payload_caps_view(),
             codecs: builder.payload_codecs().clone(),
@@ -942,10 +947,6 @@ pub(crate) struct OptionCheck {
 }
 
 impl OptionCheck {
-    pub(crate) const fn new(option: &'static str, issue: u32, set: bool) -> Self {
-        Self { option, issue, set }
-    }
-
     /// The name of the option, without its reason. The allow list uses it,
     /// so a new wording of the reason does not read as a new gap.
     #[cfg(test)]
@@ -1284,6 +1285,21 @@ fn take_start_inputs(
     )
 }
 
+/// Start the refresh of the stored TLS key exchange policy, and keep its
+/// task in `slot`. It applies through the fence of the admin routes of the
+/// app. A standby process runs it too, because its admin routes serve the
+/// same policy.
+fn keep_tls_refresh(
+    slot: &Mutex<Slot>,
+    auth_store: &Arc<autumn_harvest_sqlite::SqliteAuthStore>,
+    api_state: &HarvestApiState,
+) {
+    let fence = api_state.tls_policy_fence();
+    slot.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .tls_refresh = Some(tls_policy::start_refresh(Arc::clone(auth_store), fence));
+}
+
 async fn start(
     state: &AppState,
     slot: &Arc<Mutex<Slot>>,
@@ -1332,6 +1348,7 @@ async fn start(
         cost_hold: parts.worker_config.cost_hold.clone(),
         max_workflow_pause_duration: parts.max_workflow_pause_duration,
         run_ceilings: parts.run_ceilings,
+        start_idempotency_window: parts.start_idempotency_window,
         run_defaults: Arc::default(),
         worker_id: uuid::Uuid::new_v4().to_string(),
         effective_config: Some(effective_config),
@@ -1361,13 +1378,7 @@ async fn start(
     let auth_store = Arc::new(stores.auth);
     api_state.install_sqlite_auth_store(Arc::clone(&auth_store));
     api_state.install_sqlite_sampling_store(Arc::new(stores.sampling));
-    // The refresh of the stored TLS key exchange policy applies through
-    // `fence`, the fence of the admin routes of the app. A standby process
-    // runs it too, because its admin routes serve the same policy.
-    let fence = api_state.tls_policy_fence();
-    slot.lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .tls_refresh = Some(tls_policy::start_refresh(Arc::clone(&auth_store), fence));
+    keep_tls_refresh(slot, &auth_store, api_state);
     let boot = ControlBoot {
         state: state.clone(),
         slot: Arc::clone(slot),
@@ -2953,6 +2964,29 @@ mod tests {
         );
         let ledger = parts.write_ledger.expect("the switch is on");
         assert_eq!(ledger.root_id().as_str(), "root-1");
+    }
+
+    /// The start key window of the builder reaches the start parts, so each
+    /// runtime keeps a key for it, as the Postgres registry does.
+    #[test]
+    fn the_start_idempotency_window_of_the_builder_reaches_the_start_parts() {
+        let take = |mut builder: HarvestBuilder| {
+            StartParts::take(
+                &mut builder,
+                Arc::new(autumn_harvest::telemetry::NoOpMetrics),
+                crate::cost::CostDeferral::default(),
+                false,
+            )
+            .start_idempotency_window
+        };
+        assert_eq!(
+            take(HarvestBuilder::default()),
+            autumn_harvest::start_idempotency::DEFAULT_START_IDEMPOTENCY_WINDOW
+        );
+        assert_eq!(
+            take(HarvestBuilder::default().start_idempotency_window(Duration::from_secs(60))),
+            Duration::from_secs(60)
+        );
     }
 
     /// The run ceilings of the builder reach the start parts, so each

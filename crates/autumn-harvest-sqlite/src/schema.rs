@@ -1681,6 +1681,25 @@ CREATE TABLE IF NOT EXISTS harvest_inbox_reapplied (
     id    INTEGER PRIMARY KEY CHECK (id = 1),
     epoch INTEGER NOT NULL
 );
+
+-- The start idempotency claims, the twin of the Postgres table of issue
+-- #808. One row holds the run of one (workflow_name, idempotency_key). A
+-- second start of the key within the window returns that run. The row has
+-- no shard column: one file is one shard. It has no foreign key either, as
+-- on Postgres. A start deletes a claim whose run retention deleted. The
+-- `created_at` time is in epoch milliseconds. The table is new, so
+-- `CREATE TABLE IF NOT EXISTS` adds it to an older file.
+CREATE TABLE IF NOT EXISTS harvest_start_idempotency (
+    workflow_name   TEXT    NOT NULL,
+    idempotency_key TEXT    NOT NULL,
+    exec_id         TEXT    NOT NULL,
+    created_at      INTEGER NOT NULL,
+    PRIMARY KEY (workflow_name, idempotency_key)
+);
+
+-- The expiry sweep deletes the oldest claims first.
+CREATE INDEX IF NOT EXISTS idx_harvest_start_idempotency_sweep
+    ON harvest_start_idempotency (created_at);
 "
 );
 

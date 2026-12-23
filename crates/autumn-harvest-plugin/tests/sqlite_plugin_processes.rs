@@ -1286,16 +1286,18 @@ async fn the_standby_takes_over_the_control_file_after_a_kill() {
 }
 
 /// The runs of `workflow_name` in the file at `path`: each execution id
-/// and its state.
+/// and its state. A file that its driver has not built yet has no runs.
 #[cfg(feature = "connectors")]
 fn runs_in(path: &Path, workflow_name: &str) -> Vec<(String, String)> {
     if !path.exists() {
         return Vec::new();
     }
     let conn = rusqlite::Connection::open(path).expect("the slot file");
-    let mut statement = conn
-        .prepare("SELECT exec_id, state FROM harvest_executions WHERE workflow_name = ?1")
-        .expect("the run query");
+    let Ok(mut statement) =
+        conn.prepare("SELECT exec_id, state FROM harvest_executions WHERE workflow_name = ?1")
+    else {
+        return Vec::new();
+    };
     statement
         .query_map([workflow_name], |row| Ok((row.get(0)?, row.get(1)?)))
         .expect("the run rows")
@@ -1304,7 +1306,6 @@ fn runs_in(path: &Path, workflow_name: &str) -> Vec<(String, String)> {
 }
 
 /// The start idempotency claims of `workflow_name` in the file at `path`.
-#[cfg(feature = "connectors")]
 fn claims_in(path: &Path, workflow_name: &str) -> i64 {
     rusqlite::Connection::open(path)
         .expect("the slot file")
@@ -1320,8 +1321,8 @@ fn claims_in(path: &Path, workflow_name: &str) -> i64 {
 /// process drives the control file, takes the message and starts the run,
 /// which ends. It dies before the ack reaches the broker. The standby takes
 /// the control file over, and the broker delivers the message again. The
-/// key of the coordinates dedups the start, so the slot file holds one run.
-/// With no key, an `AllowDuplicate` start of the ended run starts a second.
+/// key of the coordinates dedups the start, so the slot file holds one run
+/// and one claim of that key.
 #[cfg(feature = "connectors")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_broker_coordinates_redelivery_on_another_process_starts_one_run() {
@@ -1630,6 +1631,48 @@ async fn worker_enabled_false_boots_and_its_start_runs_on_the_driver_process() {
     );
     assert_eq!(status, 202, "{body}");
     assert_eq!(body["signal_delivered"], true, "{body}");
+    eventually(Duration::from_secs(10), "the run completes", || {
+        state_in(&file, &exec).as_deref() == Some("COMPLETED")
+    })
+    .await;
+    assert_replays(history_in(&file, &exec), park_flow_info()).await;
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A keyed start of a front reserves its key on the driver process. The key
+/// routes the start to one slot file, and the second start with that key
+/// answers the first run as a dedup. Twin of the Postgres API replica, whose
+/// keyed start a worker process dedups.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_keyed_start_dedups_on_the_driver_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let request = json!({ "input": null, "idempotency_key": "front-key-1" });
+
+    let (status, first) = front.call("POST", "/harvest/workflows/park_flow/start", &request);
+    assert_eq!(status, 201, "{first}");
+    assert_eq!(first["started_fresh"], true, "{first}");
+    assert_eq!(first["deduplicated"], false, "{first}");
+    let exec = first["execution_id"].as_str().expect("an id").to_owned();
+
+    let (status, second) = front.call("POST", "/harvest/workflows/park_flow/start", &request);
+    assert_eq!(status, 200, "{second}");
+    assert_eq!(second["execution_id"], exec.as_str(), "{second}");
+    assert_eq!(second["started_fresh"], false, "{second}");
+    assert_eq!(second["deduplicated"], true, "{second}");
+
+    let slot = router().pick_for_idempotency_key("park_flow", "front-key-1");
+    let file = slot_file(&client, slot);
+    assert_eq!(state_in(&file, &exec).as_deref(), Some("RUNNING"));
+    assert_eq!(claims_in(&file, "park_flow"), 1, "one claim of the key");
+
+    let (status, body) = front.call(
+        "POST",
+        &format!("/harvest/workflows/{exec}/signal/go"),
+        &Value::Null,
+    );
+    assert_eq!(status, 202, "{body}");
     eventually(Duration::from_secs(10), "the run completes", || {
         state_in(&file, &exec).as_deref() == Some("COMPLETED")
     })
