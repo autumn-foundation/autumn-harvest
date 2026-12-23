@@ -15,6 +15,7 @@ use autumn_harvest::executor::{
     QueryReplayOutcome, TerminalQueryDecision, classify_terminal_query, drive_query_replay_async,
     history_reached_terminal_seal,
 };
+use autumn_harvest::frame::boxed;
 use autumn_harvest::payload_codec::PayloadCodecs;
 use autumn_harvest::{
     ExecutionId, HarvestError, QueryHandlerInfo, WorkflowCommand, WorkflowEvent, WorkflowHandlerFn,
@@ -268,7 +269,9 @@ impl QueryReplay {
     /// [`SqliteError::QueryUnavailable`].
     pub async fn run(self, name: String, args: Value, timeout: Duration) -> SqliteResult<Value> {
         let exec = self.rows.exec;
-        let (ctx, name) = self.replay(name, timeout).await?;
+        // On the heap, the replay adds only a pointer to this frame and to
+        // the future of each caller in a debug build.
+        let (ctx, name) = boxed(|| self.replay(name, timeout)).await?;
         // The core does not catch a panic in an imperative handler. Catch it
         // here, so the panic does not reach the caller.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -286,7 +289,7 @@ impl QueryReplay {
     /// Returns the replay refusals of [`run`](Self::run). Each one names the
     /// query `history replay`, as the Postgres hydrate does.
     pub async fn names(self, timeout: Duration) -> SqliteResult<Vec<String>> {
-        let (ctx, _) = self.replay("history replay".to_string(), timeout).await?;
+        let (ctx, _) = boxed(|| self.replay("history replay".to_string(), timeout)).await?;
         let mut names = ctx.list_query_names();
         names.sort();
         Ok(names)
@@ -311,7 +314,9 @@ impl QueryReplay {
             ctx.register_declarative_query_handler(query);
         }
 
-        let outcome = drive_query_replay_async(&ctx, self.handler, input, timeout).await;
+        // On the heap, the drive adds only a pointer to this frame in a debug
+        // build.
+        let outcome = boxed(|| drive_query_replay_async(&ctx, self.handler, input, timeout)).await;
         let refusal = if terminal {
             terminal_refusal(&ctx, outcome, sealed)
         } else {
