@@ -1317,4 +1317,47 @@ mod tests {
             other => panic!("not a remote refusal: {other:?}"),
         }
     }
+
+    /// Each field of a start crosses the wire. Each field has a value that
+    /// is not its default, so a dropped field reads back as its default.
+    #[test]
+    fn a_front_start_keeps_each_start_option() {
+        let sent = StartOptions::new()
+            .workflow_id("order-7")
+            .reuse_policy(WorkflowIdReusePolicy::RejectDuplicate)
+            .memo(json!({ "note": "kept" }))
+            .search_attribute("region", json!("eu"))
+            .tenant("acme")
+            .completion_callbacks(json!([{ "url": "https://example.test/done" }]))
+            .context_headers([("trace".to_owned(), "t-1".to_owned())].into())
+            .queue("bulk");
+        let op = FrontOp::Start {
+            workflow_name: "flow".to_owned(),
+            input: Value::Null,
+            options: sent.clone().into(),
+            mode: StartMode::Admit,
+        };
+        let json = serde_json::to_string(&op).unwrap();
+        let FrontOp::Start { options, .. } = serde_json::from_str(&json).unwrap() else {
+            panic!("not a start: {json}");
+        };
+        let StartOptions {
+            workflow_id,
+            reuse_policy,
+            memo,
+            search_attributes,
+            tenant,
+            completion_callbacks,
+            context_headers,
+            queue,
+        } = options.into();
+        assert_eq!(workflow_id, sent.workflow_id);
+        assert_eq!(reuse_policy, sent.reuse_policy);
+        assert_eq!(memo, sent.memo);
+        assert_eq!(search_attributes, sent.search_attributes);
+        assert_eq!(tenant, sent.tenant);
+        assert_eq!(completion_callbacks, sent.completion_callbacks);
+        assert_eq!(context_headers, sent.context_headers);
+        assert_eq!(queue, sent.queue);
+    }
 }

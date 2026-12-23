@@ -1195,6 +1195,39 @@ async fn a_front_start_with_an_idempotency_key_returns_the_existing_run() {
     fleet_of(&client).database_fleet().close_all().await;
 }
 
+/// The task queue that the run `exec` in the file at `path` stores.
+fn queue_in(path: &Path, exec: &str) -> String {
+    rusqlite::Connection::open(path)
+        .expect("the slot file")
+        .query_row(
+            "SELECT queue_name FROM harvest_executions WHERE exec_id = ?1",
+            [exec],
+            |row| row.get(0),
+        )
+        .expect("the run row")
+}
+
+/// A front start keeps the queue of its body, as a start of the driver
+/// process does. The run stores `bulk`, not `default`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_start_keeps_the_queue_of_its_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let slot = fleet_slot_shards(N).unwrap()[2];
+    let workflow_id = id_on("park_flow", slot, "queue");
+    let (status, body) = front.call(
+        "POST",
+        "/harvest/workflows/park_flow/start",
+        &json!({ "workflow_id": workflow_id, "input": null, "queue": "bulk" }),
+    );
+    assert_eq!(status, 201, "{body}");
+    let exec = body["execution_id"].as_str().expect("an id").to_owned();
+    let file = slot_file(&client, slot);
+    assert_eq!(queue_in(&file, &exec), "bulk");
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
 /// Send one request to the driver process, and return its status and body.
 async fn call(client: &TestClient, path: &str, body: &Value) -> (u16, Value) {
     let response = client.post(path).json(body).send().await;
