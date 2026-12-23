@@ -16,6 +16,7 @@
 // path parameter, not a format argument.
 #![allow(clippy::literal_string_with_formatting_args)]
 
+use autumn_harvest::ExecutionId;
 use autumn_harvest::audit::{
     OP_RETENTION_RUN_NOW, OP_SCHEDULE_CREATE, OP_SCHEDULE_DELETE, OP_SCHEDULE_PAUSE,
     OP_SCHEDULE_RESUME, OP_SCHEDULE_TRIGGER, OP_SCHEDULE_UPDATE, STATUS_FAILED, STATUS_SUCCEEDED,
@@ -42,6 +43,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::api::{ApiState, map_error};
+use super::forwarded::Rendered;
+use super::front::Forward;
 use super::{HarvestSqlite, HarvestSqliteError};
 use crate::api::HarvestApiState;
 
@@ -699,17 +702,11 @@ async fn create_inner(
             request.workflow_name
         )));
     }
-    let code = create_spec(&request)?;
-    let calendar = request.calendar.clone();
-    handle
-        .run(move |runtime| {
-            check_calendar(runtime, calendar.as_deref())?;
-            runtime
-                .upsert_schedule(&code)
-                .map_err(|error| schedule_error(error.into()))
-        })
-        .await
-        .map_err(schedule_error)??;
+    let write = CreateSchedule {
+        code: create_spec(&request)?,
+        calendar: request.calendar.clone(),
+    };
+    settle(handle.forward(write).await)?;
     let entry = entry_of(&handle, &request.workflow_name).await?;
     Ok((request.workflow_name, entry))
 }
@@ -816,20 +813,13 @@ async fn patch_inner(
     .map_err(AutumnError::bad_request_msg)?;
     // Each field that derives from the stored row resolves inside the driver
     // job. Two overlapping requests then apply one after the other.
-    let job_name = name.clone();
-    let id = handle.schedule_id(&name);
-    if is_code {
-        let actor = state.flags.extract_actor(headers);
-        handle
-            .run(move |runtime| override_code(runtime, &job_name, id, &request, &actor))
-            .await
-            .map_err(schedule_error)??;
-    } else {
-        handle
-            .run(move |runtime| edit_in_place(runtime, &job_name, id, &request))
-            .await
-            .map_err(schedule_error)??;
-    }
+    let write = PatchSchedule {
+        name: name.clone(),
+        id: handle.schedule_id(&name),
+        actor: is_code.then(|| state.flags.extract_actor(headers)),
+        body: String::from_utf8_lossy(body).into_owned(),
+    };
+    settle(handle.forward(write).await)?;
     entry_of(&handle, &name).await
 }
 
@@ -936,18 +926,12 @@ async fn set_paused(
         let request: ReasonBody = optional_body(body)?;
         let handle = state.handle()?;
         let name = load_one(&handle, id).await?.workflow_name;
-        let reason = request.reason;
-        handle
-            .run(move |runtime| {
-                if paused {
-                    runtime.pause_schedule_with_reason(&name, reason.as_deref())
-                } else {
-                    runtime.resume_schedule(&name)
-                }
-            })
-            .await
-            .map_err(schedule_error)?
-            .map_err(|error| schedule_error(error.into()))
+        let write = SetSchedulePaused {
+            name,
+            paused,
+            reason: request.reason,
+        };
+        settle(handle.forward(write).await)
     }
     .await;
     let (operation, route) = if paused {
@@ -980,11 +964,7 @@ async fn delete(
                  (HarvestPlugin::workflow_schedule); remove it from code, or pause it"
             )));
         }
-        handle
-            .run(move |runtime| runtime.delete_schedule(&name))
-            .await
-            .map_err(schedule_error)?
-            .map_err(|error| schedule_error(error.into()))
+        settle(handle.forward(DeleteSchedule { name }).await)
     }
     .await;
     let row = Audit {
@@ -1035,11 +1015,12 @@ async fn trigger_inner(
     let stored = load_one(&handle, id).await?;
     let name = stored.workflow_name.clone();
     let triggered_at = Timestamp::now();
-    let outcome = handle
-        .run(move |runtime| runtime.trigger_schedule(&name, force, overlap))
-        .await
-        .map_err(schedule_error)?
-        .map_err(|error| schedule_error(error.into()))?;
+    let write = TriggerSchedule {
+        name,
+        force,
+        overlap,
+    };
+    let outcome = settle(handle.forward(write).await)?;
     let id = handle.schedule_id(&stored.workflow_name);
     match outcome {
         ScheduleTrigger::Fired {
@@ -1137,35 +1118,235 @@ fn front_retention_status(
     Ok(body)
 }
 
-/// The `503` of `run-now` on a front. A front runs no pass, as a Postgres
-/// process with no janitor runs none.
-const RUN_NOW_ON_FRONT: &str = "retention run-now unavailable: this process drives no Harvest \
-     file, so it runs no retention pass. Send the call to the process that drives the file";
+/// The summary of a refused `run-now`, as on Postgres. With retention off,
+/// no process runs a pass.
+const NO_RUNTIME_OWNER: &str = "no local retention runtime owner";
 
 /// `POST /admin/retention/run-now`. It queues a pass, as on Postgres. The
 /// driver runs it on its next turn. `GET /admin/retention` shows the result.
 ///
-/// A front refuses with `503` and a failed audit row, as a Postgres process
-/// with no janitor does. No loop of a front reads the request.
+/// A front sends the call to the driver of the file. With retention off,
+/// the answer is `503` and a failed audit row, as on Postgres.
 async fn run_now(
     State(state): State<ApiState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, AutumnError> {
-    let outcome = state.handle().and_then(|handle| {
-        if handle.is_front() {
-            return Err(AutumnError::service_unavailable_msg(RUN_NOW_ON_FRONT));
+    let outcome = match state.handle() {
+        Ok(handle) => handle.forward(RetentionRunNow {}).await.map_err(map_error),
+        Err(error) => Err(error),
+    };
+    let (summary, outcome) = match outcome {
+        Ok(None) => (None, Ok(())),
+        Ok(Some(summary)) => {
+            let message = format!("retention run-now unavailable: {summary}");
+            (
+                Some(summary),
+                Err(AutumnError::service_unavailable_msg(message)),
+            )
         }
-        handle.retention().request();
-        Ok(())
-    });
+        Err(error) => (Some(error.to_string()), Err(error)),
+    };
     let row = Audit {
         operation: OP_RETENTION_RUN_NOW,
         target_type: TARGET_RETENTION,
         target_id: None,
         route: "POST /admin/retention/run-now",
     };
-    audit(&state, &headers, &row, failure(&outcome)).await;
+    audit(&state, &headers, &row, summary).await;
     outcome.map(|()| Json(json!({ "ok": true })))
+}
+
+// ── Forwarded writes ─────────────────────────────────────────────────────────
+
+/// The answer of a schedule write on the driver. A refusal crosses the
+/// inbox with its status and its text.
+type Settled<T> = Result<T, Rendered>;
+
+/// The answer of the schedule write `outcome`. A failed send is the error
+/// of the route.
+fn settle<T>(outcome: Result<Settled<T>, HarvestSqliteError>) -> Result<T, AutumnError> {
+    outcome
+        .map_err(schedule_error)?
+        .map_err(Rendered::into_error)
+}
+
+/// Run the schedule job `job` on the driver of `file`.
+async fn on_schedules<T: Send + 'static>(
+    file: &HarvestSqlite,
+    job: impl FnOnce(&mut autumn_harvest_sqlite::SqliteRuntime) -> Result<T, AutumnError>
+    + Send
+    + 'static,
+) -> Result<Settled<T>, HarvestSqliteError> {
+    let outcome = file.run(job).await?;
+    Ok(outcome.map_err(|error| Rendered::of_error(&error)))
+}
+
+/// The upsert of a new API schedule. The schedule input is the payload of
+/// no run, so the front removes the row once it holds the answer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateSchedule {
+    pub code: WorkflowSchedule,
+    pub calendar: Option<String>,
+}
+
+impl Forward for CreateSchedule {
+    type Output = Settled<()>;
+
+    const MANY_RUNS: bool = true;
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { code, calendar } = self;
+        on_schedules(file, move |runtime| {
+            check_calendar(runtime, calendar.as_deref())?;
+            runtime
+                .upsert_schedule(&code)
+                .map_err(|error| schedule_error(error.into()))
+        })
+        .await
+    }
+}
+
+/// A patch of a schedule. `body` is the request body, which the route has
+/// checked. `actor` is set for a code schedule, whose patch is an operator
+/// override.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PatchSchedule {
+    pub name: String,
+    pub id: uuid::Uuid,
+    pub actor: Option<String>,
+    pub body: String,
+}
+
+impl Forward for PatchSchedule {
+    type Output = Settled<()>;
+
+    const MANY_RUNS: bool = true;
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self {
+            name,
+            id,
+            actor,
+            body,
+        } = self;
+        // Each field that derives from the stored row resolves inside the
+        // driver job. Two overlapping requests then apply one after the
+        // other.
+        on_schedules(file, move |runtime| {
+            let request: PatchBody = optional_body(&Bytes::from(body))?;
+            match actor {
+                Some(actor) => override_code(runtime, &name, id, &request, &actor),
+                None => edit_in_place(runtime, &name, id, &request),
+            }
+        })
+        .await
+    }
+}
+
+/// The pause or the resume of a schedule.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetSchedulePaused {
+    pub name: String,
+    pub paused: bool,
+    pub reason: Option<String>,
+}
+
+impl Forward for SetSchedulePaused {
+    type Output = Settled<()>;
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self {
+            name,
+            paused,
+            reason,
+        } = self;
+        on_schedules(file, move |runtime| {
+            let outcome = if paused {
+                runtime.pause_schedule_with_reason(&name, reason.as_deref())
+            } else {
+                runtime.resume_schedule(&name)
+            };
+            outcome.map_err(|error| schedule_error(error.into()))
+        })
+        .await
+    }
+}
+
+/// The delete of an API schedule.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteSchedule {
+    pub name: String,
+}
+
+impl Forward for DeleteSchedule {
+    type Output = Settled<()>;
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { name } = self;
+        on_schedules(file, move |runtime| {
+            runtime
+                .delete_schedule(&name)
+                .map_err(|error| schedule_error(error.into()))
+        })
+        .await
+    }
+}
+
+/// One fire of a schedule now.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TriggerSchedule {
+    pub name: String,
+    pub force: bool,
+    pub overlap: Option<OverlapPolicy>,
+}
+
+impl Forward for TriggerSchedule {
+    type Output = Settled<ScheduleTrigger>;
+
+    const CREATES_FILE: bool = true;
+
+    fn output_exec(output: &Self::Output) -> Option<ExecutionId> {
+        match output {
+            Ok(ScheduleTrigger::Fired { exec_id, .. }) => Some(*exec_id),
+            _ => None,
+        }
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self {
+            name,
+            force,
+            overlap,
+        } = self;
+        on_schedules(file, move |runtime| {
+            runtime
+                .trigger_schedule(&name, force, overlap)
+                .map_err(|error| schedule_error(error.into()))
+        })
+        .await
+    }
+}
+
+/// A request for a retention pass. The driver of the file runs the pass.
+/// The answer is the summary of a refusal: with retention off, no process
+/// runs a pass.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetentionRunNow {}
+
+impl Forward for RetentionRunNow {
+    type Output = Option<String>;
+
+    fn apply(
+        self,
+        file: &HarvestSqlite,
+    ) -> impl Future<Output = Result<Self::Output, HarvestSqliteError>> + Send {
+        let retention = file.retention();
+        let refused = !retention.status().config.enabled();
+        if !refused {
+            retention.request();
+        }
+        std::future::ready(Ok(refused.then(|| NO_RUNTIME_OWNER.to_owned())))
+    }
 }
 
 #[cfg(test)]

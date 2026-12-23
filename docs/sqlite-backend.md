@@ -2403,8 +2403,39 @@ driver runs one batch per tick with
 `WorkerConfig::codec_rotation_batch_size`, and serves
 `GET /admin/codec/rotation`.
 
-Key activation and retirement with the key state table are not ported.
-Retire a key only when the progress report shows no row under it.
+### Codec key activation and retirement
+
+Each file holds `harvest_codec_key_state`, as each Postgres shard does. A
+key row is `active`, `retiring` or `retired`, and at most one row is
+`active`. The table is new, so a runtime open adds it to an older file.
+`CodecKeyFiles` in `autumn_harvest_sqlite::codec_keys` takes each file
+of the deployment, by its shard. Its two calls keep the Postgres rules:
+
+- `activate_codec_key` refuses while a live worker cannot read the keyed
+  envelope or does not hold the key. A `LiveWorkers` source names the live
+  workers of each file. It leaves out a stopped worker and a worker whose
+  heartbeat is stale, as the Postgres liveness query does. A process that
+  is the only worker of its files passes `NoWorkerRegistry`. The call checks each file, then checks each
+  file again before its own write. The write demotes the old active key
+  to `retiring`, and the codecs then use the new key.
+- `retire_codec_key` refuses the active key, a key that a sweep batch
+  pins and a key that the codecs do not hold. With
+  `FleetWriteFence::NotConfirmed`, each file must show the key as
+  `retiring` for the staleness window. The census then runs twice, with
+  `recheck_delay` between the passes, and each file must hold no row
+  under the key. Each file then records the key as `retired`.
+
+Each call fails closed. A file that it cannot open, a census that fails and
+a known file that the caller leaves out each block the call, as an
+unreachable or omitted Postgres shard does. A key operation never creates
+a file. The decisions live in the shared `codec_key_state` module, so the
+two backends apply the same rules.
+
+A file has no database clock. The clock of `CodecKeyFiles` stamps each
+transition and measures the staleness window. Each driver tick calls
+`SqliteRuntime::refresh_active_codec_key` before its sweep batch, as the
+Postgres timeout scanner does. So an activation reaches each process that
+drives the file within one tick.
 
 ### Payload store, the offload and the fan-out result writer
 
@@ -3372,7 +3403,8 @@ pin narrows them. A queue that the code does not declare stops the boot
 with its name and the declared list. `GET /admin/config` reports
 `queues`, `declared_queues` and `queue_source`. The boot warns once when no
 live worker serves a declared queue. The worker row names the polled
-queues.
+queues. A driver with no market that claims each queue also names the queue of
+each activity. So a front reads the same coverage as the driver.
 
 ### Front processes (issue #2948)
 
@@ -3414,7 +3446,22 @@ write ──► post (front id, file key, op) to harvest_fleet_inbox: PENDING
   build policy, a build ramp, a compat pair, a retry-now and a fail-now, the settle and the heartbeat of an external
   token, the throttle and rate-limit overrides, the rate-limit baseline,
   a forced breaker, an admission gate, a calendar and each batch of a
-  type-defaults change.
+  type-defaults change. The run and operator writes take it too: a batch
+  reset, a batch start and its slot groups, a batch operation, a reset
+  and its dry run, a fork, a rerun, a DAG patch, trigger and retry, a
+  triage patch, an erasure and each trigger target cascade in another
+  slot file, each schedule write and backfill, and a retention run-now.
+- **A route renders a refusal on the driver.** The route of a reset, a
+  fork, a rerun, a DAG retry, a triage patch, an erasure and a schedule
+  write answers a refusal with a body and an audit summary of its own.
+  The driver renders that answer and sends the status, the body and the
+  summary back. A rendered error keeps its status, its text, its field
+  errors and its problem kind. So the front answers and audits as the
+  driver does.
+- **A write of many runs, or of no run, leaves no row.** An erasure finds
+  the row of one run. A batch names many runs, and a schedule holds the
+  input of no run. So the front removes the row of such a write once it
+  holds the answer, as it does for a read.
 - **A read of driver memory goes the same way.** The circuit breakers
   live in the memory of the driver. So `GET /admin/circuits` sends a
   read write, and the driver records no applied row for it.
@@ -3443,7 +3490,10 @@ write ──► post (front id, file key, op) to harvest_fleet_inbox: PENDING
 - **An erasure reaches the inbox.** Each row of a front write names its
   run. An erasure of the run tombstones the input, the payload or the
   query args in the op, and the output of an update or a query in the
-  answer. See
+  answer. A refused write names the run that it reached. A
+  signal-with-start and an update-with-start name no run before the
+  answer, so the driver reads the newest run of the key after a refusal.
+  A settle of an external token reads the run of the token. See
   [The inbox of the control database](#the-inbox-of-the-control-database).
 - **A read sees a restore.** Each read opens a new reader, so a read after
   a restore reads the restored file, never the old inode.
@@ -3489,10 +3539,8 @@ Limits:
 - The first open after a takeover re-applies each relay row that a
   restored file lacks. It does not re-apply a front row. A front write
   that a lost file held is lost with it.
-- Every write that a front does not forward answers `503` on a front,
-  such as a reset, a fork or a schedule edit. That `503` has no `Retry-After`,
-  because a retry meets the same front. A file that moves between two
-  drivers answers `503` with `Retry-After`.
+- A front forwards each write of the HTTP API and the MCP tools. A file
+  that moves between two drivers answers `503` with `Retry-After`.
 
 ### The write fence of a fleet file
 
@@ -3625,8 +3673,7 @@ rejected by name until their issue ships. So a partial, silently-wrong
 implementation does not ship. The silent gaps follow the list.
 
 - The codec column encoding of the context headers, the task rows, the
-  schedule inputs and the start buffers, and the activation and retirement
-  of a codec key with the key state table: #2945.
+  schedule inputs and the start buffers: #2945.
 - The audit row of a webhook or connector start: #2947. The runtime keeps the run tenant, the management API binds
   it, and retention honours the tenant ages. The cost hold runs, and each
   workflow write route writes its Postgres audit rows. Each agent option

@@ -7,6 +7,7 @@
 //! Postgres timeout scanner does. See
 //! [`codec_rotation`](crate::codec_rotation) for the rules.
 
+use autumn_harvest::codec_key_state::adopt_active_key;
 use autumn_harvest::codec_rotation::{ShardRotationProgress, active_key_would_decrypt};
 use autumn_harvest::payload_codec::PayloadCodecs;
 
@@ -79,6 +80,25 @@ impl SqliteRuntime {
     /// As [`sweep_codec_reencryption_once`](Self::sweep_codec_reencryption_once).
     pub fn sweep_codec_reencryption(&mut self) -> SqliteResult<usize> {
         self.sweep_codec_reencryption_once(self.codec_rotation_batch_size)
+    }
+
+    /// Make the active key of the file the active key of the codecs, as the
+    /// Postgres `refresh_active_codec_key` does. Returns `true` when the
+    /// call changed the active key.
+    ///
+    /// The plugin driver calls it on each tick, before the sweep, as the
+    /// Postgres timeout scanner does. So an activation through
+    /// [`CodecKeyFiles`](crate::codec_keys::CodecKeyFiles) reaches each
+    /// process that drives the file. A key that the codecs do not hold
+    /// stays out, and the call logs a warning.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the
+    /// read fails.
+    pub fn refresh_active_codec_key(&mut self) -> SqliteResult<bool> {
+        let durable = crate::codec_keys::active_key(&self.conn)?;
+        Ok(adopt_active_key(&self.payload_codecs, durable.as_deref()))
     }
 
     /// The rotation progress of the file against the active key of the

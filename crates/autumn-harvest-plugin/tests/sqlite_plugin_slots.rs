@@ -40,6 +40,9 @@ use serde_json::{Value, json};
 #[path = "sqlite_plugin_slots/shard_read_parity.rs"]
 mod shard_read_parity;
 
+#[path = "sqlite_plugin_slots/codec_key_parity.rs"]
+mod codec_key_parity;
+
 #[path = "sqlite_plugin_slots/delivery.rs"]
 mod delivery;
 

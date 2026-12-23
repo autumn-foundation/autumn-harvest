@@ -556,6 +556,9 @@
 //! the stored payloads, as the Postgres sweep does. It moves each envelope
 //! under another key onto the active key. Only the ciphertext changes, so
 //! each history replays as before. See [`codec_rotation`] for the rules.
+//! [`codec_keys::CodecKeyFiles`] activates and retires a key over each file
+//! with the durable key state, as the Postgres `activate_codec_key` and
+//! `retire_codec_key` do over each shard.
 //!
 //! ## Long-lived runs (issue #2023)
 //!
@@ -1052,6 +1055,7 @@ mod build_routing;
 mod calendar;
 pub mod change_notes;
 mod codec;
+pub mod codec_keys;
 pub mod codec_rotation;
 mod completion_callback;
 pub mod completion_trigger;

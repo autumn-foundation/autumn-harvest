@@ -302,6 +302,54 @@ struct Detail {
     parent: Option<ExecutionId>,
     children: Vec<autumn_harvest_sqlite::ChildRun>,
     history: autumn_harvest_sqlite::HistoryPage,
+    shown: Shown,
+}
+
+/// The payloads that the run page shows, as response copies.
+///
+/// The decode gate changes these copies only. The stored row stays as it
+/// is.
+struct Shown {
+    /// The run fields that the page shows: `input`, `output` and `error`.
+    run: Value,
+    /// The value of each event of the history page, in page order.
+    events: Vec<Value>,
+}
+
+impl Shown {
+    fn of(
+        description: &autumn_harvest_sqlite::ExecutionDescription,
+        history: &autumn_harvest_sqlite::HistoryPage,
+    ) -> Self {
+        let run = serde_json::json!({
+            "input": payload(&description.input_json),
+            "output": payload(&description.output_json),
+            "error": description.error.value(),
+        });
+        let events = history
+            .events
+            .iter()
+            .map(|paged| serde_json::to_value(&paged.event).unwrap_or(Value::Null))
+            .collect();
+        Self { run, events }
+    }
+
+    /// Decode each copy with `codecs`, as the Postgres page decodes the
+    /// fields that it renders.
+    fn decode(
+        &mut self,
+        codecs: &autumn_harvest::payload_codec::PayloadCodecs,
+    ) -> autumn_harvest::payload_codec::LossyDecodeOutcome {
+        let mut outcome = super::api::decode_execution_fields(codecs, &mut self.run);
+        for event in &mut self.events {
+            outcome = outcome.merged(codecs.decode_value_lossy(event));
+        }
+        outcome
+    }
+
+    fn field(&self, name: &str) -> Option<&Value> {
+        self.run.get(name).filter(|value| !value.is_null())
+    }
 }
 
 async fn read_detail(
@@ -311,12 +359,15 @@ async fn read_detail(
 ) -> Result<Detail, HarvestSqliteError> {
     handle
         .read(move |reader| {
+            let description = reader.describe(exec)?;
+            let history =
+                reader.history_page(exec, &HistoryFilter::new().after(after).limit(EVENT_PAGE))?;
             Ok(Detail {
-                description: reader.describe(exec)?,
+                shown: Shown::of(&description, &history),
+                description,
                 parent: reader.parent(exec)?,
                 children: reader.children(&[exec], Some(LIST_PAGE))?,
-                history: reader
-                    .history_page(exec, &HistoryFilter::new().after(after).limit(EVENT_PAGE))?,
+                history,
             })
         })
         .await
@@ -376,17 +427,18 @@ fn children_table(exec: ExecutionId, children: &[autumn_harvest_sqlite::ChildRun
     }
 }
 
-fn events_table(exec: ExecutionId, history: &autumn_harvest_sqlite::HistoryPage) -> Markup {
+fn events_table(
+    exec: ExecutionId,
+    history: &autumn_harvest_sqlite::HistoryPage,
+    shown: &Shown,
+) -> Markup {
     html! {
         h3 { "History (" (history.total_events) " events)" }
         table {
             thead { tr { th { "#" } th { "Type" } th { "Recorded" } th { "Data" } } }
             tbody {
-                @for paged in &history.events {
-                    @let data = serde_json::to_value(&paged.event)
-                        .ok()
-                        .and_then(|mut value| value.get_mut("data").map(Value::take))
-                        .unwrap_or(Value::Null);
+                @for (paged, event) in history.events.iter().zip(&shown.events) {
+                    @let data = event.get("data").cloned().unwrap_or(Value::Null);
                     tr {
                         td { (paged.event_id) }
                         td { code { (paged.event.type_name()) } }
@@ -410,17 +462,17 @@ fn detail_body(exec: ExecutionId, detail: &Detail) -> Markup {
         p { a href="../workflows" { "← All workflows" } }
         h2 { "Workflow " code { (short_id(&id)) } }
         (summary_card(exec, detail))
-        @if let Some(input) = payload(&detail.description.input_json) {
-            (json_card("Input", &input))
+        @if let Some(input) = detail.shown.field("input") {
+            (json_card("Input", input))
         }
-        @if let Some(output) = payload(&detail.description.output_json) {
-            (json_card("Output", &output))
+        @if let Some(output) = detail.shown.field("output") {
+            (json_card("Output", output))
         }
-        @if let Some(error) = detail.description.error.value() {
+        @if let Some(error) = detail.shown.field("error").and_then(Value::as_str) {
             div.card { h3 { "Error" } pre { (error) } }
         }
         (children_table(exec, &detail.children))
-        (events_table(exec, &detail.history))
+        (events_table(exec, &detail.history, &detail.shown))
         p {
             "JSON: "
             a href={ "../../workflows/" (id) } { "run" } " · "
@@ -442,11 +494,20 @@ fn parse_after(raw: Option<&str>) -> Option<i64> {
         .and_then(|(_, value)| value.trim().parse().ok())
 }
 
+/// The route template of the run page, for its audit row, as on Postgres.
+const DETAIL_PAGE_ROUTE: &str = "GET /ui/workflows/{id}";
+
 /// `GET ui/workflows/{id}`.
+///
+/// For an admin with `decode_payloads_on_read`, the page decodes the fields
+/// that it shows, as the Postgres page does. A page that decodes an envelope
+/// writes one `payload.decode_read` row with the source `ui`.
+#[allow(clippy::too_many_arguments)]
 async fn detail(
     State(state): State<ApiState>,
     Path(IdParams { id }): Path<IdParams>,
     RawQuery(raw): RawQuery,
+    headers: HeaderMap,
     session: Option<Extension<Session>>,
     token: Option<Extension<crate::api_token::TokenPrincipal>>,
     role: Option<Extension<crate::roles::RolePrincipal>>,
@@ -461,14 +522,28 @@ async fn detail(
         Err(error) => return error_page(error.status(), up, &error.to_string()),
     };
     match read_detail(&handle, exec, parse_after(raw.as_deref())).await {
-        Ok(detail) => page(
-            StatusCode::OK,
-            layout(
-                &format!("{} · Vantage", short_id(&exec.to_string())),
-                up,
-                &detail_body(exec, &detail),
-            ),
-        ),
+        Ok(mut detail) => {
+            if let Some(codecs) = super::decode::decoder(&state, session).await {
+                let outcome = detail.shown.decode(&codecs);
+                super::decode::audit_decoded_from(
+                    &state,
+                    &headers,
+                    exec,
+                    DETAIL_PAGE_ROUTE,
+                    outcome,
+                    Some(SOURCE_UI),
+                )
+                .await;
+            }
+            page(
+                StatusCode::OK,
+                layout(
+                    &format!("{} · Vantage", short_id(&exec.to_string())),
+                    up,
+                    &detail_body(exec, &detail),
+                ),
+            )
+        }
         Err(error) => {
             let error = map_error(error);
             if error.status() != StatusCode::NOT_FOUND {

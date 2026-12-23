@@ -171,7 +171,9 @@ pub(crate) use db_access::{
 #[cfg(feature = "mcp")]
 pub(crate) use db_access::{db_conn_for_execution_with_shard, resolve_shard_best_effort};
 #[cfg(feature = "sqlite")]
-pub(crate) use decode::sse_frame_data;
+pub(crate) use decode::{
+    RunPayloadFields, decode_run_payload_fields, decode_workflow_result_fields, sse_frame_data,
+};
 pub(crate) use decode::{
     audit_decoded_read, decode_error_field, decode_graph_history, decode_workflow_execution_fields,
     extension_session, read_path_decoder,

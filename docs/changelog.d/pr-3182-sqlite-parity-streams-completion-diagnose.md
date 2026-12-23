@@ -1276,6 +1276,25 @@ own fairness weights, as each Postgres shard does. A run on SQLite takes
 no fairness key yet, so the claim reads no weight. Tests: the
 `queue_admin_parity` module of the SQLite plugin suite.
 
+**A SQLite front forwards the run and operator writes.** A front process
+sends each of these writes to the driver process through the inbox: a
+batch reset, a batch start in one file, a tenant file or slot mode, a
+batch operation, a reset and its dry run, a fork, a rerun, a DAG patch,
+trigger and retry, the MCP `start_{dag}` tool, a triage patch, an erasure
+and its trigger target cascade, each schedule write and backfill, and a
+retention run-now. The driver renders a refusal, so the status, the body
+and the audit row match those of the driver process. A write of many runs
+or of no run leaves no inbox row. A run-now with retention off answers
+`503` with the summary `no local retention runtime owner` on both
+backends. On SQLite it answered `200`. The `worker_coverage` preflight
+check credits a queue only to a healthy worker row that serves it, so a
+sibling that serves the task market covers its queues. Tests: the
+`a_front_*_as_the_driver_process` and
+`a_front_preflight_credits_the_queues_that_live_processes_serve` tests of
+`sqlite_plugin_processes`, `run_now_with_retention_off_is_a_503` of
+`sqlite_plugin` and `retention_run_now_with_retention_off_is_a_503` of
+`api_scheduler_integration`.
+
 **SQLite moves a payload over the offload threshold to the payload
 store.** On Postgres, with a `PayloadStore`, each payload field over
 `payload_offload_threshold` goes to the store, and history keeps a small
@@ -1290,6 +1309,21 @@ caps count the reference, as on Postgres. A purge and the orphan sweep keep
 each referenced blob. Tests: the `payload_offload` module of the SQLite
 integration suite and `an_offloaded_payload_blob_is_never_swept`.
 
+**SQLite activates and retires a codec key with the durable key state.**
+Each Harvest file now holds `harvest_codec_key_state`, as each Postgres
+shard does, and a runtime open adds it to an older file.
+`CodecKeyFiles::activate_codec_key` and `CodecKeyFiles::retire_codec_key`
+in `autumn_harvest_sqlite::codec_keys` keep the Postgres checks over each
+file: the live worker check and its recheck, the staleness window, the
+census and its recheck, and the fail-closed answer for a missing, failed
+or omitted file. The new backend-neutral `codec_key_state` module holds
+these decisions, and the Postgres functions now call it too. Each SQLite
+driver tick reads the active key of its file before the sweep. Each row of
+the SQLite worker registry advertises the codec capability of its
+process, as a Postgres worker row does. Tests: the `codec_keys` module of
+the SQLite integration suite, `codec_key_parity` of `sqlite_plugin_slots`
+and `the_worker_row_advertises_the_codec_capability`.
+
 **The SQLite plugin serves the build routing routes.** The eight
 `/admin/build-routing` routes keep the Postgres bodies, status codes and
 audit rows. Each Harvest file stores its policies, ramps, compat pairs and
@@ -1303,6 +1337,42 @@ feature, so both backends share them. Tests: the `build_routing_parity`
 module of the SQLite plugin suite,
 `a_driver_of_an_incompatible_build_leaves_the_decision_to_a_compatible_worker`
 and `a_front_writes_the_build_routing_as_the_driver_process`.
+
+**SQLite decodes the Vantage run page and MCP `tasks/get`, and shares the
+run field decode.** With `decode_payloads_on_read()` and an admin caller,
+the Vantage run page decodes the input, the output, the error and each
+event, and writes its audit row with the source `ui`. MCP `tasks/get`
+decodes the run fields and writes its audit row with the route
+`MCP tasks/get`. The two backends now share one decode of the run fields
+and one decode of a result. The replay diagnosis and the DAG run graph
+read each offloaded payload back before they decode, as on Postgres. The
+`codec_keys` suite gains the SQLite twins of the pinned sweep batch and
+the stale worker heartbeat. Tests: the `payload_codec_parity` module of
+the SQLite plugin suite and the `codec_keys` module of the SQLite
+integration suite.
+
+**A refused front write keeps the run that it reached.** A
+signal-with-start, an update-with-start and the settle of an external
+token name no run before the driver answers. When the driver refused one
+of them, the inbox row named no run. So an erasure of the run left the
+payload of the row in plaintext until the prune. The driver now reads the
+newest run of the key, or the run of the token, after the refusal, and the
+answer names it. Test:
+`a_refused_keyed_write_keeps_the_run_that_its_key_reached`.
+
+**A front answers the `worker_coverage` check of a driver that serves each
+queue.** A driver with no task market and no queue list claims each queue,
+but its worker row named only the configured queues. So a front failed the
+check on the queue of an activity that the driver passed. The row of such
+a driver now names the queue of each activity too. Test:
+`a_front_preflight_credits_each_queue_to_a_driver_that_serves_each_queue`.
+
+**A rendered refusal keeps its problem body across the inbox.** A fork, a
+rerun, a reset, a DAG retry, a schedule write and a triage patch render
+their refusal on the driver. The front kept only the status and the text,
+so a quota refusal lost its field errors, its code and its type. The wire
+form now keeps the field errors and the problem kind, and the front builds
+the same error. Test: `a_rendered_refusal_keeps_the_problem_body_of_the_driver`.
 
 **The SQLite backend honours start idempotency keys.** Each Harvest file
 holds a `harvest_start_idempotency` table, and the claim commits with the

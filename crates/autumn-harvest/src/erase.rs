@@ -547,7 +547,7 @@ pub struct ErasedResidence {
 // ── Trigger targets ───────────────────────────────────────────────────────────
 
 /// One started fire of an erased run, as its fires row records it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StartedFire {
     /// The trigger that fired.
     pub trigger_id: uuid::Uuid,
@@ -607,7 +607,7 @@ pub struct KeyRun {
 }
 
 /// The tenant that a trigger target cascade keeps to.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TargetTenant {
     /// The source run row gives the tenant.
     Known(Option<String>),
@@ -825,7 +825,7 @@ pub enum TargetResolution {
 }
 
 /// The trigger target part of the outcome of one node.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct TriggerTargetCascade {
     /// The targets that the cascade erased.
     pub erased: Vec<ErasedTriggerTarget>,

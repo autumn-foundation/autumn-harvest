@@ -1901,8 +1901,9 @@ rotation sweep moves the events and each of these columns onto the active
 key. Some columns are not ported yet and stay in clear in the Harvest file
 with column encoding on. These are the context headers of a run, the
 activity task rows, the schedule and schedule override inputs, the
-debounce, throttle and batch buffers, and the batch signal job payload. Key
-activation and retirement through the key state table are not ported. See
+debounce, throttle and batch buffers, and the batch signal job payload.
+Key activation and retirement keep the Postgres key state table and its
+fail-closed checks on each file. See
 [`sqlite-plugin.md`](sqlite-plugin.md). The Redis backend does not use the
 codec. The connector dead-letter table, `harvest_connector_dead_letters`,
 stores raw message bytes in clear.

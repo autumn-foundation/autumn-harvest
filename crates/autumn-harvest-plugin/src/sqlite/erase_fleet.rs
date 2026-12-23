@@ -35,9 +35,11 @@ use autumn_harvest::erase::{EraseFailure, EraseOutcome, TriggerTargetCascade};
 use autumn_harvest::types::ShardId;
 use autumn_harvest_sqlite::TriggerTargetElsewhere;
 use autumn_web::db::fleet::FleetError;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::api::ApiState;
+use super::front::Forward;
 use super::{HarvestFleet, HarvestSqlite, HarvestSqliteError};
 
 /// The cascade of one target key in a slot file, and the targets that the
@@ -147,18 +149,35 @@ async fn erase_in_slot(
         }
         Err(error) => return missing_or_failure(error),
     };
-    let job = entry.clone();
-    let result = handle
-        .run(move |runtime| runtime.erase_trigger_target_key(&job))
-        .await;
+    let write = EraseTriggerTarget { job: entry.clone() };
+    let result = handle.forward(write).await;
     drop(handle);
     if opened {
         fleet.close_background(&key).await;
     }
     match result {
         Ok(Ok(found)) => Ok(Some(found)),
-        Ok(Err(error)) => Err(error.to_string()),
+        Ok(Err(error)) => Err(error),
         Err(error) => Err(error.to_string()),
+    }
+}
+
+/// The cascade of one trigger target key in the file of its slot. The
+/// driver of that file runs it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EraseTriggerTarget {
+    pub job: TriggerTargetElsewhere,
+}
+
+impl Forward for EraseTriggerTarget {
+    type Output = Result<SlotErase, String>;
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { job } = self;
+        let result = file
+            .run(move |runtime| runtime.erase_trigger_target_key(&job))
+            .await?;
+        Ok(result.map_err(|error| error.to_string()))
     }
 }
 

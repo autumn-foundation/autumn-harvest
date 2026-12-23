@@ -1642,26 +1642,50 @@ async fn describe_json(
     Ok((body, outcome))
 }
 
-/// Decode the response copy of the run fields of a describe body, as the
-/// Postgres `decode_workflow_execution_fields` does.
+/// The run fields of a describe body, as the shared decode reads them.
 ///
-/// The input, the output and the memo are codec columns, so each decodes as
-/// one cell. A search attribute value can hold an envelope at any depth.
-/// The error is text, so only a whole envelope string decodes.
-fn decode_execution_fields(codecs: &PayloadCodecs, execution: &mut Value) -> LossyDecodeOutcome {
-    let mut outcome = LossyDecodeOutcome::default();
-    for column in ["input", "output", "memo"] {
-        if let Some(cell) = execution.get_mut(column).filter(|cell| !cell.is_null()) {
-            outcome = outcome.merged(codecs.decode_column_lossy(cell));
+/// A `null` cell is a field that the run does not have, so it skips the
+/// decode. An error that is not text is no error string.
+pub(super) struct ExecutionBody<'a>(pub(super) &'a mut Value);
+
+impl ExecutionBody<'_> {
+    fn cell(&mut self, name: &str) -> Option<&mut Value> {
+        self.0.get_mut(name).filter(|cell| !cell.is_null())
+    }
+}
+
+impl crate::api::RunPayloadFields for ExecutionBody<'_> {
+    fn input_cell(&mut self) -> Option<&mut Value> {
+        self.cell("input")
+    }
+
+    fn output_cell(&mut self) -> Option<&mut Value> {
+        self.cell("output")
+    }
+
+    fn memo_cell(&mut self) -> Option<&mut Value> {
+        self.cell("memo")
+    }
+
+    fn search_attrs_value(&mut self) -> Option<&mut Value> {
+        self.cell("search_attrs")
+    }
+
+    fn error_text(&mut self) -> Option<&mut String> {
+        match self.0.get_mut("error") {
+            Some(Value::String(error)) => Some(error),
+            _ => None,
         }
     }
-    if let Some(attrs) = execution.get_mut("search_attrs") {
-        outcome = outcome.merged(codecs.decode_value_lossy(attrs));
-    }
-    if let Some(Value::String(error)) = execution.get_mut("error") {
-        outcome = outcome.merged(crate::api::decode_error_field(codecs, error));
-    }
-    outcome
+}
+
+/// Decode the response copy of the run fields of a describe body with the
+/// shared rule of both backends. See [`crate::api::decode_run_payload_fields`].
+pub(super) fn decode_execution_fields(
+    codecs: &PayloadCodecs,
+    execution: &mut Value,
+) -> LossyDecodeOutcome {
+    crate::api::decode_run_payload_fields(&mut ExecutionBody(execution), codecs)
 }
 
 /// The describe body of `exec`. A decoded read writes its audit row.
@@ -1893,13 +1917,7 @@ async fn result_response(
         if walk.exhausted || walk.result.is_terminal() {
             let mut result = walk.result;
             if let Some(codecs) = decoder {
-                let mut outcome = LossyDecodeOutcome::default();
-                if let Some(output) = result.output.as_mut() {
-                    outcome = outcome.merged(codecs.decode_column_lossy(output));
-                }
-                if let Some(error) = result.error.as_mut() {
-                    outcome = outcome.merged(crate::api::decode_error_field(codecs, error));
-                }
+                let outcome = crate::api::decode_workflow_result_fields(&mut result, codecs);
                 super::decode::audit_decoded(state, headers, exec, RESULT_ROUTE, outcome).await;
             }
             return Ok((StatusCode::OK, Json(result)).into_response());

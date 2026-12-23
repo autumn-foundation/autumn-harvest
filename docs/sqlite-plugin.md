@@ -564,13 +564,30 @@ directory `app.harvest-slots`.
   - `PATCH /admin/workflow-types/{workflow_name}/run-defaults` and
     `PATCH /admin/activity-types/{activity_name}/defaults`. The driver of
     each file moves the rows of that file.
-- **Other writes are not forwarded yet.** A reset, a fork, a rerun, a
-  batch operation, a schedule edit or pause, a DAG patch or trigger, a
-  triage patch and an erasure answer `503` on a front, with no
-  `Retry-After`, because a retry meets the same front.
-  Send them to the driver process. A refusal keeps the status and the
-  JSON body that the driver process answers, schema violations and quota
-  fields included. A front needs a control database. See
+  - `POST /workflows/batch_reset` and `POST /batch-operations`.
+  - `POST /workflows/batch_start`, in one file, in a tenant file and in
+    slot mode. In slot mode the checks of the whole batch run on the
+    driver of the control file, and each slot group runs on the driver of
+    its slot file.
+  - `POST /workflows/{id}/reset` and its dry run, which seals an overdue
+    run. `POST /workflows/{id}/fork` and `POST /workflows/{id}/rerun`.
+  - `PATCH /dags/{dag_name}`, `POST /dags/{dag_name}/trigger`, the MCP
+    `start_{dag}` tool, and `POST /dags/{dag_name}/runs/{run_exec_id}/retry`
+    with its dry run.
+  - `PATCH /workflows/{id}/triage` and
+    `POST /workflows/{id}/erase-payloads`. In slot mode the erasure of
+    each trigger target in another slot file runs on the driver of that
+    file.
+  - `POST /admin/schedules/workflow`, `PATCH /admin/schedules/{id}`,
+    `/pause`, `/resume`, `DELETE /admin/schedules/{id}`, `/trigger` and
+    `/backfill`.
+  - `POST /admin/retention/run-now`. The driver queues the pass.
+- **A front answers each write as the driver process does.** A refusal
+  keeps the status and the JSON body that the driver process answers,
+  schema violations and quota fields included. A refusal that the driver
+  renders keeps its problem code, its problem type and its field errors.
+  So a quota refusal of a fork or a rerun has the same body on each
+  process. The audit row keeps the summary of the driver. A front needs a control database. See
   [Front processes](sqlite-backend.md#front-processes-issue-2948).
 - **A front reads what the driver process stores.** These routes read the
   file through the reader of the front, so they answer as on the driver
@@ -596,9 +613,16 @@ directory `app.harvest-slots`.
     driver, so a front reads no breaker phase, as a Postgres replica with
     no worker. For the same run, a front and the driver process answer the
     same report while no breaker is open.
-  - `GET /admin/preflight` passes `writer_lock`, `shard_availability` and
-    `worker_coverage` when a healthy row drives the file, and names its
-    worker. With no such row, each of the three fails.
+  - `GET /admin/preflight` passes `writer_lock` and `shard_availability`
+    when a healthy row drives the file, and names its worker. With no
+    such row, both fail.
+  - `worker_coverage` reads the queues of each healthy row that is not
+    `Stopped`: the driver of the file and each sibling that serves the
+    task market. A queue that no such row names is uncovered, and the
+    check fails. A Postgres preflight reads the worker rows so. A driver
+    with no task market and no queue list serves each queue, so its row
+    names the queue of each activity too. The driver process and a front
+    answer the same check, in each layout.
 - **A front forwards each query to the driver process.** A query replays
   the run with the workflow code and the state of a runtime, which only
   the driver holds. So `GET` and `POST /workflows/{id}/query/{query_name}`,
@@ -613,8 +637,10 @@ directory `app.harvest-slots`.
 - **A front answers for what lives in the memory of the driver.**
   `GET /admin/retention` answers no shard. With retention on, it adds
   `placed_elsewhere: true`, as a Postgres process with no janitor does.
-  `POST /admin/retention/run-now` answers `503` with a failed audit row,
-  because a front runs no pass. `GET /admin/circuits` and
+  `POST /admin/retention/run-now` goes to the driver process, which queues
+  the pass. With retention off, each process answers `503` with the
+  summary `no local retention runtime owner` and a failed audit row, as
+  on Postgres. `GET /admin/circuits` and
   `GET /admin/circuits/{activity_name}` read the breakers of the driver
   through the inbox, so a front answers the phases of the driver.
 
@@ -645,7 +671,10 @@ their applied rows, in the drain loop of its control file. A takeover after that
 apply. An erasure of a run tombstones each payload copy of it in the inbox
 and in the applied set of its file. These are the input of a front start,
 the payload of a signal, the input and the output of an update, the args
-and the answer of a front query, and the output of an await. Each row stays, so a second post still changes nothing.
+and the answer of a front query, and the output of an await. A refused
+signal-with-start or update-with-start names the newest run of its key. A
+refused settle of an external token names the run of the token. So
+an erasure of that run finds the row of a refused write too. Each row stays, so a second post still changes nothing.
 A DONE write that comes after the erasure tombstones its row too, and so
 does a late record in the applied set. A single-file deployment with a
 control database erases the copies in its inbox in the same way.
@@ -1731,10 +1760,11 @@ cannot drift on a field.
   covers a file when its process drives the file, or may drive it. A
   paused queue goes to `excluded_paused_queues`, and a declared queue with
   no live poller goes to `unpolled_declared_queues`.
-- A driver whose queue list comes from the code also claims the tasks of a
-  queue that the code does not declare. Its registry row names only the
-  declared queues, so the report can name such a queue as uncovered while
-  the driver runs its tasks (#2948).
+- A driver with no task market and a queue list from the code claims each
+  queue, also a queue that the code does not declare. Its registry
+  row names the declared queues and the queue of each activity. A queue of
+  no activity is not in the row. So the report can name such a queue as
+  uncovered while the driver runs its tasks (#2948).
 - `GET /admin/queues/scaling` adds the task counts of each file. Its
   `active_workers` counts the healthy `Active` registry rows that name the
   queue, as on Postgres. `?format=prometheus` gives the text of
@@ -1844,7 +1874,16 @@ admin caller. These reads then decode their response copies:
   `redacted` export never decodes. The batch export and the sample write
   one audit row for the whole request.
 - `POST /workflows/{id}/replay-diagnosis`. With the gate closed, only the
-  identity codec decodes. Another codec then gives the Postgres `410`.
+  identity codec decodes. Another codec then gives the Postgres `410`. The
+  route reads each offloaded payload back from the store first, as on
+  Postgres.
+- The Vantage run page, `GET /ui/workflows/{id}`. It decodes the input,
+  the output, the error and the data of each event, and writes its audit
+  row with the source `ui`.
+
+The DAG run graph, `GET /dags/{dag_name}/runs/{run_exec_id}`, has no gate.
+It reads each offloaded payload back and decodes the events before it
+builds the graph, as on Postgres. Its answer holds no payload.
 
 A field that does not decode becomes an `_harvest_undecodable` marker, and
 the read still answers `200`. Each read that meets an envelope writes one
@@ -1863,6 +1902,12 @@ These reads decode the run columns under the same gate:
   search attributes and the error of the run.
 - `GET /workflows/{id}/result` and its by-id form decode the output and
   the error. A decoded read writes one audit row for the requested run.
+- MCP `tasks/get` decodes the input, the output, the memo, the search
+  attributes and the error of the run. A decoded read writes one audit row
+  with the route `MCP tasks/get`.
+
+The Postgres and the SQLite reads share one decode of the run fields, so
+the two backends decode the same fields.
 
 `HarvestSqlite::result` decodes the output with the codecs of the handle,
 as the Postgres `WorkflowHandle` does.
@@ -1949,9 +1994,16 @@ it the active key. The sweep then moves each stored envelope onto it.
 `GET /admin/codec/rotation` keeps the Postgres body and needs harvest
 admin. It reports the rows under each key id and the sweep cursor of each
 file, by its shard. A failed read reports the shard as unavailable, never
-as zero rows remaining. The activation and retirement of a key with the
-Postgres key state table are not ported. Read this report before you
-retire a key.
+as zero rows remaining.
+
+Each driver reads the active key of its file on each tick, before its
+sweep batch, as the Postgres timeout scanner does. The row of each process
+in the worker registry advertises its codec capability, as a Postgres
+worker row does: the keyed envelope version and the key ids that its
+codecs hold. To activate or retire a key, pass each slot file, the control
+file and each tenant file to `CodecKeyFiles`, with the live workers of the
+`/workers` rows. See the codec key section of
+[the SQLite backend guide](sqlite-backend.md).
 
 ### Update-with-start
 

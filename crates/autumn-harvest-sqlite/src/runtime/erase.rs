@@ -74,7 +74,7 @@ use super::SqliteRuntime;
 /// No transaction spans two files. So the erasure of a source lists such a
 /// target, and the caller erases it in the file of its slot with
 /// [`SqliteRuntime::erase_trigger_target_key`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TriggerTargetElsewhere {
     /// The source run that started the target.
     pub source: ExecutionId,

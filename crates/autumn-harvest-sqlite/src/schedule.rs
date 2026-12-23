@@ -1639,7 +1639,7 @@ pub fn on_run_closed(
 /// What a trigger of a schedule did (issue #2471).
 ///
 /// It is `non_exhaustive`, so a later outcome is not a breaking change.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub enum ScheduleTrigger {
     /// The trigger started a run.

@@ -572,44 +572,69 @@ async fn dlq_read_access(handle: &HarvestSqlite, shard_id: i32) -> PreflightChec
     )
 }
 
-/// The driver runs each registered queue.
+/// A live process serves each registered queue.
 ///
-/// The driver of the file is the one worker. It claims every task of the
-/// file, so no queue lacks a worker while it runs. A local driver runs here.
-/// A front process asks the worker registry for the process that drives
-/// the file. With no such process, no queue has a worker, as a Postgres
-/// shard with no healthy worker fails this check.
+/// Each process writes the queues that it serves to its worker row: the
+/// driver of the file, and each sibling that serves the task market. So
+/// the check reads the healthy rows that are not stopped, as a Postgres
+/// preflight reads the worker rows. A local driver adds its own queues,
+/// because its row can lag its boot. A local driver with no task market
+/// and no queue list serves each queue. A queue that no live process
+/// serves is uncovered. With no registry, the check falls back to the
+/// driver of the file, which claims each task of the file.
 async fn worker_coverage(
     state: &ApiState,
     handle: &HarvestSqlite,
     shard: i32,
 ) -> PreflightCheckResult {
-    if !handle.is_front() {
+    let declared: Vec<String> = queues(handle).into_iter().map(str::to_owned).collect();
+    let uncovered = match state.workers.get() {
+        Some(workers) => {
+            let threshold = state.flags.worker_stale_threshold();
+            let own = if handle.is_front() {
+                Some(&[][..])
+            } else {
+                workers.own()
+            };
+            match own.map(|own| workers.unserved_queues(&declared, own, threshold)) {
+                None => Vec::new(),
+                Some(unserved) => match unserved.await {
+                    Ok(uncovered) => uncovered,
+                    Err(error) => {
+                        return check(
+                            "worker_coverage",
+                            PreflightStatus::Fail,
+                            "the worker registry cannot be read, so no queue has a known worker",
+                            Some("Check the control database of this volume."),
+                            vec![shard],
+                            json!({ "queues": declared, "uncovered": declared, "error": error }),
+                        );
+                    }
+                },
+            }
+        }
+        None if handle.is_front() => declared.clone(),
+        None => Vec::new(),
+    };
+    if uncovered.is_empty() {
         return check(
             "worker_coverage",
             PreflightStatus::Pass,
-            "the driver of the Harvest file runs every registered queue",
+            "active fresh worker coverage exists for every referenced queue and shard",
             None,
             Vec::new(),
-            json!({ "queues": queues(handle), "uncovered": [] }),
+            json!({ "queues": declared, "uncovered": [] }),
         );
     }
-    match super::workers::driver_of(state, handle.path()).await {
-        Some(driver) => check(
-            "worker_coverage",
-            PreflightStatus::Pass,
-            "the driver of the Harvest file runs every registered queue",
-            None,
-            Vec::new(),
-            json!({ "queues": queues(handle), "uncovered": [], "driver": driver.worker_id }),
+    check(
+        "worker_coverage",
+        PreflightStatus::Fail,
+        "at least one referenced queue has no healthy active worker coverage",
+        Some(
+            "Start at least one healthy active worker for every referenced queue on each \
+             affected shard.",
         ),
-        None => check(
-            "worker_coverage",
-            PreflightStatus::Fail,
-            "no live process drives the Harvest file, so no registered queue has a worker",
-            Some("Start a process with harvest.worker_enabled = true on this volume."),
-            vec![shard],
-            json!({ "queues": queues(handle), "uncovered": queues(handle) }),
-        ),
-    }
+        vec![shard],
+        json!({ "queues": declared, "uncovered": uncovered }),
+    )
 }

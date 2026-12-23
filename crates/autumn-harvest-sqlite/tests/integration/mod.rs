@@ -23,6 +23,7 @@ mod cancel_terminate;
 mod cancellable_timers;
 mod chain_timeout;
 mod change_notes;
+mod codec_keys;
 mod codec_rotation;
 mod completion_callback;
 mod completion_trigger;

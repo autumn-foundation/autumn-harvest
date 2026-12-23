@@ -1710,13 +1710,21 @@ fn fenced_stop() -> Option<oneshot::Sender<()>> {
     None
 }
 
-/// Run one batch of the codec re-encryption sweep, as the Postgres timeout
-/// scanner does on each of its ticks.
+/// Read the active codec key of the file, then run one batch of the codec
+/// re-encryption sweep. The Postgres timeout scanner does both on each tick.
+///
+/// The read comes first and runs on each tick. So an activation reaches
+/// this process within one tick, which the staleness window of a
+/// retirement counts on. A failed read logs a warning and the sweep still
+/// runs.
 ///
 /// The batch runs on its own cadence, so a busy file still converges. With
 /// no keyed codec, the batch sends no statement. A failed batch logs a
 /// warning, and the next tick tries again from the stored cursor.
 fn rotate_codec_keys(runtime: &mut SqliteRuntime) {
+    if let Err(error) = runtime.refresh_active_codec_key() {
+        tracing::warn!(error = %error, "harvest-sqlite codec key state refresh failed");
+    }
     if let Err(error) = runtime.sweep_codec_reencryption() {
         tracing::warn!(error = %error, "harvest-sqlite codec re-encryption batch failed");
     }

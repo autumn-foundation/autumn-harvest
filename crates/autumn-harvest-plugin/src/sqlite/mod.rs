@@ -1474,6 +1474,22 @@ impl WorkersBoot {
             ))
         })?
         .with_declared(self.declared_queues.clone());
+        // A driver serves the queues of its task market, or else the queues
+        // that its config names. With neither, it serves each queue.
+        let registry = if self.front {
+            registry
+        } else {
+            let market = self
+                .registry
+                .relay
+                .as_ref()
+                .and_then(|relay| relay.market());
+            registry.with_own(
+                market
+                    .map(|market| market.served().to_vec())
+                    .or_else(|| self.registry.served_queues.clone()),
+            )
+        };
         let registry = Arc::new(registry);
         let _ = handles.workers.set(Arc::clone(&registry));
         if self.front {
@@ -1494,7 +1510,12 @@ impl WorkersBoot {
             worker_id: self.registry.worker_id.clone(),
             started_at: jiff::Timestamp::now().as_millisecond(),
             now: 0,
-            queues: serde_json::json!(config.queues).to_string(),
+            queues: serde_json::json!(row_queues(
+                &config.queues,
+                registry.own(),
+                &self.registry.activities
+            ))
+            .to_string(),
             shard_assignments: "[]".to_owned(),
             max_concurrency: i32::try_from(concurrency).unwrap_or(i32::MAX),
             in_flight_count: 0,
@@ -2858,6 +2879,30 @@ fn describe_queues(
         .clone_into(&mut view.worker.declared_queues);
     view.worker.queue_source = queues.source().as_str();
     view
+}
+
+/// The queues that the worker row of a driver names.
+///
+/// A front reads the queues of the worker rows for its `worker_coverage`
+/// check, and the driver reads `own` for the same check. A driver with no
+/// task market and no queue list serves each queue. So its row names each
+/// queue that the code knows: the configured list and the queue of each
+/// activity. The driver and a front then answer the same check.
+fn row_queues(
+    configured: &[String],
+    own: Option<&[String]>,
+    activities: &[autumn_harvest::info::ActivityInfo],
+) -> Vec<String> {
+    let mut queues = configured.to_vec();
+    if own.is_none() {
+        for info in activities {
+            let queue = info.default_queue.unwrap_or(handle::DEFAULT_QUEUE);
+            if !queues.iter().any(|known| known == queue) {
+                queues.push(queue.to_owned());
+            }
+        }
+    }
+    queues
 }
 
 /// The queues that a driver with no task market serves.

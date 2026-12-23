@@ -183,6 +183,22 @@ async fn get_workers_returns_the_postgres_shape() {
     assert_eq!((status, body), (200, json!([])));
 }
 
+/// Twin of the Postgres registration and heartbeat, which merge the codec
+/// capability of the process into the labels of its row. An activation of
+/// a codec key reads it. The operator labels stay.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_worker_row_advertises_the_codec_capability() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let row = own_row(&client).await;
+    assert_eq!(row["labels"]["codec_envelope_version"], json!(2), "{row}");
+    assert_eq!(
+        row["labels"]["codec_registered_key_ids"],
+        json!([]),
+        "{row}"
+    );
+}
+
 /// Twin of `ui_integration::ui_workers_stale_rows_flagged`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stale_worker_is_flagged() {

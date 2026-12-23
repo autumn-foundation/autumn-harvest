@@ -93,6 +93,39 @@
 //! each `UPDATE` that a sanctioned writer does not make. The other refuses an
 //! `INSERT` over a stored `(exec_id, seq)`. See [`APPEND_ONLY_GUARD`].
 
+/// The DDL of the durable codec key state.
+///
+/// [`SCHEMA`] holds it. A codec key operation runs it again on its own
+/// connection, so a file that an older runtime wrote gets the table. A macro
+/// keeps one copy, because `concat!` takes only literals.
+macro_rules! codec_key_state_ddl {
+    () => {
+        r"
+-- The durable state of each codec key, as on Postgres. A key row is
+-- `active`, `retiring` or `retired`. At most one row is `active`. An
+-- activation and a retirement write it, and each driver tick reads the
+-- active key from it. The times hold epoch microseconds. The table is new,
+-- so `CREATE TABLE IF NOT EXISTS` adds it to an older file.
+CREATE TABLE IF NOT EXISTS harvest_codec_key_state (
+    key_id         TEXT    PRIMARY KEY,
+    state          TEXT    NOT NULL CHECK (state IN ('active', 'retiring', 'retired')),
+    activated_at   INTEGER,
+    retiring_since INTEGER,
+    retired_at     INTEGER,
+    updated_at     INTEGER NOT NULL
+);
+-- At most one active key. Each active row has the same indexed value, so a
+-- second one collides with the first.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_harvest_codec_key_state_one_active
+    ON harvest_codec_key_state (state) WHERE state = 'active';
+"
+    };
+}
+
+/// The DDL of the durable codec key state, for a connection that opens a
+/// file outside a runtime.
+pub const CODEC_KEY_STATE_DDL: &str = codec_key_state_ddl!();
+
 /// The DDL of the agent cost ledger (issue #2275).
 ///
 /// [`SCHEMA`] holds it, and [`migrate`] runs it again to rebuild an older
@@ -1088,6 +1121,7 @@ CREATE INDEX IF NOT EXISTS idx_harvest_activity_attempts_exec
 ",
     llm_ledger_ddl!(),
     write_ledger_ddl!(),
+    codec_key_state_ddl!(),
     r"
 -- The durable workflow log lines (issue #2468), as on Postgres (issue #790).
 -- `seq` is the call ordinal of a line, so a re-driven cycle stores it once.

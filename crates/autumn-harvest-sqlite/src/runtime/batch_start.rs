@@ -51,7 +51,7 @@ pub struct BatchStartRequest {
 }
 
 /// The answer to a batch start.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BatchStartReport {
     /// One result for each item, in item order. Postgres answers `200`.
     Results(Vec<BatchStartItemResult>),
