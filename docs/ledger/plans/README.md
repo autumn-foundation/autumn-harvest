@@ -118,6 +118,7 @@ One page for each source file. See [the Ledger profiles](../README.md).
 - [`autumn-harvest-sqlite/schema`](autumn-harvest-sqlite/schema.md)
 - [`autumn-harvest-sqlite/shard_identity`](autumn-harvest-sqlite/shard_identity.md)
 - [`autumn-harvest-sqlite/sla`](autumn-harvest-sqlite/sla.md)
+- [`autumn-harvest-sqlite/start_idempotency`](autumn-harvest-sqlite/start_idempotency.md)
 - [`autumn-harvest-sqlite/store`](autumn-harvest-sqlite/store.md)
 - [`autumn-harvest-sqlite/stream_chunks`](autumn-harvest-sqlite/stream_chunks.md)
 - [`autumn-harvest-sqlite/summaries`](autumn-harvest-sqlite/summaries.md)
