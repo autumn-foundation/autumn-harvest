@@ -260,15 +260,15 @@ impl FrontAnswer {
     /// that a debounce, a batch or a throttle holds name none.
     pub const fn exec(&self) -> Option<ExecutionId> {
         match self {
-            Self::Started { outcome, .. } => Some(outcome.exec_id),
+            Self::Started { outcome, .. }
+            | Self::Admitted {
+                admission: Admission::Started(outcome),
+                ..
+            } => Some(outcome.exec_id),
             Self::Admitted {
                 started: Some(started),
                 ..
             } => Some(started.exec),
-            Self::Admitted {
-                admission: Admission::Started(outcome),
-                ..
-            } => Some(outcome.exec_id),
             Self::Signal { exec, .. } | Self::Stop { exec, .. } | Self::Update { exec, .. } => {
                 Some(*exec)
             }
