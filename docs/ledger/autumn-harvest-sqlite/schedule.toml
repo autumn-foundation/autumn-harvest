@@ -206,6 +206,7 @@ backend = ["sqlite"]
 kind = ["read"]
 tables = ["harvest_schedules"]
 measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule.md"
 
 ["write_row"]
 driver = "per_request"

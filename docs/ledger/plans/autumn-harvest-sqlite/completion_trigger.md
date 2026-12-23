@@ -18,96 +18,6 @@ A full scan of a partial index reads only the rows that match its predicate.
 
 The full statement text is in `docs/perf-artifacts/ledger-census/statements.json`.
 
-## `list`
-
-Statements: 1. Backend: SQLite. Tables with no usable index: `harvest_completion_triggers`.
-
-| # | Statement | Access |
-|---|---|---|
-| 1 | `SELECT id, source_workflow_name, terminal_states, target_workflow_name, input_mapping, queue_name, i...` | `harvest_completion_triggers`: **no usable index**; a temp B-tree sorts the rows |
-
-## `load`
-
-Statements: 1. Backend: SQLite. Tables with no usable index: none.
-
-| # | Statement | Access |
-|---|---|---|
-| 1 | `SELECT id, source_workflow_name, terminal_states, target_workflow_name, input_mapping, queue_name, i...` | `harvest_completion_triggers`: Search on `sqlite_autoindex_harvest_completion_triggers_1` |
-
-## `load_by_source`
-
-Statements: 1. Backend: SQLite. Tables with no usable index: none.
-
-| # | Statement | Access |
-|---|---|---|
-| 1 | `SELECT id, source_workflow_name, terminal_states, target_workflow_name, input_mapping, queue_name, i...` | `harvest_completion_triggers`: Search on `idx_harvest_completion_triggers_source`; a temp B-tree sorts the rows |
-
-## `write`
-
-Statements: 1. Backend: SQLite. Tables with no usable index: none.
-
-| # | Statement | Access |
-|---|---|---|
-| 1 | `INSERT INTO harvest_completion_triggers (id, source_workflow_name, terminal_states, target_workflow_...` | no table |
-
-## `sync_static`
-
-Statements: 1. Backend: SQLite. Tables with no usable index: `harvest_completion_triggers`.
-
-| # | Statement | Access |
-|---|---|---|
-| 1 | `DELETE FROM harvest_completion_triggers WHERE is_static = 1 AND id NOT IN (SELECT value FROM json_ea...` | `harvest_completion_triggers`: **no usable index** |
-
-## `insert_fire`
-
-Statements: 1. Backend: SQLite. Tables with no usable index: none.
-
-| # | Statement | Access |
-|---|---|---|
-| 1 | `INSERT OR IGNORE INTO harvest_completion_trigger_fires (source_exec_id, trigger_id, fired_at_us, out...` | no table |
-
-## `set_fire_outcome`
-
-Statements: 1. Backend: SQLite. Tables with no usable index: none.
-
-| # | Statement | Access |
-|---|---|---|
-| 1 | `UPDATE harvest_completion_trigger_fires SET outcome = ?3 WHERE source_exec_id = ?1 AND trigger_id = ...` | `harvest_completion_trigger_fires`: Search on `sqlite_autoindex_harvest_completion_trigger_fires_1` |
-
-## `load_fire`
-
-Statements: 1. Backend: SQLite. Tables with no usable index: none.
-
-| # | Statement | Access |
-|---|---|---|
-| 1 | `SELECT outcome, target_shard, target_workflow_name, fired_at_us FROM harvest_completion_trigger_fire...` | `harvest_completion_trigger_fires`: Search on `sqlite_autoindex_harvest_completion_trigger_fires_1` |
-
-## `load_source`
-
-Statements: 1. Backend: SQLite. Tables with no usable index: none.
-
-| # | Statement | Access |
-|---|---|---|
-| 1 | `SELECT workflow_name, workflow_id, state, error, output_json, tenant, start_source, completion_callb...` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
-
-## `insert_outbox`
-
-Statements: 1. Backend: SQLite. Tables with no usable index: none.
-
-| # | Statement | Access |
-|---|---|---|
-| 1 | `INSERT INTO harvest_completion_trigger_outbox (id, source_exec_id, trigger_id, target_shard, target_...` | no table |
-
-## `query_outbox`
-
-Statements: 3. Backend: SQLite. Tables with no usable index: none.
-
-| # | Statement | Access |
-|---|---|---|
-| 1 | `SELECT id, source_exec_id, trigger_id, target_workflow_name, target_workflow_id, target_input, max_w...` (`next_attempt_at IS NULL`) | `harvest_completion_trigger_outbox`: Search on `idx_harvest_completion_trigger_outbox_next_attempt` |
-| 2 | `SELECT id, source_exec_id, trigger_id, target_workflow_name, target_workflow_id, target_input, max_w...` (`next_attempt_at <= ?1`) | `harvest_completion_trigger_outbox`: Search on `idx_harvest_completion_trigger_outbox_next_attempt` |
-| 3 | `SELECT id, source_exec_id, trigger_id, target_workflow_name, target_workflow_id, target_input, max_w...` (`next_attempt_at IS NULL`, `OFFSET`) | `harvest_completion_trigger_outbox`: Search on `idx_harvest_completion_trigger_outbox_next_attempt` |
-
 ## `delete_outbox`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: none.
@@ -116,6 +26,89 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 |---|---|---|
 | 1 | `DELETE FROM harvest_completion_trigger_outbox WHERE id = ?1` | `harvest_completion_trigger_outbox`: Search on `sqlite_autoindex_harvest_completion_trigger_outbox_1` |
 
+## `insert_fire`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `INSERT OR IGNORE INTO harvest_completion_trigger_fires (source_exec_id, trigger_id, fired_at_us, ...` | no table |
+
+## `insert_outbox`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `INSERT INTO harvest_completion_trigger_outbox (id, source_exec_id, trigger_id, target_shard, targ...` | no table |
+
+## `list`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: `harvest_completion_triggers`.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT id, source_workflow_name, terminal_states, target_workflow_name, input_mapping, queue_name...` | `harvest_completion_triggers`: no usable index |
+
+## `load`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT id, source_workflow_name, terminal_states, target_workflow_name, input_mapping, queue_name...` | `harvest_completion_triggers`: Search on `sqlite_autoindex_harvest_completion_triggers_1` |
+
+## `load_by_source`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT id, source_workflow_name, terminal_states, target_workflow_name, input_mapping, queue_name...` | `harvest_completion_triggers`: Search on `idx_harvest_completion_triggers_source` |
+
+## `load_fire`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT outcome, target_shard, target_workflow_name, fired_at_us FROM harvest_completion_trigger_f...` | `harvest_completion_trigger_fires`: Search on `sqlite_autoindex_harvest_completion_trigger_fires_1` |
+
+## `load_source`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT workflow_name, workflow_id, state, error, output_json, tenant, start_source, completion_ca...` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
+
+## `purge_expired_fires`
+
+Statements: 2. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `DELETE FROM harvest_completion_trigger_fires WHERE source_exec_id = ?1 AND trigger_id = ?2` | `harvest_completion_trigger_fires`: Search on `sqlite_autoindex_harvest_completion_trigger_fires_1` |
+| 2 | `SELECT f.fired_at_us, f.source_exec_id, f.trigger_id FROM harvest_completion_trigger_fires f INDE...` | `harvest_completion_trigger_fires`: Search on `idx_harvest_completion_trigger_fires_fired_at`<br>`harvest_completion_trigger_outbox`: Search on `idx_harvest_completion_trigger_outbox_source_trigger`<br>`harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
+
+## `query_outbox`
+
+Statements: 3. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT id, source_exec_id, trigger_id, target_workflow_name, target_workflow_id, target_input, ma...` | `harvest_completion_trigger_outbox`: Search on `idx_harvest_completion_trigger_outbox_next_attempt` |
+| 2 | `SELECT id, source_exec_id, trigger_id, target_workflow_name, target_workflow_id, target_input, ma...` | `harvest_completion_trigger_outbox`: Search on `idx_harvest_completion_trigger_outbox_next_attempt` |
+| 3 | `SELECT id, source_exec_id, trigger_id, target_workflow_name, target_workflow_id, target_input, ma...` | `harvest_completion_trigger_outbox`: Search on `idx_harvest_completion_trigger_outbox_next_attempt` |
+
+## `set_fire_outcome`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `UPDATE harvest_completion_trigger_fires SET outcome = ?3 WHERE source_exec_id = ?1 AND trigger_id...` | `harvest_completion_trigger_fires`: Search on `sqlite_autoindex_harvest_completion_trigger_fires_1` |
+
 ## `stamp_outbox_backoff`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: none.
@@ -123,3 +116,20 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 | # | Statement | Access |
 |---|---|---|
 | 1 | `UPDATE harvest_completion_trigger_outbox SET next_attempt_at = ?2 WHERE id = ?1` | `harvest_completion_trigger_outbox`: Search on `sqlite_autoindex_harvest_completion_trigger_outbox_1` |
+
+## `sync_static`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: `harvest_completion_triggers`.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `DELETE FROM harvest_completion_triggers WHERE is_static = 1 AND id NOT IN (SELECT value FROM json...` | `harvest_completion_triggers`: no usable index |
+
+## `write`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `INSERT INTO harvest_completion_triggers (id, source_workflow_name, terminal_states, target_workfl...` | no table |
+

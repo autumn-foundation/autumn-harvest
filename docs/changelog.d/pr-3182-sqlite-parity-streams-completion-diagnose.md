@@ -592,6 +592,15 @@ frame, or in a plain function that returns before the poll. The agent op now nee
 341 KiB, the `agent_loop` run 217 KiB and the refine walk 394 KiB. No
 budget changes. Test: `a_durable_agent_op_fits_the_stack_budget`.
 
+**The SQLite Ledger plan pages match the code again.** The `visibility`
+page predated the triage, legal hold, SLA and tenant columns. The
+`schedule` and `completion_trigger` pages were edited by hand, and
+`schedule_handoff` had no page. A census run of the SQLite suites
+regenerates the four pages with `plan-sqlite`. Each profile of the four
+files now names its page, `purge_expired_fires` and the three
+`schedule_handoff` profiles included. The census statements of these four
+files replace their old entries, so no removed query stays on a page.
+
 **An erasure reaches the inbox copies of an await outcome.** In slot mode,
 a relayed await of a run in another host's file kept the output of that
 run in two places. They were `harvest_inbox_applied` in the target file
