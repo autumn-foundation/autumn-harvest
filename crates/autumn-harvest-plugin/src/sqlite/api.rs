@@ -1175,7 +1175,8 @@ impl ListQuery {
                 "include_sleeping" => {
                     query.include_sleeping = value.trim().eq_ignore_ascii_case("true");
                 }
-                "started_after" | "started_before" | "exec_id_prefix" | "order" => {
+                "started_after" | "started_before" | "exec_id_prefix" | "order"
+                | "failure_cause" | "start_source" => {
                     crate::api::list_keys::parse_list_key(&mut query.shared, &key, &value)?;
                 }
                 "state" => {
@@ -1259,6 +1260,13 @@ impl ListQuery {
                 .unwrap_or(jiff::Timestamp::MAX)
         });
         filter.exec_id_prefix = self.shared.exec_id_prefix;
+        // The Postgres list reads the cause as a search attribute.
+        if let Some(cause) = self.shared.failure_cause {
+            filter
+                .search_attributes
+                .push(("failure_cause".to_owned(), Value::String(cause)));
+        }
+        filter.start_source = self.shared.start_source;
         filter.order = match self.shared.order {
             crate::api::WorkflowSortOrder::Desc => ListOrder::NewestFirst,
             crate::api::WorkflowSortOrder::Asc => ListOrder::OldestFirst,
@@ -1312,9 +1320,12 @@ async fn list_workflows(
 /// `partial`, as on Postgres.
 async fn list_stalled(
     state: &ApiState,
-    query: ListQuery,
+    mut query: ListQuery,
     minutes: i64,
 ) -> Result<Response, AutumnError> {
+    // The Postgres stalled list does not read `failure_cause`, so this one
+    // does not read it either.
+    query.shared.failure_cause = None;
     let size = usize::try_from(query.page_size()).unwrap_or(usize::MAX);
     let include_sleeping = query.include_sleeping;
     let now = jiff::Timestamp::now();

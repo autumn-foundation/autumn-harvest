@@ -179,6 +179,9 @@ pub struct ExecutionFilter {
     /// A value must be a JSON string, number, boolean or `null`. Numbers
     /// compare as numbers, so `1` matches `1.0`.
     pub search_attributes: Vec<(String, Value)>,
+    /// Only runs with this start source. `unknown` also matches a run
+    /// with no source, as the Postgres list does.
+    pub start_source: Option<String>,
     /// Only runs with exactly this triage owner.
     pub owner: Option<String>,
     /// Only runs with exactly this triage severity.
@@ -245,6 +248,14 @@ impl ExecutionFilter {
     #[must_use]
     pub fn exec_id_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.exec_id_prefix = Some(prefix.into());
+        self
+    }
+
+    /// Only runs with the start source `source`. `unknown` also matches a
+    /// run with no source.
+    #[must_use]
+    pub fn start_source(mut self, source: impl Into<String>) -> Self {
+        self.start_source = Some(source.into());
         self
     }
 
@@ -1531,7 +1542,8 @@ fn identity_terms(
     }
 }
 
-/// Add the terms of the start time and the search attributes of `filter`.
+/// Add the terms of the start time, the search attributes and the start
+/// source of `filter`.
 ///
 /// `column` gives the name of a column, or `NULL` when the file lacks it.
 fn content_terms(
@@ -1554,6 +1566,15 @@ fn content_terms(
     let attrs = column("search_attrs");
     for (key, value) in &filter.search_attributes {
         terms.push(search_attr_term(params, &attrs, key, value)?);
+    }
+    if let Some(source) = &filter.start_source {
+        let col = column("start_source");
+        let p = bind(params, Param::Text(source.clone()));
+        terms.push(if source == "unknown" {
+            format!("({col} IS NULL OR {col} = {p})")
+        } else {
+            format!("{col} = {p}")
+        });
     }
     Ok(())
 }

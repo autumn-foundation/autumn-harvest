@@ -2105,8 +2105,9 @@ let run = rt.describe(started.exec_id)?;
 - **Filters.** `workflow_name`, `exec_id`, `workflow_id` (exact),
   `workflow_id_prefix`, `exec_id_prefix` (any letter case, with the
   wildcards of a SQL `LIKE`), `state` (repeat it for several states),
-  `started_after` (inclusive), `started_before` (exclusive) and
-  `search_attribute`. Set filters combine with AND. A filter holds at most
+  `started_after` (inclusive), `started_before` (exclusive),
+  `search_attribute` and `start_source` (`unknown` also matches a run with
+  no source). Set filters combine with AND. A filter holds at most
   64 states and 64 search attributes. A larger one is
   `SqliteError::InvalidFilter`.
 - **Times.** `started_at` is the `WorkflowStarted` time, to the microsecond.

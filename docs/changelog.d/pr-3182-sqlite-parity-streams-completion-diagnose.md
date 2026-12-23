@@ -758,6 +758,15 @@ In slot mode the merge keeps the global order of the request. A new slot
 test also covers the stalled list over two slot files. Tests: the
 `list_filter_parity` modules of `sqlite_plugin` and `sqlite_plugin_slots`.
 
+**The SQLite run list serves `failure_cause` and `start_source`.** The
+SQLite `GET /workflows` refused both keys with `400`. The shared parse now
+reads them, so a bad source answers the Postgres `400`. `failure_cause`
+matches the search attribute of that name. `start_source=unknown` also
+matches a run with no source. As on Postgres, the stalled list ignores
+`failure_cause`. Tests: `failure_cause_filters_the_list`,
+`start_source_filters_the_list` and
+`the_cause_and_source_keys_filter_each_slot_file`.
+
 **SQLite serves `GET /admin/shards/health`.** Each Harvest file is one
 shard: shard `0` for a single file, each slot and the control file in slot
 mode. The report has the Postgres shape and runs the Postgres gates on
