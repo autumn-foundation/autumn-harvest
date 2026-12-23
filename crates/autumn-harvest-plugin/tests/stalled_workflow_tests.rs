@@ -473,3 +473,56 @@ async fn test_invalid_no_progress_minutes_returns_400() {
         "negative minutes must be rejected"
     );
 }
+
+/// Stamp the search attribute `failure_cause` on the given execution.
+async fn set_failure_cause(database_url: &str, exec_id: ExecutionId, cause: &str) {
+    let mut conn = <AsyncPgConnection as AsyncConnection>::establish(database_url)
+        .await
+        .expect("failed to connect");
+    diesel::sql_query("UPDATE harvest_workflow_executions SET search_attrs = $2 WHERE id = $1")
+        .bind::<diesel::sql_types::Uuid, _>(exec_id.as_uuid())
+        .bind::<diesel::sql_types::Jsonb, _>(json!({ "failure_cause": cause }))
+        .execute(&mut conn)
+        .await
+        .expect("set failure_cause");
+}
+
+/// The stalled list reads `failure_cause`, as the plain list and the history
+/// size list do. A key that the list accepts must filter. Each row carries
+/// the `start_source` of its run, as a plain list row does.
+#[tokio::test]
+async fn test_failure_cause_filters_the_stalled_list() {
+    let (database_url, _container) = setup_database().await;
+    let app = build_app(&database_url);
+    let suffix = Uuid::new_v4().simple().to_string();
+    let matching_id = format!("wf-stall-cause-match-{suffix}");
+    let other_id = format!("wf-stall-cause-other-{suffix}");
+    let matching = seed_stalled_workflow(&database_url, &matching_id, 2).await;
+    let other = seed_stalled_workflow(&database_url, &other_id, 2).await;
+    complete_workflow_tasks(&database_url, matching).await;
+    complete_workflow_tasks(&database_url, other).await;
+    set_failure_cause(&database_url, matching, "non_determinism").await;
+    set_failure_cause(&database_url, other, "timeout").await;
+
+    let (status, body) = get_json(
+        &app,
+        "/workflows?no_progress_minutes=30&failure_cause=non_determinism",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "expected 200; body={body}");
+    let ids = workflow_ids_of(&body);
+    assert!(ids.contains(&matching_id), "{body}");
+    assert!(!ids.contains(&other_id), "{body}");
+    let row = body
+        .as_array()
+        .expect("response must be array")
+        .iter()
+        .find(|r| r["workflow_id"] == matching_id.as_str())
+        .expect("the matching row");
+    assert_eq!(row["start_source"], "api", "{row}");
+
+    let (status, body) = get_json(&app, "/workflows?no_progress_minutes=30").await;
+    assert_eq!(status, StatusCode::OK, "expected 200; body={body}");
+    let ids = workflow_ids_of(&body);
+    assert!(ids.contains(&matching_id) && ids.contains(&other_id), "{body}");
+}

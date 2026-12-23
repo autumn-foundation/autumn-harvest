@@ -583,6 +583,35 @@ async fn the_stalled_list_reads_min_history_events_as_a_filter() {
     assert_eq!(body[0]["stall_reason"], "no_pending_work", "{body}");
 }
 
+/// Twin of `test_failure_cause_filters_the_stalled_list`. The stalled list
+/// reads `failure_cause`, as the plain list and the history size list do.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_stalled_list_reads_failure_cause() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = bloat_app(dir.path());
+    let matching = parked_with(&client, "st-cause-match", json!({})).await;
+    let other = parked_with(&client, "st-cause-other", json!({})).await;
+    for (exec, cause) in [(&matching, "non_determinism"), (&other, "timeout")] {
+        raw(dir.path())
+            .execute(
+                "UPDATE harvest_executions SET search_attrs = ?2 WHERE exec_id = ?1",
+                rusqlite::params![exec, json!({ "failure_cause": cause }).to_string()],
+            )
+            .unwrap();
+        age(dir.path(), exec, 1);
+    }
+
+    let (status, body) = get(
+        &client,
+        "/workflows?no_progress_minutes=5&failure_cause=non_determinism",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(workflow_ids(&body), ["st-cause-match"]);
+    let (_, body) = get(&client, "/workflows?no_progress_minutes=5&failure_cause=+").await;
+    assert_eq!(sorted_ids(&body), ["st-cause-match", "st-cause-other"]);
+}
+
 /// The row of `id` in the bare array `body`.
 fn row_of<'a>(body: &'a Value, id: &str) -> &'a Value {
     body.as_array()
