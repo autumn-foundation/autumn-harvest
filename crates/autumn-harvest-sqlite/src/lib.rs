@@ -1158,7 +1158,7 @@ pub use crate::operator::{
 };
 pub use crate::outbox::{
     AwaitAnswer, CancelAnswer, ExternalRequest, ExternalRequestKind, InboxOp, InboxOutcome,
-    SignalAnswer, grace_expired,
+    SignalAnswer, grace_expired, tombstone_fields,
 };
 pub use crate::overlay_log::SqliteConnector;
 #[doc(hidden)]

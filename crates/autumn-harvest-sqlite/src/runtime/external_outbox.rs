@@ -283,6 +283,8 @@ impl SqliteRuntime {
     }
 
     /// Record that this file applied the inbox row `id` with `outcome`.
+    /// `target` names the run that the op wrote, if any. An erasure of that
+    /// run tombstones the payload of the outcome.
     ///
     /// The plugin calls it right after the write of a front row. The write
     /// and the record are two commits on the driver of the file.
@@ -291,9 +293,14 @@ impl SqliteRuntime {
     ///
     /// Returns a persistence error if the write fails, or when the applied
     /// set holds the row already.
-    pub fn record_inbox_applied(&mut self, id: &str, outcome: &InboxOutcome) -> SqliteResult<()> {
+    pub fn record_inbox_applied(
+        &mut self,
+        id: &str,
+        outcome: &InboxOutcome,
+        target: Option<ExecutionId>,
+    ) -> SqliteResult<()> {
         let now = (self.now_fn)().as_millisecond();
-        outbox::record_applied(&self.conn, id, outcome, None, now)
+        outbox::record_applied(&self.conn, id, outcome, target, now)
     }
 
     /// The ids of the applied rows of this file older than `before_ms`

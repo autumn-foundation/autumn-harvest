@@ -748,6 +748,38 @@ helper of the sweep, on the same tick and keep window. Test:
 `the_control_loop_prunes_done_rows_and_their_applied_rows`. Postgres has
 no inbox, so this has no Postgres twin.
 
+**A SQLite erasure tombstones the inbox copies of a front write.** A front
+process sends its start, signal and update through the inbox of the control
+database. Each DONE row kept the input or the payload in its op, and the
+answer of an update kept its output. The drain named no run for a front
+row, so an erasure never found it. A post now names the run of its op, and
+the DONE write names the run of the answer. The erasure tombstones the op
+and the outcome of each row of the run, and the applied set of the file
+keeps the run of each front answer too. A relayed signal loses its payload
+in the same way. Each row keeps its delivery id, so a second post still
+changes nothing. A row of an older build names no run, and ages out with
+the keep window. Tests:
+`an_erasure_tombstones_the_inbox_copies_of_a_front_start_and_signal`,
+`the_erasure_form_of_a_front_op_keeps_the_op_readable`,
+`the_erasure_of_an_update_answer_finds_its_output` and
+`an_erasure_tombstones_the_update_output_of_an_applied_front_answer`.
+Postgres applies each write on the shard of the run, so it has no such
+copy.
+
+**A late DONE write keeps no output of an erased SQLite run.** A drain can
+apply an await, hold the outcome, and write DONE after the erase route ran.
+The row was still PENDING at the erasure, so the route found no outcome,
+and the late write put the output back. The erase route now records each
+erased run in `harvest_fleet_inbox_erased`, in the transaction of its
+tombstones. Each DONE write checks the record in its own transaction and
+tombstones the row before its commit. Both are immediate transactions, so
+SQLite runs them in turn, and no order leaves the output. The prune removes
+a record after the keep window. A relayed signal that the drain answers
+after the erasure loses its payload in the same way. Tests:
+`a_done_write_after_an_erasure_holds_no_output_of_the_erased_run` and
+`an_erasure_tombstones_the_payload_of_a_relayed_signal`.
+Postgres has no inbox, so this has no Postgres twin.
+
 **The SQLite run list serves `order`, `started_after`, `started_before`
 and `exec_id_prefix`.** The SQLite `GET /workflows` refused these Postgres
 keys with `400`. One parse in `api::list_keys` now reads them for both
@@ -791,3 +823,16 @@ host is `unavailable`. `?candidate_shard=` names a missing shard, as on
 Postgres. Tests: `single_shard_ready_state_uses_shard_zero_response_shape`,
 `three_slot_rollout_gate_tracks_missing_added_and_stale_worker_coverage`
 and `an_undriven_slot_reports_stranded_pending`.
+
+**The SQLite dead-letter routes span every slot file.** In slot mode a
+history cap writes its dead letter into the slot file of its run. The
+dead-letter routes read the control file only, so they missed it. Each
+route now spans the files of its request, as the Postgres route spans the
+shards. The list merges the rows newest first, and the aggregate merges
+the partial of each file. A slot of another host makes both answers
+`partial`. A bulk call and a redrive cap their rows over all files, share
+one spread window and honour `shard_id`. The single replay acts in the
+file that holds the row. A front sends each of these writes through the
+inbox to the driver of the file. Tests: the `dlq_parity` module of
+`sqlite_plugin_slots`, and
+`a_front_replays_and_discards_the_dead_letters_of_a_driven_slot`.
