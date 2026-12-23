@@ -85,10 +85,19 @@ pub(super) async fn reach(
 /// Tombstone the payload copies that the inbox of the control database
 /// holds for each run that `outcome` erased.
 ///
+/// A single-file app with a control database has an inbox too, and a front
+/// posts its ops of the control file there. So the route reads the inbox
+/// from its state first, and from the fleet second.
+///
 /// A failure joins the failures of the root, so the caller sees that a copy
-/// of the output stays. An app with no inbox has nothing to erase.
+/// of the output stays. An app with no control database has no inbox, and
+/// so nothing to erase.
 pub(super) async fn erase_inbox_outcomes(state: &ApiState, outcome: &mut EraseOutcome) {
-    let Some(inbox) = state.fleet.get().and_then(HarvestFleet::inbox) else {
+    let Some(inbox) = state
+        .inbox
+        .get()
+        .or_else(|| state.fleet.get().and_then(HarvestFleet::inbox))
+    else {
         return;
     };
     let mut runs = Vec::new();
@@ -159,5 +168,106 @@ fn missing_or_failure<T>(error: HarvestSqliteError) -> Result<Option<T>, String>
     match error {
         HarvestSqliteError::Fleet(FleetError::NotFound { .. }) => Ok(None),
         error => Err(error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, OnceLock};
+    use std::time::Duration;
+
+    use autumn_harvest::ExecutionId;
+    use autumn_harvest::erase::EraseOutcome;
+    use serde_json::json;
+
+    use super::super::api::ApiState;
+    use super::super::front::{CONTROL_KEY, FrontOp};
+    use super::super::inbox::Inbox;
+    use super::erase_inbox_outcomes;
+    use crate::api::HarvestApiState;
+
+    /// An outcome that erased `exec` alone.
+    fn erased(exec: ExecutionId) -> EraseOutcome {
+        EraseOutcome {
+            execution_id: exec.to_string(),
+            events_scrubbed: 0,
+            fields_tombstoned: 0,
+            execution_row_scrubbed: true,
+            summary_scrubbed: false,
+            signals_scrubbed: 0,
+            logs_deleted: 0,
+            stream_chunks_deleted: 0,
+            ledger_rows_deleted: 0,
+            entity_states_scrubbed: 0,
+            completion_deliveries_scrubbed: 0,
+            dead_letters_scrubbed: 0,
+            trigger_outbox_rows_deleted: 0,
+            children: Vec::new(),
+            skipped_children: Vec::new(),
+            failures: Vec::new(),
+            trigger_targets: Vec::new(),
+            skipped_trigger_targets: Vec::new(),
+            prior_residences: Vec::new(),
+            retired_residences: Vec::new(),
+        }
+    }
+
+    /// A single-file app has a control database and its inbox, but no
+    /// fleet. A front posts its ops of the control file to that inbox. The
+    /// erase route must still tombstone the payload of each op of the run.
+    #[tokio::test]
+    async fn a_single_file_erasure_tombstones_the_inbox_copies_of_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = autumn_web::db::create_pool(&autumn_web::config::DatabaseConfig {
+            url: Some(format!(
+                "sqlite://{}",
+                dir.path().join("control.db").display()
+            )),
+            ..autumn_web::config::DatabaseConfig::default()
+        })
+        .expect("pool")
+        .expect("a url gives a pool");
+        let inbox = Arc::new(
+            Inbox::open(pool, Duration::from_secs(40))
+                .await
+                .expect("the inbox table"),
+        );
+        let exec = ExecutionId::new();
+        let signal = FrontOp::Signal {
+            exec,
+            name: "go".to_owned(),
+            payload: json!({ "secret": "front-signal" }),
+            idempotency_key: None,
+        };
+        inbox
+            .post_front("front:signal", CONTROL_KEY, -1, &signal)
+            .await
+            .expect("post");
+        let installed = OnceLock::new();
+        let _ = installed.set(inbox);
+        let state = ApiState {
+            handle: Arc::new(OnceLock::new()),
+            fleet: Arc::new(OnceLock::new()),
+            workers: Arc::new(OnceLock::new()),
+            inbox: Arc::new(installed),
+            flags: HarvestApiState::new(),
+        };
+
+        let mut outcome = erased(exec);
+        erase_inbox_outcomes(&state, &mut outcome).await;
+
+        assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+        let op: String = rusqlite::Connection::open(dir.path().join("control.db"))
+            .unwrap()
+            .query_row(
+                "SELECT op FROM harvest_fleet_inbox WHERE delivery_id = 'front:signal'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            !op.contains("front-signal"),
+            "the inbox keeps the signal payload of the erased run: {op}"
+        );
     }
 }

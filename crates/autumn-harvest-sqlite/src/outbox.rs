@@ -546,6 +546,20 @@ impl InboxOutcome {
     }
 }
 
+impl InboxOutcome {
+    /// A copy of this outcome with each payload field tombstoned, as
+    /// [`erase_json`](Self::erase_json) tombstones them.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error if the outcome does not convert.
+    pub fn erased(&self) -> SqliteResult<Self> {
+        let mut value = serde_json::to_value(self)?;
+        Self::erase_json(&mut value);
+        Ok(serde_json::from_value(value)?)
+    }
+}
+
 /// The stored outcome of the inbox row `id`, when this file applied it,
 /// and the run whose data the outcome holds.
 ///

@@ -895,6 +895,7 @@ fn api_router(
             handle: handles.control,
             fleet: handles.fleet,
             workers: handles.workers,
+            inbox: handles.inbox,
             flags: api_state.clone(),
         },
         &stack,
@@ -1163,6 +1164,8 @@ struct Handles {
     /// The worker registry on the control database. The `/workers`
     /// routes read it.
     workers: Arc<OnceLock<Arc<workers::Workers>>>,
+    /// The inbox of the control database. The erase route reads it.
+    inbox: Arc<OnceLock<Arc<inbox::Inbox>>>,
 }
 
 impl Handles {
@@ -1177,6 +1180,7 @@ impl Handles {
             slots: SlotCell::new(Arc::clone(&fleet)),
             fleet,
             workers: Arc::default(),
+            inbox: Arc::default(),
         };
         api_state.install_sqlite_run_tenants(RunTenants::new(
             Arc::clone(&handles.control),
@@ -1184,6 +1188,14 @@ impl Handles {
         ));
         api_state.install_sqlite_slots(handles.slots.clone());
         handles
+    }
+
+    /// Keep `inbox`, the inbox of the control database, for the erase
+    /// route. An app with no control database has none.
+    fn keep_inbox(&self, inbox: Option<&Arc<inbox::Inbox>>) {
+        if let Some(inbox) = inbox {
+            let _ = self.inbox.set(Arc::clone(inbox));
+        }
     }
 }
 
@@ -1329,6 +1341,7 @@ async fn start(
     let spread = ControlSpread::of(&files);
     let workers = WorkersBoot::of(&parts.worker_config, &registry, &path, front);
     let inbox = control_inbox(state).await?;
+    handles.keep_inbox(inbox.as_ref());
     // A front opens no control runtime: it drives no file.
     let runtime = if front {
         None
@@ -1477,6 +1490,7 @@ impl WorkersBoot {
                 handle: Arc::clone(&handles.control),
                 fleet: Arc::clone(&handles.fleet),
                 workers: Arc::clone(&handles.workers),
+                inbox: Arc::clone(&handles.inbox),
                 flags: api_state.clone(),
             },
             template,

@@ -287,7 +287,10 @@ impl SqliteRuntime {
     /// run tombstones the payload of the outcome.
     ///
     /// The plugin calls it right after the write of a front row. The write
-    /// and the record are two commits on the driver of the file.
+    /// and the record are two commits on the driver of the file. An erasure
+    /// of `target` can commit between them, and it finds no record. So the
+    /// record checks the run row in its own transaction. The record of an
+    /// erased run takes the tombstone in each payload field.
     ///
     /// # Errors
     ///
@@ -300,7 +303,18 @@ impl SqliteRuntime {
         target: Option<ExecutionId>,
     ) -> SqliteResult<()> {
         let now = (self.now_fn)().as_millisecond();
-        outbox::record_applied(&self.conn, id, outcome, target, now)
+        let tx = self.conn.transaction()?;
+        let erased = match target {
+            Some(exec) => crate::erase::run_erased(&tx, exec)?,
+            None => false,
+        };
+        if erased {
+            outbox::record_applied(&tx, id, &outcome.erased()?, target, now)?;
+        } else {
+            outbox::record_applied(&tx, id, outcome, target, now)?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// The ids of the applied rows of this file older than `before_ms`

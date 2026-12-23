@@ -74,6 +74,10 @@ pub enum StartMode {
 }
 
 /// The fields of [`StartOptions`] on the wire.
+///
+/// Each conversion names every field of its source. So a new start option
+/// does not compile until it crosses the wire, and a front start never
+/// drops an option.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WireStartOptions {
     workflow_id: Option<String>,
@@ -83,32 +87,59 @@ pub struct WireStartOptions {
     tenant: Option<String>,
     completion_callbacks: Option<Value>,
     context_headers: Option<std::collections::HashMap<String, String>>,
+    /// A row of an older build has no queue. It reads as `None`, which is
+    /// the queue that the older build started.
+    #[serde(default)]
+    queue: Option<String>,
 }
 
 impl From<StartOptions> for WireStartOptions {
     fn from(options: StartOptions) -> Self {
+        let StartOptions {
+            workflow_id,
+            reuse_policy,
+            memo,
+            search_attributes,
+            tenant,
+            completion_callbacks,
+            context_headers,
+            queue,
+        } = options;
         Self {
-            workflow_id: options.workflow_id,
-            reuse_policy: options.reuse_policy,
-            memo: options.memo,
-            search_attributes: options.search_attributes,
-            tenant: options.tenant,
-            completion_callbacks: options.completion_callbacks,
-            context_headers: options.context_headers,
+            workflow_id,
+            reuse_policy,
+            memo,
+            search_attributes,
+            tenant,
+            completion_callbacks,
+            context_headers,
+            queue,
         }
     }
 }
 
 impl From<WireStartOptions> for StartOptions {
     fn from(wire: WireStartOptions) -> Self {
-        let mut options = Self::new().reuse_policy(wire.reuse_policy);
-        options.workflow_id = wire.workflow_id;
-        options.memo = wire.memo;
-        options.search_attributes = wire.search_attributes;
-        options.tenant = wire.tenant;
-        options.completion_callbacks = wire.completion_callbacks;
-        options.context_headers = wire.context_headers;
-        options
+        let WireStartOptions {
+            workflow_id,
+            reuse_policy,
+            memo,
+            search_attributes,
+            tenant,
+            completion_callbacks,
+            context_headers,
+            queue,
+        } = wire;
+        Self {
+            workflow_id,
+            reuse_policy,
+            memo,
+            search_attributes,
+            tenant,
+            completion_callbacks,
+            context_headers,
+            queue,
+        }
     }
 }
 
@@ -132,20 +163,30 @@ pub struct WireSelection {
 
 impl From<DeadLetterSelection> for WireSelection {
     fn from(selection: DeadLetterSelection) -> Self {
+        let DeadLetterSelection {
+            filter,
+            dead_letter_id,
+            task_type,
+        } = selection;
         Self {
-            filter: selection.filter,
-            dead_letter_id: selection.dead_letter_id,
-            task_type: selection.task_type,
+            filter,
+            dead_letter_id,
+            task_type,
         }
     }
 }
 
 impl From<WireSelection> for DeadLetterSelection {
     fn from(wire: WireSelection) -> Self {
+        let WireSelection {
+            filter,
+            dead_letter_id,
+            task_type,
+        } = wire;
         Self {
-            filter: wire.filter,
-            dead_letter_id: wire.dead_letter_id,
-            task_type: wire.task_type,
+            filter,
+            dead_letter_id,
+            task_type,
         }
     }
 }
@@ -853,11 +894,17 @@ impl Front {
         {
             FrontAnswer::Admitted { admission, started } => Ok(Admitted {
                 admission,
-                started: started.map(|started| Started {
-                    outcome: started.exec,
-                    state: started.state,
-                    workflow_id: started.workflow_id,
-                }),
+                started: started.map(
+                    |WireStarted {
+                         exec,
+                         state,
+                         workflow_id,
+                     }| Started {
+                        outcome: exec,
+                        state,
+                        workflow_id,
+                    },
+                ),
             }),
             other => Err(unexpected(&other)),
         }
@@ -997,20 +1044,13 @@ pub async fn apply(file: &HarvestSqlite, op: FrontOp) -> FrontAnswer {
         } => file
             .signal_routed(exec, &name, payload, idempotency_key)
             .await
-            .map(|routed| FrontAnswer::Signal {
-                exec: routed.exec,
-                delivered: routed.delivered,
-            }),
+            .map(|RoutedSignal { exec, delivered }| FrontAnswer::Signal { exec, delivered }),
         FrontOp::Cancel { exec, reason } => file.cancel(exec, &reason).await.map(stopped),
         FrontOp::Terminate { exec, reason } => file.terminate(exec, &reason).await.map(stopped),
-        FrontOp::Update { exec, name, input } => {
-            file.update_routed(exec, &name, input)
-                .await
-                .map(|routed| FrontAnswer::Update {
-                    exec: routed.exec,
-                    update: routed.update,
-                })
-        }
+        FrontOp::Update { exec, name, input } => file
+            .update_routed(exec, &name, input)
+            .await
+            .map(|RoutedUpdate { exec, update }| FrontAnswer::Update { exec, update }),
         FrontOp::ReplayDeadLetter { id } => file
             .replay_dead_letter(id)
             .await
@@ -1039,11 +1079,17 @@ async fn start_on(
         StartMode::Start => file
             .start_with_state(workflow_name, input, options)
             .await
-            .map(|started| FrontAnswer::Started {
-                outcome: started.outcome,
-                state: started.state,
-                workflow_id: started.workflow_id,
-            }),
+            .map(
+                |Started {
+                     outcome,
+                     state,
+                     workflow_id,
+                 }| FrontAnswer::Started {
+                    outcome,
+                    state,
+                    workflow_id,
+                },
+            ),
         StartMode::Once => file
             .start_once(workflow_name, input, options)
             .await
@@ -1055,24 +1101,36 @@ async fn start_on(
         StartMode::Admit => file
             .admit_with_state(workflow_name, input, options)
             .await
-            .map(|admitted| FrontAnswer::Admitted {
-                admission: admitted.admission,
-                started: admitted.started.map(|started| WireStarted {
-                    exec: started.outcome,
-                    state: started.state,
-                    workflow_id: started.workflow_id,
-                }),
+            .map(|Admitted { admission, started }| FrontAnswer::Admitted {
+                admission,
+                started: started.map(
+                    |Started {
+                         outcome,
+                         state,
+                         workflow_id,
+                     }| WireStarted {
+                        exec: outcome,
+                        state,
+                        workflow_id,
+                    },
+                ),
             }),
     }
 }
 
 /// The answer of a cancel or a terminate.
 fn stopped(ack: StopAck) -> FrontAnswer {
+    let StopAck {
+        exec,
+        state,
+        reason,
+        newly,
+    } = ack;
     FrontAnswer::Stop {
-        exec: ack.exec,
-        state: ack.state,
-        reason: ack.reason,
-        newly: ack.newly,
+        exec,
+        state,
+        reason,
+        newly,
     }
 }
 
@@ -1316,5 +1374,48 @@ mod tests {
             }
             other => panic!("not a remote refusal: {other:?}"),
         }
+    }
+
+    /// Each field of a start crosses the wire. Each field has a value that
+    /// is not its default, so a dropped field reads back as its default.
+    #[test]
+    fn a_front_start_keeps_each_start_option() {
+        let sent = StartOptions::new()
+            .workflow_id("order-7")
+            .reuse_policy(WorkflowIdReusePolicy::RejectDuplicate)
+            .memo(json!({ "note": "kept" }))
+            .search_attribute("region", json!("eu"))
+            .tenant("acme")
+            .completion_callbacks(json!([{ "url": "https://example.test/done" }]))
+            .context_headers([("trace".to_owned(), "t-1".to_owned())].into())
+            .queue("bulk");
+        let op = FrontOp::Start {
+            workflow_name: "flow".to_owned(),
+            input: Value::Null,
+            options: sent.clone().into(),
+            mode: StartMode::Admit,
+        };
+        let json = serde_json::to_string(&op).unwrap();
+        let FrontOp::Start { options, .. } = serde_json::from_str(&json).unwrap() else {
+            panic!("not a start: {json}");
+        };
+        let StartOptions {
+            workflow_id,
+            reuse_policy,
+            memo,
+            search_attributes,
+            tenant,
+            completion_callbacks,
+            context_headers,
+            queue,
+        } = options.into();
+        assert_eq!(workflow_id, sent.workflow_id);
+        assert_eq!(reuse_policy, sent.reuse_policy);
+        assert_eq!(memo, sent.memo);
+        assert_eq!(search_attributes, sent.search_attributes);
+        assert_eq!(tenant, sent.tenant);
+        assert_eq!(completion_callbacks, sent.completion_callbacks);
+        assert_eq!(context_headers, sent.context_headers);
+        assert_eq!(queue, sent.queue);
     }
 }

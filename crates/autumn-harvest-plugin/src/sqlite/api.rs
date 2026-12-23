@@ -95,6 +95,9 @@ pub struct ApiState {
     pub fleet: Arc<OnceLock<HarvestFleet>>,
     /// The worker registry. The startup hook fills it.
     pub(crate) workers: Arc<OnceLock<Arc<super::workers::Workers>>>,
+    /// The inbox of the control database. The startup hook fills it when
+    /// the app has a control database, with one file or with many.
+    pub(crate) inbox: Arc<OnceLock<Arc<super::inbox::Inbox>>>,
     /// The flags that the #1802 mutation gate reads.
     pub flags: HarvestApiState,
 }

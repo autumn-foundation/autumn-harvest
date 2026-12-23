@@ -759,3 +759,66 @@ async fn an_erasure_tombstones_the_applied_outcome_of_an_await_of_the_run() {
         .unwrap();
     assert_eq!(rows, 2, "the signal row and the await row, once each");
 }
+
+/// A front update applies on the driver, and its record goes to the applied
+/// set in a later command. An erasure of the run can run between the two.
+/// The late record must then hold no update output of the erased run.
+#[tokio::test]
+async fn a_front_record_after_an_erasure_holds_no_update_output_of_the_run() {
+    let mut fleet = fleet();
+    let target = fleet
+        .other
+        .start_workflow("waits_for_go", json!(0))
+        .unwrap();
+    fleet.other.run_until_blocked(target).await.unwrap();
+    fleet
+        .other
+        .apply_inbox("signal-row", &inbox_signal(target))
+        .unwrap();
+    fleet.other.run_until_idle().await.unwrap();
+    let answer = |exec: ExecutionId| {
+        InboxOutcome::Front(json!({
+            "answer": "update",
+            "exec": exec,
+            "update": { "update_id": "u-1", "result": { "Ok": { "secret": "update" } } },
+        }))
+    };
+
+    fleet.other.erase_workflow_payloads(target, "gdpr").unwrap();
+    fleet
+        .other
+        .record_inbox_applied("front:late", &answer(target), Some(target))
+        .unwrap();
+
+    let stored = fleet
+        .other
+        .inbox_applied("front:late")
+        .unwrap()
+        .expect("the late record stays");
+    let InboxOutcome::Front(value) = stored else {
+        panic!("not a front answer: {stored:?}");
+    };
+    assert_eq!(
+        value["update"]["result"]["Ok"],
+        json!({ "_harvest_erased": true }),
+        "the applied set holds the update output of the erased run"
+    );
+    assert_eq!(value["update"]["update_id"], "u-1");
+
+    let kept = fleet
+        .other
+        .start_workflow("waits_for_go", json!(1))
+        .unwrap();
+    fleet
+        .other
+        .record_inbox_applied("front:kept", &answer(kept), Some(kept))
+        .unwrap();
+    let Some(InboxOutcome::Front(value)) = fleet.other.inbox_applied("front:kept").unwrap() else {
+        panic!("no front answer of the kept run");
+    };
+    assert_eq!(
+        value["update"]["result"]["Ok"],
+        json!({ "secret": "update" }),
+        "a run with no erasure keeps its answer"
+    );
+}

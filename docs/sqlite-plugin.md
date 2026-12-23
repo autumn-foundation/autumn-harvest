@@ -515,7 +515,8 @@ directory `app.harvest-slots`.
 - **A process with `harvest.worker_enabled = false` is a front.** It drives
   no file and runs no task. It reads each file with a reader of its own,
   and it sends a start, a signal, a cancel, a terminate or an update to the
-  driver process through the inbox. A write with no answer in ten seconds
+  driver process through the inbox. A front start keeps each start
+  option, the queue included. A write with no answer in ten seconds
   answers `503` with `Retry-After`. A refusal keeps the status and the
   JSON body that the driver process answers, schema violations and quota
   fields included. A front needs a control database. See
@@ -549,7 +550,9 @@ apply. An erasure of a run tombstones each payload copy of it in the inbox
 and in the applied set of its file. These are the input of a front start,
 the payload of a signal, the input and the output of an update, and the
 output of an await. Each row stays, so a second post still changes nothing.
-A DONE write that comes after the erasure tombstones its row too.
+A DONE write that comes after the erasure tombstones its row too, and so
+does a late record in the applied set. A single-file deployment with a
+control database erases the copies in its inbox in the same way.
 [The inbox of the control database](sqlite-backend.md#the-inbox-of-the-control-database)
 has the rules.
 

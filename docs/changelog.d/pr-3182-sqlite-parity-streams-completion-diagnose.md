@@ -855,3 +855,30 @@ file that holds the row. A front sends each of these writes through the
 inbox to the driver of the file. Tests: the `dlq_parity` module of
 `sqlite_plugin_slots`, and
 `a_front_replays_and_discards_the_dead_letters_of_a_driven_slot`.
+
+**A late applied record keeps no update output of an erased SQLite run.**
+The drain applies a front update, then records its answer in the applied
+set of the file in a second driver command. An erasure of the run could
+commit between the two, find no record, and leave the raw output in the
+late record. The record now reads the run row in its own transaction. When
+an erasure tombstoned the run, the record takes the tombstone in each
+payload field. Test:
+`a_front_record_after_an_erasure_holds_no_update_output_of_the_run`. The
+applied set exists only in SQLite slot mode, so this has no Postgres twin.
+
+**A single-file SQLite erasure tombstones the inbox copies of the run.** A
+single-file deployment with a control database opens the inbox, and a
+front sends its ops of the control file through it. The erase route found
+the inbox only through the fleet of files, so it skipped these rows. The
+route now reads the inbox from its own state in each deployment shape.
+Test: `a_single_file_erasure_tombstones_the_inbox_copies_of_the_run`.
+Postgres has no inbox, so this has no Postgres twin.
+
+**A SQLite front start keeps its queue.** A front sends a start through
+the inbox in a wire form of its options. That form had no queue, so a
+start with `"queue": "bulk"` ran on `default`. The wire form now carries
+each start option. Each conversion names every field, so a new option
+does not compile until it crosses the wire. Tests:
+`a_front_start_keeps_the_queue_of_its_body` and
+`a_front_start_keeps_each_start_option`. Front handles exist only in
+SQLite, so this has no Postgres twin.
