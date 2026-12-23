@@ -2871,3 +2871,40 @@ async fn a_front_query_refusal_answers_as_the_driver_process() {
     }
     fleet_of(&client).database_fleet().close_all().await;
 }
+
+// ── Front signals by workflow id ─────────────────────────────────────────────
+
+/// A front signals a run by its workflow id. The driver process resolves
+/// the key and delivers the signal, so the run completes. The answer names
+/// the run, as on the driver process. A key with no run answers the
+/// refusal of the driver process.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_by_id_signal_reaches_the_run_of_the_driver_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let slot = fleet_slot_shards(N).unwrap()[1];
+    let workflow_id = id_on("park_flow", slot, "keyed");
+    let exec = start_with(&client, "park_flow", &workflow_id, Value::Null).await;
+    let file = slot_file(&client, slot);
+
+    let path = format!("/harvest/workflows/by-id/park_flow/{workflow_id}/signal/go");
+    let (status, body) = front.call("POST", &path, &Value::Null);
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(
+        body,
+        json!({ "execution_id": exec, "ok": true, "signal_delivered": true })
+    );
+    eventually(Duration::from_secs(10), "the run completes", || {
+        state_in(&file, &exec).as_deref() == Some("COMPLETED")
+    })
+    .await;
+
+    let missing = id_on("park_flow", slot, "missing");
+    let path = format!("/harvest/workflows/by-id/park_flow/{missing}/signal/go");
+    let from_driver = without_request_id(call(&client, &path, &Value::Null).await);
+    assert_eq!(from_driver.0, 404, "{from_driver:?}");
+    let from_front = without_request_id(front.call("POST", &path, &Value::Null));
+    assert_eq!(from_front, from_driver);
+    fleet_of(&client).database_fleet().close_all().await;
+}
