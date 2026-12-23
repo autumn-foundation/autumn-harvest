@@ -524,5 +524,8 @@ async fn test_failure_cause_filters_the_stalled_list() {
     let (status, body) = get_json(&app, "/workflows?no_progress_minutes=30").await;
     assert_eq!(status, StatusCode::OK, "expected 200; body={body}");
     let ids = workflow_ids_of(&body);
-    assert!(ids.contains(&matching_id) && ids.contains(&other_id), "{body}");
+    assert!(
+        ids.contains(&matching_id) && ids.contains(&other_id),
+        "{body}"
+    );
 }

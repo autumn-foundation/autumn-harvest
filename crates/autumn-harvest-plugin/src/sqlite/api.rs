@@ -1345,12 +1345,9 @@ async fn list_workflows(
 /// `partial`, as on Postgres.
 async fn list_stalled(
     state: &ApiState,
-    mut query: ListQuery,
+    query: ListQuery,
     minutes: i64,
 ) -> Result<Response, AutumnError> {
-    // The Postgres stalled list does not read `failure_cause`, so this one
-    // does not read it either.
-    query.shared.failure_cause = None;
     let size = usize::try_from(query.page_size()).unwrap_or(usize::MAX);
     let include_sleeping = query.include_sleeping;
     let now = jiff::Timestamp::now();

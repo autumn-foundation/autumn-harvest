@@ -946,3 +946,12 @@ no source reads `unknown` there and not `null`. Tests:
 `each_list_row_carries_the_start_source`,
 `the_cause_and_source_keys_filter_each_slot_file` and the Postgres
 `history_bloat_min_events_returns_live_executions_sorted_by_size_descending`.
+
+**The stalled list reads `failure_cause` on both backends.** The list
+accepts the key, and the plain list and the history size list filter by
+it. The Postgres stalled loader left it out, so
+`?no_progress_minutes=N&failure_cause=X` listed every stalled run. SQLite
+copied that gap. Both stalled paths now apply the key, and Postgres uses
+one helper for the three loaders. Tests:
+`test_failure_cause_filters_the_stalled_list` and its SQLite twin
+`the_stalled_list_reads_failure_cause`.
