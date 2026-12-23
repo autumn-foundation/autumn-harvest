@@ -35,6 +35,9 @@ pub struct SqliteLiveness {
     /// The labels of the worker. A row runs only when they meet its
     /// requirements.
     pub labels: HashMap<String, String>,
+    /// Whether the report reads the live breakers of the driver. A front
+    /// process reads none, as a Postgres API replica with no worker.
+    pub breakers_live: bool,
     /// The activity types that the driver can run.
     pub activities: HashSet<String>,
     /// Whether the driver can run the workflow type of the run.
@@ -87,8 +90,9 @@ impl Liveness for SqliteLiveness {
             // The driver is the only claimant of a file. A row that it holds
             // while it does not run is an orphan.
             claimant_is_live: (task.state == "RUNNING").then_some(self.driver_runs),
-            // The breakers of the driver gate every claim of the file.
-            local_breaker_authoritative: true,
+            // The breakers of the driver gate every claim of the file. A
+            // front process does not see them.
+            local_breaker_authoritative: self.breakers_live,
             // A breaker of the driver holds back a tracked activity before
             // its rate gate, as on Postgres.
             rate_limit_gate_applies: !locally_tracked,

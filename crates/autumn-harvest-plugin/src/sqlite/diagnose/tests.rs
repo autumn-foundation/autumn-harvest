@@ -24,6 +24,7 @@ fn liveness() -> SqliteLiveness {
         driver_runs: true,
         worker_id: WORKER.to_owned(),
         labels: HashMap::from([("gpu".to_owned(), "true".to_owned())]),
+        breakers_live: true,
         activities: HashSet::from(["charge".to_owned(), "render".to_owned()]),
         workflow_registered: true,
     }
@@ -151,6 +152,15 @@ fn a_session_acquire_runs_on_any_host() {
 fn the_breaker_of_the_driver_is_authoritative() {
     let live = liveness().activity(&task("PENDING"), true);
     assert!(live.local_breaker_authoritative);
+}
+
+#[test]
+fn a_front_reads_no_breaker_as_authoritative() {
+    let mut front = liveness();
+    front.breakers_live = false;
+    let live = front.activity(&task("PENDING"), false);
+    assert!(live.has_live_worker);
+    assert!(!live.local_breaker_authoritative);
 }
 
 #[test]

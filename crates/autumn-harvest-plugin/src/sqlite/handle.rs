@@ -1477,6 +1477,9 @@ pub struct Catalog {
     pub worker_labels: HashMap<String, String>,
     /// The `requires` of each `#[activity]` that declares one, by name.
     pub requirements: HashMap<String, String>,
+    /// The activities that a circuit breaker of the driver tracks, sorted.
+    /// A local activity runs inline, so no breaker tracks it.
+    pub breaker_tracked: Vec<String>,
     /// The configuration that `GET /admin/config` reports.
     pub effective_config:
         Option<std::sync::Arc<autumn_harvest::effective_config::EffectiveConfigView>>,
@@ -1586,6 +1589,17 @@ impl Catalog {
                 .iter()
                 .filter_map(|info| Some((info.name.to_owned(), info.requires?.to_owned())))
                 .collect(),
+            breaker_tracked: {
+                let mut tracked: Vec<String> = registry
+                    .activities
+                    .iter()
+                    .filter(|info| info.circuit_breaker.is_some() && !info.is_local)
+                    .map(|info| info.name.to_owned())
+                    .collect();
+                tracked.sort();
+                tracked.dedup();
+                tracked
+            },
             effective_config: registry.effective_config.clone(),
             state: Arc::downgrade(&registry.state),
         }
