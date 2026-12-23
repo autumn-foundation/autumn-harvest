@@ -64,8 +64,13 @@
 //!   a target that started before the erasure.
 //! - Each completion-trigger target that the execution started. A fires row
 //!   with a NULL outcome names the target type and shard, and the target
-//!   key is `completion-trigger-{trigger}-{source}`. Each run of that key in
+//!   key is `completion-trigger-{trigger}-{source}`. A `source_erased` fire
+//!   can name a target too, from a relay that failed after its target
+//!   commit. So the cascade probes both. A fire from before the target
+//!   columns takes the type of its trigger row. Each run of that key in
 //!   the tenant of the source takes the gates and the cascade of a child.
+//!   A source with no run row keeps no tenant. With no run of the key
+//!   linked to it, a failure names the key, and no run of it changes.
 //!   A target that fired a trigger of its own is a source too, so the
 //!   cascade follows a chain. The `visited` set stops a cycle. A target on
 //!   another shard is erased there through the sharded pool. The erasure
@@ -552,6 +557,42 @@ pub struct StartedFire {
     pub target_shard: Option<i32>,
 }
 
+impl StartedFire {
+    /// The fire of `trigger_id` of `source`, or the failure of a fire that
+    /// names no target type.
+    ///
+    /// A fires row from before the target columns has no target type. Each
+    /// backend then reads the type of the trigger row. With no trigger row,
+    /// no target can be found, so the fire is a failure that names the key.
+    ///
+    /// # Errors
+    ///
+    /// Returns that failure when `target_workflow_name` is `None`.
+    pub fn named(
+        source: crate::types::ExecutionId,
+        trigger_id: uuid::Uuid,
+        target_shard: Option<i32>,
+        target_workflow_name: Option<String>,
+    ) -> Result<Self, EraseFailure> {
+        let Some(target_workflow_name) = target_workflow_name else {
+            let key = crate::completion_trigger::target_workflow_id(trigger_id, source);
+            return Err(EraseFailure {
+                execution_id: source.to_string(),
+                reason: format!(
+                    "trigger {trigger_id} started '{key}', but no fires row or trigger row \
+                     names its type. Its payloads were not erased. Erase each run of that \
+                     key directly"
+                ),
+            });
+        };
+        Ok(Self {
+            trigger_id,
+            target_workflow_name,
+            target_shard,
+        })
+    }
+}
+
 /// One run of a target key, as an erasure reads it.
 #[derive(Debug, Clone)]
 pub struct KeyRun {
@@ -649,6 +690,30 @@ impl<'a> TargetKey<'a> {
     #[must_use]
     pub fn candidates(&self, runs: &[KeyRun], summaries: &[uuid::Uuid]) -> Vec<uuid::Uuid> {
         trigger_target_candidates(self.source, self.tenant, runs, summaries)
+    }
+
+    /// The failure of this key when it has runs but no tenant scope.
+    ///
+    /// A source with no run row keeps no tenant. A run of the key that
+    /// names the source as its start then gives the scope. With no such
+    /// run, the cascade erases no run of the key. A continue-as-new
+    /// successor names its predecessor, so it never gives the scope. The
+    /// failure names the key and no run, so it names no run of another
+    /// tenant.
+    #[must_use]
+    pub fn unscoped(&self, runs: &[KeyRun]) -> Option<EraseFailure> {
+        if runs.is_empty() || self.tenant.scope(self.source, runs).is_some() {
+            return None;
+        }
+        Some(EraseFailure {
+            execution_id: self.source.to_string(),
+            reason: format!(
+                "trigger {} started {} '{}', but the erased source keeps no tenant and no \
+                 run of that key names it as its start. The runs of that key were not \
+                 erased. Erase each one directly",
+                self.fire.trigger_id, self.fire.target_workflow_name, self.workflow_id
+            ),
+        })
     }
 
     /// The failure of this key when `why` keeps the target on `shard` out
@@ -2138,37 +2203,51 @@ mod db {
         trigger_id: Uuid,
         #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Integer>)]
         target_shard: Option<i32>,
-        #[diesel(sql_type = diesel::sql_types::Text)]
-        target_workflow_name: String,
+        #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+        target_workflow_name: Option<String>,
     }
 
-    /// The started fires of the run `exec_id`, in fire order.
+    /// The fires of the run `exec_id` that can have a started target, in
+    /// fire order. A fire that names no target type is a failure.
     ///
-    /// Only a NULL outcome is a started fire. Every other outcome means that
-    /// no target started. A row from before the target name column has no
-    /// name, so no target can be named for it, and the read skips it. The
-    /// primary key prefix serves the read.
+    /// A NULL outcome is a started fire. The outcome `source_erased` can
+    /// hide one too. A relay commits its target first, then deletes the
+    /// outbox row in another transaction. A failure between the two leaves
+    /// a stale row, and `drop_trigger_starts` marks its fire. So the read
+    /// takes both outcomes, and a key with no run erases nothing. Every
+    /// other outcome started no target.
+    ///
+    /// A row from before the target columns has no target type. The read
+    /// then takes the type of the trigger row, as backup verify does. The
+    /// primary key prefix serves the read, and the trigger primary key
+    /// serves the join.
     async fn started_trigger_fires(
         conn: &mut AsyncPgConnection,
         exec_id: ExecutionId,
-    ) -> HarvestResult<Vec<StartedFire>> {
+    ) -> HarvestResult<Vec<Result<StartedFire, EraseFailure>>> {
         let rows = diesel::sql_query(
-            "SELECT trigger_id, target_shard, target_workflow_name \
-             FROM harvest_completion_trigger_fires \
-             WHERE source_exec_id = $1 AND outcome IS NULL \
-               AND target_workflow_name IS NOT NULL \
-             ORDER BY fired_at, trigger_id",
+            "SELECT f.trigger_id, f.target_shard, \
+                    COALESCE(f.target_workflow_name, t.target_workflow_name) \
+                      AS target_workflow_name \
+             FROM harvest_completion_trigger_fires f \
+             LEFT JOIN harvest_completion_triggers t ON t.id = f.trigger_id \
+             WHERE f.source_exec_id = $1 AND (f.outcome IS NULL OR f.outcome = $2) \
+             ORDER BY f.fired_at, f.trigger_id",
         )
         .bind::<diesel::sql_types::Uuid, _>(exec_id.as_uuid())
+        .bind::<diesel::sql_types::Text, _>(crate::completion_trigger::OUTCOME_SOURCE_ERASED)
         .load::<FireRow>(conn)
         .await
         .map_err(database_error)?;
         Ok(rows
             .into_iter()
-            .map(|row| StartedFire {
-                trigger_id: row.trigger_id,
-                target_workflow_name: row.target_workflow_name,
-                target_shard: row.target_shard,
+            .map(|row| {
+                StartedFire::named(
+                    exec_id,
+                    row.trigger_id,
+                    row.target_shard,
+                    row.target_workflow_name,
+                )
             })
             .collect())
     }
@@ -2300,7 +2379,8 @@ mod db {
     /// Erase each run of one target key that lives on `conn`.
     ///
     /// Returns the cascade of that key and `true` when the key has a run or
-    /// a summary on `conn` in the tenant scope.
+    /// a summary on `conn` in the tenant scope. A key with runs but no
+    /// tenant scope adds the failure of [`TargetKey::unscoped`].
     ///
     /// Each target runs in its own nested transaction, which is a
     /// savepoint. An error rolls back only the writes of that target. It
@@ -2317,6 +2397,7 @@ mod db {
         let summaries = trigger_key_summaries(conn, name, &key.workflow_id).await?;
         let candidates = key.candidates(&runs, &summaries);
         let mut cascade = TriggerTargetCascade::default();
+        cascade.failures.extend(key.unscoped(&runs));
         for id in &candidates {
             // A target is erased once. The set also stops a cycle of
             // triggers, and a target that is also a child.
@@ -2356,10 +2437,11 @@ mod db {
     /// 3. Each child row `FOR UPDATE`.
     /// 4. Each target row `FOR UPDATE`.
     ///
-    /// The cascade reads the fires rows after `drop_trigger_starts`. So a
-    /// start that the erasure deleted is not a target. A relay that held
-    /// the claim has committed its target already, so that target is
-    /// visible.
+    /// The cascade reads the fires rows after `drop_trigger_starts`. A
+    /// relay that held the claim has committed its target already, so that
+    /// target is visible. A start that the erasure deleted can still have a
+    /// target from a relay that failed after its commit. So the cascade
+    /// probes the key of that fire too.
     ///
     /// A target always starts after the terminal commit of its source. The
     /// relay locks only the outbox row and inserts the target. A decision
@@ -2380,6 +2462,13 @@ mod db {
     ) -> HarvestResult<TriggerTargetCascade> {
         let mut cascade = TriggerTargetCascade::default();
         for fire in started_trigger_fires(conn, source).await? {
+            let fire = match fire {
+                Ok(fire) => fire,
+                Err(failure) => {
+                    cascade.failures.push(failure);
+                    continue;
+                }
+            };
             let key = TargetKey::new(source, &fire, &tenant);
             let (local, found_local) = erase_targets_on(conn, &key, now, visited, pool).await?;
             cascade.extend(local);
@@ -2971,6 +3060,61 @@ mod tests {
             &[summary],
         );
         assert_eq!(got, vec![summary], "no linked run keeps only the summaries");
+    }
+
+    #[test]
+    fn a_key_with_runs_but_no_tenant_scope_is_a_failure() {
+        let source = crate::types::ExecutionId::new();
+        let fire = StartedFire {
+            trigger_id: uuid::Uuid::new_v4(),
+            target_workflow_name: "target".to_string(),
+            target_shard: None,
+        };
+        let unknown = TargetTenant::Unknown;
+        let key = TargetKey::new(source, &fire, &unknown);
+        let successor = key_run(Some("acme"), None);
+
+        let failure = key
+            .unscoped(std::slice::from_ref(&successor))
+            .expect("no linked run gives no scope");
+        assert_eq!(failure.execution_id, source.to_string());
+        assert!(failure.reason.contains(&key.workflow_id), "{failure:?}");
+        assert!(
+            !failure.reason.contains(&successor.execution_id.to_string()),
+            "{failure:?}"
+        );
+
+        assert!(
+            key.unscoped(&[]).is_none(),
+            "a key with no run is no failure"
+        );
+        let linked = key_run(Some("acme"), Some(source));
+        assert!(
+            key.unscoped(&[linked, successor.clone()]).is_none(),
+            "a linked run gives the scope"
+        );
+        let known = TargetTenant::Known(None);
+        let key = TargetKey::new(source, &fire, &known);
+        assert!(
+            key.unscoped(&[successor]).is_none(),
+            "a known tenant scopes"
+        );
+    }
+
+    #[test]
+    fn a_fire_that_names_no_target_type_is_a_failure() {
+        let source = crate::types::ExecutionId::new();
+        let trigger = uuid::Uuid::new_v4();
+
+        let fire = StartedFire::named(source, trigger, Some(2), Some("target".to_string()))
+            .expect("a named fire");
+        assert_eq!(fire.target_workflow_name, "target");
+        assert_eq!(fire.target_shard, Some(2));
+
+        let failure = StartedFire::named(source, trigger, None, None).expect_err("no type");
+        assert_eq!(failure.execution_id, source.to_string());
+        let key = crate::completion_trigger::target_workflow_id(trigger, source);
+        assert!(failure.reason.contains(&key), "{failure:?}");
     }
 
     #[test]

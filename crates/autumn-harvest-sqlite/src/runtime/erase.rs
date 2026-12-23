@@ -13,8 +13,9 @@
 //! An erasure also deletes each completion-trigger start of the run that
 //! waits in the outbox, as on Postgres. Its fires row records
 //! `source_erased`, so the target never starts from the erased output.
-//! The cascade reads the fires rows after that delete, so a deleted start
-//! is not a target.
+//! The cascade still probes the key of that fire. On Postgres a relay can
+//! start the target and fail before it deletes the row. Here one
+//! transaction relays a row, so the probe finds a run only after damage.
 //!
 //! A purge with a summary policy keeps only a summary of a run. An erasure
 //! of that run tombstones the result and the search attributes of the
@@ -27,9 +28,12 @@
 //! not terminal, or under an active hold, is a skip, not a failure.
 //!
 //! The cascade also reaches each completion-trigger target of the run, as
-//! on Postgres. A fires row with no outcome started a target. The target
-//! key is `completion-trigger-{trigger}-{source}`. Each run of that key in
-//! the tenant of the source takes the gates and the cascade of a child. A
+//! on Postgres. A fires row with no outcome started a target. A fire with
+//! no target type takes the type of its trigger row. The target key is
+//! `completion-trigger-{trigger}-{source}`. Each run of that key in the
+//! tenant of the source takes the gates and the cascade of a child. A
+//! source with no run row keeps no tenant. With no run of the key linked
+//! to it, a failure names the key, and no run of it changes. A
 //! target that is not terminal, or held, is in `skipped_trigger_targets`.
 //! Each target runs in its own savepoint. So a target whose erasure fails
 //! is a failure, and the source still erases. The cascade follows a chain
@@ -461,6 +465,13 @@ fn cascade_trigger_targets(
 ) -> SqliteResult<TriggerTargetCascade> {
     let mut cascade = TriggerTargetCascade::default();
     for fire in stored::started_trigger_fires(scope.conn, source)? {
+        let fire = match fire {
+            Ok(fire) => fire,
+            Err(failure) => {
+                cascade.failures.push(failure);
+                continue;
+            }
+        };
         let pass = erase_key(scope, &TargetKey::new(source, &fire, tenant), visited)?;
         cascade.extend(pass.cascade);
         let Some(target_shard) = target_shard_elsewhere(scope.own_slot, &fire) else {
@@ -505,6 +516,7 @@ fn erase_key(
     let summaries = stored::key_summaries(scope.conn, name, &key.workflow_id)?;
     let candidates = key.candidates(&runs, &summaries);
     let mut cascade = TriggerTargetCascade::default();
+    cascade.failures.extend(key.unscoped(&runs));
     for id in &candidates {
         let target = ExecutionId::from_uuid(*id);
         // A target is erased once. The set also stops a cycle of triggers,

@@ -12,7 +12,7 @@
 
 use autumn_harvest::append_only::EventRewrite;
 use autumn_harvest::erase::{
-    EraseGate, KeyRun, StartedFire, erasure_tombstone, tombstone_payload_fields,
+    EraseFailure, EraseGate, KeyRun, StartedFire, erasure_tombstone, tombstone_payload_fields,
 };
 use autumn_harvest::time::from_microsecond_clamped;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -279,34 +279,48 @@ pub fn drop_trigger_starts(conn: &Connection, exec: ExecutionId) -> SqliteResult
         .execute(params![source])?)
 }
 
-/// Each started fire of `exec`, in fire order.
+/// The fires of `exec` that can have a started target, in fire order. A
+/// fire that names no target type is a failure.
 ///
-/// Only a fires row with no outcome started a target. A row with no target
-/// type names no target, so the cascade skips it.
+/// A fires row with no outcome started a target. The outcome
+/// `source_erased` can hide one too, as on Postgres. Here one transaction
+/// relays a row, so no relay leaves a stale row behind. The read still
+/// takes both outcomes, and a key with no run erases nothing.
+///
+/// A row with no target type takes the type of the trigger row, as on
+/// Postgres. The primary keys serve the read and the join.
 pub fn started_trigger_fires(
     conn: &Connection,
     exec: ExecutionId,
-) -> SqliteResult<Vec<StartedFire>> {
-    let rows: Vec<(String, Option<i32>, String)> = conn
+) -> SqliteResult<Vec<Result<StartedFire, EraseFailure>>> {
+    let rows: Vec<(String, Option<i32>, Option<String>)> = conn
         .prepare_cached(
-            "SELECT trigger_id, target_shard, target_workflow_name \
-             FROM harvest_completion_trigger_fires \
-             WHERE source_exec_id = ?1 AND outcome IS NULL AND target_workflow_name IS NOT NULL \
-             ORDER BY fired_at_us, trigger_id",
+            "SELECT f.trigger_id, f.target_shard, \
+                    COALESCE(f.target_workflow_name, t.target_workflow_name) \
+             FROM harvest_completion_trigger_fires f \
+             LEFT JOIN harvest_completion_triggers t ON t.id = f.trigger_id \
+             WHERE f.source_exec_id = ?1 AND (f.outcome IS NULL OR f.outcome = ?2) \
+             ORDER BY f.fired_at_us, f.trigger_id",
         )?
-        .query_map(params![exec.to_string()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })?
+        .query_map(
+            params![
+                exec.to_string(),
+                autumn_harvest::completion_trigger::OUTCOME_SOURCE_ERASED
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?
         .collect::<Result<_, _>>()?;
     rows.into_iter()
         .map(|(trigger_id, target_shard, target_workflow_name)| {
-            Ok(StartedFire {
-                trigger_id: trigger_id
-                    .parse()
-                    .map_err(|_| SqliteError::corrupt("trigger_id"))?,
-                target_workflow_name,
+            let trigger_id = trigger_id
+                .parse()
+                .map_err(|_| SqliteError::corrupt("trigger_id"))?;
+            Ok(StartedFire::named(
+                exec,
+                trigger_id,
                 target_shard,
-            })
+                target_workflow_name,
+            ))
         })
         .collect()
 }
