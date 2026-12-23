@@ -757,3 +757,16 @@ host is `unavailable`. `?candidate_shard=` names a missing shard, as on
 Postgres. Tests: `single_shard_ready_state_uses_shard_zero_response_shape`,
 `three_slot_rollout_gate_tracks_missing_added_and_stale_worker_coverage`
 and `an_undriven_slot_reports_stranded_pending`.
+
+**The SQLite dead-letter routes span every slot file.** In slot mode a
+history cap writes its dead letter into the slot file of its run. The
+dead-letter routes read the control file only, so they missed it. Each
+route now spans the files of its request, as the Postgres route spans the
+shards. The list merges the rows newest first, and the aggregate merges
+the partial of each file. A slot of another host makes both answers
+`partial`. A bulk call and a redrive cap their rows over all files, share
+one spread window and honour `shard_id`. The single replay acts in the
+file that holds the row. A front sends each of these writes through the
+inbox to the driver of the file. Tests: the `dlq_parity` module of
+`sqlite_plugin_slots`, and
+`a_front_replays_and_discards_the_dead_letters_of_a_driven_slot`.

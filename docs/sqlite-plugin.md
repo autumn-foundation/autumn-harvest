@@ -637,9 +637,13 @@ Each file is one shard, and each row names the shard of its file:
   with a `shard_id` reaches that file only. A write that misses a file
   answers `207` with `status: "partial"` and `partial_failures`, as on
   Postgres.
-- **Some routes stay on one file.** The dead-letter routes, the batch
-  operations, the canary probes, the preflight checks and the start
-  throttle override read and write the file of the request. Each names the
+- **The dead-letter routes span every file.** The list and the
+  aggregate merge the rows of each file. A bulk call, a redrive and a
+  single replay act on the file that holds each row. See
+  [Dead-letter routes](#dead-letter-routes).
+- **Some routes stay on one file.** The batch operations, the canary
+  probes, the preflight checks and the start throttle override read and
+  write the file of the request. Each names the
   shard of that file. Issue #2949 tracks the rest of the fan-out.
 
 #### Shard health
@@ -1870,8 +1874,9 @@ runtime methods are in
 - `GET /dead-letters` lists the rows, newest first, as a plain array.
   `limit` is 50 by default and at most 200. `owner` keeps the rows of one
   triage owner. Each row has the `runbook_url` of its workflow type.
-- `GET /dead-letters/aggregate` takes the Postgres query keys, and
-  answers `status: "complete"` with no unavailable shard.
+- `GET /dead-letters/aggregate` takes the Postgres query keys, merges
+  the partial of each file and answers `status` and
+  `unavailable_shards`.
 - `POST /dead-letters/replay` and `/discard` take the Postgres filter,
   `dead_letter_id`, `task_type` and `shard_id`. An empty selection is a
   `400` with a failed audit row. A dry run writes no audit row. A form
@@ -1880,10 +1885,31 @@ runtime methods are in
   `400`, an unknown id a `404`, and a run that is not running a `409`.
 - `POST /dlq/redrive` reopens each `FAILED` run of the matched rows.
 
-A route reads and changes the file of its request: the control file, or
-the file of the tenant on `/tenants/{tenant}`. A `shard_id` of another
-file selects no row. Read the dead letters of
-each tenant through its own tenant route.
+A route reads and changes each file of its request, as a Postgres route
+spans the shards. One Harvest file is shard `0`. A tenant route reads the
+file of its tenant only. Read the dead letters of each tenant through its
+own tenant route. In slot mode a route reads each slot file and the
+control file:
+
+- The list merges the rows of each file, newest first, and keeps the
+  newest `limit`. The aggregate merges the partial of each file. A file
+  that fails to read, such as a slot of another host, makes the answer
+  `partial` and names its shard. The list then answers the Postgres
+  envelope with `dead_letters`, `status` and `unavailable_shards`.
+- A bulk call and a redrive cap their rows over all files, in shard
+  order. A file past the cap only counts its matches, so `matched` counts
+  every file. A call over several files gives each file the spread window
+  of all its rows, as on Postgres. A `shard_id` selects the rows of that
+  file. A shard that no file serves selects no row.
+- The single replay acts in the file that holds the row. A history cap
+  writes the row into the file of its run, so that is the slot of its
+  exec id. An id that no file holds is a `404`.
+- A file that fails to open fails a write, as an unreachable Postgres
+  shard does. A slot with no file holds no row, so a write never creates
+  one.
+- A write on a file that another process drives goes through the inbox
+  to that driver, as a front start does. A replay refusal keeps its
+  status and text across the inbox.
 
 A run here has no task row, and the drive pass drives each running run.
 So a replay deletes the row and enqueues nothing. The single replay

@@ -1233,6 +1233,10 @@ workflow type and the quota key of the run.
 | `redrive_dead_letter(id, reason)` | Reopens a `FAILED` run, as the Postgres redrive does. |
 | `redrive_dead_letters(filter, reason)` | Redrives each matching row, with the shared row cap and spread. |
 
+A `SqliteReader` also reads `dead_letter(id)`, `count_bulk_filter_matches`
+and `count_redrive_filter_matches`. The plugin reads each file with them
+in slot mode, so a process that does not drive a file can count its rows.
+
 A redrive appends `WorkflowRedriven` and moves the run back to `RUNNING`.
 It clears the failure, the output, the close time and the pause record. The
 deadline and the SLA start again from the redrive, and the breach flag
@@ -3332,8 +3336,9 @@ implementation does not ship. The silent gaps follow the list.
   routes an exec id and a by-id lookup to their file. A list, the count,
   the admin views and the reports read every file, and each row names the
   shard of its file. `GET /admin/shards/health` reports each file as a
-  shard. A queue or activity hold reaches every file. A
-  search, a batch operation, the dead-letter routes and a runtime schedule
+  shard. A queue or activity hold reaches every file, and so do the
+  dead-letter routes. A
+  search, a batch operation and a runtime schedule
   still use the control file only. Slot files have no replica.
 
 The silent gaps have issues too. Two retry rules differ. Postgres retries
