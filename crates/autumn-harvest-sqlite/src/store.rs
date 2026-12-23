@@ -106,8 +106,8 @@ pub fn insert_execution_with_config(
            execution_timeout_ms, deadline_at, start_at, workflow_attempt, retry_policy_json, \
            retry_of_exec_id, sla_ms, sla_deadline_at, tenant, start_pending, \
            chain_execution_timeout_ms, chain_deadline_at, queue_name) \
-         VALUES (?1, ?2, ?3, ?4, 'RUNNING', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1, ?14, ?15, \
-           COALESCE(?16, 'default'))",
+         VALUES (?1, ?2, ?3, harvest_encode_column(?4), 'RUNNING', ?5, ?6, ?7, ?8, ?9, ?10, ?11, \
+           ?12, ?13, 1, ?14, ?15, COALESCE(?16, 'default'))",
     )?
     .execute(params![
         exec_id.to_string(),
@@ -261,8 +261,9 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
         .prepare_cached(
             "SELECT state, execution_timeout_ms, deadline_at, start_at, workflow_attempt, \
              retry_policy_json, retry_of_exec_id, local_retry_at, cancel_reason, \
-             cancel_from_seq, input_json, workflow_name, workflow_id, parent_exec_id, \
-             sla_ms, sla_deadline_at, start_pending, tenant, chain_execution_timeout_ms, \
+             cancel_from_seq, harvest_decode_column(input_json), workflow_name, workflow_id, \
+             parent_exec_id, sla_ms, sla_deadline_at, start_pending, tenant, \
+             chain_execution_timeout_ms, \
              chain_deadline_at, started_at, context_headers, queue_name \
              FROM harvest_executions WHERE exec_id = ?1",
         )?
@@ -684,9 +685,21 @@ pub fn execution_exists(conn: &Connection, exec_id: ExecutionId) -> SqliteResult
 
 pub fn execution_input(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<Value> {
     let raw: String = conn
-        .prepare_cached("SELECT input_json FROM harvest_executions WHERE exec_id = ?1")?
+        .prepare_cached(
+            "SELECT harvest_decode_column(input_json) FROM harvest_executions WHERE exec_id = ?1",
+        )?
         .query_row(params![exec_id.to_string()], |row| row.get(0))?;
     Ok(serde_json::from_str(&raw)?)
+}
+
+/// The stored text of the input cell of `exec_id`, as the file holds it.
+///
+/// A codec envelope stays an envelope. A caller with no codec function
+/// decodes it with `codec::decode_stored_column`.
+pub fn stored_execution_input(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<String> {
+    Ok(conn
+        .prepare_cached("SELECT input_json FROM harvest_executions WHERE exec_id = ?1")?
+        .query_row(params![exec_id.to_string()], |row| row.get(0))?)
 }
 
 /// The stored state of `exec_id`.
@@ -703,7 +716,9 @@ pub fn execution_state(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<
 
 pub fn execution_output(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<Option<Value>> {
     let raw: Option<String> = conn
-        .prepare_cached("SELECT output_json FROM harvest_executions WHERE exec_id = ?1")?
+        .prepare_cached(
+            "SELECT harvest_decode_column(output_json) FROM harvest_executions WHERE exec_id = ?1",
+        )?
         .query_row(params![exec_id.to_string()], |row| row.get(0))?;
     match raw {
         Some(s) => Ok(Some(serde_json::from_str(&s)?)),
@@ -986,7 +1001,8 @@ pub fn set_terminal_with_reason(
 
 pub fn set_completed(conn: &Connection, exec_id: ExecutionId, output: &Value) -> SqliteResult<()> {
     conn.prepare_cached(
-        "UPDATE harvest_executions SET state = 'COMPLETED', output_json = ?2, closed_at = ?3 \
+        "UPDATE harvest_executions SET state = 'COMPLETED', \
+           output_json = harvest_encode_column(?2), closed_at = ?3 \
          WHERE exec_id = ?1",
     )?
     .execute(params![
@@ -1066,8 +1082,8 @@ pub fn set_start_fields(
     fields: StartFields<'_>,
 ) -> SqliteResult<()> {
     conn.prepare_cached(
-        "UPDATE harvest_executions SET started_at = ?2, memo = ?3, search_attrs = ?4, \
-         completion_callbacks = ?5, context_headers = ?6 WHERE exec_id = ?1",
+        "UPDATE harvest_executions SET started_at = ?2, memo = harvest_encode_column(?3), \
+         search_attrs = ?4, completion_callbacks = ?5, context_headers = ?6 WHERE exec_id = ?1",
     )?
     .execute(params![
         exec_id.to_string(),
@@ -1537,7 +1553,7 @@ pub fn stage_signal(
     conn.prepare_cached(
         "INSERT INTO harvest_signals \
          (exec_id, name, payload_json, delivered, received_at, idempotency_key) \
-         VALUES (?1, ?2, ?3, 0, ?4, ?5)",
+         VALUES (?1, ?2, harvest_encode_column(?3), 0, ?4, ?5)",
     )?
     .execute(params![
         exec_id.to_string(),
@@ -1681,7 +1697,8 @@ pub struct PendingSignal {
 
 /// The arrival-ordered read of [`for_each_pending_signal`]. An index serves the
 /// order, so the first row needs no sort of the whole backlog (issue #2020).
-pub const PENDING_SIGNALS_SQL: &str = "SELECT signal_seq, name, received_at, payload_json \
+pub const PENDING_SIGNALS_SQL: &str = "SELECT signal_seq, name, received_at, \
+     harvest_decode_column(payload_json) \
      FROM harvest_signals WHERE exec_id = ?1 AND delivered = 0 \
      ORDER BY received_at, signal_seq";
 

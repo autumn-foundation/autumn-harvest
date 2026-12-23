@@ -413,8 +413,9 @@ pub(crate) struct SourceRun {
 pub(crate) fn load_source(conn: &Connection, exec: ExecutionId) -> SqliteResult<Option<SourceRun>> {
     let row = conn
         .prepare_cached(
-            "SELECT workflow_name, workflow_id, state, error, output_json, tenant, start_source, \
-             completion_callbacks, closed_at FROM harvest_executions WHERE exec_id = ?1",
+            "SELECT workflow_name, workflow_id, state, error, harvest_decode_column(output_json), \
+             tenant, start_source, completion_callbacks, closed_at \
+             FROM harvest_executions WHERE exec_id = ?1",
         )?
         .query_row([exec.to_string()], |row| {
             Ok((

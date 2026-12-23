@@ -1730,6 +1730,7 @@ mod tests {
     fn open() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(schema::SCHEMA).unwrap();
+        crate::codec::install_identity(&conn).unwrap();
         conn
     }
 

@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use autumn_harvest::admission_gate::GateScope;
-use autumn_harvest::payload_codec::{CodecError, PayloadCodec, PayloadCodecs};
+use autumn_harvest::payload_codec::{CodecError, PayloadCodec, PayloadCodecs, is_codec_envelope};
 use rusqlite::{OptionalExtension as _, params};
 
 use super::*;
@@ -225,7 +225,13 @@ async fn a_full_target_quota_defers_the_start_to_the_outbox() {
     f.pass().await;
 
     let target = f.target(trigger, source).expect("the relay starts it");
-    assert_eq!(target.input, json!({ "tenant": "acme" }));
+    // Column encoding is on, so the target input holds an envelope, as on
+    // Postgres. It decodes to the mapped input.
+    assert!(is_codec_envelope(&target.input), "{}", target.input);
+    assert_eq!(
+        column_codecs().decode_column(&target.input).unwrap(),
+        json!({ "tenant": "acme" })
+    );
     assert_eq!(target.tenant.as_deref(), Some("t1"));
     assert_eq!(target.start_source.as_deref(), Some("completion_trigger"));
     assert_eq!(target.start_source_ref, Some(source.to_string()));

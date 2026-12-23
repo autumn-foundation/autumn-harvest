@@ -2218,8 +2218,9 @@ Limits:
 - A start does not check search-attribute keys against the
   `upsert_search_attrs` rules, as on Postgres. Search attributes have no
   size cap of their own.
-- The memo is stored as plain JSON. The payload codecs encode the event
-  payloads only. See [Payload codecs](#payload-codecs-issue-2945).
+- The memo is stored as plain JSON unless column encoding is on. Then it
+  holds an envelope, as on Postgres. See
+  [Payload codecs](#payload-codecs-issue-2945).
 
 ### Operator reads (issue #2468)
 
@@ -2292,12 +2293,27 @@ codec function. `ReplayInput::load` decodes under the default codecs, as the
 Postgres `load_history` does. `ReplayInput::load_with_codecs` takes the
 codecs of the app.
 
-The run columns hold plain values, the context headers of a run included.
-`encode_payload_columns` is not ported yet. A runtime that gets codecs with
-column encoding on logs one warning at `set_payload_codecs`. The completion
-and outbox payloads still encode under it. An erasure replaces an envelope
-with the tombstone as a whole, so it needs no key. It clears the context
-headers of the run, as on Postgres. See [Gaps and follow-ups](#12-gaps-and-follow-ups).
+`PayloadCodecs::set_column_encoding` turns on column encoding, as the
+Postgres `encode_payload_columns` does. Then the input, the output and the
+memo of a run and each signal payload hold envelopes. The completion and
+outbox payloads encode under it too. The SQL functions
+`harvest_encode_column` and `harvest_decode_column` call the shared
+`encode_column` and `decode_column`. So each write site encodes, and each
+engine read decodes, with the codecs of the runtime.
+
+With column encoding off, a value with the shape of an envelope goes in an
+identity envelope, as on Postgres. A plain row from an older file still
+reads with column encoding on, because a cell with no envelope decodes as it
+is. The operator reads, such as `describe`, return the stored cell, as the
+Postgres operator reads do.
+
+The context headers of a run stay plain. So do the input, the result and
+the checkpoint of an activity task, a schedule input, a schedule override
+input, the debounce, throttle and batch buffers, and a batch signal job
+payload. Column encoding is not ported for these yet. An erasure replaces
+an envelope with the tombstone as a whole, so it needs no key. It clears
+the context headers of the run, as on Postgres. See
+[Gaps and follow-ups](#12-gaps-and-follow-ups).
 
 ### Codec key rotation
 
@@ -2324,14 +2340,14 @@ The sweep keeps the Postgres rules:
 - With no keyed codec, or with the identity codec as the active key, a
   batch sends no statement. A batch of `0` or less turns the sweep off.
 
-The codec columns outside the event log are the entity snapshot, the input
-of a deferred completion trigger start, the payload of a completion
-delivery and the input of a dead letter. The entity state trigger copies an
-encoded value, and the completion rows keep the column form of the codec,
-as on Postgres. A `CALLBACK` dead letter keeps one envelope layer of its
-delivery. The run columns hold plain values, so they have nothing to
-rotate. Each column write is a compare-and-swap, so the sweep loses to an
-erasure. The census and the sweep read
+The codec columns outside the event log are the input, the output and the
+memo of a run, a signal payload, a summary result, the entity snapshot, the
+input of a deferred completion trigger start, the payload of a completion
+delivery and the input of a dead letter. A summary copies the stored
+output, and the entity state trigger copies an encoded value. The
+completion rows keep the column form of the codec, as on Postgres. A
+`CALLBACK` dead letter keeps one envelope layer of its delivery. Each
+column write is a compare-and-swap, so the sweep loses to an erasure. The census and the sweep read
 each envelope in Rust, so the two agree on what an envelope is.
 
 `SqliteRuntime::codec_rotation_progress` and
@@ -2825,8 +2841,8 @@ let options = StartOptions::new().context_headers(headers);
   with the headers. The history exports, the replay sample and the
   retention archive carry them, so each replay sees what the run saw.
 - An erasure clears the column, as the Postgres row scrub does.
-- The run columns of this backend hold plain values, so no codec encodes
-  the headers and the rotation sweep has nothing to rotate.
+- The headers stay plain with column encoding on, so the rotation sweep
+  has no header to rotate. Postgres encodes them. That gap is #2945.
 
 ---
 
@@ -3509,8 +3525,9 @@ rejected by name until their issue ships. So a partial, silently-wrong
 implementation does not ship. The silent gaps follow the list.
 
 - The offload of an over-threshold payload to the payload store, the codec
-  column encoding, and the activation and retirement of a codec key with
-  the key state table: #2945.
+  column encoding of the context headers, the task rows, the schedule
+  inputs and the start buffers, and the activation and retirement of a
+  codec key with the key state table: #2945.
 - The audit row of a webhook or connector start: #2947. The runtime keeps the run tenant, the management API binds
   it, and retention honours the tenant ages. The cost hold runs, and each
   workflow write route writes its Postgres audit rows. Each agent option

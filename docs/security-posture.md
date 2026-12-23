@@ -1894,10 +1894,14 @@ a `JSONB` column has no row here. Each clear column has a reason.
 | `harvest_shard_migrations.staged_task` | Clear | A verbatim task-row snapshot during a shard move. It can hold an envelope that the sweep does not reach. Do not retire a key during a shard move. |
 
 The SQLite backend encodes the payload fields of each event with the codec
-that `SqliteRuntime::set_payload_codecs` installs (issue #2945). Its
-rotation sweep moves the events and the entity snapshot column onto the
-active key. Its run columns still hold plain values, so the input, the
-output and the memo of a run are in clear in the Harvest file. Key
+that `SqliteRuntime::set_payload_codecs` installs (issue #2945). With
+column encoding on, it also encodes the input, the output and the memo of a
+run, each signal payload and the completion and outbox payloads. Its
+rotation sweep moves the events and each of these columns onto the active
+key. Some columns are not ported yet and stay in clear in the Harvest file
+with column encoding on. These are the context headers of a run, the
+activity task rows, the schedule and schedule override inputs, the
+debounce, throttle and batch buffers, and the batch signal job payload. Key
 activation and retirement through the key state table are not ported. See
 [`sqlite-plugin.md`](sqlite-plugin.md). The Redis backend does not use the
 codec. The connector dead-letter table, `harvest_connector_dead_letters`,

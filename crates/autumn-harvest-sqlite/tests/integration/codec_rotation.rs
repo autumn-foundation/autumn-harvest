@@ -28,7 +28,7 @@ use autumn_harvest::prelude::*;
 use autumn_harvest::telemetry::MetricsRecorder;
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest_sqlite::codec_rotation::{compare_and_swap_event, write_cursor};
-use autumn_harvest_sqlite::{RunState, SqliteReader, SqliteRuntime};
+use autumn_harvest_sqlite::{RunState, SqliteReader, SqliteRuntime, StartOptions};
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
@@ -1453,4 +1453,77 @@ async fn the_completion_column_sweep_loses_to_an_erasure() {
         )
         .unwrap();
     assert_eq!(waiting, 0, "the erasure deleted the waiting start");
+}
+
+// ── The run columns ──────────────────────────────────────────────────────────
+
+/// The run column cells of `exec` and its signal payload cell, as stored:
+/// the input, the output, the memo and the payload.
+fn run_column_cells(path: &std::path::Path, exec: ExecutionId) -> Vec<Value> {
+    let raw = Connection::open(path).unwrap();
+    [
+        "SELECT input_json FROM harvest_executions WHERE exec_id = ?1",
+        "SELECT output_json FROM harvest_executions WHERE exec_id = ?1",
+        "SELECT memo FROM harvest_executions WHERE exec_id = ?1",
+        "SELECT payload_json FROM harvest_signals WHERE exec_id = ?1",
+    ]
+    .into_iter()
+    .map(|sql| {
+        let text: String = raw
+            .query_row(sql, [exec.to_string()], |r| r.get(0))
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        serde_json::from_str(&text).unwrap()
+    })
+    .collect()
+}
+
+/// With column encoding on, the run columns and the signal payloads are
+/// codec columns, as on Postgres. The census counts each cell. The sweep
+/// moves each cell onto the active key, and the plaintext stays.
+#[tokio::test]
+async fn the_sweep_re_encrypts_the_run_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rotation.db");
+    let codecs = two_key_registry();
+    codecs.set_column_encoding(true);
+    let mut rt = runtime(&path, &codecs);
+    let exec = rt
+        .start_workflow_with_options(
+            "wait_wf",
+            json!({ "card": "4111" }),
+            StartOptions::new().memo(json!({ "note": "vip" })),
+        )
+        .unwrap()
+        .exec_id;
+    rt.run_until_blocked(exec).await.unwrap();
+    rt.send_signal(exec, "go", json!({ "pin": "1234" }))
+        .unwrap();
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+    let plain = [
+        json!({ "card": "4111" }),
+        json!({ "pin": "1234" }),
+        json!({ "note": "vip" }),
+        json!({ "pin": "1234" }),
+    ];
+    let events = events_under(&path, "k1");
+    assert_eq!(
+        rt.codec_rotation_progress()
+            .unwrap()
+            .rows_by_key_id
+            .get("k1"),
+        Some(&(events + 4)),
+        "the census counts each run column cell"
+    );
+    codecs.set_active_key("k2").unwrap();
+
+    while rt.sweep_codec_reencryption_once(100).unwrap() > 0 {}
+
+    for (cell, plain) in run_column_cells(&path, exec).iter().zip(plain) {
+        assert_eq!(cell[CODEC_ENVELOPE_KID_KEY], "k2", "{cell}");
+        assert_eq!(codecs.decode_payload(cell).unwrap(), plain);
+    }
+    let progress = rt.codec_rotation_progress().unwrap();
+    assert_eq!(progress.rows_remaining(), 0, "{progress:?}");
+    assert_replays(&rt, exec).await;
 }

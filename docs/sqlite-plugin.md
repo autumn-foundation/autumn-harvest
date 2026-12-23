@@ -1781,9 +1781,29 @@ the read still answers `200`. Each read that meets an envelope writes one
 `payload.decode_read` audit row with no payload in it. A caller that is not
 an admin gets the stored envelopes.
 
-The run columns hold plain values on this backend. So the result and stack
-reads decode nothing. Column encoding is not ported yet
+With column encoding on, the input, the output and the memo of a run and
+each signal payload hold envelopes, as on Postgres. Column encoding is off
+by default, and the plugin has no switch for it. An embedder turns it on
+with `PayloadCodecs::set_column_encoding`. With it off, a value with the
+shape of an envelope goes in an identity envelope, as on Postgres.
+
+These reads decode the run columns under the same gate:
+
+- `GET /workflows/{id}` decodes the input, the output, the memo, the
+  search attributes and the error of the run.
+- `GET /workflows/{id}/result` and its by-id form decode the output and
+  the error. A decoded read writes one audit row for the requested run.
+
+`HarvestSqlite::result` decodes the output with the codecs of the handle,
+as the Postgres `WorkflowHandle` does.
+
+The other codec columns are not ported yet
 ([#2945](https://github.com/autumn-foundation/autumn-harvest/issues/2945)).
+These hold plain values with column encoding on: the context headers of a
+run, the input, result and checkpoint of an activity task, a schedule
+input and a schedule override input, the debounce, throttle and batch
+buffers and their start options, and the payload of a batch signal job.
+So the stack read decodes no checkpoint.
 
 ### Payload store
 
