@@ -1605,3 +1605,97 @@ async fn a_standby_relays_by_id_requests_between_slot_files() {
     drop(sibling);
     fleet_of(&client).database_fleet().close_all().await;
 }
+
+// ── Erasure of the inbox copies ──────────────────────────────────────────────
+
+/// The input and the signal payload that the front erasure test looks for.
+const FRONT_MARKER: &str = "front-payload-marker";
+
+/// The `(delivery_id, op, outcome)` of each inbox row of the control
+/// database of `dir`.
+fn inbox_rows(dir: &Path) -> Vec<(String, String, Option<String>)> {
+    let control = rusqlite::Connection::open(dir.join("control.db")).unwrap();
+    control.busy_timeout(Duration::from_secs(5)).unwrap();
+    control
+        .prepare("SELECT delivery_id, op, outcome FROM harvest_fleet_inbox ORDER BY posted_at")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// A front sends its start and its signal through the inbox. Each row keeps
+/// the input or the payload in its op. An erasure of the run through the
+/// route tombstones those copies. Each row stays, so a second post of a
+/// delivery still changes nothing. Twin of the Postgres erasure, which
+/// leaves no copy of a payload outside the erased rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_erasure_tombstones_the_inbox_copies_of_a_front_start_and_signal() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let slot = fleet_slot_shards(N).unwrap()[1];
+    let workflow_id = id_on("park_flow", slot, "erased");
+    let (status, body) = front.call(
+        "POST",
+        "/harvest/workflows/park_flow/start",
+        &json!({ "workflow_id": workflow_id, "input": { "secret": FRONT_MARKER } }),
+    );
+    assert_eq!(status, 201, "{body}");
+    let exec = body["execution_id"].as_str().expect("an id").to_owned();
+    let (status, body) = front.call(
+        "POST",
+        &format!("/harvest/workflows/{exec}/signal/go"),
+        &json!({ "secret": FRONT_MARKER }),
+    );
+    assert_eq!(status, 202, "{body}");
+    let file = slot_file(&client, slot);
+    eventually(Duration::from_secs(10), "the run completes", || {
+        state_in(&file, &exec).as_deref() == Some("COMPLETED")
+    })
+    .await;
+    let rows = inbox_rows(dir.path());
+    assert_eq!(rows.len(), 2, "a start row and a signal row: {rows:?}");
+    assert!(
+        rows.iter().all(|(_, op, _)| op.contains(FRONT_MARKER)),
+        "each op holds its payload: {rows:?}"
+    );
+
+    let (status, body) = call(
+        &client,
+        &format!("/harvest/workflows/{exec}/erase-payloads"),
+        &json!({ "reason": "gdpr" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body["failures"].as_array().is_none_or(Vec::is_empty), "{body}");
+
+    let rows = inbox_rows(dir.path());
+    assert_eq!(rows.len(), 2, "each row stays: {rows:?}");
+    for (id, op, outcome) in &rows {
+        assert!(
+            !op.contains(FRONT_MARKER),
+            "the op of {id} holds a payload of the erased run: {op}"
+        );
+        assert!(op.contains("_harvest_erased"), "{op}");
+        let outcome = outcome.as_deref().unwrap_or_default();
+        assert!(!outcome.contains(FRONT_MARKER), "{outcome}");
+    }
+
+    // A second post of a delivery changes nothing.
+    let control = rusqlite::Connection::open(dir.path().join("control.db")).unwrap();
+    control.busy_timeout(Duration::from_secs(5)).unwrap();
+    let (id, _, _) = &rows[0];
+    let posted = control
+        .execute(
+            "INSERT INTO harvest_fleet_inbox \
+             (delivery_id, target_key, routing_slot, op, posted_at) VALUES (?1, 'x', 0, ?2, 0) \
+             ON CONFLICT (delivery_id) DO NOTHING",
+            rusqlite::params![id, json!({ "secret": FRONT_MARKER }).to_string()],
+        )
+        .unwrap();
+    assert_eq!(posted, 0, "the row of the delivery stays");
+    assert_eq!(inbox_rows(dir.path()), rows);
+    fleet_of(&client).database_fleet().close_all().await;
+}
