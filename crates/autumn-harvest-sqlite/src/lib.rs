@@ -1141,7 +1141,7 @@ pub use crate::external_task::{
     DEFAULT_HANDOFF_LIMIT, ExternalHandoff, ExternalHandoffFilter, ExternalTaskState,
     MAX_HANDOFF_LIMIT,
 };
-pub use crate::filter_expr::{FilterCmp, FilterColumn, FilterExpr};
+pub use crate::filter_expr::{FilterCmp, FilterColumn, FilterExpr, FilterValue};
 pub use crate::fleet_occupancy::{FleetOccupancy, ProbeScope, SlotFileOccupancy};
 pub use crate::history_cache::DEFAULT_HISTORY_CACHE_BYTES;
 pub use crate::history_cap::HistoryCapReason;

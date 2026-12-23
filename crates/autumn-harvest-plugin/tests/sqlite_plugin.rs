@@ -146,6 +146,9 @@ mod tls_policy_parity;
 #[path = "sqlite_plugin/replay_canary_parity.rs"]
 mod replay_canary_parity;
 
+#[path = "sqlite_plugin/status_parity.rs"]
+mod status_parity;
+
 #[path = "sqlite_plugin/canary_parity.rs"]
 mod canary_parity;
 
@@ -377,7 +380,7 @@ async fn a_workflow_runs_end_to_end_over_http() {
 async fn an_unported_route_answers_501_and_names_the_epic() {
     let dir = tempfile::tempdir().unwrap();
     let client = app(dir.path(), "dev");
-    let response = client.get("/harvest/admin/status").send().await;
+    let response = client.get("/harvest/admin/queue-coverage").send().await;
     response.assert_status(501);
     response.assert_body_contains("issues/2466");
 }

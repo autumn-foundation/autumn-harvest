@@ -201,6 +201,23 @@ pub fn count(conn: &Connection) -> SqliteResult<i64> {
         .query_row([], |r| r.get(0))?)
 }
 
+/// The age in whole seconds at `now` of the newest stored dead letter,
+/// rounded up as the Postgres `DLQ_NEWEST_AGE_SQL` rounds it. `None` when
+/// the table is empty. A row stamped after `now` has a negative age.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub fn newest_age_secs(conn: &Connection, now: Timestamp) -> SqliteResult<Option<i64>> {
+    let newest: Option<i64> = conn
+        .prepare_cached("SELECT MAX(failed_at) FROM harvest_dead_letters")?
+        .query_row([], |r| r.get(0))?;
+    Ok(newest.map(|failed_at| {
+        let micros = now.as_microsecond().saturating_sub(failed_at);
+        micros.div_euclid(1_000_000) + i64::from(micros.rem_euclid(1_000_000) > 0)
+    }))
+}
+
 /// Delete the dead letter `id`. Returns `true` when a row went.
 ///
 /// # Errors

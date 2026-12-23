@@ -86,8 +86,8 @@ impl HarvestPlugin {
             #[cfg(feature = "oidc")]
             oidc,
             allow_unauthenticated_mutations,
+            status_thresholds,
             // These tune Postgres machinery that SQLite does not have.
-            status_thresholds: _,
             durable_route_max_waiters: _,
             durable_route_max_chain_steps: _,
             durable_route_max_streams: _,
@@ -159,6 +159,7 @@ impl HarvestPlugin {
                 cost_deferral,
                 agent_overlay_store,
                 canary: canary_config,
+                status_thresholds,
                 refused,
             },
         )

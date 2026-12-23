@@ -84,6 +84,7 @@ mod schedule_history;
 mod shards;
 mod slot_schedules;
 mod slots;
+mod status;
 mod stream_hub;
 mod streams;
 mod tls_policy;
@@ -194,6 +195,9 @@ pub(crate) struct SqliteParts {
     /// `HarvestPlugin::synthetic_canary`. The build registers the probe,
     /// and `GET /admin/canary` reads it, as on Postgres.
     pub canary: Option<crate::canary::CanaryConfig>,
+    /// `HarvestPlugin::with_status_thresholds`. `GET /admin/status` reads
+    /// them, as on Postgres.
+    pub status_thresholds: crate::status_summary::StatusThresholds,
     /// Each option that was set but has no SQLite port: its name and issue.
     pub refused: Vec<(&'static str, u32)>,
 }
@@ -545,6 +549,7 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
         cost_deferral,
         agent_overlay_store,
         canary,
+        status_thresholds,
         refused,
     } = parts;
 
@@ -566,6 +571,7 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
     #[cfg(not(feature = "oidc"))]
     let boundary = api_middleware.is_some();
     let api_state = sqlite_api_state(allow_unauthenticated_mutations, boundary);
+    api_state.set_status_thresholds(status_thresholds);
     api_settings(
         &api_state,
         &builder,

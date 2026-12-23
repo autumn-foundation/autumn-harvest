@@ -674,6 +674,28 @@ that this process cannot open is `unavailable` with `shard_unreachable`.
   scheduler of a shard runs while a live, active row covers it. Its last
   tick is the latest heartbeat of those rows.
 
+#### Status summary
+
+`GET /admin/status` answers the Postgres body with the Postgres verdicts.
+The shared builder of `status_summary` merges the reads and applies the
+thresholds of `HarvestPlugin::with_status_thresholds`.
+
+- **Shards.** The block reads the report of `GET /admin/shards/health`.
+- **Dead letters, queues and stalled runs.** Each file gives its dead
+  letters, the age of its newest dead letter, its claimable tasks by queue
+  and its stalled runs. The claimable count is the one of the shard health
+  report. The stalled count is the one of the stalled list, and it stops
+  at the critical threshold plus one, as on Postgres.
+- **Workers.** The block reads the worker registry on the control file.
+  A failed read of the registry makes the control shard unavailable.
+- **An unavailable file.** A file that this process cannot read, such as
+  a slot of another host, is in `unavailable_shards`. Each block except
+  `shards` is then at least `degraded` with `shard_unreachable`.
+
+The workers block lists no outliers. The SQLite worker registry records
+no task statistics of a worker, so this backend finds no gray failure
+(#2948).
+
 ### Ownership
 
 When `[database.fleet.ownership]` is set, the slot fleet joins the slot
@@ -1149,7 +1171,7 @@ stores, so it can be a subset of the Postgres body.
 | Route | Notes |
 | --- | --- |
 | `GET /health`, `/health/live`, `/health/ready` | `/health` adds `backend: "sqlite"` and `path`. `/health/ready` reads the file |
-| `GET /workflows` | `workflow_name`, `workflow_id`, `workflow_id_prefix`, `state`, `owner`, `severity`, `legal_hold`, `sla_breached`, `nd_blocked`, `limit`, `page_size`, `cursor`, `order`, `started_after`, `started_before`, `exec_id_prefix`, `failure_cause`, `start_source`, `min_history_events`, `history_bloat_min_events`, `search_attr`, `search_attr_filter`, `filter`, `no_progress_minutes`, `include_sleeping`. The keys from `order` to `filter` share the Postgres parse, so a bad value answers the Postgres `400`. `search_attr`, `search_attr_filter` and `filter` keep the Postgres meaning: numbers compare as numbers, a string never matches a number, `!=` needs the key, and `filter` keeps its precedence, its index rule and its limit of 32 predicates. A `filter` that names a canary workflow with `=` or `IN` shows its runs. SQLite refuses with `400` an equality on a number of magnitude 2^63 or more, and a request with more than 64 attribute tests. `min_history_events` keeps the runs with at least that many events. With `history_bloat_min_events`, the list holds the live runs with at least that many events, the largest history first. Each row then adds `history_event_count`. One shared check refuses `history_bloat_min_events` with `no_progress_minutes`, or with `cursor`, `page_size` or `order`, with the Postgres `400`. `failure_cause` matches the search attribute of that name. `start_source=unknown` also matches a run with no source. As on Postgres, the stalled list ignores `failure_cause`. `order=asc` reads the oldest run first, and `order` asks for the `{ workflows, next_cursor }` envelope, as on Postgres. With `no_progress_minutes`, the list holds the open runs with no event for that many minutes, oldest stall first. Each row adds `last_event_at`, `last_event_age_seconds` and `stall_reason`, as on Postgres. In slot mode each key filters each slot file, and the merge keeps the global order. Postgres serves no other key |
+| `GET /workflows` | `workflow_name`, `workflow_id`, `workflow_id_prefix`, `state`, `owner`, `severity`, `legal_hold`, `sla_breached`, `nd_blocked`, `limit`, `page_size`, `cursor`, `order`, `started_after`, `started_before`, `exec_id_prefix`, `failure_cause`, `start_source`, `min_history_events`, `history_bloat_min_events`, `search_attr`, `search_attr_filter`, `filter`, `no_progress_minutes`, `include_sleeping`. The keys from `order` to `filter` share the Postgres parse, so a bad value answers the Postgres `400`. `search_attr`, `search_attr_filter` and `filter` keep the Postgres meaning: numbers compare as numbers, a string never matches a number, `!=` needs the key, and `filter` keeps its precedence, its index rule and its limit of 32 predicates. A `filter` that names a canary workflow with `=` or `IN` shows its runs. SQLite refuses with `400` an equality on a number of magnitude 2^63 or more, and a request with more than 64 attribute tests. A number bound keeps every digit against a stored integer. SQLite reads a stored number with a fraction or an exponent as the nearest 64-bit float, and compares it with the nearest float of the bound. An `IN` list has no length limit. `min_history_events` keeps the runs with at least that many events. With `history_bloat_min_events`, the list holds the live runs with at least that many events, the largest history first. Each row then adds `history_event_count`. One shared check refuses `history_bloat_min_events` with `no_progress_minutes`, or with `cursor`, `page_size` or `order`, with the Postgres `400`. `failure_cause` matches the search attribute of that name. `start_source=unknown` also matches a run with no source. As on Postgres, the stalled list ignores `failure_cause`. `order=asc` reads the oldest run first, and `order` asks for the `{ workflows, next_cursor }` envelope, as on Postgres. With `no_progress_minutes`, the list holds the open runs with no event for that many minutes, oldest stall first. Each row adds `last_event_at`, `last_event_age_seconds` and `stall_reason`, as on Postgres. In slot mode each key filters each slot file, and the merge keeps the global order. Postgres serves no other key |
 | `GET /workflows/registered` | |
 | `GET /workflows/{id}` | the run and the first 100 events |
 | `GET /workflows/{id}/history` | `after`, `limit`, `event_type` |
@@ -1279,8 +1301,7 @@ agent routes. A route that the plugin does not serve yet answers `501` and
 links the epic. These are the routes of these groups:
 
 - the queue, build routing and task eligibility routes, and
-  `PATCH /tasks/{id}` (#2948);
-- `GET /admin/status` (#2949).
+  `PATCH /tasks/{id}` (#2948).
 
 The test `route_parity` in the SQLite plugin suite holds this list. It fails
 when a listed route is served, or when a route answers `501` and is not

@@ -2128,7 +2128,12 @@ let run = rt.describe(started.exec_id)?;
   or `null`. Another value is `SqliteError::InvalidSearchAttribute`. So is a
   number of magnitude 2^63 or more, integer or float. JSON1 reads a stored
   integer of that size as a float, which cannot tell neighbouring values
-  apart.
+  apart. A `FilterValue::Number` and an `AttrCmp` bound are decimal text,
+  so no digit rounds before the test. A test on a stored integer of the
+  `i64` range is exact, as on Postgres. JSON1 reads each other stored
+  number as the nearest 64-bit float. A test on such a value uses the
+  nearest float of the filter number. So two numbers that round to the
+  same float compare as equal there. An `IN` list has no length limit.
 - **Pages.** A page holds `limit` rows: 100 by default, cut to the range 1 to
   1000. `next` is the cursor of the next page, or `None` at the end. The
   newest row comes first. `order(ListOrder::OldestFirst)` reads the oldest
@@ -3376,15 +3381,16 @@ implementation does not ship. The silent gaps follow the list.
   runs, also with a Harvest per tenant.
 - Queues, several workers on one database, the forward of a request to
   the process that drives its file and crash recovery across hosts:
-  #2948.
+  #2948. The worker registry records no task statistics, so the workers
+  block of `GET /admin/status` lists no outliers.
 - Sharding and the Vantage write pages: #2949. The runtime stores,
   replays and redrives dead letters, and the plugin serves their routes.
   Slot mode places each start on a slot file, from each start surface. It
   routes an exec id and a by-id lookup to their file. A list, the count,
   the admin views and the reports read every file, and each row names the
   shard of its file. `GET /admin/shards/health` reports each file as a
-  shard. A queue or activity hold reaches every file, and so do the
-  dead-letter routes. A
+  shard, and `GET /admin/status` merges the reads of each file. A queue
+  or activity hold reaches every file, and so do the dead-letter routes. A
   search, a batch operation and a runtime schedule
   still use the control file only. Slot files have no replica.
 

@@ -883,6 +883,39 @@ does not compile until it crosses the wire. Tests:
 `a_front_start_keeps_each_start_option`. Front handles exist only in
 SQLite, so this has no Postgres twin.
 
+**SQLite serves `GET /admin/status`.** The report has the Postgres body and
+the Postgres verdicts. The shared `status_summary` builder merges three
+reads: the shard health report, the dead letters, claimable tasks and
+stalled runs of each Harvest file, and the worker registry. A file that
+cannot be read, such as a slot of another host, is in `unavailable_shards`
+and degrades each block except `shards`.
+`HarvestPlugin::with_status_thresholds` now applies on SQLite too. The
+workers block lists no outliers, because the SQLite worker registry records
+no task statistics (#2948). Tests: the `status_parity` modules of
+`sqlite_plugin` and `sqlite_plugin_slots`, and
+`admin_status_matches_the_postgres_contract`.
+
+**A SQLite list filter keeps every digit and any `IN` list.** Each value
+of an attribute `IN` list was one `OR` branch. A list of about 500 values
+passed the SQLite expression depth of 1000, and the list answered `503`.
+Each type of value is now one SQL `IN` list, so a list of any length
+prepares, as the Postgres array does. Tests:
+`a_long_in_list_keeps_the_rows_of_its_postgres_twin`, and
+`search_attr_filter_keeps_every_digit_and_long_sets` with its Postgres
+twin `workflow_search_attr_predicate_keeps_every_digit_and_long_sets`.
+
+**A SQLite number filter compares a stored integer exactly.** The plugin
+turned each number bound into a float before the SQLite crate saw it. So
+`amount:gte:100.000000000000000001` listed a run with `amount` 100, and
+`n = 9007199254740993.0` missed a run with that integer. `FilterValue`
+and the `AttrCmp` bound now carry decimal text. A stored integer of the
+`i64` range compares with the exact bound, as Postgres `numeric` does.
+JSON1 reads another stored number as the nearest float, so the test
+compares it with the nearest float of the bound. The SQLite docs state
+that limit. Tests: `a_bound_keeps_every_digit_against_a_stored_integer`,
+`a_decimal_reads_its_integer_neighbours_exactly` and the list tests
+above.
+
 **The SQLite pinned list names the queue of each run.**
 `GET /workers/{worker_id}/pinned` read each run of a driven file, then gave
 every row the queue `default`. The start stores the queue of the run, and
@@ -920,3 +953,4 @@ or heartbeat on another row takes the file. A pinned list past its
 Postgres attributes a task through its own `worker_id` and
 `sticky_worker_id` columns, and a reclaim clears both. So a Postgres row
 never names the work of another worker, and Postgres needs no change.
+

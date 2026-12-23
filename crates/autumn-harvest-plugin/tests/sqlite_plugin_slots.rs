@@ -52,6 +52,9 @@ mod workers_parity;
 #[path = "sqlite_plugin_slots/list_filter_parity.rs"]
 mod list_filter_parity;
 
+#[path = "sqlite_plugin_slots/status_parity.rs"]
+mod status_parity;
+
 #[path = "support/wire_contract.rs"]
 mod wire_contract;
 

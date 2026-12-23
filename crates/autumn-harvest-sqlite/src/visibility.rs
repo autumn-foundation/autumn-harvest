@@ -12,7 +12,7 @@ use rusqlite::{Connection, OpenFlags, Row, ToSql};
 use serde_json::{Map, Value};
 
 use crate::error::{SqliteError, SqliteResult};
-use crate::filter_expr::FilterExpr;
+use crate::filter_expr::{FilterExpr, FilterValue};
 use crate::llm_ledger::LlmLedgerRow;
 
 /// The page size when [`ExecutionFilter::limit`] is `None`.
@@ -583,6 +583,16 @@ impl SqliteReader {
     /// [`SqliteError::Sqlite`] if a fact read fails.
     pub fn stalled(&self, query: &crate::StalledQuery) -> SqliteResult<Vec<crate::StalledRun>> {
         crate::stalled::stalled(&self.conn, query)
+    }
+
+    /// The number of runs that [`stalled`](Self::stalled) returns for
+    /// `query`, at most `cap`. The read stops at `cap`.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`stalled`](Self::stalled).
+    pub fn count_stalled(&self, query: &crate::StalledQuery, cap: i64) -> SqliteResult<i64> {
+        crate::stalled::count_stalled(&self.conn, query, cap)
     }
 
     /// Each live run with at least `query.min_events` events, the largest
@@ -1757,43 +1767,13 @@ pub fn search_attr_value_test(
     key: &str,
     value: &Value,
 ) -> SqliteResult<String> {
-    Ok(match value {
-        Value::Null => "type = 'null'".to_string(),
-        Value::Bool(true) => "type = 'true'".to_string(),
-        Value::Bool(false) => "type = 'false'".to_string(),
-        Value::Number(number) => {
-            // JSON1 reads a stored integer outside the `i64` range as a float,
-            // which cannot tell neighbouring values apart. A filter at that
-            // size would match the wrong runs, whether it is an integer or a
-            // float. So a filter of magnitude 2^63 or more is refused.
-            let v = match number.as_i64() {
-                Some(int) => Param::Integer(int),
-                None => match number.as_f64() {
-                    Some(float) if float.abs() < I64_RANGE_EDGE => Param::Real(float),
-                    _ => {
-                        return Err(SqliteError::InvalidSearchAttribute(format!(
-                            "the filter on `{key}` is outside the 64-bit signed range"
-                        )));
-                    }
-                },
-            };
-            let p = bind(params, v);
-            format!("type IN ('integer', 'real') AND atom = {p}")
-        }
-        Value::String(text) => {
-            let p = bind(params, Param::Text(text.clone()));
-            format!("type = 'text' AND atom = {p}")
-        }
-        Value::Array(_) | Value::Object(_) => {
-            return Err(SqliteError::InvalidSearchAttribute(format!(
-                "the filter on `{key}` must be a JSON string, number, boolean or null"
-            )));
-        }
-    })
+    let scalar = FilterValue::from_json(value).ok_or_else(|| {
+        SqliteError::InvalidSearchAttribute(format!(
+            "the filter on `{key}` must be a JSON string, number, boolean or null"
+        ))
+    })?;
+    crate::filter_expr::scalar_in_test(params, key, &[scalar])
 }
-
-/// 2^63, the first magnitude outside the `i64` range. A float holds it exactly.
-const I64_RANGE_EDGE: f64 = 9_223_372_036_854_775_808.0;
 
 /// Push `value` and return its placeholder.
 pub fn bind(params: &mut Vec<Param>, value: Param) -> String {

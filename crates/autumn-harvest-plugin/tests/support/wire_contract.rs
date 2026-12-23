@@ -2581,3 +2581,71 @@ pub fn shard_health_shape(body: &Value) {
         }
     }
 }
+
+// ── GET /admin/status ────────────────────────────────────────────────────────
+
+/// The five subsystem blocks of `GET /admin/status`, in their stable order,
+/// each with the fields of its headline numbers.
+const STATUS_SUBSYSTEMS: [(&str, &[&str]); 5] = [
+    (
+        "workers",
+        &[
+            "active",
+            "draining",
+            "outliers",
+            "outliers_total",
+            "total",
+            "unhealthy",
+        ],
+    ),
+    ("shards", &["degraded", "ready", "unavailable"]),
+    ("dead_letters", &["newest_entry_age_secs", "total"]),
+    ("queues", &["max_backlog", "max_backlog_queue"]),
+    ("stalled_workflows", &["count"]),
+];
+
+/// The body of `GET /admin/status`: the four top-level fields, and the five
+/// subsystem blocks in their stable order. A block names a drill-down path
+/// only when it is not healthy. The top-level verdict is the worst block.
+pub fn admin_status_shape(body: &Value) {
+    has_exactly(
+        body,
+        &["as_of", "status", "subsystems", "unavailable_shards"],
+    );
+    assert!(is_time(&body["as_of"]), "{body}");
+    let rank = |status: &Value| match status.as_str() {
+        Some("healthy") => 0,
+        Some("degraded") => 1,
+        Some("critical") => 2,
+        other => panic!("unknown verdict {other:?}: {body}"),
+    };
+    let blocks = body["subsystems"].as_array().expect("subsystems is a list");
+    assert_eq!(blocks.len(), STATUS_SUBSYSTEMS.len(), "{body}");
+    for (block, (name, metrics)) in blocks.iter().zip(STATUS_SUBSYSTEMS) {
+        let mut fields = vec!["drill_down", "name", "reason_codes", "status"];
+        fields.extend_from_slice(metrics);
+        has_exactly(block, &fields);
+        assert_eq!(block["name"], name, "{body}");
+        let healthy = rank(&block["status"]) == 0;
+        assert_eq!(block["drill_down"].is_null(), healthy, "{block}");
+        assert!(
+            block["reason_codes"]
+                .as_array()
+                .is_some_and(|codes| codes.iter().all(Value::is_string)),
+            "{block}"
+        );
+    }
+    let worst = blocks
+        .iter()
+        .map(|block| rank(&block["status"]))
+        .max()
+        .unwrap_or(0);
+    assert_eq!(rank(&body["status"]), worst, "{body}");
+    for shard in body["unavailable_shards"]
+        .as_array()
+        .expect("unavailable_shards is a list")
+    {
+        has_exactly(shard, &["reason", "shard_id"]);
+        assert!(shard["shard_id"].is_i64(), "{shard}");
+    }
+}
