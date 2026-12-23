@@ -475,3 +475,9 @@ calls. Tests: `fleet_gate_leaves_zero_uncounted_admissions`,
 `scheduled_start_blocked_by_gate_counts_admission_blocked` and
 `a_held_throttle_fire_counts_admission_blocked` in the SQLite `admission`
 suite.
+
+**SQLite warns when column encoding is on.** The SQLite backend stores the
+run columns as plaintext, because `encode_payload_columns` is not ported
+yet (#2945). `SqliteRuntime::set_payload_codecs` now logs one warning
+when the codecs turn column encoding on. Test:
+`column_encoding_warns_that_the_run_columns_stay_plain`.

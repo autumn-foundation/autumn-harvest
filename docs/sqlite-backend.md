@@ -2221,7 +2221,9 @@ Postgres `load_history` does. `ReplayInput::load_with_codecs` takes the
 codecs of the app.
 
 The run columns hold plain values, the context headers of a run included.
-`encode_payload_columns` is not ported yet. An erasure replaces an envelope
+`encode_payload_columns` is not ported yet. A runtime that gets codecs with
+column encoding on logs one warning at `set_payload_codecs`. The completion
+and outbox payloads still encode under it. An erasure replaces an envelope
 with the tombstone as a whole, so it needs no key. It clears the context
 headers of the run, as on Postgres. See [Gaps and follow-ups](#12-gaps-and-follow-ups).
 
