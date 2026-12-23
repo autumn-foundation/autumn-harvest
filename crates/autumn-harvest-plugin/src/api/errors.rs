@@ -33,6 +33,7 @@ pub fn map_error(error: HarvestError) -> AutumnError {
         HarvestError::NotFound(message)
         | HarvestError::UpdateHandlerNotFound(message)
         | HarvestError::QueryHandlerNotFound(message) => AutumnError::not_found_msg(message),
+        error @ HarvestError::ExecutionNotFound(_) => AutumnError::not_found_msg(error.to_string()),
         HarvestError::WorkflowNotRunning(exec_id) => {
             AutumnError::bad_request_msg(format!("workflow not running: {exec_id}"))
                 .with_status(axum::http::StatusCode::CONFLICT)

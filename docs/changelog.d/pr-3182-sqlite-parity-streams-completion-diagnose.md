@@ -600,3 +600,14 @@ regenerates the four pages with `plan-sqlite`. Each profile of the four
 files now names its page, `purge_expired_fires` and the three
 `schedule_handoff` profiles included. The census statements of these four
 files replace their old entries, so no removed query stays on a page.
+
+**A replay of a dead letter whose run is gone answers 404 on Postgres.**
+A dead letter has no foreign key to its run, but the task row has one.
+So a Postgres replay of such a row failed on the key, and the route
+answered `503` with the key text. SQLite answers `404`. Postgres now
+refuses before the enqueue with the new `HarvestError::ExecutionNotFound`,
+which the routes answer as `404`. The text names the run, as on SQLite. A
+bulk replay counts the row as a failure with the same text. Tests:
+`a_single_replay_of_a_dead_letter_whose_run_is_gone_is_404` and
+`a_bulk_replay_counts_a_dead_letter_whose_run_is_gone_as_a_failure`, on
+both backends.
