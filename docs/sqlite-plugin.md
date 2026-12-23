@@ -516,7 +516,9 @@ directory `app.harvest-slots`.
   no file and runs no task. It reads each file with a reader of its own,
   and it sends a start, a signal, a cancel, a terminate or an update to the
   driver process through the inbox. A write with no answer in ten seconds
-  answers `503` with `Retry-After`. A front needs a control database. See
+  answers `503` with `Retry-After`. A refusal keeps the status and the
+  JSON body that the driver process answers, schema violations and quota
+  fields included. A front needs a control database. See
   [Front processes](sqlite-backend.md#front-processes-issue-2948).
 
 ### Signal, cancel and await between slot files

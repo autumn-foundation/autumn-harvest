@@ -32,6 +32,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use autumn_harvest::info::SchemaViolation;
+use autumn_harvest::quota::QuotaResource;
 use autumn_harvest::{ExecutionId, WorkflowIdReusePolicy};
 use autumn_harvest_sqlite::{
     Admission, AdmittedUpdate, InboxOutcome, SqliteError, StartOptions, StartOutcome,
@@ -161,6 +163,7 @@ impl FrontOp {
             Self::Start { .. } => FrontAnswer::Refused(WireError::Status {
                 status: 503,
                 message: "the file of the start is missing".to_owned(),
+                refusal: None,
             }),
         }
     }
@@ -208,7 +211,8 @@ pub enum FrontAnswer {
 ///
 /// The variants that a route reads by kind keep their fields, so the front
 /// route answers their Postgres body. Every other refusal keeps the status
-/// and the text of its HTTP form.
+/// and the text of its HTTP form. A refusal with a body of its own also
+/// keeps its fields in `refusal`, so the front rebuilds the same error.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "error", rename_all = "snake_case")]
 pub enum WireError {
@@ -236,7 +240,227 @@ pub enum WireError {
     Status {
         status: u16,
         message: String,
+        /// The [`Refusal`] of a structured error, as JSON. An older build
+        /// skips the field and reads the status and the text. A kind that
+        /// this build does not know falls back to them too.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refusal: Option<Value>,
     },
+}
+
+/// A schema violation on the wire.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireViolation {
+    message: String,
+    field_path: Option<String>,
+}
+
+impl WireViolation {
+    fn all_of(violations: &[SchemaViolation]) -> Vec<Self> {
+        violations
+            .iter()
+            .map(|violation| Self {
+                message: violation.message.clone(),
+                field_path: violation.field_path.clone(),
+            })
+            .collect()
+    }
+
+    fn into_all(violations: Vec<Self>) -> Vec<SchemaViolation> {
+        violations
+            .into_iter()
+            .map(|violation| SchemaViolation {
+                message: violation.message,
+                field_path: violation.field_path,
+            })
+            .collect()
+    }
+}
+
+/// The fields of a refusal that a route renders with a body, a status or
+/// an audit summary of its own.
+///
+/// Each kind rebuilds the error of the driver, so the response helpers of
+/// the front render the body of the driver. An error with only a status
+/// and a text needs no kind here.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Refusal {
+    InvalidInput {
+        violations: Vec<WireViolation>,
+    },
+    InvalidSignal {
+        violations: Vec<WireViolation>,
+    },
+    UpdateInputInvalid {
+        execution_id: ExecutionId,
+        name: String,
+        violations: Vec<WireViolation>,
+    },
+    QuotaExceeded {
+        workflow_name: String,
+        key: String,
+        resource: QuotaResource,
+        limit: u64,
+        current: u64,
+    },
+    UpdateRejected {
+        execution_id: ExecutionId,
+        name: String,
+        reason: String,
+    },
+    UpdateHandlerNotFound {
+        execution_id: ExecutionId,
+        name: String,
+    },
+    UpdateTimedOut {
+        execution_id: ExecutionId,
+        name: String,
+    },
+    WorkflowPaused {
+        execution_id: ExecutionId,
+    },
+    DeferrableStart {
+        workflow: String,
+        feature: String,
+    },
+}
+
+/// The features that can defer a start. The error holds a static name.
+const DEFERRING_FEATURES: [&str; 3] = ["debounce", "throttle", "batch"];
+
+impl Refusal {
+    /// The fields of `error`, or `None` for an error with no body of its
+    /// own.
+    fn of(error: &HarvestSqliteError) -> Option<Self> {
+        let error = match error {
+            HarvestSqliteError::InvalidInput(violations) => {
+                return Some(Self::InvalidInput {
+                    violations: WireViolation::all_of(violations),
+                });
+            }
+            HarvestSqliteError::InvalidSignal(violations) => {
+                return Some(Self::InvalidSignal {
+                    violations: WireViolation::all_of(violations),
+                });
+            }
+            HarvestSqliteError::Sqlite(error) => error,
+            _ => return None,
+        };
+        Some(match error {
+            SqliteError::UpdateInputInvalid {
+                execution_id,
+                name,
+                violations,
+            } => Self::UpdateInputInvalid {
+                execution_id: *execution_id,
+                name: name.clone(),
+                violations: WireViolation::all_of(violations),
+            },
+            SqliteError::QuotaExceeded {
+                workflow_name,
+                key,
+                resource,
+                limit,
+                current,
+            } => Self::QuotaExceeded {
+                workflow_name: workflow_name.clone(),
+                key: key.clone(),
+                resource: *resource,
+                limit: *limit,
+                current: *current,
+            },
+            SqliteError::UpdateRejected {
+                execution_id,
+                name,
+                reason,
+            } => Self::UpdateRejected {
+                execution_id: *execution_id,
+                name: name.clone(),
+                reason: reason.clone(),
+            },
+            SqliteError::UpdateHandlerNotFound { execution_id, name } => {
+                Self::UpdateHandlerNotFound {
+                    execution_id: *execution_id,
+                    name: name.clone(),
+                }
+            }
+            SqliteError::UpdateTimedOut { execution_id, name } => Self::UpdateTimedOut {
+                execution_id: *execution_id,
+                name: name.clone(),
+            },
+            SqliteError::WorkflowPaused { execution_id } => Self::WorkflowPaused {
+                execution_id: *execution_id,
+            },
+            SqliteError::DeferrableStart { workflow, feature } => Self::DeferrableStart {
+                workflow: workflow.clone(),
+                feature: (*feature).to_owned(),
+            },
+            _ => return None,
+        })
+    }
+
+    /// The error that the fields rebuild, or `None` for a feature name
+    /// that this build does not know.
+    fn into_error(self) -> Option<HarvestSqliteError> {
+        let error = match self {
+            Self::InvalidInput { violations } => {
+                return Some(HarvestSqliteError::InvalidInput(WireViolation::into_all(
+                    violations,
+                )));
+            }
+            Self::InvalidSignal { violations } => {
+                return Some(HarvestSqliteError::InvalidSignal(WireViolation::into_all(
+                    violations,
+                )));
+            }
+            Self::UpdateInputInvalid {
+                execution_id,
+                name,
+                violations,
+            } => SqliteError::UpdateInputInvalid {
+                execution_id,
+                name,
+                violations: WireViolation::into_all(violations),
+            },
+            Self::QuotaExceeded {
+                workflow_name,
+                key,
+                resource,
+                limit,
+                current,
+            } => SqliteError::QuotaExceeded {
+                workflow_name,
+                key,
+                resource,
+                limit,
+                current,
+            },
+            Self::UpdateRejected {
+                execution_id,
+                name,
+                reason,
+            } => SqliteError::UpdateRejected {
+                execution_id,
+                name,
+                reason,
+            },
+            Self::UpdateHandlerNotFound { execution_id, name } => {
+                SqliteError::UpdateHandlerNotFound { execution_id, name }
+            }
+            Self::UpdateTimedOut { execution_id, name } => {
+                SqliteError::UpdateTimedOut { execution_id, name }
+            }
+            Self::WorkflowPaused { execution_id } => SqliteError::WorkflowPaused { execution_id },
+            Self::DeferrableStart { workflow, feature } => SqliteError::DeferrableStart {
+                workflow,
+                feature: DEFERRING_FEATURES
+                    .into_iter()
+                    .find(|known| *known == feature)?,
+            },
+        };
+        Some(HarvestSqliteError::Sqlite(error))
+    }
 }
 
 impl WireError {
@@ -269,8 +493,17 @@ impl WireError {
             HarvestSqliteError::DrivenElsewhere { key } => Self::DrivenElsewhere { key },
             other => {
                 let message = other.to_string();
+                let refusal = Refusal::of(&other).and_then(|refusal| {
+                    serde_json::to_value(refusal)
+                        .inspect_err(|error| tracing::warn!(%error, "a refusal has no JSON form"))
+                        .ok()
+                });
                 let status = super::api::map_error(other).status().as_u16();
-                Self::Status { status, message }
+                Self::Status {
+                    status,
+                    message,
+                    refusal,
+                }
             }
         }
     }
@@ -302,7 +535,14 @@ impl WireError {
                 HarvestSqliteError::Sqlite(SqliteError::AdmissionBlocked { gate_id, reason })
             }
             Self::DrivenElsewhere { key } => HarvestSqliteError::DrivenElsewhere { key },
-            Self::Status { status, message } => HarvestSqliteError::Remote { status, message },
+            Self::Status {
+                status,
+                message,
+                refusal,
+            } => refusal
+                .and_then(|refusal| serde_json::from_value::<Refusal>(refusal).ok())
+                .and_then(Refusal::into_error)
+                .unwrap_or(HarvestSqliteError::Remote { status, message }),
         }
     }
 }
@@ -616,9 +856,6 @@ fn stopped(ack: StopAck) -> FrontAnswer {
 
 #[cfg(test)]
 mod tests {
-    use autumn_harvest::info::SchemaViolation;
-    use autumn_harvest::quota::QuotaResource;
-
     use super::*;
 
     fn violations() -> Vec<SchemaViolation> {
@@ -713,6 +950,44 @@ mod tests {
         for (sent, read) in sent.iter().zip(&read) {
             assert_eq!(format!("{read:?}"), format!("{sent:?}"));
         }
+    }
+
+    /// The refusal of an older build: no `refusal` field.
+    #[derive(Debug, Deserialize)]
+    #[serde(tag = "error", rename_all = "snake_case")]
+    enum OlderWireError {
+        Status { status: u16, message: String },
+    }
+
+    #[test]
+    fn an_older_build_reads_a_structured_refusal_as_its_status_and_text() {
+        let error = HarvestSqliteError::InvalidSignal(violations());
+        let text = error.to_string();
+        let json = serde_json::to_value(WireError::of(error)).unwrap();
+        assert!(json["refusal"].is_object(), "{json}");
+        let OlderWireError::Status { status, message } = serde_json::from_value(json).unwrap();
+        assert_eq!((status, message), (400, text));
+    }
+
+    #[test]
+    fn an_unknown_refusal_kind_falls_back_to_the_status_and_text() {
+        let remote = |refusal: Value| {
+            let wire = WireError::Status {
+                status: 429,
+                message: "refused".to_owned(),
+                refusal: Some(refusal),
+            };
+            matches!(
+                wire.into_error(),
+                HarvestSqliteError::Remote { status: 429, ref message } if message == "refused"
+            )
+        };
+        assert!(remote(serde_json::json!({ "kind": "from_a_newer_build" })));
+        assert!(remote(serde_json::json!({
+            "kind": "deferrable_start",
+            "workflow": "held",
+            "feature": "from_a_newer_build",
+        })));
     }
 
     #[test]

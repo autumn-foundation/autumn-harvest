@@ -703,3 +703,16 @@ transaction keeps at most 256 runs again. Tests:
 **The SQLite list filter helpers keep their own doc comments.** The doc
 of `triage_terms` sat above `progress_term`, and `triage_terms` had none.
 Each function now has its own doc. No code changes.
+
+**A SQLite front write keeps the refusal body of the driver.** A front
+process, or a request for a file that a sibling drives, sends its write
+through the inbox. A refusal crossed as a status and a text only, so the
+front lost the `violations` of a signal schema, the flat quota body of a
+start and the `409` body of an update with no handler. The wire form now
+keeps the fields of each refusal that a route renders with a body of its
+own. The front rebuilds the same error, so it answers the body of the
+driver. An older build skips the new field and reads the status and the
+text. Tests: `a_front_refusal_answers_the_body_of_the_driver_process`,
+`each_structured_refusal_crosses_the_wire_with_its_fields` and
+`an_older_build_reads_a_structured_refusal_as_its_status_and_text`.
+Postgres serves each request in its own process, so it has no such path.
