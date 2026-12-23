@@ -251,7 +251,7 @@ pub fn throttle_bucket(
 pub const MAX_THROTTLE_OVERRIDE_TTL: std::time::Duration = std::time::Duration::from_hours(24);
 
 /// The pacing of an operator override of a start throttle.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ThrottleOverride {
     /// The refill rate in tokens per second. `None` keeps the declared rate.
     pub refill_per_sec: Option<f64>,

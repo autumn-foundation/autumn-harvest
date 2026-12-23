@@ -3885,9 +3885,9 @@ async fn a_front_retries_and_fails_a_task_as_the_driver_process() {
 
     let unknown = [runs[0][0].clone(), uuid::Uuid::new_v4().to_string()];
     for verb in ["retry-now", "fail-now"] {
-        let from_driver = call(&client, &route(&unknown, verb), &Value::Null).await;
+        let from_driver = call(&client, &route(&unknown, verb), &json!({})).await;
         assert_eq!(from_driver.0, 404, "{verb}: {from_driver:?}");
-        let from_front = front.call("POST", &route(&unknown, verb), &Value::Null);
+        let from_front = front.call("POST", &route(&unknown, verb), &json!({}));
         assert_eq!(steady(from_front, &[]), steady(from_driver, &[]), "{verb}");
     }
     for operation in [
@@ -4192,7 +4192,7 @@ async fn a_front_sets_and_releases_a_legal_hold_as_the_driver_process() {
     let client = boot(dir.path(), false);
     let mut front = Sibling::spawn(dir.path(), "front", &[]);
     let (_, runs) = two_parked(&client, "hold").await;
-    let volatile = ["held_at", "released_at", "hold_until", "created_at"];
+    let volatile = ["legal_hold_set_at", "hold_until", "created_at"];
     let reason = json!({ "reason": "litigation" });
     for (verb, body) in [
         ("legal-hold", &reason),

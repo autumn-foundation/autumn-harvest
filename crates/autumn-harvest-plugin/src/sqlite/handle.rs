@@ -960,14 +960,12 @@ impl HarvestSqlite {
         reason: Option<&str>,
         actor: &str,
     ) -> Result<PausedWorkflowExecution, HarvestSqliteError> {
-        let reason = reason.map(ToOwned::to_owned);
-        let actor = actor.to_owned();
-        Ok(self
-            .run(move |runtime| {
-                let exec = super::driver::live_attempt(runtime, exec)?;
-                runtime.pause_workflow(exec, reason.as_deref(), &actor)
-            })
-            .await??)
+        self.forward(super::forwarded::PauseWorkflow {
+            exec,
+            reason: reason.map(ToOwned::to_owned),
+            actor: actor.to_owned(),
+        })
+        .await
     }
 
     /// Resume a paused run, as `SqliteRuntime::resume_workflow` does.
@@ -984,13 +982,11 @@ impl HarvestSqlite {
         exec: ExecutionId,
         actor: &str,
     ) -> Result<ResumedWorkflowExecution, HarvestSqliteError> {
-        let actor = actor.to_owned();
-        Ok(self
-            .run(move |runtime| {
-                let exec = super::driver::live_attempt(runtime, exec)?;
-                runtime.resume_workflow(exec, &actor)
-            })
-            .await??)
+        self.forward(super::forwarded::ResumeWorkflow {
+            exec,
+            actor: actor.to_owned(),
+        })
+        .await
     }
 
     /// Hold the tasks of the activity type `activity_name`, as
@@ -1006,14 +1002,12 @@ impl HarvestSqlite {
         reason: &str,
         paused_by: &str,
     ) -> Result<ActivityPauseOutcome, HarvestSqliteError> {
-        let (name, reason, paused_by) = (
-            activity_name.to_owned(),
-            reason.to_owned(),
-            paused_by.to_owned(),
-        );
-        Ok(self
-            .run(move |runtime| runtime.pause_activity(&name, &reason, &paused_by))
-            .await??)
+        self.forward(super::forwarded::PauseActivity {
+            activity: activity_name.to_owned(),
+            reason: reason.to_owned(),
+            paused_by: paused_by.to_owned(),
+        })
+        .await
     }
 
     /// Release the hold on the activity type `activity_name`, as
@@ -1026,10 +1020,10 @@ impl HarvestSqlite {
         &self,
         activity_name: &str,
     ) -> Result<ActivityResumeOutcome, HarvestSqliteError> {
-        let name = activity_name.to_owned();
-        Ok(self
-            .run(move |runtime| runtime.resume_activity(&name))
-            .await??)
+        self.forward(super::forwarded::ResumeActivity {
+            activity: activity_name.to_owned(),
+        })
+        .await
     }
 
     /// Hold the activity tasks of the queue `queue_name`, as
@@ -1045,10 +1039,12 @@ impl HarvestSqlite {
         reason: &str,
         actor: &str,
     ) -> Result<PauseOutcome, HarvestSqliteError> {
-        let (name, reason, actor) = (queue_name.to_owned(), reason.to_owned(), actor.to_owned());
-        Ok(self
-            .run(move |runtime| runtime.pause_queue(&name, &reason, &actor))
-            .await??)
+        self.forward(super::forwarded::PauseQueue {
+            queue: queue_name.to_owned(),
+            reason: reason.to_owned(),
+            actor: actor.to_owned(),
+        })
+        .await
     }
 
     /// Release the hold on the queue `queue_name`, as
@@ -1062,10 +1058,11 @@ impl HarvestSqlite {
         queue_name: &str,
         actor: &str,
     ) -> Result<ResumeOutcome, HarvestSqliteError> {
-        let (name, actor) = (queue_name.to_owned(), actor.to_owned());
-        Ok(self
-            .run(move |runtime| runtime.resume_queue(&name, &actor))
-            .await??)
+        self.forward(super::forwarded::ResumeQueue {
+            queue: queue_name.to_owned(),
+            actor: actor.to_owned(),
+        })
+        .await
     }
 
     /// Set the weight of `fairness_key` in `queue_name`, as
@@ -1082,14 +1079,13 @@ impl HarvestSqlite {
         weight: f64,
         actor: &str,
     ) -> Result<FairnessWeight, HarvestSqliteError> {
-        let (queue, key, actor) = (
-            queue_name.to_owned(),
-            fairness_key.to_owned(),
-            actor.to_owned(),
-        );
-        Ok(self
-            .run(move |runtime| runtime.set_fairness_weight(&queue, &key, weight, &actor))
-            .await??)
+        self.forward(super::forwarded::SetFairnessWeight {
+            queue: queue_name.to_owned(),
+            key: fairness_key.to_owned(),
+            weight,
+            actor: actor.to_owned(),
+        })
+        .await
     }
 
     /// Remove the weight override of `fairness_key` in `queue_name`, as
@@ -1104,10 +1100,11 @@ impl HarvestSqlite {
         queue_name: &str,
         fairness_key: &str,
     ) -> Result<bool, HarvestSqliteError> {
-        let (queue, key) = (queue_name.to_owned(), fairness_key.to_owned());
-        Ok(self
-            .run(move |runtime| runtime.clear_fairness_weight(&queue, &key))
-            .await??)
+        self.forward(super::forwarded::ClearFairnessWeight {
+            queue: queue_name.to_owned(),
+            key: fairness_key.to_owned(),
+        })
+        .await
     }
 
     /// Each weight override of `queue_name`, by key. The reader serves it,

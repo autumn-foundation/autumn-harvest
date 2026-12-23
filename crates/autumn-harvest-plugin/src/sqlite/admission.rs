@@ -46,6 +46,7 @@ use serde_json::{Value, json};
 
 use super::HarvestSqlite;
 use super::api::{ApiState, map_error};
+use super::forwarded::{ClearThrottleOverride, SetThrottleOverride};
 use super::ops::{Audit, audit};
 use crate::api::{HarvestApiState, PacingOverrideResponse};
 
@@ -459,12 +460,13 @@ async fn set_override_inner(
         return Err(AutumnError::bad_request_msg(reason));
     }
     let policy = static_throttle(&handle, workflow_name)?;
-    let name = workflow_name.to_string();
     let bucket = handle
-        .run(move |runtime| runtime.set_throttle_override(&name, pacing))
+        .forward(SetThrottleOverride {
+            workflow_name: workflow_name.to_owned(),
+            pacing,
+        })
         .await
-        .map_err(map_error)?
-        .map_err(|error| map_error(error.into()))?;
+        .map_err(map_error)?;
     Ok(override_body(workflow_name, &policy, Some(bucket)))
 }
 
@@ -499,12 +501,12 @@ async fn clear_override_inner(
 ) -> Result<PacingOverrideResponse, AutumnError> {
     let handle = state.handle()?;
     let policy = static_throttle(&handle, workflow_name)?;
-    let name = workflow_name.to_string();
     let bucket = handle
-        .run(move |runtime| runtime.clear_throttle_override(&name))
+        .forward(ClearThrottleOverride {
+            workflow_name: workflow_name.to_owned(),
+        })
         .await
-        .map_err(map_error)?
-        .map_err(|error| map_error(error.into()))?;
+        .map_err(map_error)?;
     Ok(override_body(workflow_name, &policy, bucket))
 }
 

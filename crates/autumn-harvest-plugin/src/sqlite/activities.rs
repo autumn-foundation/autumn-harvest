@@ -24,8 +24,6 @@
 // axum path parameter, not a format argument.
 #![allow(clippy::literal_string_with_formatting_args)]
 
-use std::time::Duration;
-
 use autumn_harvest::ExecutionId;
 use autumn_harvest::audit::{
     OP_ACTIVITY_FAIL_NOW, OP_ACTIVITY_RETRY_NOW, OP_EXTERNAL_ACTIVITY_COMPLETE,
@@ -33,9 +31,8 @@ use autumn_harvest::audit::{
 };
 use autumn_harvest::external_task::{ExternalHandoffFilters, ExternalHandoffRow};
 use autumn_harvest::failure::ERROR_TYPE_OPERATOR_FORCE_FAILED;
-use autumn_harvest::types::ExternalActivityToken;
 use autumn_harvest_sqlite::{
-    ExternalHandoff, ExternalHandoffFilter, ExternalTaskState, SqliteError, SqliteRuntime,
+    ExternalHandoff, ExternalHandoffFilter, ExternalTaskState, SqliteError,
 };
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
@@ -48,9 +45,10 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::HarvestSqliteError;
 use super::api::{ApiState, map_error, parse_exec};
+use super::forwarded::{BeatExternal, FailActivityNow, RetryActivityNow, Settle, SettleExternal};
 use super::ops::{Audit, audit};
-use super::{HarvestSqlite, HarvestSqliteError};
 use crate::api::HarvestApiState;
 
 const RETRY_NOW_ROUTE: &str = "POST /workflows/{id}/activities/{activity_exec_id}/retry-now";
@@ -247,14 +245,6 @@ async fn activity_target(
     Ok((exec, task_id))
 }
 
-/// Run `job` on the driver, and fold a driver error into the backend error.
-async fn on_driver<T: Send + 'static>(
-    handle: &HarvestSqlite,
-    job: impl FnOnce(&mut SqliteRuntime) -> Result<T, SqliteError> + Send + 'static,
-) -> Result<T, HarvestSqliteError> {
-    handle.run(job).await?.map_err(HarvestSqliteError::from)
-}
-
 /// `POST /workflows/{id}/activities/{activity_exec_id}/retry-now`.
 ///
 /// A backing-off task becomes claimable now, with its attempt kept. A task
@@ -272,11 +262,13 @@ async fn retry_now(
         &params,
     )
     .await?;
-    let handle = state.handle()?;
-    let result = on_driver(&handle, move |runtime| {
-        runtime.retry_activity_now(exec, task_id)
-    })
-    .await;
+    let result = state
+        .handle()?
+        .forward(RetryActivityNow {
+            exec,
+            task: task_id,
+        })
+        .await;
     let row = Audit {
         operation: OP_ACTIVITY_RETRY_NOW,
         target_type: TARGET_ACTIVITY,
@@ -333,11 +325,14 @@ async fn fail_now(
         &params,
     )
     .await?;
-    let handle = state.handle()?;
-    let result = on_driver(&handle, move |runtime| {
-        runtime.fail_activity_now(exec, task_id, reason.as_deref())
-    })
-    .await;
+    let result = state
+        .handle()?
+        .forward(FailActivityNow {
+            exec,
+            task: task_id,
+            reason,
+        })
+        .await;
     let row = Audit {
         operation: OP_ACTIVITY_FAIL_NOW,
         target_type: TARGET_ACTIVITY,
@@ -402,9 +397,7 @@ async fn settle_token(
     (operation, route): (&'static str, &'static str),
     raw: &str,
     done: &'static str,
-    settle: impl FnOnce(&mut SqliteRuntime, ExternalActivityToken) -> Result<bool, SqliteError>
-    + Send
-    + 'static,
+    settle: Settle,
 ) -> Result<Json<Value>, AutumnError> {
     let row = Audit {
         operation,
@@ -425,12 +418,10 @@ async fn settle_token(
             return Err(error);
         }
     };
-    let handle = state.handle()?;
-    let result = on_driver(&handle, move |runtime| {
-        let settled = settle(runtime, token)?;
-        Ok((settled, runtime.external_task_state(token)?))
-    })
-    .await;
+    let result = state
+        .handle()?
+        .forward(SettleExternal { token, settle })
+        .await;
     audit(
         state,
         headers,
@@ -438,9 +429,13 @@ async fn settle_token(
         result.as_ref().err().map(ToString::to_string),
     )
     .await;
-    let (settled, current) = result.map_err(token_error)?;
-    let status = if settled { done } else { "already_terminal" };
-    Ok(ack(settled, status, current))
+    let settled = result.map_err(token_error)?;
+    let status = if settled.done {
+        done
+    } else {
+        "already_terminal"
+    };
+    Ok(ack(settled.done, status, settled.state()))
 }
 
 /// `POST /activities/external/{token}/complete`.
@@ -460,7 +455,7 @@ async fn complete(
         (OP_EXTERNAL_ACTIVITY_COMPLETE, COMPLETE_ROUTE),
         &token,
         "completed",
-        move |runtime, token| runtime.complete_external(token, output),
+        Settle::Complete { output },
     )
     .await
 }
@@ -479,47 +474,12 @@ async fn fail(
         (OP_EXTERNAL_ACTIVITY_FAIL, FAIL_ROUTE),
         &token,
         "failed",
-        move |runtime, token| runtime.fail_external(token, request.error, request.retryable),
+        Settle::Fail {
+            error: request.error,
+            retryable: request.retryable,
+        },
     )
     .await
-}
-
-/// The outcome of a heartbeat.
-enum Beat {
-    /// The deadline moved.
-    Extended,
-    /// The token left `PENDING` first.
-    Terminal(ExternalTaskState),
-}
-
-/// Extend the deadline of a `PENDING` token by `extend_by`, or by the window
-/// that its handoff recorded.
-fn beat(
-    runtime: &mut SqliteRuntime,
-    token: ExternalActivityToken,
-    extend_by: Option<u64>,
-) -> Result<Beat, SqliteError> {
-    match runtime.external_task_state(token)? {
-        None => return Err(SqliteError::ExternalTaskNotFound(token)),
-        Some(ExternalTaskState::Pending) => {}
-        Some(state) => return Ok(Beat::Terminal(state)),
-    }
-    let window = match extend_by {
-        Some(secs) => Duration::from_secs(secs),
-        None => runtime.external_schedule_to_close(token)?,
-    };
-    match runtime.extend_external_deadline(token, window) {
-        Ok(()) => Ok(Beat::Extended),
-        Err(SqliteError::ExternalTaskNotPending { state, .. }) => Ok(Beat::Terminal(state)),
-        // An ended run cancels its token. The stored state then answers.
-        Err(error @ SqliteError::WorkflowNotRunning { .. }) => {
-            match runtime.external_task_state(token)? {
-                Some(state) if state != ExternalTaskState::Pending => Ok(Beat::Terminal(state)),
-                _ => Err(error),
-            }
-        }
-        Err(error) => Err(error),
-    }
 }
 
 /// `POST /activities/external/{token}/heartbeat`.
@@ -533,16 +493,18 @@ async fn heartbeat(
     Json(request): Json<SqliteHeartbeatExternalRequest>,
 ) -> Result<Json<Value>, AutumnError> {
     let token = crate::api::parse_external_token(&raw)?;
-    let extend_by = request.extend_by_secs;
-    let outcome = on_driver(&state.handle()?, move |runtime| {
-        beat(runtime, token, extend_by)
-    })
-    .await
-    .map_err(token_error)?;
-    Ok(match outcome {
-        Beat::Extended => ack(false, "extended", Some(ExternalTaskState::Pending)),
-        Beat::Terminal(current) => ack(false, "already_terminal", Some(current)),
-    })
+    let beat = state
+        .handle()?
+        .forward(BeatExternal {
+            token,
+            extend_by: request.extend_by_secs,
+        })
+        .await
+        .map_err(token_error)?;
+    Ok(beat.terminal().map_or_else(
+        || ack(false, "extended", Some(ExternalTaskState::Pending)),
+        |current| ack(false, "already_terminal", Some(current)),
+    ))
 }
 
 // ── Handoff reads ────────────────────────────────────────────────────────────
