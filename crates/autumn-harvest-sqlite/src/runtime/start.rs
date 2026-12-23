@@ -1,6 +1,7 @@
 //! Workflow start ingress.
 
 use autumn_harvest::builder::DEFAULT_MAX_WORKFLOW_INPUT_BYTES;
+use autumn_harvest::types::StartSource;
 use autumn_harvest::{ExecutionId, WorkflowIdReusePolicy};
 use serde_json::Value;
 
@@ -159,6 +160,7 @@ impl SqliteRuntime {
             completion_callbacks,
             context_headers,
             queue,
+            start_source,
         } = options;
         let fields = RunFields {
             memo: memo.as_ref(),
@@ -167,6 +169,8 @@ impl SqliteRuntime {
             completion_callbacks: completion_callbacks.as_ref(),
             context_headers: context_headers.as_ref(),
             queue: queue.as_deref(),
+            start_source: start_source.as_ref().map(StartSource::as_str),
+            start_source_ref: None,
         };
         self.start_workflow_with_policy_inner(
             workflow_name,

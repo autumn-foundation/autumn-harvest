@@ -655,6 +655,30 @@ async fn each_list_row_carries_the_start_source() {
     }
 }
 
+/// Twin of `api_start_records_api_source`. A run of the start route reads
+/// `api` on each list and on the run describe. The `start_source` filter
+/// finds it, as it finds a Postgres run of that route.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_route_start_reads_the_api_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = bloat_app(dir.path());
+    let exec = parked_with(&client, "src-api", json!({})).await;
+    age(dir.path(), &exec, 1);
+
+    for path in ["", "no_progress_minutes=5", "history_bloat_min_events=1"] {
+        let (status, body) = get(&client, &format!("/workflows?{path}")).await;
+        assert_eq!(status, 200, "{path}: {body}");
+        let row = row_of(&body, "src-api");
+        assert_eq!(row["start_source"], "api", "{path}: {row}");
+        assert!(row.get("start_source_ref").is_none(), "{path}: {row}");
+    }
+    let (status, body) = get(&client, &format!("/workflows/{exec}")).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["execution"]["start_source"], "api", "{body}");
+    let (_, body) = get(&client, "/workflows?start_source=api").await;
+    assert_eq!(workflow_ids(&body), ["src-api"]);
+}
+
 /// Percent-encode `raw` for a query value.
 fn enc(raw: &str) -> String {
     raw.bytes()

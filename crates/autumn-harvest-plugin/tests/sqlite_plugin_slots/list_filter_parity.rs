@@ -167,6 +167,47 @@ async fn the_stalled_list_reads_each_slot_file() {
     host.close_all().await;
 }
 
+/// A start through the route records the `api` source on each slot file,
+/// so each merged row reads `api`, as each Postgres shard row does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_route_start_on_each_slot_file_reads_the_api_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 2, None);
+    let mut ids = Vec::new();
+    for (n, raw_slot) in [0, 8192].into_iter().enumerate() {
+        let id = id_on(2, "slot_flow", slot(raw_slot), &format!("api{n}"));
+        let response = host
+            .client
+            .post("/harvest/workflows/slot_flow/start")
+            .json(&json!({ "workflow_id": id, "input": false }))
+            .send()
+            .await;
+        response.assert_status(201);
+        let body: Value = response.json();
+        let exec = body["execution_id"].as_str().unwrap().to_owned();
+        wait_for(
+            &host.client,
+            &format!("/harvest/workflows/{exec}"),
+            |body| body["execution"]["state"] == "COMPLETED",
+        )
+        .await;
+        ids.push(id);
+    }
+    let (status, body) = get(&host, "/workflows").await;
+    assert_eq!(status, 200, "{body}");
+    let rows = body.as_array().expect("a bare array");
+    assert_eq!(rows.len(), 2, "{body}");
+    for row in rows {
+        assert_eq!(row["start_source"], "api", "{row}");
+    }
+    let (_, body) = get(&host, "/workflows?start_source=api").await;
+    let mut listed = workflow_ids(&body);
+    listed.sort();
+    ids.sort();
+    assert_eq!(listed, ids);
+    host.close_all().await;
+}
+
 /// `failure_cause` and `start_source` filter each slot file, and the merge
 /// keeps the newest run first. Each merged row carries its `start_source`.
 /// Twin of the Postgres fan-out filter test

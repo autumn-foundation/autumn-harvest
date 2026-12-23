@@ -14,7 +14,7 @@ use super::admission::{self, SlotGate};
 use super::checks::{check_depth, check_input_cap};
 use super::run_rows::RunFields;
 use super::spec::stored_retry_json;
-use super::start_tx::{FreshRun, StartMatrix, start_in_tx};
+use super::start_tx::{FreshRun, StartMatrix, stamp_schedule_source, start_in_tx};
 
 impl SqliteRuntime {
     /// Insert or update the schedule of `schedule.workflow_name` (issue
@@ -445,6 +445,13 @@ impl SqliteRuntime {
             workflow_name,
             schedule::ORIGIN_MANUAL_TRIGGER,
             None,
+        )?;
+        stamp_schedule_source(
+            &tx,
+            outcome.exec_id,
+            workflow_name,
+            schedule::ORIGIN_MANUAL_TRIGGER,
+            effects.mint,
         )?;
         tx.commit()?;
         Ok(ScheduleTrigger::Fired {

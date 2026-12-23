@@ -1076,7 +1076,7 @@ on. A shard with an active schedule and no such row reports
 `scheduler_not_running`, as Postgres does. The first open adds the column
 to an older table, and a process that loses the add race still starts.
 Tests: `a_worker_with_the_scheduler_off_is_no_scheduler_in_shard_health`
-and `a_column_add_after_a_stale_check_still_opens_the_registry`.
+and `the_scheduler_column_add_tolerates_a_racing_open`.
 
 **Each SQLite list row carries `start_source`.** A Postgres row of
 `GET /workflows` flattens the run, so it carries `start_source`, with
@@ -1088,6 +1088,22 @@ no source reads `unknown` there and not `null`. Tests:
 `each_list_row_carries_the_start_source`,
 `the_cause_and_source_keys_filter_each_slot_file` and the Postgres
 `history_bloat_min_events_returns_live_executions_sorted_by_size_descending`.
+
+**Each SQLite start path records its start source.** The SQLite store set
+`start_source` only for a batch, a fork, a reset, a rerun and a completion
+trigger. So a run of the start route, a schedule fire, a child, a
+continue-as-new successor and a with-start call read `unknown`, where
+Postgres reads `api`, `schedule`, `child`, `continue_as_new`,
+`signal_with_start` and `update_with_start`. Each of these paths now
+records the Postgres source and reference. A backfill records `backfill`,
+a retry keeps the source of the run that it retries, and a held start
+keeps the source of its admission. `StartOptions::start_source` names the
+source of a caller start, and a front start carries it to the owner of
+the file. A webhook, a connector, an outbox relay and a DAG start still
+record no source, and the backend docs state that gap. Tests: the twins in
+`start_provenance.rs`, `a_route_start_reads_the_api_source`,
+`a_route_start_on_each_slot_file_reads_the_api_source` and
+`a_front_start_keeps_each_start_option`.
 
 **The stalled list reads `failure_cause` on both backends.** The list
 accepts the key, and the plain list and the history size list filter by

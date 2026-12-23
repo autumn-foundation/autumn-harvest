@@ -91,6 +91,10 @@ pub struct WireStartOptions {
     /// the queue that the older build started.
     #[serde(default)]
     queue: Option<String>,
+    /// A row of an older build has no source. It reads as `None`, which
+    /// stores no source, as the older build did.
+    #[serde(default)]
+    start_source: Option<autumn_harvest::StartSource>,
 }
 
 impl From<StartOptions> for WireStartOptions {
@@ -104,6 +108,7 @@ impl From<StartOptions> for WireStartOptions {
             completion_callbacks,
             context_headers,
             queue,
+            start_source,
         } = options;
         Self {
             workflow_id,
@@ -114,6 +119,7 @@ impl From<StartOptions> for WireStartOptions {
             completion_callbacks,
             context_headers,
             queue,
+            start_source,
         }
     }
 }
@@ -129,6 +135,7 @@ impl From<WireStartOptions> for StartOptions {
             completion_callbacks,
             context_headers,
             queue,
+            start_source,
         } = wire;
         Self {
             workflow_id,
@@ -139,6 +146,7 @@ impl From<WireStartOptions> for StartOptions {
             completion_callbacks,
             context_headers,
             queue,
+            start_source,
         }
     }
 }
@@ -1679,7 +1687,8 @@ mod tests {
             .tenant("acme")
             .completion_callbacks(json!([{ "url": "https://example.test/done" }]))
             .context_headers([("trace".to_owned(), "t-1".to_owned())].into())
-            .queue("bulk");
+            .queue("bulk")
+            .start_source(autumn_harvest::StartSource::Api);
         let op = FrontOp::Start {
             workflow_name: "flow".to_owned(),
             input: Value::Null,
@@ -1699,6 +1708,7 @@ mod tests {
             completion_callbacks,
             context_headers,
             queue,
+            start_source,
         } = options.into();
         assert_eq!(workflow_id, sent.workflow_id);
         assert_eq!(reuse_policy, sent.reuse_policy);
@@ -1708,5 +1718,6 @@ mod tests {
         assert_eq!(completion_callbacks, sent.completion_callbacks);
         assert_eq!(context_headers, sent.context_headers);
         assert_eq!(queue, sent.queue);
+        assert_eq!(start_source, sent.start_source);
     }
 }

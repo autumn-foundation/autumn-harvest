@@ -8,6 +8,7 @@ use autumn_harvest::debounce::{DEBOUNCE_KEY_MAX_BYTES, DebouncePolicy};
 use autumn_harvest::event_batch::BatchPolicy;
 use autumn_harvest::policy::RetryPolicy;
 use autumn_harvest::throttle::{THROTTLE_KEY_MAX_BYTES, ThrottlePolicy};
+use autumn_harvest::types::StartSource;
 use autumn_harvest::workflow_retry::RetryPolicySource;
 use rusqlite::Connection;
 use serde_json::Value;
@@ -24,7 +25,7 @@ use super::super::outcome::{StartOptions, StartOutcome};
 use super::super::run_rows::RunFields;
 use super::super::spec::{fresh_run_config, stored_retry_json};
 use super::super::start::check_options;
-use super::super::start_tx::{FreshRun, StartMatrix, start_in_tx};
+use super::super::start_tx::{FreshRun, StartMatrix, stamp_schedule_source, start_in_tx};
 use super::super::support::duration_to_millis_ceil;
 use super::deferred::{self, HeldKind, OpenBatch, StoredOptions, millis};
 use super::throttle::{self, HeldStart};
@@ -61,6 +62,7 @@ impl From<StartOptions> for StoredOptions {
             completion_callbacks: options.completion_callbacks,
             context_headers: options.context_headers,
             queue: options.queue,
+            start_source: options.start_source,
         }
     }
 }
@@ -111,6 +113,8 @@ fn start_held(
         completion_callbacks: options.completion_callbacks.as_ref(),
         context_headers: options.context_headers.as_ref(),
         queue: options.queue.as_deref(),
+        start_source: options.start_source.as_ref().map(StartSource::as_str),
+        start_source_ref: None,
     };
     let outcome = start_in_tx(
         tx,
@@ -137,13 +141,16 @@ fn start_held(
         && let Some(schedule) = &options.schedule
     {
         match &options.schedule_origin {
-            Some(origin) => store::set_schedule_run(
-                tx,
-                outcome.exec_id,
-                schedule,
-                origin,
-                options.scheduled_for,
-            )?,
+            Some(origin) => {
+                store::set_schedule_run(
+                    tx,
+                    outcome.exec_id,
+                    schedule,
+                    origin,
+                    options.scheduled_for,
+                )?;
+                stamp_schedule_source(tx, outcome.exec_id, schedule, origin, effects.mint)?;
+            }
             None => store::set_schedule_name(tx, outcome.exec_id, schedule)?,
         }
     }
@@ -347,6 +354,7 @@ impl SqliteRuntime {
             completion_callbacks,
             context_headers,
             queue,
+            start_source,
         } = options;
         let fields = RunFields {
             memo: memo.as_ref(),
@@ -355,6 +363,8 @@ impl SqliteRuntime {
             completion_callbacks: completion_callbacks.as_ref(),
             context_headers: context_headers.as_ref(),
             queue: queue.as_deref(),
+            start_source: start_source.as_ref().map(StartSource::as_str),
+            start_source_ref: None,
         };
         self.start_checked(
             workflow_name,

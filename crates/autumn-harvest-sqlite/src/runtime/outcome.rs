@@ -150,6 +150,10 @@ pub struct StartOptions {
     /// Postgres start does with no worker queue. A successor, a retry and a
     /// child keep it.
     pub queue: Option<String>,
+    /// How the new run started. The run stores it in `start_source`, as
+    /// the Postgres start does. `None` stores no source, which a read shows
+    /// as `unknown`. A held start keeps it until its fire.
+    pub start_source: Option<autumn_harvest::types::StartSource>,
 }
 
 impl StartOptions {
@@ -216,6 +220,14 @@ impl StartOptions {
     #[must_use]
     pub fn queue(mut self, queue: impl Into<String>) -> Self {
         self.queue = Some(queue.into());
+        self
+    }
+
+    /// Set the start source of the new run, as the `start_source` field
+    /// documents it.
+    #[must_use]
+    pub const fn start_source(mut self, source: autumn_harvest::types::StartSource) -> Self {
+        self.start_source = Some(source);
         self
     }
 }

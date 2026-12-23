@@ -279,6 +279,14 @@ pub fn start_child(
         (parent, policy.map(ParentClosePolicy::as_str)),
         &config,
     )?;
+    // The child names its parent as the run that it started from, as the
+    // Postgres child start does.
+    store::stamp_start_source(
+        conn,
+        child_id,
+        autumn_harvest::types::StartSource::Child.as_str(),
+        Some(&parent.to_string()),
+    )?;
     // List and describe read the start time from the row (issue #2027). The
     // deadline counts from it.
     let started_at = autumn_harvest::time::from_millisecond_clamped(now);

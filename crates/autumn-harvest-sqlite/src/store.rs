@@ -917,6 +917,26 @@ pub fn stamp_start_source(
     Ok(())
 }
 
+/// Copy the start source and its reference of `from` to `to`. A retry
+/// keeps both, as the Postgres retry does.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub fn copy_start_source(
+    conn: &Connection,
+    from: ExecutionId,
+    to: ExecutionId,
+) -> SqliteResult<()> {
+    conn.prepare_cached(
+        "UPDATE harvest_executions SET (start_source, start_source_ref) = \
+           (SELECT start_source, start_source_ref FROM harvest_executions WHERE exec_id = ?1) \
+         WHERE exec_id = ?2",
+    )?
+    .execute(params![from.to_string(), to.to_string()])?;
+    Ok(())
+}
+
 /// Store a cooperative cancel request on a `RUNNING` row (issue #2021).
 ///
 /// The first request wins. A repeat call changes nothing. The row also keeps

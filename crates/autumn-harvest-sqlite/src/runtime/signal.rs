@@ -1,6 +1,7 @@
 //! Signal ingress.
 
 use autumn_harvest::ExecutionId;
+use autumn_harvest::types::StartSource;
 use jiff::Timestamp;
 use serde_json::Value;
 
@@ -293,7 +294,13 @@ impl SqliteRuntime {
             FreshRun {
                 config: &config,
                 started_at: now,
-                fields: RunFields::default(),
+                // The reference is the idempotency key, or else the workflow
+                // id, as on Postgres.
+                fields: RunFields {
+                    start_source: Some(StartSource::SignalWithStart.as_str()),
+                    start_source_ref: Some(idempotency_key.unwrap_or(workflow_id)),
+                    ..RunFields::default()
+                },
                 input_check: input_check.as_ref(),
                 admission: self
                     .workflow_policies
