@@ -12,6 +12,7 @@ use rusqlite::{Connection, OpenFlags, Row, ToSql};
 use serde_json::{Map, Value};
 
 use crate::error::{SqliteError, SqliteResult};
+use crate::filter_expr::FilterExpr;
 use crate::llm_ledger::LlmLedgerRow;
 
 /// The page size when [`ExecutionFilter::limit`] is `None`.
@@ -185,6 +186,9 @@ pub struct ExecutionFilter {
     /// Only runs with this start source. `unknown` also matches a run
     /// with no source, as the Postgres list does.
     pub start_source: Option<String>,
+    /// Only runs that pass each expression. The tests are those of the
+    /// Postgres `search_attr_filter` and `filter` keys.
+    pub expressions: Vec<FilterExpr>,
     /// Only runs with exactly this triage owner.
     pub owner: Option<String>,
     /// Only runs with exactly this triage severity.
@@ -208,6 +212,10 @@ pub struct ExecutionFilter {
     /// Leave out the runs of the synthetic liveness canary, as the Postgres
     /// run list does. `false` keeps them.
     pub exclude_canaries: bool,
+    /// With `exclude_canaries`, still keep the canary runs of these
+    /// workflow names. The Postgres list keeps the canary names that a
+    /// filter names with `=` or `IN`.
+    pub canary_names: Vec<String>,
     /// Only rows past this cursor, in the order of the listing. `None`
     /// reads from the first row of that order.
     pub before: Option<ListCursor>,
@@ -257,6 +265,13 @@ impl ExecutionFilter {
     #[must_use]
     pub fn exec_id_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.exec_id_prefix = Some(prefix.into());
+        self
+    }
+
+    /// Only runs that pass `expr`. Several expressions combine with AND.
+    #[must_use]
+    pub fn expression(mut self, expr: FilterExpr) -> Self {
+        self.expressions.push(expr);
         self
     }
 
@@ -1458,10 +1473,15 @@ fn build_query(
     filter: &ExecutionFilter,
     payloads: bool,
 ) -> SqliteResult<(String, Vec<Param>)> {
-    if filter.states.len() > MAX_FILTER_TERMS || filter.search_attributes.len() > MAX_FILTER_TERMS {
+    let tests: usize = filter.expressions.iter().map(FilterExpr::leaves).sum();
+    if filter.states.len() > MAX_FILTER_TERMS
+        || filter.search_attributes.len() > MAX_FILTER_TERMS
+        || tests > MAX_FILTER_TERMS
+        || filter.canary_names.len() > MAX_FILTER_TERMS
+    {
         return Err(SqliteError::InvalidFilter(format!(
-            "a filter holds at most {MAX_FILTER_TERMS} states and \
-             {MAX_FILTER_TERMS} search attributes"
+            "a filter holds at most {MAX_FILTER_TERMS} states, \
+             {MAX_FILTER_TERMS} search attributes and {MAX_FILTER_TERMS} expression tests"
         )));
     }
     let column = |name: &str| {
@@ -1528,8 +1548,21 @@ fn identity_terms(
         let p = bind(params, Param::Text(name.clone()));
         terms.push(format!("cast(workflow_name as blob) = cast({p} as blob)"));
     }
-    if filter.exclude_canaries {
+    if filter.exclude_canaries && filter.canary_names.is_empty() {
         terms.push(NOT_A_CANARY.to_string());
+    } else if filter.exclude_canaries {
+        let named: Vec<String> = filter
+            .canary_names
+            .iter()
+            .map(|name| {
+                let p = bind(params, Param::Text(name.clone()));
+                format!("cast({p} as blob)")
+            })
+            .collect();
+        terms.push(format!(
+            "({NOT_A_CANARY} OR cast(+workflow_name as blob) IN ({}))",
+            named.join(", ")
+        ));
     }
     if let Some(exec_id) = &filter.exec_id {
         // A plain compare, so the primary key answers it.
@@ -1589,8 +1622,8 @@ fn identity_terms(
     }
 }
 
-/// Add the terms of the start time, the search attributes and the start
-/// source of `filter`.
+/// Add the terms of the start time, the search attributes, the expressions
+/// and the start source of `filter`.
 ///
 /// `column` gives the name of a column, or `NULL` when the file lacks it.
 fn content_terms(
@@ -1613,6 +1646,9 @@ fn content_terms(
     let attrs = column("search_attrs");
     for (key, value) in &filter.search_attributes {
         terms.push(search_attr_term(params, &attrs, key, value)?);
+    }
+    for expr in &filter.expressions {
+        terms.push(crate::filter_expr::expr_term(column, params, expr)?);
     }
     if let Some(source) = &filter.start_source {
         let col = column("start_source");
@@ -1701,8 +1737,23 @@ pub fn search_attr_term(
     key: &str,
     value: &Value,
 ) -> SqliteResult<String> {
-    let k = bind(params, Param::Text(key.to_string()));
-    let test = match value {
+    let test = search_attr_value_test(params, key, value)?;
+    Ok(crate::filter_expr::attr_term(
+        params,
+        attrs,
+        key,
+        Some(&test),
+    ))
+}
+
+/// The test on the `type` and the `atom` of a `json_each` row that holds
+/// when the value equals `value`.
+pub fn search_attr_value_test(
+    params: &mut Vec<Param>,
+    key: &str,
+    value: &Value,
+) -> SqliteResult<String> {
+    Ok(match value {
         Value::Null => "type = 'null'".to_string(),
         Value::Bool(true) => "type = 'true'".to_string(),
         Value::Bool(false) => "type = 'false'".to_string(),
@@ -1734,12 +1785,7 @@ pub fn search_attr_term(
                 "the filter on `{key}` must be a JSON string, number, boolean or null"
             )));
         }
-    };
-    Ok(format!(
-        "EXISTS (SELECT 1 FROM json_each(CASE WHEN typeof({attrs}) = 'text' \
-         AND json_valid({attrs}) AND json_type({attrs}) = 'object' \
-         THEN {attrs} END) WHERE key = {k} AND {test})"
-    ))
+    })
 }
 
 /// 2^63, the first magnitude outside the `i64` range. A float holds it exactly.

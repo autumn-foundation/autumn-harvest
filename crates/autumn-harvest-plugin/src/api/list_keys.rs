@@ -153,6 +153,18 @@ pub fn parse_list_key(
     Ok(true)
 }
 
+/// Check the index rule on all the `filter` values of a request together.
+/// Both backends call it after the parse.
+///
+/// # Errors
+///
+/// Returns a `400` when a filter with `OR` has a branch that no index
+/// serves.
+pub fn check_filter_anchor(filters: &WorkflowFilters) -> Result<(), AutumnError> {
+    crate::visibility_query::check_anchor(&filters.filter)
+        .map_err(|message| AutumnError::bad_request_msg(format!("invalid filter: {message}")))
+}
+
 /// Refuse the key combinations that no discovery path of `GET /workflows`
 /// serves. Both backends call it after the parse.
 ///

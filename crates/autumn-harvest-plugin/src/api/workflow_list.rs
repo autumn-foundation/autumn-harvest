@@ -780,8 +780,7 @@ pub fn parse_workflow_filters(pairs: &[(String, String)]) -> Result<WorkflowFilt
         }
     }
 
-    crate::visibility_query::check_anchor(&filters.filter)
-        .map_err(|message| AutumnError::bad_request_msg(format!("invalid filter: {message}")))?;
+    super::list_keys::check_filter_anchor(&filters)?;
 
     // `page_size` overrides `limit` whenever it is present, whatever the
     // order of the two parameters in the query string.

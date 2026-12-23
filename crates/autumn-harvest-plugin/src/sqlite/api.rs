@@ -1182,7 +1182,10 @@ impl ListQuery {
                 | "failure_cause"
                 | "start_source"
                 | "min_history_events"
-                | "history_bloat_min_events" => {
+                | "history_bloat_min_events"
+                | "search_attr"
+                | "search_attr_filter"
+                | "filter" => {
                     crate::api::list_keys::parse_list_key(&mut query.shared, &key, &value)?;
                 }
                 "state" => {
@@ -1225,6 +1228,7 @@ impl ListQuery {
                 }
             }
         }
+        crate::api::list_keys::check_filter_anchor(&query.shared)?;
         // `order` asks for the envelope too, as on Postgres.
         query.paginated |= query.shared.paginated;
         Ok(query)
@@ -1244,6 +1248,7 @@ impl ListQuery {
     fn into_filter(self) -> ExecutionFilter {
         let mut filter = ExecutionFilter::new();
         filter.limit = Some(self.page_size());
+        super::list_filter::apply(&self.shared, &mut filter);
         // The list hides the canary runs unless the filter names a probe,
         // as on Postgres.
         filter.exclude_canaries =

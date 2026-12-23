@@ -2111,9 +2111,11 @@ let run = rt.describe(started.exec_id)?;
   wildcards of a SQL `LIKE`), `state` (repeat it for several states),
   `started_after` (inclusive), `started_before` (exclusive),
   `search_attribute`, `start_source` (`unknown` also matches a run with
-  no source), `min_history_events` and `live_only` (no terminal state).
-  Set filters combine with AND. A filter holds at most
-  64 states and 64 search attributes. A larger one is
+  no source), `min_history_events`, `live_only` (no terminal state) and
+  `expression`. Set filters combine with AND. A `FilterExpr` joins search
+  attribute tests and column tests with `And` and `Or`, as the Postgres
+  `filter` key does. A filter holds at most
+  64 states, 64 search attributes and 64 expression tests. A larger one is
   `SqliteError::InvalidFilter`.
 - **History size.** `SqliteReader::history_bloat` returns the live runs
   with at least `BloatQuery::min_events` events, the largest history first.

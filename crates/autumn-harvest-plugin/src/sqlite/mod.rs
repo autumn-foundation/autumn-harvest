@@ -61,6 +61,7 @@ mod handlers;
 mod inbox;
 mod layout;
 mod ledger;
+mod list_filter;
 #[cfg(feature = "mcp")]
 pub(crate) mod mcp;
 mod ops;

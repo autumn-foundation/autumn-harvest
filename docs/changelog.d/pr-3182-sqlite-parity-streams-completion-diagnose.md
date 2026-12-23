@@ -814,6 +814,25 @@ combination rules of both backends. Tests: `history_bloat_lists_the_live_runs_by
 `history_bloat_merges_the_slot_files_by_size` and
 `the_discovery_paths_refuse_each_combination`.
 
+**The SQLite run list serves `search_attr`, `search_attr_filter` and
+`filter`.** The SQLite `GET /workflows` refused the three keys with
+`400`. The shared parse now reads them, and one module,
+`sqlite::list_filter`, translates the parsed tests into the new
+`FilterExpr` of the SQLite list. The SQLite crate compiles each test to
+JSON1 SQL with the Postgres meaning. A `filter` that names a canary
+workflow shows its runs, as on Postgres. The keys also filter the
+stalled list, the history size list and each slot file.
+`api::list_keys::check_filter_anchor` now holds the index rule of both
+backends. SQLite refuses an equality on a number of magnitude 2^63 or
+more, and more than 64 attribute tests in one request. Tests:
+`search_attr_filters_the_list`, `search_attr_filter_compares_and_tests_sets`,
+`the_filter_key_keeps_the_precedence_of_postgres`,
+`the_filter_key_refuses_what_postgres_refuses`,
+`the_attribute_keys_filter_the_stalled_and_the_bloat_lists`,
+`a_filter_that_names_a_canary_shows_it`,
+`the_attribute_keys_filter_each_slot_file` and
+`each_test_keeps_the_rows_of_its_postgres_twin`.
+
 **SQLite serves `GET /admin/shards/health`.** Each Harvest file is one
 shard: shard `0` for a single file, each slot and the control file in slot
 mode. The report has the Postgres shape and runs the Postgres gates on
