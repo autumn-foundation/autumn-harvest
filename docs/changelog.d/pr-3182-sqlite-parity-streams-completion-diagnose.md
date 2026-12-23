@@ -162,6 +162,18 @@ in the SQLite integration suite, and the trigger target tests of
 `sqlite_plugin_slots`, `sqlite_plugin_fleet`, `erase_parity` and
 `erase_payloads_integration` in the plugin.
 
+**The erasure cascade reaches three more trigger targets.** A relay can
+commit its target and fail before it deletes the outbox row. The erasure
+then deleted that stale row, marked its fire `source_erased` and skipped
+the target. Now the cascade probes the key of each `source_erased` fire
+too, so a retry also reaches it. A fires row from before the target
+columns takes the type of its trigger row, and a fire with no type at all
+is a failure. A summary-only source with no run of the key linked to it
+was a silent success. Now a failure names the source and the key, and no
+run of the key changes. Both backends apply the same rules. Tests: the
+five new tests of `erasure_trigger_target_db_tests` on Postgres and their
+twins in `completion_trigger::erasure` of the SQLite integration suite.
+
 **SQLite sends completion callbacks.** A delivery pump now sends the
 delivery rows of each SQLite file, with the Postgres claim, lease, retry,
 SSRF re-check and `CALLBACK` dead letter. The claim and the apply run on
@@ -524,6 +536,19 @@ Postgres. A run that sleeps on a future timer stays out unless
 reason on both backends, so the rule has one copy. Slot mode merges the
 files. Tests: the `stalled_parity` module of the SQLite plugin suite,
 twins of `stalled_workflow_tests`.
+
+**A SQLite process with `harvest.worker_enabled = false` boots as a front.**
+The boot used to refuse it. A front drives no file, runs no task and writes
+no worker row. Each read opens a short-lived reader of the file, so a read
+after a restore sees the restored file. A start, signal, cancel, terminate
+or update goes to `harvest_fleet_inbox` and waits for the answer of the
+driver process. A wait past ten seconds withdraws the row and answers `503`
+with `Retry-After`. The driver records each answer in the applied set of the
+file before the DONE write, so a lost DONE applies nothing again. A request
+for a slot file that a sibling drives takes the same path, where it used to
+answer `503`. The boot refuses a front only with no control database.
+Tests: the front cases of the `sqlite_plugin_processes` suite and
+`the_sqlite_driver_ignores_the_role_default`.
 
 **SQLite stamps a signal arrival on the runtime clock.** Each SQLite signal
 call stamped `received_at` from the wall clock. The drive arms a deadline

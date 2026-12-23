@@ -370,7 +370,7 @@ fn supersede_oldest(
 
 /// What [`SqliteRuntime::admit_start`](crate::SqliteRuntime::admit_start)
 /// did with a start.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub enum Admission {
     /// The start ran now. It created a run or returned an existing one.
@@ -384,7 +384,7 @@ pub enum Admission {
 }
 
 /// A start that a debounce holds.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct DebounceAdmission {
     /// The workflow id of the run that the fire starts. The first admission
@@ -399,7 +399,7 @@ pub struct DebounceAdmission {
 }
 
 /// A start that an event batch holds or flushes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct BatchAdmission {
     /// The workflow id of the run of the batch. The first admission sets it.
@@ -417,7 +417,7 @@ pub struct BatchAdmission {
 }
 
 /// A start that a start throttle holds.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct ThrottleAdmission {
     /// The workflow id of the run that the fire starts.

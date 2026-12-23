@@ -411,3 +411,159 @@ async fn a_purged_trigger_target_is_erased() {
     );
     assert_eq!(summary_pii(&f), 0, "the target summary keeps no PII");
 }
+
+/// Run `sql` with the id of `source` bound to `?1`.
+fn update_fire(f: &Fixture, sql: &str, source: ExecutionId) {
+    f.raw().execute(sql, params![source.to_string()]).unwrap();
+}
+
+/// Mirrors `a_stale_outbox_row_does_not_hide_a_started_target`. One
+/// transaction relays a row here, so the test writes the stale row by hand.
+#[tokio::test]
+async fn a_stale_outbox_row_does_not_hide_a_started_target() {
+    let mut f = Fixture::new();
+    let (trigger, source, target) = f.source_with_target(true).await;
+    f.raw()
+        .execute(
+            "INSERT INTO harvest_completion_trigger_outbox (id, source_exec_id, trigger_id, \
+               target_shard, target_workflow_name, target_workflow_id, target_input, \
+               priority, max_workflow_input_bytes, created_at_us) \
+             VALUES (?1, ?2, ?3, 0, 'ct_target', ?4, ?5, '\"normal\"', 1000000, 0)",
+            params![
+                Uuid::new_v4().to_string(),
+                source.to_string(),
+                trigger.to_string(),
+                format!("completion-trigger-{trigger}-{source}"),
+                json!({ "email": PII }).to_string()
+            ],
+        )
+        .unwrap();
+
+    let outcome = f.rt.erase_workflow_payloads(source, "gdpr").unwrap();
+
+    assert_eq!(outcome.trigger_outbox_rows_deleted, 1, "{outcome:?}");
+    assert_eq!(
+        target_ids(&outcome),
+        vec![target.to_string()],
+        "{outcome:?}"
+    );
+    f.assert_erased(target, "target behind a stale row");
+}
+
+/// Mirrors `a_later_erasure_reaches_the_target_of_a_fire_marked_source_erased`.
+#[tokio::test]
+async fn a_later_erasure_reaches_the_target_of_a_fire_marked_source_erased() {
+    let mut f = Fixture::new();
+    let (_trigger, source, target) = f.source_with_target(true).await;
+    update_fire(
+        &f,
+        "UPDATE harvest_completion_trigger_fires SET outcome = 'source_erased' \
+         WHERE source_exec_id = ?1",
+        source,
+    );
+
+    let outcome = f.rt.erase_workflow_payloads(source, "gdpr").unwrap();
+
+    assert_eq!(
+        target_ids(&outcome),
+        vec![target.to_string()],
+        "{outcome:?}"
+    );
+    f.assert_erased(target, "target of a marked fire");
+}
+
+/// Mirrors `a_fire_from_before_the_target_columns_reaches_its_target`.
+#[tokio::test]
+async fn a_fire_from_before_the_target_columns_reaches_its_target() {
+    let mut f = Fixture::new();
+    let (_trigger, source, target) = f.source_with_target(true).await;
+    update_fire(
+        &f,
+        "UPDATE harvest_completion_trigger_fires \
+         SET target_workflow_name = NULL, target_shard = NULL WHERE source_exec_id = ?1",
+        source,
+    );
+
+    let outcome = f.rt.erase_workflow_payloads(source, "gdpr").unwrap();
+
+    assert_eq!(
+        target_ids(&outcome),
+        vec![target.to_string()],
+        "{outcome:?}"
+    );
+    f.assert_erased(target, "target of a legacy fire");
+}
+
+/// Mirrors `a_fire_that_names_no_target_type_is_a_failure`.
+#[tokio::test]
+async fn a_fire_that_names_no_target_type_is_a_failure() {
+    let mut f = Fixture::new();
+    let (trigger, source, target) = f.source_with_target(true).await;
+    update_fire(
+        &f,
+        "UPDATE harvest_completion_trigger_fires \
+         SET target_workflow_name = NULL, target_shard = NULL WHERE source_exec_id = ?1",
+        source,
+    );
+    f.raw()
+        .execute(
+            "DELETE FROM harvest_completion_triggers WHERE id = ?1",
+            params![trigger.to_string()],
+        )
+        .unwrap();
+
+    let outcome = f.rt.erase_workflow_payloads(source, "gdpr").unwrap();
+
+    assert_eq!(f.payloads_of(source).0, tombstone());
+    let failure = outcome
+        .failures
+        .iter()
+        .find(|failure| failure.execution_id == source.to_string())
+        .unwrap_or_else(|| panic!("a failure names the source: {outcome:?}"));
+    let key = format!("completion-trigger-{trigger}-{source}");
+    assert!(failure.reason.contains(&key), "{}", failure.reason);
+    f.assert_untouched(target, "target of an unnamed fire");
+}
+
+/// Mirrors `an_unlinked_run_of_a_summarized_source_is_a_failure`. A purge
+/// keeps only a summary of the source. The live target then names another
+/// start, as a continue-as-new successor does.
+#[tokio::test]
+async fn an_unlinked_run_of_a_summarized_source_is_a_failure() {
+    let mut f = Fixture::new();
+    let (trigger, source, target) = f.source_with_target(false).await;
+    let policy = autumn_harvest_sqlite::PurgePolicy::new()
+        .max_age(Duration::from_hours(24))
+        .summary(autumn_harvest::retention::SummaryPolicy {
+            capture_payload: true,
+            ..autumn_harvest::retention::SummaryPolicy::for_days(30)
+        });
+    let two_days_on = Timestamp::now() + jiff::SignedDuration::from_hours(48);
+    f.rt.purge_with_as_of(two_days_on, &policy).unwrap();
+    f.finish_run(target).await;
+    f.raw()
+        .execute(
+            "UPDATE harvest_executions \
+             SET start_source = 'continue_as_new', start_source_ref = ?2 WHERE exec_id = ?1",
+            params![target.to_string(), Uuid::new_v4().to_string()],
+        )
+        .unwrap();
+
+    let outcome = f.rt.erase_workflow_payloads(source, "gdpr").unwrap();
+
+    assert!(outcome.summary_scrubbed, "{outcome:?}");
+    assert!(outcome.trigger_targets.is_empty(), "{outcome:?}");
+    let failure = outcome
+        .failures
+        .iter()
+        .find(|failure| failure.execution_id == source.to_string())
+        .unwrap_or_else(|| panic!("a failure names the source: {outcome:?}"));
+    let key = format!("completion-trigger-{trigger}-{source}");
+    assert!(failure.reason.contains(&key), "{}", failure.reason);
+    assert!(
+        !failure.reason.contains(&target.to_string()),
+        "the failure names no run: {}",
+        failure.reason
+    );
+    f.assert_untouched(target, "unlinked successor");
+}

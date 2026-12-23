@@ -67,6 +67,22 @@ pub enum HarvestSqliteError {
         /// The name of the fleet key.
         key: String,
     },
+    /// No driver answered a write of a front handle in time.
+    /// The write never applies. Retry later.
+    #[error("{key}: no driver of its Harvest file answered the write in time; retry later")]
+    FrontTimeout {
+        /// The inbox key of the file.
+        key: String,
+    },
+    /// The driver of the file refused a write of a front handle. The
+    /// status and the text are those of the refusal on the driver.
+    #[error("{message}")]
+    Remote {
+        /// The HTTP status of the refusal.
+        status: u16,
+        /// The text of the refusal.
+        message: String,
+    },
 }
 
 fn describe_violations(violations: &[SchemaViolation]) -> String {
@@ -111,12 +127,25 @@ pub struct HarvestSqlite {
     lease: Option<ShardLease>,
 }
 
+/// How a handle reads its file.
+enum Reads {
+    /// One read-only connection, which the driver of this process keeps
+    /// fresh.
+    Shared(Arc<Mutex<SqliteReader>>),
+    /// A new reader for each call, with these codecs. A front handle reads
+    /// this way, so a read after a restore sees the restored file.
+    PerCall(autumn_harvest::payload_codec::PayloadCodecs),
+}
+
 struct Inner {
     /// The driver's runtime holds `AppState`, and `AppState` holds this
     /// handle. So the driver stops on an explicit shutdown, never by a dropped
     /// sender: the plugin's shutdown hook, or [`HarvestSqlite::shutdown`].
     sender: mpsc::Sender<Command>,
-    reader: Arc<Mutex<SqliteReader>>,
+    reads: Reads,
+    /// The front of a file that another process drives. Each write goes
+    /// through the inbox then. `None` on a handle of a driver here.
+    front: Option<Arc<super::front::Front>>,
     path: PathBuf,
     workflows: Vec<String>,
     /// The registered definitions, for their input schemas.
@@ -155,6 +184,52 @@ impl HarvestSqlite {
         retention: Arc<Retention>,
         hub: Arc<StreamHub>,
     ) -> Self {
+        Self::with_reads(
+            sender,
+            Reads::Shared(Arc::new(Mutex::new(reader))),
+            path,
+            catalog,
+            retention,
+            hub,
+        )
+    }
+
+    /// A front handle of the file at `path`, which another process drives.
+    ///
+    /// Each read opens a reader of the file for the call. Each write in
+    /// [`super::front`] goes through the inbox to the driver of the file.
+    /// Every other write answers [`HarvestSqliteError::DrivenElsewhere`].
+    pub(crate) fn front(
+        path: PathBuf,
+        catalog: Arc<Catalog>,
+        codecs: autumn_harvest::payload_codec::PayloadCodecs,
+        retention: Arc<Retention>,
+        front: super::front::Front,
+    ) -> Self {
+        // No task reads the channel, so each other command fails at once.
+        let (sender, _) = mpsc::channel(1);
+        let mut handle = Self::with_reads(
+            sender,
+            Reads::PerCall(codecs),
+            path,
+            catalog,
+            retention,
+            Arc::new(StreamHub::default()),
+        );
+        if let Some(inner) = Arc::get_mut(&mut handle.inner) {
+            inner.front = Some(Arc::new(front));
+        }
+        handle
+    }
+
+    fn with_reads(
+        sender: mpsc::Sender<Command>,
+        reads: Reads,
+        path: PathBuf,
+        catalog: Arc<Catalog>,
+        retention: Arc<Retention>,
+        hub: Arc<StreamHub>,
+    ) -> Self {
         let mut workflows: Vec<String> = catalog
             .workflows
             .iter()
@@ -170,7 +245,8 @@ impl HarvestSqlite {
         Self {
             inner: Arc::new(Inner {
                 sender,
-                reader: Arc::new(Mutex::new(reader)),
+                reads,
+                front: None,
                 path,
                 workflows,
                 infos,
@@ -218,6 +294,11 @@ impl HarvestSqlite {
     /// The error of a call that the driver left unanswered: `Fenced` behind
     /// a tripped fence, else `Stopped`.
     fn unanswered(&self) -> HarvestSqliteError {
+        if let Some(front) = &self.inner.front {
+            return HarvestSqliteError::DrivenElsewhere {
+                key: front.key().to_owned(),
+            };
+        }
         match &self.inner.fence {
             Some(fence) if fence.tripped() => super::fence::fenced(
                 "this host no longer holds the slot of the tenant; the driver stopped",
@@ -392,10 +473,20 @@ impl HarvestSqlite {
         &self,
         read: impl FnOnce(&SqliteReader) -> Result<T, SqliteError> + Send + 'static,
     ) -> Result<T, HarvestSqliteError> {
-        let reader = Arc::clone(&self.inner.reader);
-        tokio::task::spawn_blocking(move || {
-            let reader = reader.lock().unwrap_or_else(PoisonError::into_inner);
-            read(&reader)
+        let reader = match &self.inner.reads {
+            Reads::Shared(reader) => Ok(Arc::clone(reader)),
+            Reads::PerCall(codecs) => Err((self.inner.path.clone(), codecs.clone())),
+        };
+        tokio::task::spawn_blocking(move || match reader {
+            Ok(reader) => {
+                let reader = reader.lock().unwrap_or_else(PoisonError::into_inner);
+                read(&reader)
+            }
+            Err((path, codecs)) => {
+                let reader = SqliteReader::open(&path)?;
+                reader.set_payload_codecs(codecs)?;
+                read(&reader)
+            }
         })
         .await
         .map_err(|error| HarvestSqliteError::Read(error.to_string()))?
@@ -417,6 +508,9 @@ impl HarvestSqlite {
     /// Returns [`HarvestSqliteError::Stopped`] when the driver had already
     /// stopped, and [`HarvestSqliteError::Tenant`] for a tenant Harvest.
     pub async fn shutdown(&self) -> Result<(), HarvestSqliteError> {
+        if self.inner.front.is_some() {
+            return Ok(());
+        }
         if let Some(key) = &self.inner.tenant {
             return Err(HarvestSqliteError::Tenant(format!(
                 "the fleet owns the driver of {key}: close the tenant database to stop it"
@@ -457,6 +551,16 @@ impl HarvestSqlite {
     ) -> Result<Started<StartOutcome>, HarvestSqliteError> {
         self.validate_input(workflow_name, &input)
             .map_err(HarvestSqliteError::InvalidInput)?;
+        if let Some(front) = &self.inner.front {
+            return front
+                .started(
+                    workflow_name,
+                    input,
+                    options,
+                    super::front::StartMode::Start,
+                )
+                .await;
+        }
         let workflow_name = workflow_name.to_owned();
         Ok(self
             .call(|reply| Command::Start {
@@ -500,6 +604,9 @@ impl HarvestSqlite {
     ) -> Result<Admitted, HarvestSqliteError> {
         self.validate_input(workflow_name, &input)
             .map_err(HarvestSqliteError::InvalidInput)?;
+        if let Some(front) = &self.inner.front {
+            return front.admitted(workflow_name, input, options).await;
+        }
         let workflow_name = workflow_name.to_owned();
         Ok(self
             .call(|reply| Command::Admit {
@@ -522,6 +629,12 @@ impl HarvestSqlite {
         input: Value,
         options: StartOptions,
     ) -> Result<StartOutcome, HarvestSqliteError> {
+        if let Some(front) = &self.inner.front {
+            return front
+                .started(workflow_name, input, options, super::front::StartMode::Once)
+                .await
+                .map(|started| started.outcome);
+        }
         let workflow_name = workflow_name.to_owned();
         Self::lift(
             self.call(|reply| Command::StartOnce {
@@ -621,6 +734,9 @@ impl HarvestSqlite {
         idempotency_key: Option<String>,
     ) -> Result<RoutedSignal, HarvestSqliteError> {
         let name = name.to_owned();
+        if let Some(front) = &self.inner.front {
+            return front.signal(exec, name, payload, idempotency_key).await;
+        }
         Self::lift(
             self.call(|reply| Command::Signal {
                 exec,
@@ -700,6 +816,9 @@ impl HarvestSqlite {
         reason: &str,
     ) -> Result<StopAck, HarvestSqliteError> {
         let reason = reason.to_owned();
+        if let Some(front) = &self.inner.front {
+            return front.stop(exec, reason, false).await;
+        }
         Ok(self
             .call(|reply| Command::Cancel {
                 exec,
@@ -723,6 +842,9 @@ impl HarvestSqlite {
         reason: &str,
     ) -> Result<StopAck, HarvestSqliteError> {
         let reason = reason.to_owned();
+        if let Some(front) = &self.inner.front {
+            return front.stop(exec, reason, true).await;
+        }
         Ok(self
             .call(|reply| Command::Terminate {
                 exec,
@@ -968,6 +1090,9 @@ impl HarvestSqlite {
         input: Value,
     ) -> Result<RoutedUpdate, HarvestSqliteError> {
         let name = name.to_owned();
+        if let Some(front) = &self.inner.front {
+            return front.update(exec, name, input).await;
+        }
         Ok(self
             .call(|reply| Command::Update {
                 exec,

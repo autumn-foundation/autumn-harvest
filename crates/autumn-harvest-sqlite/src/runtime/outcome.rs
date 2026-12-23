@@ -109,7 +109,7 @@ pub struct PassReport {
 /// Mirrors the Postgres core start path's `started_fresh` reporting. `created`
 /// tells a freshly inserted run from an attach or a return of an existing run.
 /// So the caller learns whether its call started the run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StartOutcome {
     /// The execution the start resolved to. It is a new id when `created`, or
     /// the existing run's id when the policy attached to or returned it.
@@ -211,7 +211,7 @@ impl StartOptions {
 
 /// An update that the runtime admitted (issue #2489). See
 /// [`SqliteRuntime::update_admitted`](crate::SqliteRuntime::update_admitted).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct AdmittedUpdate {
     /// The id that `UpdateAdmitted` records.
