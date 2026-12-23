@@ -7,6 +7,7 @@
 
 #![allow(clippy::used_underscore_binding)]
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use autumn_harvest::admission_gate::{AdmissionGate, GateScope, MAX_ACTIVE_GATES};
@@ -14,6 +15,7 @@ use autumn_harvest::batch_start::{BatchStartItem, BatchStartItemStatus};
 use autumn_harvest::fork_plan::WorkflowForkRequest;
 use autumn_harvest::policy::{Schedule, WorkflowSchedule};
 use autumn_harvest::prelude::*;
+use autumn_harvest::telemetry::MetricsRecorder;
 use autumn_harvest::{UpdateId, WorkflowIdReusePolicy};
 use autumn_harvest_sqlite::{
     Admission, BackfillRequest, BatchStartReport, BatchStartRequest, DecisionFilter,
@@ -604,6 +606,134 @@ async fn a_rerun_and_a_fork_face_the_gate() {
     let rerun = rt.rerun(source, SqliteRerunRequest::default()).unwrap();
     rt.run_until_idle().await.unwrap();
     assert_replays(&rt, rerun.exec_id, &infos()).await;
+}
+
+// ── The block counter ───────────────────────────────────────────────────────
+
+/// Records each `harvest.admission.blocked` count as its scope kind and
+/// its reason label.
+#[derive(Default)]
+struct BlockSpy(Mutex<Vec<(String, String)>>);
+
+impl BlockSpy {
+    fn blocked(&self) -> Vec<(String, String)> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl MetricsRecorder for BlockSpy {
+    fn record_admission_blocked(&self, scope_kind: &str, reason_hash: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .push((scope_kind.to_string(), reason_hash.to_string()));
+    }
+}
+
+/// A runtime that records its block counts on the returned spy.
+fn spied() -> (SqliteRuntime, super::Clock, Arc<BlockSpy>) {
+    let (mut rt, clock) = runtime(&infos());
+    let spy = Arc::new(BlockSpy::default());
+    rt.set_metrics(Arc::clone(&spy) as Arc<dyn MetricsRecorder>);
+    (rt, clock, spy)
+}
+
+/// Mirrors `fleet_gate_leaves_zero_uncounted_admissions`. Each gated
+/// producer that a fleet gate refuses counts one block, with the scope
+/// kind and the reason.
+#[tokio::test]
+async fn fleet_gate_leaves_zero_uncounted_admissions() {
+    let (mut rt, _clock, spy) = spied();
+    rt.register_activity(&gated_dag_step_info());
+    rt.register_dag(&__autumn_dag_info_gated_dag());
+    let schedule =
+        WorkflowSchedule::new("gated_plain", Schedule::Interval(Duration::from_secs(3600)))
+            .with_input(json!(7));
+    rt.upsert_schedule(&schedule).unwrap();
+    let source = rt.start_workflow("gated_plain", json!(1)).unwrap();
+    rt.run_until_idle().await.unwrap();
+    let row = gate(&mut rt, &GateScope::Fleet, "freeze");
+
+    assert_blocked(rt.start_workflow("gated_plain", json!(2)), &row);
+    assert_blocked(
+        rt.admit_start("gated_plain", json!(3), StartOptions::new()),
+        &row,
+    );
+    assert_blocked(
+        rt.admit_start("gated_debounced", json!({"k": "a"}), StartOptions::new()),
+        &row,
+    );
+    assert_blocked(rt.signal_with_start(signal_with_start("s-1")), &row);
+    assert_blocked(rt.update_with_start(update_with_start("u-1")).await, &row);
+    assert_blocked(rt.fork(source, WorkflowForkRequest::default()), &row);
+    assert_blocked(rt.rerun(source, SqliteRerunRequest::default()), &row);
+    assert_blocked(rt.trigger_schedule("gated_plain", false, None), &row);
+    assert_blocked(rt.trigger_dag("gated_dag", None), &row);
+    let at = Timestamp::from_millisecond(T0 + 60_000).unwrap();
+    let report = rt
+        .backfill_schedule(
+            "gated_plain",
+            &BackfillRequest::new(at, at, vec![(at, at)]).by("ops", "api"),
+        )
+        .unwrap();
+    assert_eq!(report.failed, 1, "{report:?}");
+
+    let blocked = spy.blocked();
+    assert_eq!(
+        blocked.len(),
+        10,
+        "one count per refused producer: {blocked:?}"
+    );
+    assert!(
+        blocked
+            .iter()
+            .all(|(kind, reason)| kind == "fleet" && reason == "freeze"),
+        "{blocked:?}"
+    );
+}
+
+/// A schedule tick that a gate skips counts one block beside its skip, as
+/// the Postgres scheduler does. The label keeps the first 64 characters of
+/// the reason.
+#[tokio::test]
+async fn scheduled_start_blocked_by_gate_counts_admission_blocked() {
+    let (mut rt, clock, spy) = spied();
+    let schedule =
+        WorkflowSchedule::new("gated_plain", Schedule::Interval(Duration::from_secs(60)))
+            .with_input(json!(7));
+    rt.upsert_schedule(&schedule).unwrap();
+    let reason = "r".repeat(70);
+    gate(&mut rt, &by_name("gated_plain"), &reason);
+
+    clock.set(60_000);
+    rt.run_until_idle().await.unwrap();
+    assert_eq!(run_count(&rt, "gated_plain"), 0);
+    assert_eq!(
+        spy.blocked(),
+        vec![("workflow_name".to_string(), "r".repeat(64))]
+    );
+}
+
+/// A throttle fire that a gate holds counts one block per held pass, as
+/// the Postgres throttle scanner does.
+#[tokio::test]
+async fn a_held_throttle_fire_counts_admission_blocked() {
+    let (mut rt, clock, spy) = spied();
+    rt.admit_start("gated_paced", json!({"k": "a"}), keyed("t-1"))
+        .unwrap();
+    let held = rt
+        .admit_start("gated_paced", json!({"k": "a"}), keyed("t-2"))
+        .unwrap();
+    assert!(matches!(held, Admission::Throttled(_)), "{held:?}");
+    gate(&mut rt, &by_name("gated_paced"), "halt");
+
+    clock.set(2_000);
+    rt.run_until_idle().await.unwrap();
+    assert_eq!(throttle_rows(&rt), 1, "the gate holds the row");
+    assert_eq!(
+        spy.blocked(),
+        vec![("workflow_name".to_string(), "halt".to_string())]
+    );
 }
 
 /// The outbox relay is exempt by design, as on Postgres.

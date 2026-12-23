@@ -150,6 +150,8 @@ mod history_export_parity;
 
 #[path = "sqlite_plugin/context_headers_parity.rs"]
 mod context_headers_parity;
+#[path = "sqlite_plugin/stalled_parity.rs"]
+mod stalled_parity;
 
 #[path = "sqlite_plugin/replay_sample_parity.rs"]
 mod replay_sample_parity;

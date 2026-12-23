@@ -17,8 +17,9 @@
 
 use autumn_harvest::admission_gate::{
     AdmissionGate, AdmissionGateId, GateScope, MAX_ACTIVE_GATES, ProducerContractEntry,
-    StartProducer, check_admission,
+    StartProducer, check_admission, reason_label,
 };
+use autumn_harvest::telemetry::MetricsRecorder;
 use jiff::Timestamp;
 use rusqlite::{Connection, Row, TransactionBehavior, params};
 
@@ -132,7 +133,8 @@ pub(in crate::runtime) fn blocking_gate(
 ///
 /// Each start producer calls this inside its start transaction, before it
 /// writes the run. A path that attaches to a live run admits no run, so it
-/// does not call this.
+/// does not call this. A refusal counts one `harvest.admission.blocked` on
+/// `metrics`, as the Postgres start primitive does.
 ///
 /// # Errors
 ///
@@ -140,15 +142,24 @@ pub(in crate::runtime) fn blocking_gate(
 /// - A persistence error if the gates cannot be read.
 pub(in crate::runtime) fn check(
     conn: &Connection,
+    metrics: &dyn MetricsRecorder,
     workflow_name: &str,
     owner: Option<&str>,
 ) -> SqliteResult<()> {
     blocking_gate(conn, workflow_name, owner)?.map_or(Ok(()), |gate| {
+        count_block(metrics, &gate);
         Err(SqliteError::AdmissionBlocked {
             gate_id: gate.id.0,
             reason: gate.reason,
         })
     })
+}
+
+/// Count one `harvest.admission.blocked` for `gate`, with its scope kind and
+/// the shared reason label. A producer that answers a block with no error,
+/// such as the schedule tick, calls it after [`blocking_gate`].
+pub(in crate::runtime) fn count_block(metrics: &dyn MetricsRecorder, gate: &AdmissionGate) {
+    metrics.record_admission_blocked(gate.scope.kind_str(), reason_label(&gate.reason));
 }
 
 impl SqliteRuntime {
@@ -157,6 +168,17 @@ impl SqliteRuntime {
         self.workflow_policies
             .get(workflow_name)
             .and_then(|policy| policy.admission().owner)
+    }
+
+    /// [`check`] a new run of `workflow_name` with the owner of its policy,
+    /// on the file and the recorder of this runtime.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`check`].
+    pub(in crate::runtime) fn check_gate(&self, workflow_name: &str) -> SqliteResult<()> {
+        let owner = self.gate_owner(workflow_name);
+        check(&self.conn, &*self.metrics, workflow_name, owner)
     }
 
     /// Create an admission gate, as the Postgres `create_gate` does.

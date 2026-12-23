@@ -44,10 +44,6 @@ const RETRY_SLOTS: usize = 10;
 /// full quota and for each other refusal.
 const BACKOFF_MS: i64 = 5_000;
 
-/// The longest gate reason that a block counter carries, in characters, as
-/// the Postgres start primitive cuts it.
-const REASON_LABEL_CHARS: usize = 64;
-
 /// What the relay did with one row.
 enum Relayed {
     /// The target runs. The row is gone.
@@ -58,15 +54,6 @@ enum Relayed {
     TooLarge,
     /// The row waits for its next attempt.
     BackedOff,
-}
-
-/// `reason` cut to [`REASON_LABEL_CHARS`] characters, so the label of a
-/// block counter stays bounded.
-fn reason_label(reason: &str) -> &str {
-    reason
-        .char_indices()
-        .nth(REASON_LABEL_CHARS)
-        .map_or(reason, |(at, _)| &reason[..at])
 }
 
 /// Relay one outbox row in the open transaction `conn`.
@@ -194,25 +181,15 @@ impl SqliteRuntime {
                         reason = %reason,
                         "completion trigger outbox: an admission gate blocked the target; dropped the row"
                     );
-                    self.metrics
-                        .record_admission_blocked(&scope_kind, reason_label(&reason));
+                    self.metrics.record_admission_blocked(
+                        &scope_kind,
+                        autumn_harvest::admission_gate::reason_label(&reason),
+                    );
                 }
                 Relayed::TooLarge | Relayed::BackedOff => {}
             }
         }
         self.forget_sealed_strikes()?;
         Ok(progress)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_long_reason_label_keeps_64_characters() {
-        let reason = "é".repeat(70);
-        assert_eq!(reason_label(&reason).chars().count(), REASON_LABEL_CHARS);
-        assert_eq!(reason_label("short"), "short");
     }
 }

@@ -282,7 +282,12 @@ fn start_one(
     let name = &dispatch.row.workflow_name;
     // A matching gate fails the slot, as on Postgres. The caller reports
     // the error text as the failure of the slot.
-    admission::gate::check(conn, name, dispatch.admission.and_then(|p| p.owner))?;
+    admission::gate::check(
+        conn,
+        dispatch.effects.metrics,
+        name,
+        dispatch.admission.and_then(|p| p.owner),
+    )?;
     let throttled = !dispatch.dag && admission::is_throttled(dispatch.admission, &dispatch.input);
     if let Err(error) = check_input_cap(&dispatch.input, dispatch.cap) {
         return Ok(if throttled {

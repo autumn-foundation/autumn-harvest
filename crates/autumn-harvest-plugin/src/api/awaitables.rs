@@ -260,27 +260,17 @@ pub async fn build_awaitables_report(
                 ),
             )
         } else {
-            // Thread the same execution-row values hydrate_ctx_for_query threads so a
-            // deadline-aware / parent-aware / identity-reading / header-branching workflow replays
-            // cleanly instead of spuriously degrading.
+            // The replay threads the row values, as the query replay does. So a
+            // deadline-aware, parent-aware, identity-reading or header-branching
+            // workflow replays cleanly instead of spuriously degrading.
             let context_headers = decoded_headers.unwrap_or_default();
-            let ctx = WorkflowContext::for_replay_with_state_and_history_policy(
+            let ctx = super::signal_query::row_replay_context(
+                &runtime,
                 exec_id,
                 events,
-                runtime.registry.shared_state(),
-                runtime.registry.history_policy(),
-            )
-            .with_execution_timeout(execution.execution_timeout)
-            .with_deadline(execution.deadline_at)
-            .with_parent_execution_id(execution.parent_id.map(ExecutionId::from_uuid))
-            // The replay needs the row's start source.
-            .with_start_provenance(autumn_harvest::types::StartProvenance::from_row(
-                execution.start_source.as_deref(),
-                execution.continued_from_exec_id,
-            ))
-            .with_workflow_name(execution.workflow_name.clone())
-            .with_workflow_id(execution.workflow_id.clone())
-            .with_context_headers(context_headers);
+                &execution,
+                context_headers,
+            );
             // Worker fidelity: register declarative query/update handlers BEFORE the drive, exactly
             // as the live worker does (worker.rs `dq`/`du` filter → executor registration). Without
             // the update handlers, replaying an admitted-but-unresolved update pushes a synthetic

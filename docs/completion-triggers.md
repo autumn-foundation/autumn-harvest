@@ -111,9 +111,60 @@ rule.
 * On Postgres, the erasure waits for a relay that holds the claim of a row.
   A claim after the erasure finds no row and starts nothing.
 
-Erasure does not reach a target that started before it. An inline target and
-a relayed target each hold the mapped input in their own run. Erase each
-target on its own.
+### An erasure of the source reaches each started target
+
+An inline target and a relayed target each hold the mapped input in their
+own run. So `POST /workflows/{id}/erase-payloads` also erases each target
+that the source started. Postgres and SQLite apply the same rules.
+
+* A fires row with a `NULL` outcome is a started fire. It records the
+  target type and the target shard. Every other outcome started nothing.
+* The target key is `completion-trigger-{trigger}-{source}`. The erasure
+  reads the fires rows after it drops the waiting starts. So a start that
+  it deleted is not a target.
+* Each run of the key in the tenant of the source is erased. A run of the
+  key in another tenant is never erased, and the answer never names it.
+* A target takes the gates of a child. A target that is not terminal, or
+  under an active legal hold, is listed in `skipped_trigger_targets`, with
+  its trigger. The source erasure still succeeds. Erase the target when it
+  ends, or after the hold is released.
+* Each erased target is listed in `trigger_targets`, as
+  `{"trigger_id": ..., "outcome": {...}}`. The `outcome` has the shape of the
+  whole answer, so it lists the children and the targets of that target.
+* Each target runs in its own savepoint. A target whose erasure fails rolls
+  back alone. Its failure joins `failures`, and the source erasure still
+  succeeds. On Postgres, an erasure hook error on a target node fails only
+  that target.
+* A target that fired a trigger of its own is a source too. So the cascade
+  follows a chain. Each run is erased once per call, so a cycle stops.
+* A repeat erasure is idempotent. It lists the same targets and tombstones
+  no new field.
+
+The reach of the cascade:
+
+* On Postgres, a target on the source shard is erased in the erase
+  transaction. A fires row that names another shard sends the erasure to that
+  shard through the sharded pool, in a transaction of its own. That target
+  commits first, and a retry repairs a later source failure. A call with no
+  pool, or a shard that does not answer, lists a failure that names the source
+  and the target key.
+* On SQLite, a target starts in the file of its source. So the erasure finds
+  it in the same transaction, in a slot file and in a tenant file. A fires
+  row that names another slot file is erased in that file after the source
+  file commits. The plugin opens that file. A runtime with no fleet lists a
+  failure that names the source and the target key.
+
+The cascade has these limits:
+
+* A summary keeps no tenant, so a summary-only target matches by its key
+  alone. The key holds the source id, and another tenant never sees it.
+* The cascade reads the fires rows of the source. Retention deletes them
+  after the source run is gone. So a source that was purged long ago no
+  longer reaches its targets. Erase each such target on its own.
+* On Postgres, a target that a rebalance moved later is erased only on the
+  shard that the fires row names and on the source shard.
+* The cascade erases every run of the key, not only the run that the fire
+  started. That includes a continue-as-new successor, a reset and a rerun.
 
 ---
 

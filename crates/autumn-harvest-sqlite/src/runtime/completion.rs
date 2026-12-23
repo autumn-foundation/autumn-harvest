@@ -458,7 +458,10 @@ fn gate_blocks(
         "completion trigger target blocked by an admission gate; dropped"
     );
     record_resolution(effects, trigger, inserted, |metrics, _| {
-        metrics.record_admission_blocked(gate.scope.kind_str(), &gate.reason);
+        metrics.record_admission_blocked(
+            gate.scope.kind_str(),
+            autumn_harvest::admission_gate::reason_label(&gate.reason),
+        );
     });
     Ok(true)
 }

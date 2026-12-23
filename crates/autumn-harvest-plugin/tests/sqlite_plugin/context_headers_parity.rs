@@ -61,13 +61,21 @@ async fn hdr_branch(ctx: &WorkflowContext, input: Value) -> Result<Value, String
     ctx.wait_for_signal("go").await.map_err(|e| e.to_string())
 }
 
+/// Answers the `tier` query with its `tier` header, then waits for `go`.
+#[workflow]
+async fn hdr_query(ctx: &WorkflowContext, _input: Value) -> Result<Value, String> {
+    let tier = ctx.header("tier").map(str::to_owned);
+    ctx.register_query("tier", move || json!(tier));
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())
+}
+
 fn app(dir: &Path) -> TestClient {
     TestApp::new()
         .config(super::config(dir))
         .profile("dev")
         .plugin(
             HarvestPlugin::new()
-                .workflows(workflows![hdr_echo, hdr_debounced, hdr_branch])
+                .workflows(workflows![hdr_echo, hdr_debounced, hdr_branch, hdr_query])
                 .activities(activities![hdr_gold_step, hdr_plain_step])
                 .api("/harvest"),
         )
@@ -351,5 +359,42 @@ async fn the_replay_diagnosis_replays_with_the_context_headers() {
     .await;
     assert_eq!(diagnosis.status, 200, "{diagnosis:?}");
     assert_eq!(diagnosis.body["diagnosis"], "clean", "{diagnosis:?}");
+    release(&client, &exec).await;
+}
+
+/// The awaitables report replays a run with its headers, as on Postgres. A
+/// replay with no headers takes the other step and degrades the report.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_awaitables_replay_reads_the_context_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let exec = parked_gold(&client).await;
+
+    let report = get(&client, &format!("/workflows/{exec}/awaitables")).await;
+    assert_eq!(report.status, 200, "{report:?}");
+    assert_eq!(report.body["wait_set"], "replayed", "{report:?}");
+    assert_eq!(report.body["awaitables"][0]["kind"], "signal", "{report:?}");
+    assert_eq!(report.body["awaitables"][0]["name"], "go", "{report:?}");
+    release(&client, &exec).await;
+}
+
+/// A query replays the run with its headers, as on Postgres. The handler
+/// reads its header.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_replays_with_the_context_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let exec = start_gold(&client, "hdr_query").await;
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let answer = loop {
+        let answer = get(&client, &format!("/workflows/{exec}/query/tier")).await;
+        if answer.status == 200 {
+            break answer;
+        }
+        assert!(Instant::now() < deadline, "timed out: {answer:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(answer.body, json!("gold"), "{answer:?}");
     release(&client, &exec).await;
 }

@@ -310,7 +310,10 @@ pub async fn claim_and_fire_workflow_schedule(
             // contract), besides the schedule_skipped signal above. Pass the
             // matched gate's scope kind + reason, as every other gated producer's
             // block-count call does.
-            metrics.record_admission_blocked(gate.scope.kind_str(), &gate.reason);
+            metrics.record_admission_blocked(
+                gate.scope.kind_str(),
+                crate::admission_gate::reason_label(&gate.reason),
+            );
             crate::schedule_decision::record_decision_graceful(
                 conn,
                 Some(&**metrics),

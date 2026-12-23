@@ -595,6 +595,68 @@ impl TargetTenant {
                 .map(|run| run.tenant.as_deref()),
         }
     }
+
+    /// This tenant with the scope over `runs` made explicit.
+    ///
+    /// A store that hands a target key to another file uses it. That file
+    /// cannot read the source row, so it gets the tenant that this file
+    /// resolved. With no linked run, the tenant stays unknown.
+    #[must_use]
+    pub fn resolved(&self, source: crate::types::ExecutionId, runs: &[KeyRun]) -> Self {
+        self.scope(source, runs)
+            .map_or(Self::Unknown, |scope| Self::Known(scope.map(str::to_owned)))
+    }
+}
+
+/// One target key of a started fire, with the tenant scope of the
+/// cascade. Both backends erase the runs of a key through it.
+#[derive(Debug, Clone)]
+pub struct TargetKey<'a> {
+    /// The source run of the fire.
+    pub source: crate::types::ExecutionId,
+    /// The fire, as its fires row records it.
+    pub fire: &'a StartedFire,
+    /// The business id of the target run.
+    pub workflow_id: String,
+    /// The tenant that the cascade keeps to.
+    pub tenant: &'a TargetTenant,
+}
+
+impl<'a> TargetKey<'a> {
+    /// The target key that `fire` of `source` started.
+    #[must_use]
+    pub fn new(
+        source: crate::types::ExecutionId,
+        fire: &'a StartedFire,
+        tenant: &'a TargetTenant,
+    ) -> Self {
+        Self {
+            source,
+            fire,
+            workflow_id: crate::completion_trigger::target_workflow_id(fire.trigger_id, source),
+            tenant,
+        }
+    }
+
+    /// The type of the target run.
+    #[must_use]
+    pub fn workflow_name(&self) -> &str {
+        &self.fire.target_workflow_name
+    }
+
+    /// The ids of the runs of this key that the cascade erases. See
+    /// [`trigger_target_candidates`].
+    #[must_use]
+    pub fn candidates(&self, runs: &[KeyRun], summaries: &[uuid::Uuid]) -> Vec<uuid::Uuid> {
+        trigger_target_candidates(self.source, self.tenant, runs, summaries)
+    }
+
+    /// The failure of this key when `why` keeps the target on `shard` out
+    /// of reach. See [`unreached_target_failure`].
+    #[must_use]
+    pub fn unreached(&self, shard: i32, why: &str) -> EraseFailure {
+        unreached_target_failure(&self.source, self.fire, &self.workflow_id, shard, why)
+    }
 }
 
 impl KeyRun {
@@ -946,9 +1008,8 @@ mod db {
 
     use super::{
         EraseFailure, EraseGate, EraseOutcome, ErasedResidence, KeyRun, SkippedChild, StartedFire,
-        TargetResolution, TargetTenant, TriggerTargetCascade, erasure_tombstone, is_tombstone,
-        target_shard_elsewhere, tombstone_payload_fields, trigger_target_candidates,
-        unreached_target_failure,
+        TargetKey, TargetResolution, TargetTenant, TriggerTargetCascade, erasure_tombstone,
+        is_tombstone, target_shard_elsewhere, tombstone_payload_fields,
     };
 
     type EraseFuture<'a> = Pin<Box<dyn Future<Output = HarvestResult<EraseOutcome>> + Send + 'a>>;
@@ -2236,15 +2297,6 @@ mod db {
         Ok(rows.into_iter().map(|row| row.execution_id).collect())
     }
 
-    /// One target key of a started fire, with the tenant scope of the
-    /// cascade.
-    struct TargetKey<'a> {
-        source: ExecutionId,
-        fire: &'a StartedFire,
-        workflow_id: &'a str,
-        tenant: &'a TargetTenant,
-    }
-
     /// Erase each run of one target key that lives on `conn`.
     ///
     /// Returns the cascade of that key and `true` when the key has a run or
@@ -2260,10 +2312,10 @@ mod db {
         visited: &mut HashSet<Uuid>,
         pool: Option<&ShardedDbPool>,
     ) -> HarvestResult<(TriggerTargetCascade, bool)> {
-        let name = key.fire.target_workflow_name.as_str();
-        let runs = trigger_key_runs(conn, name, key.workflow_id).await?;
-        let summaries = trigger_key_summaries(conn, name, key.workflow_id).await?;
-        let candidates = trigger_target_candidates(key.source, key.tenant, &runs, &summaries);
+        let name = key.workflow_name();
+        let runs = trigger_key_runs(conn, name, &key.workflow_id).await?;
+        let summaries = trigger_key_summaries(conn, name, &key.workflow_id).await?;
+        let candidates = key.candidates(&runs, &summaries);
         let mut cascade = TriggerTargetCascade::default();
         for id in &candidates {
             // A target is erased once. The set also stops a cycle of
@@ -2328,21 +2380,13 @@ mod db {
     ) -> HarvestResult<TriggerTargetCascade> {
         let mut cascade = TriggerTargetCascade::default();
         for fire in started_trigger_fires(conn, source).await? {
-            let workflow_id =
-                crate::completion_trigger::target_workflow_id(fire.trigger_id, source);
-            let key = TargetKey {
-                source,
-                fire: &fire,
-                workflow_id: &workflow_id,
-                tenant: &tenant,
-            };
+            let key = TargetKey::new(source, &fire, &tenant);
             let (local, found_local) = erase_targets_on(conn, &key, now, visited, pool).await?;
             cascade.extend(local);
             let Some(shard) = target_shard_elsewhere(own_shard, &fire) else {
                 continue;
             };
-            let unreached =
-                |why: &str| unreached_target_failure(&source, &fire, &workflow_id, shard, why);
+            let unreached = |why: &str| key.unreached(shard, why);
             let Some(pool) = pool else {
                 if !found_local {
                     cascade

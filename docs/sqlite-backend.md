@@ -505,6 +505,11 @@ Each producer follows the Postgres contract:
 | Completion trigger | The start is dropped. The fires row records `admission_blocked`. |
 | Completion trigger outbox relay | The row is dropped. The fires row records `admission_blocked`. |
 
+Each refusal, skip, held drain pass and dropped start counts one
+`harvest.admission.blocked` on the recorder of `set_metrics`, as on
+Postgres. The labels are the scope kind of the gate and its reason, cut
+to 64 characters by `admission_gate::reason_label`.
+
 A continue-as-new, a retry and a child admit no new start, so no gate
 applies. `admission_producer_contract` lists the producers of this
 backend with their Postgres status. The plugin serves the gates on
@@ -2160,6 +2165,7 @@ Limits:
 | `events_after`, `has_event` | the stored events after a cursor, for the execution event stream |
 | `replay_input` | the rows of a replay, with a context that matches the drive |
 | `diagnose_facts` | the facts of a stall diagnosis, in one read transaction |
+| `stalled` | the open runs with no event since a time, with the shared `StallFacts` reason of each |
 
 `diagnose_facts` reads the facts that the Postgres diagnose report reads.
 Three facts differ, because this backend differs:
@@ -2216,7 +2222,9 @@ Postgres `load_history` does. `ReplayInput::load_with_codecs` takes the
 codecs of the app.
 
 The run columns hold plain values, the context headers of a run included.
-`encode_payload_columns` is not ported yet. An erasure replaces an envelope
+`encode_payload_columns` is not ported yet. A runtime that gets codecs with
+column encoding on logs one warning at `set_payload_codecs`. The completion
+and outbox payloads still encode under it. An erasure replaces an envelope
 with the tombstone as a whole, so it needs no key. It clears the context
 headers of the run, as on Postgres. See [Gaps and follow-ups](#12-gaps-and-follow-ups).
 

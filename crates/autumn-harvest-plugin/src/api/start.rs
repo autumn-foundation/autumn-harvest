@@ -1214,10 +1214,7 @@ pub async fn start_workflow(
                     wf_owner,
                 )
             } {
-                let reason_label = match reason.char_indices().nth(64) {
-                    Some((idx, _)) => &reason[..idx],
-                    None => &reason,
-                };
+                let reason_label = autumn_harvest::admission_gate::reason_label(&reason);
                 runtime
                     .registry
                     .telemetry()
@@ -1554,10 +1551,7 @@ pub async fn start_workflow(
                 wf_owner,
             )
         } {
-            let reason_label = match reason.char_indices().nth(64) {
-                Some((idx, _)) => &reason[..idx],
-                None => &reason,
-            };
+            let reason_label = autumn_harvest::admission_gate::reason_label(&reason);
             runtime
                 .registry
                 .telemetry()
@@ -1961,10 +1955,7 @@ pub async fn start_workflow(
                     .unwrap_or(false)
             };
             if !is_idempotent_retry && let Some((gate_id, gate_reason, scope_kind)) = gate_hit {
-                let reason_label = match gate_reason.char_indices().nth(64) {
-                    Some((idx, _)) => &gate_reason[..idx],
-                    None => &gate_reason,
-                };
+                let reason_label = autumn_harvest::admission_gate::reason_label(&gate_reason);
                 runtime
                     .registry
                     .telemetry()

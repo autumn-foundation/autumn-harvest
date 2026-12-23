@@ -14452,7 +14452,7 @@
     },
     "/workflows/{id}/erase-payloads": {
       "post": {
-        "description": "Tombstone all payload-bearing fields (input, output, payload, details, value, last_completion_result) in every event row, the execution row, and signal rows for a terminal workflow execution. Cascades to terminal child executions on the same shard. Requires the execution to be in a terminal state (COMPLETED, FAILED, CANCELLED, TIMED_OUT, CONTINUED_AS_NEW, or TERMINATED). Scrubs EVERY shard that still holds a copy of the execution: a shard rebalance (issue #964) seals rather than deletes the source, so a rebalanced run's payloads live on both the live target and the sealed source until the source shard's retention collects it, and each additional residence that was scrubbed is reported in the response's prior_residences array. The terminal-state and legal-hold gates are evaluated against the LIVE residence only, so a still-running execution can never be erased through its own sealed shadow. A residence whose copy has already been collected contributes nothing and is not an error; a residence this node cannot reach fails the whole call, because an erasure that cannot be shown to be complete must not be reported as complete. The one exception is a RETIRED shard -- decommissioned, its pool removed fleet-wide and its ids forwarded to a successor per docs/runbooks/shard-decommission.md, which requires its payloads to be destroyed or erased before the forward is declared. Those are listed in retired_residences rather than failing the call, since failing closed on them would make every run that ever lived on a retired shard permanently un-erasable.",
+        "description": "Tombstone all payload-bearing fields (input, output, payload, details, value, last_completion_result) in every event row, the execution row, and signal rows for a terminal workflow execution. Cascades to terminal child executions on the same shard, and to each terminal completion-trigger target that the execution started (listed in trigger_targets; a live or held target is listed in skipped_trigger_targets). Requires the execution to be in a terminal state (COMPLETED, FAILED, CANCELLED, TIMED_OUT, CONTINUED_AS_NEW, or TERMINATED). Scrubs EVERY shard that still holds a copy of the execution: a shard rebalance (issue #964) seals rather than deletes the source, so a rebalanced run's payloads live on both the live target and the sealed source until the source shard's retention collects it, and each additional residence that was scrubbed is reported in the response's prior_residences array. The terminal-state and legal-hold gates are evaluated against the LIVE residence only, so a still-running execution can never be erased through its own sealed shadow. A residence whose copy has already been collected contributes nothing and is not an error; a residence this node cannot reach fails the whole call, because an erasure that cannot be shown to be complete must not be reported as complete. The one exception is a RETIRED shard -- decommissioned, its pool removed fleet-wide and its ids forwarded to a successor per docs/runbooks/shard-decommission.md, which requires its payloads to be destroyed or erased before the forward is declared. Those are listed in retired_residences rather than failing the call, since failing closed on them would make every run that ever lived on a retired shard permanently un-erasable.",
         "operationId": "post_workflows_by_id_erase_payloads",
         "parameters": [
           {
@@ -14501,9 +14501,11 @@
                     "retired_residences": {},
                     "signals_scrubbed": {},
                     "skipped_children": {},
+                    "skipped_trigger_targets": {},
                     "stream_chunks_deleted": {},
                     "summary_scrubbed": {},
-                    "trigger_outbox_rows_deleted": {}
+                    "trigger_outbox_rows_deleted": {},
+                    "trigger_targets": {}
                   },
                   "type": "object"
                 }
