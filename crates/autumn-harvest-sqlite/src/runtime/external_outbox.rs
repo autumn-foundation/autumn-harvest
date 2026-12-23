@@ -224,7 +224,9 @@ impl SqliteRuntime {
     /// changes nothing. So a crash between the apply and the DONE write on
     /// the control database never applies the row twice. An await of a
     /// live run is not final: it records nothing, and the next sweep reads
-    /// the run again.
+    /// the run again. A stored miss changed nothing, so a second apply
+    /// runs `op` again and replaces it. A run that appears later then gets
+    /// the row once.
     ///
     /// # Errors
     ///
@@ -251,7 +253,10 @@ impl SqliteRuntime {
         let now = (self.now_fn)().as_millisecond();
         let tx = self.conn.transaction()?;
         if let Some(stored) = outbox::applied_row(&tx, id)? {
-            return Ok(stored);
+            if !stored.0.is_miss() {
+                return Ok(stored);
+            }
+            outbox::forget_applied(&tx, &[id.to_owned()])?;
         }
         let effects = super::completion::terminal_effects!(self);
         let outcome = op_in(&tx, op, now, Fire::All(&effects))?;

@@ -704,6 +704,19 @@ transaction keeps at most 256 runs again. Tests:
 of `triage_terms` sat above `progress_term`, and `triage_terms` had none.
 Each function now has its own doc. No code changes.
 
+**A miss through the SQLite inbox is not final inside the grace window.**
+The owner of a slot file answered an op for a run that the file did not
+hold yet with a miss. The file kept the miss as applied, and the control
+row stayed DONE. So each retry of the relay read the same miss, and a run
+that appeared inside the grace window never got the request. Now the relay
+puts a miss back to PENDING while the window is open, at most once a
+retry. The file runs the op again over a stored miss, and keeps each other
+outcome final. After the window, the request fails `target_unknown` as
+before. Tests: `a_missed_inbox_row_applies_once_its_run_exists`,
+`a_miss_inside_the_grace_window_reaches_a_late_run` and
+`a_miss_after_the_grace_window_is_final`. The relay and the inbox exist
+only in SQLite slot mode, so Postgres has no twin.
+
 **A SQLite run stores its queue.** A run on SQLite stores the queue of its
 start in a `queue_name` column, as on Postgres. The start route, the two
 with-start routes, a schedule, its override, a webhook and a connector
@@ -713,6 +726,27 @@ the declared default queue of the activity. The build and the schedule
 store no longer refuse a queue. One driver still drains every queue. Tests:
 `queues`, `default_queue_is_honored` and
 `a_webhook_queue_and_a_connector_queue_reach_the_run`.
+
+**A SQLite front write keeps the refusal body of the driver.** A front
+process, or a request for a file that a sibling drives, sends its write
+through the inbox. A refusal crossed as a status and a text only, so the
+front lost the `violations` of a signal schema, the flat quota body of a
+start and the `409` body of an update with no handler. The wire form now
+keeps the fields of each refusal that a route renders with a body of its
+own. The front rebuilds the same error, so it answers the body of the
+driver. An older build skips the new field and reads the status and the
+text. Tests: `a_front_refusal_answers_the_body_of_the_driver_process`,
+`each_structured_refusal_crosses_the_wire_with_its_fields` and
+`an_older_build_reads_a_structured_refusal_as_its_status_and_text`.
+Postgres serves each request in its own process, so it has no such path.
+
+**A single-file SQLite deployment prunes its inbox.** Only the slot and
+tenant sweeps pruned the DONE rows of `harvest_fleet_inbox`. The drain
+loop of a single control file never did, so its DONE rows and their
+applied rows stayed for good. The control loop now prunes through the
+helper of the sweep, on the same tick and keep window. Test:
+`the_control_loop_prunes_done_rows_and_their_applied_rows`. Postgres has
+no inbox, so this has no Postgres twin.
 
 **SQLite serves `GET /admin/shards/health`.** Each Harvest file is one
 shard: shard `0` for a single file, each slot and the control file in slot

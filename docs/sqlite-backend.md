@@ -2472,6 +2472,11 @@ a retry posts the same row.
 - The relay reads the DONE outcome on a later try, and records it in the
   caller file. An await of a live run is not final, so its row stays
   PENDING until the run ends.
+- A miss inside the grace window of the request is not final either. The
+  relay puts the row back to PENDING, at most once a retry, and the next
+  drain reads the file again. The file keeps no miss as final, so a run
+  that appears late gets the op once. After the window, the relay reads
+  the miss as final, and the request fails `target_unknown`.
 - A drain of a file reads 64 pages of 64 rows at most. The next drain
   resumes after the last row, and wraps to the oldest row at the end. So
   pending awaits of live runs never hide a later row. The sweep keeps a
