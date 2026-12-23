@@ -19,6 +19,19 @@
 //!
 //! The history page and the timed history read the stored rows with no
 //! function. So an operator read sees the envelopes, as on Postgres.
+//!
+//! The codec columns of a run use two more functions, as the Postgres
+//! `PayloadCodecs::encode_column` and `decode_column` do:
+//!
+//! - [`ENCODE_COLUMN`] wraps the bound value of each write of a codec
+//!   column. It encodes under the active key while column encoding is on.
+//!   While it is off, it puts a value with the shape of an envelope in an
+//!   identity envelope. So no read takes that value for an envelope.
+//! - [`DECODE_COLUMN`] wraps the column of each engine read. A cell with no
+//!   envelope comes back as it is, so a row written in clear still reads.
+//!
+//! Each function takes `NULL` to `NULL`. An operator read selects the bare
+//! column, so it sees the stored envelope.
 
 use autumn_harvest::WorkflowEvent;
 use autumn_harvest::payload_codec::PayloadCodecs;
@@ -32,6 +45,12 @@ pub const ENCODE_EVENT: &str = "harvest_encode_event";
 
 /// The SQL function that decodes the stored text of one event for a replay.
 pub const DECODE_EVENT: &str = "harvest_decode_event";
+
+/// The SQL function that encodes one codec-column value for a write.
+pub const ENCODE_COLUMN: &str = "harvest_encode_column";
+
+/// The SQL function that decodes one stored codec-column cell for a read.
+pub const DECODE_COLUMN: &str = "harvest_decode_column";
 
 /// Put `codecs` on `conn`. A second call replaces the codecs of the first.
 ///
@@ -51,12 +70,32 @@ pub fn install(conn: &Connection, codecs: PayloadCodecs) -> SqliteResult<()> {
             .map(|encoded| encoded.unwrap_or_else(|| text.to_owned()))
             .map_err(user_error)
     })?;
-    let decoder = codecs;
+    let decoder = codecs.clone();
     conn.create_scalar_function(DECODE_EVENT, 1, flags, move |ctx| {
         let text = event_text(ctx)?;
         decode(&decoder, text)
             .map(|decoded| decoded.unwrap_or_else(|| text.to_owned()))
             .map_err(user_error)
+    })?;
+    let column_encoder = codecs.clone();
+    conn.create_scalar_function(ENCODE_COLUMN, 1, flags, move |ctx| {
+        column_text(ctx)?
+            .map(|text| {
+                encode_column(&column_encoder, text)
+                    .map(|encoded| encoded.unwrap_or_else(|| text.to_owned()))
+                    .map_err(user_error)
+            })
+            .transpose()
+    })?;
+    let column_decoder = codecs;
+    conn.create_scalar_function(DECODE_COLUMN, 1, flags, move |ctx| {
+        column_text(ctx)?
+            .map(|text| {
+                decode_column(&column_decoder, text)
+                    .map(|decoded| decoded.unwrap_or_else(|| text.to_owned()))
+                    .map_err(user_error)
+            })
+            .transpose()
     })?;
     Ok(())
 }
@@ -77,6 +116,20 @@ fn event_text<'a>(ctx: &'a Context<'_>) -> rusqlite::Result<&'a str> {
         let kind = value.data_type();
         rusqlite::Error::UserFunctionError(
             format!("event_json is {kind}, not text: {error}").into(),
+        )
+    })
+}
+
+/// The text argument of a column function. `None` for `NULL`.
+fn column_text<'a>(ctx: &'a Context<'_>) -> rusqlite::Result<Option<&'a str>> {
+    let value = ctx.get_raw(0);
+    if value.data_type() == rusqlite::types::Type::Null {
+        return Ok(None);
+    }
+    value.as_str().map(Some).map_err(|error| {
+        let kind = value.data_type();
+        rusqlite::Error::UserFunctionError(
+            format!("a codec column is {kind}, not text: {error}").into(),
         )
     })
 }
@@ -136,6 +189,52 @@ fn decode(
     }
     let event = codecs.decode_event(serde_json::from_str(text)?)?;
     Ok(Some(serde_json::to_string(&event)?))
+}
+
+/// The encoded text of the column value `text`, or `None` when it stays as
+/// it is.
+///
+/// With column encoding off, only a value that names the envelope key can
+/// change. So every other value skips the parse.
+fn encode_column(
+    codecs: &PayloadCodecs,
+    text: &str,
+) -> autumn_harvest::error::HarvestResult<Option<String>> {
+    if !codecs.column_encoding() && !names_the_envelope_key(text) {
+        return Ok(None);
+    }
+    let value: serde_json::Value = serde_json::from_str(text)?;
+    Ok(Some(serde_json::to_string(&codecs.encode_column(&value)?)?))
+}
+
+/// The decoded text of the stored cell `text`, or `None` when it holds no
+/// envelope.
+fn decode_column(
+    codecs: &PayloadCodecs,
+    text: &str,
+) -> autumn_harvest::error::HarvestResult<Option<String>> {
+    if !names_the_envelope_key(text) {
+        return Ok(None);
+    }
+    let value: serde_json::Value = serde_json::from_str(text)?;
+    Ok(Some(serde_json::to_string(&codecs.decode_column(&value)?)?))
+}
+
+/// Decode the stored cell `text` of a codec column under `codecs`, with no
+/// codec function.
+///
+/// An embedder connection has no codec function. Its replay load decodes
+/// the run input here.
+///
+/// # Errors
+///
+/// Returns the error of the codec function when a codec cannot decode the
+/// cell. Returns a JSON error when the text is not JSON.
+pub fn decode_stored_column(codecs: &PayloadCodecs, text: &str) -> SqliteResult<serde_json::Value> {
+    Ok(match decode_column(codecs, text).map_err(user_error)? {
+        Some(decoded) => serde_json::from_str(&decoded)?,
+        None => serde_json::from_str(text)?,
+    })
 }
 
 /// Decode the stored event `text` under `codecs`, with no codec function.

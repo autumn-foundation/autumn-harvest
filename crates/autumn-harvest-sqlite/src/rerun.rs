@@ -46,8 +46,9 @@ pub struct RerunSource {
 pub fn source_row(conn: &Connection, exec: ExecutionId) -> SqliteResult<Option<RerunSource>> {
     let row = conn
         .prepare_cached(
-            "SELECT state, workflow_name, workflow_id, input_json, memo, search_attrs, \
-               schedule_name, scheduled_for, completion_callbacks, context_headers \
+            "SELECT state, workflow_name, workflow_id, harvest_decode_column(input_json), \
+               harvest_decode_column(memo), search_attrs, schedule_name, scheduled_for, \
+               completion_callbacks, context_headers \
              FROM harvest_executions WHERE exec_id = ?1",
         )?
         .query_row(params![exec.to_string()], |r| {

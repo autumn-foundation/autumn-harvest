@@ -4,8 +4,9 @@
 //! caller. A read decodes its response copies only. It never writes a
 //! decoded value back.
 //!
-//! The stored history holds codec envelopes. The run columns hold plain
-//! values on this backend, so a read decodes only the event payloads.
+//! The stored history holds codec envelopes. With column encoding on, the
+//! input, the output and the memo of a run hold envelopes too. The describe
+//! read and the result read decode them, as on Postgres.
 
 use autumn_harvest::ExecutionId;
 use autumn_harvest::audit::{OP_PAYLOAD_DECODE_READ, STATUS_SUCCEEDED, TARGET_WORKFLOW};

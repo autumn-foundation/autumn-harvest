@@ -1196,3 +1196,18 @@ Postgres, a DAG trigger stamps its run with the DAG schedule and the
 origin. So the origin filter of the schedule run history missed the run.
 `trigger_dag` now records the origin and no slot, as on Postgres. Test:
 `a_trigger_records_the_manual_trigger_origin`.
+
+**SQLite encodes the run columns under column encoding.** On Postgres,
+`encode_payload_columns` encodes the input, the output and the memo of a
+run and each signal payload. On SQLite these columns held plain values,
+and `set_payload_codecs` logged a warning. Now `set_column_encoding` on the
+codecs of a SQLite runtime encodes them at each write site, and each engine
+read decodes them. With it off, a value with the shape of an envelope goes
+in an identity envelope. An old plain row still reads. The rotation sweep
+and its census cover the new columns. The plugin describe and result
+routes decode them for an admin under `decode_payloads_on_read`, and
+`HarvestSqlite::result` decodes the output. The warning is gone. The
+context headers, the task rows, the schedule inputs and the start buffers
+stay plain (#2945). Tests: the `payload_codec` suite of the SQLite crate,
+`the_sweep_re_encrypts_the_run_columns` and `payload_codec_parity` of
+`sqlite_plugin`.

@@ -497,11 +497,17 @@ fn assert_envelope_cell(cell: &str, what: &str) {
         is_codec_envelope(&value),
         "{what} is not an envelope: {cell}"
     );
-    assert_eq!(
-        value["_harvest_codec_envelope"]["codec_id"],
-        json!("reverse"),
-        "{what}: {cell}"
-    );
+    assert_eq!(codec_id(&value), json!("reverse"), "{what}: {cell}");
+}
+
+/// The codec id of an envelope, in the nested or the flat shape.
+fn codec_id(envelope: &Value) -> Value {
+    let nested = &envelope["_harvest_codec_envelope"]["codec_id"];
+    if nested.is_null() {
+        envelope["codec_id"].clone()
+    } else {
+        nested.clone()
+    }
 }
 
 /// Assert that `cell` holds `expected` as plain JSON.
@@ -631,7 +637,8 @@ fn lookalike() -> Value {
     })
 }
 
-/// Returns its input.
+/// Returns its input. A workflow body is async by contract.
+#[allow(clippy::unused_async)]
 #[workflow]
 async fn mirror_wf(_ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
     Ok(input)
@@ -653,11 +660,7 @@ async fn an_envelope_shaped_value_is_escaped_in_its_column() {
     let cells = run_cells(&path, exec);
     for (cell, what) in [(cells.input, "input"), (cells.output.unwrap(), "output")] {
         let value: Value = serde_json::from_str(&cell).unwrap();
-        assert_eq!(
-            value["_harvest_codec_envelope"]["codec_id"],
-            json!("identity"),
-            "{what}: {cell}"
-        );
+        assert_eq!(codec_id(&value), json!("identity"), "{what}: {cell}");
     }
     assert!(
         matches!(rt.outcome(exec).unwrap(), ExecutionOutcome::Completed(ref output) if *output == lookalike())

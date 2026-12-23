@@ -534,6 +534,23 @@ impl SqliteReader {
         crate::codec::install(&self.conn, codecs)
     }
 
+    /// Decode one stored codec-column cell with the codecs of this reader.
+    ///
+    /// A cell with no envelope comes back as it is. A client read of a run
+    /// result uses it, as the Postgres `WorkflowHandle` decodes with its own
+    /// codecs. An operator read keeps the stored cell.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] when a codec cannot decode the cell.
+    pub fn decode_column(&self, cell: &serde_json::Value) -> SqliteResult<serde_json::Value> {
+        let text: String = self
+            .conn
+            .prepare_cached("SELECT harvest_decode_column(?1)")?
+            .query_row([cell.to_string()], |row| row.get(0))?;
+        Ok(serde_json::from_str(&text)?)
+    }
+
     /// Calls `observe` after each statement that this reader finishes, as
     /// [`SqliteRuntime::observe_statements`](crate::SqliteRuntime::observe_statements)
     /// does for a runtime.

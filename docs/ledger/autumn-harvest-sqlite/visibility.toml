@@ -1,5 +1,12 @@
 # Ledger profiles for `crates/autumn-harvest-sqlite/src/visibility.rs`. See `docs/ledger/README.md`.
 
+["SqliteReader::decode_column"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = []
+measured = "unmeasured"
+
 ["present_columns"]
 driver = "per_request"
 backend = ["sqlite"]

@@ -542,7 +542,7 @@ pub struct RedriveRun {
 pub fn redrive_run(conn: &Connection, exec: ExecutionId) -> SqliteResult<Option<RedriveRun>> {
     let row = conn
         .prepare_cached(
-            "SELECT state, input_json, execution_timeout_ms, sla_ms \
+            "SELECT state, harvest_decode_column(input_json), execution_timeout_ms, sla_ms \
              FROM harvest_executions WHERE exec_id = ?1",
         )?
         .query_row(params![exec.to_string()], |r| {

@@ -34,6 +34,18 @@ fn lookalike() -> Value {
     })
 }
 
+/// The read of [`lookalike`] from a codec column for an admin.
+///
+/// The column read removes the identity layer, then decodes the value
+/// again, as the Postgres `decode_column_lossy` does (issue #2054). The
+/// lookalike names a codec that the plugin does not have, so the second
+/// pass gives a marker, on both backends.
+fn lookalike_column_read() -> Value {
+    json!({
+        "_harvest_undecodable": { "codec_id": "plain-vendor", "reason": "unknown_codec" }
+    })
+}
+
 const DECODE_OP: &str = "payload.decode_read";
 
 fn plugin(harvest_file: &Path) -> HarvestPlugin {
@@ -196,8 +208,14 @@ async fn describe_and_history_pages_emit_decoded_payloads() {
     let described = get(&client, &format!("/workflows/{exec}")).await;
     assert_eq!(described.status, 200, "{described:?}");
     assert_eq!(described.body["history"][0]["data"]["input"], lookalike());
-    assert_eq!(described.body["execution"]["input"], lookalike());
-    assert_eq!(described.body["execution"]["output"], lookalike());
+    assert_eq!(
+        described.body["execution"]["input"],
+        lookalike_column_read()
+    );
+    assert_eq!(
+        described.body["execution"]["output"],
+        lookalike_column_read()
+    );
     let rows = decode_audit_rows(&client, &exec).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["route_or_command"], "GET /workflows/{id}");
@@ -294,7 +312,8 @@ async fn non_admin_request_on_ungated_route_receives_encoded_payloads() {
 
 /// The result route decodes the output for an admin with the flag on, and
 /// writes one audit row, as the Postgres `respond_with_workflow_result`
-/// does. The Rust handle decodes the output with its own codecs.
+/// does. The Rust handle decodes the output with its own codecs. Its decode
+/// is strict, so it removes the identity layer only.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_result_route_decodes_the_output_for_an_admin() {
     let dir = tempfile::tempdir().unwrap();
@@ -306,7 +325,7 @@ async fn the_result_route_decodes_the_output_for_an_admin() {
     let exec = completed(&client, &lookalike()).await;
     let result = get(&client, &format!("/workflows/{exec}/result")).await;
     assert_eq!(result.status, 200, "{result:?}");
-    assert_eq!(result.body["output"], lookalike(), "{result:?}");
+    assert_eq!(result.body["output"], lookalike_column_read(), "{result:?}");
     let rows = decode_audit_rows(&client, &exec).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["route_or_command"], "GET /workflows/{id}/result");
