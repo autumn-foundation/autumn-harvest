@@ -916,6 +916,61 @@ that limit. Tests: `a_bound_keeps_every_digit_against_a_stored_integer`,
 `a_decimal_reads_its_integer_neighbours_exactly` and the list tests
 above.
 
+**The SQLite pinned list names the queue of each run.**
+`GET /workers/{worker_id}/pinned` read each run of a driven file, then gave
+every row the queue `default`. The start stores the queue of the run, and
+the Postgres list reads it. The SQLite listing now reads `queue_name` from
+the run, and the pinned row takes it with the stored state. A file from
+before the column reads `default`. Test:
+`pinned_names_the_queue_of_each_run`. The Postgres handler reads the stored
+queue already, so the fix is on SQLite only.
+
+**A SQLite worker names the work of its tenant files.** In a per-tenant
+deployment the heartbeat counts the tasks of each open tenant file, but a
+tenant file has no shard. `GET /workers/{worker_id}` and its pinned list
+read the files of the shards only, so they read the control file and named
+no tenant work. The registry row now keeps a `driven_files` list with each
+driven file, the tenant files included, and the routes read it. An open of
+a control database from an older build adds the column, and an open that
+loses the race to add it still starts. Tests:
+`a_worker_names_the_work_of_each_tenant_file_it_drives` and
+`a_column_add_after_a_stale_check_still_opens_the_registry`. Tenant files
+exist only in SQLite, so this has no Postgres twin.
+
+**A SQLite worker that lost a file names none of its work.** A crashed
+process keeps its last registry row. A sibling can drive its slot before
+the row goes stale, and `GET /workers/{worker_id}` and its pinned list then
+named the tasks and runs of the new driver under the crashed worker. The
+pinned list also kept runs past their `sticky_until`. A read now keeps a
+file of a row only while the worker still drives it. A stale or `Stopped`
+worker names none. Under a slot owner the ownership row must name the
+owner, the epoch of the file and a live lease. The process of the read
+drops another worker's claim on a file that it drives itself. A newer epoch
+or heartbeat on another row takes the file. A pinned list past its
+`sticky_until` is empty. Tests:
+`a_worker_that_lost_its_slot_names_none_of_its_work`,
+`a_lapsed_worker_pins_no_run` and the unit tests of `still_driven`.
+Postgres attributes a task through its own `worker_id` and
+`sticky_worker_id` columns, and a reclaim clears both. So a Postgres row
+never names the work of another worker, and Postgres needs no change.
+
+
+**A SQLite standby waits for the schedule handoff before its slots open.**
+At the first boot in slot mode, a standby process could see the lock of
+the owner before the owner committed the move of the code schedules. It
+then loaded an empty or partial handoff set, and its slots ran a paused
+schedule with the code values. The owner now moves each schedule and
+writes a mark of a complete handoff in one transaction, also when no
+schedule moves. The standby reads the control file with a capped backoff
+until it sees the mark, and only then opens its slot files. A read error
+keeps it waiting. A control file whose owner predates the mark is complete
+when it holds no code schedule of the slot files. A slot also refuses to
+open while no complete handoff set has loaded. A boot outside slot mode
+deletes the mark. Tests: `a_standby_waits_for_the_handoff_of_the_code_schedules`,
+`the_mark_commits_with_the_moves`, `a_failed_move_writes_no_mark` and
+`a_slot_holds_a_schedule_until_the_handoff_set_loads`. The slot fleet and
+its standby exist only in SQLite, so this has no Postgres twin.
+
 **The canary tests read the SQLite schedule contract.** SQLite now stores
 the Postgres probe schedule, which asks for every writable shard. One file
 fires it once. A plugin test still expected a refusal. It now stores both

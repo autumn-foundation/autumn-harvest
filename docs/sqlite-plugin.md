@@ -600,8 +600,11 @@ its slot:
 
 **The first boot in slot mode moves each code schedule off the control
 file.** One transaction on the control file keeps the pause and the
-override of the old row in a handoff row, and deletes the old row. Each
-boot reads the handoff rows before any slot file opens. Each slot file that
+override of the old row in a handoff row, and deletes the old row. The
+same transaction writes the mark of a complete handoff. Each boot reads the
+handoff rows before any slot file opens. A standby process waits for the
+handoff to commit before its slot files open, also when it sees the lock of
+the owner first. Each slot file that
 the schedule targets registers it. Then one transaction applies the pause
 and the override, and records the take. So a crash loses no operator state,
 and a restart does not restore an old pause over a later change. A crash
@@ -2049,6 +2052,24 @@ and the drain audit rows follow Postgres.
 - **`shard_assignments` names the files that the process drives.** Each
   slot file adds its shard, and the control file adds `65535` in slot mode.
   A single file is shard `0`. A tenant file adds no shard.
+- **`driven_files` names each driven file, the tenant files included.**
+  The row keeps the control file, each slot file and each tenant file.
+  Under a slot owner a file also keeps the ownership epoch of its slot.
+  `GET /workers/{id}` and `GET /workers/{id}/pinned` read the files that it
+  names, so a tenant run counts on the worker that drives its file. A row
+  from an older build names no file, so the routes read its shards.
+- **A lost file ends the attribution.** A crashed process keeps its last
+  row, and a sibling can drive its files before the row goes stale. So the
+  detail and the pinned list keep a file of the row only while the worker
+  still drives it:
+  - A `Stopped` or stale worker names no task and pins no run.
+  - Under a slot owner, the ownership row of the slot must name the owner
+    of the worker, the epoch of the file and a live lease.
+  - The process that serves the read knows its own files. A file that it
+    drives is no file of another worker. The worker itself names only the
+    files that it drives now.
+  - Another row that names the file with a newer epoch, or with a newer
+    heartbeat when an epoch is missing, takes the file.
 - **A row goes stale on two signs.** Its heartbeat is older than twice the
   heartbeat interval, and its beat counter stays the same for that window
   on the monotonic clock of the reader. So a step of a wall clock does not
@@ -2067,7 +2088,9 @@ and the drain audit rows follow Postgres.
   unavailable shard. The list then answers the Postgres partial envelope.
 - **Pinned runs are the running runs of the driven files.** A SQLite file
   has no sticky lease, so `sticky_until` is the heartbeat plus the stale
-  window, capped at the drain deadline. `queue_name` is `default`.
+  window, capped at the drain deadline. Once that time passes, the list is
+  empty, as a Postgres row past its sticky lease. Each row reads its
+  `state` and its `queue_name` from the run, as on Postgres.
 - `in_use_sessions` reads `0`. The session routes read the sessions of
   each file.
 

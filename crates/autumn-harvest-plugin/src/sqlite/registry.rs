@@ -2,11 +2,13 @@
 //!
 //! Each process of an app writes one row of `harvest_fleet_workers`. The
 //! row has the columns of the Postgres `harvest_workers` table, so the
-//! `/workers` routes answer with the Postgres types. Four columns are new:
+//! `/workers` routes answer with the Postgres types. Five columns are new:
 //!
 //! - `owner` names the slot owner of the host, or the host name.
 //! - `pid` is the id of the process on its host.
 //! - `beat` grows by one with each heartbeat.
+//! - `driven_files` names each file that the process drives, the tenant
+//!   files included. `shard_assignments` names no tenant file.
 //! - `scheduler` is `1` when the process fires schedules. A process with
 //!   `harvest.scheduler_enabled = false` writes `0`. An older build writes
 //!   no value, so its row keeps the default `1` and reports as before.
@@ -25,7 +27,7 @@ use autumn_web::db::RuntimeConnection;
 
 /// DDL of the registry table on the control database.
 ///
-/// The table has 20 columns. It keeps the Diesel width rule, although no
+/// The table has 21 columns. It keeps the Diesel width rule, although no
 /// `table!` reads it.
 pub const SCHEMA_SQL: &str = "\
 CREATE TABLE IF NOT EXISTS harvest_fleet_workers (
@@ -49,8 +51,18 @@ CREATE TABLE IF NOT EXISTS harvest_fleet_workers (
     owner                   TEXT    NOT NULL,
     pid                     BIGINT  NOT NULL,
     beat                    BIGINT  NOT NULL DEFAULT 0,
+    driven_files            TEXT    NOT NULL DEFAULT '[]',
     scheduler               INTEGER NOT NULL DEFAULT 1
 );";
+
+/// Whether the table has the `driven_files` column. A table from an older
+/// build has none.
+const HAS_DRIVEN_FILES_SQL: &str = "SELECT COUNT(*) AS n \
+     FROM pragma_table_info('harvest_fleet_workers') WHERE name = 'driven_files'";
+
+/// Add the `driven_files` column to a table from an older build.
+const ADD_DRIVEN_FILES_SQL: &str = "ALTER TABLE harvest_fleet_workers \
+     ADD COLUMN driven_files TEXT NOT NULL DEFAULT '[]'";
 
 /// Whether the registry table has the `scheduler` column. A table of an
 /// older build lacks it.
@@ -66,12 +78,13 @@ const ADD_SCHEDULER_SQL: &str =
 const BEAT_SQL: &str = "INSERT INTO harvest_fleet_workers \
      (worker_id, started_at, last_heartbeat_at, queues, shard_assignments, max_concurrency, \
       in_flight_count, host, version, build_id, deployment_name, labels, \
-      max_concurrent_sessions, in_use_sessions, owner, pid, scheduler, beat) \
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1) \
+      max_concurrent_sessions, in_use_sessions, owner, pid, beat, driven_files, scheduler) \
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?) \
      ON CONFLICT (worker_id) DO UPDATE SET \
       last_heartbeat_at = excluded.last_heartbeat_at, \
       queues = excluded.queues, \
       shard_assignments = excluded.shard_assignments, \
+      driven_files = excluded.driven_files, \
       max_concurrency = excluded.max_concurrency, \
       in_flight_count = excluded.in_flight_count, \
       labels = excluded.labels, \
@@ -84,7 +97,8 @@ const BEAT_SQL: &str = "INSERT INTO harvest_fleet_workers \
 /// `scheduler`.
 const COLUMNS: &str = "worker_id, started_at, last_heartbeat_at, queues, shard_assignments, \
      max_concurrency, in_flight_count, host, version, status, drain_deadline_at, build_id, \
-     deployment_name, labels, max_concurrent_sessions, in_use_sessions, owner, beat, scheduler";
+     deployment_name, labels, max_concurrent_sessions, in_use_sessions, owner, beat, driven_files, \
+     scheduler";
 
 /// Mark a row `Draining` with a deadline. A `Stopped` row stays.
 const DRAIN_SQL: &str = "UPDATE harvest_fleet_workers \
@@ -97,7 +111,8 @@ const DEADLINE_SQL: &str = "UPDATE harvest_fleet_workers SET drain_deadline_at =
 
 /// Mark a row `Stopped`. It drives no file and runs no task from now on.
 const STOP_SQL: &str = "UPDATE harvest_fleet_workers \
-     SET status = 'Stopped', shard_assignments = '[]', in_flight_count = 0, \
+     SET status = 'Stopped', shard_assignments = '[]', driven_files = '[]', \
+      in_flight_count = 0, \
       last_heartbeat_at = ?, beat = beat + 1 \
      WHERE worker_id = ?";
 
@@ -141,6 +156,9 @@ pub struct Stored {
     pub owner: String,
     #[diesel(sql_type = BigInt)]
     pub beat: i64,
+    /// The JSON list of the files that the process drives.
+    #[diesel(sql_type = Text)]
+    pub driven_files: String,
     /// `1` when the process fires schedules, `0` when it does not.
     #[diesel(sql_type = Integer)]
     pub scheduler: i32,
@@ -173,6 +191,8 @@ pub struct Beat {
     pub in_use_sessions: i32,
     pub owner: String,
     pub pid: i64,
+    /// The JSON list of the files that the process drives.
+    pub driven_files: String,
     /// Whether the process fires schedules.
     pub scheduler: bool,
 }
@@ -184,8 +204,7 @@ pub struct WorkerRegistry {
 }
 
 impl WorkerRegistry {
-    /// The registry on `pool`. It creates the table, and adds the
-    /// `scheduler` column to a table of an older build.
+    /// The registry on `pool`. It creates the table.
     ///
     /// # Errors
     ///
@@ -198,6 +217,9 @@ impl WorkerRegistry {
         conn.batch_execute(SCHEMA_SQL)
             .await
             .map_err(|error| format!("worker registry: {error}"))?;
+        if !has_driven_files(&mut conn).await? {
+            add_missing_driven_files(&mut conn).await?;
+        }
         if !has_scheduler_column(&mut conn).await? {
             add_missing_scheduler_column(&mut conn).await?;
         }
@@ -241,6 +263,7 @@ impl WorkerRegistry {
             .bind::<Integer, _>(beat.in_use_sessions)
             .bind::<Text, _>(beat.owner.clone())
             .bind::<BigInt, _>(beat.pid)
+            .bind::<Text, _>(beat.driven_files.clone())
             .bind::<Integer, _>(i32::from(beat.scheduler))
             .execute(&mut conn)
             .await
@@ -335,6 +358,37 @@ impl WorkerRegistry {
     }
 }
 
+/// Whether the registry table has the `driven_files` column.
+async fn has_driven_files(conn: &mut RuntimeConnection) -> Result<bool, String> {
+    #[derive(diesel::QueryableByName)]
+    struct Count {
+        #[diesel(sql_type = BigInt)]
+        n: i64,
+    }
+    let found: Vec<Count> = diesel::sql_query(HAS_DRIVEN_FILES_SQL)
+        .load(conn)
+        .await
+        .map_err(|error| format!("worker registry: {error}"))?;
+    Ok(found.first().is_some_and(|count| count.n > 0))
+}
+
+/// Add the `driven_files` column that a check found missing.
+///
+/// Each process of a fleet opens the shared control database. Another
+/// process can add the column between the check and this add. So a failed
+/// add is a success when the column is then in place. Without this, the
+/// process that loses the race does not start.
+async fn add_missing_driven_files(conn: &mut RuntimeConnection) -> Result<(), String> {
+    let Err(error) = conn.batch_execute(ADD_DRIVEN_FILES_SQL).await else {
+        return Ok(());
+    };
+    if has_driven_files(conn).await? {
+        Ok(())
+    } else {
+        Err(format!("worker registry: {error}"))
+    }
+}
+
 /// Whether the registry table has the `scheduler` column.
 async fn has_scheduler_column(conn: &mut RuntimeConnection) -> Result<bool, String> {
     #[derive(diesel::QueryableByName)]
@@ -370,20 +424,33 @@ async fn add_missing_scheduler_column(conn: &mut RuntimeConnection) -> Result<()
 mod tests {
     use super::*;
 
-    /// The registry table of a build before the `scheduler` column.
-    const OLDER_SCHEMA_SQL: &str = "CREATE TABLE harvest_fleet_workers (
-        worker_id TEXT PRIMARY KEY, started_at BIGINT NOT NULL,
-        last_heartbeat_at BIGINT NOT NULL, queues TEXT NOT NULL DEFAULT '[]',
-        shard_assignments TEXT NOT NULL DEFAULT '[]',
-        max_concurrency INTEGER NOT NULL DEFAULT 0,
-        in_flight_count INTEGER NOT NULL DEFAULT 0, host TEXT NOT NULL, version TEXT,
-        status TEXT NOT NULL DEFAULT 'Active', drain_deadline_at BIGINT,
-        build_id TEXT NOT NULL DEFAULT '', deployment_name TEXT,
-        labels TEXT NOT NULL DEFAULT '{}',
-        max_concurrent_sessions INTEGER NOT NULL DEFAULT 0,
-        in_use_sessions INTEGER NOT NULL DEFAULT 0, owner TEXT NOT NULL,
-        pid BIGINT NOT NULL, beat BIGINT NOT NULL DEFAULT 0
-    )";
+    /// The registry table of a build before `driven_files`.
+    const OLDER_SCHEMA_SQL: &str = "\
+CREATE TABLE harvest_fleet_workers (
+    worker_id               TEXT    PRIMARY KEY,
+    started_at              BIGINT  NOT NULL,
+    last_heartbeat_at       BIGINT  NOT NULL,
+    queues                  TEXT    NOT NULL DEFAULT '[]',
+    shard_assignments       TEXT    NOT NULL DEFAULT '[]',
+    max_concurrency         INTEGER NOT NULL DEFAULT 0,
+    in_flight_count         INTEGER NOT NULL DEFAULT 0,
+    host                    TEXT    NOT NULL,
+    version                 TEXT,
+    status                  TEXT    NOT NULL DEFAULT 'Active'
+                            CHECK (status IN ('Active', 'Draining', 'Stopped')),
+    drain_deadline_at       BIGINT,
+    build_id                TEXT    NOT NULL DEFAULT '',
+    deployment_name         TEXT,
+    labels                  TEXT    NOT NULL DEFAULT '{}',
+    max_concurrent_sessions INTEGER NOT NULL DEFAULT 0,
+    in_use_sessions         INTEGER NOT NULL DEFAULT 0,
+    owner                   TEXT    NOT NULL,
+    pid                     BIGINT  NOT NULL,
+    beat                    BIGINT  NOT NULL DEFAULT 0
+);
+INSERT INTO harvest_fleet_workers
+    (worker_id, started_at, last_heartbeat_at, host, owner, pid)
+    VALUES ('older', 1, 1, 'h', 'h', 1);";
 
     fn control(dir: &std::path::Path) -> Pool<RuntimeConnection> {
         autumn_web::db::create_pool(&autumn_web::config::DatabaseConfig {
@@ -394,14 +461,14 @@ mod tests {
         .expect("a url gives a pool")
     }
 
-    fn beat(worker_id: &str, scheduler: bool) -> Beat {
+    fn beat(worker_id: &str, driven_files: &str, scheduler: bool) -> Beat {
         Beat {
             worker_id: worker_id.to_owned(),
             started_at: 1,
             now: 2,
             queues: "[]".to_owned(),
             shard_assignments: "[]".to_owned(),
-            max_concurrency: 0,
+            max_concurrency: 1,
             in_flight_count: 0,
             host: "h".to_owned(),
             version: None,
@@ -412,14 +479,15 @@ mod tests {
             in_use_sessions: 0,
             owner: "h".to_owned(),
             pid: 1,
+            driven_files: driven_files.to_owned(),
             scheduler,
         }
     }
 
-    /// Each process of a fleet opens the shared control database. Two opens
-    /// can both find the column missing, and then only one add succeeds.
-    /// The open that loses the race must still start. A row of the older
-    /// build keeps the default, so it still reports a scheduler.
+    /// Each process of a fleet opens the shared control database. Two
+    /// opens can both find the column missing, and then only one add
+    /// succeeds. The open that loses the race must still start. A row of
+    /// the older table reads as a row with no driven file.
     #[tokio::test]
     async fn a_column_add_after_a_stale_check_still_opens_the_registry() {
         let dir = tempfile::tempdir().unwrap();
@@ -428,15 +496,45 @@ mod tests {
         conn.batch_execute(OLDER_SCHEMA_SQL)
             .await
             .expect("the older table");
-        conn.batch_execute(
-            "INSERT INTO harvest_fleet_workers \
-             (worker_id, started_at, last_heartbeat_at, host, owner, pid) \
-             VALUES ('old', 1, 2, 'h', 'h', 1)",
-        )
-        .await
-        .expect("a row of the older build");
-        assert!(!has_scheduler_column(&mut conn).await.unwrap());
+        assert!(!has_driven_files(&mut conn).await.unwrap());
+        add_missing_driven_files(&mut conn)
+            .await
+            .expect("the first add");
+        // The second open checked before the first add, so it adds again.
+        add_missing_driven_files(&mut conn)
+            .await
+            .expect("an add that finds the column in place succeeds");
+        drop(conn);
 
+        let registry = WorkerRegistry::open(pool).await.expect("the registry");
+        let older = registry.row("older").await.unwrap().expect("the row");
+        assert_eq!(older.driven_files, "[]");
+        let files = r#"[{"file":"tenant:acme"}]"#;
+        let stored = registry
+            .beat(&beat("new", files, true))
+            .await
+            .unwrap()
+            .expect("the row");
+        assert_eq!(stored.driven_files, files);
+        registry.stop("new", 3).await.unwrap();
+        let stopped = registry.row("new").await.unwrap().expect("the row");
+        assert_eq!(stopped.driven_files, "[]");
+    }
+
+    /// A process with the scheduler off writes `0`, so shard health counts
+    /// it as no scheduler. The `scheduler` add has the same race as the
+    /// `driven_files` add, and the open that loses it must still start. A
+    /// row of the older build keeps the default, so it still reports a
+    /// scheduler.
+    #[tokio::test]
+    async fn the_scheduler_column_add_tolerates_a_racing_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = control(dir.path());
+        let mut conn = pool.get().await.expect("a connection");
+        conn.batch_execute(OLDER_SCHEMA_SQL)
+            .await
+            .expect("the older table");
+        assert!(!has_scheduler_column(&mut conn).await.unwrap());
         add_missing_scheduler_column(&mut conn)
             .await
             .expect("the first add");
@@ -447,16 +545,16 @@ mod tests {
         drop(conn);
 
         let registry = WorkerRegistry::open(pool).await.expect("the registry");
-        let old = registry.row("old").await.unwrap().expect("the old row");
-        assert!(old.fires_schedules(), "an older row keeps the default");
+        let older = registry.row("older").await.unwrap().expect("the row");
+        assert!(older.fires_schedules(), "an older row keeps the default");
         let off = registry
-            .beat(&beat("off", false))
+            .beat(&beat("off", "[]", false))
             .await
             .unwrap()
             .expect("the row");
         assert!(!off.fires_schedules());
         let on = registry
-            .beat(&beat("off", true))
+            .beat(&beat("off", "[]", true))
             .await
             .unwrap()
             .expect("the row");

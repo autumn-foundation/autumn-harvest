@@ -24,6 +24,19 @@
 //! each slot file, so it cannot tell when the last slot took the state. The
 //! take rows make a kept handoff inert, and its target list keeps it off a
 //! slot that a later widening adds.
+//!
+//! The owner of the control file moves each schedule and writes the mark
+//! row of `harvest_schedule_handoff_marks` in one transaction. A standby
+//! process sees the lock of the owner before that transaction commits. So
+//! the standby reads [`state`] in one snapshot, and its slot files take
+//! the moved state only once the handoff is complete:
+//!
+//! ```text
+//! the mark row is there ───────────── complete, with each move
+//! no mark row, and no row of a ────── complete: an owner of an older
+//! schedule to move                    build moved each one, or none was there
+//! no mark row, and a row to move ──── not complete: wait for the owner
+//! ```
 
 use autumn_harvest::schedule_patch::WorkflowSchedulePatch;
 use autumn_harvest::types::ShardId;
@@ -81,6 +94,115 @@ pub fn hand_off(
     now: i64,
 ) -> SqliteResult<()> {
     let tx = conn.unchecked_transaction()?;
+    hand_off_in(&tx, workflow_name, targets, now)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Move each schedule of `moves` off the file, as [`hand_off`] does, then
+/// mark the handoff complete, in one transaction at `now`.
+///
+/// Each move names a workflow and its target slots. The mark commits with
+/// the moves, also when `moves` is empty. So a reader that sees the mark
+/// sees each move.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::ScheduleNotFound`] when a schedule of `moves`
+/// does not exist, and [`SqliteError::Sqlite`] when a write fails. Nothing
+/// is written then.
+pub fn hand_off_all(
+    conn: &Connection,
+    moves: &[(String, Vec<ShardId>)],
+    now: i64,
+) -> SqliteResult<()> {
+    let tx = conn.unchecked_transaction()?;
+    for (workflow_name, targets) in moves {
+        hand_off_in(&tx, workflow_name, targets, now)?;
+    }
+    tx.prepare_cached(
+        "INSERT OR REPLACE INTO harvest_schedule_handoff_marks (id, completed_at) \
+         VALUES (1, ?1)",
+    )?
+    .execute([now])?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Delete the mark of a complete handoff.
+///
+/// A file outside slot mode registers its code schedules again. So a later
+/// return to slot mode moves them again, and a standby waits for that move.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::Sqlite`] when the write fails.
+pub fn clear_mark(conn: &Connection) -> SqliteResult<()> {
+    conn.prepare_cached("DELETE FROM harvest_schedule_handoff_marks")?
+        .execute([])?;
+    Ok(())
+}
+
+/// The handoff state of a file, from one snapshot. See the
+/// [module docs](self).
+#[derive(Debug, Clone)]
+pub struct ScheduleHandoffState {
+    /// The owner of the file committed a complete handoff.
+    pub marked: bool,
+    /// The workflow names of the schedule rows that the file still holds.
+    pub schedules: Vec<String>,
+    /// Every handoff row of the file.
+    pub handoffs: Vec<ScheduleHandoff>,
+}
+
+/// Read the mark, the schedule names and the handoff rows of the file in
+/// one snapshot.
+///
+/// A table that an older file does not have reads as empty.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::Corrupt`] for a stored value that does not
+/// parse, and [`SqliteError::Sqlite`] when the read fails.
+pub fn state(conn: &Connection) -> SqliteResult<ScheduleHandoffState> {
+    let tx = conn.unchecked_transaction()?;
+    let marked = has_table(&tx, "harvest_schedule_handoff_marks")?
+        && tx
+            .prepare_cached("SELECT EXISTS (SELECT 1 FROM harvest_schedule_handoff_marks)")?
+            .query_row([], |row| row.get(0))?;
+    let schedules = tx
+        .prepare_cached("SELECT workflow_name FROM harvest_schedules ORDER BY workflow_name")?
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<Vec<String>, _>>()?;
+    let handoffs = if has_table(&tx, "harvest_schedule_handoffs")? {
+        list(&tx)?
+    } else {
+        Vec::new()
+    };
+    tx.commit()?;
+    Ok(ScheduleHandoffState {
+        marked,
+        schedules,
+        handoffs,
+    })
+}
+
+/// Whether the file holds the table `name`.
+fn has_table(conn: &Connection, name: &str) -> SqliteResult<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        )?
+        .query_row([name], |row| row.get(0))?)
+}
+
+/// The move of [`hand_off`], inside the transaction `tx`.
+fn hand_off_in(
+    tx: &Connection,
+    workflow_name: &str,
+    targets: &[ShardId],
+    now: i64,
+) -> SqliteResult<()> {
     let copied = tx
         .prepare_cached(
             "INSERT OR REPLACE INTO harvest_schedule_handoffs \
@@ -102,8 +224,7 @@ pub fn hand_off(
         return Err(SqliteError::ScheduleNotFound(workflow_name.to_string()));
     }
     // The copy above found the row, so the delete removes it.
-    schedule::delete_in(&tx, workflow_name)?;
-    tx.commit()?;
+    schedule::delete_in(tx, workflow_name)?;
     Ok(())
 }
 

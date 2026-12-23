@@ -32,7 +32,7 @@ const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 ///
 /// `exec_id`, `workflow_name` and `state` are not here. Every file has them,
 /// so a query fails on a table without them.
-const OPTIONAL_COLUMNS: [&str; 25] = [
+const OPTIONAL_COLUMNS: [&str; 26] = [
     "workflow_id",
     "started_at",
     "closed_at",
@@ -41,6 +41,7 @@ const OPTIONAL_COLUMNS: [&str; 25] = [
     "nd_blocked_at",
     "nd_block_reason",
     "nd_block_count",
+    "queue_name",
     "input_json",
     "output_json",
     "error",
@@ -420,6 +421,8 @@ pub struct ExecutionSummary {
     pub nd_block_reason: Stored<String>,
     /// The blocks since the last clean cycle. An older file has none.
     pub nd_block_count: Stored<i64>,
+    /// The task queue of the run. An older file has none.
+    pub queue_name: Stored<String>,
     /// How the run started, such as `rerun` or `fork`. A run of an older
     /// file has none.
     pub start_source: Stored<String>,
@@ -684,6 +687,20 @@ impl SqliteReader {
     /// parse, and [`SqliteError::Sqlite`] if the query fails.
     pub fn schedule_handoffs(&self) -> SqliteResult<Vec<crate::ScheduleHandoff>> {
         crate::schedule_handoff::list(&self.conn)
+    }
+
+    /// The mark of a complete handoff, the schedule names and the handoff
+    /// rows of this file, from one snapshot.
+    ///
+    /// A standby process reads it while a sibling drives the file. Its slot
+    /// files take the moved state only once the handoff is complete.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Corrupt`] for a stored value that does not
+    /// parse, and [`SqliteError::Sqlite`] if the query fails.
+    pub fn schedule_handoff_state(&self) -> SqliteResult<crate::ScheduleHandoffState> {
+        crate::schedule_handoff::state(&self.conn)
     }
 
     /// One page of the event history of `exec`, oldest first (issue #2489).
@@ -1517,6 +1534,7 @@ fn build_query(
         column("nd_blocked_at"),
         column("nd_block_reason"),
         column("nd_block_count"),
+        column("queue_name"),
         column("start_source"),
         column("start_source_ref"),
     ];
@@ -1801,8 +1819,9 @@ fn summary(row: &Row<'_>) -> SqliteResult<ExecutionSummary> {
         nd_blocked_at: time(row.get_ref(9)?),
         nd_block_reason: text(row.get_ref(10)?),
         nd_block_count: integer(row.get_ref(11)?),
-        start_source: text(row.get_ref(12)?),
-        start_source_ref: text(row.get_ref(13)?),
+        queue_name: text(row.get_ref(12)?),
+        start_source: text(row.get_ref(13)?),
+        start_source_ref: text(row.get_ref(14)?),
     })
 }
 
@@ -1813,25 +1832,25 @@ fn description(row: &Row<'_>) -> SqliteResult<ExecutionDescription> {
         start_source: summary.start_source.clone(),
         start_source_ref: summary.start_source_ref.clone(),
         summary,
-        input_json: text(row.get_ref(14)?),
-        output_json: text(row.get_ref(15)?),
-        error: text(row.get_ref(16)?),
-        owner: text(row.get_ref(17)?),
-        severity: text(row.get_ref(18)?),
-        triage_note: text(row.get_ref(19)?),
-        legal_hold_set_at: time(row.get_ref(20)?),
-        legal_hold_until: time(row.get_ref(21)?),
-        legal_hold_reason: text(row.get_ref(22)?),
-        legal_hold_actor: text(row.get_ref(23)?),
-        sla_ms: integer(row.get_ref(24)?),
-        sla_deadline_at: millis_time(row.get_ref(25)?),
-        sla_breached: match integer(row.get_ref(26)?) {
+        input_json: text(row.get_ref(15)?),
+        output_json: text(row.get_ref(16)?),
+        error: text(row.get_ref(17)?),
+        owner: text(row.get_ref(18)?),
+        severity: text(row.get_ref(19)?),
+        triage_note: text(row.get_ref(20)?),
+        legal_hold_set_at: time(row.get_ref(21)?),
+        legal_hold_until: time(row.get_ref(22)?),
+        legal_hold_reason: text(row.get_ref(23)?),
+        legal_hold_actor: text(row.get_ref(24)?),
+        sla_ms: integer(row.get_ref(25)?),
+        sla_deadline_at: millis_time(row.get_ref(26)?),
+        sla_breached: match integer(row.get_ref(27)?) {
             Stored::Value(flag) => Stored::Value(flag != 0),
             Stored::Null => Stored::Null,
             Stored::Unreadable => Stored::Unreadable,
         },
-        sla_breached_at: time(row.get_ref(27)?),
-        tenant: text(row.get_ref(28)?),
+        sla_breached_at: time(row.get_ref(28)?),
+        tenant: text(row.get_ref(29)?),
     })
 }
 

@@ -1190,7 +1190,7 @@ pub use crate::schedule::{
     schedule_id, schedule_id_on, schedule_key,
 };
 pub use crate::schedule_backfill::{BackfillLog, BackfillReport, BackfillRequest, ORIGIN_BACKFILL};
-pub use crate::schedule_handoff::{HandoffOverride, ScheduleHandoff};
+pub use crate::schedule_handoff::{HandoffOverride, ScheduleHandoff, ScheduleHandoffState};
 pub use crate::schedule_runs::{ScheduleRun, ScheduleRunCount, ScheduleRunFilter};
 pub use crate::session::{SessionRecord, SessionState};
 pub use crate::stalled::{StalledQuery, StalledRun};
