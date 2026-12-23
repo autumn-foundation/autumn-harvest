@@ -8,10 +8,12 @@
 //! ```text
 //! read  ──► a reader of the file, opened for the call and closed after it
 //! write ──► post (front id, file key, op) to the inbox: PENDING
-//!           driver of the file, each tick or at its open:
+//!           driver of the file, at the wake of the post, each tick or at
+//!           its open:
 //!             the applied set ──► the op through its own handle
 //!             ──► record the answer in the applied set ──► DONE
-//!           the front reads the DONE answer, or withdraws the row
+//!           the front reads the DONE answer at its wake, or withdraws
+//!           the row
 //! ```
 //!
 //! - The answer is the answer of the driver handle, error included. So the
@@ -48,8 +50,9 @@ pub const CONTROL_KEY: &str = "control";
 /// How long a front waits for the answer of the driver.
 const DEADLINE: Duration = Duration::from_secs(10);
 
-/// How often a front reads the inbox for its answer.
-const POLL: Duration = Duration::from_millis(25);
+/// How often a front reads the inbox for its answer with no wake. Each
+/// commit on the control database wakes the front before that.
+const POLL: Duration = Duration::from_millis(250);
 
 /// The seconds of the `Retry-After` header of a front that timed out.
 pub const RETRY_AFTER_SECS: u64 = 1;
@@ -344,6 +347,9 @@ impl Front {
     /// in time, or [`HarvestSqliteError::Remote`] when the inbox fails.
     async fn call(&self, op: FrontOp) -> Result<FrontAnswer, HarvestSqliteError> {
         let id = format!("front:{}", uuid::Uuid::new_v4());
+        // The wake comes first, so the DONE write of a fast driver is never
+        // lost between a read and a wait.
+        let mut wake = self.inbox.wake();
         self.inbox
             .post_front(&id, &self.key, self.routing_slot, &op)
             .await
@@ -367,7 +373,10 @@ impl Front {
                         key: self.key.clone(),
                     });
             }
-            tokio::time::sleep(POLL).await;
+            tokio::select! {
+                () = tokio::time::sleep(POLL) => {}
+                () = wake.changed() => {}
+            }
         }
     }
 

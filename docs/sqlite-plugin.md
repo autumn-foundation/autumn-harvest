@@ -507,8 +507,11 @@ directory `app.harvest-slots`.
   request for a slot file that a sibling drives goes through a front
   handle: its reads use a reader of the file, and its writes go to the
   sibling. A crash hands each slot file to the survivor on its next wake
-  sweep. See
-  [Two processes on one volume](sqlite-backend.md#two-processes-on-one-volume-issue-2948).
+  sweep. A commit on the control database wakes the inbox drain, the relay
+  and each waiting front of every process. See
+  [Two processes on one volume](sqlite-backend.md#two-processes-on-one-volume-issue-2948)
+  and
+  [The wake-up across processes](sqlite-backend.md#the-wake-up-across-processes-issue-2948).
 - **A process with `harvest.worker_enabled = false` is a front.** It drives
   no file and runs no task. It reads each file with a reader of its own,
   and it sends a start, a signal, a cancel, a terminate or an update to the

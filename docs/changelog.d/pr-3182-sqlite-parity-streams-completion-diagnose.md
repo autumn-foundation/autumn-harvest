@@ -550,6 +550,16 @@ answer `503`. The boot refuses a front only with no control database.
 Tests: the front cases of the `sqlite_plugin_processes` suite and
 `the_sqlite_driver_ignores_the_role_default`.
 
+**SQLite plugin processes wake each other across one control database.**
+Postgres wakes a worker with `LISTEN` and `NOTIFY`. Each SQLite plugin
+process now runs one watcher that reads `PRAGMA data_version` of the
+control database every 25 ms. A commit there wakes the inbox drain, the
+relay and each waiting front. So a front start reaches an idle driver at
+once, also with a tick of one minute. A post that rolls back sends no
+wake, and a post wakes the watcher after its commit only. The tick stays
+the floor, so a lost wake costs latency only. Tests: the wake cases of the
+`sqlite_plugin_processes` suite, twins of `notify_post_commit_tests`.
+
 **SQLite stamps a signal arrival on the runtime clock.** Each SQLite signal
 call stamped `received_at` from the wall clock. The drive arms a deadline
 timer on the runtime clock that `set_clock` sets. So after `set_clock`, a
