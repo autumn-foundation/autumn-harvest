@@ -2637,4 +2637,64 @@ mod tests {
             Some("signal")
         );
     }
+
+    /// A driver that claims a write and then gives no answer leaves the
+    /// front with `FrontUnanswered`, not `FrontTimeout`. The claim stops
+    /// the withdraw, so the front waits a second time, then gives up.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_claimed_write_with_no_answer_is_unanswered() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = autumn_web::db::create_pool(&autumn_web::config::DatabaseConfig {
+            url: Some(format!(
+                "sqlite://{}",
+                dir.path().join("control.db").display()
+            )),
+            ..autumn_web::config::DatabaseConfig::default()
+        })
+        .expect("pool")
+        .expect("a url gives a pool");
+        let inbox = Arc::new(
+            Inbox::open(pool, Duration::from_secs(40))
+                .await
+                .expect("the inbox table"),
+        );
+        let front = Front::new(Arc::clone(&inbox), CONTROL_KEY.to_owned(), -1);
+        let claimer = {
+            let inbox = Arc::clone(&inbox);
+            let control = dir.path().join("control.db");
+            tokio::spawn(async move {
+                let id = loop {
+                    let posted: Option<String> =
+                        rusqlite::Connection::open(&control).ok().and_then(|conn| {
+                            conn.query_row(
+                                "SELECT delivery_id FROM harvest_fleet_inbox",
+                                [],
+                                |row| row.get(0),
+                            )
+                            .ok()
+                        });
+                    if let Some(id) = posted {
+                        break id;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                };
+                assert!(inbox.claim(&id).await.expect("the claim"), "a pending row");
+            })
+        };
+        let started = Instant::now();
+        let error = front
+            .call(FrontOp::Terminate {
+                exec: ExecutionId::new(),
+                reason: "stop".to_owned(),
+            })
+            .await
+            .expect_err("no driver answers");
+        claimer.await.expect("the claimer");
+        assert!(
+            matches!(error, HarvestSqliteError::FrontUnanswered { ref key } if key == CONTROL_KEY),
+            "{error:?}"
+        );
+        assert!(started.elapsed() >= DEADLINE * 2, "the front waits twice");
+        assert_eq!(inbox_rows(dir.path()), 1, "the claimed row stays");
+    }
 }
