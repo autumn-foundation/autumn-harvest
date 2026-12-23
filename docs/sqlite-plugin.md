@@ -638,6 +638,28 @@ Each file is one shard, and each row names the shard of its file:
   throttle override read and write the file of the request. Each names the
   shard of that file. Issue #2949 tracks the rest of the fan-out.
 
+#### Shard health
+
+`GET /admin/shards/health` reports each file as one shard, with the
+Postgres shape and the Postgres gates. A single file is shard `0`, with the
+roles `readable`, `writable` and `default`. In slot mode the router gives
+the roles of a slot. The control file is `readable` and `writable`. A slot
+that this process cannot open is `unavailable` with `shard_unreachable`.
+
+- **Schema.** `applied_count` counts the Harvest tables of the file. The
+  missing tables are in `missing_migrations`. SQLite has no migration list.
+- **Queue depth.** It counts the claimable tasks of the file: `PENDING`,
+  due, inside the close deadline, not held, in a run that is not paused.
+  SQLite has no capability filter, so `constraint_demands` stays empty.
+- **Worker coverage.** It reads the worker registry on the control file. A
+  row covers a shard when it drives the file now, or when its process may
+  drive the file: each process without slot owners, or a process with the
+  owner of the slot. A SQLite driver claims each queue of its files, so a
+  covering row covers each required queue.
+- **Scheduler.** The driver of a file fires its schedules. So the
+  scheduler of a shard runs while a live, active row covers it. Its last
+  tick is the latest heartbeat of those rows.
+
 ### Ownership
 
 When `[database.fleet.ownership]` is set, the slot fleet joins the slot
@@ -1244,7 +1266,7 @@ links the epic. These are the routes of these groups:
 
 - the queue, build routing and task eligibility routes, and
   `PATCH /tasks/{id}` (#2948);
-- `GET /admin/status` and `GET /admin/shards/health` (#2949).
+- `GET /admin/status` (#2949).
 
 The test `route_parity` in the SQLite plugin suite holds this list. It fails
 when a listed route is served, or when a route answers `501` and is not

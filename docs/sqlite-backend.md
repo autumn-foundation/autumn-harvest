@@ -3326,7 +3326,8 @@ implementation does not ship. The silent gaps follow the list.
   Slot mode places each start on a slot file, from each start surface. It
   routes an exec id and a by-id lookup to their file. A list, the count,
   the admin views and the reports read every file, and each row names the
-  shard of its file. A queue or activity hold reaches every file. A
+  shard of its file. `GET /admin/shards/health` reports each file as a
+  shard. A queue or activity hold reaches every file. A
   search, a batch operation, the dead-letter routes and a runtime schedule
   still use the control file only. Slot files have no replica.
 

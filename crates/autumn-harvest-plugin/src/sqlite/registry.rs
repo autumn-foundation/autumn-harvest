@@ -65,11 +65,11 @@ const BEAT_SQL: &str = "INSERT INTO harvest_fleet_workers \
       in_use_sessions = excluded.in_use_sessions, \
       beat = harvest_fleet_workers.beat + 1";
 
-/// The columns that a route reads. `owner` and `pid` are for an operator
-/// who reads the table, so no route reads them.
+/// The columns that a route reads. `pid` is for an operator who reads the
+/// table, so no route reads it. The shard health report reads `owner`.
 const COLUMNS: &str = "worker_id, started_at, last_heartbeat_at, queues, shard_assignments, \
      max_concurrency, in_flight_count, host, version, status, drain_deadline_at, build_id, \
-     deployment_name, labels, max_concurrent_sessions, in_use_sessions, beat";
+     deployment_name, labels, max_concurrent_sessions, in_use_sessions, owner, beat";
 
 /// Mark a row `Draining` with a deadline. A `Stopped` row stays.
 const DRAIN_SQL: &str = "UPDATE harvest_fleet_workers \
@@ -121,6 +121,9 @@ pub struct Stored {
     pub max_concurrent_sessions: i32,
     #[diesel(sql_type = Integer)]
     pub in_use_sessions: i32,
+    /// The slot owner of the host, or the host name.
+    #[diesel(sql_type = Text)]
+    pub owner: String,
     #[diesel(sql_type = BigInt)]
     pub beat: i64,
 }

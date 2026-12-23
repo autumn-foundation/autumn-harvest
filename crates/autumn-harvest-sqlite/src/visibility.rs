@@ -1063,6 +1063,18 @@ impl SqliteReader {
         crate::operator::queue_task_counts(&self.conn, now)
     }
 
+    /// The claimable activity tasks of each queue, by queue name, as the
+    /// Postgres shard health report counts them. A task is claimable when it
+    /// is `PENDING`, due at `now`, inside its close deadline, not held, and
+    /// its run is not `PAUSED`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn claimable_pending_by_queue(&self, now: Timestamp) -> SqliteResult<Vec<(String, i64)>> {
+        crate::operator::claimable_pending_by_queue(&self.conn, now)
+    }
+
     /// The ids of the `RUNNING` activity tasks, in id order, at most
     /// `limit`.
     ///

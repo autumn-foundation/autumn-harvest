@@ -713,3 +713,13 @@ the declared default queue of the activity. The build and the schedule
 store no longer refuse a queue. One driver still drains every queue. Tests:
 `queues`, `default_queue_is_honored` and
 `a_webhook_queue_and_a_connector_queue_reach_the_run`.
+
+**SQLite serves `GET /admin/shards/health`.** Each Harvest file is one
+shard: shard `0` for a single file, each slot and the control file in slot
+mode. The report has the Postgres shape and runs the Postgres gates on
+each file: schema, worker coverage by queue, the no-live-worker gate on
+claimable tasks, scheduler coverage and dead letters. A slot of another
+host is `unavailable`. `?candidate_shard=` names a missing shard, as on
+Postgres. Tests: `single_shard_ready_state_uses_shard_zero_response_shape`,
+`three_slot_rollout_gate_tracks_missing_added_and_stale_worker_coverage`
+and `an_undriven_slot_reports_stranded_pending`.
