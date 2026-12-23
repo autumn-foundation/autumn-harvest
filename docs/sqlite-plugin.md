@@ -1502,8 +1502,10 @@ steps. Each body names the shard of each file that it reads.
   builder. It enforces the engine defaults: 2 MiB for a workflow input, a
   memo, an activity input and an activity result, and 256 KiB for a signal
   payload. A workflow or activity type that declares a larger cap raises its
-  own cap. The runtime offloads no payload by size. So the cap and offload
-  fields report the configuration of the builder, not the limits that apply.
+  own cap. So the cap fields report the configuration of the builder, not
+  the limits that apply. The offload fields apply as reported: with a
+  payload store, a payload over the threshold goes to the store, and a cap
+  counts its reference, as on Postgres.
 - `GET /admin/overrides` lists the schedule, run-default and activity
   default overrides, each with its actor, reason and time, as on Postgres.
   The run-default overrides live in the control file. Each start applies them,
@@ -1778,13 +1780,21 @@ So the stack read decodes no checkpoint.
 
 ### Payload store
 
-The plugin opens each SQLite file with the `PayloadStore` of the builder.
-A fan-out with the result writer then stores each result in it, as on
-Postgres, and the history records a small reference. Retention deletes
-the blobs of the runs it purges, and `payload_orphan_grace_secs` sweeps
-the orphaned blobs. This backend offloads no other payload by size, so
-the offload threshold has no effect here
-([#2945](https://github.com/autumn-foundation/autumn-harvest/issues/2945)).
+The plugin opens each SQLite file with the `PayloadStore` of the builder,
+behind its `payload_offload_threshold`. Each payload field over the
+threshold then goes to the store when the runtime appends its event, as on
+Postgres. The history keeps a small reference, and a cap counts that
+reference. A fan-out with the result writer stores each result in the store
+too. Each reader of the plugin reads an offloaded payload back from the
+store, so the history routes that decode payloads also inflate them. The
+history page serves the stored rows with their references, as the
+Postgres operator reads do. Retention deletes the blobs of the runs it
+purges, and `payload_orphan_grace_secs` sweeps the orphaned blobs.
+
+A store call runs to its end inside the write, so the file stays locked
+during an upload. On a current-thread Tokio runtime, a store call must
+finish without the reactor of that runtime. The plugin runs on a
+multi-thread runtime.
 
 With `sqlite_per_tenant`, the control file and every tenant file share
 the one store. A blob is deleted only when no file references it, as

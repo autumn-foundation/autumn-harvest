@@ -207,7 +207,8 @@ fn runtime(path: &std::path::Path, store: &Arc<ListingStore>) -> SqliteRuntime {
         store,
         1024,
         Arc::new(NoOpMetrics),
-    ))));
+    ))))
+    .unwrap();
     rt.register_workflow(&stores_items_info());
     rt.register_workflow(&echoes_big_info());
     rt.register_activity(&echo_item_info());

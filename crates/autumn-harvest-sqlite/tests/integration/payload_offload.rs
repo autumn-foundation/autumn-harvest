@@ -155,11 +155,12 @@ async fn offload_flow(ctx: &WorkflowContext, input: Value) -> Result<Value, Stri
     Ok(json!({ "wrapped": result }))
 }
 
-/// Waits for the signal `go` and returns the length of its text.
+/// Waits for the signal `go` and returns the length of its text, with the
+/// start input.
 #[workflow]
-async fn offload_signal(ctx: &WorkflowContext, _input: Value) -> Result<Value, String> {
+async fn offload_signal(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
     let payload: Value = ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
-    Ok(json!({ "len": payload["text"].as_str().map(str::len) }))
+    Ok(json!({ "len": payload["text"].as_str().map(str::len), "input": input }))
 }
 
 /// Returns a padded text of the size of its input.
@@ -180,8 +181,8 @@ async fn offload_parent(ctx: &WorkflowContext, size: u64) -> Result<Value, Strin
     Ok(json!({ "len": child["child"].as_str().map(str::len) }))
 }
 
-/// Round 0 continues as new with a padded input of `size` bytes. Round 1
-/// returns the length of that input.
+/// The first run continues as new with a padded input of `size` bytes. The
+/// successor returns the length of that input.
 #[workflow]
 async fn offload_loop(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
     if input["round"].as_u64() == Some(1) {
@@ -214,7 +215,7 @@ fn offloader(store: &Arc<MemStore>) -> Arc<PayloadOffloader> {
 fn runtime(path: &Path, store: Option<&Arc<MemStore>>) -> SqliteRuntime {
     let mut rt = SqliteRuntime::open(path).unwrap();
     if let Some(store) = store {
-        rt.set_payload_offloader(Some(offloader(store)));
+        rt.set_payload_offloader(Some(offloader(store))).unwrap();
     }
     rt.register_workflow(&offload_flow_info());
     rt.register_workflow(&offload_signal_info());
@@ -564,7 +565,7 @@ async fn the_activity_caps_count_the_reference() {
         .unwrap();
     let state = bare.run_until_blocked(exec).await.unwrap();
     assert!(
-        matches!(&state, RunState::Failed(error) if error.contains("exceeds")),
+        matches!(&state, RunState::Failed(error) if error.contains("exceeded cap")),
         "with no store the input cap applies: {state:?}"
     );
 }

@@ -1301,10 +1301,34 @@ pub fn append_event_seq(
     event: &WorkflowEvent,
 ) -> SqliteResult<i64> {
     let seq = next_seq(conn, exec_id)?;
-    // The codec function encodes each payload field.
+    // The codec function encodes each payload field, then moves each field
+    // over the offload threshold to the payload store.
     conn.prepare_cached(
         "INSERT INTO harvest_events (exec_id, seq, event_json, recorded_at) \
          VALUES (?1, ?2, harvest_encode_event(?3), ?4)",
+    )?
+    .execute(params![
+        exec_id.to_string(),
+        seq,
+        serde_json::to_string(event)?,
+        now_micros()
+    ])?;
+    Ok(seq)
+}
+
+/// [`append_event_seq`], but each payload field stays inline at any size.
+///
+/// The result writer records a reference that is already out of line. The
+/// Postgres worker skips the offload of that event in the same way.
+pub fn append_event_seq_inline(
+    conn: &Connection,
+    exec_id: ExecutionId,
+    event: &WorkflowEvent,
+) -> SqliteResult<i64> {
+    let seq = next_seq(conn, exec_id)?;
+    conn.prepare_cached(
+        "INSERT INTO harvest_events (exec_id, seq, event_json, recorded_at) \
+         VALUES (?1, ?2, harvest_encode_event_inline(?3), ?4)",
     )?
     .execute(params![
         exec_id.to_string(),

@@ -157,9 +157,13 @@ enum Reads {
     /// One read-only connection, which the driver of this process keeps
     /// fresh.
     Shared(Arc<Mutex<SqliteReader>>),
-    /// A new reader for each call, with these codecs. A front handle reads
-    /// this way, so a read after a restore sees the restored file.
-    PerCall(autumn_harvest::payload_codec::PayloadCodecs),
+    /// A new reader for each call, with these codecs and this payload
+    /// store. A front handle reads this way, so a read after a restore sees
+    /// the restored file.
+    PerCall(
+        autumn_harvest::payload_codec::PayloadCodecs,
+        Option<Arc<autumn_harvest::payload_store::PayloadOffloader>>,
+    ),
 }
 
 struct Inner {
@@ -228,6 +232,7 @@ impl HarvestSqlite {
         path: PathBuf,
         catalog: Arc<Catalog>,
         codecs: autumn_harvest::payload_codec::PayloadCodecs,
+        offloader: Option<Arc<autumn_harvest::payload_store::PayloadOffloader>>,
         retention: Arc<Retention>,
         front: super::front::Front,
     ) -> Self {
@@ -235,7 +240,7 @@ impl HarvestSqlite {
         let (sender, _) = mpsc::channel(1);
         let mut handle = Self::with_reads(
             sender,
-            Reads::PerCall(codecs),
+            Reads::PerCall(codecs, offloader),
             path,
             catalog,
             retention,
@@ -505,16 +510,18 @@ impl HarvestSqlite {
     ) -> Result<T, HarvestSqliteError> {
         let reader = match &self.inner.reads {
             Reads::Shared(reader) => Ok(Arc::clone(reader)),
-            Reads::PerCall(codecs) => Err((self.inner.path.clone(), codecs.clone())),
+            Reads::PerCall(codecs, offloader) => {
+                Err((self.inner.path.clone(), codecs.clone(), offloader.clone()))
+            }
         };
         tokio::task::spawn_blocking(move || match reader {
             Ok(reader) => {
                 let reader = reader.lock().unwrap_or_else(PoisonError::into_inner);
                 read(&reader)
             }
-            Err((path, codecs)) => {
+            Err((path, codecs, offloader)) => {
                 let reader = SqliteReader::open(&path)?;
-                reader.set_payload_codecs(codecs)?;
+                reader.set_payload_store(codecs, offloader)?;
                 read(&reader)
             }
         })

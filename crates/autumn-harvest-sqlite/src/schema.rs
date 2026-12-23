@@ -1034,6 +1034,33 @@ CREATE TABLE IF NOT EXISTS harvest_payload_refs (
 CREATE INDEX IF NOT EXISTS idx_harvest_payload_refs_exec
     ON harvest_payload_refs (exec_id);
 
+-- Each offload reference in a stored event adds a row for its blob, in the
+-- transaction of the insert. Postgres adds the rows in the transaction of
+-- its events too. The trigger also covers a fork and a reset, which copy
+-- stored rows. The fields and the shape are those of the core
+-- `refs_in_event_value`. A unit test compares the two.
+CREATE TRIGGER IF NOT EXISTS harvest_events_payload_refs_trg
+    AFTER INSERT ON harvest_events
+    WHEN instr(NEW.event_json, '_harvest_offload_envelope') > 0
+BEGIN
+    INSERT OR IGNORE INTO harvest_payload_refs
+        (blob_key, exec_id, store_id, byte_len, created_at)
+    SELECT json_extract(f.value, '$.key'), NEW.exec_id,
+           json_extract(f.value, '$.store_id'), json_extract(f.value, '$.len'),
+           CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)
+      FROM json_each(NEW.event_json, '$.data') AS f
+     WHERE f.key IN ('input', 'output', 'payload', 'details', 'value',
+                     'last_completion_result')
+       AND f.type = 'object'
+       AND json_type(f.value, '$._harvest_offload_envelope') = 'integer'
+       AND json_extract(f.value, '$._harvest_offload_envelope') = 1
+       AND json_type(f.value, '$.store_id') = 'text'
+       AND json_type(f.value, '$.key') = 'text'
+       AND json_type(f.value, '$.len') = 'integer'
+       AND json_extract(f.value, '$.len') >= 0
+       AND json_type(f.value, '$.checksum') = 'text';
+END;
+
 CREATE TABLE IF NOT EXISTS harvest_activity_attempts (
     attempt_seq INTEGER PRIMARY KEY AUTOINCREMENT,
     exec_id     TEXT NOT NULL,
@@ -2880,6 +2907,74 @@ mod tests {
         conn.execute(insert, rusqlite::params!["e1", None::<String>])
             .unwrap();
         assert!(conn.execute(insert, ["e1", "k"]).is_err());
+    }
+
+    /// The reference trigger reads the blobs of a stored event as the core
+    /// `refs_in_event_value` reads them. A field outside the payload keys, a
+    /// malformed reference and a look-alike with no checksum add no row.
+    #[test]
+    fn the_reference_trigger_reads_the_refs_of_the_core() {
+        use autumn_harvest::payload_store::{OFFLOAD_ENVELOPE_KEY, refs_in_event_value};
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        let reference = |key: &str| {
+            serde_json::json!({
+                OFFLOAD_ENVELOPE_KEY: 1,
+                "store_id": "mem",
+                "key": key,
+                "len": 7,
+                "checksum": "c",
+            })
+        };
+        let mut data = serde_json::Map::new();
+        for key in [
+            "input",
+            "output",
+            "payload",
+            "details",
+            "value",
+            "last_completion_result",
+            "other",
+        ] {
+            data.insert(key.to_owned(), reference(&format!("blob-{key}")));
+        }
+        data.insert(
+            "result".to_owned(),
+            serde_json::json!({ OFFLOAD_ENVELOPE_KEY: 1, "store_id": "mem", "key": "x" }),
+        );
+        let mut no_checksum = reference("no-checksum");
+        no_checksum.as_object_mut().unwrap().remove("checksum");
+        data.insert("details".to_owned(), no_checksum);
+        let mut float_tag = reference("float-tag");
+        float_tag[OFFLOAD_ENVELOPE_KEY] = serde_json::json!(1.5);
+        data.insert("value".to_owned(), float_tag);
+        let event = serde_json::json!({ "type": "Any", "data": data });
+        conn.execute(
+            "INSERT INTO harvest_events (exec_id, seq, event_json) VALUES ('e', 0, ?1)",
+            [event.to_string()],
+        )
+        .unwrap();
+        let mut rows: Vec<(String, String, i64)> = conn
+            .prepare("SELECT blob_key, store_id, byte_len FROM harvest_payload_refs")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        rows.sort();
+        let mut expected: Vec<(String, String, i64)> = refs_in_event_value(&event)
+            .into_iter()
+            .map(|blob| {
+                (
+                    blob.blob_key,
+                    blob.store_id,
+                    i64::try_from(blob.byte_len).unwrap(),
+                )
+            })
+            .collect();
+        expected.sort();
+        assert_eq!(expected.len(), 4, "the core reads four references");
+        assert_eq!(rows, expected);
     }
 
     #[test]

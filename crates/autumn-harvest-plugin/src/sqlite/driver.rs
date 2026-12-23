@@ -210,8 +210,10 @@ pub struct Registry {
     /// The payload codecs of the builder. Each runtime encodes with them on
     /// append, and each reader decodes with them on replay, as on Postgres.
     pub codecs: autumn_harvest::payload_codec::PayloadCodecs,
-    /// The payload store of the builder, behind its offloader. The fan-out
-    /// result writer stores each result in it, as on Postgres.
+    /// The payload store of the builder, behind its offloader. Each runtime
+    /// moves a payload over the threshold to it, and each reader reads the
+    /// payload back. The fan-out result writer stores each result in it, as
+    /// on Postgres.
     pub payload_offloader: Option<Arc<autumn_harvest::payload_store::PayloadOffloader>>,
     /// `HarvestBuilder::history_archiver`. Retention ships each run to it
     /// before the run goes, as on Postgres.
@@ -1200,7 +1202,9 @@ impl Driver {
         runtime
             .set_payload_codecs(registry.codecs.clone())
             .map_err(|error| format!("cannot install the payload codecs: {error}"))?;
-        runtime.set_payload_offloader(registry.payload_offloader.clone());
+        runtime
+            .set_payload_offloader(registry.payload_offloader.clone())
+            .map_err(|error| format!("cannot install the payload store: {error}"))?;
         runtime.set_payload_ref_scope(registry.payload_ref_scope.clone());
         runtime.set_codec_rotation_batch_size(registry.codec_rotation_batch_size);
         runtime

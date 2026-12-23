@@ -1236,3 +1236,17 @@ context headers, the task rows, the schedule inputs and the start buffers
 stay plain (#2945). Tests: the `payload_codec` suite of the SQLite crate,
 `the_sweep_re_encrypts_the_run_columns` and `payload_codec_parity` of
 `sqlite_plugin`.
+
+**SQLite moves a payload over the offload threshold to the payload
+store.** On Postgres, with a `PayloadStore`, each payload field over
+`payload_offload_threshold` goes to the store, and history keeps a small
+reference. On SQLite the store held fan-out writer results only, and the
+threshold had no effect. Now the codec function of each append encodes
+the event, then offloads each field over the threshold with the shared
+`PayloadOffloader`. The trigger `harvest_events_payload_refs_trg` records
+one `harvest_payload_refs` row for each reference, a fork and a reset copy
+included. Each replay load and each plugin reader inflate the field. The
+activity input, activity result, continue-as-new input and fork override
+caps count the reference, as on Postgres. A purge and the orphan sweep keep
+each referenced blob. Tests: the `payload_offload` module of the SQLite
+integration suite and `an_offloaded_payload_blob_is_never_swept`.

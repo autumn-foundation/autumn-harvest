@@ -204,15 +204,14 @@ impl SqliteRuntime {
             .get(&source.workflow_name)
             .map(|policy| policy.admission().clone())
             .unwrap_or_default();
-        if let Some(input) = &request.input {
-            Self::check_input_override(
-                &self.workflow_infos,
-                &source.workflow_name,
-                &admission,
-                input,
-            )?;
-        }
-        Self::check_override_outputs(&self.activities, &request.activity_overrides)?;
+        Self::check_overrides(
+            &self.workflow_infos,
+            &self.activities,
+            self.payload_offloader.as_deref(),
+            &source.workflow_name,
+            &admission,
+            &request,
+        )?;
 
         // The decoded history, as the Postgres fork reads it.
         let events = store::load_history(&tx, exec)?;
@@ -283,6 +282,22 @@ impl SqliteRuntime {
         })
     }
 
+    /// Check the input override and the override outputs of `request`, in
+    /// the Postgres order.
+    fn check_overrides(
+        workflow_infos: &HashMap<String, WorkflowInfo>,
+        activities: &HashMap<String, ActivitySpec>,
+        offloader: Option<&autumn_harvest::payload_store::PayloadOffloader>,
+        workflow_name: &str,
+        admission: &AdmissionPolicy,
+        request: &WorkflowForkRequest,
+    ) -> Result<(), WorkflowForkError> {
+        if let Some(input) = &request.input {
+            Self::check_input_override(workflow_infos, workflow_name, admission, input)?;
+        }
+        Self::check_override_outputs(activities, offloader, &request.activity_overrides)
+    }
+
     /// Apply the start checks of `workflow_name` to an input override: the
     /// published input schema and the input byte cap, with the Postgres
     /// texts.
@@ -320,10 +335,11 @@ impl SqliteRuntime {
     }
 
     /// Apply the result byte cap of each named activity to its override
-    /// output, with the Postgres text. This backend has no offloader, so no
-    /// output is exempt.
+    /// output, with the Postgres text. An output that the store of
+    /// `offloader` takes out of line is exempt, as for a real result.
     fn check_override_outputs(
         activities: &HashMap<String, ActivitySpec>,
+        offloader: Option<&autumn_harvest::payload_store::PayloadOffloader>,
         overrides: &[ForkActivityOverride],
     ) -> Result<(), WorkflowForkError> {
         for item in overrides {
@@ -334,7 +350,9 @@ impl SqliteRuntime {
                     declared.max(DEFAULT_MAX_ACTIVITY_RESULT_BYTES)
                 });
             let observed = serde_json::to_vec(&item.output).map_or(0, |bytes| bytes.len() as u64);
-            if cap > 0 && observed > cap {
+            let offload_applies =
+                offloader.is_some_and(|offloader| observed > offloader.threshold());
+            if cap > 0 && observed > cap && !offload_applies {
                 return Err(WorkflowForkError::InvalidOverride {
                     message: format!(
                         "the output of '{}' occurrence {} has {observed} bytes, over the cap of \

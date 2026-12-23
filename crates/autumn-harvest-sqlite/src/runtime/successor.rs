@@ -125,7 +125,11 @@ impl SqliteRuntime {
         if let Some(error) = occupied_key_error(target, workflow_id, occupant) {
             return Ok(Err(error));
         }
-        if let Err(error) = check_input_cap(input, self.input_cap(target)) {
+        // An input over the offload threshold goes to the store, so the cap
+        // counts its reference, as on Postgres.
+        if let Err(error) = check_input_cap(input, self.input_cap(target))
+            && !self.offloads(input)
+        {
             return Ok(Err(error.to_string()));
         }
         let keys = match self.workflow_policies.get(target) {

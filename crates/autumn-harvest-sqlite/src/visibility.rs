@@ -534,6 +534,24 @@ impl SqliteReader {
         crate::codec::install(&self.conn, codecs)
     }
 
+    /// Set the payload codecs and the payload store of this reader.
+    ///
+    /// [`load_history`](Self::load_history) and
+    /// [`replay_input`](Self::replay_input) then also read each offloaded
+    /// payload back from the store, as a runtime with the same store does.
+    /// With no store, a reference stays as it is.
+    ///
+    /// # Errors
+    ///
+    /// As [`set_payload_codecs`](Self::set_payload_codecs).
+    pub fn set_payload_store(
+        &self,
+        codecs: autumn_harvest::payload_codec::PayloadCodecs,
+        offloader: Option<std::sync::Arc<autumn_harvest::payload_store::PayloadOffloader>>,
+    ) -> SqliteResult<()> {
+        crate::codec::install_with_store(&self.conn, codecs, offloader)
+    }
+
     /// Decode one stored codec-column cell with the codecs of this reader.
     ///
     /// A cell with no envelope comes back as it is. A client read of a run

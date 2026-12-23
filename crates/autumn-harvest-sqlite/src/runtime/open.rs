@@ -625,7 +625,11 @@ impl SqliteRuntime {
         &mut self,
         codecs: autumn_harvest::payload_codec::PayloadCodecs,
     ) -> SqliteResult<()> {
-        crate::codec::install(&self.conn, codecs.clone())?;
+        crate::codec::install_with_store(
+            &self.conn,
+            codecs.clone(),
+            self.payload_offloader.clone(),
+        )?;
         self.payload_codecs = codecs;
         Ok(())
     }
