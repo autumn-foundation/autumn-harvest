@@ -46,28 +46,28 @@ CREATE INDEX IF NOT EXISTS harvest_external_outbox_resolve_idx
     ON harvest_external_outbox_pending (exec_id, request_type, correlation_id);
 ";
 
-/// The correlation id of the event `e`.
+/// The correlation id of the event in the column `c`.
 macro_rules! correlation_of {
-    ($e:literal) => {
+    ($c:literal) => {
         concat!(
             "COALESCE(json_extract(",
-            $e,
-            ".event_json, '$.data.signal_id'), json_extract(",
-            $e,
-            ".event_json, '$.data.cancel_id'), json_extract(",
-            $e,
-            ".event_json, '$.data.await_id'))"
+            $c,
+            ", '$.data.signal_id'), json_extract(",
+            $c,
+            ", '$.data.cancel_id'), json_extract(",
+            $c,
+            ", '$.data.await_id'))"
         )
     };
 }
 
-/// The request type that the outcome event `e` resolves.
+/// The request type that the outcome event in the column `c` resolves.
 macro_rules! request_of {
-    ($e:literal) => {
+    ($c:literal) => {
         concat!(
             "CASE json_extract(",
-            $e,
-            ".event_json, '$.type') \
+            $c,
+            ", '$.type') \
              WHEN 'ExternalSignalDelivered' THEN 'ExternalSignalRequested' \
              WHEN 'ExternalSignalFailed' THEN 'ExternalSignalRequested' \
              WHEN 'ExternalCancelDelivered' THEN 'ExternalCancelRequested' \
@@ -86,6 +86,55 @@ macro_rules! outcome_types {
     };
 }
 
+/// Whether the run `run` holds an outcome of the request type `kind` with
+/// the correlation id `id`.
+///
+/// The type term is the `WHERE` of `OUTCOME_INDEX`, and the id term is
+/// its key. So the lookup seeks the index on the run and the id. It reads
+/// no other event of the run.
+macro_rules! outcome_exists {
+    ($run:expr, $kind:expr, $id:expr) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM harvest_events AS o WHERE o.exec_id = ",
+            $run,
+            " AND json_extract(o.event_json, '$.type') IN ",
+            outcome_types!(),
+            " AND ",
+            request_of!("o.event_json"),
+            " = ",
+            $kind,
+            " AND ",
+            correlation_of!("o.event_json"),
+            " = ",
+            $id,
+            ")"
+        )
+    };
+}
+
+/// The index of the outcome events, by run and correlation id.
+///
+/// Each request append looks for an earlier outcome of the same request.
+/// Without this index the lookup reads each event of the run, so the work
+/// grows with the history. The Postgres twins are the three resolved
+/// indexes of `harvest_events`. The index holds the outcome rows only, so
+/// the other appends do not pay for it.
+///
+/// The key and the `WHERE` use the macros of `outcome_exists`. The planner
+/// uses an index expression only for the same expression in a query. So
+/// the two must not drift.
+///
+/// An older file keeps the request trigger that it has. Its lookup holds
+/// the same expressions, so it seeks this index too.
+const OUTCOME_INDEX: &str = concat!(
+    "CREATE INDEX IF NOT EXISTS harvest_events_external_outcome_idx \
+     ON harvest_events (exec_id, ",
+    correlation_of!("event_json"),
+    ") WHERE json_extract(event_json, '$.type') IN ",
+    outcome_types!(),
+    ";"
+);
+
 /// The two projection triggers.
 const TRIGGERS: &str = concat!(
     "CREATE TRIGGER IF NOT EXISTS harvest_external_outbox_request_trg \
@@ -97,18 +146,15 @@ const TRIGGERS: &str = concat!(
      (exec_id, seq, request_type, correlation_id, requested_at) \
      SELECT NEW.exec_id, NEW.seq, json_extract(NEW.event_json, '$.type'), r.id, NEW.recorded_at \
      FROM (SELECT ",
-    correlation_of!("NEW"),
+    correlation_of!("NEW.event_json"),
     " AS id) AS r \
-     WHERE r.id IS NOT NULL AND NOT EXISTS ( \
-     SELECT 1 FROM harvest_events AS o WHERE o.exec_id = NEW.exec_id \
-     AND json_extract(o.event_json, '$.type') IN ",
-    outcome_types!(),
-    " AND ",
-    request_of!("o"),
-    " = json_extract(NEW.event_json, '$.type') AND ",
-    correlation_of!("o"),
-    " = r.id); \
-     END; \
+     WHERE r.id IS NOT NULL AND NOT ",
+    outcome_exists!(
+        "NEW.exec_id",
+        "json_extract(NEW.event_json, '$.type')",
+        "r.id"
+    ),
+    "; END; \
      CREATE TRIGGER IF NOT EXISTS harvest_external_outbox_resolve_trg \
      AFTER INSERT ON harvest_events \
      WHEN json_extract(NEW.event_json, '$.type') IN ",
@@ -116,9 +162,9 @@ const TRIGGERS: &str = concat!(
     " BEGIN \
      DELETE FROM harvest_external_outbox_pending \
      WHERE exec_id = NEW.exec_id AND request_type = ",
-    request_of!("NEW"),
+    request_of!("NEW.event_json"),
     " AND correlation_id = ",
-    correlation_of!("NEW"),
+    correlation_of!("NEW.event_json"),
     "; END;"
 );
 
@@ -127,23 +173,18 @@ const BACKFILL: &str = concat!(
     "INSERT OR IGNORE INTO harvest_external_outbox_pending \
      (exec_id, seq, request_type, correlation_id, requested_at) \
      SELECT q.exec_id, q.seq, json_extract(q.event_json, '$.type'), ",
-    correlation_of!("q"),
+    correlation_of!("q.event_json"),
     ", q.recorded_at FROM harvest_events AS q \
      WHERE json_extract(q.event_json, '$.type') IN \
      ('ExternalSignalRequested', 'ExternalCancelRequested', 'ExternalAwaitRequested') \
      AND ",
-    correlation_of!("q"),
-    " IS NOT NULL AND NOT EXISTS ( \
-     SELECT 1 FROM harvest_events AS o WHERE o.exec_id = q.exec_id \
-     AND json_extract(o.event_json, '$.type') IN ",
-    outcome_types!(),
-    " AND ",
-    request_of!("o"),
-    " = json_extract(q.event_json, '$.type') AND ",
-    correlation_of!("o"),
-    " = ",
-    correlation_of!("q"),
-    ")"
+    correlation_of!("q.event_json"),
+    " IS NOT NULL AND NOT ",
+    outcome_exists!(
+        "q.exec_id",
+        "json_extract(q.event_json, '$.type')",
+        correlation_of!("q.event_json")
+    )
 );
 
 /// One external request that waits for its outcome in the caller file.
@@ -343,8 +384,9 @@ pub enum AwaitAnswer {
     Moved(ExecutionId),
 }
 
-/// Install the table and its triggers. A file that had no table gets a row
-/// for each request with no outcome, as the Postgres migration backfills.
+/// Install the table, the outcome index and the triggers. A file that had
+/// no table gets a row for each request with no outcome, as the Postgres
+/// migration backfills. An older file gets the index on its next open.
 ///
 /// # Errors
 ///
@@ -357,6 +399,7 @@ pub fn install(conn: &Connection) -> SqliteResult<()> {
         )?
         .query_row([], |row| row.get(0))?;
     conn.execute_batch(TABLE)?;
+    conn.execute_batch(OUTCOME_INDEX)?;
     conn.execute_batch(TRIGGERS)?;
     if !existed {
         conn.execute(BACKFILL, [])?;
@@ -375,6 +418,14 @@ pub struct PendingRow {
     pub requested_at_us: i64,
 }
 
+impl PendingRow {
+    /// The key of the outbox order, as the queries compare it: the request
+    /// time, the text of the caller id and the `seq`.
+    fn order_key(&self) -> (i64, String, i64) {
+        (self.requested_at_us, self.caller.to_string(), self.seq)
+    }
+}
+
 /// The oldest pending rows of `RUNNING` callers, at most `limit`.
 ///
 /// A paused caller keeps its rows, as the Postgres claim reads only
@@ -391,24 +442,85 @@ pub fn pending(conn: &Connection, limit: usize) -> SqliteResult<Vec<PendingRow>>
          WHERE e.state = 'RUNNING' \
          ORDER BY o.requested_at, o.exec_id, o.seq LIMIT ?1",
     )?;
-    let rows = stmt.query_map(params![limit], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, i64>(2)?,
-        ))
-    })?;
-    rows.map(|row| {
-        let (caller, seq, requested_at_us) = row?;
-        Ok(PendingRow {
-            caller: caller
-                .parse()
-                .map_err(|_| SqliteError::corrupt("exec_id"))?,
-            seq,
-            requested_at_us,
-        })
+    let rows = stmt.query_map(params![limit], pending_columns)?;
+    rows.map(|row| pending_row(row?)).collect()
+}
+
+/// The pending rows of `RUNNING` callers after `after`, in the order of
+/// [`pending`], at most `limit`.
+///
+/// # Errors
+///
+/// Returns a persistence error if the query fails.
+pub fn pending_after(
+    conn: &Connection,
+    after: &PendingRow,
+    limit: usize,
+) -> SqliteResult<Vec<PendingRow>> {
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare_cached(
+        "SELECT o.exec_id, o.seq, o.requested_at FROM harvest_external_outbox_pending AS o \
+         JOIN harvest_executions AS e ON e.exec_id = o.exec_id \
+         WHERE e.state = 'RUNNING' \
+         AND (o.requested_at, o.exec_id, o.seq) > (?2, ?3, ?4) \
+         ORDER BY o.requested_at, o.exec_id, o.seq LIMIT ?1",
+    )?;
+    let rows = stmt.query_map(
+        params![
+            limit,
+            after.requested_at_us,
+            after.caller.to_string(),
+            after.seq
+        ],
+        pending_columns,
+    )?;
+    rows.map(|row| pending_row(row?)).collect()
+}
+
+/// The next page of at most `limit` pending rows after `cursor`.
+///
+/// The page resumes after the cursor. A short page then wraps to the
+/// oldest rows, up to the cursor. So each pending row comes up once in each
+/// cycle of pages, and a set of long-pending rows never hides a later row.
+/// Each Postgres outbox sweep skips the rows that it has seen, to the same
+/// end. With no cursor, the page holds the oldest rows.
+///
+/// # Errors
+///
+/// Returns a persistence error if a query fails.
+pub fn pending_page(
+    conn: &Connection,
+    cursor: Option<&PendingRow>,
+    limit: usize,
+) -> SqliteResult<Vec<PendingRow>> {
+    let Some(cursor) = cursor else {
+        return pending(conn, limit);
+    };
+    let mut rows = pending_after(conn, cursor, limit)?;
+    let room = limit.saturating_sub(rows.len());
+    if room > 0 {
+        let bound = cursor.order_key();
+        let head = pending(conn, room)?;
+        rows.extend(head.into_iter().take_while(|row| row.order_key() <= bound));
+    }
+    Ok(rows)
+}
+
+/// The columns of one pending row: the caller, the `seq` and the request
+/// time.
+fn pending_columns(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, i64, i64)> {
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+}
+
+/// The pending row of the columns that [`pending_columns`] reads.
+fn pending_row((caller, seq, requested_at_us): (String, i64, i64)) -> SqliteResult<PendingRow> {
+    Ok(PendingRow {
+        caller: caller
+            .parse()
+            .map_err(|_| SqliteError::corrupt("exec_id"))?,
+        seq,
+        requested_at_us,
     })
-    .collect()
 }
 
 /// Whether `caller` has a pending row.
@@ -474,7 +586,142 @@ pub fn grace_expired(requested_at_us: i64, now_us: i64, grace: std::time::Durati
 mod tests {
     use std::time::Duration;
 
-    use super::grace_expired;
+    use rusqlite::{Connection, StatementStatus, params};
+
+    use super::{BACKFILL, grace_expired, install};
+
+    /// The outcome lookup of the request trigger, with the run in `?1`, the
+    /// request type in `?2` and the correlation id in `?3`.
+    const OUTCOME_LOOKUP: &str = concat!("SELECT ", outcome_exists!("?1", "?2", "?3"));
+
+    /// A file with the event table and the outbox.
+    fn outbox_file() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE harvest_events (exec_id TEXT NOT NULL, seq INTEGER NOT NULL, \
+             event_json TEXT NOT NULL, recorded_at INTEGER, PRIMARY KEY (exec_id, seq));",
+        )
+        .unwrap();
+        install(&conn).unwrap();
+        conn
+    }
+
+    /// Append `count` events to `exec`. Each second event is the outcome of
+    /// an earlier signal, as in a run that signals often.
+    fn append_history(conn: &Connection, exec: &str, count: i64) {
+        let mut stmt = conn
+            .prepare(
+                "INSERT INTO harvest_events (exec_id, seq, event_json, recorded_at) \
+                 VALUES (?1, ?2, ?3, 0)",
+            )
+            .unwrap();
+        for seq in 0..count {
+            let json = if seq % 2 == 0 {
+                serde_json::json!({ "type": "TimerFired", "data": { "timer_id": seq } })
+            } else {
+                serde_json::json!({
+                    "type": "ExternalSignalDelivered",
+                    "data": { "signal_id": format!("old-{seq}") },
+                })
+            };
+            stmt.execute(params![exec, seq, json.to_string()]).unwrap();
+        }
+    }
+
+    /// The VM steps of one request append after `prior` events.
+    fn request_steps(conn: &Connection, exec: &str, prior: i64) -> i32 {
+        append_history(conn, exec, prior);
+        let json = serde_json::json!({
+            "type": "ExternalSignalRequested",
+            "data": { "signal_id": "new" },
+        });
+        let mut stmt = conn
+            .prepare(
+                "INSERT INTO harvest_events (exec_id, seq, event_json, recorded_at) \
+                 VALUES (?1, ?2, ?3, 0)",
+            )
+            .unwrap();
+        stmt.execute(params![exec, prior, json.to_string()])
+            .unwrap();
+        stmt.get_status(StatementStatus::VmStep)
+    }
+
+    /// The plan of `sql` with `args`, one detail line for each step.
+    fn plan(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> Vec<String> {
+        conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(args, |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// Whether a step of `plan` seeks the outcome index on the run and the
+    /// correlation id.
+    fn seeks_the_outcome_index(plan: &[String]) -> bool {
+        plan.iter().any(|detail| {
+            detail.contains(
+                "USING INDEX harvest_events_external_outcome_idx (exec_id=? AND <expr>=?)",
+            )
+        })
+    }
+
+    #[test]
+    fn the_outcome_lookup_seeks_the_outcome_index() {
+        let conn = outbox_file();
+        let lookup = plan(
+            &conn,
+            OUTCOME_LOOKUP,
+            params!["run", "ExternalSignalRequested", "id"],
+        );
+        assert!(
+            seeks_the_outcome_index(&lookup),
+            "the lookup scans the history of the run: {lookup:?}"
+        );
+        let backfill = plan(&conn, BACKFILL, []);
+        assert!(
+            seeks_the_outcome_index(&backfill),
+            "the backfill scans the history of each run: {backfill:?}"
+        );
+    }
+
+    #[test]
+    fn a_request_append_does_not_read_the_whole_history() {
+        let conn = outbox_file();
+        let short = request_steps(&conn, "short", 2_000);
+        let long = request_steps(&conn, "long", 8_000);
+        let pending: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM harvest_external_outbox_pending",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending, 2, "each request waits for its outcome");
+        let answered = serde_json::json!({
+            "type": "ExternalSignalRequested",
+            "data": { "signal_id": "old-1" },
+        });
+        conn.execute(
+            "INSERT INTO harvest_events (exec_id, seq, event_json, recorded_at) \
+             VALUES ('short', 2001, ?1, 0)",
+            params![answered.to_string()],
+        )
+        .unwrap();
+        let pending_after: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM harvest_external_outbox_pending",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending_after, 2, "a request with an outcome adds no row");
+        assert!(
+            long < short * 2,
+            "the request trigger reads the history: {short} steps after 2,000 events, \
+             {long} steps after 8,000"
+        );
+    }
 
     #[test]
     fn the_grace_window_holds_until_the_age_passes_it() {

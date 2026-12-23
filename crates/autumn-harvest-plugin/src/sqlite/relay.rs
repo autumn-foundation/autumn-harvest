@@ -20,6 +20,9 @@
 //! - A by-id cancel that ends a live run, or that a partial fan-out found,
 //!   holds back `ExternalCancelDelivered`. A later complete fan-out records
 //!   it.
+//! - Each pass reads the next page of the outbox, and wraps to the oldest
+//!   row at the end. Each Postgres sweep skips the rows that it has seen.
+//!   So awaits of runs that never end cannot hide a newer request.
 //!
 //! The delivery id of a request comes from the caller history. A signal
 //! dedups on its own key, or else on that id, so a retry never stages the
@@ -48,7 +51,9 @@ use super::fleet::HarvestFleet;
 use super::handle::HarvestSqlite;
 use super::slots::{ExecTarget, exec_target, key_of};
 
-/// The most requests that one pass of a driver hands to the relay.
+/// The most requests that one pass of a driver hands to the relay. Each
+/// pass reads the page after the page of the pass before, so a full batch
+/// of pending requests never hides a later one.
 const RELAY_BATCH: usize = 64;
 
 /// The wait before the relay tries a pending request again.
@@ -136,7 +141,7 @@ impl Relay {
     /// keeps a stopped driver alive. Each request goes to its own task, so a
     /// slow target never holds back the driver.
     pub(crate) fn pass(self: &Arc<Self>, runtime: &SqliteRuntime, own: &mpsc::WeakSender<Command>) {
-        let requests = match runtime.external_requests(RELAY_BATCH) {
+        let requests = match runtime.next_external_requests(RELAY_BATCH) {
             Ok(requests) => requests,
             Err(error) => {
                 tracing::warn!(%error, "harvest-sqlite cannot read its external outbox");

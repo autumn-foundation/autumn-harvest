@@ -932,7 +932,7 @@ pub fn plan_trigger_fire(
     let mapping: InputMapping =
         serde_json::from_value(trigger.input_mapping.clone()).unwrap_or(InputMapping::Passthrough);
     let input = map_target_input(mapping, state, source_output, source);
-    let target_workflow_id = format!("completion-trigger-{}-{}", trigger.id, source.exec_id);
+    let target_workflow_id = target_workflow_id(trigger.id, source.exec_id);
 
     if let Some(schema) = target_schema()
         && let Err(violations) = crate::info::validate_against_schema(&schema, &input)

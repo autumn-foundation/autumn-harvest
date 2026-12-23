@@ -2,8 +2,10 @@
 //!
 //! In slot mode, a signal, a cancel or an await to a run in another file
 //! stays pending in the outbox of the caller file. The plugin relay reads
-//! it with [`SqliteRuntime::external_requests`]. It delivers it in the
-//! target file through the target-side calls here. It then records the
+//! it with [`SqliteRuntime::next_external_requests`]. That read resumes
+//! after the page of the call before, so awaits of live runs never hide a
+//! newer request. The relay delivers it in the target file through the
+//! target-side calls here. It then records the
 //! outcome with [`SqliteRuntime::resolve_external_request`], in one
 //! transaction of the caller file.
 
@@ -31,8 +33,30 @@ impl SqliteRuntime {
     ///
     /// Returns a persistence error if a read fails.
     pub fn external_requests(&self, limit: usize) -> SqliteResult<Vec<ExternalRequest>> {
+        self.requests_of(outbox::pending(&self.conn, limit)?)
+    }
+
+    /// The next page of the pending external requests of the `RUNNING`
+    /// runs of this file, at most `limit`.
+    ///
+    /// Each call resumes after the last row of the call before. At the end
+    /// of the outbox it wraps to the oldest row. So awaits of runs that
+    /// never end cannot hide a newer request from the relay.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error if a read fails.
+    pub fn next_external_requests(&self, limit: usize) -> SqliteResult<Vec<ExternalRequest>> {
+        let rows = outbox::pending_page(&self.conn, self.relay_cursor.get().as_ref(), limit)?;
+        self.relay_cursor.set(rows.last().copied());
+        self.requests_of(rows)
+    }
+
+    /// The request of each row of `rows`. A row whose event is not a
+    /// request gives none.
+    fn requests_of(&self, rows: Vec<outbox::PendingRow>) -> SqliteResult<Vec<ExternalRequest>> {
         let mut requests = Vec::new();
-        for row in outbox::pending(&self.conn, limit)? {
+        for row in rows {
             if let Some(event) = outbox::request_event(&self.conn, row.caller, row.seq)?
                 && let Some(request) = ExternalRequest::from_event(row, event)
             {

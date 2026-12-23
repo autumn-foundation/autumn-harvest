@@ -445,3 +445,62 @@ async fn target_unknown_waits_for_the_grace_window_with_more_than_one_slot() {
     }
     assert_eq!(outbox_rows(&fleet.own), 0);
 }
+
+/// The callers of `page`, in its order.
+fn callers_of(page: &[ExternalRequest]) -> Vec<ExecutionId> {
+    page.iter().map(|request| request.caller).collect()
+}
+
+/// Each page of the relay resumes after the page before it. A short page
+/// wraps to the oldest rows. So awaits of a run that never ends cannot
+/// hide a newer signal. Twin of the Postgres outbox sweep, which skips
+/// each row that it has seen in the sweep.
+#[tokio::test]
+async fn each_relay_page_resumes_after_the_last_and_wraps_to_the_oldest() {
+    const PAGE: usize = 4;
+    let mut fleet = fleet();
+    let target = fleet
+        .other
+        .start_workflow("waits_for_go", json!(0))
+        .unwrap();
+    fleet.other.run_until_blocked(target).await.unwrap();
+    for _ in 0..=PAGE {
+        let caller = fleet
+            .own
+            .start_workflow("await_reports", json!(target))
+            .unwrap();
+        fleet.own.run_until_blocked(caller).await.unwrap();
+    }
+    let signaller = fleet
+        .own
+        .start_workflow("signal_reports", json!(target))
+        .unwrap();
+    fleet.own.run_until_blocked(signaller).await.unwrap();
+    let all = callers_of(&fleet.own.external_requests(100).unwrap());
+    assert_eq!(all.len(), PAGE + 2);
+    assert_eq!(all.last(), Some(&signaller), "the signal is the newest row");
+    assert_eq!(
+        callers_of(&fleet.own.external_requests(PAGE).unwrap()),
+        all[..PAGE],
+        "the plain read stays oldest first"
+    );
+
+    let first = callers_of(&fleet.own.next_external_requests(PAGE).unwrap());
+    assert_eq!(first, all[..PAGE], "the first page holds the oldest rows");
+    let second = callers_of(&fleet.own.next_external_requests(PAGE).unwrap());
+    let wrapped: Vec<ExecutionId> = all[PAGE..]
+        .iter()
+        .chain(&all[..PAGE - 2])
+        .copied()
+        .collect();
+    assert_eq!(
+        second, wrapped,
+        "the second page reaches the signal, then wraps"
+    );
+    let third = callers_of(&fleet.own.next_external_requests(PAGE).unwrap());
+    assert_eq!(
+        third,
+        all[PAGE - 2..],
+        "the third page resumes after the wrap"
+    );
+}

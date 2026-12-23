@@ -221,6 +221,13 @@ async fn source_and_target(
     (trigger, source, target)
 }
 
+/// One run id that a test reads back.
+#[derive(diesel::QueryableByName)]
+struct Id {
+    #[diesel(sql_type = SqlUuid)]
+    id: Uuid,
+}
+
 #[derive(diesel::QueryableByName)]
 struct Payloads {
     #[diesel(sql_type = Jsonb)]
@@ -372,12 +379,6 @@ async fn an_erasure_reaches_an_inline_trigger_target() {
             .await
             .expect("evaluate");
     assert!(deferred.is_empty(), "a same-shard target starts inline");
-
-    #[derive(diesel::QueryableByName)]
-    struct Id {
-        #[diesel(sql_type = SqlUuid)]
-        id: Uuid,
-    }
     let target = ExecutionId::from_uuid(
         diesel::sql_query("SELECT id FROM harvest_workflow_executions WHERE workflow_id = $1")
             .bind::<Text, _>(target_workflow_id(trigger, source))
@@ -450,12 +451,6 @@ async fn an_erasure_reaches_a_relayed_trigger_target() {
     enforce_completion_triggers_outbox(&mut conn, &NoOpMetrics, &pool, &[ShardId::new(0)])
         .await
         .expect("relay");
-
-    #[derive(diesel::QueryableByName)]
-    struct Id {
-        #[diesel(sql_type = SqlUuid)]
-        id: Uuid,
-    }
     let target = ExecutionId::from_uuid(
         diesel::sql_query("SELECT id FROM harvest_workflow_executions WHERE workflow_id = $1")
             .bind::<Text, _>(&key)

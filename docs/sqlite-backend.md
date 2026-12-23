@@ -2382,7 +2382,9 @@ file. The caller then applies the Postgres rule of `inline_delivery_allowed`:
 
 `harvest_external_outbox_pending` keeps each such request, as on Postgres.
 The same trigger rules write it: a request event adds a row, and an outcome
-event deletes it. The caller parks as `RunState::WaitingDelivery`. Each pass
+event deletes it. A request adds no row when its run already holds its
+outcome. The partial index `harvest_events_external_outcome_idx` finds that
+outcome by run and correlation id, so the check reads no other event. The caller parks as `RunState::WaitingDelivery`. Each pass
 of a driver hands the pending rows to the relay of the plugin:
 
 - The relay finds the target. An execution id names its file. A key fans out
@@ -2402,6 +2404,10 @@ of a driver hands the pending rows to the relay of the plugin:
 - A signal dedups on its own key in each file of the chain. With no key, it
   dedups on the delivery id: the caller run and the `seq` of its request
   event. So a retry never stages a signal twice in one target run.
+- Each pass reads a bounded page of the outbox after the page of the pass
+  before, and wraps to the oldest row at the end. Each Postgres sweep skips
+  the rows that it has seen. So awaits of runs that never end cannot hide
+  a newer signal, cancel or await of the same file.
 
 The relay runs in each process for the files that the process drives. A
 slot file with a pending request wakes about once a second for it.

@@ -272,8 +272,11 @@
 //! rule of `inline_delivery_allowed` decides. The outbox table
 //! `harvest_external_outbox_pending` keeps it, and the run parks as
 //! [`RunState::WaitingDelivery`]. The plugin relay reads it with
-//! [`SqliteRuntime::external_requests`], delivers it in the target file, and
-//! records the outcome with [`SqliteRuntime::resolve_external_request`].
+//! [`SqliteRuntime::next_external_requests`], delivers it in the target file,
+//! and records the outcome with [`SqliteRuntime::resolve_external_request`].
+//! Each read resumes after the page of the read before and wraps to the
+//! oldest row. A fixed oldest-first page lets awaits of live runs hide each
+//! newer request.
 //! `target_unknown` then waits for the grace window, through
 //! [`SqliteRuntime::fail_unknown_target`].
 //!
