@@ -1266,7 +1266,7 @@ mod tests {
     }
 
     /// A SQLite runtime stores each schedule of the SQLite shape. It also
-    /// stores the Postgres shape, which asks for every writable shard: one
+    /// stores the Postgres shape, which asks for every writable shard. One
     /// file is one writable shard, so it stores one row of that schedule.
     #[cfg(feature = "sqlite")]
     #[test]
