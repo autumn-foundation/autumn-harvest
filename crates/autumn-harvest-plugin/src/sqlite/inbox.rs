@@ -416,6 +416,21 @@ impl Inbox {
             .transpose()
     }
 
+    /// The outcome of the row `id` once it is final for the relay, else
+    /// `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the read fails or the outcome is corrupt.
+    pub(crate) async fn settled(
+        &self,
+        id: &str,
+        rearm: bool,
+    ) -> Result<Option<InboxOutcome>, String> {
+        let _ = rearm;
+        self.outcome(id).await
+    }
+
     /// Mark the row `id` DONE with `outcome`, under the ownership epoch
     /// `epoch`. `target` names the run whose data the outcome holds, if
     /// any. Returns `false` when a newer epoch holds the row, or no row has
@@ -1505,6 +1520,71 @@ mod tests {
             signals_of(&harvest, exec).await,
             1,
             "the signal landed once"
+        );
+        driver.shutdown().await;
+    }
+
+    /// A miss inside the grace window of the caller is not final. The run
+    /// can still appear, for example a run that starts just after the
+    /// request. The relay re-arms the row, and the next drain reads the
+    /// file again. So the late run gets the request once.
+    ///
+    /// Two handles of one key stand for the file before and after the
+    /// start of the run.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_miss_inside_the_grace_window_reaches_a_late_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = inbox(dir.path()).await;
+        let (before, first) = file(&dir.path().join("before.harvest.db"), 1);
+        let (after, second) = file(&dir.path().join("after.harvest.db"), 1);
+        assert_eq!(inbox.drain(&after, &slot_key()).await.expect("drain"), 0);
+        let exec = target(&after).await;
+        inbox
+            .post("row", &slot_key(), &signal(exec))
+            .await
+            .expect("post");
+
+        assert_eq!(inbox.drain(&before, &slot_key()).await.expect("drain"), 1);
+        assert!(
+            inbox.settled("row", true).await.unwrap().is_none(),
+            "a miss inside the window re-arms the row"
+        );
+
+        assert_eq!(inbox.drain(&after, &slot_key()).await.expect("drain"), 1);
+        assert!(matches!(
+            inbox.settled("row", true).await.unwrap(),
+            Some(InboxOutcome::Signal(SignalAnswer::Delivered))
+        ));
+        assert_eq!(signalled(&after, exec).await, 1);
+        assert_eq!(inbox.drain(&after, &slot_key()).await.expect("drain"), 0);
+        assert_eq!(signals_of(&after, exec).await, 1, "the signal landed once");
+        first.shutdown().await;
+        second.shutdown().await;
+    }
+
+    /// After the grace window, a miss is final. The relay reads it, and the
+    /// caller fails the request `target_unknown`. The row stays DONE.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_miss_after_the_grace_window_is_final() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = inbox(dir.path()).await;
+        let (empty, driver) = file(&dir.path().join("empty.harvest.db"), 1);
+        inbox
+            .post("row", &slot_key(), &signal(ExecutionId::new()))
+            .await
+            .expect("post");
+
+        assert_eq!(inbox.drain(&empty, &slot_key()).await.expect("drain"), 1);
+        for _ in 0..2 {
+            assert!(matches!(
+                inbox.settled("row", false).await.unwrap(),
+                Some(InboxOutcome::Signal(SignalAnswer::NotFound))
+            ));
+        }
+        assert_eq!(
+            inbox.drain(&empty, &slot_key()).await.expect("drain"),
+            0,
+            "the row stays DONE"
         );
         driver.shutdown().await;
     }

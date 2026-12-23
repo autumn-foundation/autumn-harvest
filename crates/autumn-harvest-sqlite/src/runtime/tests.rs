@@ -1370,3 +1370,60 @@ mod empty_queue_tests {
         assert_eq!(queues, ["default"]);
     }
 }
+
+/// A miss of an inbox row is not final. The run can appear later, inside
+/// the grace window of the caller. So a second apply of the row reads the
+/// file again. An apply that delivered stays final: a third apply changes
+/// nothing.
+mod inbox_miss_tests {
+    use autumn_harvest::{ExecutionId, WorkflowEvent};
+    use serde_json::json;
+
+    use crate::runtime::SqliteRuntime;
+    use crate::{InboxOp, InboxOutcome, SignalAnswer, store};
+
+    fn signal(target: ExecutionId) -> InboxOp {
+        InboxOp::Signal {
+            target,
+            by_id: false,
+            signal_name: "go".to_owned(),
+            payload: json!("late"),
+            key: "relay:caller:1".to_owned(),
+        }
+    }
+
+    fn signals(rt: &SqliteRuntime, exec: ExecutionId) -> usize {
+        rt.load_history(exec)
+            .unwrap()
+            .iter()
+            .filter(|event| matches!(event, WorkflowEvent::SignalReceived { .. }))
+            .count()
+    }
+
+    #[test]
+    fn a_missed_inbox_row_applies_once_its_run_exists() {
+        let mut rt = SqliteRuntime::open_in_memory().unwrap();
+        let target = ExecutionId::new();
+        let op = signal(target);
+
+        let first = rt.apply_inbox("row", &op).unwrap();
+        assert!(
+            matches!(first, InboxOutcome::Signal(SignalAnswer::NotFound)),
+            "{first:?}"
+        );
+
+        store::insert_execution(&rt.conn, target, "wf", "wf-late", &json!(0)).unwrap();
+        let second = rt.apply_inbox("row", &op).unwrap();
+        assert!(
+            matches!(second, InboxOutcome::Signal(SignalAnswer::Delivered)),
+            "a second apply reads the file again: {second:?}"
+        );
+
+        let third = rt.apply_inbox("row", &op).unwrap();
+        assert!(
+            matches!(third, InboxOutcome::Signal(SignalAnswer::Delivered)),
+            "{third:?}"
+        );
+        assert_eq!(signals(&rt, target), 1, "the delivery applies once");
+    }
+}
