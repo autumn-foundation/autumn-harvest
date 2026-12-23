@@ -469,3 +469,81 @@ async fn a_signal_to_a_slot_of_another_fleet_instance_is_delivered_by_its_owner(
     a.close_all().await;
     b.close_all().await;
 }
+
+/// The `output` of each await outcome in the JSON rows `rows`.
+fn await_outputs(rows: &[String]) -> Vec<Value> {
+    rows.iter()
+        .map(|row| {
+            let outcome: Value = serde_json::from_str(row).expect("an outcome");
+            outcome["value"]["outcome"]["data"]["output"].clone()
+        })
+        .collect()
+}
+
+/// A relayed await of a run that another host owns leaves the outcome in
+/// the inbox of the control database and in the applied set of the target
+/// file. An erasure of that run through the route tombstones the output in
+/// both places. Each row stays, so a retry of the relay still reads a
+/// final outcome.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_erasure_tombstones_the_inbox_outcomes_of_an_await_of_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = boot(dir.path(), "a", 2, Some(("host-a", "0-8191")));
+    let b = boot(dir.path(), "b", 2, Some(("host-b", "8192-16383")));
+    let awaited_id = id_on(2, "slot_flow", slot(8192), "erased-awaited");
+    let awaited = start(&b.client, "slot_flow", &awaited_id, json!(false)).await;
+    let waiter_id = id_on(2, "await_run", slot(0), "erased-waiter");
+    let waiter = start(&a.client, "await_run", &waiter_id, json!(awaited)).await;
+    let secret = json!({ "at": "slot:08192" });
+    assert_eq!(output_of(&a.client, &waiter).await, secret);
+
+    let control = rusqlite::Connection::open(dir.path().join("control.db")).unwrap();
+    control.busy_timeout(Duration::from_secs(5)).unwrap();
+    let suffix = format!("%@{awaited}");
+    let control_rows = |control: &rusqlite::Connection| -> Vec<String> {
+        let mut statement = control
+            .prepare(
+                "SELECT outcome FROM harvest_fleet_inbox \
+                 WHERE delivery_id LIKE ?1 AND state = 'DONE'",
+            )
+            .unwrap();
+        statement
+            .query_map([&suffix], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(await_outputs(&control_rows(&control)), [secret.clone()]);
+
+    let response = b
+        .client
+        .post(&format!("/harvest/workflows/{awaited}/erase-payloads"))
+        .json(&json!({ "reason": "gdpr" }))
+        .send()
+        .await;
+    response.assert_ok();
+
+    let erased = json!({ "_harvest_erased": true });
+    assert_eq!(
+        await_outputs(&control_rows(&control)),
+        [erased.clone()],
+        "the inbox of the control database holds no output of the erased run"
+    );
+    let file = rusqlite::Connection::open(b.slot_file(slot(8192))).unwrap();
+    file.busy_timeout(Duration::from_secs(5)).unwrap();
+    let applied: Vec<String> = file
+        .prepare("SELECT outcome FROM harvest_inbox_applied WHERE delivery_id LIKE ?1")
+        .unwrap()
+        .query_map([&suffix], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        await_outputs(&applied),
+        [erased],
+        "the applied set of the target file holds no output of the erased run"
+    );
+    replays(&a, &waiter, await_run_info()).await;
+    a.close_all().await;
+    b.close_all().await;
+}

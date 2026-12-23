@@ -95,7 +95,8 @@ struct Fleet {
     other: SqliteRuntime,
     /// The clock offset of `own`, in seconds.
     skew: Arc<AtomicI64>,
-    _dir: tempfile::TempDir,
+    /// The directory of both files.
+    dir: tempfile::TempDir,
 }
 
 /// A runtime on the file of `slot`, in slot mode beside the other file.
@@ -128,7 +129,7 @@ fn fleet() -> Fleet {
         own,
         other,
         skew,
-        _dir: dir,
+        dir,
     }
 }
 
@@ -694,4 +695,67 @@ async fn a_restored_file_takes_each_lost_apply_once_under_a_new_epoch() {
     assert_eq!(received, 1, "the target got the signal once");
     later.run_until_idle().await.unwrap();
     assert_replays(later.load_history(target).unwrap(), target, "waits_for_go").await;
+}
+
+/// The output of `outcome`, an `ExternalAwaitResolved` outcome of an await.
+fn awaited_output(outcome: &InboxOutcome) -> (autumn_harvest::types::ExternalAwaitId, Value) {
+    match outcome {
+        InboxOutcome::Await(AwaitAnswer::Outcome(WorkflowEvent::ExternalAwaitResolved {
+            await_id,
+            output,
+        })) => (*await_id, output.clone()),
+        other => panic!("expected a resolved await, got {other:?}"),
+    }
+}
+
+/// An erasure of a run tombstones the output that the applied set of its
+/// file holds for an await of that run. The row stays, so a second apply
+/// of the inbox row still reads a final outcome and changes nothing.
+#[tokio::test]
+async fn an_erasure_tombstones_the_applied_outcome_of_an_await_of_the_run() {
+    let mut fleet = fleet();
+    let target = fleet
+        .other
+        .start_workflow("waits_for_go", json!(0))
+        .unwrap();
+    fleet.other.run_until_blocked(target).await.unwrap();
+    fleet
+        .other
+        .apply_inbox("signal-row", &inbox_signal(target))
+        .unwrap();
+    fleet.other.run_until_idle().await.unwrap();
+    assert_eq!(completed(&fleet.other, target), json!({ "from": "inbox" }));
+    let op = InboxOp::Await {
+        await_id: autumn_harvest::types::ExternalAwaitId::new(),
+        target,
+    };
+    let (await_id, output) = awaited_output(&fleet.other.apply_inbox("await-row", &op).unwrap());
+    assert_eq!(output, json!({ "from": "inbox" }));
+
+    fleet.other.erase_workflow_payloads(target, "gdpr").unwrap();
+
+    let stored = fleet
+        .other
+        .inbox_applied("await-row")
+        .unwrap()
+        .expect("the erasure keeps the applied row");
+    assert_eq!(
+        awaited_output(&stored),
+        (await_id, json!({ "_harvest_erased": true })),
+        "the applied outcome holds no output of the erased run"
+    );
+    let again = fleet.other.apply_inbox("await-row", &op).unwrap();
+    assert!(again.is_final(), "a second apply reads a final outcome");
+    assert_eq!(
+        awaited_output(&again),
+        (await_id, json!({ "_harvest_erased": true })),
+        "a second apply returns the stored outcome"
+    );
+    let file = rusqlite::Connection::open(fleet.dir.path().join("other.db")).unwrap();
+    let rows: i64 = file
+        .query_row("SELECT count(*) FROM harvest_inbox_applied", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 2, "the signal row and the await row, once each");
 }
