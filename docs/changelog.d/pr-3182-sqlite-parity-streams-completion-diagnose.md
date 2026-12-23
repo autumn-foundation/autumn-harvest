@@ -472,3 +472,15 @@ next sweep. Each slot fires its schedule once. The new
 `held_by_another_process` in `autumn-harvest-sqlite` does the probe.
 Tests: the `sqlite_plugin_processes` suite, and the
 `a_probe_*` cases of `single_writer_lock`.
+
+**A SQLite signal, cancel or await reaches a slot of another host.** The
+relay used to leave such a request pending, because only the driver of a
+file writes it. It now posts the op to `harvest_fleet_inbox` on the control
+database. The owner sweep applies each row once, in one transaction of the
+target file that also records it in `harvest_inbox_applied`. The row turns
+DONE only under an epoch at or above its own, so an older owner never
+overwrites the outcome. DONE rows stay for `rpo_secs + lease_secs`, and the
+first open under a new epoch re-applies each one that a restored file
+lacks. Tests: `an_inbox_row_applied_twice_changes_the_target_once` in the
+SQLite suite, the `inbox` unit tests of the plugin, and
+`a_signal_to_a_slot_of_another_fleet_instance_is_delivered_by_its_owner`.

@@ -420,3 +420,52 @@ async fn a_full_batch_of_pending_awaits_never_starves_a_newer_signal() {
     replays(&host, &caller, signal_to_info()).await;
     host.close_all().await;
 }
+
+/// Two hosts own one half of the slots each, on one control database. A
+/// run of host a signals and awaits runs in a slot of host b. Host a cannot
+/// open that file, so its relay posts each request to the inbox of the
+/// control database. The sweep of host b applies it in the target file, and
+/// host a records the outcome. Each history replays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_to_a_slot_of_another_fleet_instance_is_delivered_by_its_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = boot(dir.path(), "a", 2, Some(("host-a", "0-8191")));
+    let b = boot(dir.path(), "b", 2, Some(("host-b", "8192-16383")));
+    let target_id = id_on(2, "slot_flow", slot(8192), "far");
+    let target = start(&b.client, "slot_flow", &target_id, json!(true)).await;
+    let caller_id = id_on(2, "signal_to", slot(0), "near");
+    let caller = start(&a.client, "signal_to", &caller_id, json!(target)).await;
+
+    assert_eq!(output_of(&a.client, &caller).await, json!("delivered"));
+    assert_eq!(output_of(&b.client, &target).await["at"], "slot:08192");
+    assert_eq!(
+        history_types(&a.client, &caller).await,
+        [
+            "WorkflowStarted",
+            "ExternalSignalRequested",
+            "ExternalSignalDelivered",
+            "WorkflowCompleted"
+        ]
+    );
+    let received = history_types(&b.client, &target)
+        .await
+        .iter()
+        .filter(|kind| *kind == "SignalReceived")
+        .count();
+    assert_eq!(received, 1, "the target got the signal once");
+
+    let awaited_id = id_on(2, "slot_flow", slot(8192), "far-awaited");
+    let awaited = start(&b.client, "slot_flow", &awaited_id, json!(false)).await;
+    let waiter_id = id_on(2, "await_run", slot(0), "near-waiter");
+    let waiter = start(&a.client, "await_run", &waiter_id, json!(awaited)).await;
+    assert_eq!(
+        output_of(&a.client, &waiter).await,
+        json!({ "at": "slot:08192" })
+    );
+
+    replays(&a, &caller, signal_to_info()).await;
+    replays(&b, &target, slot_flow_info()).await;
+    replays(&a, &waiter, await_run_info()).await;
+    a.close_all().await;
+    b.close_all().await;
+}

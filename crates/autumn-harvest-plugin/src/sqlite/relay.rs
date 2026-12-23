@@ -11,7 +11,10 @@
 //!   over the control file and every slot file, and the Postgres
 //!   `merge_locations` ranks the runs. A slot with no file holds no run. A
 //!   slot that this process cannot read is uninspected.
-//! - It delivers in the target file, through the driver of that file.
+//! - It delivers in the target file, through the driver of that file. A
+//!   file that another process or host drives gets the op through the
+//!   inbox of the control database. The owner applies it, and the relay
+//!   reads the outcome on a later try.
 //! - It records the outcome in one transaction of the caller file, through
 //!   the driver of the caller file.
 //! - No run anywhere fails `target_unknown` only after the grace window.
@@ -39,7 +42,8 @@ use autumn_harvest::shard_rules::{
 };
 use autumn_harvest::types::{ExternalTarget, ShardId};
 use autumn_harvest_sqlite::{
-    AwaitAnswer, CancelAnswer, ExternalRequest, ExternalRequestKind, SignalAnswer, SqliteRuntime,
+    AwaitAnswer, CancelAnswer, ExternalRequest, ExternalRequestKind, InboxOp, InboxOutcome,
+    SignalAnswer, SqliteRuntime,
 };
 use autumn_web::db::fleet::FleetError;
 use autumn_web::fleet_layout::FleetDbKey;
@@ -49,6 +53,7 @@ use super::HarvestSqliteError;
 use super::driver::Command;
 use super::fleet::HarvestFleet;
 use super::handle::HarvestSqlite;
+use super::inbox::Inbox;
 use super::slots::{ExecTarget, exec_target, key_of};
 
 /// The most requests that one pass of a driver hands to the relay. Each
@@ -71,6 +76,9 @@ pub struct Relay {
     /// The requests in flight, and the next try of each pending one, by
     /// delivery id.
     turns: Mutex<HashMap<String, Turn>>,
+    /// The inbox of the control database. The boot fills it. Until then, a
+    /// request to a file that another process or host drives stays pending.
+    inbox: OnceLock<Arc<Inbox>>,
 }
 
 /// The state of one request in the relay.
@@ -100,6 +108,9 @@ enum Located {
     Absent,
     /// The file cannot be read here.
     Uninspected,
+    /// Another process or host drives the file `key`. The op goes through
+    /// the inbox.
+    Elsewhere(FleetDbKey),
 }
 
 impl Relay {
@@ -116,7 +127,13 @@ impl Relay {
             control,
             grace,
             turns: Mutex::new(HashMap::new()),
+            inbox: OnceLock::new(),
         }
+    }
+
+    /// Give the relay the inbox of the control database.
+    pub(crate) fn set_inbox(&self, inbox: Arc<Inbox>) {
+        let _ = self.inbox.set(inbox);
     }
 
     /// The relay of slot mode, over the cells of `handles`. It waits the
@@ -207,10 +224,10 @@ impl Relay {
         let decision = match &request.kind {
             ExternalRequestKind::Signal { .. } => self.signal(&request).await,
             ExternalRequestKind::Cancel { cancel_id, target } => {
-                self.cancel(*cancel_id, target).await
+                self.cancel(&request, *cancel_id, target).await
             }
             ExternalRequestKind::Await { await_id, target } => {
-                self.await_target(*await_id, *target).await
+                self.await_target(&request, *await_id, *target).await
             }
             _ => Decision::Pending,
         };
@@ -253,20 +270,26 @@ impl Relay {
         let Some(key) = request.signal_dedup_key() else {
             return Decision::Pending;
         };
-        let deliver = |file: HarvestSqlite, exec: ExecutionId, by_id: bool| {
-            let (name, payload, key) = (signal_name.clone(), payload.clone(), key.clone());
+        let deliver = |place: Located, exec: ExecutionId, by_id: bool| {
+            let op = InboxOp::Signal {
+                target: exec,
+                by_id,
+                signal_name: signal_name.clone(),
+                payload: payload.clone(),
+                key: key.clone(),
+            };
             async move {
-                file.run(move |runtime| {
-                    runtime.deliver_external_signal(exec, by_id, &name, &payload, &key)
-                })
-                .await
+                match self.apply(place, inbox_id(request, exec), op).await {
+                    Some(InboxOutcome::Signal(answer)) => Some(answer),
+                    _ => None,
+                }
             }
         };
         let answer = match target {
             ExternalTarget::ExecutionId(exec) => match self.file_of(*exec).await {
-                Located::File(file) => deliver(file, *exec, false).await,
                 Located::Absent => return Decision::Unknown,
                 Located::Uninspected => return Decision::Pending,
+                place => deliver(place, *exec, false).await,
             },
             ExternalTarget::WorkflowId {
                 workflow_name,
@@ -286,30 +309,31 @@ impl Relay {
                         _ => Decision::Pending,
                     };
                 };
-                let Located::File(file) = self.file_of_shard(shard).await else {
+                let place = self.file_of_shard(shard).await;
+                if !matches!(place, Located::File(_)) {
                     return Decision::Pending;
-                };
+                }
                 let live = !autumn_harvest::erase::is_terminal_state(&run.state);
-                match deliver(file, run.exec_id, true).await {
+                match deliver(place, run.exec_id, true).await {
                     // The run moved after the fan-out. A later sweep finds it
                     // again, as the Postgres by-id verdict leaves it pending.
-                    Ok(Ok(SignalAnswer::Failed(_) | SignalAnswer::NotFound)) if live => {
+                    Some(SignalAnswer::Failed(_) | SignalAnswer::NotFound) if live => {
                         return Decision::Pending;
                     }
-                    Ok(Ok(SignalAnswer::NotFound)) => return Decision::Unknown,
+                    Some(SignalAnswer::NotFound) => return Decision::Unknown,
                     answer => answer,
                 }
             }
         };
         match answer {
-            Ok(Ok(SignalAnswer::Delivered)) => delivered_signal(signal_id),
-            Ok(Ok(SignalAnswer::Failed(reason_code))) => {
+            Some(SignalAnswer::Delivered) => delivered_signal(signal_id),
+            Some(SignalAnswer::Failed(reason_code)) => {
                 Decision::Record(WorkflowEvent::ExternalSignalFailed {
                     signal_id,
                     reason_code,
                 })
             }
-            Ok(Ok(SignalAnswer::NotFound)) => Decision::Unknown,
+            Some(SignalAnswer::NotFound) => Decision::Unknown,
             _ => Decision::Pending,
         }
     }
@@ -321,23 +345,27 @@ impl Relay {
     /// a complete fan-out whose winner was terminal already, as on Postgres.
     async fn cancel(
         &self,
+        request: &ExternalRequest,
         cancel_id: autumn_harvest::types::ExternalCancelId,
         target: &ExternalTarget,
     ) -> Decision {
         let delivered = || Decision::Record(WorkflowEvent::ExternalCancelDelivered { cancel_id });
-        let cancel = |file: HarvestSqlite, exec: ExecutionId| async move {
-            file.run(move |runtime| runtime.cancel_external_target(exec))
-                .await
+        let cancel = |place: Located, exec: ExecutionId| async move {
+            let op = InboxOp::Cancel { target: exec };
+            match self.apply(place, inbox_id(request, exec), op).await {
+                Some(InboxOutcome::Cancel(answer)) => Some(answer),
+                _ => None,
+            }
         };
         match target {
             ExternalTarget::ExecutionId(exec) => match self.file_of(*exec).await {
-                Located::File(file) => match cancel(file, *exec).await {
-                    Ok(Ok(CancelAnswer::Cancelled | CancelAnswer::AlreadyTerminal)) => delivered(),
-                    Ok(Ok(CancelAnswer::NotFound)) => Decision::Unknown,
-                    _ => Decision::Pending,
-                },
                 Located::Absent => Decision::Unknown,
                 Located::Uninspected => Decision::Pending,
+                place => match cancel(place, *exec).await {
+                    Some(CancelAnswer::Cancelled | CancelAnswer::AlreadyTerminal) => delivered(),
+                    Some(CancelAnswer::NotFound) => Decision::Unknown,
+                    _ => Decision::Pending,
+                },
             },
             ExternalTarget::WorkflowId {
                 workflow_name,
@@ -355,8 +383,9 @@ impl Relay {
                     } => {
                         let live = !autumn_harvest::erase::is_terminal_state(&run.state);
                         if live {
-                            if let Located::File(file) = self.file_of_shard(shard).await {
-                                let _ = cancel(file, run.exec_id).await;
+                            let place = self.file_of_shard(shard).await;
+                            if matches!(place, Located::File(_)) {
+                                let _ = cancel(place, run.exec_id).await;
                             }
                             // The cancel stands. A later complete fan-out
                             // makes the assertion.
@@ -379,27 +408,73 @@ impl Relay {
     /// files, so the relay follows each successor to its file.
     async fn await_target(
         &self,
+        request: &ExternalRequest,
         await_id: autumn_harvest::types::ExternalAwaitId,
         target: ExecutionId,
     ) -> Decision {
         let mut run = target;
         for _ in 0..MAX_AWAIT_HOPS {
-            let file = match self.file_of(run).await {
-                Located::File(file) => file,
+            let place = match self.file_of(run).await {
                 Located::Absent if run == target => return Decision::Unknown,
                 Located::Absent | Located::Uninspected => return Decision::Pending,
+                place => place,
             };
-            let answer = file
-                .run(move |runtime| runtime.external_await_answer(await_id, run))
-                .await;
-            match answer {
-                Ok(Ok(AwaitAnswer::Outcome(event))) => return Decision::Record(event),
-                Ok(Ok(AwaitAnswer::NotFound)) if run == target => return Decision::Unknown,
-                Ok(Ok(AwaitAnswer::Moved(next))) => run = next,
+            let op = InboxOp::Await {
+                await_id,
+                target: run,
+            };
+            match self.apply(place, inbox_id(request, run), op).await {
+                Some(InboxOutcome::Await(AwaitAnswer::Outcome(event))) => {
+                    return Decision::Record(event);
+                }
+                Some(InboxOutcome::Await(AwaitAnswer::NotFound)) if run == target => {
+                    return Decision::Unknown;
+                }
+                Some(InboxOutcome::Await(AwaitAnswer::Moved(next))) => run = next,
                 _ => return Decision::Pending,
             }
         }
         Decision::Pending
+    }
+
+    /// Run `op` in the file at `place`. `None` keeps the request pending.
+    ///
+    /// A file of this process runs the op through its driver. A file that
+    /// another process or host drives gets the op through the inbox. The
+    /// first try posts it. A later try reads the outcome of the owner.
+    async fn apply(&self, place: Located, id: String, op: InboxOp) -> Option<InboxOutcome> {
+        match place {
+            Located::File(file) => file
+                .run(move |runtime| runtime.run_inbox_op(&op))
+                .await
+                .ok()?
+                .ok(),
+            Located::Elsewhere(key) => self.through_inbox(&id, &key, &op).await,
+            Located::Absent | Located::Uninspected => None,
+        }
+    }
+
+    /// The outcome of the inbox row `id`, once its owner applied it. Until
+    /// then, post the row. A second post changes nothing.
+    async fn through_inbox(
+        &self,
+        id: &str,
+        key: &FleetDbKey,
+        op: &InboxOp,
+    ) -> Option<InboxOutcome> {
+        let inbox = self.inbox.get()?;
+        match inbox.outcome(id).await {
+            Ok(Some(outcome)) => return Some(outcome),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, "the relay cannot read the inbox");
+                return None;
+            }
+        }
+        if let Err(error) = inbox.post(id, key, op).await {
+            tracing::warn!(%error, "the relay cannot post to the inbox");
+        }
+        None
     }
 
     /// The file of the run `exec`.
@@ -510,6 +585,11 @@ async fn open_slot(fleet: &HarvestFleet, key: &FleetDbKey) -> Located {
         Ok(Some(file)) => Located::File(file),
         Ok(None) => Located::Uninspected,
         Err(HarvestSqliteError::Fleet(FleetError::NotFound { .. })) => Located::Absent,
+        // A sibling process or another host drives the file.
+        Err(
+            HarvestSqliteError::DrivenElsewhere { .. }
+            | HarvestSqliteError::Fleet(FleetError::NotOwner { .. }),
+        ) => Located::Elsewhere(key.clone()),
         Err(error) => {
             tracing::debug!(%error, %key, "the relay cannot read a slot file");
             Located::Uninspected
@@ -573,6 +653,13 @@ async fn fanout_read(
         .run(move |runtime| runtime.signal_key_holder(&name, &id, &key))
         .await??;
     Ok((run, held.is_some()))
+}
+
+/// The id of the inbox row of `request` to the run `target`. The target
+/// is part of the id. So a by-id request that finds a new run posts a new
+/// row, and each hop of an await has its own row.
+fn inbox_id(request: &ExternalRequest, target: ExecutionId) -> String {
+    format!("{}@{target}", request.delivery_id())
 }
 
 const fn delivered_signal(signal_id: autumn_harvest::types::ExternalSignalId) -> Decision {

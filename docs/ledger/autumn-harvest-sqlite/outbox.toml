@@ -41,3 +41,31 @@ backend = ["sqlite"]
 kind = ["read"]
 tables = ["harvest_events"]
 measured = "unmeasured"
+
+["applied_outcome"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_inbox_applied"]
+measured = "unmeasured"
+
+["record_applied"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_inbox_applied"]
+measured = "unmeasured"
+
+["reapplied_epoch"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_inbox_reapplied"]
+measured = "unmeasured"
+
+["raise_reapplied_epoch"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_inbox_reapplied"]
+measured = "unmeasured"

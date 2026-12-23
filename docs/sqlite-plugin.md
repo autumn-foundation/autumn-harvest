@@ -519,9 +519,18 @@ target file, then records the outcome in the caller file. A request by
 workflow id reads every file and picks the live run of the key, as the
 Postgres fan-out does.
 
+A target file that a sibling process or another host drives gets the op
+through `harvest_fleet_inbox` on the control database. The owner of the slot
+applies it once, and the relay reads the outcome. DONE rows stay for
+`rpo_secs + lease_secs`, so the first open after a takeover re-applies the
+ops that a restored file lacks. A takeover after that window can lose an
+apply. [The inbox of the control database](sqlite-backend.md#the-inbox-of-the-control-database)
+has the rules.
+
 A request to a run that no file holds fails `target_unknown` after
-`unknown_target_grace_window`, five seconds by default. A slot of another
-host cannot be read here, so a request that needs it stays pending. A cancel
+`unknown_target_grace_window`, five seconds by default. A fan-out by
+workflow id cannot read a slot of another host, so a request that needs it
+stays pending. A cancel
 by workflow id reports `ExternalCancelDelivered` only after a complete
 read of the files. [Requests between files](sqlite-backend.md#requests-between-files)
 has the rules.

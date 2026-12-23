@@ -18,7 +18,9 @@ use serde_json::Value;
 use super::{Fire, SqliteRuntime};
 use crate::composition;
 use crate::error::SqliteResult;
-use crate::outbox::{self, AwaitAnswer, CancelAnswer, ExternalRequest, SignalAnswer};
+use crate::outbox::{
+    self, AwaitAnswer, CancelAnswer, ExternalRequest, InboxOp, InboxOutcome, SignalAnswer,
+};
 use crate::store;
 
 impl SqliteRuntime {
@@ -188,4 +190,131 @@ impl SqliteRuntime {
     ) -> SqliteResult<Option<ExecutionId>> {
         store::find_signal_key_in_chain(&self.conn, workflow_name, workflow_id, key)
     }
+    /// The ownership epoch of the open of this file, or `None` with no
+    /// ownership.
+    #[must_use]
+    pub const fn open_epoch(&self) -> Option<u64> {
+        match &self.fence {
+            Some(fence) => fence.epoch(),
+            None => None,
+        }
+    }
+
+    /// Run `op` in one transaction of this file, with no record.
+    ///
+    /// The relay calls it for a file that this process drives. Each op
+    /// answers as its target-side call does.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error if the transaction fails.
+    pub fn run_inbox_op(&mut self, op: &InboxOp) -> SqliteResult<InboxOutcome> {
+        let now = (self.now_fn)().as_millisecond();
+        let tx = self.conn.transaction()?;
+        let effects = super::completion::terminal_effects!(self);
+        let outcome = op_in(&tx, op, now, Fire::All(&effects))?;
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    /// Apply the inbox row `id` once, and return its outcome.
+    ///
+    /// One transaction reads the applied set, runs `op` and records the
+    /// outcome. A row that the set holds returns the stored outcome and
+    /// changes nothing. So a crash between the apply and the DONE write on
+    /// the control database never applies the row twice. An await of a
+    /// live run is not final: it records nothing, and the next sweep reads
+    /// the run again.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error if the transaction fails.
+    pub fn apply_inbox(&mut self, id: &str, op: &InboxOp) -> SqliteResult<InboxOutcome> {
+        let now = (self.now_fn)().as_millisecond();
+        let tx = self.conn.transaction()?;
+        if let Some(stored) = outbox::applied_outcome(&tx, id)? {
+            return Ok(stored);
+        }
+        let effects = super::completion::terminal_effects!(self);
+        let outcome = op_in(&tx, op, now, Fire::All(&effects))?;
+        if outcome.is_final() {
+            outbox::record_applied(&tx, id, &outcome, now)?;
+        }
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    /// The epoch of a re-apply that this open owes, if any.
+    ///
+    /// A takeover can restore an older copy of the file, which lacks some
+    /// applies. So the first open under a newer epoch than the file records
+    /// re-applies the DONE rows of the inbox. An open with no ownership
+    /// owes none.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error if the read fails.
+    pub fn inbox_reapply_epoch(&self) -> SqliteResult<Option<u64>> {
+        let Some(epoch) = self.open_epoch() else {
+            return Ok(None);
+        };
+        Ok((outbox::reapplied_epoch(&self.conn)? < epoch).then_some(epoch))
+    }
+
+    /// Re-apply each row of `rows` that the applied set lacks, then record
+    /// `epoch`. Returns how many rows it applied.
+    ///
+    /// Each row applies in its own transaction, as
+    /// [`apply_inbox`](Self::apply_inbox). A crash before the epoch record
+    /// leaves the re-apply owed, and the applied set skips each row that
+    /// it took. An epoch at or below the recorded one applies nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error if a transaction fails.
+    pub fn reapply_inbox(&mut self, epoch: u64, rows: &[(String, InboxOp)]) -> SqliteResult<usize> {
+        if outbox::reapplied_epoch(&self.conn)? >= epoch {
+            return Ok(0);
+        }
+        let mut applied = 0;
+        for (id, op) in rows {
+            if outbox::applied_outcome(&self.conn, id)?.is_none() {
+                self.apply_inbox(id, op)?;
+                applied += 1;
+            }
+        }
+        outbox::raise_reapplied_epoch(&self.conn, epoch)?;
+        Ok(applied)
+    }
+}
+
+/// Run `op` in the transaction `tx`, at `now` epoch milliseconds.
+fn op_in(
+    tx: &rusqlite::Transaction<'_>,
+    op: &InboxOp,
+    now: i64,
+    fire: Fire<'_>,
+) -> SqliteResult<InboxOutcome> {
+    Ok(match op {
+        InboxOp::Signal {
+            target,
+            by_id,
+            signal_name,
+            payload,
+            key,
+        } => InboxOutcome::Signal(composition::deliver_signal(
+            tx,
+            *target,
+            *by_id,
+            (signal_name, payload),
+            key,
+            now,
+        )?),
+        InboxOp::Cancel { target } => {
+            InboxOutcome::Cancel(composition::cancel_target(tx, *target, now, fire)?)
+        }
+        InboxOp::Await { await_id, target } => {
+            InboxOutcome::Await(composition::await_answer(tx, *await_id, *target)?)
+        }
+    })
 }

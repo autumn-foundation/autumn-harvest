@@ -231,6 +231,9 @@ struct Shared {
     /// The files that a sibling process drives, each until the end of the
     /// tick of its probe. A refusal in that tick sends no probe.
     siblings: Mutex<HashMap<FleetDbKey, Instant>>,
+    /// The inbox of the control database in slot mode. Each open of a file
+    /// drains the rows of that file.
+    inbox: std::sync::OnceLock<Arc<super::inbox::Inbox>>,
 }
 
 /// The per-tenant Harvests of a fleet app.
@@ -281,8 +284,15 @@ impl HarvestFleet {
                 restore_turn: tokio::sync::Mutex::new(()),
                 wakes,
                 siblings: Mutex::new(HashMap::new()),
+                inbox: std::sync::OnceLock::new(),
             }),
         }
+    }
+
+    /// Give the fleet the inbox of the control database. Each later open
+    /// of a file drains the rows of that file.
+    pub(crate) fn set_inbox(&self, inbox: Arc<super::inbox::Inbox>) {
+        let _ = self.shared.inbox.set(inbox);
     }
 
     /// Install the lifecycle on the fleet, then start a driver for each
@@ -988,10 +998,11 @@ impl Shared {
         }
         let catalog = Arc::clone(&self.catalog);
         let handle = HarvestSqlite::new(sender, reader, path, catalog, retention, hub)
-            .for_tenant(key)
+            .for_tenant(key.clone())
             .with_schedule_slot(schedule_slot)
             .fenced_by(fence);
         self.spawn_pumps(db, &handle, &stop, export, callbacks);
+        self.drain_inbox(&key, &handle);
         Ok(handle)
     }
 
@@ -1019,6 +1030,23 @@ impl Shared {
                 super::completion_callbacks::spawn(handle.clone(), self.tick, pump_stop.clone());
             db.register_worker(pump_stop, pump);
         }
+    }
+
+    /// Drain the inbox rows of the file `key` once its driver runs.
+    ///
+    /// The first open under a new epoch re-applies each DONE row that the
+    /// file lacks, so it runs at each open. The sweep drains the rows that
+    /// come later.
+    fn drain_inbox(&self, key: &FleetDbKey, handle: &HarvestSqlite) {
+        let Some(inbox) = self.inbox.get() else {
+            return;
+        };
+        let (inbox, handle, key) = (Arc::clone(inbox), handle.clone(), key.clone());
+        tokio::spawn(async move {
+            if let Err(error) = inbox.drain(&handle, &key).await {
+                tracing::warn!(slot = %key, %error, "cannot apply the inbox at the open");
+            }
+        });
     }
 
     /// Close the tenant `key` of a fenced driver.
