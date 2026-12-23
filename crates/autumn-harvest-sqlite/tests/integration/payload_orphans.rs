@@ -3,7 +3,8 @@
 //! Each test mirrors `payload_orphan_sweep_tests.rs` of Postgres:
 //!
 //! - A blob that no run references is deleted after the grace period.
-//! - A blob that a run references is never deleted.
+//! - A blob that a run references is never deleted. An offloaded payload
+//!   references its blob too.
 //! - A blob younger than the grace period is never deleted, even when the
 //!   store ignores the cutoff.
 //! - A store without listing turns the sweep off.
@@ -181,6 +182,18 @@ async fn stores_items(ctx: &WorkflowContext, n: u64) -> Result<usize, String> {
     Ok(results.items().len())
 }
 
+/// Sends a padded text of `size` bytes through `echo_item`. The start
+/// input, the activity input, its result and the run output each pass the
+/// offload threshold of [`runtime`].
+#[workflow]
+async fn echoes_big(ctx: &WorkflowContext, text: String) -> Result<Value, String> {
+    let echoed = ctx
+        .execute_activity_raw("echo_item", json!(text), "default")
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(json!({ "echoed": echoed }))
+}
+
 fn temp_db() -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("harvest.sqlite3");
@@ -196,6 +209,7 @@ fn runtime(path: &std::path::Path, store: &Arc<ListingStore>) -> SqliteRuntime {
         Arc::new(NoOpMetrics),
     ))));
     rt.register_workflow(&stores_items_info());
+    rt.register_workflow(&echoes_big_info());
     rt.register_activity(&echo_item_info());
     rt
 }
@@ -255,6 +269,35 @@ async fn an_unreferenced_blob_is_swept_and_a_referenced_one_stays() {
     let mut kept: Vec<String> = referenced.into_iter().collect();
     kept.sort();
     assert_eq!(store.keys(), kept);
+}
+
+/// A blob that an offloaded payload references is never deleted. Each
+/// offload adds a reference row in the transaction of its event, as the
+/// Postgres store does.
+#[tokio::test]
+async fn an_offloaded_payload_blob_is_never_swept() {
+    let (_dir, path) = temp_db();
+    let store = ListingStore::listing();
+    let mut rt = runtime(&path, &store);
+    let exec = rt
+        .start_workflow("echoes_big", json!("x".repeat(4096)))
+        .unwrap();
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+    let mut referenced: Vec<String> = rt
+        .load_payload_refs(exec)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.blob_key)
+        .collect();
+    referenced.sort();
+    assert_eq!(referenced.len(), 4, "four payloads pass the threshold");
+    assert_eq!(store.keys(), referenced, "each blob has a reference row");
+
+    store.age_all(GRACE * 2);
+    let swept = report(sweep(&mut rt, &options()).await);
+    assert_eq!((swept.found, swept.deleted), (0, 0));
+    assert_eq!(store.keys(), referenced);
 }
 
 #[tokio::test]
