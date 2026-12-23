@@ -75,6 +75,8 @@
 //! - `harvest_activity_pauses` and `harvest_queue_pauses` — the operator holds
 //!   on an activity type and on a queue. One row per held name, as on
 //!   Postgres. See [`dispatch_pause`](crate::dispatch_pause).
+//! - `harvest_fairness_weights` — the fairness weight overrides of the
+//!   operator, as on Postgres. See [`fairness`](crate::fairness).
 //! - `harvest_batch_jobs` — the batch operations. One row per job, with its
 //!   progress, as on Postgres. See [`batch`](crate::batch).
 //! - `harvest_write_ledger`, `harvest_write_ledger_keys`,
@@ -1188,6 +1190,16 @@ CREATE TABLE IF NOT EXISTS harvest_queue_pauses (
     reason     TEXT    NOT NULL,
     paused_by  TEXT    NOT NULL,
     paused_at  INTEGER NOT NULL
+);
+-- The fairness weight overrides of the operator, one row per queue and key,
+-- as on Postgres. `updated_at` holds epoch microseconds.
+CREATE TABLE IF NOT EXISTS harvest_fairness_weights (
+    queue_name   TEXT    NOT NULL,
+    fairness_key TEXT    NOT NULL,
+    weight       REAL    NOT NULL CHECK (weight > 0),
+    updated_by   TEXT    NOT NULL,
+    updated_at   INTEGER NOT NULL,
+    PRIMARY KEY (queue_name, fairness_key)
 );
 
 -- A pause counts the held tasks of its name, and a resume credits them. The

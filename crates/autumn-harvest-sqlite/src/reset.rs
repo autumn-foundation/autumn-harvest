@@ -42,7 +42,8 @@ pub struct ResetSource {
 pub fn source_row(conn: &Connection, exec: ExecutionId) -> SqliteResult<Option<ResetSource>> {
     let row = conn
         .prepare_cached(
-            "SELECT state, workflow_name, workflow_id, input_json, parent_exec_id, \
+            "SELECT state, workflow_name, workflow_id, harvest_decode_column(input_json), \
+               parent_exec_id, \
                start_source, start_source_ref, completion_callbacks \
              FROM harvest_executions WHERE exec_id = ?1",
         )?
@@ -103,7 +104,7 @@ pub type LineageLink = (Value, Option<String>, Option<String>);
 pub fn lineage_link(conn: &Connection, exec: &str) -> SqliteResult<Option<LineageLink>> {
     let row = conn
         .prepare_cached(
-            "SELECT input_json, start_source, start_source_ref \
+            "SELECT harvest_decode_column(input_json), start_source, start_source_ref \
              FROM harvest_executions WHERE exec_id = ?1",
         )?
         .query_row(params![exec], |r| {

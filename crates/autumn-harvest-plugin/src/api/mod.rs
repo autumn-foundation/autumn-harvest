@@ -202,6 +202,8 @@ pub(crate) use external_handoffs::{
 #[cfg(feature = "sqlite")]
 pub(crate) use fairness::merge_paused_queue_rows;
 #[cfg(feature = "sqlite")]
+pub(crate) use fairness::{SetFairnessWeightRequest, fairness_weight_audit_context};
+#[cfg(feature = "sqlite")]
 pub(crate) use history_export::{
     parse_history_batch_export_query, parse_history_export_query, parse_history_sample_export_query,
 };

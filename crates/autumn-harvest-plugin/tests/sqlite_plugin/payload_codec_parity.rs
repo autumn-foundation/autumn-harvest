@@ -34,6 +34,18 @@ fn lookalike() -> Value {
     })
 }
 
+/// The read of [`lookalike`] from a codec column for an admin.
+///
+/// The column read removes the identity layer, then decodes the value
+/// again, as the Postgres `decode_column_lossy` does (issue #2054). The
+/// lookalike names a codec that the plugin does not have, so the second
+/// pass gives a marker, on both backends.
+fn lookalike_column_read() -> Value {
+    json!({
+        "_harvest_undecodable": { "codec_id": "plain-vendor", "reason": "unknown_codec" }
+    })
+}
+
 const DECODE_OP: &str = "payload.decode_read";
 
 fn plugin(harvest_file: &Path) -> HarvestPlugin {
@@ -160,6 +172,13 @@ async fn responses_carry_the_stored_envelopes_when_the_flag_is_off() {
     let described = get(&client, &format!("/workflows/{exec}")).await;
     assert_eq!(described.status, 200, "{described:?}");
     assert_stored_envelope(&described.body["history"][0]["data"]["input"]);
+    // The run columns escape the lookalike in an identity envelope, as the
+    // Postgres `encode_column` does with column encoding off.
+    assert_stored_envelope(&described.body["execution"]["input"]);
+    assert_stored_envelope(&described.body["execution"]["output"]);
+    let result = get(&client, &format!("/workflows/{exec}/result")).await;
+    assert_eq!(result.status, 200, "{result:?}");
+    assert_stored_envelope(&result.body["output"]);
     let history = get(&client, &format!("/workflows/{exec}/history")).await;
     assert_stored_envelope(&history.body["events"][0]["data"]["input"]);
     let export = get(&client, &format!("/workflows/{exec}/history/export")).await;
@@ -189,6 +208,14 @@ async fn describe_and_history_pages_emit_decoded_payloads() {
     let described = get(&client, &format!("/workflows/{exec}")).await;
     assert_eq!(described.status, 200, "{described:?}");
     assert_eq!(described.body["history"][0]["data"]["input"], lookalike());
+    assert_eq!(
+        described.body["execution"]["input"],
+        lookalike_column_read()
+    );
+    assert_eq!(
+        described.body["execution"]["output"],
+        lookalike_column_read()
+    );
     let rows = decode_audit_rows(&client, &exec).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["route_or_command"], "GET /workflows/{id}");
@@ -275,8 +302,41 @@ async fn non_admin_request_on_ungated_route_receives_encoded_payloads() {
     let described = get(&client, &format!("/workflows/{exec}")).await;
     assert_eq!(described.status, 200, "{described:?}");
     assert_stored_envelope(&described.body["history"][0]["data"]["input"]);
+    assert_stored_envelope(&described.body["execution"]["input"]);
+    assert_stored_envelope(&described.body["execution"]["output"]);
+    let result = get(&client, &format!("/workflows/{exec}/result")).await;
+    assert_stored_envelope(&result.body["output"]);
     let history = get(&client, &format!("/workflows/{exec}/history")).await;
     assert_stored_envelope(&history.body["events"][0]["data"]["input"]);
+}
+
+/// The result route decodes the output for an admin with the flag on, and
+/// writes one audit row, as the Postgres `respond_with_workflow_result`
+/// does. The Rust handle decodes the output with its own codecs. Its decode
+/// is strict, so it removes the identity layer only.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_result_route_decodes_the_output_for_an_admin() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(
+        dir.path(),
+        "dev",
+        plugin(&harvest_file(dir.path())).decode_payloads_on_read(),
+    );
+    let exec = completed(&client, &lookalike()).await;
+    let result = get(&client, &format!("/workflows/{exec}/result")).await;
+    assert_eq!(result.status, 200, "{result:?}");
+    assert_eq!(result.body["output"], lookalike_column_read(), "{result:?}");
+    let rows = decode_audit_rows(&client, &exec).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["route_or_command"], "GET /workflows/{id}/result");
+    assert!(!rows[0].to_string().contains("plain-vendor"), "{rows:?}");
+
+    let handle = client
+        .state()
+        .extension::<HarvestSqlite>()
+        .expect("the startup hook installs the handle");
+    let typed = handle.result(exec.parse().unwrap()).await.unwrap();
+    assert_eq!(typed.output, Some(lookalike()));
 }
 
 // ── A codec that the plugin does not have ───────────────────────────────────
@@ -311,6 +371,7 @@ async fn bad_envelope_degrades_per_field_response_still_200_with_marker() {
     let file = harvest_file(dir.path());
     let mut codecs = PayloadCodecs::default();
     codecs.set_default(Arc::new(ReverseCodec));
+    codecs.set_column_encoding(true);
     let exec = embedder_run(&file, codecs, json!({ "secret": "plain-hunter2" })).await;
     let client = app(dir.path(), "dev", plugin(&file).decode_payloads_on_read());
     let described = get(&client, &format!("/workflows/{exec}")).await;
@@ -321,10 +382,17 @@ async fn bad_envelope_degrades_per_field_response_still_200_with_marker() {
         json!("reverse"),
         "{input}"
     );
-    // The run columns hold plain values on this backend. The history holds
-    // the envelopes.
-    let history = described.body["history"].to_string();
-    assert!(!history.contains("plain-hunter2"), "{history}");
+    // The embedder encoded the run columns too, so no part of the body
+    // holds the plaintext. Each column degrades to its own marker.
+    let body = described.body.to_string();
+    assert!(!body.contains("plain-hunter2"), "{body}");
+    for column in ["input", "output"] {
+        assert_eq!(
+            described.body["execution"][column]["_harvest_undecodable"]["codec_id"],
+            json!("reverse"),
+            "{column}: {body}"
+        );
+    }
     let rows = decode_audit_rows(&client, &exec).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
 }
@@ -372,6 +440,7 @@ async fn a_diagnosis_with_the_flag_off_is_an_honest_410_on_an_encoded_history() 
     let file = harvest_file(dir.path());
     let mut codecs = PayloadCodecs::default();
     codecs.set_default(Arc::new(ReverseCodec));
+    codecs.set_column_encoding(true);
     let exec = embedder_run(&file, codecs, json!({ "secret": "plain-hunter2" })).await;
     let client = app(dir.path(), "dev", plugin(&file));
     let diagnosis = post_diagnosis(&client, &exec).await;

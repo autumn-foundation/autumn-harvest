@@ -58,6 +58,15 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 |---|---|---|
 | 1 | `SELECT DISTINCT parent_exec_id FROM harvest_executions WHERE parent_exec_id IN (SELECT value FROM...` | `harvest_executions`: Search on `idx_harvest_executions_parent` |
 
+## `pending_queue_demand`
+
+Statements: 2. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT queue, count(*) FROM harvest_tasks WHERE state = 'PENDING' AND (?1 IS NULL OR queue = ?1) ...` | `harvest_tasks`: full scan of partial index `idx_harvest_tasks_pending_queue` |
+| 2 | `SELECT task_id, exec_id FROM harvest_tasks WHERE state = 'PENDING' AND queue = ?1 ORDER BY run_at...` | `harvest_tasks`: Search on partial index `idx_harvest_tasks_pending_queue` |
+
 ## `pending_tasks`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: none.

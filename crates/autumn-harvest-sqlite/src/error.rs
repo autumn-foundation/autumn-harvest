@@ -306,6 +306,14 @@ pub enum SqliteError {
     #[error("invalid configuration: {0}")]
     InvalidPause(String),
 
+    /// A new fairness weight override names a queue that already holds the
+    /// Postgres cap of overrides.
+    ///
+    /// The text is the Postgres refusal, and the management API answers
+    /// `409`. The call stores nothing.
+    #[error("invalid configuration: {0}")]
+    FairnessCapReached(String),
+
     /// The workflow has no update handler with this name (issue #2025).
     ///
     /// The call writes no event.

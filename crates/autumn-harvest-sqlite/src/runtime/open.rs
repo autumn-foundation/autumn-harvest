@@ -612,10 +612,10 @@ impl SqliteRuntime {
     /// `HarvestBuilder::payload_codec`. The default codecs are the identity
     /// codecs, which store each payload as it is.
     ///
-    /// The run columns stay plain on this backend. Codecs with column
-    /// encoding on log one warning, so an operator does not take those
-    /// columns for ciphertext. The completion and outbox payloads still
-    /// encode under it.
+    /// With column encoding on, as `HarvestBuilder::encode_payload_columns`
+    /// sets it, each write of a codec column encodes too. The codec columns
+    /// are the input, the output and the memo of a run, each signal payload
+    /// and the completion and outbox payloads. Each engine read decodes them.
     ///
     /// # Errors
     ///
@@ -625,13 +625,6 @@ impl SqliteRuntime {
         &mut self,
         codecs: autumn_harvest::payload_codec::PayloadCodecs,
     ) -> SqliteResult<()> {
-        if codecs.column_encoding() {
-            tracing::warn!(
-                "harvest: encode_payload_columns is on, but the SQLite backend stores the run \
-                 columns as plaintext. The input, output, memo, context headers and other run \
-                 columns are not encoded (issue #2945)"
-            );
-        }
         crate::codec::install(&self.conn, codecs.clone())?;
         self.payload_codecs = codecs;
         Ok(())

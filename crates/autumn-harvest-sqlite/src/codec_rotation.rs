@@ -54,17 +54,39 @@ pub(crate) struct CodecColumn {
 
 /// Each codec column of a file.
 ///
-/// The run columns of this backend hold plain values, so they are not
-/// listed. The entity state trigger copies the value field of a stored
-/// event, so its snapshot holds the ciphertext of that event. A deferred
-/// completion trigger start keeps the column form of its input, as on
-/// Postgres.
+/// With column encoding on, the input, the output and the memo of a run and
+/// each signal payload hold envelopes, as on Postgres. A summary copies the
+/// stored output, so its result holds the same envelope. A workflow dead
+/// letter copies the stored run input.
+///
+/// The entity state trigger copies the value field of a stored event, so
+/// its snapshot holds the ciphertext of that event. A deferred completion
+/// trigger start keeps the column form of its input, as on Postgres.
 ///
 /// A completion delivery keeps the column form of its envelope, as on
 /// Postgres. Its `CALLBACK` dead letter keeps one envelope layer of that
-/// envelope. The other dead letters copy a plain run input, so the sweep
-/// finds no envelope in them.
+/// envelope.
 pub(crate) const CODEC_COLUMNS: &[CodecColumn] = &[
+    CodecColumn {
+        table: "harvest_executions",
+        column: "input_json",
+    },
+    CodecColumn {
+        table: "harvest_executions",
+        column: "output_json",
+    },
+    CodecColumn {
+        table: "harvest_executions",
+        column: "memo",
+    },
+    CodecColumn {
+        table: "harvest_signals",
+        column: "payload_json",
+    },
+    CodecColumn {
+        table: "harvest_execution_summaries",
+        column: "result",
+    },
     CodecColumn {
         table: "harvest_entity_state",
         column: "snapshot",

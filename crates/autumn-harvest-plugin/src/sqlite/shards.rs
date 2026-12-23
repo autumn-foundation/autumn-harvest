@@ -147,8 +147,9 @@ pub(super) async fn report(state: &ApiState, candidate_shard: Option<i32>) -> Sh
     report_of(rows, candidate_shard, freshness_window, observed_at)
 }
 
-/// The placement facts that each row of the report reads.
-struct Fleet {
+/// The placement facts that each row of the report reads. The queue
+/// coverage report of [`super::queues`] reads them too.
+pub(super) struct Fleet {
     /// The shard router of slot mode. `None` for one file or tenant files.
     router: Option<autumn_harvest::shard::ShardRouter>,
     /// The slot owner of this process, when the deployment has slot owners.
@@ -158,7 +159,7 @@ struct Fleet {
 }
 
 impl Fleet {
-    fn of(state: &ApiState) -> Self {
+    pub(super) fn of(state: &ApiState) -> Self {
         let fleet = state.fleet.get();
         Self {
             router: fleet
@@ -186,7 +187,7 @@ impl Fleet {
     }
 
     /// Whether the registry row `row` covers `shard_id`. See the module docs.
-    fn covers(&self, row: &OwnedRow, shard_id: i32) -> bool {
+    pub(super) fn covers(&self, row: &OwnedRow, shard_id: i32) -> bool {
         autumn_harvest::workers::shard_assignments_cover_from_source(
             &row.row.worker.shard_assignments,
             self.control,

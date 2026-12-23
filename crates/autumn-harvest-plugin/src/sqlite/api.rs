@@ -596,6 +596,7 @@ fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         .merge(super::handlers::routes(flags))
         .merge(super::admin_reads::routes(flags))
         .merge(super::shards::routes(flags))
+        .merge(super::queues::routes(flags))
         .merge(super::status::routes(flags))
         .merge(super::version_reads::routes(flags))
         // `AppBuilder::nest` drops a nested fallback, so a catch-all route
@@ -791,7 +792,8 @@ fn map_sqlite_error(error: SqliteError) -> AutumnError {
         | SqliteError::WorkflowPaused { .. }
         | SqliteError::PauseRefused { .. }
         | SqliteError::CalendarExists(_)
-        | SqliteError::DagTriggerRejected { .. } => AutumnError::conflict_msg(message),
+        | SqliteError::DagTriggerRejected { .. }
+        | SqliteError::FairnessCapReached(_) => AutumnError::conflict_msg(message),
         // A handler error and a replay that diverges are `400` on Postgres.
         SqliteError::BlankWorkflowId
         | SqliteError::InvalidTenant(_)
@@ -1538,6 +1540,9 @@ const DESCRIBE_ROUTE: &str = "GET /workflows/{id}";
 /// The route template of the history page, for its decode audit row.
 const HISTORY_ROUTE: &str = "GET /workflows/{id}/history";
 
+/// The audit route of a decoded result read, as on Postgres.
+const RESULT_ROUTE: &str = "GET /workflows/{id}/result";
+
 /// `GET /workflows/{id}`: the run and its first 100 events, as on Postgres.
 ///
 /// With `decoder`, the events and the carry-over decode, and the outcome
@@ -1565,9 +1570,13 @@ async fn describe_json(
             outcome = outcome.merged(codecs.decode_value_lossy(event));
         }
     }
+    let mut execution = execution_json(&description);
+    if let Some(codecs) = decoder {
+        outcome = outcome.merged(decode_execution_fields(codecs, &mut execution));
+    }
     let mut body = json!({
         "parent_id": parent.map(|parent| parent.to_string()),
-        "execution": execution_json(&description),
+        "execution": execution,
         "history": events,
         "external_handoffs": [],
         "history_truncated": page.next.is_some(),
@@ -1608,6 +1617,28 @@ async fn describe_json(
         }
     }
     Ok((body, outcome))
+}
+
+/// Decode the response copy of the run fields of a describe body, as the
+/// Postgres `decode_workflow_execution_fields` does.
+///
+/// The input, the output and the memo are codec columns, so each decodes as
+/// one cell. A search attribute value can hold an envelope at any depth.
+/// The error is text, so only a whole envelope string decodes.
+fn decode_execution_fields(codecs: &PayloadCodecs, execution: &mut Value) -> LossyDecodeOutcome {
+    let mut outcome = LossyDecodeOutcome::default();
+    for column in ["input", "output", "memo"] {
+        if let Some(cell) = execution.get_mut(column).filter(|cell| !cell.is_null()) {
+            outcome = outcome.merged(codecs.decode_column_lossy(cell));
+        }
+    }
+    if let Some(attrs) = execution.get_mut("search_attrs") {
+        outcome = outcome.merged(codecs.decode_value_lossy(attrs));
+    }
+    if let Some(Value::String(error)) = execution.get_mut("error") {
+        outcome = outcome.merged(crate::api::decode_error_field(codecs, error));
+    }
+    outcome
 }
 
 /// The describe body of `exec`. A decoded read writes its audit row.
@@ -1784,6 +1815,8 @@ async fn get_result(
     State(state): State<ApiState>,
     Path(IdParams { id }): Path<IdParams>,
     RawQuery(raw): RawQuery,
+    headers: HeaderMap,
+    session: Option<axum::Extension<Session>>,
 ) -> Result<Response, AutumnError> {
     let pairs = crate::strict_query::decode_or_autumn_error(raw.as_deref())?;
     let exec = parse_exec(&id)?;
@@ -1791,14 +1824,40 @@ async fn get_result(
         &pairs,
         state.flags.workflow_result_max_wait(),
     )?;
-    result_response(&state.handle()?, exec, wait).await
+    let decoder = super::decode::decoder(&state, session).await;
+    let read = ResultRead {
+        exec,
+        wait,
+        decoder: decoder.as_ref(),
+    };
+    result_response(&state, &state.handle()?, &headers, read).await
 }
 
-async fn result_response(
-    handle: &HarvestSqlite,
+/// One result read: the requested run, the wait and the codecs of the
+/// caller, if it may decode.
+struct ResultRead<'a> {
     exec: ExecutionId,
     wait: Duration,
+    decoder: Option<&'a PayloadCodecs>,
+}
+
+/// The answer of `GET /workflows/{id}/result`.
+///
+/// A caller who may decode gets the output and the error decoded, as the
+/// Postgres `respond_with_workflow_result` gives them. A read that meets an
+/// envelope writes one audit row. Its target is the requested run, as on
+/// Postgres.
+async fn result_response(
+    state: &ApiState,
+    handle: &HarvestSqlite,
+    headers: &HeaderMap,
+    read: ResultRead<'_>,
 ) -> Result<Response, AutumnError> {
+    let ResultRead {
+        exec,
+        wait,
+        decoder,
+    } = read;
     let deadline = Instant::now() + wait;
     let mut from = exec;
     loop {
@@ -1809,7 +1868,18 @@ async fn result_response(
             return Ok(crate::api::workflow_result_pending_response());
         }
         if walk.exhausted || walk.result.is_terminal() {
-            return Ok((StatusCode::OK, Json(walk.result)).into_response());
+            let mut result = walk.result;
+            if let Some(codecs) = decoder {
+                let mut outcome = LossyDecodeOutcome::default();
+                if let Some(output) = result.output.as_mut() {
+                    outcome = outcome.merged(codecs.decode_column_lossy(output));
+                }
+                if let Some(error) = result.error.as_mut() {
+                    outcome = outcome.merged(crate::api::decode_error_field(codecs, error));
+                }
+                super::decode::audit_decoded(state, headers, exec, RESULT_ROUTE, outcome).await;
+            }
+            return Ok((StatusCode::OK, Json(result)).into_response());
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -1828,6 +1898,8 @@ async fn get_result_by_id(
         workflow_id,
     }): Path<ByIdParams>,
     RawQuery(raw): RawQuery,
+    headers: HeaderMap,
+    session: Option<axum::Extension<Session>>,
 ) -> Result<Response, AutumnError> {
     // Only a bad encoding is a `400` before the lookup, as on Postgres. The
     // `wait` check runs after it, so its `400` carries the header.
@@ -1838,7 +1910,15 @@ async fn get_result_by_id(
         &pairs,
         state.flags.workflow_result_max_wait(),
     ) {
-        Ok(wait) => result_response(&handle, exec, wait).await,
+        Ok(wait) => {
+            let decoder = super::decode::decoder(&state, session).await;
+            let read = ResultRead {
+                exec,
+                wait,
+                decoder: decoder.as_ref(),
+            };
+            result_response(&state, &handle, &headers, read).await
+        }
         Err(error) => Err(error),
     };
     Ok(by_id_response(answer, exec))

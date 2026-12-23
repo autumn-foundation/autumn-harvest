@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use autumn_harvest::activity_pause::{ActivityPauseOutcome, ActivityResumeOutcome};
 use autumn_harvest::info::{SchemaViolation, WorkflowInfo};
+use autumn_harvest::queue_fairness::FairnessWeight;
 use autumn_harvest::queue_pause::{PauseOutcome, PausedQueue, ResumeOutcome};
 use autumn_harvest::{ExecutionId, WorkflowEvent, WorkflowResult, WorkflowResultState};
 use autumn_harvest_sqlite::{
@@ -1067,6 +1068,63 @@ impl HarvestSqlite {
             .await??)
     }
 
+    /// Set the weight of `fairness_key` in `queue_name`, as
+    /// `SqliteRuntime::set_fairness_weight` does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal, such as a bad weight or a queue at
+    /// the cap, or [`HarvestSqliteError::Stopped`].
+    pub async fn set_fairness_weight(
+        &self,
+        queue_name: &str,
+        fairness_key: &str,
+        weight: f64,
+        actor: &str,
+    ) -> Result<FairnessWeight, HarvestSqliteError> {
+        let (queue, key, actor) = (
+            queue_name.to_owned(),
+            fairness_key.to_owned(),
+            actor.to_owned(),
+        );
+        Ok(self
+            .run(move |runtime| runtime.set_fairness_weight(&queue, &key, weight, &actor))
+            .await??)
+    }
+
+    /// Remove the weight override of `fairness_key` in `queue_name`, as
+    /// `SqliteRuntime::clear_fairness_weight` does. Returns `true` when an
+    /// override went.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal or [`HarvestSqliteError::Stopped`].
+    pub async fn clear_fairness_weight(
+        &self,
+        queue_name: &str,
+        fairness_key: &str,
+    ) -> Result<bool, HarvestSqliteError> {
+        let (queue, key) = (queue_name.to_owned(), fairness_key.to_owned());
+        Ok(self
+            .run(move |runtime| runtime.clear_fairness_weight(&queue, &key))
+            .await??)
+    }
+
+    /// Each weight override of `queue_name`, by key. The reader serves it,
+    /// so a front handle reads the overrides that the driver stores.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub async fn list_fairness_weights(
+        &self,
+        queue_name: &str,
+    ) -> Result<Vec<FairnessWeight>, HarvestSqliteError> {
+        let queue = queue_name.to_owned();
+        self.read(move |reader| reader.list_fairness_weights(&queue))
+            .await
+    }
+
     /// Every held queue with its held backlog, oldest hold first.
     ///
     /// The reader serves it, so a front handle reads the holds that the
@@ -1367,15 +1425,27 @@ impl HarvestSqlite {
     /// The read follows the `continue_as_new` chain and the workflow retry
     /// chain to the last run, as `GET /workflows/{id}/result` does on
     /// Postgres. A run that is not terminal reads
-    /// [`WorkflowResultState::Running`].
+    /// [`WorkflowResultState::Running`]. The output comes decoded with the
+    /// codecs of the handle.
     ///
     /// # Errors
     ///
     /// Returns [`SqliteError::ExecutionNotFound`] for an unknown id,
     /// [`SqliteError::RetryChainTooDeep`] for a retry chain past its bound,
-    /// or a read error.
+    /// or a read error. An output that the codecs cannot decode is a read
+    /// error too.
     pub async fn result(&self, exec: ExecutionId) -> Result<WorkflowResult, HarvestSqliteError> {
-        Ok(self.chain_result(exec).await?.result)
+        self.read(move |reader| {
+            let (row, _, _) = last_run_of_chain(reader, exec)?;
+            let mut result = compact_result(&row);
+            // A client reads plaintext, as the Postgres `WorkflowHandle`
+            // decodes with its own codecs. The route keeps the stored form.
+            if let Some(output) = result.output.as_mut() {
+                *output = reader.decode_column(output)?;
+            }
+            Ok(result)
+        })
+        .await
     }
 
     /// [`result`](Self::result), with the last run that the walk reached.

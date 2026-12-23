@@ -1236,3 +1236,27 @@ write kind at once, and names it. A `503` for a file between two drivers
 now has `Retry-After`. A front write that is not forwarded has none,
 because a retry meets the same front. Tests: the front write tests of
 `sqlite_plugin_processes` and the front unit tests.
+
+**SQLite encodes the run columns under column encoding.** On Postgres,
+`encode_payload_columns` encodes the input, the output and the memo of a
+run and each signal payload. On SQLite these columns held plain values,
+and `set_payload_codecs` logged a warning. Now `set_column_encoding` on the
+codecs of a SQLite runtime encodes them at each write site, and each engine
+read decodes them. With it off, a value with the shape of an envelope goes
+in an identity envelope. An old plain row still reads. The rotation sweep
+and its census cover the new columns. The plugin describe and result
+routes decode them for an admin under `decode_payloads_on_read`, and
+`HarvestSqlite::result` decodes the output. The warning is gone. The
+context headers, the task rows, the schedule inputs and the start buffers
+stay plain (#2945). Tests: the `payload_codec` suite of the SQLite crate,
+`the_sweep_re_encrypts_the_run_columns` and `payload_codec_parity` of
+`sqlite_plugin`.
+
+**The SQLite plugin serves the queue coverage, scaling and fairness weight
+routes.** `GET /admin/queue-coverage`, `GET /admin/queues/scaling` and the
+three `/admin/queues/{queue_name}/fairness` routes keep the Postgres
+bodies, status codes and audit rows. The coverage report reads each file
+as a shard and the worker registry for the pollers. Each file stores its
+own fairness weights, as each Postgres shard does. A run on SQLite takes
+no fairness key yet, so the claim reads no weight. Tests: the
+`queue_admin_parity` module of the SQLite plugin suite.

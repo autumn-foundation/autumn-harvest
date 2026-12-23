@@ -77,16 +77,24 @@ impl ReplayInput {
         exec: ExecutionId,
         codecs: &PayloadCodecs,
     ) -> SqliteResult<Self> {
-        Self::load_with(conn, exec, |conn, exec| {
-            store::load_history_with_codecs(conn, exec, codecs)
-        })
+        Self::load_with(
+            conn,
+            exec,
+            |conn, exec| store::load_history_with_codecs(conn, exec, codecs),
+            |conn, exec| {
+                crate::codec::decode_stored_column(
+                    codecs,
+                    &store::stored_execution_input(conn, exec)?,
+                )
+            },
+        )
     }
 
     /// Read the rows of `exec`, decoded by the codec function of `conn`.
     ///
     /// A runtime and a reader put their codecs on their own connection.
     pub(crate) fn load_installed(conn: &Connection, exec: ExecutionId) -> SqliteResult<Self> {
-        Self::load_with(conn, exec, store::load_history)
+        Self::load_with(conn, exec, store::load_history, store::execution_input)
     }
 
     /// Read the rows of `exec`, with the history as the store holds it.
@@ -98,19 +106,31 @@ impl ReplayInput {
     ///
     /// As [`load`](Self::load).
     pub fn load_stored(conn: &Connection, exec: ExecutionId) -> SqliteResult<Self> {
-        Self::load_with(conn, exec, |conn, exec| {
-            Ok(crate::operator::timed_history(conn, exec)?
-                .into_iter()
-                .map(|timed| timed.event)
-                .collect())
-        })
+        Self::load_with(
+            conn,
+            exec,
+            |conn, exec| {
+                Ok(crate::operator::timed_history(conn, exec)?
+                    .into_iter()
+                    .map(|timed| timed.event)
+                    .collect())
+            },
+            |conn, exec| {
+                Ok(serde_json::from_str(&store::stored_execution_input(
+                    conn, exec,
+                )?)?)
+            },
+        )
     }
 
-    /// Read the rows of `exec`, with the history that `history` reads.
+    /// Read the rows of `exec`, with the history that `history` reads and
+    /// the input that `input` reads. The two read the same form, so a
+    /// stored history goes with a stored input.
     fn load_with(
         conn: &Connection,
         exec: ExecutionId,
         history: impl FnOnce(&Connection, ExecutionId) -> SqliteResult<Vec<WorkflowEvent>>,
+        input: impl FnOnce(&Connection, ExecutionId) -> SqliteResult<Value>,
     ) -> SqliteResult<Self> {
         // The state read goes first. It is the read that rejects an unknown id.
         let state = store::execution_state(conn, exec)?;
@@ -126,7 +146,7 @@ impl ReplayInput {
         Ok(Self {
             exec,
             history: history(conn, exec)?,
-            input: store::execution_input(conn, exec)?,
+            input: input(conn, exec)?,
             workflow_name: store::workflow_name_of(conn, exec)?,
             workflow_id: store::workflow_id_of(conn, exec)?,
             terminal,

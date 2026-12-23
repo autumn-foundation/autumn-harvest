@@ -22,26 +22,15 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
         2948,
     ),
     ("DELETE /admin/build-routing/ramp/{queue_name}", 2948),
-    (
-        "DELETE /admin/queues/{queue_name}/fairness/{fairness_key}",
-        2948,
-    ),
     ("GET /admin/build-routing", 2948),
     ("GET /admin/build-routing/compat", 2948),
-    ("GET /admin/queue-coverage", 2948),
-    ("GET /admin/queues/scaling", 2948),
     ("GET /admin/queues/{queue_name}/eligibility", 2948),
-    ("GET /admin/queues/{queue_name}/fairness", 2948),
     ("GET /admin/tasks/{id}/eligibility", 2948),
     ("PATCH /tasks/{id}", 2948),
     ("POST /admin/build-routing/compat", 2948),
     ("POST /admin/build-routing/policies", 2948),
     ("POST /admin/build-routing/ramp", 2948),
     ("POST /admin/build-routing/retire", 2948),
-    (
-        "POST /admin/queues/{queue_name}/fairness/{fairness_key}",
-        2948,
-    ),
 ];
 
 /// Each route whose probe never ends, because it serves a stream. A probe of

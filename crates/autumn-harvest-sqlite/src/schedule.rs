@@ -1871,6 +1871,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(schema::SCHEMA).unwrap();
         schema::migrate(&conn).unwrap();
+        crate::codec::install_identity(&conn).unwrap();
         conn
     }
 

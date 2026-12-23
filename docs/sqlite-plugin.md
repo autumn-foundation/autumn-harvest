@@ -1375,8 +1375,8 @@ schedules and calendars, erasure, the codec rotation, the metrics and the
 agent routes. A route that the plugin does not serve yet answers `501` and
 links the epic. These are the routes of these groups:
 
-- the queue, build routing and task eligibility routes, and
-  `PATCH /tasks/{id}` (#2948).
+- the build routing and task eligibility routes, and `PATCH /tasks/{id}`
+  (#2948).
 
 The test `route_parity` in the SQLite plugin suite holds this list. It fails
 when a listed route is served, or when a route answers `501` and is not
@@ -1689,6 +1689,35 @@ values differ:
 - `harvest_queue_active_workers` is `1` for each listed queue, because the
   driver is the one worker.
 
+### Queue admin routes
+
+`GET /admin/queue-coverage`, `GET /admin/queues/scaling` and the three
+fairness weight routes keep the Postgres paths, bodies, status codes and
+audit rows. The Postgres read models build each body, so the two backends
+cannot drift on a field.
+
+- The coverage report reads each file as a shard. It counts the `PENDING`
+  tasks of each queue with five sample ids, as on Postgres. A row of the
+  worker registry polls a queue when its `queues` list names it. The row
+  covers a file when its process drives the file, or may drive it. A
+  paused queue goes to `excluded_paused_queues`, and a declared queue with
+  no live poller goes to `unpolled_declared_queues`.
+- A driver whose queue list comes from the code also claims the tasks of a
+  queue that the code does not declare. Its registry row names only the
+  declared queues, so the report can name such a queue as uncovered while
+  the driver runs its tasks (#2948).
+- `GET /admin/queues/scaling` adds the task counts of each file. Its
+  `active_workers` counts the healthy `Active` registry rows that name the
+  queue, as on Postgres. `?format=prometheus` gives the text of
+  `GET /admin/metrics`, but `GET /admin/metrics` still counts the driver as
+  the one worker of each queue.
+- Each file keeps its own fairness weights, as each Postgres shard does. A
+  weight write reaches each file, and a write that misses a file is a
+  `207`. A new key on a queue at the cap of 1,000 overrides is a `409`.
+- A run on SQLite takes no fairness key, so the claim reads no weight.
+  `state` in the answer of `GET /admin/queues/{queue_name}/fairness` is
+  always empty. The fair claim of a key is a gap (#2948).
+
 Describe returns the SLA fields of the Postgres row: `sla` as
 `[seconds, nanoseconds]`, `sla_deadline_at`, `sla_breached` and
 `sla_breached_at`. `GET /workflows?sla_breached=true` lists the breached
@@ -1768,9 +1797,29 @@ the read still answers `200`. Each read that meets an envelope writes one
 `payload.decode_read` audit row with no payload in it. A caller that is not
 an admin gets the stored envelopes.
 
-The run columns hold plain values on this backend. So the result and stack
-reads decode nothing. Column encoding is not ported yet
+With column encoding on, the input, the output and the memo of a run and
+each signal payload hold envelopes, as on Postgres. Column encoding is off
+by default, and the plugin has no switch for it. An embedder turns it on
+with `PayloadCodecs::set_column_encoding`. With it off, a value with the
+shape of an envelope goes in an identity envelope, as on Postgres.
+
+These reads decode the run columns under the same gate:
+
+- `GET /workflows/{id}` decodes the input, the output, the memo, the
+  search attributes and the error of the run.
+- `GET /workflows/{id}/result` and its by-id form decode the output and
+  the error. A decoded read writes one audit row for the requested run.
+
+`HarvestSqlite::result` decodes the output with the codecs of the handle,
+as the Postgres `WorkflowHandle` does.
+
+The other codec columns are not ported yet
 ([#2945](https://github.com/autumn-foundation/autumn-harvest/issues/2945)).
+These hold plain values with column encoding on: the context headers of a
+run, the input, result and checkpoint of an activity task, a schedule
+input and a schedule override input, the debounce, throttle and batch
+buffers and their start options, and the payload of a batch signal job.
+So the stack read decodes no checkpoint.
 
 ### Payload store
 

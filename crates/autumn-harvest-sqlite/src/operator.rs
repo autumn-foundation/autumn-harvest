@@ -53,6 +53,25 @@ pub struct QueueTaskCounts {
     pub scheduled: i64,
 }
 
+/// The `PENDING` activity tasks of one queue, as the Postgres queue
+/// coverage read gives them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueDemand {
+    /// The queue name.
+    pub queue: String,
+    /// The `PENDING` tasks of the queue.
+    pub pending_count: i64,
+    /// The ids of the first tasks in due order, at most
+    /// [`QUEUE_DEMAND_SAMPLE_CAP`].
+    pub sample_task_ids: Vec<String>,
+    /// The run ids of the same tasks.
+    pub sample_exec_ids: Vec<String>,
+}
+
+/// The most sample ids that one [`QueueDemand`] names. It is the Postgres
+/// sample cap.
+pub const QUEUE_DEMAND_SAMPLE_CAP: u32 = 5;
+
 /// One child run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChildRun {
@@ -250,6 +269,50 @@ pub fn claimable_pending_by_queue(
         Ok((row.get(0)?, row.get(1)?))
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// The statement of the counts of [`pending_queue_demand`]. `?1` is the
+/// queue filter, or NULL for each queue. The partial index
+/// `idx_harvest_tasks_pending_queue` holds the `PENDING` rows by queue.
+const PENDING_DEMAND_SQL: &str = "SELECT queue, count(*) FROM harvest_tasks \
+     WHERE state = 'PENDING' AND (?1 IS NULL OR queue = ?1) \
+     GROUP BY queue ORDER BY queue";
+
+/// The statement of the samples of one queue of [`pending_queue_demand`].
+/// The order is the due order of the Postgres read: due time, then id.
+const PENDING_DEMAND_SAMPLES_SQL: &str = "SELECT task_id, exec_id FROM harvest_tasks \
+     WHERE state = 'PENDING' AND queue = ?1 \
+     ORDER BY run_at, task_id LIMIT ?2";
+
+/// See [`SqliteReader::pending_queue_demand`](crate::SqliteReader::pending_queue_demand).
+///
+/// Each queue with a `PENDING` task has one row, in queue order. The count
+/// has no claim gate, as on Postgres: a held or late task counts too.
+pub fn pending_queue_demand(
+    conn: &Connection,
+    queue: Option<&str>,
+) -> SqliteResult<Vec<QueueDemand>> {
+    let mut counts = conn.prepare_cached(PENDING_DEMAND_SQL)?;
+    let rows = counts.query_map(params![queue], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    let rows: Vec<(String, i64)> = rows.collect::<Result<_, _>>()?;
+    let mut samples = conn.prepare_cached(PENDING_DEMAND_SAMPLES_SQL)?;
+    let mut demand = Vec::with_capacity(rows.len());
+    for (queue, pending_count) in rows {
+        let ids = samples.query_map(params![queue, QUEUE_DEMAND_SAMPLE_CAP], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let ids: Vec<(String, String)> = ids.collect::<Result<_, _>>()?;
+        let (sample_task_ids, sample_exec_ids) = ids.into_iter().unzip();
+        demand.push(QueueDemand {
+            queue,
+            pending_count,
+            sample_task_ids,
+            sample_exec_ids,
+        });
+    }
+    Ok(demand)
 }
 
 /// The ids of the `RUNNING` activity tasks, in id order, at most `limit`.
