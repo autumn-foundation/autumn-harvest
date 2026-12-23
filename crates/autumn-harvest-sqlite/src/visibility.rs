@@ -544,6 +544,19 @@ impl SqliteReader {
         crate::stalled::stalled(&self.conn, query)
     }
 
+    /// A stub of the capped stalled count. It counts nothing yet.
+    ///
+    /// # Errors
+    ///
+    /// None yet.
+    pub const fn count_stalled(
+        &self,
+        _query: &crate::StalledQuery,
+        _cap: i64,
+    ) -> SqliteResult<i64> {
+        Ok(0)
+    }
+
     /// The newest state snapshot of the entity key `(workflow_name,
     /// workflow_id)`, from the projection (issue #2259). `None` when the
     /// key recorded no snapshot since the projection exists, or on a file

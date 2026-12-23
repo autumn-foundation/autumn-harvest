@@ -478,6 +478,15 @@ impl SqliteReader {
         stored::count(&self.conn)
     }
 
+    /// A stub of the newest dead letter age. It reads nothing yet.
+    ///
+    /// # Errors
+    ///
+    /// None yet.
+    pub const fn dead_letter_newest_age_secs(&self, _now: Timestamp) -> SqliteResult<Option<i64>> {
+        Ok(None)
+    }
+
     /// The aggregate of the dead letters of this file, as
     /// [`SqliteRuntime::aggregate_dead_letters`] computes it.
     ///
