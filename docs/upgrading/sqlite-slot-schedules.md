@@ -24,9 +24,12 @@ files, as each Postgres shard holds its own schedule rows. See
 The first boot in slot mode moves each code schedule off the control file:
 
 1. One transaction on the control file copies the pause, its reason and the
-   override of the old row into a handoff row, and deletes the old row.
+   override of each old row into a handoff row, and deletes the old row.
+   The same transaction writes the mark of a complete handoff. The mark
+   commits also when no schedule moves.
 2. Each boot reads the handoff rows of the control file before any slot
-   file opens.
+   file opens. A standby process waits for the mark first: see
+   [Two processes at the first boot](#two-processes-at-the-first-boot).
 3. The slot file registers the schedule when it opens.
 4. One transaction on each slot file that the schedule targets applies the
    pause, its reason and the override, and records the take. An
@@ -53,6 +56,28 @@ before the boot if that matters.
 
 The old fires stay in the control file. Their runs, history and decisions
 stay readable there.
+
+## Two processes at the first boot
+
+Two processes can boot on one slot fleet root at the same time. One takes
+the lock of the control file and moves the code schedules. The other boots
+as a standby, and it can see that lock before the move commits. So the
+slot files of the standby do not open until the handoff commits:
+
+- The standby reads the control file again and again, with a pause of up
+  to two seconds. A read error does not end the wait. A wait of more than
+  30 seconds logs a warning.
+- The handoff is complete when the control file holds the mark. A control
+  file with no mark is complete when it holds no code schedule of the slot
+  files. That covers a file whose owner predates the mark.
+- A takeover of the control file by the standby writes the mark too. So
+  the wait also ends when the first process dies.
+- A shutdown during the wait fails the boot.
+- A slot file never runs a moved schedule with the code values while the
+  handoff set is not loaded. Its open fails, and the next open tries again.
+
+A boot outside slot mode deletes the mark, because the control file holds
+the code schedules again. A later boot in slot mode then moves them again.
 
 ## Before you upgrade
 

@@ -2128,7 +2128,12 @@ let run = rt.describe(started.exec_id)?;
   or `null`. Another value is `SqliteError::InvalidSearchAttribute`. So is a
   number of magnitude 2^63 or more, integer or float. JSON1 reads a stored
   integer of that size as a float, which cannot tell neighbouring values
-  apart.
+  apart. A `FilterValue::Number` and an `AttrCmp` bound are decimal text,
+  so no digit rounds before the test. A test on a stored integer of the
+  `i64` range is exact, as on Postgres. JSON1 reads each other stored
+  number as the nearest 64-bit float. A test on such a value uses the
+  nearest float of the filter number. So two numbers that round to the
+  same float compare as equal there. An `IN` list has no length limit.
 - **Pages.** A page holds `limit` rows: 100 by default, cut to the range 1 to
   1000. `next` is the cursor of the next page, or `None` at the end. The
   newest row comes first. `order(ListOrder::OldestFirst)` reads the oldest

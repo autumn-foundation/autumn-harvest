@@ -605,8 +605,11 @@ its slot:
 
 **The first boot in slot mode moves each code schedule off the control
 file.** One transaction on the control file keeps the pause and the
-override of the old row in a handoff row, and deletes the old row. Each
-boot reads the handoff rows before any slot file opens. Each slot file that
+override of the old row in a handoff row, and deletes the old row. The
+same transaction writes the mark of a complete handoff. Each boot reads the
+handoff rows before any slot file opens. A standby process waits for the
+handoff to commit before its slot files open, also when it sees the lock of
+the owner first. Each slot file that
 the schedule targets registers it. Then one transaction applies the pause
 and the override, and records the take. So a crash loses no operator state,
 and a restart does not restore an old pause over a later change. A crash
@@ -1176,7 +1179,7 @@ stores, so it can be a subset of the Postgres body.
 | Route | Notes |
 | --- | --- |
 | `GET /health`, `/health/live`, `/health/ready` | `/health` adds `backend: "sqlite"` and `path`. `/health/ready` reads the file |
-| `GET /workflows` | `workflow_name`, `workflow_id`, `workflow_id_prefix`, `state`, `owner`, `severity`, `legal_hold`, `sla_breached`, `nd_blocked`, `limit`, `page_size`, `cursor`, `order`, `started_after`, `started_before`, `exec_id_prefix`, `failure_cause`, `start_source`, `min_history_events`, `history_bloat_min_events`, `search_attr`, `search_attr_filter`, `filter`, `no_progress_minutes`, `include_sleeping`. The keys from `order` to `filter` share the Postgres parse, so a bad value answers the Postgres `400`. `search_attr`, `search_attr_filter` and `filter` keep the Postgres meaning: numbers compare as numbers, a string never matches a number, `!=` needs the key, and `filter` keeps its precedence, its index rule and its limit of 32 predicates. A `filter` that names a canary workflow with `=` or `IN` shows its runs. SQLite refuses with `400` an equality on a number of magnitude 2^63 or more, and a request with more than 64 attribute tests. `min_history_events` keeps the runs with at least that many events. With `history_bloat_min_events`, the list holds the live runs with at least that many events, the largest history first. Each row then adds `history_event_count`. One shared check refuses `history_bloat_min_events` with `no_progress_minutes`, or with `cursor`, `page_size` or `order`, with the Postgres `400`. `failure_cause` matches the search attribute of that name. `start_source=unknown` also matches a run with no source. As on Postgres, the stalled list ignores `failure_cause`. `order=asc` reads the oldest run first, and `order` asks for the `{ workflows, next_cursor }` envelope, as on Postgres. With `no_progress_minutes`, the list holds the open runs with no event for that many minutes, oldest stall first. Each row adds `last_event_at`, `last_event_age_seconds` and `stall_reason`, as on Postgres. In slot mode each key filters each slot file, and the merge keeps the global order. Postgres serves no other key |
+| `GET /workflows` | `workflow_name`, `workflow_id`, `workflow_id_prefix`, `state`, `owner`, `severity`, `legal_hold`, `sla_breached`, `nd_blocked`, `limit`, `page_size`, `cursor`, `order`, `started_after`, `started_before`, `exec_id_prefix`, `failure_cause`, `start_source`, `min_history_events`, `history_bloat_min_events`, `search_attr`, `search_attr_filter`, `filter`, `no_progress_minutes`, `include_sleeping`. The keys from `order` to `filter` share the Postgres parse, so a bad value answers the Postgres `400`. `search_attr`, `search_attr_filter` and `filter` keep the Postgres meaning: numbers compare as numbers, a string never matches a number, `!=` needs the key, and `filter` keeps its precedence, its index rule and its limit of 32 predicates. A `filter` that names a canary workflow with `=` or `IN` shows its runs. SQLite refuses with `400` an equality on a number of magnitude 2^63 or more, and a request with more than 64 attribute tests. A number bound keeps every digit against a stored integer. SQLite reads a stored number with a fraction or an exponent as the nearest 64-bit float, and compares it with the nearest float of the bound. An `IN` list has no length limit. `min_history_events` keeps the runs with at least that many events. With `history_bloat_min_events`, the list holds the live runs with at least that many events, the largest history first. Each row then adds `history_event_count`. One shared check refuses `history_bloat_min_events` with `no_progress_minutes`, or with `cursor`, `page_size` or `order`, with the Postgres `400`. `failure_cause` matches the search attribute of that name. `start_source=unknown` also matches a run with no source. As on Postgres, the stalled list ignores `failure_cause`. `order=asc` reads the oldest run first, and `order` asks for the `{ workflows, next_cursor }` envelope, as on Postgres. With `no_progress_minutes`, the list holds the open runs with no event for that many minutes, oldest stall first. Each row adds `last_event_at`, `last_event_age_seconds` and `stall_reason`, as on Postgres. In slot mode each key filters each slot file, and the merge keeps the global order. Postgres serves no other key |
 | `GET /workflows/registered` | |
 | `GET /workflows/{id}` | the run and the first 100 events |
 | `GET /workflows/{id}/history` | `after`, `limit`, `event_type` |
@@ -2047,6 +2050,24 @@ and the drain audit rows follow Postgres.
 - **`shard_assignments` names the files that the process drives.** Each
   slot file adds its shard, and the control file adds `65535` in slot mode.
   A single file is shard `0`. A tenant file adds no shard.
+- **`driven_files` names each driven file, the tenant files included.**
+  The row keeps the control file, each slot file and each tenant file.
+  Under a slot owner a file also keeps the ownership epoch of its slot.
+  `GET /workers/{id}` and `GET /workers/{id}/pinned` read the files that it
+  names, so a tenant run counts on the worker that drives its file. A row
+  from an older build names no file, so the routes read its shards.
+- **A lost file ends the attribution.** A crashed process keeps its last
+  row, and a sibling can drive its files before the row goes stale. So the
+  detail and the pinned list keep a file of the row only while the worker
+  still drives it:
+  - A `Stopped` or stale worker names no task and pins no run.
+  - Under a slot owner, the ownership row of the slot must name the owner
+    of the worker, the epoch of the file and a live lease.
+  - The process that serves the read knows its own files. A file that it
+    drives is no file of another worker. The worker itself names only the
+    files that it drives now.
+  - Another row that names the file with a newer epoch, or with a newer
+    heartbeat when an epoch is missing, takes the file.
 - **A row goes stale on two signs.** Its heartbeat is older than twice the
   heartbeat interval, and its beat counter stays the same for that window
   on the monotonic clock of the reader. So a step of a wall clock does not
@@ -2065,7 +2086,9 @@ and the drain audit rows follow Postgres.
   unavailable shard. The list then answers the Postgres partial envelope.
 - **Pinned runs are the running runs of the driven files.** A SQLite file
   has no sticky lease, so `sticky_until` is the heartbeat plus the stale
-  window, capped at the drain deadline. `queue_name` is `default`.
+  window, capped at the drain deadline. Once that time passes, the list is
+  empty, as a Postgres row past its sticky lease. Each row reads its
+  `state` and its `queue_name` from the run, as on Postgres.
 - `in_use_sessions` reads `0`. The session routes read the sessions of
   each file.
 

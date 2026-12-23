@@ -1,12 +1,32 @@
 # Ledger profiles for `crates/autumn-harvest-sqlite/src/schedule_handoff.rs`. See `docs/ledger/README.md`.
 
-["hand_off"]
+["clear_mark"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_schedule_handoff_marks"]
+measured = "unmeasured"
+
+["hand_off_all"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_schedule_handoff_marks"]
+measured = "unmeasured"
+
+["hand_off_in"]
 driver = "setup"
 backend = ["sqlite"]
 kind = ["read", "write"]
 tables = ["harvest_backfill_log", "harvest_schedule_handoffs", "harvest_schedule_overrides", "harvest_schedules"]
 measured = "unmeasured"
-plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule_handoff.md"
+
+["has_table"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["read"]
+tables = []
+measured = "unmeasured"
 
 ["list"]
 driver = "setup"
@@ -23,3 +43,10 @@ kind = ["read", "write"]
 tables = ["harvest_schedule_handoff_takes", "harvest_schedule_overrides", "harvest_schedules"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule_handoff.md"
+
+["state"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_schedule_handoff_marks", "harvest_schedule_handoffs", "harvest_schedules"]
+measured = "unmeasured"

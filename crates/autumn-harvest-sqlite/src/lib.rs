@@ -1142,7 +1142,7 @@ pub use crate::external_task::{
     DEFAULT_HANDOFF_LIMIT, ExternalHandoff, ExternalHandoffFilter, ExternalTaskState,
     MAX_HANDOFF_LIMIT,
 };
-pub use crate::filter_expr::{FilterCmp, FilterColumn, FilterExpr};
+pub use crate::filter_expr::{FilterCmp, FilterColumn, FilterExpr, FilterValue};
 pub use crate::fleet_occupancy::{FleetOccupancy, ProbeScope, SlotFileOccupancy};
 pub use crate::history_cache::DEFAULT_HISTORY_CACHE_BYTES;
 pub use crate::history_cap::HistoryCapReason;
@@ -1192,7 +1192,7 @@ pub use crate::schedule::{
     schedule_id, schedule_id_on, schedule_key,
 };
 pub use crate::schedule_backfill::{BackfillLog, BackfillReport, BackfillRequest, ORIGIN_BACKFILL};
-pub use crate::schedule_handoff::{HandoffOverride, ScheduleHandoff};
+pub use crate::schedule_handoff::{HandoffOverride, ScheduleHandoff, ScheduleHandoffState};
 pub use crate::schedule_runs::{ScheduleRun, ScheduleRunCount, ScheduleRunFilter};
 pub use crate::session::{SessionRecord, SessionState};
 pub use crate::stalled::{StalledQuery, StalledRun};

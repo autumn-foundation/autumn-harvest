@@ -12,7 +12,7 @@ use rusqlite::{Connection, OpenFlags, Row, ToSql};
 use serde_json::{Map, Value};
 
 use crate::error::{SqliteError, SqliteResult};
-use crate::filter_expr::FilterExpr;
+use crate::filter_expr::{FilterExpr, FilterValue};
 use crate::llm_ledger::LlmLedgerRow;
 
 /// The page size when [`ExecutionFilter::limit`] is `None`.
@@ -32,7 +32,7 @@ const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 ///
 /// `exec_id`, `workflow_name` and `state` are not here. Every file has them,
 /// so a query fails on a table without them.
-const OPTIONAL_COLUMNS: [&str; 25] = [
+const OPTIONAL_COLUMNS: [&str; 26] = [
     "workflow_id",
     "started_at",
     "closed_at",
@@ -41,6 +41,7 @@ const OPTIONAL_COLUMNS: [&str; 25] = [
     "nd_blocked_at",
     "nd_block_reason",
     "nd_block_count",
+    "queue_name",
     "input_json",
     "output_json",
     "error",
@@ -422,6 +423,8 @@ pub struct ExecutionSummary {
     pub nd_block_reason: Stored<String>,
     /// The blocks since the last clean cycle. An older file has none.
     pub nd_block_count: Stored<i64>,
+    /// The task queue of the run. An older file has none.
+    pub queue_name: Stored<String>,
 }
 
 impl ExecutionSummary {
@@ -681,6 +684,20 @@ impl SqliteReader {
     /// parse, and [`SqliteError::Sqlite`] if the query fails.
     pub fn schedule_handoffs(&self) -> SqliteResult<Vec<crate::ScheduleHandoff>> {
         crate::schedule_handoff::list(&self.conn)
+    }
+
+    /// The mark of a complete handoff, the schedule names and the handoff
+    /// rows of this file, from one snapshot.
+    ///
+    /// A standby process reads it while a sibling drives the file. Its slot
+    /// files take the moved state only once the handoff is complete.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Corrupt`] for a stored value that does not
+    /// parse, and [`SqliteError::Sqlite`] if the query fails.
+    pub fn schedule_handoff_state(&self) -> SqliteResult<crate::ScheduleHandoffState> {
+        crate::schedule_handoff::state(&self.conn)
     }
 
     /// One page of the event history of `exec`, oldest first (issue #2489).
@@ -1514,6 +1531,7 @@ fn build_query(
         column("nd_blocked_at"),
         column("nd_block_reason"),
         column("nd_block_count"),
+        column("queue_name"),
     ];
     if payloads {
         select.extend(PAYLOAD_COLUMNS.map(column));
@@ -1763,43 +1781,13 @@ pub fn search_attr_value_test(
     key: &str,
     value: &Value,
 ) -> SqliteResult<String> {
-    Ok(match value {
-        Value::Null => "type = 'null'".to_string(),
-        Value::Bool(true) => "type = 'true'".to_string(),
-        Value::Bool(false) => "type = 'false'".to_string(),
-        Value::Number(number) => {
-            // JSON1 reads a stored integer outside the `i64` range as a float,
-            // which cannot tell neighbouring values apart. A filter at that
-            // size would match the wrong runs, whether it is an integer or a
-            // float. So a filter of magnitude 2^63 or more is refused.
-            let v = match number.as_i64() {
-                Some(int) => Param::Integer(int),
-                None => match number.as_f64() {
-                    Some(float) if float.abs() < I64_RANGE_EDGE => Param::Real(float),
-                    _ => {
-                        return Err(SqliteError::InvalidSearchAttribute(format!(
-                            "the filter on `{key}` is outside the 64-bit signed range"
-                        )));
-                    }
-                },
-            };
-            let p = bind(params, v);
-            format!("type IN ('integer', 'real') AND atom = {p}")
-        }
-        Value::String(text) => {
-            let p = bind(params, Param::Text(text.clone()));
-            format!("type = 'text' AND atom = {p}")
-        }
-        Value::Array(_) | Value::Object(_) => {
-            return Err(SqliteError::InvalidSearchAttribute(format!(
-                "the filter on `{key}` must be a JSON string, number, boolean or null"
-            )));
-        }
-    })
+    let scalar = FilterValue::from_json(value).ok_or_else(|| {
+        SqliteError::InvalidSearchAttribute(format!(
+            "the filter on `{key}` must be a JSON string, number, boolean or null"
+        ))
+    })?;
+    crate::filter_expr::scalar_in_test(params, key, &[scalar])
 }
-
-/// 2^63, the first magnitude outside the `i64` range. A float holds it exactly.
-const I64_RANGE_EDGE: f64 = 9_223_372_036_854_775_808.0;
 
 /// Push `value` and return its placeholder.
 pub fn bind(params: &mut Vec<Param>, value: Param) -> String {
@@ -1826,6 +1814,7 @@ fn summary(row: &Row<'_>) -> SqliteResult<ExecutionSummary> {
         nd_blocked_at: time(row.get_ref(9)?),
         nd_block_reason: text(row.get_ref(10)?),
         nd_block_count: integer(row.get_ref(11)?),
+        queue_name: text(row.get_ref(12)?),
     })
 }
 
@@ -1833,27 +1822,27 @@ fn summary(row: &Row<'_>) -> SqliteResult<ExecutionSummary> {
 fn description(row: &Row<'_>) -> SqliteResult<ExecutionDescription> {
     Ok(ExecutionDescription {
         summary: summary(row)?,
-        input_json: text(row.get_ref(12)?),
-        output_json: text(row.get_ref(13)?),
-        error: text(row.get_ref(14)?),
-        start_source: text(row.get_ref(15)?),
-        start_source_ref: text(row.get_ref(16)?),
-        owner: text(row.get_ref(17)?),
-        severity: text(row.get_ref(18)?),
-        triage_note: text(row.get_ref(19)?),
-        legal_hold_set_at: time(row.get_ref(20)?),
-        legal_hold_until: time(row.get_ref(21)?),
-        legal_hold_reason: text(row.get_ref(22)?),
-        legal_hold_actor: text(row.get_ref(23)?),
-        sla_ms: integer(row.get_ref(24)?),
-        sla_deadline_at: millis_time(row.get_ref(25)?),
-        sla_breached: match integer(row.get_ref(26)?) {
+        input_json: text(row.get_ref(13)?),
+        output_json: text(row.get_ref(14)?),
+        error: text(row.get_ref(15)?),
+        start_source: text(row.get_ref(16)?),
+        start_source_ref: text(row.get_ref(17)?),
+        owner: text(row.get_ref(18)?),
+        severity: text(row.get_ref(19)?),
+        triage_note: text(row.get_ref(20)?),
+        legal_hold_set_at: time(row.get_ref(21)?),
+        legal_hold_until: time(row.get_ref(22)?),
+        legal_hold_reason: text(row.get_ref(23)?),
+        legal_hold_actor: text(row.get_ref(24)?),
+        sla_ms: integer(row.get_ref(25)?),
+        sla_deadline_at: millis_time(row.get_ref(26)?),
+        sla_breached: match integer(row.get_ref(27)?) {
             Stored::Value(flag) => Stored::Value(flag != 0),
             Stored::Null => Stored::Null,
             Stored::Unreadable => Stored::Unreadable,
         },
-        sla_breached_at: time(row.get_ref(27)?),
-        tenant: text(row.get_ref(28)?),
+        sla_breached_at: time(row.get_ref(28)?),
+        tenant: text(row.get_ref(29)?),
     })
 }
 

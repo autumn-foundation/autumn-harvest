@@ -57,7 +57,8 @@
 //!   value and survives a reopen, as on Postgres.
 //! - `harvest_schedule_handoffs` and `harvest_schedule_handoff_takes` — the
 //!   code schedules that left the control file in slot mode, and the moves
-//!   that a slot file took. See `schedule_handoff`.
+//!   that a slot file took. `harvest_schedule_handoff_marks` holds the mark
+//!   of a complete handoff. See `schedule_handoff`.
 //! - `harvest_entity_state` — the newest state snapshot of each entity key
 //!   (issue #2259), as on Postgres. A trigger writes it. See
 //!   [`entity_state`](crate::entity_state).
@@ -953,6 +954,15 @@ CREATE TABLE IF NOT EXISTS harvest_schedule_handoffs (
     override_by          TEXT,
     targets_json         TEXT NOT NULL,    -- the target slots, a JSON array
     handed_at            INTEGER NOT NULL  -- epoch milliseconds
+);
+
+-- The mark of a complete handoff of the code schedules in slot mode. The
+-- owner of the control file writes the one row in the transaction of the
+-- moves, also when it moves no schedule. A standby process reads it before
+-- its slot files take the moved state. See `schedule_handoff`.
+CREATE TABLE IF NOT EXISTS harvest_schedule_handoff_marks (
+    id           INTEGER PRIMARY KEY CHECK (id = 1),
+    completed_at INTEGER NOT NULL      -- epoch milliseconds
 );
 
 -- The schedule handoffs that this file took. One row per handoff id, so a

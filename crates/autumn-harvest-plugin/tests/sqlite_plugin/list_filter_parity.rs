@@ -739,6 +739,60 @@ async fn search_attr_filter_compares_and_tests_sets() {
     }
 }
 
+/// Twin of `workflow_search_attr_predicate_keeps_every_digit_and_long_sets`.
+/// JSON1 reads a stored integer exactly, so a bound with more digits than a
+/// float holds keeps the Postgres rows. A long `IN` list still prepares.
+#[tokio::test(flavor = "multi_thread")]
+async fn search_attr_filter_keeps_every_digit_and_long_sets() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    for (id, attrs) in [
+        (
+            "wf-int",
+            json!({ "amount": 100, "n": 9_007_199_254_740_993_i64, "customer": "c7" }),
+        ),
+        (
+            "wf-real",
+            json!({ "amount": 0.1, "n": 1.5, "customer": "x" }),
+        ),
+    ] {
+        done(&client, "lf_quick", id, json!({ "search_attrs": attrs })).await;
+    }
+
+    let names: Vec<String> = (0..600).map(|i| format!("c{i}")).collect();
+    let mut numbers: Vec<String> = (0..500).map(|i| i.to_string()).collect();
+    numbers.push("9007199254740993".to_owned());
+    for (query, expected) in [
+        ("amount:gte:100.000000000000000001".to_owned(), vec![]),
+        (
+            "amount:lt:100.000000000000000001".to_owned(),
+            vec!["wf-int", "wf-real"],
+        ),
+        ("amount:lte:0.1".to_owned(), vec!["wf-real"]),
+        ("amount:eq:0.1".to_owned(), vec!["wf-real"]),
+        ("n:eq:9007199254740993.0".to_owned(), vec!["wf-int"]),
+        ("n:ne:9007199254740993.0".to_owned(), vec!["wf-real"]),
+        (format!("customer:in:{}", names.join(",")), vec!["wf-int"]),
+        (format!("n:in:{}", numbers.join(",")), vec!["wf-int"]),
+    ] {
+        let (status, body) = get(&client, &format!("/workflows?search_attr_filter={query}")).await;
+        assert_eq!(status, 200, "{query}: {body}");
+        assert_eq!(sorted_ids(&body), expected, "{query}");
+    }
+    for (filter, expected) in [
+        ("attrs.n = 9007199254740993.0", vec!["wf-int"]),
+        ("attrs.amount >= 100.000000000000000001", vec![]),
+        (
+            "attrs.amount < 100.000000000000000001",
+            vec!["wf-int", "wf-real"],
+        ),
+    ] {
+        let (status, body) = get(&client, &format!("/workflows?filter={}", enc(filter))).await;
+        assert_eq!(status, 200, "{filter}: {body}");
+        assert_eq!(sorted_ids(&body), expected, "{filter}");
+    }
+}
+
 /// Twin of `filter_or_precedence_and_grouping`.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_filter_key_keeps_the_precedence_of_postgres() {

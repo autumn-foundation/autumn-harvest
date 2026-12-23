@@ -11,6 +11,47 @@ use autumn_harvest::builder::WorkerConfig;
 
 use super::*;
 
+/// Set by a test to release each `worker_held` run.
+static WORKER_RELEASED: AtomicBool = AtomicBool::new(false);
+
+/// Sets [`WORKER_RELEASED`] when it drops, so a failed test frees its
+/// driver.
+struct WorkerRelease;
+
+impl Drop for WorkerRelease {
+    fn drop(&mut self) {
+        WORKER_RELEASED.store(true, Ordering::Release);
+    }
+}
+
+/// Waits until a test sets [`WORKER_RELEASED`], so its task stays
+/// `RUNNING`.
+#[activity]
+async fn worker_hold(_ctx: &ActivityContext, _input: Value) -> Result<(), String> {
+    while !WORKER_RELEASED.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Ok(())
+}
+
+/// Runs one `worker_hold` task.
+#[workflow]
+async fn worker_held(ctx: &WorkflowContext, _input: Value) -> Result<(), String> {
+    ctx.execute_activity(&worker_hold_info(), json!(null))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// The workflows of this module.
+pub fn workflows() -> Vec<WorkflowInfo> {
+    vec![worker_held_info()]
+}
+
+/// The activities of this module.
+pub fn activities() -> Vec<ActivityInfo> {
+    vec![worker_hold_info()]
+}
+
 /// The heartbeat interval of each host.
 const BEAT: Duration = Duration::from_millis(100);
 
@@ -248,5 +289,146 @@ async fn get_workers_partial_names_a_slot_whose_remote_owner_lapsed() {
         body.is_array(),
         "a live remote owner serves its slots: {body}"
     );
+    host.close_all().await;
+}
+
+/// The pinned list names the queue that the start stored, as the Postgres
+/// list reads `queue_name` from the run.
+#[tokio::test(flavor = "multi_thread")]
+async fn pinned_names_the_queue_of_each_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot_beating(dir.path(), 4, None);
+    let driven = slot(4096);
+    let response = host
+        .client
+        .post("/harvest/workflows/slot_flow/start")
+        .json(&json!({
+            "workflow_id": id_on(4, "slot_flow", driven, "q"),
+            "input": true,
+            "queue": "bulk",
+        }))
+        .send()
+        .await;
+    response.assert_status(201);
+    let row = row_driving(&host, &[driven]).await;
+    let id = row["worker_id"].as_str().expect("an id").to_owned();
+    let pinned = wait_for(
+        &host.client,
+        &format!("/harvest/workers/{id}/pinned"),
+        |body| body.as_array().is_some_and(|rows| rows.len() == 1),
+    )
+    .await;
+    assert_eq!(pinned[0]["queue_name"], "bulk", "{pinned}");
+    assert_eq!(pinned[0]["state"], "RUNNING", "{pinned}");
+    host.close_all().await;
+}
+
+/// Add the registry row of a process that crashed while it drove `shards`.
+/// Its last heartbeat is `age` old.
+fn seed_crashed(dir: &Path, worker_id: &str, shards: &str, age: Duration) {
+    let conn = rusqlite::Connection::open(dir.join("control.db")).expect("control");
+    conn.busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
+    let now = jiff::Timestamp::now().as_millisecond() - i64::try_from(age.as_millis()).unwrap();
+    conn.execute(
+        "INSERT INTO harvest_fleet_workers \
+         (worker_id, started_at, last_heartbeat_at, queues, shard_assignments, \
+          max_concurrency, in_flight_count, host, version, status, build_id, labels, \
+          max_concurrent_sessions, in_use_sessions, owner, pid, beat) \
+         VALUES (?1, ?2, ?2, '[\"default\"]', ?3, 4, 1, 'elsewhere', '0.0.0', 'Active', \
+          '', '{}', 0, 0, 'elsewhere', 1, 1)",
+        rusqlite::params![worker_id, now, shards],
+    )
+    .expect("seed a worker row");
+}
+
+/// A process that crashed keeps its last row. Another process now drives
+/// its slot. The detail and the pinned list of the crashed worker name
+/// none of the work of the new driver.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_that_lost_its_slot_names_none_of_its_work() {
+    WORKER_RELEASED.store(false, Ordering::Release);
+    let _release = WorkerRelease;
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot_beating(dir.path(), 4, None);
+    let taken = slot(4096);
+    let exec = start(
+        &host.client,
+        "worker_held",
+        &id_on(4, "worker_held", taken, "lost"),
+        json!(null),
+    )
+    .await;
+    let row = row_driving(&host, &[taken]).await;
+    let live = row["worker_id"].as_str().expect("an id").to_owned();
+    // The heartbeat of the crashed process is fresh, so it is not stale yet.
+    seed_crashed(
+        dir.path(),
+        "crashed",
+        &format!("[{}]", taken.as_i32()),
+        Duration::ZERO,
+    );
+
+    let detail = wait_for(&host.client, &format!("/harvest/workers/{live}"), |body| {
+        body["active_task_ids"]
+            .as_array()
+            .is_some_and(|ids| !ids.is_empty())
+    })
+    .await;
+    assert_eq!(detail["worker_id"], live.as_str(), "{detail}");
+    let pinned = wait_for(
+        &host.client,
+        &format!("/harvest/workers/{live}/pinned"),
+        |body| body.as_array().is_some_and(|rows| rows.len() == 1),
+    )
+    .await;
+    assert_eq!(pinned[0]["execution_id"], exec.as_str(), "{pinned}");
+
+    let response = host.client.get("/harvest/workers/crashed").send().await;
+    response.assert_ok();
+    let crashed: Value = response.json();
+    assert_eq!(crashed["active_task_ids"], json!([]), "{crashed}");
+    let response = host
+        .client
+        .get("/harvest/workers/crashed/pinned")
+        .send()
+        .await;
+    response.assert_ok();
+    let crashed: Value = response.json();
+    assert_eq!(crashed, json!([]));
+    WORKER_RELEASED.store(true, Ordering::Release);
+    host.close_all().await;
+}
+
+/// A crashed process left a run in a slot that no process drives now. Its
+/// heartbeat lapsed long ago, so `sticky_until` passed. The pinned list
+/// then names no run, as a Postgres row past its sticky lease.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lapsed_worker_pins_no_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot_beating(dir.path(), 4, None);
+    let left = slot(0);
+    start(
+        &host.client,
+        "slot_flow",
+        &id_on(4, "slot_flow", left, "lapsed"),
+        json!(true),
+    )
+    .await;
+    host.close_open().await;
+    seed_crashed(
+        dir.path(),
+        "lapsed",
+        &format!("[{}]", left.as_i32()),
+        Duration::from_secs(3600),
+    );
+    let response = host
+        .client
+        .get("/harvest/workers/lapsed/pinned")
+        .send()
+        .await;
+    response.assert_ok();
+    let pinned: Value = response.json();
+    assert_eq!(pinned, json!([]));
     host.close_all().await;
 }

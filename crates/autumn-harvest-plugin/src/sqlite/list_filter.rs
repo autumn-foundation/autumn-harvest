@@ -5,7 +5,7 @@
 //! the filter expressions of the SQLite list, in one place. The SQLite
 //! crate compiles them to SQL, with the meaning of the Postgres SQL.
 
-use autumn_harvest_sqlite::{ExecutionFilter, FilterCmp, FilterColumn, FilterExpr};
+use autumn_harvest_sqlite::{ExecutionFilter, FilterCmp, FilterColumn, FilterExpr, FilterValue};
 use serde_json::Value;
 
 use crate::api::{CmpOp, SearchAttrPredicate, WorkflowFilters};
@@ -54,20 +54,20 @@ fn attr(predicate: &SearchAttrPredicate) -> FilterExpr {
     match predicate {
         SearchAttrPredicate::Eq { key, value } => FilterExpr::AttrEq {
             key: key.clone(),
-            value: json(value),
+            value: scalar(value),
         },
         SearchAttrPredicate::Ne { key, value } => FilterExpr::AttrNe {
             key: key.clone(),
-            value: json(value),
+            value: scalar(value),
         },
         SearchAttrPredicate::Cmp { key, op, value } => FilterExpr::AttrCmp {
             key: key.clone(),
             op: cmp(*op),
-            value: number(value),
+            value: value.clone(),
         },
         SearchAttrPredicate::In { key, values } => FilterExpr::AttrIn {
             key: key.clone(),
-            values: values.iter().map(json).collect(),
+            values: values.iter().map(scalar).collect(),
         },
         SearchAttrPredicate::Exists { key } => FilterExpr::AttrExists { key: key.clone() },
     }
@@ -123,22 +123,18 @@ const fn cmp(op: CmpOp) -> FilterCmp {
     }
 }
 
-/// The JSON value of a parsed scalar. The parse writes valid JSON, so the
-/// fallback to `null` does not occur.
-fn json(text: &JsonText) -> Value {
-    serde_json::from_str(&text.to_string()).unwrap_or(Value::Null)
-}
-
-/// The number of a validated comparison bound. An integer stays exact.
-/// Another number becomes the nearest float, which the parse checked is
-/// finite.
-fn number(text: &str) -> Value {
-    let text = text.strip_prefix('+').unwrap_or(text);
-    if let Ok(int) = text.parse::<i64>() {
-        return Value::from(int);
+/// The SQLite scalar of a parsed value. A number keeps its text, so no
+/// digit is lost before the SQLite crate compares it. The parse writes
+/// valid JSON, so the fallback to `null` does not occur.
+fn scalar(text: &JsonText) -> FilterValue {
+    let text = text.to_string();
+    match text.as_str() {
+        "null" => FilterValue::Null,
+        "true" => FilterValue::Bool(true),
+        "false" => FilterValue::Bool(false),
+        quoted if quoted.starts_with('"') => {
+            serde_json::from_str(quoted).map_or(FilterValue::Null, FilterValue::Text)
+        }
+        _ => FilterValue::Number(text),
     }
-    text.parse::<f64>()
-        .ok()
-        .and_then(serde_json::Number::from_f64)
-        .map_or(Value::Null, Value::Number)
 }
