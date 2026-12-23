@@ -15,6 +15,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
 use super::api::{ApiState, map_error};
+use super::forwarded::{CreateCalendar, DeleteCalendar, ReplaceCalendar};
 use crate::api::HarvestApiState;
 
 /// The calendar routes. A write needs harvest admin, as on Postgres.
@@ -136,12 +137,11 @@ async fn create(
             "calendar name must not be empty",
         ));
     }
-    let row = state
-        .handle()?
-        .run(move |runtime| runtime.create_calendar(&body.name, body.description.as_deref()))
-        .await
-        .map_err(map_error)?
-        .map_err(|error| map_error(error.into()))?;
+    let write = CreateCalendar {
+        name: body.name,
+        description: body.description,
+    };
+    let row = state.handle()?.forward(write).await.map_err(map_error)?;
     Ok((StatusCode::CREATED, Json(row.into())))
 }
 
@@ -151,12 +151,11 @@ async fn replace(
     Path(SqliteCalendarParams { name }): Path<SqliteCalendarParams>,
     Json(body): Json<SqliteUpdateCalendarRequest>,
 ) -> Result<StatusCode, AutumnError> {
-    state
-        .handle()?
-        .run(move |runtime| runtime.replace_calendar_exclusions(&name, &body.exclusion_dates))
-        .await
-        .map_err(map_error)?
-        .map_err(|error| map_error(error.into()))?;
+    let write = ReplaceCalendar {
+        name,
+        dates: body.exclusion_dates,
+    };
+    state.handle()?.forward(write).await.map_err(map_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -168,9 +167,8 @@ async fn delete(
 ) -> Result<StatusCode, AutumnError> {
     state
         .handle()?
-        .run(move |runtime| runtime.delete_calendar(&name))
+        .forward(DeleteCalendar { name })
         .await
-        .map_err(map_error)?
-        .map_err(|error| map_error(error.into()))?;
+        .map_err(map_error)?;
     Ok(StatusCode::NO_CONTENT)
 }

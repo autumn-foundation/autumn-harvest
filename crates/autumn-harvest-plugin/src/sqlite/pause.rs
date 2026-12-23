@@ -520,7 +520,8 @@ const fn audit_status(partial: Option<&str>) -> &'static str {
 /// shard. A stopped driver keeps the `503` of every other route.
 fn hold_failure(feature: &str, error: HarvestSqliteError, summary: &str) -> Response {
     match error {
-        HarvestSqliteError::Sqlite(_) => {
+        // A store error of the driver reaches a front as a remote `500`.
+        HarvestSqliteError::Sqlite(_) | HarvestSqliteError::Remote { status: 500, .. } => {
             AutumnError::internal_server_error_msg(format!("{feature} failed: {summary}"))
                 .into_response()
         }

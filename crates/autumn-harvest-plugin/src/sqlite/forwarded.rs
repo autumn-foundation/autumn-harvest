@@ -1,0 +1,766 @@
+//! The holds, the overrides and the operator calls that a front forwards.
+//!
+//! Each type is one [`Forward`] write. A route builds it, and
+//! [`HarvestSqlite::forward`] runs it on the driver of the file. So a front
+//! answers each call as the driver process does. The module doc of
+//! [`super::front`] explains the design.
+//!
+//! A hold of a queue or of an activity type reaches each file of its
+//! scope, and a request open creates a missing slot file for it. So those
+//! writes can create their file, as a start can.
+
+use autumn_harvest::activity_pause::{ActivityPauseOutcome, ActivityResumeOutcome};
+use autumn_harvest::admission_gate::{AdmissionGateView, GateScope};
+use autumn_harvest::queue_fairness::FairnessWeight;
+use autumn_harvest::queue_pause::{PauseOutcome, ResumeOutcome};
+use autumn_harvest::types::ExternalActivityToken;
+use autumn_harvest::{ExecutionId, LegalHoldOutcome};
+use autumn_harvest_sqlite::{
+    CalendarRow, ExternalHandoffFilter, ExternalTaskState, ForceFailActivityOutcome,
+    PausedWorkflowExecution, RatePacing, ResumedWorkflowExecution, RetryActivityNowOutcome,
+    SqliteError, SqliteRuntime, ThrottleBucket, ThrottleOverride,
+};
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::front::Forward;
+use super::handle::{HarvestSqlite, HarvestSqliteError};
+
+/// Run `job` on the driver task of `file`, and fold its store error into
+/// the backend error.
+async fn on_driver<T: Send + 'static>(
+    file: &HarvestSqlite,
+    job: impl FnOnce(&mut SqliteRuntime) -> Result<T, SqliteError> + Send + 'static,
+) -> Result<T, HarvestSqliteError> {
+    Ok(file.run(job).await??)
+}
+
+// ── Runs ─────────────────────────────────────────────────────────────────────
+
+/// The pause of a run. A `FAILED` run with a live retry hands it to the
+/// retry, as on Postgres.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PauseWorkflow {
+    pub exec: ExecutionId,
+    pub reason: Option<String>,
+    pub actor: String,
+}
+
+impl Forward for PauseWorkflow {
+    type Output = PausedWorkflowExecution;
+
+    fn exec(&self) -> Option<ExecutionId> {
+        Some(self.exec)
+    }
+
+    fn output_exec(output: &Self::Output) -> Option<ExecutionId> {
+        Some(output.exec_id)
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self {
+            exec,
+            reason,
+            actor,
+        } = self;
+        on_driver(file, move |runtime| {
+            let exec = super::driver::live_attempt(runtime, exec)?;
+            runtime.pause_workflow(exec, reason.as_deref(), &actor)
+        })
+        .await
+    }
+}
+
+/// The resume of a paused run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResumeWorkflow {
+    pub exec: ExecutionId,
+    pub actor: String,
+}
+
+impl Forward for ResumeWorkflow {
+    type Output = ResumedWorkflowExecution;
+
+    fn exec(&self) -> Option<ExecutionId> {
+        Some(self.exec)
+    }
+
+    fn output_exec(output: &Self::Output) -> Option<ExecutionId> {
+        Some(output.exec_id)
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { exec, actor } = self;
+        on_driver(file, move |runtime| {
+            let exec = super::driver::live_attempt(runtime, exec)?;
+            runtime.resume_workflow(exec, &actor)
+        })
+        .await
+    }
+}
+
+/// The legal hold of a run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetLegalHold {
+    pub exec: ExecutionId,
+    pub reason: String,
+    pub hold_until: Option<Timestamp>,
+    pub actor: String,
+}
+
+impl Forward for SetLegalHold {
+    type Output = LegalHoldOutcome;
+
+    fn exec(&self) -> Option<ExecutionId> {
+        Some(self.exec)
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self {
+            exec,
+            reason,
+            hold_until,
+            actor,
+        } = self;
+        on_driver(file, move |runtime| {
+            runtime.set_legal_hold(exec, &reason, hold_until, &actor)
+        })
+        .await
+    }
+}
+
+/// The release of the legal hold of a run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReleaseLegalHold {
+    pub exec: ExecutionId,
+}
+
+impl Forward for ReleaseLegalHold {
+    type Output = LegalHoldOutcome;
+
+    fn exec(&self) -> Option<ExecutionId> {
+        Some(self.exec)
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { exec } = self;
+        on_driver(file, move |runtime| runtime.release_legal_hold(exec)).await
+    }
+}
+
+// ── Holds of a queue and of an activity type ─────────────────────────────────
+
+/// The hold of the activity tasks of a queue.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PauseQueue {
+    pub queue: String,
+    pub reason: String,
+    pub actor: String,
+}
+
+impl Forward for PauseQueue {
+    type Output = PauseOutcome;
+    const CREATES_FILE: bool = true;
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self {
+            queue,
+            reason,
+            actor,
+        } = self;
+        on_driver(file, move |runtime| {
+            runtime.pause_queue(&queue, &reason, &actor)
+        })
+        .await
+    }
+}
+
+/// The release of the hold of a queue.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResumeQueue {
+    pub queue: String,
+    pub actor: String,
+}
+
+impl Forward for ResumeQueue {
+    type Output = ResumeOutcome;
+    const CREATES_FILE: bool = true;
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { queue, actor } = self;
+        on_driver(file, move |runtime| runtime.resume_queue(&queue, &actor)).await
+    }
+}
+
+/// The hold of the tasks of an activity type.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PauseActivity {
+    pub activity: String,
+    pub reason: String,
+    pub paused_by: String,
+}
+
+impl Forward for PauseActivity {
+    type Output = ActivityPauseOutcome;
+    const CREATES_FILE: bool = true;
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self {
+            activity,
+            reason,
+            paused_by,
+        } = self;
+        on_driver(file, move |runtime| {
+            runtime.pause_activity(&activity, &reason, &paused_by)
+        })
+        .await
+    }
+}
+
+/// The release of the hold of an activity type.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResumeActivity {
+    pub activity: String,
+}
+
+impl Forward for ResumeActivity {
+    type Output = ActivityResumeOutcome;
+    const CREATES_FILE: bool = true;
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { activity } = self;
+        on_driver(file, move |runtime| runtime.resume_activity(&activity)).await
+    }
+}
+
+/// The weight of a fairness key of a queue.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetFairnessWeight {
+    pub queue: String,
+    pub key: String,
+    pub weight: f64,
+    pub actor: String,
+}
+
+impl Forward for SetFairnessWeight {
+    type Output = FairnessWeight;
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self {
+            queue,
+            key,
+            weight,
+            actor,
+        } = self;
+        on_driver(file, move |runtime| {
+            runtime.set_fairness_weight(&queue, &key, weight, &actor)
+        })
+        .await
+    }
+}
+
+/// The removal of the weight override of a fairness key. The answer says
+/// whether an override went.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClearFairnessWeight {
+    pub queue: String,
+    pub key: String,
+}
+
+impl Forward for ClearFairnessWeight {
+    type Output = bool;
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { queue, key } = self;
+        on_driver(file, move |runtime| {
+            runtime.clear_fairness_weight(&queue, &key)
+        })
+        .await
+    }
+}
+
+// ── Activity tasks and external tokens ───────────────────────────────────────
+
+/// A retry-now of a backing-off task of a run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetryActivityNow {
+    pub exec: ExecutionId,
+    pub task: uuid::Uuid,
+}
+
+impl Forward for RetryActivityNow {
+    type Output = RetryActivityNowOutcome;
+
+    fn exec(&self) -> Option<ExecutionId> {
+        Some(self.exec)
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { exec, task } = self;
+        on_driver(file, move |runtime| runtime.retry_activity_now(exec, task)).await
+    }
+}
+
+/// A fail-now of a running task of a run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FailActivityNow {
+    pub exec: ExecutionId,
+    pub task: uuid::Uuid,
+    pub reason: Option<String>,
+}
+
+impl Forward for FailActivityNow {
+    type Output = ForceFailActivityOutcome;
+
+    fn exec(&self) -> Option<ExecutionId> {
+        Some(self.exec)
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { exec, task, reason } = self;
+        on_driver(file, move |runtime| {
+            runtime.fail_activity_now(exec, task, reason.as_deref())
+        })
+        .await
+    }
+}
+
+/// How a caller settles an external token.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "settle", rename_all = "snake_case")]
+pub enum Settle {
+    Complete { output: Value },
+    Fail { error: String, retryable: bool },
+}
+
+/// The settle of an external token.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettleExternal {
+    pub token: ExternalActivityToken,
+    pub settle: Settle,
+}
+
+/// The answer of a [`SettleExternal`]: whether this call settled the
+/// token, the state of the token after it, and the run of the token.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Settled {
+    pub done: bool,
+    pub state: Option<String>,
+    pub exec: Option<ExecutionId>,
+}
+
+impl Settled {
+    /// The state of the token after the call.
+    pub fn state(&self) -> Option<ExternalTaskState> {
+        self.state.as_deref().and_then(ExternalTaskState::from_name)
+    }
+}
+
+/// The run of the external token `token`, so an erasure of the run finds
+/// the inbox row of its settle.
+fn token_exec(
+    runtime: &SqliteRuntime,
+    token: ExternalActivityToken,
+) -> Result<Option<ExecutionId>, SqliteError> {
+    let filter = ExternalHandoffFilter::new().token(token).limit(1);
+    Ok(runtime
+        .list_external_handoffs(&filter)?
+        .first()
+        .map(|handoff| handoff.execution_id))
+}
+
+impl Forward for SettleExternal {
+    type Output = Settled;
+    const PAYLOAD: &'static [&'static str] = &["/write/settle/output"];
+
+    fn output_exec(output: &Self::Output) -> Option<ExecutionId> {
+        output.exec
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { token, settle } = self;
+        on_driver(file, move |runtime| {
+            let settled = match settle {
+                Settle::Complete { output } => runtime.complete_external(token, output)?,
+                Settle::Fail { error, retryable } => {
+                    runtime.fail_external(token, error, retryable)?
+                }
+            };
+            let state = runtime.external_task_state(token)?;
+            Ok(Settled {
+                done: settled,
+                state: state.map(|state| state.as_str().to_owned()),
+                exec: token_exec(runtime, token)?,
+            })
+        })
+        .await
+    }
+}
+
+/// A heartbeat of an external token: it moves the deadline of a `PENDING`
+/// token by `extend_by` seconds, or by the window of its handoff.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BeatExternal {
+    pub token: ExternalActivityToken,
+    pub extend_by: Option<u64>,
+}
+
+/// The answer of a [`BeatExternal`]: `None` when the deadline moved, else
+/// the state of a token that left `PENDING` first.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Beat {
+    pub terminal: Option<String>,
+}
+
+impl Beat {
+    /// The state of a token that left `PENDING` first.
+    pub fn terminal(&self) -> Option<ExternalTaskState> {
+        self.terminal
+            .as_deref()
+            .and_then(ExternalTaskState::from_name)
+    }
+}
+
+/// Extend the deadline of a `PENDING` token, as the Postgres heartbeat
+/// does. A settled token answers its state.
+fn beat(
+    runtime: &mut SqliteRuntime,
+    token: ExternalActivityToken,
+    extend_by: Option<u64>,
+) -> Result<Option<ExternalTaskState>, SqliteError> {
+    match runtime.external_task_state(token)? {
+        None => return Err(SqliteError::ExternalTaskNotFound(token)),
+        Some(ExternalTaskState::Pending) => {}
+        Some(state) => return Ok(Some(state)),
+    }
+    let window = match extend_by {
+        Some(secs) => std::time::Duration::from_secs(secs),
+        None => runtime.external_schedule_to_close(token)?,
+    };
+    match runtime.extend_external_deadline(token, window) {
+        Ok(()) => Ok(None),
+        Err(SqliteError::ExternalTaskNotPending { state, .. }) => Ok(Some(state)),
+        // An ended run cancels its token. The stored state then answers.
+        Err(error @ SqliteError::WorkflowNotRunning { .. }) => {
+            match runtime.external_task_state(token)? {
+                Some(state) if state != ExternalTaskState::Pending => Ok(Some(state)),
+                _ => Err(error),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+impl Forward for BeatExternal {
+    type Output = Beat;
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { token, extend_by } = self;
+        on_driver(file, move |runtime| {
+            let terminal = beat(runtime, token, extend_by)?;
+            Ok(Beat {
+                terminal: terminal.map(|state| state.as_str().to_owned()),
+            })
+        })
+        .await
+    }
+}
+
+// ── Pacing overrides and rate limits ─────────────────────────────────────────
+
+/// The pacing override of the start throttle of a workflow type.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetThrottleOverride {
+    pub workflow_name: String,
+    pub pacing: ThrottleOverride,
+}
+
+impl Forward for SetThrottleOverride {
+    type Output = ThrottleBucket;
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self {
+            workflow_name,
+            pacing,
+        } = self;
+        on_driver(file, move |runtime| {
+            runtime.set_throttle_override(&workflow_name, pacing)
+        })
+        .await
+    }
+}
+
+/// The removal of the pacing override of a start throttle. The answer is
+/// the bucket, or `None` when the type has no bucket.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClearThrottleOverride {
+    pub workflow_name: String,
+}
+
+impl Forward for ClearThrottleOverride {
+    type Output = Option<ThrottleBucket>;
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { workflow_name } = self;
+        on_driver(file, move |runtime| {
+            runtime.clear_throttle_override(&workflow_name)
+        })
+        .await
+    }
+}
+
+/// The baseline of a rate-limit bucket.
+///
+/// The route answers a store refusal with its own `503` body and a failed
+/// audit row. So the answer holds that refusal as text, and only a failed
+/// call of the inbox is an error.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetRateLimit {
+    pub key: String,
+    pub refill_rate: f64,
+    pub burst: f64,
+}
+
+impl Forward for SetRateLimit {
+    type Output = Result<(), String>;
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self {
+            key,
+            refill_rate,
+            burst,
+        } = self;
+        file.run(move |runtime| {
+            runtime
+                .set_rate_limit(&key, refill_rate, burst)
+                .map_err(|error| error.to_string())
+        })
+        .await
+    }
+}
+
+/// The pacing override of the bucket of an activity rate limit. `declared`
+/// is the declared rate and burst, which seed a missing bucket.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetRateLimitOverride {
+    pub key: String,
+    pub declared: (f64, f64),
+    pub refill_rate: Option<f64>,
+    pub burst: Option<f64>,
+    pub expires_at: Timestamp,
+}
+
+impl Forward for SetRateLimitOverride {
+    type Output = (f64, f64);
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self {
+            key,
+            declared,
+            refill_rate,
+            burst,
+            expires_at,
+        } = self;
+        let pacing = RatePacing {
+            refill_rate,
+            burst,
+            expires_at,
+        };
+        on_driver(file, move |runtime| {
+            runtime.set_rate_limit_override(&key, declared, pacing)
+        })
+        .await
+    }
+}
+
+/// The removal of the pacing override of an activity bucket. The answer
+/// is the stored baseline, or `None` when the bucket does not exist.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClearRateLimitOverride {
+    pub key: String,
+}
+
+impl Forward for ClearRateLimitOverride {
+    type Output = Option<(f64, f64)>;
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { key } = self;
+        on_driver(file, move |runtime| runtime.clear_rate_limit_override(&key)).await
+    }
+}
+
+// ── Circuit breakers ─────────────────────────────────────────────────────────
+
+/// A read of the circuit breakers, which live in the memory of the driver.
+/// `activity` names one breaker, and `None` reads each one.
+///
+/// The answer holds each snapshot in its JSON form, the body of the route.
+/// A name with no breaker answers no snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadCircuits {
+    pub activity: Option<String>,
+}
+
+/// The JSON form of each snapshot of `snapshots`.
+fn snapshot_values<T: Serialize>(
+    snapshots: impl IntoIterator<Item = T>,
+) -> Result<Vec<Value>, HarvestSqliteError> {
+    snapshots
+        .into_iter()
+        .map(|snapshot| {
+            serde_json::to_value(snapshot).map_err(|error| HarvestSqliteError::Remote {
+                status: 500,
+                message: format!("a circuit snapshot has no JSON form: {error}"),
+            })
+        })
+        .collect()
+}
+
+impl Forward for ReadCircuits {
+    type Output = Vec<Value>;
+    const READ: bool = true;
+
+    /// A file that does not exist has no driver, so it has no breaker.
+    fn absent(&self) -> Result<Self::Output, HarvestSqliteError> {
+        Ok(Vec::new())
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { activity } = self;
+        let breakers = file.run(|runtime| runtime.circuit_breakers()).await?;
+        let now = std::time::Instant::now();
+        activity.map_or_else(
+            || snapshot_values(breakers.list(now)),
+            |name| snapshot_values(breakers.snapshot(&name, now)),
+        )
+    }
+}
+
+/// An operator force of the breaker of an activity: open, or closed. The
+/// answer is the snapshot after the force, or `None` for an activity with
+/// no breaker.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForceCircuit {
+    pub activity: String,
+    pub open: bool,
+}
+
+impl Forward for ForceCircuit {
+    type Output = Option<Value>;
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { activity, open } = self;
+        let snapshot = file
+            .run(move |runtime| runtime.force_circuit(&activity, open))
+            .await?;
+        Ok(snapshot_values(snapshot)?.pop())
+    }
+}
+
+// ── Admission gates and calendars ────────────────────────────────────────────
+
+/// The create of an admission gate. The scope is in its stored form, which
+/// the route checked.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateGate {
+    pub scope_kind: String,
+    pub scope_value: Option<String>,
+    pub reason: String,
+    pub message: Option<String>,
+    pub actor: String,
+    pub expires_at: Option<Timestamp>,
+}
+
+impl Forward for CreateGate {
+    type Output = AdmissionGateView;
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self {
+            scope_kind,
+            scope_value,
+            reason,
+            message,
+            actor,
+            expires_at,
+        } = self;
+        let scope = GateScope::from_db(&scope_kind, scope_value.as_deref()).ok_or_else(|| {
+            SqliteError::InvalidGate(format!("unknown scope_kind '{scope_kind}'"))
+        })?;
+        let gate = on_driver(file, move |runtime| {
+            runtime.create_admission_gate(&scope, &reason, message.as_deref(), &actor, expires_at)
+        })
+        .await?;
+        Ok(AdmissionGateView::from(gate))
+    }
+}
+
+/// The lift of an admission gate. The answer says whether a live gate was
+/// lifted.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiftGate {
+    pub id: uuid::Uuid,
+    pub actor: String,
+}
+
+impl Forward for LiftGate {
+    type Output = bool;
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { id, actor } = self;
+        on_driver(file, move |runtime| runtime.lift_admission_gate(id, &actor)).await
+    }
+}
+
+/// The create of a custom calendar.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateCalendar {
+    pub name: String,
+    pub description: Option<String>,
+}
+
+impl Forward for CreateCalendar {
+    type Output = CalendarRow;
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { name, description } = self;
+        on_driver(file, move |runtime| {
+            runtime.create_calendar(&name, description.as_deref())
+        })
+        .await
+    }
+}
+
+/// The new excluded dates of a calendar.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplaceCalendar {
+    pub name: String,
+    pub dates: Vec<jiff::civil::Date>,
+}
+
+impl Forward for ReplaceCalendar {
+    type Output = ();
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { name, dates } = self;
+        on_driver(file, move |runtime| {
+            runtime.replace_calendar_exclusions(&name, &dates)
+        })
+        .await
+    }
+}
+
+/// The delete of a custom calendar.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteCalendar {
+    pub name: String,
+}
+
+impl Forward for DeleteCalendar {
+    type Output = ();
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { name } = self;
+        on_driver(file, move |runtime| runtime.delete_calendar(&name)).await
+    }
+}

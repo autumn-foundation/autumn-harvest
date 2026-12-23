@@ -50,8 +50,10 @@ use axum::http::HeaderMap;
 use axum::routing::get;
 use axum::{Json, Router, middleware};
 use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
 
 use super::api::ApiState;
+use super::front::Forward;
 use super::handle::ActivityCode;
 use super::{HarvestSqlite, HarvestSqliteError};
 use crate::activity_defaults_api::{
@@ -381,8 +383,9 @@ async fn recompute(
 }
 
 /// What one [`FileJob`] changes.
-#[derive(Debug, Clone, Copy)]
-enum JobKind {
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(tag = "job", rename_all = "snake_case")]
+pub enum JobKind {
     /// Move the SLA of the in-flight runs of a workflow type.
     Sla {
         code_sla: Option<Duration>,
@@ -552,15 +555,46 @@ impl FileJob {
 
     /// One batch of the job in one driver turn. `None` when a newer change
     /// replaced the value.
+    ///
+    /// The driver of the file runs the batch. A front sends it through the
+    /// inbox, so a change on a front moves the rows of each file too.
     async fn batch(
         &self,
         handle: &HarvestSqlite,
         control: Option<PathBuf>,
     ) -> Result<Option<u64>, String> {
-        let name = self.name.clone();
-        let kind = self.kind;
+        let batch = TypeDefaultsBatch {
+            name: self.name.clone(),
+            job: self.kind,
+            control,
+        };
         handle
-            .run(move |runtime| match kind {
+            .forward(batch)
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// One batch of a run-defaults job on one file. `control` is the path of
+/// the control file, which holds the override. `None` means that the file
+/// of the batch is the control file.
+///
+/// The field of the job is `job`, not `kind`. The tag of a front write is
+/// `kind`, so a field of that name would hide the tag.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TypeDefaultsBatch {
+    pub name: String,
+    pub job: JobKind,
+    pub control: Option<PathBuf>,
+}
+
+impl Forward for TypeDefaultsBatch {
+    type Output = Option<u64>;
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { name, job, control } = self;
+        let batch = file
+            .run(move |runtime| match job {
                 JobKind::Sla { code_sla, sla } => {
                     runtime.recompute_sla_batch(control.as_deref(), &name, code_sla, sla)
                 }
@@ -568,9 +602,8 @@ impl FileJob {
                     runtime.activity_cap_batch(control.as_deref(), &name, code_cap, cap)
                 }
             })
-            .await
-            .map_err(|error: HarvestSqliteError| error.to_string())?
-            .map_err(|error| error.to_string())
+            .await??;
+        Ok(batch)
     }
 }
 

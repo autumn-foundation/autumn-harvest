@@ -51,6 +51,9 @@
 //! - The op passes the claim and the withdraw of every front row. The
 //!   driver records its answer in the applied set, so a lost DONE write
 //!   never applies it twice.
+//! - A write with [`Forward::READ`] only reads, such as a read of the
+//!   circuit breakers in the memory of the driver. The driver answers it
+//!   as a query, off the serial drain, and records no applied row.
 //! - A driver of an older build does not know a new write kind. Its drain
 //!   answers at once with a `503` that names the op and the kind, such as
 //!   `write:put_completion_trigger`. So the front never waits for its
@@ -85,6 +88,7 @@ use super::driver::{
     Admitted, Command, RoutedSignal, RoutedUpdate, SignalWithStartParams, Started, StopAck,
     UpdateWithStartParams,
 };
+use super::forwarded;
 use super::handle::{ByKeySignal, HarvestSqlite, HarvestSqliteError};
 use super::inbox::Inbox;
 
@@ -260,6 +264,10 @@ pub trait Forward: Serialize + DeserializeOwned + Into<FrontWrite> + Send + 'sta
     /// Whether the write can create the file of its run, as a start can.
     const CREATES_FILE: bool = false;
 
+    /// Whether the write only reads. A read changes no file, so the driver
+    /// records no applied row for it, as for a query.
+    const READ: bool = false;
+
     /// The JSON pointers of the payload fields of the op, from its root.
     const PAYLOAD: &'static [&'static str] = &[];
 
@@ -365,6 +373,13 @@ macro_rules! front_writes {
                 }
             }
 
+            /// Whether the write only reads.
+            const fn is_read(&self) -> bool {
+                match self {
+                    $(Self::$variant(_) => <$write as Forward>::READ),+
+                }
+            }
+
             /// The answer of the write in a file that does not exist.
             fn absent(&self) -> FrontAnswer {
                 match self {
@@ -395,6 +410,60 @@ front_writes! {
     RedriveCompletionDelivery(RedriveCompletionDelivery),
     /// `POST /admin/completion-triggers`.
     PutCompletionTrigger(PutCompletionTrigger),
+    /// `POST /workflows/{id}/pause` and its by-id form.
+    PauseWorkflow(forwarded::PauseWorkflow),
+    /// `POST /workflows/{id}/resume` and its by-id form.
+    ResumeWorkflow(forwarded::ResumeWorkflow),
+    /// `POST /workflows/{id}/legal-hold`.
+    SetLegalHold(forwarded::SetLegalHold),
+    /// `POST /workflows/{id}/legal-hold/release`.
+    ReleaseLegalHold(forwarded::ReleaseLegalHold),
+    /// `POST /admin/queues/{queue_name}/pause`, for each file.
+    PauseQueue(forwarded::PauseQueue),
+    /// `POST /admin/queues/{queue_name}/resume`, for each file.
+    ResumeQueue(forwarded::ResumeQueue),
+    /// `POST /activities/{activity_name}/pause`, for each file.
+    PauseActivity(forwarded::PauseActivity),
+    /// `POST /activities/{activity_name}/resume`, for each file.
+    ResumeActivity(forwarded::ResumeActivity),
+    /// `POST /admin/queues/{queue_name}/fairness/{fairness_key}`.
+    SetFairnessWeight(forwarded::SetFairnessWeight),
+    /// `DELETE /admin/queues/{queue_name}/fairness/{fairness_key}`.
+    ClearFairnessWeight(forwarded::ClearFairnessWeight),
+    /// `POST /workflows/{id}/activities/{activity_exec_id}/retry-now`.
+    RetryActivityNow(forwarded::RetryActivityNow),
+    /// `POST /workflows/{id}/activities/{activity_exec_id}/fail-now`.
+    FailActivityNow(forwarded::FailActivityNow),
+    /// `POST /activities/external/{token}/complete` and `/fail`.
+    SettleExternal(forwarded::SettleExternal),
+    /// `POST /activities/external/{token}/heartbeat`.
+    BeatExternal(forwarded::BeatExternal),
+    /// `POST /admin/start-throttle/{workflow_name}/override`.
+    SetThrottleOverride(forwarded::SetThrottleOverride),
+    /// `DELETE /admin/start-throttle/{workflow_name}/override`.
+    ClearThrottleOverride(forwarded::ClearThrottleOverride),
+    /// `POST /admin/rate-limits/{key}`.
+    SetRateLimit(forwarded::SetRateLimit),
+    /// `POST /admin/rate-limits/{activity_name}/override`.
+    SetRateLimitOverride(forwarded::SetRateLimitOverride),
+    /// `DELETE /admin/rate-limits/{activity_name}/override`.
+    ClearRateLimitOverride(forwarded::ClearRateLimitOverride),
+    /// `GET /admin/circuits` and `GET /admin/circuits/{activity_name}`.
+    ReadCircuits(forwarded::ReadCircuits),
+    /// `POST /admin/circuits/{activity_name}/force-open` and `/force-close`.
+    ForceCircuit(forwarded::ForceCircuit),
+    /// `POST /admin/gates`.
+    CreateGate(forwarded::CreateGate),
+    /// `DELETE /admin/gates/{id}`.
+    LiftGate(forwarded::LiftGate),
+    /// `POST /calendars`.
+    CreateCalendar(forwarded::CreateCalendar),
+    /// `PUT /calendars/{name}`.
+    ReplaceCalendar(forwarded::ReplaceCalendar),
+    /// `DELETE /calendars/{name}`.
+    DeleteCalendar(forwarded::DeleteCalendar),
+    /// One batch of a run-defaults job on one file.
+    TypeDefaultsBatch(super::type_defaults::TypeDefaultsBatch),
 }
 
 impl Forward for SignalWithStartParams {
@@ -638,7 +707,11 @@ impl FrontOp {
     /// records no applied row for it, and the front removes its row once
     /// it reads the answer. A second apply of a read only reads again.
     pub const fn is_read(&self) -> bool {
-        matches!(self, Self::Query { .. } | Self::QueryNames { .. })
+        match self {
+            Self::Query { .. } | Self::QueryNames { .. } => true,
+            Self::Write { write, .. } => write.is_read(),
+            _ => false,
+        }
     }
 
     /// Tombstone each payload field that the JSON form `op` of a front op
@@ -989,6 +1062,18 @@ enum Refusal {
     StaticCompletionTrigger {
         id: uuid::Uuid,
     },
+    ExternalTaskNotFound {
+        token: autumn_harvest::types::ExternalActivityToken,
+    },
+    InvalidGate {
+        text: String,
+    },
+    GateLimitReached {
+        limit: usize,
+    },
+    FairnessCapReached {
+        text: String,
+    },
 }
 
 /// The features that can defer a start. The error holds a static name.
@@ -1064,6 +1149,14 @@ impl Refusal {
             SqliteError::DeadLetterNotFound(id) => Self::DeadLetterNotFound { id: *id },
             SqliteError::DeadLetterRefused(text) => Self::DeadLetterRefused { text: text.clone() },
             SqliteError::StaticCompletionTrigger(id) => Self::StaticCompletionTrigger { id: *id },
+            SqliteError::ExternalTaskNotFound(token) => {
+                Self::ExternalTaskNotFound { token: *token }
+            }
+            SqliteError::InvalidGate(text) => Self::InvalidGate { text: text.clone() },
+            SqliteError::GateLimitReached { limit } => Self::GateLimitReached { limit: *limit },
+            SqliteError::FairnessCapReached(text) => {
+                Self::FairnessCapReached { text: text.clone() }
+            }
             _ => return None,
         })
     }
@@ -1129,6 +1222,10 @@ impl Refusal {
             Self::DeadLetterNotFound { id } => SqliteError::DeadLetterNotFound(id),
             Self::DeadLetterRefused { text } => SqliteError::DeadLetterRefused(text),
             Self::StaticCompletionTrigger { id } => SqliteError::StaticCompletionTrigger(id),
+            Self::ExternalTaskNotFound { token } => SqliteError::ExternalTaskNotFound(token),
+            Self::InvalidGate { text } => SqliteError::InvalidGate(text),
+            Self::GateLimitReached { limit } => SqliteError::GateLimitReached { limit },
+            Self::FairnessCapReached { text } => SqliteError::FairnessCapReached(text),
         };
         Some(HarvestSqliteError::Sqlite(error))
     }
@@ -1943,6 +2040,16 @@ mod tests {
             sqlite(SqliteError::DeadLetterRefused(
                 "owning execution is COMPLETED".to_owned(),
             )),
+            sqlite(SqliteError::ExternalTaskNotFound(
+                autumn_harvest::types::ExternalActivityToken::from_uuid(gate_id),
+            )),
+            sqlite(SqliteError::InvalidGate(
+                "reason must not be blank".to_owned(),
+            )),
+            sqlite(SqliteError::GateLimitReached { limit: 64 }),
+            sqlite(SqliteError::FairnessCapReached(
+                "queue has 64 keys".to_owned(),
+            )),
         ];
         for feature in ["debounce", "throttle", "batch"] {
             errors.push(sqlite(SqliteError::DeferrableStart {
@@ -2433,6 +2540,76 @@ mod tests {
             "{stored}"
         );
         assert_eq!(stored["value"]["output"]["state"], "RUNNING", "{stored}");
+    }
+
+    /// The settle of an external token lists its output as a payload. The
+    /// erasure keeps the token and the kind of the settle.
+    #[test]
+    fn the_erasure_of_a_token_settle_finds_its_output() {
+        let token = autumn_harvest::types::ExternalActivityToken::new();
+        let op = FrontOp::write(forwarded::SettleExternal {
+            token,
+            settle: forwarded::Settle::Complete {
+                output: json!({ "secret": 1 }),
+            },
+        });
+        assert!(!op.is_read(), "a settle writes");
+        let mut row = serde_json::to_value(&op).unwrap();
+        assert_eq!(FrontOp::erase_json(&mut row), 1, "{row}");
+        assert!(
+            autumn_harvest::erase::is_erasure_tombstone(&row["write"]["settle"]["output"]),
+            "{row}"
+        );
+        assert_eq!(row["write"]["settle"]["settle"], "complete", "{row}");
+        serde_json::from_value::<FrontOp>(row).expect("the op still parses");
+    }
+
+    /// Each write parses back as the same write. A field named `kind` would
+    /// hide the tag of the write, so the driver could not read the row.
+    #[test]
+    fn a_forwarded_write_parses_back_as_itself() {
+        use super::super::type_defaults::{JobKind, TypeDefaultsBatch};
+        let ops = [
+            FrontOp::write(TypeDefaultsBatch {
+                name: "flow".to_owned(),
+                job: JobKind::ActivityCaps {
+                    code_cap: 3,
+                    cap: 2,
+                },
+                control: None,
+            }),
+            FrontOp::write(forwarded::PauseQueue {
+                queue: "default".to_owned(),
+                reason: "maintenance".to_owned(),
+                actor: "ops".to_owned(),
+            }),
+            FrontOp::write(forwarded::CreateGate {
+                scope_kind: "workflow_name".to_owned(),
+                scope_value: Some("flow".to_owned()),
+                reason: "freeze".to_owned(),
+                message: None,
+                actor: "ops".to_owned(),
+                expires_at: None,
+            }),
+        ];
+        for op in ops {
+            let row = serde_json::to_value(&op).unwrap();
+            let read: FrontOp = serde_json::from_value(row.clone()).expect("the row parses");
+            assert_eq!(serde_json::to_value(&read).unwrap(), row);
+        }
+    }
+
+    /// A read of the circuit breakers is a read. The driver answers it off
+    /// the serial drain and records no applied row.
+    #[test]
+    fn a_circuit_read_is_a_read_and_a_force_is_a_write() {
+        let read = FrontOp::write(forwarded::ReadCircuits { activity: None });
+        assert!(read.is_read());
+        let force = FrontOp::write(forwarded::ForceCircuit {
+            activity: "step".to_owned(),
+            open: true,
+        });
+        assert!(!force.is_read());
     }
 
     /// A write kind of a newer build does not parse here. The drain names

@@ -538,9 +538,31 @@ directory `app.harvest-slots`.
     `agent::delete` when the agent has no run yet.
   - `POST /workflows/{id}/completion-deliveries/{delivery_id}/redrive`.
   - `POST /admin/completion-triggers`.
-- **Other writes are not forwarded yet.** A pause, a resume, a reset, a
-  fork, a schedule edit and the other admin writes answer `503` on a
-  front, with no `Retry-After`, because a retry meets the same front.
+  - `POST /workflows/{id}/pause` and `/resume`, and their workflow-id
+    forms.
+  - `POST /workflows/{id}/legal-hold` and `/legal-hold/release`.
+  - `POST /admin/queues/{queue_name}/pause` and `/resume`, and
+    `POST /activities/{activity_name}/pause` and `/resume`. The hold
+    reaches each file, as on the driver process.
+  - `POST` and `DELETE /admin/queues/{queue_name}/fairness/{fairness_key}`.
+  - `POST /workflows/{id}/activities/{activity_exec_id}/retry-now` and
+    `/fail-now`.
+  - `POST /activities/external/{token}/complete`, `/fail` and
+    `/heartbeat`.
+  - `POST` and `DELETE /admin/start-throttle/{workflow_name}/override`.
+  - `POST /admin/rate-limits/{key}`, and `POST` and
+    `DELETE /admin/rate-limits/{activity_name}/override`.
+  - `POST /admin/circuits/{activity_name}/force-open` and `/force-close`.
+  - `POST /admin/gates` and `DELETE /admin/gates/{id}`.
+  - `POST /calendars`, `PUT /calendars/{name}` and
+    `DELETE /calendars/{name}`.
+  - `PATCH /admin/workflow-types/{workflow_name}/run-defaults` and
+    `PATCH /admin/activity-types/{activity_name}/defaults`. The driver of
+    each file moves the rows of that file.
+- **Other writes are not forwarded yet.** A reset, a fork, a rerun, a
+  batch operation, a schedule edit or pause, a DAG patch or trigger, a
+  triage patch and an erasure answer `503` on a front, with no
+  `Retry-After`, because a retry meets the same front.
   Send them to the driver process. A refusal keeps the status and the
   JSON body that the driver process answers, schema violations and quota
   fields included. A front needs a control database. See
@@ -587,8 +609,9 @@ directory `app.harvest-slots`.
   `GET /admin/retention` answers no shard. With retention on, it adds
   `placed_elsewhere: true`, as a Postgres process with no janitor does.
   `POST /admin/retention/run-now` answers `503` with a failed audit row,
-  because a front runs no pass. `GET /admin/circuits` answers `503` and
-  names the worker that drives the file.
+  because a front runs no pass. `GET /admin/circuits` and
+  `GET /admin/circuits/{activity_name}` read the breakers of the driver
+  through the inbox, so a front answers the phases of the driver.
 
 ### Signal, cancel and await between slot files
 

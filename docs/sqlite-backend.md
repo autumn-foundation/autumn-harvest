@@ -3363,6 +3363,15 @@ write ──► post (front id, file key, op) to harvest_fleet_inbox: PENDING
   signal-with-start (the route, the webhook and connector triggers, the
   compensation route and the agent API), update-with-start, the redrive
   of a completion delivery and the registration of a completion trigger.
+  The holds and the overrides take it too: the pause and the resume of a
+  run, a queue and an activity type, a legal hold, a fairness weight, a
+  retry-now and a fail-now, the settle and the heartbeat of an external
+  token, the throttle and rate-limit overrides, the rate-limit baseline,
+  a forced breaker, an admission gate, a calendar and each batch of a
+  type-defaults change.
+- **A read of driver memory goes the same way.** The circuit breakers
+  live in the memory of the driver. So `GET /admin/circuits` sends a
+  read write, and the driver records no applied row for it.
   A driver of an older build refuses a write kind that it does not know
   at once, with a `503` that names it, such as
   `write:put_completion_trigger`.
@@ -3435,7 +3444,7 @@ Limits:
   restored file lacks. It does not re-apply a front row. A front write
   that a lost file held is lost with it.
 - Every write that a front does not forward answers `503` on a front,
-  such as a pause, a resume or a reset. That `503` has no `Retry-After`,
+  such as a reset, a fork or a schedule edit. That `503` has no `Retry-After`,
   because a retry meets the same front. A file that moves between two
   drivers answers `503` with `Retry-After`.
 
