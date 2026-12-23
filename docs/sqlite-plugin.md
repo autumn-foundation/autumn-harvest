@@ -2039,7 +2039,8 @@ and the drain audit rows follow Postgres.
   unavailable shard. The list then answers the Postgres partial envelope.
 - **Pinned runs are the running runs of the driven files.** A SQLite file
   has no sticky lease, so `sticky_until` is the heartbeat plus the stale
-  window, capped at the drain deadline. `queue_name` is `default`.
+  window, capped at the drain deadline. Each row reads its `state` and its
+  `queue_name` from the run, as on Postgres.
 - `in_use_sessions` reads `0`. The session routes read the sessions of
   each file.
 

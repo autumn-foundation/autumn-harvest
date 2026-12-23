@@ -32,7 +32,7 @@ const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 ///
 /// `exec_id`, `workflow_name` and `state` are not here. Every file has them,
 /// so a query fails on a table without them.
-const OPTIONAL_COLUMNS: [&str; 25] = [
+const OPTIONAL_COLUMNS: [&str; 26] = [
     "workflow_id",
     "started_at",
     "closed_at",
@@ -41,6 +41,7 @@ const OPTIONAL_COLUMNS: [&str; 25] = [
     "nd_blocked_at",
     "nd_block_reason",
     "nd_block_count",
+    "queue_name",
     "input_json",
     "output_json",
     "error",
@@ -422,6 +423,8 @@ pub struct ExecutionSummary {
     pub nd_block_reason: Stored<String>,
     /// The blocks since the last clean cycle. An older file has none.
     pub nd_block_count: Stored<i64>,
+    /// The task queue of the run. An older file has none.
+    pub queue_name: Stored<String>,
 }
 
 impl ExecutionSummary {
@@ -1504,6 +1507,7 @@ fn build_query(
         column("nd_blocked_at"),
         column("nd_block_reason"),
         column("nd_block_count"),
+        column("queue_name"),
     ];
     if payloads {
         select.extend(PAYLOAD_COLUMNS.map(column));
@@ -1816,6 +1820,7 @@ fn summary(row: &Row<'_>) -> SqliteResult<ExecutionSummary> {
         nd_blocked_at: time(row.get_ref(9)?),
         nd_block_reason: text(row.get_ref(10)?),
         nd_block_count: integer(row.get_ref(11)?),
+        queue_name: text(row.get_ref(12)?),
     })
 }
 
@@ -1823,27 +1828,27 @@ fn summary(row: &Row<'_>) -> SqliteResult<ExecutionSummary> {
 fn description(row: &Row<'_>) -> SqliteResult<ExecutionDescription> {
     Ok(ExecutionDescription {
         summary: summary(row)?,
-        input_json: text(row.get_ref(12)?),
-        output_json: text(row.get_ref(13)?),
-        error: text(row.get_ref(14)?),
-        start_source: text(row.get_ref(15)?),
-        start_source_ref: text(row.get_ref(16)?),
-        owner: text(row.get_ref(17)?),
-        severity: text(row.get_ref(18)?),
-        triage_note: text(row.get_ref(19)?),
-        legal_hold_set_at: time(row.get_ref(20)?),
-        legal_hold_until: time(row.get_ref(21)?),
-        legal_hold_reason: text(row.get_ref(22)?),
-        legal_hold_actor: text(row.get_ref(23)?),
-        sla_ms: integer(row.get_ref(24)?),
-        sla_deadline_at: millis_time(row.get_ref(25)?),
-        sla_breached: match integer(row.get_ref(26)?) {
+        input_json: text(row.get_ref(13)?),
+        output_json: text(row.get_ref(14)?),
+        error: text(row.get_ref(15)?),
+        start_source: text(row.get_ref(16)?),
+        start_source_ref: text(row.get_ref(17)?),
+        owner: text(row.get_ref(18)?),
+        severity: text(row.get_ref(19)?),
+        triage_note: text(row.get_ref(20)?),
+        legal_hold_set_at: time(row.get_ref(21)?),
+        legal_hold_until: time(row.get_ref(22)?),
+        legal_hold_reason: text(row.get_ref(23)?),
+        legal_hold_actor: text(row.get_ref(24)?),
+        sla_ms: integer(row.get_ref(25)?),
+        sla_deadline_at: millis_time(row.get_ref(26)?),
+        sla_breached: match integer(row.get_ref(27)?) {
             Stored::Value(flag) => Stored::Value(flag != 0),
             Stored::Null => Stored::Null,
             Stored::Unreadable => Stored::Unreadable,
         },
-        sla_breached_at: time(row.get_ref(27)?),
-        tenant: text(row.get_ref(28)?),
+        sla_breached_at: time(row.get_ref(28)?),
+        tenant: text(row.get_ref(29)?),
     })
 }
 

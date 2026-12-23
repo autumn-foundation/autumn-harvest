@@ -882,3 +882,12 @@ does not compile until it crosses the wire. Tests:
 `a_front_start_keeps_the_queue_of_its_body` and
 `a_front_start_keeps_each_start_option`. Front handles exist only in
 SQLite, so this has no Postgres twin.
+
+**The SQLite pinned list names the queue of each run.**
+`GET /workers/{worker_id}/pinned` read each run of a driven file, then gave
+every row the queue `default`. The start stores the queue of the run, and
+the Postgres list reads it. The SQLite listing now reads `queue_name` from
+the run, and the pinned row takes it with the stored state. A file from
+before the column reads `default`. Test:
+`pinned_names_the_queue_of_each_run`. The Postgres handler reads the stored
+queue already, so the fix is on SQLite only.

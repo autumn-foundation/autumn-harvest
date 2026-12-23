@@ -650,18 +650,7 @@ async fn pinned(
     let mut rows = tokio::task::spawn_blocking(move || {
         files
             .iter()
-            .flat_map(|path| running_runs(path))
-            .map(
-                |(execution_id, workflow_name, workflow_id, started_at)| PinnedExecutionRow {
-                    execution_id,
-                    workflow_name,
-                    workflow_id,
-                    state: "RUNNING".to_owned(),
-                    queue_name: "default".to_owned(),
-                    started_at,
-                    sticky_until,
-                },
-            )
+            .flat_map(|path| running_runs(path, sticky_until))
             .collect::<Vec<_>>()
     })
     .await
@@ -670,9 +659,10 @@ async fn pinned(
     Ok(Json(rows))
 }
 
-/// The `RUNNING` runs of the file at `path`: id, type, business id and
-/// start time. A file that cannot be read gives none.
-fn running_runs(path: &Path) -> Vec<(uuid::Uuid, String, String, jiff::Timestamp)> {
+/// The `RUNNING` runs of the file at `path`, each pinned until
+/// `sticky_until`. Each row reads its state and its queue from the run, as
+/// the Postgres list does. A file that cannot be read gives none.
+fn running_runs(path: &Path, sticky_until: jiff::Timestamp) -> Vec<PinnedExecutionRow> {
     let Ok(reader) = SqliteReader::open(path) else {
         return Vec::new();
     };
@@ -689,15 +679,28 @@ fn running_runs(path: &Path) -> Vec<(uuid::Uuid, String, String, jiff::Timestamp
             let Some(exec) = run.execution_id() else {
                 continue;
             };
-            runs.push((
-                exec.as_uuid(),
-                run.workflow_name.value().cloned().unwrap_or_default(),
-                run.workflow_id.value().cloned().unwrap_or_default(),
-                run.started_at
+            runs.push(PinnedExecutionRow {
+                execution_id: exec.as_uuid(),
+                workflow_name: run.workflow_name.value().cloned().unwrap_or_default(),
+                workflow_id: run.workflow_id.value().cloned().unwrap_or_default(),
+                state: run
+                    .state
+                    .value()
+                    .cloned()
+                    .unwrap_or_else(|| "RUNNING".to_owned()),
+                // A file from before the column has one queue only.
+                queue_name: run
+                    .queue_name
+                    .value()
+                    .cloned()
+                    .unwrap_or_else(|| "default".to_owned()),
+                started_at: run
+                    .started_at
                     .value()
                     .copied()
                     .unwrap_or(jiff::Timestamp::UNIX_EPOCH),
-            ));
+                sticky_until,
+            });
         }
         let Some(next) = page.next else {
             break;
