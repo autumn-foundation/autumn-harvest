@@ -5044,6 +5044,7 @@ async fn a_front_preflight_credits_the_queues_that_live_processes_serve() {
         beat_ms: Some(200),
         queues: Some(vec!["default".to_owned()]),
         sessions: false,
+        build_id: None,
     };
     let client = boot_knobs(dir.path(), false, &knobs);
     let mut front = Sibling::spawn(dir.path(), "front", &[]);
