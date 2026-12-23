@@ -306,3 +306,72 @@ async fn history_bloat_merges_the_slot_files_by_size() {
     assert_eq!(workflow_ids(&body), [far_id]);
     host.close_all().await;
 }
+
+/// A run of `slot_padded` on `slot` with the search attributes `attrs`,
+/// that waits for its signal.
+async fn parked_with(host: &Host, slot: ShardId, prefix: &str, attrs: Value) -> (String, String) {
+    let id = id_on(2, "slot_padded", slot, prefix);
+    let response = host
+        .client
+        .post("/harvest/workflows/slot_padded/start")
+        .json(&json!({ "workflow_id": id, "input": 0, "search_attrs": attrs }))
+        .send()
+        .await;
+    response.assert_status(201);
+    let started: Value = response.json();
+    let exec = started["execution_id"].as_str().unwrap().to_owned();
+    wait_for(
+        &host.client,
+        &format!("/harvest/workflows/{exec}/diagnose"),
+        |body| body["blocked_on"]["type"] == "awaiting_signal",
+    )
+    .await;
+    (id, exec)
+}
+
+/// `search_attr`, `search_attr_filter` and `filter` filter each slot file,
+/// on the list, on a page walk, on the stalled list and on the history size
+/// list. Twin of the Postgres
+/// `workflow_search_attr_predicate_applies_across_shards_with_pagination` and
+/// `filter_applies_on_the_stalled_path_and_across_shards`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_attribute_keys_filter_each_slot_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 2, None);
+    let mut ids = Vec::new();
+    for (slot_raw, prefix, amount) in [
+        (0, "sa", 50_000),
+        (0, "sb", 30_000),
+        (8192, "sc", 20_000),
+        (8192, "slow", 5),
+    ] {
+        let attrs = json!({ "amount": amount, "phase": "blocked" });
+        let (id, exec) = parked_with(&host, slot(slot_raw), prefix, attrs).await;
+        age(&host.slot_file(slot(slot_raw)), &exec, 1);
+        ids.push(id);
+    }
+    let mut big = ids[..3].to_vec();
+    big.sort();
+    let sorted = |mut ids: Vec<String>| {
+        ids.sort();
+        ids
+    };
+
+    let walked = walk(&host, "search_attr_filter=amount:gt:10000&order=desc").await;
+    assert_eq!(walked.len(), 3, "{walked:?}");
+    assert_eq!(sorted(walked), big);
+
+    let filter = "attrs.amount%20%3E%2010000%20OR%20attrs.phase%20%3D%20%27x%27";
+    for path in ["", "no_progress_minutes=5&", "history_bloat_min_events=1&"] {
+        let (status, body) = get(&host, &format!("/workflows?{path}filter={filter}")).await;
+        assert_eq!(status, 200, "{path}: {body}");
+        assert_eq!(sorted(workflow_ids(&body)), big, "{path}");
+        let (_, body) = get(
+            &host,
+            &format!("/workflows?{path}search_attr=phase:blocked"),
+        )
+        .await;
+        assert_eq!(workflow_ids(&body).len(), 4, "{path}: {body}");
+    }
+    host.close_all().await;
+}
