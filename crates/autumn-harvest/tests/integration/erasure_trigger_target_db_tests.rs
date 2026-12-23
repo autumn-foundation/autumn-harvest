@@ -828,3 +828,237 @@ async fn a_summarized_trigger_target_is_erased() {
         "the summary keeps no PII"
     );
 }
+
+// ── Fires that the first read missed ───────────────────────────────────────
+
+/// Insert an outbox row of `(source, trigger)` for the key of `target_name`.
+async fn insert_outbox_row(
+    conn: &mut AsyncPgConnection,
+    source: ExecutionId,
+    trigger: Uuid,
+    target_name: &str,
+) {
+    diesel::sql_query(
+        "INSERT INTO harvest_completion_trigger_outbox
+            (id, source_exec_id, trigger_id, target_shard, target_workflow_name,
+             target_workflow_id, target_input, queue_name, priority, max_workflow_input_bytes)
+         VALUES ($1, $2, $3, 0, $4, $5, $6, 'default', '\"normal\"'::jsonb, 0)",
+    )
+    .bind::<SqlUuid, _>(Uuid::new_v4())
+    .bind::<SqlUuid, _>(source.as_uuid())
+    .bind::<SqlUuid, _>(trigger)
+    .bind::<Text, _>(target_name)
+    .bind::<Text, _>(target_workflow_id(trigger, source))
+    .bind::<Jsonb, _>(pii())
+    .execute(conn)
+    .await
+    .expect("insert outbox row");
+}
+
+/// Run `sql` with `source` bound to `$1`.
+async fn update_fire(conn: &mut AsyncPgConnection, sql: &str, source: ExecutionId) {
+    diesel::sql_query(sql)
+        .bind::<SqlUuid, _>(source.as_uuid())
+        .execute(conn)
+        .await
+        .expect("update the fire");
+}
+
+/// A relay can commit its target and then fail before it deletes the
+/// outbox row. The erasure deletes that stale row and still erases the
+/// target. The `SQLite` twin has the same name.
+#[tokio::test]
+async fn a_stale_outbox_row_does_not_hide_a_started_target() {
+    let (mut conn, _container, _url) = connect().await;
+    let target_name = unique("ct_stale_target");
+    let (trigger, source, target) = source_and_target(
+        &mut conn,
+        &unique("ct_stale_source"),
+        &target_name,
+        "COMPLETED",
+    )
+    .await;
+    insert_outbox_row(&mut conn, source, trigger, &target_name).await;
+
+    let outcome = erase_workflow_payloads(&mut conn, source, "gdpr-stale-row")
+        .await
+        .expect("the erasure succeeds");
+
+    assert_eq!(outcome.trigger_outbox_rows_deleted, 1, "{outcome:?}");
+    assert_eq!(
+        target_ids(&outcome),
+        vec![target.to_string()],
+        "{outcome:?}"
+    );
+    assert_erased(&mut conn, target, "target behind a stale row").await;
+}
+
+/// An earlier erasure can mark a fire `source_erased` while its target
+/// runs. A later erasure of the source still reaches that target. The
+/// `SQLite` twin has the same name.
+#[tokio::test]
+async fn a_later_erasure_reaches_the_target_of_a_fire_marked_source_erased() {
+    let (mut conn, _container, _url) = connect().await;
+    let (_trigger, source, target) = source_and_target(
+        &mut conn,
+        &unique("ct_marked_source"),
+        &unique("ct_marked_target"),
+        "COMPLETED",
+    )
+    .await;
+    update_fire(
+        &mut conn,
+        "UPDATE harvest_completion_trigger_fires SET outcome = 'source_erased'
+          WHERE source_exec_id = $1",
+        source,
+    )
+    .await;
+
+    let outcome = erase_workflow_payloads(&mut conn, source, "gdpr-marked-fire")
+        .await
+        .expect("the erasure succeeds");
+
+    assert_eq!(
+        target_ids(&outcome),
+        vec![target.to_string()],
+        "{outcome:?}"
+    );
+    assert_erased(&mut conn, target, "target of a marked fire").await;
+}
+
+/// A fires row from before the target columns has no target type. The
+/// trigger row names the type, so the erasure still reaches the target.
+/// The `SQLite` twin has the same name.
+#[tokio::test]
+async fn a_fire_from_before_the_target_columns_reaches_its_target() {
+    let (mut conn, _container, _url) = connect().await;
+    let source_name = unique("ct_legacy_source");
+    let target_name = unique("ct_legacy_target");
+    let (trigger, source, target) =
+        source_and_target(&mut conn, &source_name, &target_name, "COMPLETED").await;
+    diesel::sql_query(
+        "INSERT INTO harvest_completion_triggers
+            (id, source_workflow_name, terminal_states, target_workflow_name, input_mapping)
+         VALUES ($1, $2, '[\"Completed\"]'::jsonb, $3, '{\"type\":\"Passthrough\"}'::jsonb)",
+    )
+    .bind::<SqlUuid, _>(trigger)
+    .bind::<Text, _>(&source_name)
+    .bind::<Text, _>(&target_name)
+    .execute(&mut conn)
+    .await
+    .expect("insert trigger");
+    update_fire(
+        &mut conn,
+        "UPDATE harvest_completion_trigger_fires
+            SET target_workflow_name = NULL, target_shard = NULL
+          WHERE source_exec_id = $1",
+        source,
+    )
+    .await;
+
+    let outcome = erase_workflow_payloads(&mut conn, source, "gdpr-legacy-fire")
+        .await
+        .expect("the erasure succeeds");
+
+    assert_eq!(
+        target_ids(&outcome),
+        vec![target.to_string()],
+        "{outcome:?}"
+    );
+    assert_erased(&mut conn, target, "target of a legacy fire").await;
+}
+
+/// A fires row with no target type and no trigger row names no target. The
+/// erasure reports a failure that names the source and the key. The
+/// `SQLite` twin has the same name.
+#[tokio::test]
+async fn a_fire_that_names_no_target_type_is_a_failure() {
+    let (mut conn, _container, _url) = connect().await;
+    let (trigger, source, target) = source_and_target(
+        &mut conn,
+        &unique("ct_unnamed_source"),
+        &unique("ct_unnamed_target"),
+        "COMPLETED",
+    )
+    .await;
+    update_fire(
+        &mut conn,
+        "UPDATE harvest_completion_trigger_fires
+            SET target_workflow_name = NULL, target_shard = NULL
+          WHERE source_exec_id = $1",
+        source,
+    )
+    .await;
+
+    let outcome = erase_workflow_payloads(&mut conn, source, "gdpr-unnamed-fire")
+        .await
+        .expect("the source erasure succeeds");
+
+    assert_eq!(payloads(&mut conn, source).await.0, erasure_tombstone());
+    let failure = outcome
+        .failures
+        .iter()
+        .find(|failure| failure.execution_id == source.to_string())
+        .unwrap_or_else(|| panic!("a failure names the source: {outcome:?}"));
+    let key = target_workflow_id(trigger, source);
+    assert!(failure.reason.contains(&key), "{}", failure.reason);
+    assert_untouched(&mut conn, target, "target of an unnamed fire").await;
+}
+
+/// A summary keeps no tenant. With no run of the key linked to the source,
+/// the erasure cannot scope the key. It reports a failure and changes no
+/// run of the key. The `SQLite` twin has the same name.
+#[tokio::test]
+async fn an_unlinked_run_of_a_summarized_source_is_a_failure() {
+    let (mut conn, _container, _url) = connect().await;
+    let source_name = unique("ct_unlinked_source");
+    let target_name = unique("ct_unlinked_target");
+    let source = ExecutionId::new_for_shard(ShardId::new(0));
+    diesel::sql_query(
+        "INSERT INTO harvest_execution_summaries
+            (execution_id, workflow_name, workflow_id, state, started_at, completed_at,
+             shard_id, result, search_attrs)
+         VALUES ($1, $2, $3, 'COMPLETED', NOW(), NOW(), 0, $4, $4)",
+    )
+    .bind::<SqlUuid, _>(source.as_uuid())
+    .bind::<Text, _>(&source_name)
+    .bind::<Text, _>(unique("ct-unlinked-source"))
+    .bind::<Jsonb, _>(pii())
+    .execute(&mut conn)
+    .await
+    .expect("insert the source summary");
+    let trigger = Uuid::new_v4();
+    let key = target_workflow_id(trigger, source);
+    // A continue-as-new successor names its predecessor, not the source.
+    let successor = insert_run(&mut conn, &Run::completed(&target_name, &key)).await;
+    diesel::sql_query(
+        "UPDATE harvest_workflow_executions
+            SET start_source = 'continue_as_new', start_source_ref = $2
+          WHERE id = $1",
+    )
+    .bind::<SqlUuid, _>(successor.as_uuid())
+    .bind::<Text, _>(Uuid::new_v4().to_string())
+    .execute(&mut conn)
+    .await
+    .expect("link the successor to its predecessor");
+    insert_fire(&mut conn, source, trigger, &target_name, 0).await;
+
+    let outcome = erase_workflow_payloads(&mut conn, source, "gdpr-unlinked")
+        .await
+        .expect("the erasure succeeds");
+
+    assert!(outcome.summary_scrubbed, "{outcome:?}");
+    assert!(outcome.trigger_targets.is_empty(), "{outcome:?}");
+    let failure = outcome
+        .failures
+        .iter()
+        .find(|failure| failure.execution_id == source.to_string())
+        .unwrap_or_else(|| panic!("a failure names the source: {outcome:?}"));
+    assert!(failure.reason.contains(&key), "{}", failure.reason);
+    assert!(
+        !failure.reason.contains(&successor.to_string()),
+        "the failure names no run: {}",
+        failure.reason
+    );
+    assert_untouched(&mut conn, successor, "unlinked successor").await;
+}

@@ -1674,10 +1674,13 @@ It deletes each completion-trigger start of the run that waits in the
 outbox, and the fires row of that pair records `source_erased`, as on
 Postgres. So the relay never starts the target from the erased output.
 The erasure then reaches each trigger target that the run started, as on
-Postgres. A fires row with no outcome names a started target. Each run of
+Postgres. A fires row with no outcome names a started target. The cascade
+also probes the key of a `source_erased` fire, as on Postgres. A fires row
+with no target type takes the type of its trigger row. Each run of
 the key `completion-trigger-{trigger}-{source}` in the tenant of the source
 takes the gates and the cascade of a child. A summary of that key is
-erased too. A target that is not terminal, or under an active hold, is in
+erased too. A summary-only source keeps no tenant. With no run of the key
+linked to it, a failure names the key, and no run of it changes. A target that is not terminal, or under an active hold, is in
 `skipped_trigger_targets`. Each target runs in its own savepoint, so a
 target whose erasure fails is in `failures`, and the source still erases.
 The cascade follows a chain of triggers and stops on a cycle. A target

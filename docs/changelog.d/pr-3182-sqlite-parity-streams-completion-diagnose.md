@@ -162,6 +162,18 @@ in the SQLite integration suite, and the trigger target tests of
 `sqlite_plugin_slots`, `sqlite_plugin_fleet`, `erase_parity` and
 `erase_payloads_integration` in the plugin.
 
+**The erasure cascade reaches three more trigger targets.** A relay can
+commit its target and fail before it deletes the outbox row. The erasure
+then deleted that stale row, marked its fire `source_erased` and skipped
+the target. Now the cascade probes the key of each `source_erased` fire
+too, so a retry also reaches it. A fires row from before the target
+columns takes the type of its trigger row, and a fire with no type at all
+is a failure. A summary-only source with no run of the key linked to it
+was a silent success. Now a failure names the source and the key, and no
+run of the key changes. Both backends apply the same rules. Tests: the
+five new tests of `erasure_trigger_target_db_tests` on Postgres and their
+twins in `completion_trigger::erasure` of the SQLite integration suite.
+
 **SQLite sends completion callbacks.** A delivery pump now sends the
 delivery rows of each SQLite file, with the Postgres claim, lease, retry,
 SSRF re-check and `CALLBACK` dead letter. The claim and the apply run on

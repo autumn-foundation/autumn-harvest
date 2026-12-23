@@ -118,10 +118,17 @@ own run. So `POST /workflows/{id}/erase-payloads` also erases each target
 that the source started. Postgres and SQLite apply the same rules.
 
 * A fires row with a `NULL` outcome is a started fire. It records the
-  target type and the target shard. Every other outcome started nothing.
-* The target key is `completion-trigger-{trigger}-{source}`. The erasure
-  reads the fires rows after it drops the waiting starts. So a start that
-  it deleted is not a target.
+  target type and the target shard.
+* A fire with the outcome `source_erased` can have a started target too. On
+  Postgres, a relay commits the target first and deletes the outbox row in
+  another transaction. A failure between the two leaves a stale row, and the
+  erasure marks its fire. So the erasure probes the key of each `NULL` and
+  each `source_erased` fire. A key with no run erases nothing. Every other
+  outcome started nothing.
+* A fires row from before the target columns has no target type. The erasure
+  takes the type of the trigger row. With no trigger row, a failure names the
+  source and the target key.
+* The target key is `completion-trigger-{trigger}-{source}`.
 * Each run of the key in the tenant of the source is erased. A run of the
   key in another tenant is never erased, and the answer never names it.
 * A target takes the gates of a child. A target that is not terminal, or
@@ -158,13 +165,21 @@ The cascade has these limits:
 
 * A summary keeps no tenant, so a summary-only target matches by its key
   alone. The key holds the source id, and another tenant never sees it.
+* A summary-only source keeps no tenant either. A run of the key that names
+  the source as its start then gives the tenant. With no such run, no run of
+  the key is erased, and a failure names the source and the target key. A
+  continue-as-new successor names its predecessor, so it gives no tenant.
+  Erase each run of that key on its own.
+* A fires row from before the target columns also has no target shard. So
+  the erasure reaches that target only on the source shard.
 * The cascade reads the fires rows of the source. Retention deletes them
   after the source run is gone. So a source that was purged long ago no
   longer reaches its targets. Erase each such target on its own.
 * On Postgres, a target that a rebalance moved later is erased only on the
   shard that the fires row names and on the source shard.
-* The cascade erases every run of the key, not only the run that the fire
-  started. That includes a continue-as-new successor, a reset and a rerun.
+* The cascade erases every run of the key in the tenant scope, not only the
+  run that the fire started. That includes a continue-as-new successor, a
+  reset and a rerun.
 
 ---
 
