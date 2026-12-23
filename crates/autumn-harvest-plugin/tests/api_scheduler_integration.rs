@@ -4604,6 +4604,56 @@ async fn harvest_api_triggers_manual_only_unified_dag_on_declared_default_queue(
     );
 }
 
+/// A DAG trigger records `schedule`. The reference is the id of the DAG
+/// schedule row. The SQLite twin is `a_dag_trigger_reads_the_schedule_source`.
+#[tokio::test]
+async fn dag_trigger_records_schedule_source_referencing_schedule_id() {
+    let (database_url, _container) = setup_test_database_url().await;
+    let pool = build_test_pool(&database_url);
+    let dag_name = "source_manual_unified";
+    let dag_catalog = Arc::new(
+        compile_dag_catalog(vec![unified_manual_dag_info_named(dag_name, "dag-workers")])
+            .expect("manual-only unified DAG should compile"),
+    );
+    let registry = Arc::new(HandlerRegistry::new(
+        vec![workflow_info_named(dag_name)],
+        vec![],
+    ));
+
+    let api_state = HarvestApiState::new();
+    // Issue #1802: set the opt-out. This test exercises the handler, not auth.
+    api_state.set_allow_unauthenticated_mutations(true);
+    api_state.install_storage_pool(HarvestDbPool::from(pool.clone()));
+    api_state.install(HarvestApiRuntime::new(
+        registry,
+        dag_catalog,
+        Arc::new(Vec::new()),
+        Some("scheduler-only".to_string()),
+        vec!["dag-workers".to_string()],
+        SchedulerMonitor::offline(),
+        HarvestRetentionRuntime::disabled(autumn_harvest::RetentionConfig::default()),
+        ShardRouter::single(),
+    ));
+    let app = harvest_api_router(api_state);
+
+    let (trigger_status, _trigger_json) =
+        post_json(&app, &format!("/dags/{dag_name}/trigger"), json!({})).await;
+
+    assert_eq!(trigger_status, StatusCode::CREATED);
+    let execution = load_latest_workflow_execution_by_name_from_url(&database_url, dag_name)
+        .await
+        .expect("the DAG trigger creates an execution");
+    let schedule_id = execution
+        .schedule_id
+        .expect("the trigger attributes the run to the DAG schedule");
+    assert_eq!(execution.start_source.as_deref(), Some("schedule"));
+    assert_eq!(
+        execution.start_source_ref,
+        Some(schedule_id.to_string()),
+        "the reference is the DAG schedule id"
+    );
+}
+
 #[tokio::test]
 async fn harvest_api_enforces_max_active_runs_for_manual_dag_triggers() {
     let (database_url, _container) = setup_test_database_url().await;

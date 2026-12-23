@@ -1056,8 +1056,8 @@ already reads the worker table, so it needs no change.
 
 **A front process no longer reports a retention pass that it never ran.**
 `GET /admin/retention` answered the empty status of a pass that never
-runs on a front. It now answers no shard and `placed_elsewhere: true`, as
-a Postgres process with no janitor does. `GET /admin/circuits` names the
+runs on a front. It now answers no shard. With retention on, it adds
+`placed_elsewhere: true`, as a Postgres process with no janitor does. `GET /admin/circuits` names the
 worker that holds the breakers in memory. Tests:
 `a_front_retention_status_says_that_another_process_runs_it` and
 `a_front_circuit_read_names_the_worker_that_drives_the_file`.
@@ -1114,11 +1114,34 @@ records the Postgres source and reference. A backfill records `backfill`,
 a retry keeps the source of the run that it retries, and a held start
 keeps the source of its admission. `StartOptions::start_source` names the
 source of a caller start, and a front start carries it to the owner of
-the file. A webhook, a connector, an outbox relay and a DAG start still
-record no source, and the backend docs state that gap. Tests: the twins in
+the file. Tests: the twins in
 `start_provenance.rs`, `a_route_start_reads_the_api_source`,
 `a_route_start_on_each_slot_file_reads_the_api_source` and
 `a_front_start_keeps_each_start_option`.
+
+**The SQLite trigger start paths record their start source.** A webhook
+start, a broker connector start, an outbox relay start and a DAG trigger
+read `unknown` on SQLite. A webhook or broker signal-with-start read
+`signal_with_start`, with the derived key as the reference. Postgres
+records `webhook`, `broker`, `outbox` and `schedule`. Each SQLite path now
+records the Postgres source and reference. A webhook signal-with-start
+names its delivery key. A broker run names the rendered coordinates of its
+message, such as `orders:3:91`. A DAG trigger names the DAG schedule id, from
+the route and from the MCP tool. `StartOptions::start_source_ref` carries a
+caller reference, a held start keeps it, and a front start carries it to the
+owner of the file. `SqliteRuntime::signal_with_start_sourced` records the
+source of a delegated signal-with-start. Tests:
+`a_webhook_start_reads_the_webhook_source`,
+`a_webhook_signal_with_start_reads_the_webhook_source`,
+`a_connector_start_reads_the_broker_source`,
+`a_connector_signal_with_start_reads_the_broker_source`,
+`an_outbox_start_reads_the_outbox_source`,
+`a_dag_trigger_reads_the_schedule_source` and
+`the_mcp_start_tool_triggers_the_dag`. The new Postgres twins are
+`webhook_signal_with_start_records_webhook_source`,
+`a_broker_signal_with_start_records_broker_provenance`,
+`outbox_relay_records_outbox_source` and
+`dag_trigger_records_schedule_source_referencing_schedule_id`.
 
 **The stalled list reads `failure_cause` on both backends.** The list
 accepts the key, and the plain list and the history size list filter by
@@ -1155,6 +1178,31 @@ the signal in one command, and the answer names the resolved run. An
 erasure tombstones the payload in the row. Test:
 `a_front_by_id_signal_reaches_the_run_of_the_driver_process`.
 
+**A slow front query no longer holds the writes of a SQLite file.** The
+inbox drain ran the replay of each forwarded query inline. Two slow
+queries held each later front write of the file past the front deadline,
+so a healthy driver answered `503`. The drain now answers a query on a
+task of its own, as a query on the driver process runs on its own request
+task. Test: `a_slow_front_query_never_holds_a_later_write_of_the_file`.
+
+**A withdrawn front write no longer applies.** A drain read a page of rows
+and then applied each one. A front that withdrew a row after the page read
+answered that the write never applies, and the drain still applied it. The
+drain now claims each front row before the apply, in the new
+`claimed_at` column of `harvest_fleet_inbox`. A withdraw leaves a claimed
+row, and the front then waits for the answer of the driver. A front with no
+answer after that wait answers `503` that says that the write can still
+apply. An open adds the column to the table of an older build. Test:
+`a_front_write_withdrawn_after_the_page_read_never_applies`.
+
+**A SQLite front refuses a retention run-now.**
+`POST /admin/retention/run-now` on a front answered `200` with a succeeded
+audit row, but no loop of a front reads the request. It now answers `503`
+with a failed audit row, as a Postgres process with no janitor does.
+`GET /admin/retention` on a front adds `placed_elsewhere` only when
+retention is on, as on Postgres. Tests: `a_front_refuses_a_retention_run_now` and
+`a_front_says_placed_elsewhere_only_when_retention_is_on`.
+
 **A SQLite slot fleet routes decisions by queue, and the boot honours
 `[harvest.worker] queues`.** A driver decides only the runs of its served
 queues. A decision of another run goes to the task market with its history
@@ -1166,6 +1214,13 @@ boot with its name. `GET /admin/config` reports `queues`, `declared_queues`
 and `queue_source`. The boot warns when no live worker serves a declared
 queue. Tests: the `remote_decisions` module of the SQLite integration suite
 and the queue tests of `sqlite_plugin_processes`.
+
+**A SQLite DAG trigger records the `manual_trigger` origin.** On
+Postgres, a DAG trigger stamps its run with the DAG schedule and the
+`manual_trigger` origin. On SQLite the run named the schedule but had no
+origin. So the origin filter of the schedule run history missed the run.
+`trigger_dag` now records the origin and no slot, as on Postgres. Test:
+`a_trigger_records_the_manual_trigger_origin`.
 
 **The SQLite plugin serves the queue coverage, scaling and fairness weight
 routes.** `GET /admin/queue-coverage`, `GET /admin/queues/scaling` and the

@@ -457,22 +457,6 @@ struct IdParams {
     id: String,
 }
 
-/// `POST /workflows/{id}/replay-diagnosis`, as on Postgres.
-///
-/// The verdicts and status codes are those of Postgres:
-///
-/// - `400` for a malformed id, `404` for an unknown run.
-/// - `200` with `not_registered` or `not_replayable_dag` when this app has
-///   no handler to replay.
-/// - `410` for a terminal run whose history ends before its seal. A replay
-///   of that prefix would read as clean.
-/// - `408` when the replay runs past the query time limit of the runtime.
-///
-/// The replay uses the history policy and the app state of the drive. The
-/// snapshot carries the stored context headers, as the drive does. This
-/// backend stores no start source, so the snapshot carries none. The drive
-/// sets no build id, so the replay sets none. The history decodes under the
-/// read-path gate, as on Postgres. See [`diagnosis_history`].
 /// The history policy and the query timeout of a replay of `handle`.
 ///
 /// A local driver gives the values of its runtime. A front handle has no
@@ -494,6 +478,22 @@ async fn replay_settings(
         .await
 }
 
+/// `POST /workflows/{id}/replay-diagnosis`, as on Postgres.
+///
+/// The verdicts and status codes are those of Postgres:
+///
+/// - `400` for a malformed id, `404` for an unknown run.
+/// - `200` with `not_registered` or `not_replayable_dag` when this app has
+///   no handler to replay.
+/// - `410` for a terminal run whose history ends before its seal. A replay
+///   of that prefix would read as clean.
+/// - `408` when the replay runs past the query time limit of the runtime.
+///
+/// The replay uses the history policy and the app state of the drive. The
+/// snapshot carries the stored context headers, as the drive does. This
+/// backend stores no start source, so the snapshot carries none. The drive
+/// sets no build id, so the replay sets none. The history decodes under the
+/// read-path gate, as on Postgres. See [`diagnosis_history`].
 async fn replay_diagnosis(
     State(state): State<ApiState>,
     Path(IdParams { id }): Path<IdParams>,

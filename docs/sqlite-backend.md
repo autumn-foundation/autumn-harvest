@@ -378,9 +378,10 @@ reference in `start_source_ref`:
 
 | Start path | `start_source` | `start_source_ref` |
 |------------|----------------|--------------------|
-| `StartOptions::start_source` | the value it names | none |
-| The HTTP start route | `api` | none |
+| `StartOptions::start_source` and `start_source_ref` | the value it names | the value it names, else none |
+| The HTTP start route, the MCP start tool | `api` | none |
 | A schedule tick or a manual trigger | `schedule` | the schedule id |
+| A DAG trigger, from the route or the MCP tool | `schedule` | the DAG schedule id |
 | A schedule backfill | `backfill` | the schedule id |
 | A child | `child` | the parent run |
 | A continue-as-new successor | `continue_as_new` | the predecessor run |
@@ -388,16 +389,15 @@ reference in `start_source_ref`:
 | Signal-with-start, update-with-start | `signal_with_start`, `update_with_start` | the idempotency key, else the workflow id |
 | A batch start item | `batch` | none |
 | A reset, a fork, a rerun, a completion trigger | `reset`, `fork`, `rerun`, `completion_trigger` | the source run |
+| A webhook start | `webhook` | none |
+| A webhook signal-with-start | `webhook` | the delivery key `{path}:{signal}:{delivery}`, else the workflow id |
+| A broker connector start or signal-with-start | `broker` | the rendered coordinates of the message, such as `orders:3:91` |
+| An outbox relay start | `outbox` | none |
 
 A held start keeps the source of its admission until its fire. A start
 through `start_workflow` or a `StartOptions` with no source records none,
 as a Postgres client start with no source records `unknown`. A read shows a
 run with no source as `unknown`.
-
-The gap: a webhook start, a broker connector start, an outbox relay start
-and a DAG trigger record no source on this backend. A read shows each as
-`unknown`. Postgres records `webhook`, `broker`, `outbox` and `schedule`
-for these.
 
 A start input, memo, signal payload or update input nested over
 `MAX_PAYLOAD_DEPTH` (100) levels is rejected with `SqliteError::PayloadTooDeep` before anything is
@@ -2932,8 +2932,9 @@ rt.run_until_blocked(exec).await?;
   `max_active_runs` and the `AllowAll` choice of the DAG, and never fires.
   Each trigger refreshes it from the code and keeps its pause and override.
   A trigger never installs the cadence of a scheduled DAG, so a tenant file
-  gets no recurring runs from it. An unknown DAG is
-  `SqliteError::UnknownDag`.
+  gets no recurring runs from it. The run records the `manual_trigger`
+  origin and no slot, so the origin filter of `schedule_runs` finds it. An
+  unknown DAG is `SqliteError::UnknownDag`.
 - A `WorkflowSchedule` with a `dag_name` fires while the DAG is
   registered. An unregistered DAG parks the schedule, as on Postgres.
 
@@ -3311,14 +3312,18 @@ write ──► post (front id, file key, op) to harvest_fleet_inbox: PENDING
   replay the run with the workflow code of a runtime, so the front sends
   each one to the driver. A query only reads. The driver records no
   applied row for it, and the front deletes its row once it reads the
-  answer.
+  answer. The driver replays a query on a task of its own, as it does
+  for a query of its own process. So a slow replay never holds a later
+  write of the file.
 - **A newer op gets a refusal.** A driver refuses at once a front op that
   its build does not know, with `503`. A driver of a build before the
   query op skips the row, so the front answers `503` at its deadline.
-- **A write waits ten seconds at most.** A front with no answer by then
-  withdraws its row and answers `503` with `Retry-After`. A withdrawn row
-  never applies. A row that the driver took before the withdraw still
-  applies.
+- **A write waits ten seconds for a driver.** A front with no answer by
+  then withdraws its row and answers `503` with `Retry-After`. A withdrawn
+  row never applies. The driver claims each row before it applies it, and
+  a withdraw leaves a claimed row. The front then waits ten more seconds
+  for the answer. With no answer by then, it answers `503` that says
+  that the write can still apply.
 - **A lost DONE applies nothing again.** The driver records each answer in
   `harvest_inbox_applied` of the file before the DONE write. The next drain
   answers the stored outcome.

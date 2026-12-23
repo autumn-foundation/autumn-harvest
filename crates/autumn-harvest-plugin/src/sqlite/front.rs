@@ -24,8 +24,9 @@
 //! - The op and its record are two commits on the driver. A crash between
 //!   them can apply the op again at the next drain.
 //! - A front that waits past [`DEADLINE`] withdraws its row and answers
-//!   `503`. A withdrawn row never applies. A row that the driver took
-//!   before the withdraw still applies.
+//!   `503`. A withdrawn row never applies. The driver claims a row before
+//!   it applies it, and a withdraw leaves a claimed row. The front then
+//!   waits one more [`DEADLINE`] for the answer of the driver.
 //! - A fresh reader for each call reads the file at that path now. So a
 //!   read after a restore sees the restored file, never the old inode.
 
@@ -95,6 +96,10 @@ pub struct WireStartOptions {
     /// stores no source, as the older build did.
     #[serde(default)]
     start_source: Option<autumn_harvest::StartSource>,
+    /// A row of an older build has no reference. It reads as `None`, which
+    /// stores no reference, as the older build did.
+    #[serde(default)]
+    start_source_ref: Option<String>,
 }
 
 impl From<StartOptions> for WireStartOptions {
@@ -109,6 +114,7 @@ impl From<StartOptions> for WireStartOptions {
             context_headers,
             queue,
             start_source,
+            start_source_ref,
         } = options;
         Self {
             workflow_id,
@@ -120,6 +126,7 @@ impl From<StartOptions> for WireStartOptions {
             context_headers,
             queue,
             start_source,
+            start_source_ref,
         }
     }
 }
@@ -136,6 +143,7 @@ impl From<WireStartOptions> for StartOptions {
             context_headers,
             queue,
             start_source,
+            start_source_ref,
         } = wire;
         Self {
             workflow_id,
@@ -147,6 +155,7 @@ impl From<WireStartOptions> for StartOptions {
             context_headers,
             queue,
             start_source,
+            start_source_ref,
         }
     }
 }
@@ -893,8 +902,10 @@ impl Front {
     ///
     /// # Errors
     ///
-    /// Returns [`HarvestSqliteError::FrontTimeout`] when no driver answers
-    /// in time, or [`HarvestSqliteError::Remote`] when the inbox fails.
+    /// Returns [`HarvestSqliteError::FrontTimeout`] when no driver takes
+    /// the write in time. Returns [`HarvestSqliteError::FrontUnanswered`]
+    /// when a driver took it but gave no answer in time. Returns
+    /// [`HarvestSqliteError::Remote`] when the inbox fails.
     async fn call(&self, op: FrontOp) -> Result<FrontAnswer, HarvestSqliteError> {
         let id = format!("front:{}", uuid::Uuid::new_v4());
         let answer = self.exchange(&id, &op).await;
@@ -918,24 +929,37 @@ impl Front {
             .post_front(id, &self.key, self.routing_slot, op)
             .await
             .map_err(inbox_error)?;
+        if let Some(answer) = self.wait_answer(id, &mut wake).await? {
+            return Ok(answer);
+        }
+        if self.inbox.withdraw(id).await.map_err(inbox_error)? {
+            return Err(HarvestSqliteError::FrontTimeout {
+                key: self.key.clone(),
+            });
+        }
+        // The driver marked the row DONE, or claimed it, before the
+        // withdraw. A claimed row applies, so its answer follows.
+        self.wait_answer(id, &mut wake)
+            .await?
+            .ok_or_else(|| HarvestSqliteError::FrontUnanswered {
+                key: self.key.clone(),
+            })
+    }
+
+    /// Wait up to [`DEADLINE`] for the answer of the row `id`. Returns
+    /// `None` when the row holds no answer at the deadline.
+    async fn wait_answer(
+        &self,
+        id: &str,
+        wake: &mut super::control_watch::ControlWake,
+    ) -> Result<Option<FrontAnswer>, HarvestSqliteError> {
         let deadline = Instant::now() + DEADLINE;
         loop {
             if let Some(answer) = self.answer(id).await? {
-                return Ok(answer);
+                return Ok(Some(answer));
             }
             if Instant::now() >= deadline {
-                if self.inbox.withdraw(id).await.map_err(inbox_error)? {
-                    return Err(HarvestSqliteError::FrontTimeout {
-                        key: self.key.clone(),
-                    });
-                }
-                // The driver marked the row DONE before the withdraw.
-                return self
-                    .answer(id)
-                    .await?
-                    .ok_or_else(|| HarvestSqliteError::FrontTimeout {
-                        key: self.key.clone(),
-                    });
+                return Ok(None);
             }
             tokio::select! {
                 () = tokio::time::sleep(POLL) => {}
@@ -1796,7 +1820,8 @@ mod tests {
             .completion_callbacks(json!([{ "url": "https://example.test/done" }]))
             .context_headers([("trace".to_owned(), "t-1".to_owned())].into())
             .queue("bulk")
-            .start_source(autumn_harvest::StartSource::Api);
+            .start_source(autumn_harvest::StartSource::Api)
+            .start_source_ref("ref-1");
         let op = FrontOp::Start {
             workflow_name: "flow".to_owned(),
             input: Value::Null,
@@ -1817,6 +1842,7 @@ mod tests {
             context_headers,
             queue,
             start_source,
+            start_source_ref,
         } = options.into();
         assert_eq!(workflow_id, sent.workflow_id);
         assert_eq!(reuse_policy, sent.reuse_policy);
@@ -1827,5 +1853,6 @@ mod tests {
         assert_eq!(context_headers, sent.context_headers);
         assert_eq!(queue, sent.queue);
         assert_eq!(start_source, sent.start_source);
+        assert_eq!(start_source_ref, sent.start_source_ref);
     }
 }

@@ -13,6 +13,7 @@ use autumn_harvest::policy::{OverlapPolicy, Schedule, WorkflowSchedule};
 use autumn_harvest::schedule_patch::{
     ScheduleOverrideFields, ScheduleOverridePatch, WorkflowSchedulePatch,
 };
+use autumn_harvest::types::StartSource;
 use autumn_harvest::{DagInfo, WorkflowIdReusePolicy};
 use serde_json::Value;
 
@@ -111,6 +112,7 @@ impl SqliteRuntime {
     ///   never fires, but it holds the `max_active_runs` of the DAG. A
     ///   trigger never installs the cadence of a scheduled DAG.
     /// - The DAG's `execution_timeout` applies, from its shadow workflow.
+    /// - The run records the `manual_trigger` origin and no slot.
     ///
     /// # Errors
     ///
@@ -168,10 +170,19 @@ impl SqliteRuntime {
         let policy = self.workflow_policies.get(dag_name);
         let workflow_id = format!("{dag_name}-{}", uuid::Uuid::new_v4());
         let effects = super::completion::terminal_effects!(self);
+        // A trigger records the `schedule` source, as the Postgres trigger
+        // does. The reference is the id of the DAG schedule row.
+        let schedule_ref = scheduled
+            .as_ref()
+            .map(|_| schedule::schedule_id_on(dag_name, effects.mint.schedule_slot()).to_string());
         let fresh = FreshRun {
             config: &config,
             started_at: now,
-            fields: RunFields::default(),
+            fields: RunFields {
+                start_source: Some(StartSource::Schedule.as_str()),
+                start_source_ref: schedule_ref.as_deref(),
+                ..RunFields::default()
+            },
             input_check: None,
             admission: policy
                 .as_ref()
@@ -190,8 +201,16 @@ impl SqliteRuntime {
             StartMatrix::Plain,
             fresh,
         )?;
+        // The run records the `manual_trigger` origin and no slot, as the
+        // Postgres trigger does. The origin filter of the run history reads it.
         if scheduled.is_some() {
-            store::set_schedule_name(&tx, outcome.exec_id, dag_name)?;
+            store::set_schedule_run(
+                &tx,
+                outcome.exec_id,
+                dag_name,
+                schedule::ORIGIN_MANUAL_TRIGGER,
+                None,
+            )?;
         }
         tx.commit()?;
         Ok(outcome.exec_id)

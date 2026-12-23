@@ -454,6 +454,8 @@ async fn compensation(
         signal_payload: payload,
         idempotency_key: None,
         queue: None,
+        start_source: None,
+        start_source_ref: None,
     };
     let (response, error) = signal_with_start_outcome(&handle, request).await;
     audit_delivery(&state, &audit, error.as_deref()).await;

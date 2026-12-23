@@ -35,7 +35,10 @@
 //!   pending awaits of live runs never hide a later row. The sweep keeps a
 //!   cursor over the files in the same way.
 //! - A front process posts its writes here too, with a `front` op. The
-//!   driver applies each one through its own handle. See [`super::front`].
+//!   driver claims each one before it applies it through its own handle. A
+//!   withdraw leaves a claimed row. See [`super::front`].
+//! - A drain answers a front read on its own task. So a slow replay never
+//!   holds a later row of the file.
 //! - Each commit on the control database wakes the sweep, the relay and
 //!   each waiting front of every process. See [`super::control_watch`].
 //!   The tick stays the floor.
@@ -67,8 +70,10 @@ use super::handle::{HarvestSqlite, HarvestSqliteError};
 /// `op` and `outcome` hold JSON. `epoch` is the ownership epoch of the DONE
 /// write, or 0. `target_exec` names the run whose data the row holds, so an
 /// erasure of that run finds the row. A post sets it when the op names a
-/// run, and the DONE write sets it from the answer. [`Inbox::open`] adds it
-/// to an older table, and builds its index after it.
+/// run, and the DONE write sets it from the answer. `claimed_at` is the
+/// time at which a drain took a front row to apply it. A withdraw leaves
+/// such a row. [`Inbox::open`] adds both columns to an older table, and
+/// builds the index of `target_exec` after it.
 ///
 /// `harvest_fleet_inbox_erased` records each run that the erase route
 /// erased, with the time in epoch milliseconds. A DONE write reads it, so a
@@ -85,7 +90,8 @@ CREATE TABLE IF NOT EXISTS harvest_fleet_inbox (
     epoch        BIGINT NOT NULL DEFAULT 0,
     posted_at    BIGINT NOT NULL,
     done_at      BIGINT,
-    target_exec  TEXT
+    target_exec  TEXT,
+    claimed_at   BIGINT
 );
 CREATE INDEX IF NOT EXISTS idx_harvest_fleet_inbox_pending
     ON harvest_fleet_inbox (target_key, posted_at, delivery_id)
@@ -98,13 +104,28 @@ CREATE TABLE IF NOT EXISTS harvest_fleet_inbox_erased (
     erased_at    BIGINT NOT NULL
 );";
 
-/// Whether the inbox table has the `target_exec` column. A table of an
-/// older build lacks it.
-const HAS_TARGET_SQL: &str = "SELECT COUNT(*) AS n FROM pragma_table_info('harvest_fleet_inbox') \
-     WHERE name = 'target_exec'";
+/// Whether the inbox table has a column. A table of an older build lacks
+/// the newer columns.
+const HAS_COLUMN_SQL: &str = "SELECT COUNT(*) AS n FROM pragma_table_info('harvest_fleet_inbox') \
+     WHERE name = ?";
 
-/// Add the `target_exec` column to a table of an older build.
-const ADD_TARGET_SQL: &str = "ALTER TABLE harvest_fleet_inbox ADD COLUMN target_exec TEXT";
+/// A column that a table of an older build lacks, and its add.
+struct Column {
+    name: &'static str,
+    add: &'static str,
+}
+
+/// The columns that [`Inbox::open`] adds to a table of an older build.
+const ADDED_COLUMNS: [Column; 2] = [
+    Column {
+        name: "target_exec",
+        add: "ALTER TABLE harvest_fleet_inbox ADD COLUMN target_exec TEXT",
+    },
+    Column {
+        name: "claimed_at",
+        add: "ALTER TABLE harvest_fleet_inbox ADD COLUMN claimed_at BIGINT",
+    },
+];
 
 /// The index that an erasure reads. It needs the column, so it comes after
 /// the column add.
@@ -170,9 +191,16 @@ const DONE_SINCE_SQL: &str = "SELECT delivery_id, op, done_at AS posted_at \
      WHERE target_key = ? AND state = 'DONE' AND done_at >= ? \
      ORDER BY done_at, delivery_id";
 
-/// Withdraw a PENDING row. A row that is DONE stays.
-const WITHDRAW_SQL: &str =
-    "DELETE FROM harvest_fleet_inbox WHERE delivery_id = ? AND state = 'PENDING'";
+/// Withdraw a PENDING row that no drain claimed. A DONE row stays, and so
+/// does a claimed row.
+const WITHDRAW_SQL: &str = "DELETE FROM harvest_fleet_inbox \
+     WHERE delivery_id = ? AND state = 'PENDING' AND claimed_at IS NULL";
+
+/// Claim a PENDING row for an apply. A second claim keeps the first time.
+/// A withdrawn row has no row to claim.
+const CLAIM_SQL: &str = "UPDATE harvest_fleet_inbox \
+     SET claimed_at = COALESCE(claimed_at, ?) \
+     WHERE delivery_id = ? AND state = 'PENDING'";
 
 /// Remove a DONE row. A front removes the row of a read once it holds the
 /// answer.
@@ -286,6 +314,9 @@ pub struct Inbox {
     /// the last row that a bounded pass read. A file with no entry starts
     /// at its oldest row.
     cursors: std::sync::Mutex<HashMap<String, Cursor>>,
+    /// The front reads that a task of this process answers now. A later
+    /// pass skips them, so one read runs one replay at a time.
+    reading: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 /// A position in the PENDING rows of a file: the post time and the id of
@@ -332,7 +363,7 @@ impl Inbox {
         conn.batch_execute(SCHEMA_SQL)
             .await
             .map_err(|error| format!("inbox table: {error}"))?;
-        add_target_column(&mut conn).await?;
+        add_columns(&mut conn).await?;
         drop(conn);
         // A watcher that fails to start costs latency only: each reader
         // still wakes on its tick.
@@ -347,6 +378,7 @@ impl Inbox {
             watch,
             paging,
             cursors: std::sync::Mutex::default(),
+            reading: Arc::default(),
         })
     }
 
@@ -408,8 +440,8 @@ impl Inbox {
         self.post_json(id, (name, slot), op, target).await
     }
 
-    /// Withdraw the PENDING row `id`. Returns `false` when the row is DONE
-    /// or gone.
+    /// Withdraw the PENDING row `id`. Returns `false` when the row is DONE,
+    /// claimed or gone. The driver then applies a claimed row.
     ///
     /// # Errors
     ///
@@ -418,6 +450,23 @@ impl Inbox {
         self.write(
             diesel::sql_query(WITHDRAW_SQL)
                 .into_boxed::<autumn_web::db::RuntimeBackend>()
+                .bind::<Text, _>(id.to_owned()),
+        )
+        .await
+        .map(|changed| changed > 0)
+    }
+
+    /// Claim the PENDING row `id` for an apply. Returns `false` when the
+    /// row is DONE or gone, so a withdrawn row never applies.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the write fails.
+    pub(crate) async fn claim(&self, id: &str) -> Result<bool, String> {
+        self.write(
+            diesel::sql_query(CLAIM_SQL)
+                .into_boxed::<autumn_web::db::RuntimeBackend>()
+                .bind::<BigInt, _>(now_ms())
                 .bind::<Text, _>(id.to_owned()),
         )
         .await
@@ -562,44 +611,7 @@ impl Inbox {
         target: Option<ExecutionId>,
         epoch: u64,
     ) -> Result<bool, String> {
-        let outcome =
-            serde_json::to_string(outcome).map_err(|error| format!("inbox done: {error}"))?;
-        let id = id.to_owned();
-        let target = target.map(|target| target.to_string());
-        let epoch = i64::try_from(epoch).unwrap_or(i64::MAX);
-        let now = now_ms();
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|error| format!("inbox done: no connection: {error}"))?;
-        conn.spawn_blocking(move |conn| {
-            conn.immediate_transaction(|conn| {
-                let changed = diesel::RunQueryDsl::execute(
-                    diesel::sql_query(DONE_SQL)
-                        .bind::<Text, _>(outcome)
-                        .bind::<Nullable<Text>, _>(target)
-                        .bind::<BigInt, _>(epoch)
-                        .bind::<BigInt, _>(now)
-                        .bind::<Text, _>(&id)
-                        .bind::<BigInt, _>(epoch),
-                    conn,
-                )?;
-                if changed == 0 {
-                    return Ok(false);
-                }
-                let erased: Vec<Held> = diesel::RunQueryDsl::load(
-                    diesel::sql_query(OF_ERASED_SQL).bind::<Text, _>(&id),
-                    conn,
-                )?;
-                for row in erased {
-                    erase_held(conn, row)?;
-                }
-                Ok(true)
-            })
-        })
-        .await
-        .map_err(|error| format!("inbox done: {error}"))
+        mark_done_in(&self.pool, id, outcome, target, epoch).await
     }
 
     /// Apply the rows of the file `key` through its driver `file`. Returns
@@ -661,7 +673,14 @@ impl Inbox {
                 let (outcome, target) = match op {
                     Pending::Unreadable => continue,
                     Pending::UnknownFront(front) => refuse_unknown(&front)?,
-                    Pending::Front(op) => self.apply_front(file, &name, &id, *op).await?,
+                    Pending::Front(op) if op.is_read() => {
+                        self.answer_read(file, &id, *op, epoch).await?;
+                        continue;
+                    }
+                    Pending::Front(op) => match self.apply_front(file, &name, &id, *op).await? {
+                        Some(answer) => answer,
+                        None => continue,
+                    },
                     Pending::Relay(op) => {
                         let row = id.clone();
                         file.run(move |runtime| runtime.apply_inbox_traced(&row, &op))
@@ -686,26 +705,28 @@ impl Inbox {
         Ok(changed)
     }
 
-    /// Apply the front row `id` of the file `name` once, through the driver
-    /// handle `file`. Returns its outcome and the run that the answer
-    /// names.
+    /// Apply the front write `id` of the file `name` once, through the
+    /// driver handle `file`. Returns its outcome and the run that the answer
+    /// names, or `None` when the front withdrew the row.
     ///
-    /// The applied set of the file goes first. A row that it holds returns
-    /// the stored outcome. Otherwise the op runs, and its answer goes to the
-    /// applied set before the DONE write. Each copy names the run, so an
-    /// erasure of the run finds it.
+    /// The page read and the apply are apart in time, so the claim comes
+    /// first. A front that withdrew the row has answered that the write
+    /// never applies. The applied set of the file goes next. A row that it
+    /// holds returns the stored outcome. Otherwise the op runs, and its
+    /// answer goes to the applied set before the DONE write. Each copy
+    /// names the run, so an erasure of the run finds it.
     async fn apply_front(
         &self,
         file: &HarvestSqlite,
         name: &str,
         id: &str,
         op: FrontOp,
-    ) -> Result<(InboxOutcome, Option<ExecutionId>), String> {
-        if op.is_read() {
-            return front_outcome(super::front::apply(file, op).await);
-        }
+    ) -> Result<Option<(InboxOutcome, Option<ExecutionId>)>, String> {
         let turn = self.front_turn(name);
         let _turn = turn.lock().await;
+        if !self.claim(id).await? {
+            return Ok(None);
+        }
         let row = id.to_owned();
         let stored = file
             .run(move |runtime| runtime.inbox_applied(&row))
@@ -714,7 +735,7 @@ impl Inbox {
             .map_err(|error| error.to_string())?;
         if let Some(stored) = stored {
             let target = front_target(&stored);
-            return Ok((stored, target));
+            return Ok(Some((stored, target)));
         }
         let (outcome, target) = front_outcome(super::front::apply(file, op).await)?;
         let (row, record) = (id.to_owned(), outcome.clone());
@@ -722,7 +743,43 @@ impl Inbox {
             .await
             .map_err(|error| error.to_string())?
             .map_err(|error| error.to_string())?;
-        Ok((outcome, target))
+        Ok(Some((outcome, target)))
+    }
+
+    /// Answer the front read `id` through the driver handle `file`, on a
+    /// task of its own. The task marks the row DONE under `epoch`.
+    ///
+    /// A replay can run up to the query timeout. A drain that waits for it
+    /// holds each later row of the file, writes included. A query on the
+    /// driver process runs on its own request task too. A read that a task
+    /// answers now gets no second task. A withdrawn read runs no replay.
+    async fn answer_read(
+        &self,
+        file: &HarvestSqlite,
+        id: &str,
+        op: FrontOp,
+        epoch: u64,
+    ) -> Result<(), String> {
+        let Some(slot) = ReadSlot::take(&self.reading, id) else {
+            return Ok(());
+        };
+        if !self.claim(id).await? {
+            return Ok(());
+        }
+        let (pool, file) = (self.pool.clone(), file.clone());
+        tokio::spawn(async move {
+            let answer = front_outcome(super::front::apply(&file, op).await);
+            let done = match answer {
+                Ok((outcome, target)) => {
+                    mark_done_in(&pool, &slot.id, &outcome, target, epoch).await
+                }
+                Err(error) => Err(error),
+            };
+            if let Err(error) = done {
+                tracing::warn!(%error, delivery_id = %slot.id, "cannot answer a front read");
+            }
+        });
+        Ok(())
     }
 
     /// The lock of the front applies of the file `name`.
@@ -1054,6 +1111,53 @@ impl Inbox {
     }
 }
 
+/// As [`Inbox::mark_done`], on the control pool `pool`. A front read
+/// answers on its own task, and that task holds no inbox.
+async fn mark_done_in(
+    pool: &Pool<RuntimeConnection>,
+    id: &str,
+    outcome: &InboxOutcome,
+    target: Option<ExecutionId>,
+    epoch: u64,
+) -> Result<bool, String> {
+    let outcome = serde_json::to_string(outcome).map_err(|error| format!("inbox done: {error}"))?;
+    let id = id.to_owned();
+    let target = target.map(|target| target.to_string());
+    let epoch = i64::try_from(epoch).unwrap_or(i64::MAX);
+    let now = now_ms();
+    let mut conn = pool
+        .get()
+        .await
+        .map_err(|error| format!("inbox done: no connection: {error}"))?;
+    conn.spawn_blocking(move |conn| {
+        conn.immediate_transaction(|conn| {
+            let changed = diesel::RunQueryDsl::execute(
+                diesel::sql_query(DONE_SQL)
+                    .bind::<Text, _>(outcome)
+                    .bind::<Nullable<Text>, _>(target)
+                    .bind::<BigInt, _>(epoch)
+                    .bind::<BigInt, _>(now)
+                    .bind::<Text, _>(&id)
+                    .bind::<BigInt, _>(epoch),
+                conn,
+            )?;
+            if changed == 0 {
+                return Ok(false);
+            }
+            let erased: Vec<Held> = diesel::RunQueryDsl::load(
+                diesel::sql_query(OF_ERASED_SQL).bind::<Text, _>(&id),
+                conn,
+            )?;
+            for row in erased {
+                erase_held(conn, row)?;
+            }
+            Ok(true)
+        })
+    })
+    .await
+    .map_err(|error| format!("inbox done: {error}"))
+}
+
 /// A PENDING row as this build reads it.
 #[derive(Debug)]
 enum Pending {
@@ -1171,42 +1275,78 @@ fn now_ms() -> i64 {
     jiff::Timestamp::now().as_millisecond()
 }
 
-/// Add the `target_exec` column to an inbox table of an older build, then
-/// build its index.
-async fn add_target_column(conn: &mut RuntimeConnection) -> Result<(), String> {
-    if !has_target_column(conn).await? {
-        add_missing_target_column(conn).await?;
+/// A front read that a task of this process answers now. The drop removes
+/// it from the set, so a failed task leaves the row to a later pass.
+struct ReadSlot {
+    reading: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    id: String,
+}
+
+impl ReadSlot {
+    /// Take the read `id`, or `None` when a task answers it now.
+    fn take(
+        reading: &Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+        id: &str,
+    ) -> Option<Self> {
+        let taken = reading
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id.to_owned());
+        taken.then(|| Self {
+            reading: Arc::clone(reading),
+            id: id.to_owned(),
+        })
+    }
+}
+
+impl Drop for ReadSlot {
+    fn drop(&mut self) {
+        self.reading
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.id);
+    }
+}
+
+/// Add each column of [`ADDED_COLUMNS`] that an inbox table of an older
+/// build lacks, then build the index of `target_exec`.
+async fn add_columns(conn: &mut RuntimeConnection) -> Result<(), String> {
+    for column in &ADDED_COLUMNS {
+        if !has_column(conn, column.name).await? {
+            add_missing_column(conn, column).await?;
+        }
     }
     conn.batch_execute(TARGET_INDEX_SQL)
         .await
         .map_err(|error| format!("inbox table: {error}"))
 }
 
-/// Whether the inbox table has the `target_exec` column.
-async fn has_target_column(conn: &mut RuntimeConnection) -> Result<bool, String> {
+/// Whether the inbox table has the column `name`.
+async fn has_column(conn: &mut RuntimeConnection, name: &str) -> Result<bool, String> {
     #[derive(diesel::QueryableByName)]
     struct Count {
         #[diesel(sql_type = BigInt)]
         n: i64,
     }
-    let found: Vec<Count> = diesel::sql_query(HAS_TARGET_SQL)
+    let found: Vec<Count> = diesel::sql_query(HAS_COLUMN_SQL)
+        .bind::<Text, _>(name)
         .load(conn)
         .await
         .map_err(|error| format!("inbox table: {error}"))?;
     Ok(found.first().is_some_and(|count| count.n > 0))
 }
 
-/// Add the `target_exec` column that a check found missing.
+/// Add the column `column` that a check found missing.
 ///
 /// Each process of a fleet opens the shared control database. Another
 /// process can add the column between the check and this add. So a failed
 /// add is a success when the column is then in place. Without this, the
 /// process that loses the race does not start.
-async fn add_missing_target_column(conn: &mut RuntimeConnection) -> Result<(), String> {
-    let Err(error) = conn.batch_execute(ADD_TARGET_SQL).await else {
+async fn add_missing_column(conn: &mut RuntimeConnection, column: &Column) -> Result<(), String> {
+    let Err(error) = conn.batch_execute(column.add).await else {
         return Ok(());
     };
-    if has_target_column(conn).await? {
+    if has_column(conn, column.name).await? {
         Ok(())
     } else {
         Err(format!("inbox table: {error}"))
@@ -1432,9 +1572,29 @@ mod tests {
             .expect("the inbox table")
     }
 
+    /// How long the query `slow` of `slow_queried` takes.
+    const SLOW_QUERY: Duration = Duration::from_secs(3);
+
+    /// The answer of the query `slow`, after [`SLOW_QUERY`]. A query
+    /// handler records no event, so a wait here changes no history.
+    fn slow_answer() -> Value {
+        std::thread::sleep(SLOW_QUERY);
+        json!("slow")
+    }
+
+    /// Answers `ready` at once and `slow` after [`SLOW_QUERY`], and parks.
+    #[workflow]
+    async fn slow_queried(ctx: &WorkflowContext, _n: i64) -> Result<Value, String> {
+        ctx.register_query("ready", || json!(true));
+        ctx.register_query("slow", slow_answer);
+        ctx.wait_for_signal("go")
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     fn registry() -> Registry {
         Registry {
-            workflows: vec![waits_for_go_info()],
+            workflows: vec![waits_for_go_info(), slow_queried_info()],
             ..Registry::empty()
         }
     }
@@ -1523,7 +1683,8 @@ mod tests {
         FleetDbKey::slot(8192).expect("a slot")
     }
 
-    /// The inbox table of an older build, with no `target_exec` column.
+    /// The inbox table of an older build, with no `target_exec` and no
+    /// `claimed_at` column.
     const OLDER_SCHEMA_SQL: &str = "CREATE TABLE harvest_fleet_inbox (
         delivery_id  TEXT   PRIMARY KEY,
         target_key   TEXT   NOT NULL,
@@ -1579,17 +1740,19 @@ mod tests {
         conn.batch_execute(OLDER_SCHEMA_SQL)
             .await
             .expect("the older table");
-        assert!(!has_target_column(&mut conn).await.unwrap());
+        for column in &ADDED_COLUMNS {
+            assert!(!has_column(&mut conn, column.name).await.unwrap());
 
-        // The first open adds the column.
-        add_missing_target_column(&mut conn)
-            .await
-            .expect("the first add");
-        // The second open checked before the first add, so it adds again.
-        add_missing_target_column(&mut conn)
-            .await
-            .expect("an add that finds the column in place succeeds");
-        assert!(has_target_column(&mut conn).await.unwrap());
+            // The first open adds the column.
+            add_missing_column(&mut conn, column)
+                .await
+                .expect("the first add");
+            // The second open checked before the first add, so it adds again.
+            add_missing_column(&mut conn, column)
+                .await
+                .expect("an add that finds the column in place succeeds");
+            assert!(has_column(&mut conn, column.name).await.unwrap());
+        }
         drop(conn);
 
         // A later open of the upgraded table starts too.
@@ -2114,5 +2277,115 @@ mod tests {
             .unwrap();
         let (op, _) = row_of(&inbox, "done").await;
         assert!(!op.contains("signal-payload"), "a second post: {op}");
+    }
+
+    /// A front op as the inbox holds it.
+    fn front_op(json: Value) -> FrontOp {
+        serde_json::from_value(json).expect("a front op")
+    }
+
+    /// Wait until the DONE row `id` holds an answer, or fail at `within`.
+    async fn answered(inbox: &Inbox, id: &str, within: Duration) -> InboxOutcome {
+        let deadline = std::time::Instant::now() + within;
+        loop {
+            if let Some(outcome) = inbox.outcome(id).await.expect("the outcome") {
+                return outcome;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{id}: no answer within {within:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// A slow front query never holds a later front write of the file. The
+    /// replay of a query runs off the drain, as the replay of a query on the
+    /// driver process runs on its own request task.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_slow_front_query_never_holds_a_later_write_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = Arc::new(inbox(dir.path()).await);
+        let (harvest, driver) = file(&dir.path().join("slot.harvest.db"), 1);
+        let queried = harvest
+            .run(|runtime: &mut SqliteRuntime| runtime.start_workflow("slow_queried", json!(0)))
+            .await
+            .expect("the driver")
+            .expect("a start");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while harvest.query(queried, "ready", Value::Null).await.is_err() {
+            assert!(std::time::Instant::now() < deadline, "no query handler");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let signalled_run = target(&harvest).await;
+        let query = front_op(json!({
+            "front": "query", "exec": queried, "name": "slow", "args": null,
+        }));
+        let write = front_op(json!({
+            "front": "signal", "exec": signalled_run, "name": "go",
+            "payload": "front", "idempotency_key": null,
+        }));
+        inbox
+            .post_front("front:query", CONTROL_KEY, -1, &query)
+            .await
+            .expect("post");
+        inbox
+            .post_front("front:signal", CONTROL_KEY, -1, &write)
+            .await
+            .expect("post");
+
+        let drain = {
+            let (inbox, harvest) = (Arc::clone(&inbox), harvest.clone());
+            tokio::spawn(async move { inbox.drain_named(&harvest, CONTROL_KEY).await })
+        };
+        answered(&inbox, "front:signal", SLOW_QUERY / 2).await;
+        assert_eq!(signalled(&harvest, signalled_run).await, 1);
+        let answer = answered(&inbox, "front:query", SLOW_QUERY * 3).await;
+        assert!(
+            format!("{answer:?}").contains("slow"),
+            "the query still answers: {answer:?}"
+        );
+        drain.await.expect("the drain task").expect("the drain");
+        driver.shutdown().await;
+    }
+
+    /// A front withdraws its row at its deadline and answers that the write
+    /// never applies. A drain that read the row before the withdraw must not
+    /// apply it after the withdraw.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_front_write_withdrawn_after_the_page_read_never_applies() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = Arc::new(inbox(dir.path()).await);
+        let (harvest, driver) = file(&dir.path().join("slot.harvest.db"), 1);
+        let run = target(&harvest).await;
+        let write = front_op(json!({
+            "front": "signal", "exec": run, "name": "go",
+            "payload": "front", "idempotency_key": null,
+        }));
+        inbox
+            .post_front("front:signal", CONTROL_KEY, -1, &write)
+            .await
+            .expect("post");
+
+        // The turn lock holds the drain between its page read and its apply.
+        let turn = inbox.front_turn(CONTROL_KEY);
+        let held = turn.lock().await;
+        let drain = {
+            let (inbox, harvest) = (Arc::clone(&inbox), harvest.clone());
+            tokio::spawn(async move { inbox.drain_named(&harvest, CONTROL_KEY).await })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let withdrawn = inbox.withdraw("front:signal").await.expect("the withdraw");
+        drop(held);
+        drain.await.expect("the drain task").expect("the drain");
+
+        assert!(withdrawn, "the drain holds no claim on the row yet");
+        assert_eq!(
+            signals_of(&harvest, run).await,
+            0,
+            "a withdrawn write never applies"
+        );
+        assert!(inbox.outcome("front:signal").await.unwrap().is_none());
+        driver.shutdown().await;
     }
 }
