@@ -196,6 +196,9 @@ mod nd_block_parity;
 #[path = "sqlite_plugin/list_filter_parity.rs"]
 mod list_filter_parity;
 
+#[path = "sqlite_plugin/queue_admin_parity.rs"]
+mod queue_admin_parity;
+
 /// A value given to `HarvestPlugin::state`. The activity reads it back.
 #[derive(Debug)]
 struct Prefix(&'static str);
