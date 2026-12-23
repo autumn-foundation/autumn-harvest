@@ -626,6 +626,26 @@ file with no run and the sweep over the files keep a cursor in the same
 way. Postgres has no inbox, so no twin changes. Test:
 `pending_awaits_beyond_one_drain_never_starve_a_later_signal`.
 
+**Two processes that upgrade the control database both start.** Each
+process of a fleet opens the shared control database. The inbox open
+checks for the `target_exec` column, then adds it. Two opens of an older
+table could both find the column missing, and only one add succeeded.
+The other process failed to start. A failed add is now a success when
+the column is then in place. Postgres has no inbox, so no twin changes.
+Test: `a_column_add_after_a_stale_check_still_opens_the_inbox`.
+
+**The relay of slot mode needs no local driver of its target.** A by-id
+signal or cancel to a run in a file that a sibling process drives stayed
+pending. The fan-out marked that file as uninspected, because this process
+cannot open it. A standby process relayed nothing, because it has no handle
+of the control file. The fan-out now reads a sibling file through a front
+handle, and the op goes through the inbox of the control database. A slot
+target needs only the slot placement. A standby reads the control file
+through a front handle, and sends an op for it through the inbox. The relay
+exists only in SQLite slot mode, so Postgres has no twin. Tests:
+`a_by_id_signal_and_cancel_reach_a_file_that_the_sibling_drives` and
+`a_standby_relays_by_id_requests_between_slot_files`.
+
 **SQLite serves the worker routes.** The SQLite plugin serves the
 `/workers` routes with the Postgres wire
 types. Each process writes a heartbeat row to `harvest_fleet_workers` on the
@@ -635,6 +655,54 @@ new slot opens, and at the deadline the process closes its slot files, so a
 sibling takes them. A slot whose remote owner lease lapsed makes the list
 partial. Tests: `workers_parity` in the `sqlite_plugin` and
 `sqlite_plugin_slots` suites, and `a_drain_hands_its_slots_to_the_sibling`.
+
+**A replay of a dead letter whose run is gone answers 404 on Postgres.**
+A dead letter has no foreign key to its run, but the task row has one.
+So a Postgres replay of such a row failed on the key, and the route
+answered `503` with the key text. SQLite answers `404`. Postgres now
+refuses before the enqueue with the new `HarvestError::ExecutionNotFound`,
+which the routes answer as `404`. The text names the run, as on SQLite. A
+bulk replay counts the row as a failure with the same text. Tests:
+`a_single_replay_of_a_dead_letter_whose_run_is_gone_is_404` and
+`a_bulk_replay_counts_a_dead_letter_whose_run_is_gone_as_a_failure`, on
+both backends.
+
+**An update handler keeps the placement router of its run.** A
+declarative update handler got a context with no shard router. So a
+non-default child placement from the handler read the process router, or
+got the `Config` refusal, while the body placed the child. The handler
+context now copies the router of the run. A lent cycle, which the SQLite
+drive uses, also threads its router before its handlers register. A
+replay with a candidate router gives the router to its handlers too.
+Tests: `an_update_handler_keeps_the_threaded_placement_router`,
+`an_update_handler_keeps_the_explicit_shard_router`,
+`the_declarative_update_fallback_keeps_the_threaded_router`,
+`a_lent_cycle_update_handler_keeps_the_placement_router`,
+`a_replay_update_handler_keeps_the_candidate_router` and, on SQLite,
+`an_update_handler_keeps_the_placement_router_of_the_drive`.
+
+**CI checks the unit tests of the SQLite plugin modules with clippy.** The
+SQLite clippy steps checked the library without `cfg(test)`, and the
+all-targets steps never turned on the `sqlite` feature. A new step runs
+clippy on the library with the test profile. The 20 findings that it
+showed are fixed in the test code. No production code changes.
+
+**SQLite retention reads `batch_size` as the budget of one pass.** The
+SQLite plugin made `RetentionConfig::batch_size` the size of each purge
+transaction. A driver step of eight batches then grew with the size, and
+the default of 1,000 held the write lock for 1,000 runs. Postgres reads
+`batch_size` as the candidate budget of one tick on each shard. The
+plugin now sets `PurgePolicy::run_limit` from it, so one pass reads at most
+`batch_size` candidates, and the next pass starts at its cursor. A purge
+transaction keeps at most 256 runs again. Tests:
+`a_retention_pass_reads_at_most_the_batch_size`,
+`a_large_batch_size_keeps_each_purge_transaction_short` and
+`the_purge_policy_takes_the_postgres_batch_size`. The Postgres twin is
+`retention_moves_past_more_pinned_sources_than_one_tick_reads`.
+
+**The SQLite list filter helpers keep their own doc comments.** The doc
+of `triage_terms` sat above `progress_term`, and `triage_terms` had none.
+Each function now has its own doc. No code changes.
 
 **A SQLite run stores its queue.** A run on SQLite stores the queue of its
 start in a `queue_name` column, as on Postgres. The start route, the two

@@ -532,7 +532,11 @@ Postgres fan-out does.
 
 A target file that a sibling process or another host drives gets the op
 through `harvest_fleet_inbox` on the control database. The owner of the slot
-applies it once, and the relay reads the outcome. Each drain resumes after
+applies it once, and the relay reads the outcome. A fan-out by workflow id
+reads a file that a sibling process drives through a reader of this
+process. A standby process relays the requests of its slot files too: it
+reads the control file through a reader, and sends an op for it through the
+inbox. Each drain resumes after
 the last row of the drain before, so pending awaits of live runs never hide
 a later row. DONE rows stay for
 `rpo_secs + lease_secs`, so the first open after a takeover re-applies the
@@ -1857,7 +1861,8 @@ each tenant through its own tenant route.
 
 A run here has no task row, and the drive pass drives each running run.
 So a replay deletes the row and enqueues nothing. The single replay
-answers the run id as `task_id`. A row whose run is gone is a `404` here.
+answers the run id as `task_id`. A row whose run is gone is a `404`, as
+on Postgres.
 
 A `CALLBACK` row redrives its completion delivery, as on Postgres. The
 single replay then answers the delivery id as `task_id`. A delivery that
@@ -2096,8 +2101,9 @@ control Harvest gets the code schedules.
 | --- | --- |
 | `max_age_secs`, `overrides` | honoured: a type override wins, and a type with neither stays. A run under an active legal hold stays |
 | `tenant_overrides` | honoured: a tenant override wins over a type override and over `max_age_secs`, as on Postgres. A tenant override alone starts the pass. A run with no tenant takes the type and global ages |
-| `dry_run` | honoured: a pass counts and removes nothing. It counts at most 2,048 runs |
+| `dry_run` | honoured: a pass counts and removes nothing. It counts at most 2,048 runs, and at most `batch_size` |
 | `tick_interval_secs` | the interval of the pass. The first pass runs at boot |
+| `batch_size` | honoured: a pass reads at most `batch_size` candidate runs, as one Postgres tick does on each shard. The next pass starts where it stopped. A purge transaction keeps at most 256 runs. The summary GC deletes at most `batch_size` rows in each write transaction, as on Postgres |
 | `audit_retention_days` | honoured by the token and audit store |
 | `payload_orphan_grace_secs` | honoured: each pass sweeps the orphaned blobs of the payload store of the builder, as on Postgres. The grace alone starts the pass. With `sqlite_per_tenant`, the control file sweeps for every file |
 | `summary` | honoured: a pass demotes each removed run into a summary row, with the Postgres payload caps. Each pass then removes the rows past the summary age. A dry run writes and removes no row |

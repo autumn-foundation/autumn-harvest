@@ -37,8 +37,8 @@ use rusqlite::{Connection, TransactionBehavior};
 use crate::error::SqliteResult;
 use crate::query::ReplayInput;
 use crate::retention::{
-    Position, PurgeCursor, PurgePolicy, PurgeReport, ScopeKey, candidates, delete_runs, named,
-    scopes, unpinned,
+    Position, PurgeCursor, PurgePolicy, PurgeReport, ScopeKey, candidates, cap_runs, delete_runs,
+    named, scopes, unpinned,
 };
 use crate::{ExecutionId, SqliteRuntime};
 
@@ -93,6 +93,8 @@ pub struct ArchiveBatch {
     from: Position,
     /// The last row that the read saw.
     last: Position,
+    /// The candidate rows that the read saw, kept or not.
+    read: u64,
     /// The runs, oldest first. A run that an open recorded fork reads is
     /// left out.
     runs: Vec<ArchiveRun>,
@@ -220,7 +222,7 @@ pub fn select(
     policy: &PurgePolicy,
 ) -> SqliteResult<Option<ArchiveBatch>> {
     for pass in scopes(now_micros, policy)? {
-        let limit = ARCHIVE_BATCH.min(pass.scope.batch);
+        let limit = cap_runs(ARCHIVE_BATCH.min(pass.scope.batch), policy.max_runs);
         let rows = candidates(conn, pass.cutoff, &pass.scope, &pass.from, limit)?;
         let Some(last) = rows.last().map(|(at, id, _)| (*at, id.clone())) else {
             continue;
@@ -237,6 +239,7 @@ pub fn select(
             summary: pass.scope.summary,
             from: pass.from,
             last,
+            read: rows.len() as u64,
             runs,
             archived: 0,
             failed: false,
@@ -310,6 +313,7 @@ pub fn commit(conn: &mut Connection, batch: ArchiveBatch) -> SqliteResult<PurgeR
     let mut report = PurgeReport {
         dry_run: batch.dry_run,
         archive_failed: batch.failed,
+        scanned: batch.read,
         ..PurgeReport::default()
     };
     let shipped: &[ArchiveRun] = if batch.dry_run {
@@ -412,13 +416,15 @@ pub async fn purge_with_archiver_as_of(
     };
     let mut cursor = policy.resume_from.clone();
     let mut budget = policy.max_batches;
+    let mut runs = policy.max_runs;
     loop {
-        if budget == Some(0) {
+        if budget == Some(0) || runs == Some(0) {
             report.complete = false;
             report.next_cursor = cursor;
             return Ok(report);
         }
-        let resumed = policy.clone().resume_from(cursor.clone());
+        let mut resumed = policy.clone().resume_from(cursor.clone());
+        resumed.max_runs = runs;
         let Some(mut batch) = runtime.select_archive_batch_as_of(now, &resumed)? else {
             return Ok(report);
         };
@@ -427,6 +433,10 @@ pub async fn purge_with_archiver_as_of(
         runtime.release_blobs(&step.released_blobs).await?;
         report.removed += step.removed;
         report.summarized += step.summarized;
+        report.scanned += step.scanned;
+        if let Some(left) = &mut runs {
+            *left = left.saturating_sub(step.scanned);
+        }
         for (name, count) in step.by_workflow {
             *report.by_workflow.entry(name).or_default() += count;
         }

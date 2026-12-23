@@ -587,6 +587,7 @@ pub(super) async fn process_workflow_task(
                 // consumed by the LOCAL activity path in `execute_local_activity_with_opts`.
                 registry.default_activity_retry_policy(),
                 registry.default_activity_start_to_close(),
+                crate::executor::CycleRouter::Global,
             )
             // A typed activity call resolves the operator override here.
             .with_activity_overrides(Arc::clone(registry.run_defaults()))

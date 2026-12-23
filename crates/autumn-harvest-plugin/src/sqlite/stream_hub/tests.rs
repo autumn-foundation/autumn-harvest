@@ -1,5 +1,6 @@
-// The `#[workflow]` macro needs an `async fn`.
-#![allow(clippy::unused_async)]
+// The `#[workflow]` macro needs an `async fn`, and it reads an unused,
+// underscore-named input.
+#![allow(clippy::unused_async, clippy::used_underscore_binding)]
 
 use std::time::Duration;
 

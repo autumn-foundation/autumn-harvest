@@ -261,6 +261,11 @@ impl HarvestSqlite {
         }
     }
 
+    /// Whether this is a front handle: another process drives the file.
+    pub(crate) fn is_front(&self) -> bool {
+        self.inner.front.is_some()
+    }
+
     /// Mark a new handle as the Harvest of fleet tenant `key`.
     pub(crate) fn for_tenant(mut self, key: FleetDbKey) -> Self {
         if let Some(inner) = Arc::get_mut(&mut self.inner) {

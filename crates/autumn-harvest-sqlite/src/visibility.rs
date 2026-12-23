@@ -473,6 +473,23 @@ impl SqliteReader {
         list(&self.conn, filter)
     }
 
+    /// The run of the `(workflow_name, workflow_id)` chain in this file that
+    /// holds the signal key `key`, if any. It reads as
+    /// [`SqliteRuntime::signal_key_holder`](crate::SqliteRuntime::signal_key_holder)
+    /// does, so a process that does not drive the file can check it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error if the read fails.
+    pub fn signal_key_holder(
+        &self,
+        workflow_name: &str,
+        workflow_id: &str,
+        key: &str,
+    ) -> SqliteResult<Option<ExecutionId>> {
+        crate::store::find_signal_key_in_chain(&self.conn, workflow_name, workflow_id, key)
+    }
+
     /// Each open run that made no progress since `query.since`, with the
     /// reason that it waits.
     ///
@@ -1467,9 +1484,6 @@ fn build_query(
 /// literal of `CANARY_WORKFLOW_NAME_PREFIX`, as the Postgres list names it.
 pub const NOT_A_CANARY: &str = "substr(workflow_name, 1, 22) <> '__harvest_canary_probe'";
 
-/// Add the terms of the triage tags and the legal hold of `filter`.
-///
-/// `column` gives the name of a column, or `NULL` when the file lacks it.
 /// The term of `no_progress_since`: no event of the run is recorded at or
 /// after the bound.
 fn progress_term(filter: &ExecutionFilter, params: &mut Vec<Param>, terms: &mut Vec<String>) {
@@ -1482,6 +1496,9 @@ fn progress_term(filter: &ExecutionFilter, params: &mut Vec<Param>, terms: &mut 
     }
 }
 
+/// Add the terms of the triage tags and the legal hold of `filter`.
+///
+/// `column` gives the name of a column, or `NULL` when the file lacks it.
 fn triage_terms(
     column: &impl Fn(&str) -> String,
     filter: &ExecutionFilter,

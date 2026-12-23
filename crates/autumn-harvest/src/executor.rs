@@ -2080,6 +2080,7 @@ pub async fn run_workflow_with_state_history_policy_and_caps(
         metrics,
         default_activity_retry_policy,
         default_activity_start_to_close,
+        CycleRouter::Global,
     );
     drive_workflow(ctx, handler, input, span_meta).await
 }
@@ -2272,7 +2273,7 @@ pub async fn run_workflow_lending_history_keep(
 
 /// Where the context of a lent cycle finds the router of a non-default child
 /// placement.
-enum CycleRouter {
+pub(crate) enum CycleRouter {
     /// The process-global router, as a context with no threaded router reads.
     Global,
     /// This router, or none. The context never reads the process-global
@@ -2342,14 +2343,12 @@ async fn lend_cycle(
             metrics,
             default_activity_retry_policy,
             default_activity_start_to_close,
+            router,
         );
         // A declared cap of an activity raises the global input cap. It never
         // lowers it.
         for (name, bytes) in activity_input_caps {
             ctx = ctx.with_activity_input_override(name, *bytes);
-        }
-        if let CycleRouter::Placement(router) = router {
-            ctx = ctx.with_placement_router(router);
         }
         // A typed call then resolves the operator override, as on a Postgres
         // worker.
@@ -2392,6 +2391,7 @@ pub(crate) fn default_task_context(
         std::sync::Arc::new(NoOpMetrics),
         None,
         None,
+        CycleRouter::Global,
     )
 }
 
@@ -2399,6 +2399,10 @@ pub(crate) fn default_task_context(
 ///
 /// Shared by [`run_workflow_with_state_history_policy_and_caps`] and the
 /// worker's resident path (issue #1798), so both build the same context.
+///
+/// `router` places a non-default child. It goes on the context before the
+/// declarative handlers register, so an update handler places a child with
+/// the same router as the body.
 #[allow(clippy::too_many_arguments, clippy::implicit_hasher)]
 pub(crate) fn build_task_context(
     exec_id: ExecutionId,
@@ -2419,8 +2423,9 @@ pub(crate) fn build_task_context(
     metrics: std::sync::Arc<dyn MetricsRecorder>,
     default_activity_retry_policy: Option<crate::policy::RetryPolicy>,
     default_activity_start_to_close: Option<std::time::Duration>,
+    router: CycleRouter,
 ) -> WorkflowContext {
-    let ctx = WorkflowContext::for_replay_with_state_and_history_policy(
+    let mut ctx = WorkflowContext::for_replay_with_state_and_history_policy(
         exec_id,
         history,
         state,
@@ -2468,6 +2473,12 @@ pub(crate) fn build_task_context(
         default_activity_retry_policy,
         default_activity_start_to_close,
     );
+    // An update handler copies the router of the context when it registers.
+    // So the router goes in first, and the handler places a child as the
+    // body does.
+    if let CycleRouter::Placement(router) = router {
+        ctx = ctx.with_placement_router(router);
+    }
 
     // Auto-register declarative handlers before any workflow code runs.
     // This satisfies the AC: "authors do not call ctx.register_*_handler in
@@ -3185,6 +3196,153 @@ mod tests {
             "the typed call takes the override: {:?}",
             commands[0]
         );
+    }
+
+    /// The writable shards of the router that an update handler resolves a
+    /// child placement with, or `null` for no router.
+    #[allow(clippy::needless_pass_by_value)]
+    fn router_probe_update(
+        ctx: std::sync::Arc<WorkflowContext>,
+        _input: Value,
+    ) -> crate::update::UpdateHandlerFuture {
+        let shards = ctx.resolved_placement_router().map(|router| {
+            router
+                .writable_shards()
+                .iter()
+                .map(|shard| shard.as_i32())
+                .collect::<Vec<_>>()
+        });
+        Box::pin(async move { Ok(serde_json::json!(shards)) })
+    }
+
+    /// Runs the admitted update that its input names, and returns its result.
+    fn runs_its_update<'a>(
+        ctx: &'a WorkflowContext,
+        input: Value,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let id: crate::types::UpdateId =
+                serde_json::from_value(input).map_err(|error| error.to_string())?;
+            ctx.execute_admitted_update(id, "router_probe", Value::Null)
+                .await
+        })
+    }
+
+    /// The update handler of a lent cycle resolves a child placement with
+    /// the router of the cycle. The handlers register after the router, so
+    /// they never keep the process router of a context with none.
+    #[tokio::test]
+    async fn a_lent_cycle_update_handler_keeps_the_placement_router() {
+        let id = crate::types::UpdateId::new();
+        let input = serde_json::json!(id);
+        let handler = crate::info::UpdateHandlerInfo {
+            name: "router_probe",
+            workflow: "wf",
+            module: "executor_tests",
+            input_type_hint: "",
+            output_type_hint: "",
+            has_validator: false,
+            handler: router_probe_update,
+            validator: None,
+            mcp: false,
+            description: None,
+            arg_schema: None,
+            response_schema: None,
+        };
+        let history = vec![
+            WorkflowEvent::WorkflowStarted {
+                input: input.clone(),
+                timestamp: Timestamp::now(),
+                last_completion_result: None,
+                last_error: None,
+                scheduled_time: None,
+            },
+            WorkflowEvent::UpdateAdmitted {
+                update_id: id,
+                name: "router_probe".to_string(),
+                input: Value::Null,
+                timestamp: Timestamp::now(),
+            },
+        ];
+        let router = crate::shard::ShardRouter::new(
+            vec![ShardId::new(0), ShardId::new(1)],
+            vec![ShardId::new(0), ShardId::new(1)],
+            ShardId::new(0),
+        );
+        let lent = run_workflow_lending_history_keep(
+            ExecutionId::new(),
+            history,
+            runs_its_update,
+            input,
+            empty_shared_state(),
+            WorkflowHistoryPolicy::default(),
+            None,
+            &[],
+            &[&handler],
+            "wf",
+            crate::builder::DEFAULT_MAX_ACTIVITY_INPUT_BYTES,
+            &std::collections::HashMap::new(),
+            crate::builder::DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES,
+            crate::builder::DEFAULT_MAX_WORKFLOW_INPUT_BYTES,
+            crate::context::DEFAULT_CURRENT_DETAILS_CAP_BYTES,
+            None,
+            std::collections::HashMap::new(),
+            None,
+            std::sync::Arc::new(NoOpMetrics),
+            None,
+            None,
+            false,
+            Some(router),
+            None,
+            None,
+        )
+        .await;
+        let WorkflowOutcome::Completed { output, .. } = lent.outcome else {
+            panic!("the cycle completes: {:?}", lent.outcome);
+        };
+        assert_eq!(output, serde_json::json!([0, 1]));
+    }
+
+    /// A replay with a candidate router gives the router to its update
+    /// handlers too. They never read the process router, which can be
+    /// another topology.
+    #[tokio::test]
+    async fn a_replay_update_handler_keeps_the_candidate_router() {
+        let handler = crate::info::UpdateHandlerInfo {
+            name: "router_probe",
+            workflow: "wf",
+            module: "executor_tests",
+            input_type_hint: "",
+            output_type_hint: "",
+            has_validator: false,
+            handler: router_probe_update,
+            validator: None,
+            mcp: false,
+            description: None,
+            arg_schema: None,
+            response_schema: None,
+        };
+        let router = crate::shard::ShardRouter::new(
+            vec![ShardId::new(0), ShardId::new(1)],
+            vec![ShardId::new(0), ShardId::new(1)],
+            ShardId::new(0),
+        );
+        let ctx =
+            WorkflowContext::for_replay(ExecutionId::new(), Vec::new()).with_workflow_name("wf");
+        let ctx = register_declarative_handlers(
+            ctx,
+            ReplayDeclarativeHandlers {
+                queries: &[],
+                updates: &[&handler],
+                router: Some(&router),
+                start_provenance: crate::types::StartProvenance::default(),
+            },
+        );
+        let result = ctx
+            .invoke_update("router_probe", Value::Null)
+            .expect("handler registered")
+            .await;
+        assert_eq!(result, Ok(serde_json::json!([0, 1])));
     }
 
     /// The stored form of each event. `WorkflowEvent` has no `PartialEq`.

@@ -2052,20 +2052,11 @@ impl ControlBoot {
     ///
     /// Returns the refusal of a front with no control database.
     fn front(&self) -> autumn_web::AutumnResult<()> {
-        let Some(inbox) = &self.inbox else {
+        let Some(handle) = self.front_handle() else {
             return Err(AutumnError::service_unavailable_msg(
                 "harvest.worker_enabled = false on the SQLite backend needs a control database",
             ));
         };
-        let registry = &self.registry;
-        let front = front::Front::new(Arc::clone(inbox), front::CONTROL_KEY.to_owned(), -1);
-        let handle = HarvestSqlite::front(
-            self.path.clone(),
-            Arc::clone(&self.catalog),
-            registry.codecs.clone(),
-            Arc::new(Retention::new(&registry.retention)),
-            front,
-        );
         self.state.insert_extension(handle.clone());
         self.api_state.install_sqlite_handle(handle.clone());
         let _ = self.handles.control.set(handle);
@@ -2150,14 +2141,36 @@ impl ControlBoot {
         Ok(())
     }
 
+    /// A front handle of the control file, or `None` with no control
+    /// database. Its reads open a reader for each call. Its writes go
+    /// through the inbox to the driver process of the control file.
+    fn front_handle(&self) -> Option<HarvestSqlite> {
+        let inbox = self.inbox.as_ref()?;
+        let registry = &self.registry;
+        let front = front::Front::new(Arc::clone(inbox), front::CONTROL_KEY.to_owned(), -1);
+        Some(HarvestSqlite::front(
+            self.path.clone(),
+            Arc::clone(&self.catalog),
+            registry.codecs.clone(),
+            Arc::new(Retention::new(&registry.retention)),
+            front,
+        ))
+    }
+
     /// Stand by while a sibling process drives the control file. Each tick
     /// tries its lock with no wait. The first tick that finds it free takes
     /// the control file over.
+    ///
+    /// The slot files of this process still relay their requests. So the
+    /// relay gets a front handle of the control file until the takeover.
     fn stand_by(&self) {
         tracing::info!(
             path = %self.path.display(),
             "a sibling process drives the control Harvest file: this process stands by"
         );
+        if let (Some(relay), Some(front)) = (&self.registry.relay, self.front_handle()) {
+            relay.set_control_front(front);
+        }
         let stop = CancellationToken::new();
         let task = tokio::spawn(self.clone().stand_by_until(stop.clone()));
         self.slot
@@ -2892,7 +2905,10 @@ mod tests {
 
     #[test]
     fn a_plain_builder_has_no_refusal() {
-        assert!(builder_refusals(&HarvestBuilder::default()).is_empty());
+        assert_eq!(
+            builder_refusals(&HarvestBuilder::default()),
+            [] as [(&str, u32); 0]
+        );
     }
 
     /// Each tenant driver scopes the agent stores to its own tenant. So the
@@ -2968,6 +2984,8 @@ mod tests {
     /// build no longer refuses them.
     #[test]
     fn a_declarative_query_is_not_refused() {
+        // The query handler type fixes the return type.
+        #[allow(clippy::unnecessary_wraps)]
         fn answer(
             _ctx: &autumn_harvest::context::WorkflowContext,
             _args: serde_json::Value,
@@ -2986,7 +3004,7 @@ mod tests {
             response_schema: None,
         };
         let builder = HarvestBuilder::default().queries(vec![query]);
-        assert!(builder_refusals(&builder).is_empty());
+        assert_eq!(builder_refusals(&builder), [] as [(&str, u32); 0]);
     }
 
     /// The scheduler follows an explicit value, and is on when unset, on
@@ -3057,7 +3075,7 @@ mod tests {
         assert_eq!(policy.summary, None);
         let summarized = RetentionConfig {
             summary: Some(SummaryPolicy::unbounded()),
-            ..config.clone()
+            ..config
         };
         assert_eq!(
             driver::purge_policy(&summarized).unwrap().summary,
@@ -3081,8 +3099,8 @@ mod tests {
         assert_eq!(policy.max_age, None);
     }
 
-    /// The purge takes the Postgres batch size: the runs of one write
-    /// transaction.
+    /// The purge takes the Postgres batch size: the candidate runs of one
+    /// pass. The write transaction keeps its default size.
     #[test]
     fn the_purge_policy_takes_the_postgres_batch_size() {
         use autumn_harvest::retention::RetentionConfig;
@@ -3092,6 +3110,7 @@ mod tests {
             ..RetentionConfig::default()
         };
         let policy = driver::purge_policy(&config).expect("an age is set");
-        assert_eq!(policy.batch_size, Some(7));
+        assert_eq!(policy.max_runs, Some(7));
+        assert_eq!(policy.batch_size, None);
     }
 }

@@ -230,6 +230,34 @@ async fn a_zero_purge_batch_size_counts_as_one() {
     assert!(!first.complete);
 }
 
+/// A run limit stops a call after it reads that many candidates, as the
+/// Postgres tick stops after `batch_size` candidates. The next call starts
+/// at the cursor of the call before.
+#[tokio::test]
+async fn a_run_limit_stops_a_purge_after_its_candidates() {
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    rt.register_workflow(&short_info());
+    for n in 0..5 {
+        rt.start_workflow("short", json!(n)).unwrap();
+    }
+    rt.run_until_idle().await.unwrap();
+
+    let policy = PurgePolicy::new().max_age(HOUR).run_limit(3);
+    let first = rt.purge_with_as_of(two_hours_on(), &policy).unwrap();
+    assert_eq!(
+        first.removed, 3,
+        "the limit stops the call after three runs"
+    );
+    assert_eq!(first.scanned, 3);
+    assert!(!first.complete, "more runs remain past the limit");
+
+    let next = policy.resume_from(first.next_cursor);
+    let rest = rt.purge_with_as_of(two_hours_on(), &next).unwrap();
+    assert_eq!(rest.removed, 2, "the next call removes the rest");
+    assert_eq!(rest.scanned, 2);
+    assert!(rest.complete);
+}
+
 /// Start `workflow` with `tenant` as `workflow_id`, and drive it to its end.
 ///
 /// The history replays on the core replayer before the purge.

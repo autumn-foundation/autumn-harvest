@@ -298,8 +298,8 @@ pub struct Retention {
     policy: Option<PurgePolicy>,
     every: Duration,
     status: Mutex<RetentionStatus>,
-    /// The pass in progress, if any.
-    pass: Mutex<Option<(Instant, RetentionTickResult)>>,
+    /// The pass in progress, if any, with the candidate runs that it read.
+    pass: Mutex<Option<(Instant, RetentionTickResult, u64)>>,
     /// Where the next purge step starts, as the Postgres scan cursor of a
     /// shard. A pass that reaches its end clears it.
     cursor: Mutex<Option<PurgeCursor>>,
@@ -480,6 +480,9 @@ impl Retention {
 
     /// Run one step of the pass. Returns [`Step::More`] while more remains.
     ///
+    /// A pass reads at most `batch_size` candidate runs, as a Postgres tick
+    /// does on each shard. The next pass starts where it stopped.
+    ///
     /// The counts add up over the steps of one pass. A dry run counts the
     /// would-be deletes in `deleted_count`, as on Postgres. A dry run takes one
     /// step only, so its count is a lower bound on a large backlog.
@@ -508,13 +511,14 @@ impl Retention {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         let fresh = resumed.is_none();
-        let (started, mut tick) = resumed.unwrap_or_else(|| {
+        let (started, mut tick, mut read) = resumed.unwrap_or_else(|| {
             (
                 Instant::now(),
                 RetentionTickResult {
                     ran_at: Some(jiff::Timestamp::now()),
                     ..RetentionTickResult::default()
                 },
+                0,
             )
         });
         let left = match (&self.policy, &self.archive) {
@@ -523,12 +527,13 @@ impl Retention {
                 if fresh && !reclaim_orphaned_deliveries(runtime, &mut tick) {
                     Step::Done
                 } else {
-                    self.archive_step(archive, runtime, policy, &mut tick).await
+                    self.archive_step(archive, runtime, policy, &mut tick, &mut read)
+                        .await
                 }
             }
             (Some(policy), _) => {
-                let report = runtime.purge_with(&self.resumed(policy));
-                self.apply(runtime, report, &mut tick).await
+                let report = runtime.purge_with(&self.resumed(policy, read));
+                self.apply(runtime, report, &mut tick, &mut read).await
             }
         };
         if left == Step::Done {
@@ -542,17 +547,22 @@ impl Retention {
                 per_shard: vec![tick],
             };
         } else {
-            *self.pass.lock().unwrap_or_else(PoisonError::into_inner) = Some((started, tick));
+            *self.pass.lock().unwrap_or_else(PoisonError::into_inner) = Some((started, tick, read));
         }
         left
     }
 
-    /// Add the report of one purge step to `tick`, and move the cursor.
+    /// Add the report of one purge step to `tick` and to the runs `read`,
+    /// and move the cursor.
+    ///
+    /// A pass that has read its budget of candidate runs ends. It keeps its
+    /// cursor, so the next pass starts there, as the next Postgres tick does.
     async fn apply(
         &self,
         runtime: &mut SqliteRuntime,
         report: SqliteResult<PurgeReport>,
         tick: &mut RetentionTickResult,
+        read: &mut u64,
     ) -> Step {
         match report {
             Ok(mut report) => {
@@ -569,9 +579,14 @@ impl Retention {
                 for (workflow, count) in report.by_workflow {
                     *tick.deleted_by_workflow.entry(workflow).or_default() += count;
                 }
+                *read = read.saturating_add(report.scanned);
                 // A failed archive ends the pass, as it ends the Postgres
                 // tick. The next pass tries the run again.
-                if !report.complete && !report.dry_run && !report.archive_failed {
+                if !report.complete
+                    && !report.dry_run
+                    && !report.archive_failed
+                    && !self.budget_spent(*read)
+                {
                     Step::More
                 } else {
                     Step::Done
@@ -597,6 +612,7 @@ impl Retention {
         runtime: &mut SqliteRuntime,
         policy: &PurgePolicy,
         tick: &mut RetentionTickResult,
+        read: &mut u64,
     ) -> Step {
         let finished = {
             let mut in_flight = archive
@@ -620,9 +636,9 @@ impl Retention {
                 }
             };
             // A commit never sets `complete`, so the next read decides.
-            return self.apply(runtime, report, tick).await;
+            return self.apply(runtime, report, tick, read).await;
         }
-        match runtime.select_archive_batch(&self.resumed(policy)) {
+        match runtime.select_archive_batch(&self.resumed(policy, *read)) {
             Ok(None) => {
                 *self.cursor.lock().unwrap_or_else(PoisonError::into_inner) = None;
                 Step::Done
@@ -678,14 +694,26 @@ impl Retention {
 }
 
 impl Retention {
-    /// `policy` from the cursor of the step before.
-    fn resumed(&self, policy: &PurgePolicy) -> PurgePolicy {
+    /// `policy` from the cursor of the step before, with the budget of
+    /// candidate runs that the pass has not yet `read`.
+    fn resumed(&self, policy: &PurgePolicy, read: u64) -> PurgePolicy {
         let cursor = self
             .cursor
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        policy.clone().resume_from(cursor)
+        let mut policy = policy.clone().resume_from(cursor);
+        policy.max_runs = policy.max_runs.map(|budget| budget.saturating_sub(read));
+        policy
+    }
+
+    /// Whether a pass that has read `read` candidate runs has spent its
+    /// budget, the Postgres `RetentionConfig::batch_size` of one tick.
+    fn budget_spent(&self, read: u64) -> bool {
+        self.policy
+            .as_ref()
+            .and_then(|policy| policy.max_runs)
+            .is_some_and(|budget| read >= budget)
     }
 
     /// Record the last finished pass as the Postgres retention loop does.
@@ -771,6 +799,10 @@ async fn release(runtime: &mut SqliteRuntime, blobs: &[String]) {
 /// and the per-tenant `tenant_overrides`. A tenant age alone turns the purge
 /// on, as on Postgres. A summary policy demotes each purged run into a
 /// summary row.
+///
+/// `batch_size` bounds the candidate runs of one pass, as it bounds one
+/// Postgres tick on each shard. It does not set the size of a purge
+/// transaction, so a large size never makes a long write.
 pub fn purge_policy(config: &RetentionConfig) -> Option<PurgePolicy> {
     if config.max_age_secs.is_none()
         && config.overrides.is_empty()
@@ -780,7 +812,7 @@ pub fn purge_policy(config: &RetentionConfig) -> Option<PurgePolicy> {
     }
     let mut policy = PurgePolicy::new()
         .dry_run(config.dry_run)
-        .batch_size(config.batch_size);
+        .run_limit(u64::try_from(config.batch_size).unwrap_or(u64::MAX));
     if let Some(summary) = config.summary {
         policy = policy.summary(summary);
     }
@@ -2086,7 +2118,7 @@ mod tests {
     #[test]
     fn start_once_returns_any_run_of_the_key() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let mut runtime = SqliteRuntime::open(&dir.path().join("h.db")).expect("open");
+        let mut runtime = SqliteRuntime::open(dir.path().join("h.db")).expect("open");
         runtime.register_workflow(&parked_info());
         let key = |id: &str| StartOptions::new().workflow_id(id);
 
@@ -2273,7 +2305,10 @@ mod tests {
         assert!(rows[0].is_static);
         drop(runtime);
         let runtime = Driver::open(&path, &Registry::empty()).expect("reopen");
-        assert!(runtime.completion_triggers().expect("list").is_empty());
+        assert_eq!(
+            runtime.completion_triggers().expect("list"),
+            [] as [autumn_harvest::completion_trigger::CompletionTriggerView; 0]
+        );
     }
 
     /// Mirrors `test_runner_startup_fails_on_sync_failure`: a failed sync
@@ -2474,14 +2509,15 @@ mod tests {
             workflows: vec![done_info()],
             retention: RetentionConfig {
                 max_age_secs: Some(0),
-                batch_size: 4,
                 ..RetentionConfig::default()
             },
             ..Registry::empty()
         };
         let mut runtime = Driver::open(&path, &registry).expect("open");
         let mut retention = Retention::new(&registry.retention);
-        retention.policy = retention.policy.map(|policy| policy.batch_limit(1));
+        retention.policy = retention
+            .policy
+            .map(|policy| policy.batch_size(4).batch_limit(1));
         let total = 5;
         for n in 0..total {
             pinned_run(&mut runtime, n).await;
@@ -2501,6 +2537,53 @@ mod tests {
         // Only pinned runs are left. A new pass still ends.
         steps_of_one_pass(&retention, &mut runtime).await;
         assert_eq!(retention.status().per_shard[0].deleted_count, 0);
+    }
+
+    /// A pass reads at most `batch_size` candidate runs, as a Postgres tick
+    /// does on each shard. The next pass starts where the pass before
+    /// stopped.
+    #[tokio::test]
+    async fn a_retention_pass_reads_at_most_the_batch_size() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let registry = Registry {
+            workflows: vec![done_info()],
+            retention: RetentionConfig {
+                max_age_secs: Some(0),
+                batch_size: 3,
+                ..RetentionConfig::default()
+            },
+            ..Registry::empty()
+        };
+        let mut runtime = Driver::open(&path, &registry).expect("open");
+        let retention = Retention::new(&registry.retention);
+        for n in 0..5 {
+            let run = runtime
+                .start_workflow("done", serde_json::json!(n))
+                .unwrap();
+            runtime.run_until_blocked(run).await.unwrap();
+        }
+
+        steps_of_one_pass(&retention, &mut runtime).await;
+        assert_eq!(retention.status().per_shard[0].deleted_count, 3);
+        steps_of_one_pass(&retention, &mut runtime).await;
+        assert_eq!(retention.status().per_shard[0].deleted_count, 2);
+    }
+
+    /// A large batch size bounds the pass, not the purge transaction. Each
+    /// transaction and each step of the driver stay as short as with the
+    /// default size.
+    #[test]
+    fn a_large_batch_size_keeps_each_purge_transaction_short() {
+        let config = RetentionConfig {
+            max_age_secs: Some(60),
+            batch_size: 50_000,
+            ..RetentionConfig::default()
+        };
+        let retention = Retention::new(&config);
+        let policy = retention.policy.as_ref().expect("an age is set");
+        assert_eq!(policy.rows_per_batch(), autumn_harvest_sqlite::PURGE_BATCH);
+        assert_eq!(policy.max_batches, Some(RETENTION_STEP_BATCHES));
     }
 
     /// The summary GC of the driver deletes at most the configured batch
@@ -2576,11 +2659,11 @@ mod tests {
         let mut runtime = Driver::open(&path, &registry).expect("open");
         let retention = Retention::for_tenant(&registry.retention);
         assert!(!retention.periodic(), "a grace alone starts no tenant pass");
-        assert!(
+        assert_eq!(
             retention
                 .step(&mut runtime, &CancellationToken::new())
-                .await
-                == Step::Done
+                .await,
+            Step::Done
         );
         assert_eq!(store.keys(), ["old"], "the tenant swept nothing");
     }

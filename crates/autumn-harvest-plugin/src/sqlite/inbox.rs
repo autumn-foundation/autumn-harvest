@@ -306,15 +306,34 @@ impl Inbox {
     }
 
     /// Post `op` for the file `key` under the delivery id `id`. A row of
-    /// the id that exists stays as it is.
+    /// the id that exists stays as it is. The tests post through it.
     ///
     /// # Errors
     ///
     /// Returns a message when the write fails.
+    #[cfg(test)]
     pub async fn post(&self, id: &str, key: &FleetDbKey, op: &InboxOp) -> Result<(), String> {
-        let op = serde_json::to_string(op).map_err(|error| format!("inbox post: {error}"))?;
-        self.post_json(id, &key.name(), i64::from(key.routing_slot()), op)
+        self.post_to(id, &key.name(), i64::from(key.routing_slot()), op)
             .await
+    }
+
+    /// Post `op` for the file of the inbox key `name`, whose routing slot is
+    /// `slot`, under the delivery id `id`. A row of the id that exists stays
+    /// as it is. The relay posts an op for the control file with
+    /// [`CONTROL_KEY`] and the slot -1.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the write fails.
+    pub(crate) async fn post_to(
+        &self,
+        id: &str,
+        name: &str,
+        slot: i64,
+        op: &InboxOp,
+    ) -> Result<(), String> {
+        let op = serde_json::to_string(op).map_err(|error| format!("inbox post: {error}"))?;
+        self.post_json(id, name, slot, op).await
     }
 
     /// Post the front op `op` for the file `name`, whose routing slot is
@@ -873,6 +892,16 @@ fn now_ms() -> i64 {
 /// Add the `target_exec` column to an inbox table of an older build, then
 /// build its index.
 async fn add_target_column(conn: &mut RuntimeConnection) -> Result<(), String> {
+    if !has_target_column(conn).await? {
+        add_missing_target_column(conn).await?;
+    }
+    conn.batch_execute(TARGET_INDEX_SQL)
+        .await
+        .map_err(|error| format!("inbox table: {error}"))
+}
+
+/// Whether the inbox table has the `target_exec` column.
+async fn has_target_column(conn: &mut RuntimeConnection) -> Result<bool, String> {
     #[derive(diesel::QueryableByName)]
     struct Count {
         #[diesel(sql_type = BigInt)]
@@ -882,14 +911,24 @@ async fn add_target_column(conn: &mut RuntimeConnection) -> Result<(), String> {
         .load(conn)
         .await
         .map_err(|error| format!("inbox table: {error}"))?;
-    if found.first().is_none_or(|count| count.n == 0) {
-        conn.batch_execute(ADD_TARGET_SQL)
-            .await
-            .map_err(|error| format!("inbox table: {error}"))?;
+    Ok(found.first().is_some_and(|count| count.n > 0))
+}
+
+/// Add the `target_exec` column that a check found missing.
+///
+/// Each process of a fleet opens the shared control database. Another
+/// process can add the column between the check and this add. So a failed
+/// add is a success when the column is then in place. Without this, the
+/// process that loses the race does not start.
+async fn add_missing_target_column(conn: &mut RuntimeConnection) -> Result<(), String> {
+    let Err(error) = conn.batch_execute(ADD_TARGET_SQL).await else {
+        return Ok(());
+    };
+    if has_target_column(conn).await? {
+        Ok(())
+    } else {
+        Err(format!("inbox table: {error}"))
     }
-    conn.batch_execute(TARGET_INDEX_SQL)
-        .await
-        .map_err(|error| format!("inbox table: {error}"))
 }
 
 /// The sweep that applies the inbox rows of the slots of this host.
@@ -1197,6 +1236,54 @@ mod tests {
 
     fn slot_key() -> FleetDbKey {
         FleetDbKey::slot(8192).expect("a slot")
+    }
+
+    /// The inbox table of an older build, with no `target_exec` column.
+    const OLDER_SCHEMA_SQL: &str = "CREATE TABLE harvest_fleet_inbox (
+        delivery_id  TEXT   PRIMARY KEY,
+        target_key   TEXT   NOT NULL,
+        routing_slot BIGINT NOT NULL,
+        op           TEXT   NOT NULL,
+        state        TEXT   NOT NULL DEFAULT 'PENDING',
+        outcome      TEXT,
+        epoch        BIGINT NOT NULL DEFAULT 0,
+        posted_at    BIGINT NOT NULL,
+        done_at      BIGINT
+    )";
+
+    /// Each process of a fleet opens the shared control database. Two
+    /// opens can both find the column missing, and then only one add
+    /// succeeds. The open that loses the race must still start, so an
+    /// add after a stale check succeeds when the column is in place.
+    #[tokio::test]
+    async fn a_column_add_after_a_stale_check_still_opens_the_inbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = control(dir.path());
+        let mut conn = pool.get().await.expect("a connection");
+        conn.batch_execute(OLDER_SCHEMA_SQL)
+            .await
+            .expect("the older table");
+        assert!(!has_target_column(&mut conn).await.unwrap());
+
+        // The first open adds the column.
+        add_missing_target_column(&mut conn)
+            .await
+            .expect("the first add");
+        // The second open checked before the first add, so it adds again.
+        add_missing_target_column(&mut conn)
+            .await
+            .expect("an add that finds the column in place succeeds");
+        assert!(has_target_column(&mut conn).await.unwrap());
+        drop(conn);
+
+        // A later open of the upgraded table starts too.
+        let inbox = Inbox::open(pool, Duration::from_secs(40))
+            .await
+            .expect("the inbox table");
+        let op = InboxOp::Cancel {
+            target: ExecutionId::new(),
+        };
+        inbox.post("row", &slot_key(), &op).await.expect("post");
     }
 
     /// A DONE write under an older epoch than the row changes nothing. A
