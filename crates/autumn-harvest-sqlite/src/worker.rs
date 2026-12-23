@@ -325,11 +325,13 @@ pub async fn drain_ready(
 /// inline result does.
 pub async fn run_remote_task(
     task: &crate::remote_task::RemoteTask,
+    codecs: &autumn_harvest::payload_codec::PayloadCodecs,
     handler: &ContextFn,
     state: &SharedState,
     worker_id: &str,
     beat: &mut (dyn FnMut(&Value) + Send),
 ) -> crate::remote_task::RemoteResult {
+    let _ = codecs;
     let claimed = task.to_claimed();
     let labels = HashMap::new();
     let breakers = CircuitBreakerRegistry::empty();

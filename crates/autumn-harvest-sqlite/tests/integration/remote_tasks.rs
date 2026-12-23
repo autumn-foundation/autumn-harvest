@@ -103,7 +103,9 @@ async fn run_remote(task: &RemoteTask, worker: &str) -> RemoteResult {
     };
     let state = autumn_harvest::context::empty_shared_state();
     let mut beats = 0;
-    let result = run_remote_task(task, &handler, &state, worker, &mut |_| beats += 1).await;
+    let codecs = autumn_harvest::payload_codec::PayloadCodecs::default();
+    let result =
+        run_remote_task(task, &codecs, &handler, &state, worker, &mut |_| beats += 1).await;
     assert_eq!(
         beats > 0,
         result.heartbeat.is_some(),

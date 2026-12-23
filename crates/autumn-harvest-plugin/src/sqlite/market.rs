@@ -1171,6 +1171,9 @@ pub struct Serving {
     /// The body of each registered activity, by name.
     pub handlers: HashMap<String, ActivityHandlerFn>,
     pub state: autumn_harvest::context::SharedState,
+    /// The codecs of this process. A claim decodes the stored input and
+    /// checkpoint of its task with them before the body runs.
+    pub codecs: autumn_harvest::payload_codec::PayloadCodecs,
     /// The worker id of this process. Each claim names it.
     pub worker_id: String,
     pub fleet: Arc<OnceLock<HarvestFleet>>,
@@ -1281,6 +1284,7 @@ impl Serving {
         let body: &ContextFn = &handler;
         let run = autumn_harvest_sqlite::run_remote_task(
             &claim.task,
+            &self.codecs,
             body,
             &self.state,
             &self.worker_id,
