@@ -2430,8 +2430,12 @@ of a driver hands the pending rows to the relay of the plugin:
   another host cannot be read, so a fan-out by workflow id that needs it
   stays pending. It never fails `target_unknown`.
 - A target file that a sibling process or another host drives gets the op
-  through the inbox of the control database. See
+  through the inbox of the control database. The fan-out reads a file of a
+  sibling process through a reader. See
   [The inbox of the control database](#the-inbox-of-the-control-database).
+- The relay needs no driver of the control file. A standby process reads
+  the control file through a reader, and sends an op for it through the
+  inbox.
 - A cancel by workflow id that ends a live run, or that a partial fan-out
   found, holds back `ExternalCancelDelivered`. A later complete fan-out
   records it, as the Postgres cancel outbox does.

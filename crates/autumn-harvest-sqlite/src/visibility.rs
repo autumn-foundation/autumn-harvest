@@ -473,6 +473,23 @@ impl SqliteReader {
         list(&self.conn, filter)
     }
 
+    /// The run of the `(workflow_name, workflow_id)` chain in this file that
+    /// holds the signal key `key`, if any. It reads as
+    /// [`SqliteRuntime::signal_key_holder`](crate::SqliteRuntime::signal_key_holder)
+    /// does, so a process that does not drive the file can check it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error if the read fails.
+    pub fn signal_key_holder(
+        &self,
+        workflow_name: &str,
+        workflow_id: &str,
+        key: &str,
+    ) -> SqliteResult<Option<ExecutionId>> {
+        crate::store::find_signal_key_in_chain(&self.conn, workflow_name, workflow_id, key)
+    }
+
     /// Each open run that made no progress since `query.since`, with the
     /// reason that it waits.
     ///

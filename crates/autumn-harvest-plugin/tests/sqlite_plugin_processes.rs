@@ -132,6 +132,34 @@ async fn signal_flow(ctx: &WorkflowContext, target: ExecutionId) -> Result<Strin
     }
 }
 
+/// Signals the `park_flow` run of the key `id` with `go`, by id, and
+/// reports the outcome.
+#[workflow]
+async fn signal_id_flow(ctx: &WorkflowContext, id: String) -> Result<String, String> {
+    match ctx
+        .signal_external_workflow_by_id("park_flow", &id, "go", json!(null))
+        .await
+    {
+        Ok(()) => Ok("delivered".to_owned()),
+        Err(HarvestError::ExternalSignalFailed { reason_code, .. }) => Ok(reason_code),
+        Err(other) => Err(other.to_string()),
+    }
+}
+
+/// Cancels the `park_flow` run of the key `id`, by id, and reports the
+/// outcome.
+#[workflow]
+async fn cancel_id_flow(ctx: &WorkflowContext, id: String) -> Result<String, String> {
+    match ctx
+        .request_cancel_external_workflow_by_id("park_flow", &id)
+        .await
+    {
+        Ok(()) => Ok("delivered".to_owned()),
+        Err(HarvestError::ExternalCancelFailed { reason_code, .. }) => Ok(reason_code),
+        Err(other) => Err(other.to_string()),
+    }
+}
+
 /// The one step of [`proc_dag`].
 #[activity]
 async fn proc_step(_ctx: &ActivityContext) -> Result<Value, String> {
@@ -164,7 +192,9 @@ fn plugin(dir: &Path, scheduled: bool) -> HarvestPlugin {
             stuck_flow,
             park_flow,
             two_signal_flow,
-            signal_flow
+            signal_flow,
+            signal_id_flow,
+            cancel_id_flow
         ])
         .activities(activities![stuck, proc_step])
         .dags(dags![proc_dag])
@@ -253,6 +283,24 @@ async fn start(client: &TestClient, workflow: &str, workflow_id: &str) -> (u16, 
     let status = response.status.as_u16();
     let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
     (status, body)
+}
+
+/// Start `workflow` under `workflow_id` with `input`, and return the run.
+async fn start_with(
+    client: &TestClient,
+    workflow: &str,
+    workflow_id: &str,
+    input: Value,
+) -> String {
+    let response = client
+        .post(&format!("/harvest/workflows/{workflow}/start"))
+        .json(&json!({ "workflow_id": workflow_id, "input": input }))
+        .send()
+        .await;
+    let status = response.status.as_u16();
+    let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+    assert_eq!(status, 201, "{workflow}: {body}");
+    body["execution_id"].as_str().expect("an id").to_owned()
 }
 
 /// The names of the slot files that this process drives now.
@@ -1265,8 +1313,8 @@ async fn a_wake_arrives_after_commit_and_not_before() {
 async fn a_relay_reads_an_inbox_outcome_at_the_wake_of_the_sibling_commit() {
     let dir = tempfile::tempdir().unwrap();
     let slots = fleet_slot_shards(N).unwrap();
-    // This process drives the control file, so its relay runs. A standby
-    // relays nothing until it takes the control file over.
+    // This process drives the control file. A standby relays too: see
+    // `a_standby_relays_by_id_requests_between_slot_files`.
     let client = boot(dir.path(), false);
     let sibling = Sibling::spawn(dir.path(), "drive", &slots[1..2]);
     let target = sibling.execs[0].1.clone();
@@ -1298,5 +1346,158 @@ async fn a_relay_reads_an_inbox_outcome_at_the_wake_of_the_sibling_commit() {
     .await;
     assert_replays(history_in(&caller_file, &caller), signal_flow_info()).await;
     assert_replays(history_in(&target_file, &target), park_flow_info()).await;
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+// ── By-id requests across processes ──────────────────────────────────────────
+
+/// Whether the history of `exec` in the file at `path` records the
+/// delivery of its external signal or cancel.
+fn records_delivery(path: &Path, exec: &str) -> bool {
+    let Ok(reader) = SqliteReader::open(path) else {
+        return false;
+    };
+    reader
+        .load_history(exec.parse().expect("an id"))
+        .is_ok_and(|history| {
+            history.iter().any(|event| {
+                matches!(
+                    event,
+                    WorkflowEvent::ExternalSignalDelivered { .. }
+                        | WorkflowEvent::ExternalCancelDelivered { .. }
+                )
+            })
+        })
+}
+
+/// Wait until the caller `exec` in the file at `path` records its delivery
+/// and completes.
+async fn delivered(path: &Path, exec: &str, what: &str) {
+    eventually(Duration::from_secs(20), what, || {
+        records_delivery(path, exec) && state_in(path, exec).as_deref() == Some("COMPLETED")
+    })
+    .await;
+}
+
+/// A by-id signal and a by-id cancel reach runs in a file that the sibling
+/// drives. This process cannot open that file, so the fan-out reads it
+/// through a reader, and the op goes through the inbox to the sibling.
+/// Twin of the Postgres by-id delivery to a run on another shard.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_by_id_signal_and_cancel_reach_a_file_that_the_sibling_drives() {
+    let dir = tempfile::tempdir().unwrap();
+    let slots = fleet_slot_shards(N).unwrap();
+    let client = boot(dir.path(), false);
+    let sibling = Sibling::spawn(dir.path(), "drive", &slots[1..2]);
+    let target = sibling.execs[0].1.clone();
+    let target_id = id_on("park_flow", slots[1], "child");
+    assert!(!driven(&client).contains(&key_of(slots[1]).name()));
+    let doomed_id = id_on("park_flow", slots[1], "doomed");
+    let doomed = start_with(&client, "park_flow", &doomed_id, json!(null)).await;
+    let target_file = slot_file(&client, slots[1]);
+    eventually(
+        Duration::from_secs(10),
+        "the sibling starts the run",
+        || state_in(&target_file, &doomed).as_deref() == Some("RUNNING"),
+    )
+    .await;
+
+    let signaller_id = id_on("signal_id_flow", slots[2], "far-signal");
+    let signaller = start_with(&client, "signal_id_flow", &signaller_id, json!(target_id)).await;
+    let canceller_id = id_on("cancel_id_flow", slots[3], "far-cancel");
+    let canceller = start_with(&client, "cancel_id_flow", &canceller_id, json!(doomed_id)).await;
+
+    let signaller_file = slot_file(&client, slots[2]);
+    delivered(&signaller_file, &signaller, "the by-id signal").await;
+    let canceller_file = slot_file(&client, slots[3]);
+    delivered(&canceller_file, &canceller, "the by-id cancel").await;
+    eventually(Duration::from_secs(10), "the target completes", || {
+        state_in(&target_file, &target).as_deref() == Some("COMPLETED")
+    })
+    .await;
+    assert_eq!(
+        state_in(&target_file, &doomed).as_deref(),
+        Some("CANCELLED")
+    );
+    assert_replays(
+        history_in(&signaller_file, &signaller),
+        signal_id_flow_info(),
+    )
+    .await;
+    assert_replays(
+        history_in(&canceller_file, &canceller),
+        cancel_id_flow_info(),
+    )
+    .await;
+    drop(sibling);
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A process that lost the control file stands by, and still drives slot
+/// files. Its relay needs no driver of the control file. A by-id signal
+/// reaches a run in another file of this process, and one in a file of the
+/// sibling. A signal to an exec id reaches its file too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_standby_relays_by_id_requests_between_slot_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let slots = fleet_slot_shards(N).unwrap();
+    let sibling = Sibling::spawn(dir.path(), "drive", &slots[1..2]);
+    let far_id = id_on("park_flow", slots[1], "child");
+    let far = sibling.execs[0].1.clone();
+    let client = boot(dir.path(), false);
+    assert!(
+        client.state().extension::<HarvestSqlite>().is_none(),
+        "the sibling drives the control file, so this process stands by"
+    );
+
+    let near_id = id_on("park_flow", slots[3], "near");
+    let near = start_with(&client, "park_flow", &near_id, json!(null)).await;
+    let other = start_with(
+        &client,
+        "park_flow",
+        &id_on("park_flow", slots[3], "other"),
+        json!(null),
+    )
+    .await;
+    let near_file = slot_file(&client, slots[3]);
+    assert!(driven(&client).contains(&key_of(slots[3]).name()));
+
+    let by_id = start_with(
+        &client,
+        "signal_id_flow",
+        &id_on("signal_id_flow", slots[2], "near"),
+        json!(near_id),
+    )
+    .await;
+    let by_exec = start_with(
+        &client,
+        "signal_flow",
+        &id_on("signal_flow", slots[2], "other"),
+        json!(other),
+    )
+    .await;
+    let to_far = start_with(
+        &client,
+        "signal_id_flow",
+        &id_on("signal_id_flow", slots[0], "far"),
+        json!(far_id),
+    )
+    .await;
+
+    let caller_file = slot_file(&client, slots[2]);
+    delivered(&caller_file, &by_id, "the by-id signal to this process").await;
+    delivered(&caller_file, &by_exec, "the exec id signal to this process").await;
+    let far_caller_file = slot_file(&client, slots[0]);
+    delivered(&far_caller_file, &to_far, "the by-id signal to the sibling").await;
+    let far_file = slot_file(&client, slots[1]);
+    for (file, exec) in [(&near_file, &near), (&near_file, &other), (&far_file, &far)] {
+        eventually(Duration::from_secs(10), "each target completes", || {
+            state_in(file, exec).as_deref() == Some("COMPLETED")
+        })
+        .await;
+    }
+    assert_replays(history_in(&caller_file, &by_id), signal_id_flow_info()).await;
+    assert_replays(history_in(&far_caller_file, &to_far), signal_id_flow_info()).await;
+    drop(sibling);
     fleet_of(&client).database_fleet().close_all().await;
 }

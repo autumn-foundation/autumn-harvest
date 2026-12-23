@@ -634,6 +634,18 @@ The other process failed to start. A failed add is now a success when
 the column is then in place. Postgres has no inbox, so no twin changes.
 Test: `a_column_add_after_a_stale_check_still_opens_the_inbox`.
 
+**The relay of slot mode needs no local driver of its target.** A by-id
+signal or cancel to a run in a file that a sibling process drives stayed
+pending. The fan-out marked that file as uninspected, because this process
+cannot open it. A standby process relayed nothing, because it has no handle
+of the control file. The fan-out now reads a sibling file through a front
+handle, and the op goes through the inbox of the control database. A slot
+target needs only the slot placement. A standby reads the control file
+through a front handle, and sends an op for it through the inbox. The relay
+exists only in SQLite slot mode, so Postgres has no twin. Tests:
+`a_by_id_signal_and_cancel_reach_a_file_that_the_sibling_drives` and
+`a_standby_relays_by_id_requests_between_slot_files`.
+
 **SQLite serves the worker routes.** The SQLite plugin serves the
 `/workers` routes with the Postgres wire
 types. Each process writes a heartbeat row to `harvest_fleet_workers` on the

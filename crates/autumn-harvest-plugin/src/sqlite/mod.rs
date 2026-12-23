@@ -2052,20 +2052,11 @@ impl ControlBoot {
     ///
     /// Returns the refusal of a front with no control database.
     fn front(&self) -> autumn_web::AutumnResult<()> {
-        let Some(inbox) = &self.inbox else {
+        let Some(handle) = self.front_handle() else {
             return Err(AutumnError::service_unavailable_msg(
                 "harvest.worker_enabled = false on the SQLite backend needs a control database",
             ));
         };
-        let registry = &self.registry;
-        let front = front::Front::new(Arc::clone(inbox), front::CONTROL_KEY.to_owned(), -1);
-        let handle = HarvestSqlite::front(
-            self.path.clone(),
-            Arc::clone(&self.catalog),
-            registry.codecs.clone(),
-            Arc::new(Retention::new(&registry.retention)),
-            front,
-        );
         self.state.insert_extension(handle.clone());
         self.api_state.install_sqlite_handle(handle.clone());
         let _ = self.handles.control.set(handle);
@@ -2150,14 +2141,36 @@ impl ControlBoot {
         Ok(())
     }
 
+    /// A front handle of the control file, or `None` with no control
+    /// database. Its reads open a reader for each call. Its writes go
+    /// through the inbox to the driver process of the control file.
+    fn front_handle(&self) -> Option<HarvestSqlite> {
+        let inbox = self.inbox.as_ref()?;
+        let registry = &self.registry;
+        let front = front::Front::new(Arc::clone(inbox), front::CONTROL_KEY.to_owned(), -1);
+        Some(HarvestSqlite::front(
+            self.path.clone(),
+            Arc::clone(&self.catalog),
+            registry.codecs.clone(),
+            Arc::new(Retention::new(&registry.retention)),
+            front,
+        ))
+    }
+
     /// Stand by while a sibling process drives the control file. Each tick
     /// tries its lock with no wait. The first tick that finds it free takes
     /// the control file over.
+    ///
+    /// The slot files of this process still relay their requests. So the
+    /// relay gets a front handle of the control file until the takeover.
     fn stand_by(&self) {
         tracing::info!(
             path = %self.path.display(),
             "a sibling process drives the control Harvest file: this process stands by"
         );
+        if let (Some(relay), Some(front)) = (&self.registry.relay, self.front_handle()) {
+            relay.set_control_front(front);
+        }
         let stop = CancellationToken::new();
         let task = tokio::spawn(self.clone().stand_by_until(stop.clone()));
         self.slot
