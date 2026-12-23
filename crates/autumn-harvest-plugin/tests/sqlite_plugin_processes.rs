@@ -4267,6 +4267,81 @@ async fn a_front_sets_and_clears_a_fairness_weight_as_the_driver_process() {
     fleet_of(&client).database_fleet().close_all().await;
 }
 
+/// A front writes the build routing of each file, as the driver process
+/// does. It sets a policy and a ramp, ends the ramp, and declares and
+/// revokes a compat pair.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_writes_the_build_routing_as_the_driver_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    drive_every_slot(&client).await;
+    let queues = ["routed-d".to_owned(), "routed-f".to_owned()];
+    let builds = ["build-d".to_owned(), "build-f".to_owned()];
+    let volatile = ["id", "created_at", "updated_at", "declared_at"];
+    let policy = |queue: &str| json!({ "queue_name": queue, "build_id": "base" });
+    let ramp =
+        |queue: &str| json!({ "queue_name": queue, "target_build_id": "next", "ramp_percent": 25 });
+    let pair = |build: &str| json!({ "build_id": build, "compatible_with": "base" });
+    let writes: [(&str, String, String, Value, Value, &[String]); 5] = [
+        (
+            "POST",
+            "/harvest/admin/build-routing/policies".to_owned(),
+            "/harvest/admin/build-routing/policies".to_owned(),
+            policy(&queues[0]),
+            policy(&queues[1]),
+            &queues,
+        ),
+        (
+            "POST",
+            "/harvest/admin/build-routing/ramp".to_owned(),
+            "/harvest/admin/build-routing/ramp".to_owned(),
+            ramp(&queues[0]),
+            ramp(&queues[1]),
+            &queues,
+        ),
+        (
+            "DELETE",
+            format!("/harvest/admin/build-routing/ramp/{}", queues[0]),
+            format!("/harvest/admin/build-routing/ramp/{}", queues[1]),
+            Value::Null,
+            Value::Null,
+            &queues,
+        ),
+        (
+            "POST",
+            "/harvest/admin/build-routing/compat".to_owned(),
+            "/harvest/admin/build-routing/compat".to_owned(),
+            pair(&builds[0]),
+            pair(&builds[1]),
+            &builds,
+        ),
+        (
+            "DELETE",
+            format!("/harvest/admin/build-routing/compat/{}/base", builds[0]),
+            format!("/harvest/admin/build-routing/compat/{}/base", builds[1]),
+            Value::Null,
+            Value::Null,
+            &builds,
+        ),
+    ];
+    for (method, driver_path, front_path, driver_body, front_body, names) in writes {
+        let from_driver = send(&client, method, &driver_path, &driver_body).await;
+        assert!(from_driver.0 < 300, "{driver_path}: {from_driver:?}");
+        let from_front = front.call(method, &front_path, &front_body);
+        same_answer(
+            (from_front, &names[1..]),
+            (from_driver, &names[..1]),
+            &volatile,
+            &front_path,
+        );
+    }
+    let routing = driver_get(&client, "/harvest/admin/build-routing").await;
+    let listed = routing.1.to_string();
+    assert!(listed.contains("routed-f"), "{listed}");
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
 /// A front sets and releases the legal hold of a run of the driver
 /// process. Each answer and each audit row is that of the driver process.
 #[tokio::test(flavor = "multi_thread")]
