@@ -2135,8 +2135,7 @@ async fn a_front_preflight_finds_the_writer_lock_of_the_driver_process() {
         body["checks"]
             .as_array()
             .and_then(|checks| checks.iter().find(|check| check["name"] == name))
-            .map(|check| check["status"].clone())
-            .unwrap_or(Value::Null)
+            .map_or(Value::Null, |check| check["status"].clone())
     };
     let deadline = Instant::now() + Duration::from_secs(10);
     let (status, body) = loop {
