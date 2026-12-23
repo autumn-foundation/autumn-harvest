@@ -59,7 +59,6 @@ impl SqliteRuntime {
     /// The wall-clock drivers pass a closure that re-reads [`Self::now_fn`]; the
     /// `_as_of` drivers pass one that returns the caller-fixed epoch, so simulation
     /// stays deterministic (`failure_now() == now`).
-    #[allow(clippy::too_many_lines)] // one arm per `WorkflowOutcome` variant
     pub(super) async fn drive_one_cycle_inner(
         &mut self,
         exec: ExecutionId,
@@ -88,44 +87,15 @@ impl SqliteRuntime {
             }
             row = store::cycle_row(&self.conn, exec)?;
         }
-        let state = &row.state;
-        if autumn_harvest::erase::is_terminal_state(state) {
-            // A cancel, a terminate or a cascade can end a warm run outside
-            // its own cycle. No drive reads its history again.
-            self.history_cache.forget(exec);
-            return match state.as_str() {
-                "COMPLETED" => Ok(RunState::Completed(
-                    store::execution_output(&self.conn, exec)?.unwrap_or(Value::Null),
-                )),
-                "FAILED" => Ok(RunState::Failed(
-                    store::execution_error(&self.conn, exec)?.unwrap_or_default(),
-                )),
-                CANCELLED_STATE => Ok(RunState::Cancelled(
-                    store::execution_error(&self.conn, exec)?.unwrap_or_default(),
-                )),
-                TERMINATED_STATE => Ok(RunState::Terminated(
-                    store::execution_error(&self.conn, exec)?.unwrap_or_default(),
-                )),
-                TIMED_OUT_STATE => Ok(RunState::TimedOut(
-                    store::execution_error(&self.conn, exec)?.unwrap_or_default(),
-                )),
-                // A continued run names its successor again (issue #2023). It
-                // starts no second successor.
-                SEALED_STATE => Ok(store::successor_of(&self.conn, exec)?.map_or_else(
-                    || RunState::Failed(format!("execution is terminal ({state}); not resumable")),
-                    RunState::ContinuedAsNew,
-                )),
-                // Any other terminal state is inert. Surface a terminal
-                // `Failed` that names it.
-                other => Ok(RunState::Failed(format!(
-                    "execution is terminal ({other}); not resumable"
-                ))),
-            };
+        if autumn_harvest::erase::is_terminal_state(&row.state) {
+            return self.terminal_run_state(exec, &row.state);
         }
         let workflow_name = row.workflow_name.clone();
         let started_at = row.started_at;
         let began = std::time::Instant::now();
-        let result = self.drive_open_cycle(exec, now, failure_now, row).await;
+        // The open cycle goes on the heap. So this frame holds no copy of its
+        // future while the workflow body runs.
+        let result = boxed(|| self.drive_open_cycle(exec, now, failure_now, row)).await;
         let end = super::engine_metrics::CycleEnd {
             elapsed: began.elapsed(),
             started_at,
@@ -133,6 +103,44 @@ impl SqliteRuntime {
         };
         self.record_cycle_end(&workflow_name, &end, &result);
         result
+    }
+
+    /// The stored outcome of a run in the terminal state `state`.
+    ///
+    /// A plain function keeps these arms out of the frame that polls the
+    /// workflow body in a debug build.
+    fn terminal_run_state(&mut self, exec: ExecutionId, state: &str) -> SqliteResult<RunState> {
+        // A cancel, a terminate or a cascade can end a warm run outside
+        // its own cycle. No drive reads its history again.
+        self.history_cache.forget(exec);
+        match state {
+            "COMPLETED" => Ok(RunState::Completed(
+                store::execution_output(&self.conn, exec)?.unwrap_or(Value::Null),
+            )),
+            "FAILED" => Ok(RunState::Failed(
+                store::execution_error(&self.conn, exec)?.unwrap_or_default(),
+            )),
+            CANCELLED_STATE => Ok(RunState::Cancelled(
+                store::execution_error(&self.conn, exec)?.unwrap_or_default(),
+            )),
+            TERMINATED_STATE => Ok(RunState::Terminated(
+                store::execution_error(&self.conn, exec)?.unwrap_or_default(),
+            )),
+            TIMED_OUT_STATE => Ok(RunState::TimedOut(
+                store::execution_error(&self.conn, exec)?.unwrap_or_default(),
+            )),
+            // A continued run names its successor again (issue #2023). It
+            // starts no second successor.
+            SEALED_STATE => Ok(store::successor_of(&self.conn, exec)?.map_or_else(
+                || RunState::Failed(format!("execution is terminal ({state}); not resumable")),
+                RunState::ContinuedAsNew,
+            )),
+            // Any other terminal state is inert. Surface a terminal
+            // `Failed` that names it.
+            other => Ok(RunState::Failed(format!(
+                "execution is terminal ({other}); not resumable"
+            ))),
+        }
     }
 
     /// The cycle of a run that was not terminal when the cycle began.
@@ -146,6 +154,36 @@ impl SqliteRuntime {
         failure_now: &(dyn Fn() -> i64 + Send + Sync),
         row: store::CycleRow,
     ) -> SqliteResult<RunState> {
+        if let Some(state) = self.open_cycle_gate(exec, now, &row)? {
+            return Ok(state);
+        }
+
+        // The history comes from the warm cache when it holds the run. The
+        // cycle gives it back, so the next cycle reads only the new events.
+        // A cached event always came from a committed row, so the cache stays
+        // right after a failed or a discarded cycle too.
+        let mut loaded = self.history_cache.load(&self.conn, exec)?;
+        self.record_first_cycle(exec, &row.workflow_name, row.start_pending)?;
+        // The cycle sets the residence again only when its suspension
+        // commits. Every other outcome keeps the history alone.
+        let residence = loaded.residence.take();
+        let result =
+            boxed(|| self.drive_loaded_cycle(exec, now, failure_now, row, &mut loaded, residence))
+                .await;
+        self.close_open_cycle(exec, now, result, loaded)
+    }
+
+    /// The state of an open run that runs no cycle now, such as a run past
+    /// its deadline or a retry in its backoff. `None` lets the cycle run.
+    ///
+    /// A plain function keeps these locals out of the frame that polls the
+    /// workflow body in a debug build.
+    fn open_cycle_gate(
+        &mut self,
+        exec: ExecutionId,
+        now: i64,
+        row: &store::CycleRow,
+    ) -> SqliteResult<Option<RunState>> {
         // A drive dropped mid-body leaves its task `RUNNING` (issue #2024).
         // Nothing else owns it now, so hand it back to the claim. A seal below
         // then deletes it as a pending task.
@@ -164,36 +202,37 @@ impl SqliteRuntime {
         let config = &row.config;
         if let Some(fired) = config.fired_timeout(now) {
             self.record_first_cycle(exec, &row.workflow_name, row.start_pending)?;
-            return self.seal_timed_out(exec, fired, now);
+            return self.seal_timed_out(exec, fired, now).map(Some);
         }
         if config.start_at.is_some_and(|at| now < at) {
             // A retry that has not started yet has no work to clean up, so a
             // pending cancel ends it at once.
             if let Some((reason, _)) = &row.cancel {
                 self.record_first_cycle(exec, &row.workflow_name, row.start_pending)?;
-                return self.seal_cancelled(exec, reason, None, now);
+                return self.seal_cancelled(exec, reason, None, now).map(Some);
             }
-            return Ok(RunState::WaitingTimer);
+            return Ok(Some(RunState::WaitingTimer));
         }
         // A local activity waits for its retry backoff here. A pending cancel
         // skips the wait: the next attempt runs now, so the activity resolves
         // and the body sees the cancel.
         if config.local_retry_at.is_some_and(|at| now < at) && row.cancel.is_none() {
-            return Ok(RunState::WaitingTimer);
+            return Ok(Some(RunState::WaitingTimer));
         }
+        Ok(None)
+    }
 
-        // The history comes from the warm cache when it holds the run. The
-        // cycle gives it back, so the next cycle reads only the new events.
-        // A cached event always came from a committed row, so the cache stays
-        // right after a failed or a discarded cycle too.
-        let mut loaded = self.history_cache.load(&self.conn, exec)?;
-        self.record_first_cycle(exec, &row.workflow_name, row.start_pending)?;
-        // The cycle sets the residence again only when its suspension
-        // commits. Every other outcome keeps the history alone.
-        let residence = loaded.residence.take();
-        let result =
-            boxed(|| self.drive_loaded_cycle(exec, now, failure_now, row, &mut loaded, residence))
-                .await;
+    /// Settle the cache and the quota backoff once an open cycle ends.
+    ///
+    /// A plain function keeps these locals out of the frame that polls the
+    /// workflow body in a debug build.
+    fn close_open_cycle(
+        &mut self,
+        exec: ExecutionId,
+        now: i64,
+        result: SqliteResult<RunState>,
+        mut loaded: LoadedHistory,
+    ) -> SqliteResult<RunState> {
         if result.is_err() {
             loaded.residence = None;
         }
@@ -235,7 +274,7 @@ impl SqliteRuntime {
     ///
     /// `residence` is what the last cycle left. A parked workflow resumes
     /// with the new events. A decline replays cold.
-    #[allow(clippy::too_many_lines)] // one arm per `WorkflowOutcome` variant
+    #[allow(clippy::too_many_lines)] // the resident and the cold drive of the body
     async fn drive_loaded_cycle(
         &mut self,
         exec: ExecutionId,
@@ -449,6 +488,49 @@ impl SqliteRuntime {
             self.metrics
                 .record_workflow_resident(&workflow_name, "", label);
         }
+        // The settle runs in its own frame, and its future goes on the heap.
+        // So this frame holds no space for its arms while the body runs.
+        let decided = Decided {
+            config,
+            workflow_name,
+            workflow_id,
+            context_headers,
+            cancel_reason,
+            budget_end,
+            base,
+            ingest,
+            seen,
+        };
+        boxed(|| self.settle_cycle(exec, now, failure_now, loaded, decided, cycle)).await
+    }
+
+    /// Persist the outcome of the drive of a loaded cycle.
+    ///
+    /// [`drive_loaded_cycle`](Self::drive_loaded_cycle) calls this once the
+    /// workflow body returns. A debug build gives each function one frame for
+    /// all of its locals. So the settle is in another frame than the frame
+    /// that polls the workflow body.
+    #[allow(clippy::too_many_lines)] // the run owner of a suspension
+    async fn settle_cycle(
+        &mut self,
+        exec: ExecutionId,
+        now: i64,
+        failure_now: &(dyn Fn() -> i64 + Send + Sync),
+        loaded: &mut LoadedHistory,
+        decided: Decided,
+        cycle: LentCycle,
+    ) -> SqliteResult<RunState> {
+        let Decided {
+            config,
+            workflow_name,
+            workflow_id,
+            context_headers,
+            cancel_reason,
+            budget_end,
+            base,
+            ingest,
+            seen,
+        } = decided;
         let LentCycle {
             outcome,
             pending,
@@ -485,6 +567,118 @@ impl SqliteRuntime {
             &workflow_name,
         );
 
+        let refs = SettleRefs {
+            exec,
+            clock: CycleClock { now, decided_at },
+            config: &config,
+            workflow_name: &workflow_name,
+            workflow_id: &workflow_id,
+            cancel_reason: cancel_reason.as_deref(),
+            ingest: &ingest,
+            history,
+            caps: &caps,
+        };
+        let commands = match self.settle_outcome(&refs, failure_now, outcome, pending)? {
+            Settle::Done(state) => return Ok(state),
+            Settle::Suspend(commands) => commands,
+        };
+        // A clone of the `Arc`, so the drive can borrow `self` mutably.
+        let shared_state = self.shared_state.clone();
+        // A copy of the worker id, so the drive can borrow `self` mutably.
+        let worker_id = self.worker_id.clone();
+        // Clones of the `Arc`s, so the drive can borrow `self` mutably.
+        let labels = std::sync::Arc::clone(&self.worker_labels);
+        let breakers = std::sync::Arc::clone(&self.breakers);
+        let cost_hold = self.cost_hold.clone();
+        // Clones of the store and the codecs, for the same reason.
+        let offloader = self.payload_offloader.clone();
+        let codecs = self.payload_codecs.clone();
+        let metrics = std::sync::Arc::clone(&self.metrics);
+        // A clone of the `Arc`, so the drive can borrow `self` mutably.
+        let write_ledger = self.write_ledger.clone();
+        // A clone of the `Arc`, so the drive can borrow `self` mutably.
+        let activity_defaults = std::sync::Arc::clone(self.run_defaults());
+        let progress = self.activity_progress_sink();
+        let owner = worker::RunOwner {
+            workflow_id: &workflow_id,
+            workflow_type: &workflow_name,
+            tenant: config.tenant.as_deref(),
+            context_headers: &context_headers,
+            state: &shared_state,
+            sessions: crate::session::SessionHost {
+                worker_id: &worker_id,
+                max_sessions: self.max_sessions,
+            },
+            quota: self
+                .workflow_policies
+                .get(&workflow_name)
+                .and_then(|p| p.admission().quota),
+            labels: &labels,
+            breakers: &breakers,
+            cost_hold: cost_hold.as_ref(),
+            result_store: offloader.as_deref().map(|offloader| worker::ResultStore {
+                offloader,
+                codecs: &codecs,
+            }),
+            metrics: &metrics,
+            activity_defaults: &activity_defaults,
+            shard_label: self
+                .shard_identity
+                .as_ref()
+                .and_then(|identity| u16::try_from(identity.slot.as_i32()).ok())
+                .unwrap_or(0),
+            write_ledger: write_ledger.as_ref(),
+            progress,
+        };
+        let mut kept = None;
+        let parking = Parking {
+            residency,
+            seen,
+            kept: &mut kept,
+        };
+        let state = boxed(|| {
+            self.drive_suspension(
+                exec,
+                &owner,
+                &ingest,
+                history,
+                &commands,
+                &caps,
+                CycleClock { now, decided_at },
+                failure_now,
+                cancel_reason.as_deref(),
+                parking,
+            )
+        })
+        .await;
+        loaded.residence = kept;
+        state
+    }
+
+    /// Persist each outcome of a cycle but a suspension, and hand the
+    /// commands of a suspension back.
+    ///
+    /// A plain function keeps these arms out of the frame that runs the
+    /// activities of a suspension in a debug build.
+    #[allow(clippy::too_many_lines)] // one arm per `WorkflowOutcome` variant
+    fn settle_outcome(
+        &mut self,
+        refs: &SettleRefs<'_>,
+        failure_now: &(dyn Fn() -> i64 + Send + Sync),
+        outcome: WorkflowOutcome,
+        pending: Vec<WorkflowCommand>,
+    ) -> SqliteResult<Settle> {
+        let SettleRefs {
+            exec,
+            clock: CycleClock { now, decided_at },
+            config,
+            workflow_name,
+            workflow_id,
+            cancel_reason,
+            ingest,
+            history,
+            caps,
+        } = *refs;
         // Contained workflow-handler panic gate (issue #782 analog), BEFORE any
         // terminal side effect and beside the non-determinism gate below. The
         // core catches a `#[workflow]` body that `panic!()`s (instead of returning
@@ -508,7 +702,9 @@ impl SqliteRuntime {
         } = &outcome
         {
             let clock = CycleClock { now, decided_at };
-            return self.contain_workflow_panic(exec, &ingest, error, &caps, clock);
+            return self
+                .contain_workflow_panic(exec, ingest, error, caps, clock)
+                .map(Settle::Done);
         }
         self.workflow_panic_strikes.remove(&exec);
 
@@ -565,11 +761,11 @@ impl SqliteRuntime {
         // - A body that continues as new has returned too. The cancel wins,
         //   so the run ends without a successor.
         // - The final batch must fit the history caps and the cleanup budget.
-        if let Some(reason) = &cancel_reason {
+        if let Some(reason) = cancel_reason {
             let batch = |pending| CancelBatch {
-                ingest: &ingest,
+                ingest,
                 pending,
-                caps: &caps,
+                caps,
             };
             match &outcome {
                 WorkflowOutcome::Completed { .. }
@@ -578,16 +774,20 @@ impl SqliteRuntime {
                     non_deterministic_details: None,
                     ..
                 } => {
-                    return self.seal_cancelled(exec, reason, Some(batch(&pending)), decided_at);
+                    return self
+                        .seal_cancelled(exec, reason, Some(batch(&pending)), decided_at)
+                        .map(Settle::Done);
                 }
                 WorkflowOutcome::Failed { .. } | WorkflowOutcome::TaskFailed { .. } => {
-                    return self.seal_cancelled(exec, reason, Some(batch(&[])), decided_at);
+                    return self
+                        .seal_cancelled(exec, reason, Some(batch(&[])), decided_at)
+                        .map(Settle::Done);
                 }
                 WorkflowOutcome::Suspended { .. } => {}
             }
         }
 
-        match outcome {
+        let state = match outcome {
             WorkflowOutcome::Completed { output, .. } => {
                 let tx = self.conn.transaction()?;
                 ingest.apply(&tx, exec)?;
@@ -616,7 +816,9 @@ impl SqliteRuntime {
                 let cascade = composition::cascade_event_count(&tx, exec)?;
                 if let Some(reason) = caps.reached_with(&tx, exec, cascade)? {
                     drop(tx);
-                    return self.fail_for_history_cap(exec, &reason, now, decided_at);
+                    return self
+                        .fail_for_history_cap(exec, &reason, now, decided_at)
+                        .map(Settle::Done);
                 }
                 let terminal = WorkflowEvent::WorkflowCompleted {
                     output: output.clone(),
@@ -660,7 +862,7 @@ impl SqliteRuntime {
                 error,
                 non_deterministic_details: Some(details),
                 ..
-            } => self.block_for_non_determinism(exec, &workflow_name, error, &details, decided_at),
+            } => self.block_for_non_determinism(exec, workflow_name, error, &details, decided_at),
             // A genuine author `Err(...)` carries `non_deterministic_details:
             // None` and fails terminally, exactly as before.
             WorkflowOutcome::Failed { error, .. } => {
@@ -680,8 +882,8 @@ impl SqliteRuntime {
                 let decoded = autumn_harvest::failure::decode_workflow_failure(&error);
                 // The delay counts from the failure, after the body ran.
                 let failed = FailedRun {
-                    config: &config,
-                    workflow_name: &workflow_name,
+                    config,
+                    workflow_name,
                     exec,
                 };
                 let retry = retry_plan(
@@ -692,14 +894,14 @@ impl SqliteRuntime {
                     failure_now(),
                 )?;
                 let failure = CycleFailure {
-                    ingest: &ingest,
+                    ingest,
                     history,
-                    caps: &caps,
+                    caps,
                     terminal: WorkflowEvent::workflow_failed_typed(&decoded),
                     message: decoded.message,
                     retry: retry.map(|plan| RetryStart {
-                        workflow_name: &workflow_name,
-                        config,
+                        workflow_name,
+                        config: config.clone(),
                         plan,
                     }),
                 };
@@ -717,9 +919,9 @@ impl SqliteRuntime {
                 if store::parent_link(&self.conn, exec)?.is_some() =>
             {
                 let failure = CycleFailure {
-                    ingest: &ingest,
+                    ingest,
                     history,
-                    caps: &caps,
+                    caps,
                     terminal: WorkflowEvent::workflow_failed(CHILD_CONTINUE_AS_NEW_ERROR),
                     message: CHILD_CONTINUE_AS_NEW_ERROR.to_string(),
                     retry: None,
@@ -736,25 +938,25 @@ impl SqliteRuntime {
                 new_workflow_type,
             } => match self.successor_verdict(
                 exec,
-                &workflow_name,
-                &workflow_id,
+                workflow_name,
+                workflow_id,
                 new_workflow_type.as_deref(),
                 &input,
             )? {
                 Ok(successor) => self.continue_as_new(
                     exec,
                     &successor,
-                    &workflow_id,
-                    &ingest,
+                    workflow_id,
+                    ingest,
                     &pending,
                     input,
                     now,
                 ),
                 Err(error) => {
                     let failure = CycleFailure {
-                        ingest: &ingest,
+                        ingest,
                         history,
-                        caps: &caps,
+                        caps,
                         terminal: WorkflowEvent::workflow_failed(&error),
                         message: error,
                         retry: None,
@@ -770,80 +972,9 @@ impl SqliteRuntime {
                 execution_id: exec,
                 details: error,
             }),
-            WorkflowOutcome::Suspended { commands } => {
-                // A clone of the `Arc`, so the drive can borrow `self` mutably.
-                let shared_state = self.shared_state.clone();
-                // A copy of the worker id, so the drive can borrow `self` mutably.
-                let worker_id = self.worker_id.clone();
-                // Clones of the `Arc`s, so the drive can borrow `self` mutably.
-                let labels = std::sync::Arc::clone(&self.worker_labels);
-                let breakers = std::sync::Arc::clone(&self.breakers);
-                let cost_hold = self.cost_hold.clone();
-                // Clones of the store and the codecs, for the same reason.
-                let offloader = self.payload_offloader.clone();
-                let codecs = self.payload_codecs.clone();
-                let metrics = std::sync::Arc::clone(&self.metrics);
-                // A clone of the `Arc`, so the drive can borrow `self` mutably.
-                let write_ledger = self.write_ledger.clone();
-                // A clone of the `Arc`, so the drive can borrow `self` mutably.
-                let activity_defaults = std::sync::Arc::clone(self.run_defaults());
-                let progress = self.activity_progress_sink();
-                let owner = worker::RunOwner {
-                    workflow_id: &workflow_id,
-                    workflow_type: &workflow_name,
-                    tenant: config.tenant.as_deref(),
-                    context_headers: &context_headers,
-                    state: &shared_state,
-                    sessions: crate::session::SessionHost {
-                        worker_id: &worker_id,
-                        max_sessions: self.max_sessions,
-                    },
-                    quota: self
-                        .workflow_policies
-                        .get(&workflow_name)
-                        .and_then(|p| p.admission().quota),
-                    labels: &labels,
-                    breakers: &breakers,
-                    cost_hold: cost_hold.as_ref(),
-                    result_store: offloader.as_deref().map(|offloader| worker::ResultStore {
-                        offloader,
-                        codecs: &codecs,
-                    }),
-                    metrics: &metrics,
-                    activity_defaults: &activity_defaults,
-                    shard_label: self
-                        .shard_identity
-                        .as_ref()
-                        .and_then(|identity| u16::try_from(identity.slot.as_i32()).ok())
-                        .unwrap_or(0),
-                    write_ledger: write_ledger.as_ref(),
-                    progress,
-                };
-                let mut kept = None;
-                let parking = Parking {
-                    residency,
-                    seen,
-                    kept: &mut kept,
-                };
-                let state = boxed(|| {
-                    self.drive_suspension(
-                        exec,
-                        &owner,
-                        &ingest,
-                        history,
-                        &commands,
-                        &caps,
-                        CycleClock { now, decided_at },
-                        failure_now,
-                        cancel_reason.as_deref(),
-                        parking,
-                    )
-                })
-                .await;
-                loaded.residence = kept;
-                state
-            }
-        }
+            WorkflowOutcome::Suspended { commands } => return Ok(Settle::Suspend(commands)),
+        };
+        state.map(Settle::Done)
     }
 
     /// Put the history of a cycle back in `loaded`, once the executor has
@@ -977,6 +1108,59 @@ impl SqliteRuntime {
         }
         self.classify_block(exec, commands)
     }
+}
+
+/// The parts of a loaded cycle that its settle reads after the drive.
+struct Decided {
+    /// The timeout and retry settings of the run.
+    config: store::RunConfig,
+    /// The workflow type.
+    workflow_name: String,
+    /// The business `workflow_id` of the run.
+    workflow_id: String,
+    /// The ambient context headers of the run.
+    context_headers: std::collections::HashMap<String, String>,
+    /// The reason of a pending cancel request.
+    cancel_reason: Option<String>,
+    /// The history length at which the cleanup budget of a cancel ends.
+    budget_end: Option<usize>,
+    /// The stored history before the cycle.
+    base: store::StoredMark,
+    /// The planned signal events of the cycle.
+    ingest: worker::SignalIngest,
+    /// The length of the history that the drive saw.
+    seen: usize,
+}
+
+/// The parts of a settled cycle that the outcome arms read.
+#[derive(Clone, Copy)]
+struct SettleRefs<'a> {
+    /// The run of the cycle.
+    exec: ExecutionId,
+    /// The two clock readings of the cycle.
+    clock: CycleClock,
+    /// The timeout and retry settings of the run.
+    config: &'a store::RunConfig,
+    /// The workflow type.
+    workflow_name: &'a str,
+    /// The business `workflow_id` of the run.
+    workflow_id: &'a str,
+    /// The reason of a pending cancel request.
+    cancel_reason: Option<&'a str>,
+    /// The planned signal events of the cycle.
+    ingest: &'a worker::SignalIngest,
+    /// The history of the run, with the planned events on top.
+    history: &'a Vec<WorkflowEvent>,
+    /// The history caps of the cycle.
+    caps: &'a CapCheck<'a>,
+}
+
+/// What [`SqliteRuntime::settle_outcome`] leaves to its caller.
+enum Settle {
+    /// The cycle ended in this state.
+    Done(RunState),
+    /// The cycle suspends on these commands.
+    Suspend(Vec<WorkflowCommand>),
 }
 
 /// The parked workflow of a suspended cycle, and where it goes once the

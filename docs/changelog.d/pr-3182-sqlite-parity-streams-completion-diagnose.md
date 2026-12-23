@@ -549,3 +549,13 @@ for a slot file that a sibling drives takes the same path, where it used to
 answer `503`. The boot refuses a front only with no control database.
 Tests: the front cases of the `sqlite_plugin_processes` suite and
 `the_sqlite_driver_ignores_the_role_default`.
+
+**A SQLite drive fits its debug-build stack again.** A durable agent op
+on `SqliteRuntime` needed 450 KiB of stack in a Linux debug build, over
+its 448 KiB budget. The context headers of a run added the last 4 KiB to
+the cycle and the query replay. The cycle, the resident resume, the query replay and
+the entity loop each made a large future or context in the frame that
+polls the workflow body. Each one now makes it in a boxed frame, or in a
+plain function that returns before the poll. The agent op now needs
+341 KiB, the `agent_loop` run 217 KiB and the refine walk 394 KiB. No
+budget changes. Test: `a_durable_agent_op_fits_the_stack_budget`.

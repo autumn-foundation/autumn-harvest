@@ -1,6 +1,7 @@
 //! Workflow queries.
 
 use autumn_harvest::ExecutionId;
+use autumn_harvest::frame::boxed;
 use serde_json::Value;
 
 use crate::error::SqliteResult;
@@ -77,7 +78,10 @@ impl SqliteRuntime {
         let timeout = self.query_timeout;
         async move {
             let args = args?;
-            loaded?.run(name, args, timeout).await
+            let replay = loaded?;
+            // On the heap, the run adds only a pointer to this future. A
+            // caller then holds a small future in a debug build.
+            boxed(|| replay.run(name, args, timeout)).await
         }
     }
 
@@ -104,7 +108,10 @@ impl SqliteRuntime {
             exec,
         );
         let timeout = self.query_timeout;
-        async move { loaded?.names(timeout).await }
+        async move {
+            let replay = loaded?;
+            boxed(|| replay.names(timeout)).await
+        }
     }
 
     /// Set the time limit of a query replay. The default is
