@@ -17,8 +17,10 @@ use crate::HarvestPlugin;
 
 /// Each plugin option that the SQLite build refuses, by its key, with the
 /// issue that ports it. Remove an entry when its gap closes. Never add one.
-const OPTION_GAPS: &[(&str, u32)] =
-    &[("a Starts connector binding in BrokerCoordinates mode", 2948)];
+const OPTION_GAPS: &[(&str, u32)] = &[
+    // SQLite has no start idempotency table for a coordinate key.
+    ("a Starts connector binding in BrokerCoordinates mode", 2948),
+];
 
 /// Each check of the SQLite build, by key and issue.
 fn observed() -> BTreeSet<(String, u32)> {
