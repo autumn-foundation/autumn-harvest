@@ -570,6 +570,46 @@ impl FailedDelivery<'_> {
     }
 }
 
+/// The replay context of the run `execution`, with each value that its row
+/// holds and its history does not.
+///
+/// The query replay and the awaitables report both build it, so both replay
+/// the run as the worker ran it. The values are these:
+///
+/// - The `execution_timeout` and the `deadline_at`. A workflow with an
+///   execution timeout records a deadline probe on each call of
+///   `should_continue_as_new()`. Without the budget, `ctx.deadline()` is
+///   `None`, the probe stays unconsumed, and the next replayed command
+///   diverges.
+/// - The parent id, the start source, the type name and the business
+///   `workflow_id`, which `ctx.info()` reports.
+/// - The context headers. A workflow that branches on a header takes the
+///   branch of the run only with them.
+pub(super) fn row_replay_context(
+    runtime: &super::HarvestApiRuntime,
+    exec_id: ExecutionId,
+    events: Vec<autumn_harvest::WorkflowEvent>,
+    execution: &autumn_harvest::models::WorkflowExecution,
+    context_headers: std::collections::HashMap<String, String>,
+) -> WorkflowContext {
+    WorkflowContext::for_replay_with_state_and_history_policy(
+        exec_id,
+        events,
+        runtime.registry.shared_state(),
+        runtime.registry.history_policy(),
+    )
+    .with_execution_timeout(execution.execution_timeout)
+    .with_deadline(execution.deadline_at)
+    .with_parent_execution_id(execution.parent_id.map(ExecutionId::from_uuid))
+    .with_start_provenance(autumn_harvest::types::StartProvenance::from_row(
+        execution.start_source.as_deref(),
+        execution.continued_from_exec_id,
+    ))
+    .with_workflow_name(execution.workflow_name.clone())
+    .with_workflow_id(execution.workflow_id.clone())
+    .with_context_headers(context_headers)
+}
+
 /// Hydrate a workflow context by replaying its history into the workflow
 /// handler long enough for it to register its query handlers.
 // One linear context setup. A split would only move the lines.
@@ -710,35 +750,19 @@ async fn hydrate_or_project(
     // released, 410). It runs before the history moves into the context below.
     let sealed = terminal && history_reached_terminal_seal(&history.events);
 
-    let ctx = WorkflowContext::for_replay_with_state_and_history_policy(
+    // The replay reads the run headers. A header-branching workflow takes the
+    // branch of the run only with them.
+    let context_headers = api_state
+        .payload_codecs()
+        .decode_headers_opt(execution.context_headers.as_ref())
+        .map_err(|_| map_error(undecodable_stored_payload()))?;
+    let ctx = row_replay_context(
+        &runtime,
         target,
         history.events,
-        runtime.registry.shared_state(),
-        runtime.registry.history_policy(),
-    )
-    // Thread the execution row's execution_timeout / deadline_at into the query replay context. A
-    // workflow with an execution_timeout records a `__harvest_deadline_probe` side-effect on each
-    // call to `should_continue_as_new()`. Without the budget here, `ctx.deadline()` is None. The
-    // deadline branch then returns before its tolerant clock read, and the recorded probe stays
-    // unconsumed. That diverges the next replayed command, or makes the terminal drift check
-    // (`has_unconsumed_history` below) return a spurious 410.
-    .with_execution_timeout(execution.execution_timeout)
-    .with_deadline(execution.deadline_at)
-    // Thread the execution row's parent id so a query replayed on a child run reports the spawning
-    // parent via `ctx.info().parent_execution_id`. Like execution_timeout/deadline_at above, the
-    // column lives on the execution row and not in history. So the parent comes from the row too.
-    .with_parent_execution_id(execution.parent_id.map(ExecutionId::from_uuid))
-    // The query replays the body, so it needs the row's start source.
-    .with_start_provenance(autumn_harvest::types::StartProvenance::from_row(
-        execution.start_source.as_deref(),
-        execution.continued_from_exec_id,
-    ))
-    // Thread the workflow type name and the business `workflow_id` from the execution row. A
-    // replayed query then reports the real `ctx.info().workflow_type` / `ctx.info().workflow_id`.
-    // Both live on the row and not in history. Without them, a query handler or a workflow that
-    // branched on them during the drive sees "".
-    .with_workflow_name(execution.workflow_name.clone())
-    .with_workflow_id(execution.workflow_id.clone());
+        &execution,
+        context_headers,
+    );
 
     // Seed declarative query handlers (registered via `.queries(queries![...])`)
     // before replaying, so execute_query_with_args can find them.

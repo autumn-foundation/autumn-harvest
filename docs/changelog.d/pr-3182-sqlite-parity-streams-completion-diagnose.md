@@ -451,3 +451,14 @@ next sweep. Each slot fires its schedule once. The new
 `held_by_another_process` in `autumn-harvest-sqlite` does the probe.
 Tests: the `sqlite_plugin_processes` suite, and the
 `a_probe_*` cases of `single_writer_lock`.
+
+**A Postgres query replay reads the context headers of the run.** The
+query route replayed a run without its stored `context_headers`, so a
+workflow that branches on a header took the wrong branch, and its query
+answered from that branch. The query replay and the awaitables report now
+build their replay context in one helper, `row_replay_context`, which
+decodes the headers through the payload codecs. SQLite already passed the
+headers. Tests: `a_query_replays_with_the_context_headers` and
+`the_awaitables_replay_reads_the_context_headers` in
+`query_integration`, `awaitables_integration` and the
+`context_headers_parity` module of the SQLite plugin suite.
