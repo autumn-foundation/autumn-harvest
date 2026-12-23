@@ -2080,6 +2080,7 @@ pub async fn run_workflow_with_state_history_policy_and_caps(
         metrics,
         default_activity_retry_policy,
         default_activity_start_to_close,
+        CycleRouter::Global,
     );
     drive_workflow(ctx, handler, input, span_meta).await
 }
@@ -2272,7 +2273,7 @@ pub async fn run_workflow_lending_history_keep(
 
 /// Where the context of a lent cycle finds the router of a non-default child
 /// placement.
-enum CycleRouter {
+pub(crate) enum CycleRouter {
     /// The process-global router, as a context with no threaded router reads.
     Global,
     /// This router, or none. The context never reads the process-global
@@ -2342,14 +2343,12 @@ async fn lend_cycle(
             metrics,
             default_activity_retry_policy,
             default_activity_start_to_close,
+            router,
         );
         // A declared cap of an activity raises the global input cap. It never
         // lowers it.
         for (name, bytes) in activity_input_caps {
             ctx = ctx.with_activity_input_override(name, *bytes);
-        }
-        if let CycleRouter::Placement(router) = router {
-            ctx = ctx.with_placement_router(router);
         }
         // A typed call then resolves the operator override, as on a Postgres
         // worker.
@@ -2392,6 +2391,7 @@ pub(crate) fn default_task_context(
         std::sync::Arc::new(NoOpMetrics),
         None,
         None,
+        CycleRouter::Global,
     )
 }
 
@@ -2399,6 +2399,10 @@ pub(crate) fn default_task_context(
 ///
 /// Shared by [`run_workflow_with_state_history_policy_and_caps`] and the
 /// worker's resident path (issue #1798), so both build the same context.
+///
+/// `router` places a non-default child. It goes on the context before the
+/// declarative handlers register, so an update handler places a child with
+/// the same router as the body.
 #[allow(clippy::too_many_arguments, clippy::implicit_hasher)]
 pub(crate) fn build_task_context(
     exec_id: ExecutionId,
@@ -2419,8 +2423,9 @@ pub(crate) fn build_task_context(
     metrics: std::sync::Arc<dyn MetricsRecorder>,
     default_activity_retry_policy: Option<crate::policy::RetryPolicy>,
     default_activity_start_to_close: Option<std::time::Duration>,
+    router: CycleRouter,
 ) -> WorkflowContext {
-    let ctx = WorkflowContext::for_replay_with_state_and_history_policy(
+    let mut ctx = WorkflowContext::for_replay_with_state_and_history_policy(
         exec_id,
         history,
         state,
@@ -2468,6 +2473,12 @@ pub(crate) fn build_task_context(
         default_activity_retry_policy,
         default_activity_start_to_close,
     );
+    // An update handler copies the router of the context when it registers.
+    // So the router goes in first, and the handler places a child as the
+    // body does.
+    if let CycleRouter::Placement(router) = router {
+        ctx = ctx.with_placement_router(router);
+    }
 
     // Auto-register declarative handlers before any workflow code runs.
     // This satisfies the AC: "authors do not call ctx.register_*_handler in

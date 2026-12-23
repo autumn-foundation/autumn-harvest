@@ -611,3 +611,17 @@ bulk replay counts the row as a failure with the same text. Tests:
 `a_single_replay_of_a_dead_letter_whose_run_is_gone_is_404` and
 `a_bulk_replay_counts_a_dead_letter_whose_run_is_gone_as_a_failure`, on
 both backends.
+
+**An update handler keeps the placement router of its run.** A
+declarative update handler got a context with no shard router. So a
+non-default child placement from the handler read the process router, or
+got the `Config` refusal, while the body placed the child. The handler
+context now copies the router of the run. A lent cycle, which the SQLite
+drive uses, also threads its router before its handlers register. A
+replay with a candidate router gives the router to its handlers too.
+Tests: `an_update_handler_keeps_the_threaded_placement_router`,
+`an_update_handler_keeps_the_explicit_shard_router`,
+`the_declarative_update_fallback_keeps_the_threaded_router`,
+`a_lent_cycle_update_handler_keeps_the_placement_router`,
+`a_replay_update_handler_keeps_the_candidate_router` and, on SQLite,
+`an_update_handler_keeps_the_placement_router_of_the_drive`.

@@ -268,8 +268,10 @@ impl WorkflowContext {
         // to the origin bits `new_for_handler` would otherwise leave unset.
         let current_shard_id = self.current_shard_id;
         // A context with a threaded router never reads the process router.
-        // Its handler keeps that rule.
+        // Its handler keeps that rule, and places a child with the same
+        // router as the body.
         let global_router_fallback = self.global_router_fallback;
+        let shard_router = self.shard_router.clone();
         // Carryover is frozen in WorkflowStarted, so a handler on a scheduled workflow
         // must observe the same last_completion_result/last_error as the workflow body
         // (issue #488).
@@ -312,6 +314,7 @@ impl WorkflowContext {
                 // Issue #1405: inherit the parent's current shard.
                 inner.current_shard_id = current_shard_id;
                 inner.global_router_fallback = global_router_fallback;
+                inner.shard_router.clone_from(&shard_router);
                 // Issue #698: inherit the spawning parent's execution id.
                 inner.parent_execution_id = parent_execution_id;
                 inner.start_provenance = start_provenance;
@@ -395,6 +398,7 @@ impl WorkflowContext {
                 // Issue #1405: inherit the parent's current shard.
                 inner.current_shard_id = self.current_shard_id;
                 inner.global_router_fallback = self.global_router_fallback;
+                inner.shard_router.clone_from(&self.shard_router);
                 // Issue #698: inherit the spawning parent's execution id so
                 // `ctx.info().parent_execution_id` is visible inside the handler.
                 inner.parent_execution_id = self.parent_execution_id;
