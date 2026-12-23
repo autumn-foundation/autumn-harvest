@@ -703,3 +703,16 @@ transaction keeps at most 256 runs again. Tests:
 **The SQLite list filter helpers keep their own doc comments.** The doc
 of `triage_terms` sat above `progress_term`, and `triage_terms` had none.
 Each function now has its own doc. No code changes.
+
+**A miss through the SQLite inbox is not final inside the grace window.**
+The owner of a slot file answered an op for a run that the file did not
+hold yet with a miss. The file kept the miss as applied, and the control
+row stayed DONE. So each retry of the relay read the same miss, and a run
+that appeared inside the grace window never got the request. Now the relay
+puts a miss back to PENDING while the window is open, at most once a
+retry. The file runs the op again over a stored miss, and keeps each other
+outcome final. After the window, the request fails `target_unknown` as
+before. Tests: `a_missed_inbox_row_applies_once_its_run_exists`,
+`a_miss_inside_the_grace_window_reaches_a_late_run` and
+`a_miss_after_the_grace_window_is_final`. The relay and the inbox exist
+only in SQLite slot mode, so Postgres has no twin.

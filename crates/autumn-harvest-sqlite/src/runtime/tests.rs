@@ -1376,7 +1376,7 @@ mod empty_queue_tests {
 /// file again. An apply that delivered stays final: a third apply changes
 /// nothing.
 mod inbox_miss_tests {
-    use autumn_harvest::{ExecutionId, WorkflowEvent};
+    use autumn_harvest::ExecutionId;
     use serde_json::json;
 
     use crate::runtime::SqliteRuntime;
@@ -1392,12 +1392,15 @@ mod inbox_miss_tests {
         }
     }
 
-    fn signals(rt: &SqliteRuntime, exec: ExecutionId) -> usize {
-        rt.load_history(exec)
+    /// The signals staged for `exec`.
+    fn signals(rt: &SqliteRuntime, exec: ExecutionId) -> i64 {
+        rt.conn
+            .query_row(
+                "SELECT COUNT(*) FROM harvest_signals WHERE exec_id = ?1",
+                [exec.to_string()],
+                |row| row.get(0),
+            )
             .unwrap()
-            .iter()
-            .filter(|event| matches!(event, WorkflowEvent::SignalReceived { .. }))
-            .count()
     }
 
     #[test]

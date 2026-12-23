@@ -536,7 +536,8 @@ applies it once, and the relay reads the outcome. A fan-out by workflow id
 reads a file that a sibling process drives through a reader of this
 process. A standby process relays the requests of its slot files too: it
 reads the control file through a reader, and sends an op for it through the
-inbox. Each drain resumes after
+inbox. A miss inside the grace window is not final, so a run that
+appears late still gets the op. Each drain resumes after
 the last row of the drain before, so pending awaits of live runs never hide
 a later row. DONE rows stay for
 `rpo_secs + lease_secs`, so the first open after a takeover re-applies the

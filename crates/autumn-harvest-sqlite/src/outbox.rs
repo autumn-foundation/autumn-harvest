@@ -464,6 +464,19 @@ impl InboxOutcome {
         !matches!(self, Self::Await(AwaitAnswer::Pending))
     }
 
+    /// Whether the outcome is a miss: the file held no run with the id. A
+    /// miss changes nothing in the file. The run can still appear later,
+    /// so a second apply of the row reads the file again.
+    #[must_use]
+    pub const fn is_miss(&self) -> bool {
+        matches!(
+            self,
+            Self::Signal(SignalAnswer::NotFound)
+                | Self::Cancel(CancelAnswer::NotFound)
+                | Self::Await(AwaitAnswer::NotFound)
+        )
+    }
+
     /// Tombstone each payload field that the JSON form `outcome` of an
     /// outcome holds. Returns how many fields changed.
     ///

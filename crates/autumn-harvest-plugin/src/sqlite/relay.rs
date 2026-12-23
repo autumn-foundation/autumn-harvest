@@ -15,7 +15,9 @@
 //! - It delivers in the target file, through the driver of that file. A
 //!   file that another process or host drives gets the op through the
 //!   inbox of the control database. The owner applies it, and the relay
-//!   reads the outcome on a later try.
+//!   reads the outcome on a later try. Inside the grace window, a miss of
+//!   the owner is not final. The relay puts the row back, so a run that
+//!   appears late still gets the op.
 //! - It needs no driver of the control file. A standby process drives slot
 //!   files, so it relays too. It reads the control file through a front
 //!   handle, and sends each op for that file through the inbox.
@@ -62,7 +64,7 @@ use super::driver::Command;
 use super::fleet::HarvestFleet;
 use super::front::CONTROL_KEY;
 use super::handle::HarvestSqlite;
-use super::inbox::Inbox;
+use super::inbox::{Inbox, Settled};
 use super::slots::{ExecTarget, exec_target, key_of};
 
 /// The most requests that one pass of a driver hands to the relay. Each
@@ -451,7 +453,7 @@ impl Relay {
                 key: key.clone(),
             };
             async move {
-                match self.apply(place, inbox_id(request, exec), op).await {
+                match self.apply(place, request, exec, op).await {
                     Some(InboxOutcome::Signal(answer)) => Some(answer),
                     _ => None,
                 }
@@ -524,7 +526,7 @@ impl Relay {
         let delivered = || Decision::Record(WorkflowEvent::ExternalCancelDelivered { cancel_id });
         let cancel = |place: Located, exec: ExecutionId| async move {
             let op = InboxOp::Cancel { target: exec };
-            match self.apply(place, inbox_id(request, exec), op).await {
+            match self.apply(place, request, exec, op).await {
                 Some(InboxOutcome::Cancel(answer)) => Some(answer),
                 _ => None,
             }
@@ -595,7 +597,7 @@ impl Relay {
                 await_id,
                 target: run,
             };
-            match self.apply(place, inbox_id(request, run), op).await {
+            match self.apply(place, request, run, op).await {
                 Some(InboxOutcome::Await(AwaitAnswer::Outcome(event))) => {
                     return Decision::Record(event);
                 }
@@ -609,33 +611,61 @@ impl Relay {
         Decision::Pending
     }
 
-    /// Run `op` in the file at `place`. `None` keeps the request pending.
+    /// Run `op` of `request` on the run `exec`, in the file at `place`.
+    /// `None` keeps the request pending.
     ///
     /// A file of this process runs the op through its driver. A file that
     /// another process or host drives gets the op through the inbox. The
     /// first try posts it. A later try reads the outcome of the owner.
-    async fn apply(&self, place: Located, id: String, op: InboxOp) -> Option<InboxOutcome> {
+    async fn apply(
+        &self,
+        place: Located,
+        request: &ExternalRequest,
+        exec: ExecutionId,
+        op: InboxOp,
+    ) -> Option<InboxOutcome> {
         match place {
             Located::File(file) => file
                 .run(move |runtime| runtime.run_inbox_op(&op))
                 .await
                 .ok()?
                 .ok(),
-            Located::Elsewhere(remote) => self.through_inbox(&id, &remote, &op).await,
+            Located::Elsewhere(remote) => {
+                let id = inbox_id(request, exec);
+                self.through_inbox(&id, &remote, &op, self.in_grace(request))
+                    .await
+            }
             Located::Absent | Located::Uninspected => None,
         }
+    }
+
+    /// Whether the grace window of `request` is still open. The caller
+    /// file fails a request `target_unknown` only after it.
+    fn in_grace(&self, request: &ExternalRequest) -> bool {
+        let now_us = jiff::Timestamp::now().as_microsecond();
+        !autumn_harvest_sqlite::grace_expired(request.requested_at_us, now_us, self.grace)
     }
 
     /// The outcome of the inbox row `id`, once its owner applied it. Until
     /// then, post the row. A second post changes nothing.
     ///
     /// A pending row marks its request as waiting, so the next commit on
-    /// the control database ends the retry wait of the request.
-    async fn through_inbox(&self, id: &str, remote: &Remote, op: &InboxOp) -> Option<InboxOutcome> {
+    /// the control database ends the retry wait of the request. With
+    /// `in_grace`, a miss puts the row back to PENDING, and the request
+    /// waits for the plain retry. So the owner reads its file again for a
+    /// run that appears late, at most once a retry.
+    async fn through_inbox(
+        &self,
+        id: &str,
+        remote: &Remote,
+        op: &InboxOp,
+        in_grace: bool,
+    ) -> Option<InboxOutcome> {
         let inbox = self.inbox.get()?;
-        match inbox.outcome(id).await {
-            Ok(Some(outcome)) => return Some(outcome),
-            Ok(None) => {}
+        match inbox.settled(id, in_grace).await {
+            Ok(Settled::Final(outcome)) => return Some(outcome),
+            Ok(Settled::Rearmed) => return None,
+            Ok(Settled::Open) => {}
             Err(error) => {
                 tracing::warn!(%error, "the relay cannot read the inbox");
                 return None;
