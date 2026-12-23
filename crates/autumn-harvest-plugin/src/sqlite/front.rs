@@ -1362,7 +1362,7 @@ mod tests {
     use serde_json::json;
     use tokio_util::sync::CancellationToken;
 
-    use super::super::driver::{Driver, Registry, Retention};
+    use super::super::driver::{Driver, Registry, Retention, SignalWithStartParams};
     use super::super::handle::Catalog;
     use super::super::inbox::ControlInbox;
     use super::*;
@@ -1854,5 +1854,162 @@ mod tests {
         assert_eq!(queue, sent.queue);
         assert_eq!(start_source, sent.start_source);
         assert_eq!(start_source_ref, sent.start_source_ref);
+    }
+
+    /// Stands in for the durable agent: it takes one entity op and ends.
+    #[workflow]
+    async fn agent(ctx: &WorkflowContext, _input: Value) -> Result<Value, String> {
+        ctx.wait_for_signal(autumn_harvest::entity::ENTITY_OP_SIGNAL)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// The registry of [`Served`]: the query workflow and the agent stand-in.
+    fn served_registry() -> Registry {
+        Registry {
+            workflows: vec![queried_info(), agent_info()],
+            ..Registry::empty()
+        }
+    }
+
+    /// A driver of a control file, its inbox drain, and a front handle of
+    /// the same file whose writes go through the inbox.
+    struct Served {
+        harvest: HarvestSqlite,
+        front: HarvestSqlite,
+        driver: Driver,
+        stop: CancellationToken,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Served {
+        async fn start(dir: &std::path::Path) -> Self {
+            let pool = autumn_web::db::create_pool(&autumn_web::config::DatabaseConfig {
+                url: Some(format!("sqlite://{}", dir.join("control.db").display())),
+                ..autumn_web::config::DatabaseConfig::default()
+            })
+            .expect("pool")
+            .expect("a url gives a pool");
+            let inbox = Arc::new(
+                Inbox::open(pool, Duration::from_secs(40))
+                    .await
+                    .expect("the inbox table"),
+            );
+            let registry = served_registry();
+            let path = dir.join("control.harvest.db");
+            let runtime = Driver::open(&path, &registry).expect("open");
+            let retention = Arc::new(Retention::new(&registry.retention));
+            let driver = Driver::start(
+                runtime,
+                Duration::from_millis(20),
+                Arc::clone(&retention),
+                None,
+            );
+            let catalog = Arc::new(Catalog::of(&registry));
+            let reader = autumn_harvest_sqlite::SqliteReader::open(&path).expect("a reader");
+            let harvest = HarvestSqlite::new(
+                driver.sender.clone(),
+                reader,
+                path.clone(),
+                Arc::clone(&catalog),
+                Arc::clone(&retention),
+                Arc::clone(&driver.hub),
+            );
+            let front = HarvestSqlite::front(
+                path,
+                catalog,
+                registry.codecs.clone(),
+                retention,
+                Front::new(Arc::clone(&inbox), CONTROL_KEY.to_owned(), -1),
+            );
+            let stop = CancellationToken::new();
+            let task = ControlInbox::new(harvest.clone(), inbox)
+                .spawn(Duration::from_millis(20), stop.clone());
+            Self {
+                harvest,
+                front,
+                driver,
+                stop,
+                task,
+            }
+        }
+
+        /// The start source and its reference of the run `exec`.
+        fn start_source_of(&self, exec: ExecutionId) -> (Option<String>, Option<String>) {
+            rusqlite::Connection::open(self.harvest.path())
+                .unwrap()
+                .query_row(
+                    "SELECT start_source, start_source_ref FROM harvest_executions \
+                     WHERE exec_id = ?1",
+                    [exec.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap()
+        }
+
+        async fn stop(self) {
+            self.stop.cancel();
+            self.task.await.expect("the control loop");
+            self.driver.shutdown().await;
+        }
+    }
+
+    /// A webhook or a connector starts a run with signal-with-start on a
+    /// front. The driver starts the run, and the run keeps the start source
+    /// and the reference of the trigger, as on the driver process.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_front_signal_with_start_keeps_the_start_source_of_a_trigger() {
+        let dir = tempfile::tempdir().unwrap();
+        let served = Served::start(dir.path()).await;
+        let started = served
+            .front
+            .signal_with_start_state(SignalWithStartParams {
+                workflow_name: "queried".to_owned(),
+                workflow_id: "hooked".to_owned(),
+                input: json!(0),
+                reuse_policy: WorkflowIdReusePolicy::AllowDuplicate,
+                signal_name: "go".to_owned(),
+                signal_payload: json!({ "delivery": 7 }),
+                idempotency_key: None,
+                queue: None,
+                start_source: Some(autumn_harvest::StartSource::Webhook),
+                start_source_ref: Some("delivery-7".to_owned()),
+            })
+            .await
+            .expect("the front signal-with-start");
+        assert!(started.outcome.started_fresh, "{started:?}");
+        assert!(started.outcome.signal_delivered, "{started:?}");
+        assert_eq!(
+            served.start_source_of(started.outcome.exec_id),
+            (Some("webhook".to_owned()), Some("delivery-7".to_owned()))
+        );
+        served.stop().await;
+    }
+
+    /// `agent::send` on a front with no run of the agent starts the run
+    /// through the driver, and stages the op there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_send_on_a_front_starts_the_agent_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let served = Served::start(dir.path()).await;
+        let id = autumn_harvest_agent::AgentId::new("helper", "one").expect("an agent id");
+        let message: autumn_harvest_agent::UserMessage =
+            serde_json::from_value(json!({ "text": "hello" })).expect("a message");
+        let op = autumn_harvest_agent::AgentOp::UserMessage(message);
+        let sent = super::super::agent::send(&served.front, &id, &op, None)
+            .await
+            .expect("the front send");
+        assert!(sent.started_fresh, "{sent:?}");
+        assert!(sent.signal_delivered, "{sent:?}");
+        let described = served
+            .harvest
+            .describe(sent.exec_id)
+            .await
+            .expect("the run of the agent");
+        assert_eq!(
+            described.summary.workflow_id.into_value().as_deref(),
+            Some(id.as_str())
+        );
+        served.stop().await;
     }
 }
