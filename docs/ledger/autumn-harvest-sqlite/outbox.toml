@@ -42,7 +42,7 @@ kind = ["read"]
 tables = ["harvest_events"]
 measured = "unmeasured"
 
-["applied_outcome"]
+["applied_row"]
 driver = "per_task"
 backend = ["sqlite"]
 kind = ["read"]
@@ -68,4 +68,25 @@ driver = "per_task"
 backend = ["sqlite"]
 kind = ["write"]
 tables = ["harvest_inbox_reapplied"]
+measured = "unmeasured"
+
+["applied_before"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_inbox_applied"]
+measured = "unmeasured"
+
+["erase_applied"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_inbox_applied"]
+measured = "unmeasured"
+
+["forget_applied"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_inbox_applied"]
 measured = "unmeasured"

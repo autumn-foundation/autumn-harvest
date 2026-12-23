@@ -20,11 +20,17 @@
 //!
 //! A tenant file and a lone file have no slot. They start each target in
 //! themselves, so their erasure lists no target elsewhere.
+//!
+//! The inbox of the control database keeps the outcome of each relayed
+//! await, with the output of its target. After the files, the route
+//! tombstones that output for each erased run, as each file does for its
+//! applied set. Each row stays, so a retry of the relay still reads a final
+//! outcome.
 
 use std::collections::HashSet;
 
 use autumn_harvest::ExecutionId;
-use autumn_harvest::erase::{EraseOutcome, TriggerTargetCascade};
+use autumn_harvest::erase::{EraseFailure, EraseOutcome, TriggerTargetCascade};
 use autumn_harvest::types::ShardId;
 use autumn_harvest_sqlite::TriggerTargetElsewhere;
 use autumn_web::db::fleet::FleetError;
@@ -72,6 +78,37 @@ pub(super) async fn reach(
             Ok(None) => {}
             Err(why) => entry.report_unreached(outcome, &why),
         }
+    }
+}
+
+/// Tombstone the output that the inbox of the control database holds for
+/// each run that `outcome` erased.
+///
+/// A failure joins the failures of the root, so the caller sees that a copy
+/// of the output stays. An app with no inbox has nothing to erase.
+pub(super) async fn erase_inbox_outcomes(state: &ApiState, outcome: &mut EraseOutcome) {
+    let Some(inbox) = state.fleet.get().and_then(HarvestFleet::inbox) else {
+        return;
+    };
+    let mut runs = Vec::new();
+    erased_runs(outcome, &mut runs);
+    if let Err(reason) = inbox.erase_outcomes(&runs).await {
+        outcome.failures.push(EraseFailure {
+            execution_id: outcome.execution_id.clone(),
+            reason: format!("the inbox of the control database keeps an await outcome: {reason}"),
+        });
+    }
+}
+
+/// Add the id of each run that `outcome` erased to `runs`: the root, each
+/// child and each trigger target, at each depth.
+fn erased_runs(outcome: &EraseOutcome, runs: &mut Vec<String>) {
+    runs.push(outcome.execution_id.clone());
+    for child in &outcome.children {
+        erased_runs(child, runs);
+    }
+    for target in &outcome.trigger_targets {
+        erased_runs(&target.outcome, runs);
     }
 }
 

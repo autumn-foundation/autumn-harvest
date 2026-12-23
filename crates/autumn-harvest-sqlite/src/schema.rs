@@ -1576,12 +1576,16 @@ CREATE INDEX IF NOT EXISTS idx_harvest_completion_deliveries_due
 -- file applies an inbox row and adds its row here in one transaction. So a
 -- second apply of the row reads the stored outcome and changes nothing.
 -- `outcome` holds the JSON of the outcome. `applied_at` holds epoch
--- milliseconds. The table is new, so `CREATE TABLE IF NOT EXISTS` adds it to
--- an older file.
+-- milliseconds. `target` names the run whose data the outcome holds, so an
+-- erasure of that run finds the row. It is NULL for an outcome with no
+-- payload. The table is new, so `CREATE TABLE IF NOT EXISTS` adds it to an
+-- older file, and `migrate` adds `target` and the indexes. Postgres has no
+-- twin: its relay applies each op on the shard of the target.
 CREATE TABLE IF NOT EXISTS harvest_inbox_applied (
     delivery_id TEXT    PRIMARY KEY,
     outcome     TEXT    NOT NULL,
-    applied_at  INTEGER NOT NULL
+    applied_at  INTEGER NOT NULL,
+    target      TEXT
 );
 
 -- The newest ownership epoch under which this file re-applied the DONE rows
@@ -1787,6 +1791,10 @@ use crate::error::SqliteResult;
 ///   0, so an old row is not blocked.
 /// - **context headers** — `harvest_executions.context_headers`. It is
 ///   nullable, so an old run has no headers.
+/// - **inbox applied target** — `harvest_inbox_applied.target`. It is
+///   nullable, so an old row has no target, and an erasure leaves it as it
+///   is. Retention removes such a row once the inbox of the control
+///   database no longer holds it.
 ///
 /// # Errors
 ///
@@ -1890,18 +1898,53 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
     add_triage_hold_columns(conn)?;
     add_sla_columns(conn)?;
     add_start_marker(conn)?;
-    // issue #1977: the verified tenant of a run.
+    add_tenant_column(conn)?;
+    add_chain_columns(conn)?;
+    add_completion_callbacks(conn)?;
+    add_nd_block_columns(conn)?;
+    add_context_headers(conn)?;
+    add_inbox_applied_target(conn)?;
+    widen_ledger_model_check(conn)
+}
+
+/// Add the verified tenant of a run to an older file. An old row has no
+/// tenant.
+fn add_tenant_column(conn: &Connection) -> SqliteResult<()> {
     add_column_if_absent(
         conn,
         "harvest_executions",
         "tenant",
         "ALTER TABLE harvest_executions ADD COLUMN tenant TEXT",
     )?;
-    add_chain_columns(conn)?;
-    add_completion_callbacks(conn)?;
-    add_nd_block_columns(conn)?;
-    add_context_headers(conn)?;
-    widen_ledger_model_check(conn)
+    Ok(())
+}
+
+/// Add the target run of an applied inbox row to an older file, and the
+/// indexes that erasure and retention read. An old row has no target. A
+/// connection with no applied set, as in a migration test, changes nothing.
+fn add_inbox_applied_target(conn: &Connection) -> SqliteResult<()> {
+    let has_table: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master \
+           WHERE type = 'table' AND name = 'harvest_inbox_applied')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_table {
+        return Ok(());
+    }
+    add_column_if_absent(
+        conn,
+        "harvest_inbox_applied",
+        "target",
+        "ALTER TABLE harvest_inbox_applied ADD COLUMN target TEXT",
+    )?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_harvest_inbox_applied_target \
+           ON harvest_inbox_applied (target) WHERE target IS NOT NULL; \
+         CREATE INDEX IF NOT EXISTS idx_harvest_inbox_applied_at \
+           ON harvest_inbox_applied (applied_at);",
+    )?;
+    Ok(())
 }
 
 /// Add the ambient context headers of a run to an older file. An old run
