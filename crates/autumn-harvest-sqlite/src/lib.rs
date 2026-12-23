@@ -1063,6 +1063,7 @@ mod entity_state;
 mod erase;
 mod error;
 mod external_task;
+mod fairness;
 pub mod fence;
 mod filter_expr;
 pub mod fleet_epoch;
@@ -1160,11 +1161,11 @@ pub use crate::llm_ledger::LlmLedgerRow;
 pub use crate::lock::{FileWriterLock, held_by_another_process};
 pub use crate::operator::{
     BufferedSignal, ChildRun, CountFilter, ExecutionCount, PendingTask, PendingTimer, PendingWork,
-    QueueTaskCounts, TimedEvent,
+    QUEUE_DEMAND_SAMPLE_CAP, QueueDemand, QueueTaskCounts, TimedEvent,
 };
 pub use crate::outbox::{
     AwaitAnswer, CancelAnswer, ExternalRequest, ExternalRequestKind, InboxOp, InboxOutcome,
-    SignalAnswer, grace_expired, tombstone_fields,
+    SignalAnswer, grace_expired, tombstone_fields, tombstone_listed, tombstone_pointer,
 };
 pub use crate::overlay_log::SqliteConnector;
 #[doc(hidden)]

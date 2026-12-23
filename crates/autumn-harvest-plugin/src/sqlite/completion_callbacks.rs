@@ -28,6 +28,7 @@
 use std::time::Duration;
 
 use autumn_harvest::audit::{OP_CALLBACK_REDRIVE, STATUS_FAILED, TARGET_CALLBACK_DELIVERY};
+use autumn_harvest::completion_callback::DeliveryRedriveOutcome;
 use autumn_harvest_sqlite::{COMPLETION_DELIVERY_BATCH, DeliveryReport};
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
@@ -39,8 +40,8 @@ use serde::Deserialize;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::HarvestSqliteError;
 use super::api::{ApiState, map_error, parse_exec};
+use super::front::RedriveCompletionDelivery;
 use super::handle::HarvestSqlite;
 use super::ops::{Audit, audit_row};
 use crate::api::{CompletionDeliveryResponse, HarvestApiState, RedriveCompletionDeliveryResponse};
@@ -226,12 +227,13 @@ async fn redrive_delivery(
     let Ok(delivery) = uuid::Uuid::parse_str(&delivery_id) else {
         return Err(crate::api::unknown_delivery(&delivery_id));
     };
+    // A front sends the redrive to the driver of the file.
     let result = state
         .handle()?
-        .run(move |runtime| runtime.redrive_completion_delivery(exec, delivery))
+        .forward(RedriveCompletionDelivery { exec, delivery })
         .await
-        .map_err(map_error)
-        .and_then(|outcome| outcome.map_err(|error| map_error(HarvestSqliteError::from(error))));
+        .map(DeliveryRedriveOutcome::from)
+        .map_err(map_error);
     let (status, summary) = match &result {
         Ok(outcome) => crate::api::redrive_audit(outcome, &delivery_id),
         Err(error) => (STATUS_FAILED, Some(error.to_string())),

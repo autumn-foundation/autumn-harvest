@@ -1176,7 +1176,8 @@ enum Pending {
 ///
 /// A row with a `front` tag that this build cannot read is the op of a
 /// newer front. It gets a refusal, so the front never waits for an answer
-/// that this build cannot give. Any other row that does not parse stays
+/// that this build cannot give. The refusal names the op, and the kind of
+/// a generic write. Any other row that does not parse stays
 /// with a warning, as before.
 fn pending_of(id: &str, json: &str) -> Pending {
     match parse_op(id, json) {
@@ -1186,7 +1187,7 @@ fn pending_of(id: &str, json: &str) -> Pending {
     }
     serde_json::from_str::<serde_json::Value>(json)
         .ok()
-        .and_then(|value| value.get("front")?.as_str().map(ToOwned::to_owned))
+        .and_then(|value| super::front::op_name(&value))
         .map_or(Pending::Unreadable, Pending::UnknownFront)
 }
 

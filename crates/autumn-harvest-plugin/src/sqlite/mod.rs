@@ -74,6 +74,7 @@ mod parity;
 mod pause;
 mod payload_scope;
 mod queue_metrics;
+mod queues;
 mod rate_limits;
 mod reads;
 mod registry;
@@ -1457,7 +1458,8 @@ impl WorkersBoot {
             autumn_web::AutumnError::internal_server_error_msg(format!(
                 "the Harvest SQLite worker registry did not open: {error}"
             ))
-        })?;
+        })?
+        .with_declared(self.declared_queues.clone());
         let registry = Arc::new(registry);
         let _ = handles.workers.set(Arc::clone(&registry));
         if self.front {

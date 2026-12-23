@@ -40,6 +40,14 @@ tables = ["harvest_signals"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/operator.md"
 
+["pending_queue_demand"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_tasks"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/operator.md"
+
 ["pending_tasks"]
 driver = "per_request"
 backend = ["sqlite"]

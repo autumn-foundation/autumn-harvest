@@ -525,7 +525,23 @@ directory `app.harvest-slots`.
   and it sends a start, a signal, a signal by workflow id, a cancel, a
   terminate or an update to the driver process through the inbox. A front start keeps each start
   option, the queue included. A write with no answer in ten seconds
-  answers `503` with `Retry-After`. A refusal keeps the status and the
+  answers `503` with `Retry-After`.
+- **A front forwards these writes too.** Each one runs on the driver
+  process through the same code as a request there. The answer, the
+  effect on the run and the audit row match those of the driver process:
+  - `POST /workflows/{workflow_name}/signal-with-start`, and the
+    signal-with-start of a webhook and of a connector. A new run keeps
+    the start source and the reference of its trigger.
+  - `POST /workflows/{workflow_name}/update-with-start`. The result of
+    the update handler comes back through the inbox.
+  - `POST /workflows/{id}/agent-compensation`, and `agent::send` and
+    `agent::delete` when the agent has no run yet.
+  - `POST /workflows/{id}/completion-deliveries/{delivery_id}/redrive`.
+  - `POST /admin/completion-triggers`.
+- **Other writes are not forwarded yet.** A pause, a resume, a reset, a
+  fork, a schedule edit and the other admin writes answer `503` on a
+  front, with no `Retry-After`, because a retry meets the same front.
+  Send them to the driver process. A refusal keeps the status and the
   JSON body that the driver process answers, schema violations and quota
   fields included. A front needs a control database. See
   [Front processes](sqlite-backend.md#front-processes-issue-2948).
@@ -1359,8 +1375,8 @@ schedules and calendars, erasure, the codec rotation, the metrics and the
 agent routes. A route that the plugin does not serve yet answers `501` and
 links the epic. These are the routes of these groups:
 
-- the queue, build routing and task eligibility routes, and
-  `PATCH /tasks/{id}` (#2948).
+- the build routing and task eligibility routes, and `PATCH /tasks/{id}`
+  (#2948).
 
 The test `route_parity` in the SQLite plugin suite holds this list. It fails
 when a listed route is served, or when a route answers `501` and is not
@@ -1674,6 +1690,35 @@ values differ:
   so it has no task row.
 - `harvest_queue_active_workers` is `1` for each listed queue, because the
   driver is the one worker.
+
+### Queue admin routes
+
+`GET /admin/queue-coverage`, `GET /admin/queues/scaling` and the three
+fairness weight routes keep the Postgres paths, bodies, status codes and
+audit rows. The Postgres read models build each body, so the two backends
+cannot drift on a field.
+
+- The coverage report reads each file as a shard. It counts the `PENDING`
+  tasks of each queue with five sample ids, as on Postgres. A row of the
+  worker registry polls a queue when its `queues` list names it. The row
+  covers a file when its process drives the file, or may drive it. A
+  paused queue goes to `excluded_paused_queues`, and a declared queue with
+  no live poller goes to `unpolled_declared_queues`.
+- A driver whose queue list comes from the code also claims the tasks of a
+  queue that the code does not declare. Its registry row names only the
+  declared queues, so the report can name such a queue as uncovered while
+  the driver runs its tasks (#2948).
+- `GET /admin/queues/scaling` adds the task counts of each file. Its
+  `active_workers` counts the healthy `Active` registry rows that name the
+  queue, as on Postgres. `?format=prometheus` gives the text of
+  `GET /admin/metrics`, but `GET /admin/metrics` still counts the driver as
+  the one worker of each queue.
+- Each file keeps its own fairness weights, as each Postgres shard does. A
+  weight write reaches each file, and a write that misses a file is a
+  `207`. A new key on a queue at the cap of 1,000 overrides is a `409`.
+- A run on SQLite takes no fairness key, so the claim reads no weight.
+  `state` in the answer of `GET /admin/queues/{queue_name}/fairness` is
+  always empty. The fair claim of a key is a gap (#2948).
 
 Describe returns the SLA fields of the Postgres row: `sla` as
 `[seconds, nanoseconds]`, `sla_deadline_at`, `sla_breached` and

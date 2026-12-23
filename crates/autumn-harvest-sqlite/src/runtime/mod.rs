@@ -27,6 +27,7 @@ mod engine_metrics;
 mod erase;
 mod external;
 mod external_outbox;
+mod fairness;
 mod features;
 mod fork;
 mod ledger_export;

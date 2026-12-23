@@ -76,7 +76,8 @@ tokio::task_local! {
 
 tokio::task_local! {
     /// The `Retry-After` seconds of the current request, when a front write
-    /// timed out. [`map_error`] sets it, and [`front_retry_after`] reads it.
+    /// timed out or the file is between two drivers. [`map_error`] sets
+    /// it, and [`front_retry_after`] reads it.
     static RETRY_AFTER: std::cell::Cell<Option<u64>>;
 }
 
@@ -187,7 +188,8 @@ pub fn router(state: ApiState, auth: &dyn Fn(Router<()>) -> Router<()>) -> Route
         .layer(middleware::from_fn(front_retry_after))
 }
 
-/// Add `Retry-After` to a `503` of a front write that timed out.
+/// Add `Retry-After` to a `503` of a front write that timed out, or of a
+/// file between two drivers.
 ///
 /// The error type of a route carries no header. So [`map_error`] notes the
 /// seconds in a task-local of the request, and this layer reads it.
@@ -594,6 +596,7 @@ fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         .merge(super::handlers::routes(flags))
         .merge(super::admin_reads::routes(flags))
         .merge(super::shards::routes(flags))
+        .merge(super::queues::routes(flags))
         .merge(super::status::routes(flags))
         .merge(super::version_reads::routes(flags))
         // `AppBuilder::nest` drops a nested fallback, so a catch-all route
@@ -739,8 +742,10 @@ fn sqlite_error(error: HarvestSqliteError) -> Result<SqliteError, AutumnError> {
             let status = error.http_status();
             AutumnError::service_unavailable_msg(error.to_string()).with_status(status)
         }
-        // No driver answered a front write in time. The client retries.
-        HarvestSqliteError::FrontTimeout { .. } => {
+        // No driver answered a front write in time, or the file is between
+        // two drivers. The client retries.
+        HarvestSqliteError::FrontTimeout { .. }
+        | HarvestSqliteError::DrivenElsewhere { retry: true, .. } => {
             let _ = RETRY_AFTER.try_with(|retry| retry.set(Some(super::front::RETRY_AFTER_SECS)));
             AutumnError::service_unavailable_msg(error.to_string())
         }
@@ -787,7 +792,8 @@ fn map_sqlite_error(error: SqliteError) -> AutumnError {
         | SqliteError::WorkflowPaused { .. }
         | SqliteError::PauseRefused { .. }
         | SqliteError::CalendarExists(_)
-        | SqliteError::DagTriggerRejected { .. } => AutumnError::conflict_msg(message),
+        | SqliteError::DagTriggerRejected { .. }
+        | SqliteError::FairnessCapReached(_) => AutumnError::conflict_msg(message),
         // A handler error and a replay that diverges are `400` on Postgres.
         SqliteError::BlankWorkflowId
         | SqliteError::InvalidTenant(_)
@@ -3199,6 +3205,28 @@ pub(super) fn update_refusal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file between two drivers asks for a retry. A front that does not
+    /// forward the call does not, because a retry meets the same front.
+    #[tokio::test]
+    async fn only_a_driven_elsewhere_that_can_succeed_asks_for_a_retry() {
+        for (retry, expected) in [
+            (true, Some(super::super::front::RETRY_AFTER_SECS)),
+            (false, None),
+        ] {
+            let asked = RETRY_AFTER
+                .scope(std::cell::Cell::new(None), async move {
+                    let error = map_error(HarvestSqliteError::DrivenElsewhere {
+                        key: "slot:00001".to_owned(),
+                        retry,
+                    });
+                    assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
+                    RETRY_AFTER.with(std::cell::Cell::get)
+                })
+                .await;
+            assert_eq!(asked, expected, "retry: {retry}");
+        }
+    }
 
     #[test]
     fn an_unknown_execution_maps_to_404() {

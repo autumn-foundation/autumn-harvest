@@ -142,6 +142,9 @@ pub struct Workers {
     owners: Option<Arc<dyn SlotOwnershipStore>>,
     /// The worker id of this process.
     self_id: String,
+    /// The queues that the code declares. The queue coverage report names
+    /// each one that no live worker polls.
+    declared: Vec<String>,
 }
 
 impl Workers {
@@ -177,7 +180,20 @@ impl Workers {
                 .collect(),
             owners,
             self_id,
+            declared: Vec::new(),
         })
+    }
+
+    /// The registry with the queues that the code declares.
+    #[must_use]
+    pub(super) fn with_declared(mut self, declared: Vec<String>) -> Self {
+        self.declared = declared;
+        self
+    }
+
+    /// The queues that the code declares.
+    pub(super) fn declared(&self) -> &[String] {
+        &self.declared
     }
 
     /// The health of `row` on the clock of this process.

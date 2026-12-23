@@ -284,7 +284,10 @@ pub struct UpdateWithStart<'a> {
 }
 
 /// The result of [`SqliteRuntime::update_with_start`](crate::SqliteRuntime::update_with_start).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// A front process reads it in its JSON form, from the answer of the
+/// driver of the file.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct UpdateWithStartOutcome {
     /// The run that holds the update.
@@ -338,7 +341,10 @@ pub struct SignalWithStart<'a> {
 }
 
 /// The result of [`SqliteRuntime::signal_with_start`](crate::SqliteRuntime::signal_with_start) (issue #2028).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// A front process reads it in its JSON form, from the answer of the
+/// driver of the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SignalWithStartOutcome {
     /// The run that holds the signal.
     pub exec_id: ExecutionId,

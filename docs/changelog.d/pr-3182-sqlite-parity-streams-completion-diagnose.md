@@ -1222,6 +1222,21 @@ origin. So the origin filter of the schedule run history missed the run.
 `trigger_dag` now records the origin and no slot, as on Postgres. Test:
 `a_trigger_records_the_manual_trigger_origin`.
 
+**A SQLite front forwards the with-start writes and the completion
+writes.** A front answered `503` to signal-with-start, update-with-start,
+the compensation route, a completion redrive and a completion trigger, and
+so did the webhook and connector triggers and `agent::send` with no run.
+Each one now goes through the inbox as one generic `write` op. The driver
+runs the one copy of the write, so the answer, the effect on the run and
+the audit row match the driver process. An update-with-start brings the
+handler result back. A trigger keeps its start source and reference. The
+op and the answer list the pointers of their payload fields, and an
+erasure tombstones them. A driver of an older build refuses an unknown
+write kind at once, and names it. A `503` for a file between two drivers
+now has `Retry-After`. A front write that is not forwarded has none,
+because a retry meets the same front. Tests: the front write tests of
+`sqlite_plugin_processes` and the front unit tests.
+
 **SQLite encodes the run columns under column encoding.** On Postgres,
 `encode_payload_columns` encodes the input, the output and the memo of a
 run and each signal payload. On SQLite these columns held plain values,
@@ -1236,6 +1251,15 @@ context headers, the task rows, the schedule inputs and the start buffers
 stay plain (#2945). Tests: the `payload_codec` suite of the SQLite crate,
 `the_sweep_re_encrypts_the_run_columns` and `payload_codec_parity` of
 `sqlite_plugin`.
+
+**The SQLite plugin serves the queue coverage, scaling and fairness weight
+routes.** `GET /admin/queue-coverage`, `GET /admin/queues/scaling` and the
+three `/admin/queues/{queue_name}/fairness` routes keep the Postgres
+bodies, status codes and audit rows. The coverage report reads each file
+as a shard and the worker registry for the pollers. Each file stores its
+own fairness weights, as each Postgres shard does. A run on SQLite takes
+no fairness key yet, so the claim reads no weight. Tests: the
+`queue_admin_parity` module of the SQLite plugin suite.
 
 **SQLite moves a payload over the offload threshold to the payload
 store.** On Postgres, with a `PayloadStore`, each payload field over
