@@ -8,7 +8,8 @@
 //!   `dlq.redrive` audit row;
 //! - the empty-filter 400 and the admin guard;
 //! - the `max` cap (matched vs redriven);
-//! - a terminal (COMPLETED) owning execution as a per-row failure.
+//! - a terminal (COMPLETED) owning execution as a per-row failure;
+//! - a dead letter whose run is gone, as a `404` and as a per-row failure.
 
 use autumn_harvest::event::WorkflowEvent;
 use autumn_harvest::schema::harvest_audit_log;
@@ -40,7 +41,40 @@ fn init_sql() -> Vec<u8> {
 
 type HarvestApiApp = axum::Router;
 
-async fn setup_test_database_url() -> (String, ContainerAsync<Postgres>) {
+/// Keeps the backing database alive for the test.
+#[allow(dead_code)]
+enum DbGuard {
+    // Boxed to keep the enum small (clippy::large_enum_variant).
+    Container(Box<ContainerAsync<Postgres>>),
+    LocalPg,
+}
+
+/// Replace the database name (final path segment) in a Postgres URL.
+fn with_db(base: &str, db: &str) -> String {
+    let (before, _after) = base.rsplit_once('/').expect("url has a database segment");
+    format!("{before}/{db}")
+}
+
+/// A fresh database. `HARVEST_TEST_DATABASE_URL` names a server that gets a
+/// new uniquely named database. Without it, a Postgres 16 container starts.
+async fn setup_test_database_url() -> (String, DbGuard) {
+    if let Ok(admin_url) = std::env::var("HARVEST_TEST_DATABASE_URL") {
+        let db_name = format!("harvest_redrive_{}", Uuid::new_v4().simple());
+        let mut admin = connect(&admin_url).await;
+        diesel::sql_query(format!("CREATE DATABASE \"{db_name}\""))
+            .execute(&mut admin)
+            .await
+            .expect("create test database");
+        let url = with_db(&admin_url, &db_name);
+        let mut conn = connect(&url).await;
+        diesel_async::SimpleAsyncConnection::batch_execute(
+            &mut conn,
+            &autumn_harvest::test_init_sql(),
+        )
+        .await
+        .expect("run migrations");
+        return (url, DbGuard::LocalPg);
+    }
     let container = Postgres::default()
         .with_init_sql(init_sql())
         .with_tag("16")
@@ -50,7 +84,7 @@ async fn setup_test_database_url() -> (String, ContainerAsync<Postgres>) {
     let host = container.get_host().await.expect("host");
     let port = container.get_host_port_ipv4(5432).await.expect("port");
     let database_url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-    (database_url, container)
+    (database_url, DbGuard::Container(Box::new(container)))
 }
 
 fn build_test_pool(database_url: &str) -> DbPool {
@@ -448,4 +482,96 @@ async fn redrive_zero_spread_is_due_at_once() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let span = scheduled_span_secs(&mut conn, "spread_zero_q").await;
     assert!(span < 5.0, "span {span} s");
+}
+
+// ── A dead letter whose run is gone ──────────────────────────────────────────
+
+/// Insert a workflow dead letter on `queue` that names `exec`, a run that
+/// does not exist. Return the dead-letter id.
+async fn seed_dead_letter_of_gone_run(
+    conn: &mut AsyncPgConnection,
+    queue: &str,
+    exec: Uuid,
+) -> Uuid {
+    let id = Uuid::new_v4();
+    diesel::sql_query(
+        "INSERT INTO harvest_dead_letters \
+         (id, original_task_id, queue_name, task_type, workflow_exec_id, input, error, \
+          attempts, failed_at) \
+         VALUES ($1, gen_random_uuid(), $2, 'workflow', $3, '{}'::jsonb, 'boom', 3, now())",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(id)
+    .bind::<diesel::sql_types::Text, _>(queue)
+    .bind::<diesel::sql_types::Uuid, _>(exec)
+    .execute(conn)
+    .await
+    .expect("seed dead letter");
+    id
+}
+
+/// The number of rows in `table`.
+async fn row_count(conn: &mut AsyncPgConnection, table: &str) -> i64 {
+    #[derive(diesel::QueryableByName)]
+    struct Count {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        n: i64,
+    }
+    diesel::sql_query(format!("SELECT COUNT(*) AS n FROM {table}"))
+        .get_result::<Count>(conn)
+        .await
+        .expect("count")
+        .n
+}
+
+/// A replay of a dead letter whose run is gone answers `404` and names the
+/// run, as SQLite does. The dead letter stays, and no task row appears.
+#[tokio::test]
+async fn a_single_replay_of_a_dead_letter_whose_run_is_gone_is_404() {
+    let (url, _c) = setup_test_database_url().await;
+    let mut conn = connect(&url).await;
+    let gone = Uuid::new_v4();
+    let id = seed_dead_letter_of_gone_run(&mut conn, "goneq", gone).await;
+    let app = build_app(build_test_pool(&url));
+
+    let (status, body) = post_json(&app, &format!("/dead-letters/{id}/replay"), json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
+    assert_eq!(
+        body["detail"],
+        format!("execution not found: {gone}"),
+        "body: {body}"
+    );
+    assert_eq!(row_count(&mut conn, "harvest_dead_letters").await, 1);
+    assert_eq!(row_count(&mut conn, "harvest_task_queue").await, 0);
+}
+
+/// A bulk replay counts a dead letter whose run is gone as a failure that
+/// names the run. The other rows go.
+#[tokio::test]
+async fn a_bulk_replay_counts_a_dead_letter_whose_run_is_gone_as_a_failure() {
+    let (url, _c) = setup_test_database_url().await;
+    let mut conn = connect(&url).await;
+    let gone = Uuid::new_v4();
+    let bad = seed_dead_letter_of_gone_run(&mut conn, "gonebulkq", gone).await;
+    seed_orphan_activity_rows(&mut conn, "gonebulkq", 1).await;
+    let app = build_app(build_test_pool(&url));
+
+    let (status, body) = post_json(
+        &app,
+        "/dead-letters/replay",
+        json!({"queue_name": "gonebulkq"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["matched"], 2, "body: {body}");
+    assert_eq!(body["acted_on"], 1, "body: {body}");
+    assert_eq!(body["skipped"], 0, "body: {body}");
+    let failures = body["failures"].as_array().expect("failures");
+    assert_eq!(failures.len(), 1, "body: {body}");
+    assert_eq!(failures[0]["id"], bad.to_string());
+    assert_eq!(
+        failures[0]["reason"],
+        format!("execution not found: {gone}"),
+        "body: {body}"
+    );
+    assert_eq!(row_count(&mut conn, "harvest_dead_letters").await, 1);
 }

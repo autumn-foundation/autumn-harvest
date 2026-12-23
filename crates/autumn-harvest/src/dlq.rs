@@ -495,9 +495,11 @@ pub async fn list_dead_letters(
 ///
 /// # Errors
 ///
-/// Returns [`HarvestError::NotFound`] if the DLQ entry does not exist,
-/// [`HarvestError::Config`] if the stored task type is invalid, or
-/// [`HarvestError::Database`] if requeue/delete work fails.
+/// - [`HarvestError::NotFound`] if the DLQ entry does not exist.
+/// - [`HarvestError::ExecutionNotFound`] if its run is gone.
+/// - [`HarvestError::WorkflowNotRunning`] if its run is not running.
+/// - [`HarvestError::Config`] if the stored task type is invalid.
+/// - [`HarvestError::Database`] if requeue/delete work fails.
 pub async fn replay_dead_letter(
     conn: &mut AsyncPgConnection,
     dead_letter_id: Uuid,
@@ -578,40 +580,40 @@ pub async fn replay_dead_letter_at(
                         .await
                         .optional()
                         .map_err(crate::error::database_error)?;
-                if let Some((build_id, workflow_name, state)) = row {
-                    // Refuse to revive a task into a workflow that has already
-                    // reached a terminal state. Re-running the activity/workflow
-                    // task would execute user code and append events against a
-                    // dead execution, corrupting its history (issue #367). This
-                    // is what makes a poison-pill activity DLQ entry — whose
-                    // owning workflow is failed at quarantine time —
-                    // non-replayable.
-                    if state != "RUNNING" {
-                        return Err(HarvestError::WorkflowNotRunning(
-                            exec_id.to_string().parse().map_err(|_| {
-                                HarvestError::Database(format!(
-                                    "execution id {exec_id} is not a valid ExecutionId"
-                                ))
-                            })?,
-                        ));
-                    }
-                    params.required_build_id = build_id;
-                    // Concurrency policy lives on WorkflowInfo and governs
-                    // workflow-task slots only. The workflow-level cap does not
-                    // apply to activity tasks. The claim query enforces caps
-                    // per task_type, so a mix would throttle activities
-                    // against the wrong budget.
-                    if task_type == TaskType::Workflow
-                        && decoded
-                        && let Some(reg) = registry
-                        && let Some(policy) = reg.concurrency_policy(&workflow_name)
-                    {
-                        params.concurrency_key = crate::concurrency::resolve_concurrency_key(
-                            policy.key_expr,
-                            &params.input,
-                        );
-                        params.max_concurrent = Some(policy.limit);
-                    }
+                // A dead letter has no foreign key to its run, so the run can
+                // be gone. The task row has one. Refuse before the enqueue, as
+                // SQLite does, so the caller gets a 404 and not the key text.
+                let Some((build_id, workflow_name, state)) = row else {
+                    return Err(HarvestError::ExecutionNotFound(
+                        crate::types::ExecutionId::from_uuid(exec_id),
+                    ));
+                };
+                // Refuse to revive a task into a workflow that has already
+                // reached a terminal state. Re-running the activity/workflow
+                // task would execute user code and append events against a
+                // dead execution, corrupting its history (issue #367). This
+                // is what makes a poison-pill activity DLQ entry — whose
+                // owning workflow is failed at quarantine time —
+                // non-replayable.
+                if state != "RUNNING" {
+                    return Err(HarvestError::WorkflowNotRunning(
+                        crate::types::ExecutionId::from_uuid(exec_id),
+                    ));
+                }
+                params.required_build_id = build_id;
+                // Concurrency policy lives on WorkflowInfo and governs
+                // workflow-task slots only. The workflow-level cap does not
+                // apply to activity tasks. The claim query enforces caps
+                // per task_type, so a mix would throttle activities
+                // against the wrong budget.
+                if task_type == TaskType::Workflow
+                    && decoded
+                    && let Some(reg) = registry
+                    && let Some(policy) = reg.concurrency_policy(&workflow_name)
+                {
+                    params.concurrency_key =
+                        crate::concurrency::resolve_concurrency_key(policy.key_expr, &params.input);
+                    params.max_concurrent = Some(policy.limit);
                 }
             }
             restore_activity_concurrency(&mut params, task_type, registry);

@@ -852,6 +852,6 @@ mod tests {
     #[test]
     fn a_bad_shard_column_names_no_shard() {
         assert_eq!(shards_of("[0, 65535]"), vec![0, 65535]);
-        assert!(shards_of("nope").is_empty());
+        assert_eq!(shards_of("nope"), [] as [i32; 0]);
     }
 }

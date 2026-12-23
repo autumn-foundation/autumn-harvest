@@ -814,8 +814,9 @@ mod tests {
     use autumn_harvest::prelude::*;
     use autumn_harvest_sqlite::ExecutionFilter;
 
-    /// Completes at once.
+    /// Completes at once. The `#[workflow]` macro needs an `async fn`.
     #[workflow]
+    #[allow(clippy::unused_async)]
     async fn ship(_ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
         Ok(input)
     }
@@ -830,8 +831,10 @@ mod tests {
     }
 
     fn pool(url: &str) -> Pool<RuntimeConnection> {
-        let mut config = autumn_web::config::DatabaseConfig::default();
-        config.url = Some(url.to_owned());
+        let config = autumn_web::config::DatabaseConfig {
+            url: Some(url.to_owned()),
+            ..Default::default()
+        };
         autumn_web::db::create_pool(&config)
             .expect("a pool")
             .expect("a SQLite URL")
@@ -993,7 +996,7 @@ mod tests {
         assert_eq!(relay.outbox.flush().await.unwrap(), 0);
         assert_eq!(relay.outbox.drain_once(10).await.unwrap(), 0);
         assert_eq!(relay.row("o-off").await, (0, None));
-        assert!(relay.runs("o-off").await.is_empty());
+        assert_eq!(relay.runs("o-off").await, [] as [String; 0]);
         relay.driver.shutdown().await;
     }
 

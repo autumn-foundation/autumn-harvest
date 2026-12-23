@@ -655,3 +655,34 @@ new slot opens, and at the deadline the process closes its slot files, so a
 sibling takes them. A slot whose remote owner lease lapsed makes the list
 partial. Tests: `workers_parity` in the `sqlite_plugin` and
 `sqlite_plugin_slots` suites, and `a_drain_hands_its_slots_to_the_sibling`.
+
+**A replay of a dead letter whose run is gone answers 404 on Postgres.**
+A dead letter has no foreign key to its run, but the task row has one.
+So a Postgres replay of such a row failed on the key, and the route
+answered `503` with the key text. SQLite answers `404`. Postgres now
+refuses before the enqueue with the new `HarvestError::ExecutionNotFound`,
+which the routes answer as `404`. The text names the run, as on SQLite. A
+bulk replay counts the row as a failure with the same text. Tests:
+`a_single_replay_of_a_dead_letter_whose_run_is_gone_is_404` and
+`a_bulk_replay_counts_a_dead_letter_whose_run_is_gone_as_a_failure`, on
+both backends.
+
+**An update handler keeps the placement router of its run.** A
+declarative update handler got a context with no shard router. So a
+non-default child placement from the handler read the process router, or
+got the `Config` refusal, while the body placed the child. The handler
+context now copies the router of the run. A lent cycle, which the SQLite
+drive uses, also threads its router before its handlers register. A
+replay with a candidate router gives the router to its handlers too.
+Tests: `an_update_handler_keeps_the_threaded_placement_router`,
+`an_update_handler_keeps_the_explicit_shard_router`,
+`the_declarative_update_fallback_keeps_the_threaded_router`,
+`a_lent_cycle_update_handler_keeps_the_placement_router`,
+`a_replay_update_handler_keeps_the_candidate_router` and, on SQLite,
+`an_update_handler_keeps_the_placement_router_of_the_drive`.
+
+**CI checks the unit tests of the SQLite plugin modules with clippy.** The
+SQLite clippy steps checked the library without `cfg(test)`, and the
+all-targets steps never turned on the `sqlite` feature. A new step runs
+clippy on the library with the test profile. The 20 findings that it
+showed are fixed in the test code. No production code changes.

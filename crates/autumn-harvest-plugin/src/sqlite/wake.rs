@@ -349,8 +349,11 @@ impl WakeBook {
         Ok(page.into_iter().map(|(_, name)| name).collect())
     }
 
-    /// The pending change of `tenant`, for a test.
+    /// The pending change of `tenant`, for a test. `None` is no change.
+    /// `Some(None)` is a change that clears the wake, and the tests tell
+    /// the two apart.
     #[cfg(test)]
+    #[allow(clippy::option_option)]
     fn pending_at(&self, tenant: &FleetDbKey) -> Option<Option<i64>> {
         match self.lock().get(&tenant.name()) {
             Some(Pending::Set { at, .. }) => Some(*at),
@@ -934,7 +937,7 @@ mod tests {
         book.record(&bee, Some(9_000));
         book.forget(&acme);
         book.flush().await.expect("flush");
-        assert!(book.due_names(5_000).await.unwrap().is_empty());
+        assert_eq!(book.due_names(5_000).await.unwrap(), [] as [String; 0]);
         assert_eq!(book.due_names(9_000).await.unwrap(), vec![bee.name()]);
     }
 
@@ -1090,7 +1093,7 @@ mod tests {
 
     /// A runtime at a fixed clock with two timers: 5 s and 90 s out.
     async fn two_timers(dir: &std::path::Path, t0: i64) -> SqliteRuntime {
-        let mut runtime = SqliteRuntime::open(&dir.join("t.harvest.db")).expect("open");
+        let mut runtime = SqliteRuntime::open(dir.join("t.harvest.db")).expect("open");
         runtime.set_clock(move || jiff::Timestamp::from_millisecond(t0).expect("time"));
         runtime.register_workflow(&dozing_info());
         runtime
@@ -1164,7 +1167,7 @@ mod tests {
         report.touch();
         report.exit(&runtime);
         book.flush().await.expect("flush");
-        assert!(book.due_names(i64::MAX).await.unwrap().is_empty());
+        assert_eq!(book.due_names(i64::MAX).await.unwrap(), [] as [String; 0]);
 
         let mut later = WakeReport::new(Arc::clone(&book), acme.clone());
         later.idle(&runtime, t0);

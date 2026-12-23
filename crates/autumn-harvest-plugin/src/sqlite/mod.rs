@@ -2905,7 +2905,10 @@ mod tests {
 
     #[test]
     fn a_plain_builder_has_no_refusal() {
-        assert!(builder_refusals(&HarvestBuilder::default()).is_empty());
+        assert_eq!(
+            builder_refusals(&HarvestBuilder::default()),
+            [] as [(&str, u32); 0]
+        );
     }
 
     /// Each tenant driver scopes the agent stores to its own tenant. So the
@@ -2981,6 +2984,8 @@ mod tests {
     /// build no longer refuses them.
     #[test]
     fn a_declarative_query_is_not_refused() {
+        // The query handler type fixes the return type.
+        #[allow(clippy::unnecessary_wraps)]
         fn answer(
             _ctx: &autumn_harvest::context::WorkflowContext,
             _args: serde_json::Value,
@@ -2999,7 +3004,7 @@ mod tests {
             response_schema: None,
         };
         let builder = HarvestBuilder::default().queries(vec![query]);
-        assert!(builder_refusals(&builder).is_empty());
+        assert_eq!(builder_refusals(&builder), [] as [(&str, u32); 0]);
     }
 
     /// The scheduler follows an explicit value, and is on when unset, on
@@ -3070,7 +3075,7 @@ mod tests {
         assert_eq!(policy.summary, None);
         let summarized = RetentionConfig {
             summary: Some(SummaryPolicy::unbounded()),
-            ..config.clone()
+            ..config
         };
         assert_eq!(
             driver::purge_policy(&summarized).unwrap().summary,
