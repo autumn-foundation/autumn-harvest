@@ -37,6 +37,13 @@ kind = ["read"]
 tables = ["harvest_fleet_inbox"]
 measured = "unmeasured"
 
+["Inbox::rearm"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_inbox"]
+measured = "unmeasured"
+
 ["Inbox::pending_page"]
 driver = "per_tick"
 backend = ["postgres", "sqlite"]

@@ -146,20 +146,13 @@ impl Workers {
     /// Each row with the shard that it covers when its assignment is
     /// empty, and the completeness of the read.
     async fn view(&self, state: &ApiState) -> FanoutRows<(i32, WorkerRow)> {
-        let threshold = state.flags.worker_stale_threshold();
         let source = control_shard(state);
-        let observation = match self.registry.rows().await {
-            Ok(stored) => {
-                self.witness.keep(&stored);
-                ShardObservation {
-                    shard_id: source,
-                    rows: stored
-                        .iter()
-                        .map(|row| (source, self.row_of(row, threshold)))
-                        .collect(),
-                    error: None,
-                }
-            }
+        let observation = match self.health_rows(state).await {
+            Ok(rows) => ShardObservation {
+                shard_id: source,
+                rows: rows.into_iter().map(|row| (source, row.row)).collect(),
+                error: None,
+            },
             Err(error) => ShardObservation {
                 shard_id: source,
                 rows: Vec::new(),
@@ -169,6 +162,25 @@ impl Workers {
         let mut observations = vec![observation];
         observations.extend(self.lapsed_slots(state).await);
         collect_fanout_rows(observations)
+    }
+
+    /// Each row of the registry with its slot owner, on the clock of this
+    /// process.
+    ///
+    /// # Errors
+    ///
+    /// Returns the text of a failed read of the registry.
+    pub(super) async fn health_rows(&self, state: &ApiState) -> Result<Vec<OwnedRow>, String> {
+        let threshold = state.flags.worker_stale_threshold();
+        let stored = self.registry.rows().await?;
+        self.witness.keep(&stored);
+        Ok(stored
+            .iter()
+            .map(|row| OwnedRow {
+                row: self.row_of(row, threshold),
+                owner: row.owner.clone(),
+            })
+            .collect())
     }
 
     /// One failed observation for each slot of a remote owner whose lease
@@ -235,6 +247,14 @@ impl Workers {
             .filter_map(|shard| self.file_of(state, shard))
             .collect()
     }
+}
+
+/// One row of the registry, with the slot owner of its process.
+pub(super) struct OwnedRow {
+    /// The Postgres row.
+    pub(super) row: WorkerRow,
+    /// The slot owner of the host, or the host name.
+    pub(super) owner: String,
 }
 
 /// The beat of each row as this process last saw it change.
@@ -317,7 +337,7 @@ fn worker_of(stored: &Stored) -> HarvestWorker {
 }
 
 /// The shard of the control file: `65535` in slot mode, else `0`.
-fn control_shard(state: &ApiState) -> i32 {
+pub(super) fn control_shard(state: &ApiState) -> i32 {
     if state
         .fleet
         .get()
@@ -808,6 +828,7 @@ mod tests {
             labels: "{}".to_owned(),
             max_concurrent_sessions: 0,
             in_use_sessions: 0,
+            owner: "h".to_owned(),
             beat,
         }
     }

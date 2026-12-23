@@ -80,6 +80,7 @@ mod run_tenants;
 mod schedule_backfill;
 mod schedule_forecast;
 mod schedule_history;
+mod shards;
 mod slot_schedules;
 mod slots;
 mod stream_hub;

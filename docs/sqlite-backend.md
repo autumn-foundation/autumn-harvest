@@ -2475,6 +2475,11 @@ a retry posts the same row.
 - The relay reads the DONE outcome on a later try, and records it in the
   caller file. An await of a live run is not final, so its row stays
   PENDING until the run ends.
+- A miss inside the grace window of the request is not final either. The
+  relay puts the row back to PENDING, at most once a retry, and the next
+  drain reads the file again. The file keeps no miss as final, so a run
+  that appears late gets the op once. After the window, the relay reads
+  the miss as final, and the request fails `target_unknown`.
 - A drain of a file reads 64 pages of 64 rows at most. The next drain
   resumes after the last row, and wraps to the oldest row at the end. So
   pending awaits of live runs never hide a later row. The sweep keeps a
@@ -3329,7 +3334,8 @@ implementation does not ship. The silent gaps follow the list.
   Slot mode places each start on a slot file, from each start surface. It
   routes an exec id and a by-id lookup to their file. A list, the count,
   the admin views and the reports read every file, and each row names the
-  shard of its file. A queue or activity hold reaches every file. A
+  shard of its file. `GET /admin/shards/health` reports each file as a
+  shard. A queue or activity hold reaches every file. A
   search, a batch operation, the dead-letter routes and a runtime schedule
   still use the control file only. Slot files have no replica.
 

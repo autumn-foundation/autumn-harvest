@@ -27,6 +27,9 @@
 //!   epoch re-applies each DONE row that the applied set of the file lacks.
 //! - An await of a live run is not final. Its row stays PENDING, and each
 //!   sweep reads the run again.
+//! - A miss inside the grace window of the request is not final either.
+//!   The relay puts the row back to PENDING, so a run that appears late
+//!   still gets the op.
 //! - A drain reads a bounded number of rows. The next drain of the file
 //!   resumes after the last row, and wraps to the oldest row at the end. So
 //!   pending awaits of live runs never hide a later row. The sweep keeps a
@@ -120,6 +123,13 @@ const DONE_SQL: &str = "UPDATE harvest_fleet_inbox \
      SET state = 'DONE', outcome = ?, target_exec = ?, epoch = ?, done_at = ? \
      WHERE delivery_id = ? AND epoch <= ?";
 
+/// Put a DONE miss back to PENDING. The row keeps its post time, so the
+/// drain cursor reaches it in its old place. The outcome check makes the
+/// write lose to any other DONE write.
+const REARM_SQL: &str = "UPDATE harvest_fleet_inbox \
+     SET state = 'PENDING', outcome = NULL, target_exec = NULL, done_at = NULL \
+     WHERE delivery_id = ? AND state = 'DONE' AND outcome = ?";
+
 /// One page of the PENDING rows of a file, after a cursor, oldest first.
 /// An await of a live run stays PENDING, so the cursor pages past it.
 const PENDING_SQL: &str = "SELECT delivery_id, op, posted_at FROM harvest_fleet_inbox \
@@ -202,6 +212,17 @@ pub enum Posted {
     Relay(InboxOp),
     /// A write of a front process.
     Front(FrontOp),
+}
+
+/// What the relay reads of an inbox row.
+#[derive(Debug)]
+pub enum Settled {
+    /// No owner applied the row yet, or no row has the id.
+    Open,
+    /// The row held a miss inside the grace window. It is PENDING again.
+    Rearmed,
+    /// The final outcome of the row.
+    Final(InboxOutcome),
 }
 
 /// One PENDING row.
@@ -414,6 +435,49 @@ impl Inbox {
                 serde_json::from_str(&json).map_err(|error| format!("inbox outcome: {error}"))
             })
             .transpose()
+    }
+
+    /// What the relay reads of the row `id`.
+    ///
+    /// With `rearm`, a miss is not final, because the run can still
+    /// appear. The row goes back to PENDING, so the next drain reads its
+    /// file again. The relay sets `rearm` only inside the grace window of
+    /// the request. So a target that never appears still fails after the
+    /// window, and a miss never cycles past it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when a read or a write fails, or the outcome is
+    /// corrupt.
+    pub(crate) async fn settled(&self, id: &str, rearm: bool) -> Result<Settled, String> {
+        let Some(outcome) = self.outcome(id).await? else {
+            return Ok(Settled::Open);
+        };
+        if !(rearm && outcome.is_miss()) {
+            return Ok(Settled::Final(outcome));
+        }
+        if self.rearm(id, &outcome).await? {
+            return Ok(Settled::Rearmed);
+        }
+        Ok(self
+            .outcome(id)
+            .await?
+            .map_or(Settled::Open, Settled::Final))
+    }
+
+    /// Put the DONE row `id` back to PENDING when it still holds the miss
+    /// `outcome`. Returns `false` when the row changed in between.
+    async fn rearm(&self, id: &str, outcome: &InboxOutcome) -> Result<bool, String> {
+        let outcome =
+            serde_json::to_string(outcome).map_err(|error| format!("inbox rearm: {error}"))?;
+        self.write(
+            diesel::sql_query(REARM_SQL)
+                .into_boxed::<autumn_web::db::RuntimeBackend>()
+                .bind::<Text, _>(id.to_owned())
+                .bind::<Text, _>(outcome),
+        )
+        .await
+        .map(|changed| changed > 0)
     }
 
     /// Mark the row `id` DONE with `outcome`, under the ownership epoch
@@ -1596,6 +1660,75 @@ mod tests {
             signals_of(&harvest, exec).await,
             1,
             "the signal landed once"
+        );
+        driver.shutdown().await;
+    }
+
+    /// A miss inside the grace window of the caller is not final. The run
+    /// can still appear, for example a run that starts just after the
+    /// request. The relay re-arms the row, and the next drain reads the
+    /// file again. So the late run gets the request once.
+    ///
+    /// Two handles of one key stand for the file before and after the
+    /// start of the run.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_miss_inside_the_grace_window_reaches_a_late_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = inbox(dir.path()).await;
+        let (before, first) = file(&dir.path().join("before.harvest.db"), 1);
+        let (after, second) = file(&dir.path().join("after.harvest.db"), 1);
+        assert_eq!(inbox.drain(&after, &slot_key()).await.expect("drain"), 0);
+        let exec = target(&after).await;
+        inbox
+            .post("row", &slot_key(), &signal(exec))
+            .await
+            .expect("post");
+
+        assert_eq!(inbox.drain(&before, &slot_key()).await.expect("drain"), 1);
+        assert!(
+            matches!(inbox.settled("row", true).await.unwrap(), Settled::Rearmed),
+            "a miss inside the window re-arms the row"
+        );
+        assert!(matches!(
+            inbox.settled("row", true).await.unwrap(),
+            Settled::Open
+        ));
+
+        assert_eq!(inbox.drain(&after, &slot_key()).await.expect("drain"), 1);
+        assert!(matches!(
+            inbox.settled("row", true).await.unwrap(),
+            Settled::Final(InboxOutcome::Signal(SignalAnswer::Delivered))
+        ));
+        assert_eq!(signalled(&after, exec).await, 1);
+        assert_eq!(inbox.drain(&after, &slot_key()).await.expect("drain"), 0);
+        assert_eq!(signals_of(&after, exec).await, 1, "the signal landed once");
+        first.shutdown().await;
+        second.shutdown().await;
+    }
+
+    /// After the grace window, a miss is final. The relay reads it, and the
+    /// caller fails the request `target_unknown`. The row stays DONE.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_miss_after_the_grace_window_is_final() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = inbox(dir.path()).await;
+        let (empty, driver) = file(&dir.path().join("empty.harvest.db"), 1);
+        inbox
+            .post("row", &slot_key(), &signal(ExecutionId::new()))
+            .await
+            .expect("post");
+
+        assert_eq!(inbox.drain(&empty, &slot_key()).await.expect("drain"), 1);
+        for _ in 0..2 {
+            assert!(matches!(
+                inbox.settled("row", false).await.unwrap(),
+                Settled::Final(InboxOutcome::Signal(SignalAnswer::NotFound))
+            ));
+        }
+        assert_eq!(
+            inbox.drain(&empty, &slot_key()).await.expect("drain"),
+            0,
+            "the row stays DONE"
         );
         driver.shutdown().await;
     }

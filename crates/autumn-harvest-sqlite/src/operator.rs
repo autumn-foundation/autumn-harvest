@@ -224,6 +224,34 @@ pub fn queue_task_counts(conn: &Connection, now: Timestamp) -> SqliteResult<Vec<
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+/// The claimable tasks of each queue. A claimable task is `PENDING` and due.
+/// Its close deadline has not passed. No operator hold covers it, and its
+/// run is not `PAUSED`. These are the gates of the Postgres demand read.
+const CLAIMABLE_PENDING_SQL: &str = concat!(
+    "SELECT t.queue, count(*) FROM harvest_tasks t \
+     WHERE t.state = 'PENDING' AND t.run_at <= ?1 \
+     AND (t.schedule_to_close_at IS NULL OR t.schedule_to_close_at > ?1) \
+     AND NOT ",
+    crate::dispatch_pause::held_task_sql!("t"),
+    " AND NOT EXISTS (SELECT 1 FROM harvest_executions e \
+     WHERE e.exec_id = t.exec_id AND e.state = 'PAUSED') \
+     GROUP BY t.queue ORDER BY t.queue"
+);
+
+/// See [`SqliteReader::claimable_pending_by_queue`](crate::SqliteReader::claimable_pending_by_queue).
+///
+/// A queue with no claimable task has no row.
+pub fn claimable_pending_by_queue(
+    conn: &Connection,
+    now: Timestamp,
+) -> SqliteResult<Vec<(String, i64)>> {
+    let mut statement = conn.prepare_cached(CLAIMABLE_PENDING_SQL)?;
+    let rows = statement.query_map(params![now.as_millisecond()], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 /// The ids of the `RUNNING` activity tasks, in id order, at most `limit`.
 ///
 /// The worker detail route names them as `active_task_ids`, as Postgres

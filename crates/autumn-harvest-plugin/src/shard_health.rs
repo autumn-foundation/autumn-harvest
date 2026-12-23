@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use autumn_harvest::dlq;
 use autumn_harvest::policy::Schedule;
-use autumn_harvest::scheduler::SchedulerMonitor;
+use autumn_harvest::scheduler::{SchedulerMonitor, SchedulerSnapshot};
+use autumn_harvest::shard::ShardRouter;
 use autumn_harvest::types::ShardId;
 use autumn_harvest::worker::DbPool;
 use autumn_harvest::workers::{WorkerFilters, WorkerHealth, WorkerRow, WorkerStatus, list_workers};
@@ -150,12 +151,30 @@ pub struct DlqSummary {
     pub error: Option<String>,
 }
 
+/// One stored schedule, as the coverage checks read it.
 #[derive(Debug, Clone)]
-struct ScheduleProbe {
-    schedule_expr: Option<String>,
-    is_paused: bool,
-    workflow_name: Option<String>,
-    queue_name: Option<String>,
+pub(crate) struct ScheduleProbe {
+    pub(crate) schedule_expr: Option<String>,
+    pub(crate) is_paused: bool,
+    pub(crate) workflow_name: Option<String>,
+    pub(crate) queue_name: Option<String>,
+}
+
+/// What one read of a shard gives, before the classifiers run.
+///
+/// Each backend reads its own store into this shape. [`observed_row`] then
+/// applies the same gates, so both backends report one shape.
+pub(crate) struct ShardObserved {
+    pub(crate) shard_id: i32,
+    pub(crate) roles: Vec<ShardRole>,
+    pub(crate) candidate: bool,
+    pub(crate) schema: ShardSchemaHealth,
+    pub(crate) required_queues: BTreeSet<String>,
+    pub(crate) workers: Result<Vec<WorkerRow>, String>,
+    pub(crate) queue_depth: QueueDepthSummary,
+    pub(crate) compat: autumn_harvest::build_routing::BuildCompatibilitySet,
+    pub(crate) scheduler: ShardSchedulerCoverage,
+    pub(crate) dlq: DlqSummary,
 }
 
 struct WorkerReadiness {
@@ -168,7 +187,7 @@ struct WorkerReadiness {
     error_summary: Option<String>,
 }
 
-const REASON_CANDIDATE_SHARD_MISSING: &str = "candidate_shard_missing";
+pub(crate) const REASON_CANDIDATE_SHARD_MISSING: &str = "candidate_shard_missing";
 const REASON_SCHEDULER_NOT_RUNNING: &str = "scheduler_not_running";
 const REASON_SCHEDULER_STALE: &str = "scheduler_stale";
 const REASON_SCHEMA_MIGRATION_MISSING: &str = "schema_migration_missing";
@@ -266,6 +285,17 @@ pub async fn build_shard_health_report(
         ));
     }
 
+    report_of(rows, candidate_shard, freshness_window, observed_at)
+}
+
+/// The report of `rows`, in ascending shard order. The overall readiness is
+/// the worst readiness of the gated rows.
+pub(crate) fn report_of(
+    mut rows: Vec<ShardHealthRow>,
+    candidate_shard: Option<i32>,
+    freshness_window: Duration,
+    observed_at: Timestamp,
+) -> ShardHealthReport {
     rows.sort_by_key(|row| row.shard_id);
     let overall_readiness = rows
         .iter()
@@ -526,7 +556,6 @@ async fn observe_shard(
     let schedules = load_schedule_probes(&mut conn).await;
     let required_queues = required_queues(runtime, schedules.as_deref().ok());
     let workers = load_workers(&mut conn, freshness_window).await;
-    let workers_snapshot = workers.clone();
     // Activities with a circuit-breaker policy skip the rate-limit gate at
     // claim. The queue-depth query exempts them too, to match claim_task.
     // Empty when no runtime or no breakers.
@@ -555,7 +584,55 @@ async fn observe_shard(
         .await
         .unwrap_or_default();
     let dlq = load_dlq(&mut conn).await;
+    let scheduler_status = scheduler_coverage(
+        runtime,
+        schedules.as_deref().ok(),
+        shard_id,
+        freshness_window,
+        observed_at,
+    );
 
+    observed_row(
+        ShardObserved {
+            shard_id,
+            roles,
+            candidate,
+            schema,
+            required_queues,
+            workers,
+            queue_depth,
+            compat,
+            scheduler: scheduler_status,
+            dlq,
+        },
+        freshness_window,
+        observed_at,
+    )
+}
+
+/// The health row of one read shard.
+///
+/// It applies the gates in a fixed order: schema, worker coverage, the
+/// no-live-worker gate, scheduler coverage, then the unreadable reads.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn observed_row(
+    observed: ShardObserved,
+    freshness_window: Duration,
+    observed_at: Timestamp,
+) -> ShardHealthRow {
+    let ShardObserved {
+        shard_id,
+        roles,
+        candidate,
+        schema,
+        required_queues,
+        workers,
+        queue_depth,
+        compat,
+        scheduler: scheduler_status,
+        dlq,
+    } = observed;
+    let workers_snapshot = workers.clone();
     let mut blocking_reasons = Vec::new();
     let mut reason_codes = Vec::new();
     let mut error_summary = None;
@@ -598,13 +675,6 @@ async fn observe_shard(
         &mut blocking_reasons,
     );
 
-    let scheduler_status = scheduler_coverage(
-        runtime,
-        schedules.as_deref().ok(),
-        shard_id,
-        freshness_window,
-        observed_at,
-    );
     if !scheduler_status.ready {
         if scheduler_status.running {
             push_reason_code(&mut reason_codes, REASON_SCHEDULER_STALE);
@@ -664,7 +734,8 @@ async fn observe_shard(
     }
 }
 
-fn unavailable_row(
+/// The row of a shard that the report could not read.
+pub(crate) fn unavailable_row(
     shard_id: i32,
     roles: Vec<ShardRole>,
     candidate: bool,
@@ -723,15 +794,20 @@ fn roles_for_shard(shard_id: i32, runtime: Option<&HarvestApiRuntime>) -> Vec<Sh
         };
     };
 
+    router_roles(runtime.router(), shard_id)
+}
+
+/// The roles that `router` gives the shard `shard_id`.
+pub(crate) fn router_roles(router: &ShardRouter, shard_id: i32) -> Vec<ShardRole> {
     let shard = ShardId::new(shard_id);
     let mut roles = Vec::new();
-    if runtime.router().readable_shards().contains(&shard) {
+    if router.readable_shards().contains(&shard) {
         roles.push(ShardRole::Readable);
     }
-    if runtime.router().writable_shards().contains(&shard) {
+    if router.writable_shards().contains(&shard) {
         roles.push(ShardRole::Writable);
     }
-    if runtime.router().default_shard() == shard {
+    if router.default_shard() == shard {
         roles.push(ShardRole::Default);
     }
     roles
@@ -1123,31 +1199,68 @@ fn required_queues(
     runtime: Option<&HarvestApiRuntime>,
     schedules: Option<&[ScheduleProbe]>,
 ) -> BTreeSet<String> {
+    let Some(runtime) = runtime else {
+        return required_queue_set(&[], false, Vec::new(), Vec::new(), schedules);
+    };
+    let activities = runtime
+        .registry()
+        .activities
+        .values()
+        .map(|activity| {
+            (
+                activity.name,
+                activity.default_queue.unwrap_or("default"),
+                activity.is_local,
+            )
+        })
+        .collect();
+    let workflow_schedules = runtime
+        .workflow_schedules()
+        .iter()
+        .map(|schedule| schedule.queue_name.as_str())
+        .collect();
+    required_queue_set(
+        runtime.queues(),
+        !runtime.registry().workflows.is_empty(),
+        activities,
+        workflow_schedules,
+        schedules,
+    )
+}
+
+/// The queues that a shard needs a worker for.
+///
+/// `worker_queues` are the queues of the local worker. `activities` holds
+/// the name, the queue and the local flag of each registered activity.
+/// `workflow_schedules` holds the queue of each code schedule.
+pub(crate) fn required_queue_set(
+    worker_queues: &[String],
+    has_workflows: bool,
+    activities: Vec<(&str, &str, bool)>,
+    workflow_schedules: Vec<&str>,
+    schedules: Option<&[ScheduleProbe]>,
+) -> BTreeSet<String> {
     let mut queues = BTreeSet::new();
-    if let Some(runtime) = runtime {
-        queues.extend(runtime.queues().iter().cloned());
-        if !runtime.registry().workflows.is_empty() && queues.is_empty() {
-            queues.insert("default".to_string());
-        }
-        for activity in runtime.registry().activities.values() {
-            // See the matching comment in `preflight::required_queues`: the
-            // two reserved worker-session internal activities dispatch on
-            // the caller-supplied session queue, never `default_queue`.
-            // The synthetic liveness canary (issue #796) has
-            // `default_queue: None`. It runs on the probe's target queue from
-            // the workflow input. Counting it would add a phantom `"default"`
-            // required queue. A healthy deployment would then fail readiness.
-            if !activity.is_local
-                && !autumn_harvest::is_reserved_session_activity_name(activity.name)
-                && !autumn_harvest::canary::is_reserved_canary_name(activity.name)
-            {
-                queues.insert(activity.default_queue.unwrap_or("default").to_string());
-            }
-        }
-        for schedule in runtime.workflow_schedules() {
-            queues.insert(schedule.queue_name.clone());
+    queues.extend(worker_queues.iter().cloned());
+    if has_workflows && queues.is_empty() {
+        queues.insert("default".to_string());
+    }
+    for (name, queue, is_local) in activities {
+        // See the matching comment in `preflight::required_queues`: the
+        // two reserved worker-session internal activities dispatch on
+        // the caller-supplied session queue, never `default_queue`.
+        // The synthetic liveness canary (issue #796) has
+        // `default_queue: None`. It runs on the probe's target queue from
+        // the workflow input. Counting it would add a phantom `"default"`
+        // required queue. A healthy deployment would then fail readiness.
+        if !is_local
+            && !autumn_harvest::is_reserved_session_activity_name(name)
+            && !autumn_harvest::canary::is_reserved_canary_name(name)
+        {
+            queues.insert(queue.to_string());
         }
     }
+    queues.extend(workflow_schedules.into_iter().map(str::to_string));
     if let Some(schedules) = schedules {
         for schedule in schedules {
             if let Some(queue) = &schedule.queue_name {
@@ -1183,6 +1296,17 @@ fn scheduler_coverage(
         HarvestApiRuntime::scheduler_snapshot,
     );
     let schedule_count = schedule_count_for_shard(runtime, schedules, shard_id);
+    scheduler_coverage_of(&snapshot, schedule_count, freshness_window, observed_at)
+}
+
+/// The scheduler coverage of a shard with `schedule_count` active
+/// schedules, from the scheduler state in `snapshot`.
+pub(crate) fn scheduler_coverage_of(
+    snapshot: &SchedulerSnapshot,
+    schedule_count: usize,
+    freshness_window: Duration,
+    observed_at: Timestamp,
+) -> ShardSchedulerCoverage {
     if schedule_count == 0 {
         return ShardSchedulerCoverage {
             enabled: false,
@@ -1266,18 +1390,23 @@ fn schedule_count_for_shard(
             .count();
     }
     if let Some(schedules) = schedules {
-        count += schedules
-            .iter()
-            .filter(|schedule| {
-                !schedule.is_paused
-                    && schedule
-                        .schedule_expr
-                        .as_deref()
-                        .is_some_and(|expr| !expr.eq_ignore_ascii_case("manual"))
-            })
-            .count();
+        count += persisted_schedule_count(schedules);
     }
     count
+}
+
+/// The stored schedules that fire on their own: not paused, not manual.
+pub(crate) fn persisted_schedule_count(schedules: &[ScheduleProbe]) -> usize {
+    schedules
+        .iter()
+        .filter(|schedule| {
+            !schedule.is_paused
+                && schedule
+                    .schedule_expr
+                    .as_deref()
+                    .is_some_and(|expr| !expr.eq_ignore_ascii_case("manual"))
+        })
+        .count()
 }
 
 #[cfg(test)]

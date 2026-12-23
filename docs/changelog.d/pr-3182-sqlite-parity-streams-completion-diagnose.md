@@ -704,6 +704,19 @@ transaction keeps at most 256 runs again. Tests:
 of `triage_terms` sat above `progress_term`, and `triage_terms` had none.
 Each function now has its own doc. No code changes.
 
+**A miss through the SQLite inbox is not final inside the grace window.**
+The owner of a slot file answered an op for a run that the file did not
+hold yet with a miss. The file kept the miss as applied, and the control
+row stayed DONE. So each retry of the relay read the same miss, and a run
+that appeared inside the grace window never got the request. Now the relay
+puts a miss back to PENDING while the window is open, at most once a
+retry. The file runs the op again over a stored miss, and keeps each other
+outcome final. After the window, the request fails `target_unknown` as
+before. Tests: `a_missed_inbox_row_applies_once_its_run_exists`,
+`a_miss_inside_the_grace_window_reaches_a_late_run` and
+`a_miss_after_the_grace_window_is_final`. The relay and the inbox exist
+only in SQLite slot mode, so Postgres has no twin.
+
 **A SQLite run stores its queue.** A run on SQLite stores the queue of its
 start in a `queue_name` column, as on Postgres. The start route, the two
 with-start routes, a schedule, its override, a webhook and a connector
@@ -744,3 +757,13 @@ inclusive, and `exec_id_prefix` ignores the letter case, as on Postgres.
 In slot mode the merge keeps the global order of the request. A new slot
 test also covers the stalled list over two slot files. Tests: the
 `list_filter_parity` modules of `sqlite_plugin` and `sqlite_plugin_slots`.
+
+**SQLite serves `GET /admin/shards/health`.** Each Harvest file is one
+shard: shard `0` for a single file, each slot and the control file in slot
+mode. The report has the Postgres shape and runs the Postgres gates on
+each file: schema, worker coverage by queue, the no-live-worker gate on
+claimable tasks, scheduler coverage and dead letters. A slot of another
+host is `unavailable`. `?candidate_shard=` names a missing shard, as on
+Postgres. Tests: `single_shard_ready_state_uses_shard_zero_response_shape`,
+`three_slot_rollout_gate_tracks_missing_added_and_stale_worker_coverage`
+and `an_undriven_slot_reports_stranded_pending`.
