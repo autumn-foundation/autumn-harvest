@@ -12,8 +12,8 @@
 //! [`crate::status_summary`] merges the reads and classifies them, so both
 //! backends apply the same thresholds in the same order. Each Harvest file
 //! is a shard, as [`super::fanout`] names it. A file that this process
-//! cannot read is an unavailable shard. It degrades each block that the
-//! file reads give, as a down Postgres shard does.
+//! cannot read is an unavailable shard. It degrades each block except
+//! `shards`, as a down Postgres shard does.
 //!
 //! - The claimable count is the one of `GET /admin/shards/health`: due
 //!   `PENDING` tasks, inside the close deadline, not held, in a run that is

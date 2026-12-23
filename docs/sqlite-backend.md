@@ -3359,15 +3359,16 @@ implementation does not ship. The silent gaps follow the list.
   runs, also with a Harvest per tenant.
 - Queues, several workers on one database, the forward of a request to
   the process that drives its file and crash recovery across hosts:
-  #2948.
+  #2948. The worker registry records no task statistics, so the workers
+  block of `GET /admin/status` lists no outliers.
 - Sharding and the Vantage write pages: #2949. The runtime stores,
   replays and redrives dead letters, and the plugin serves their routes.
   Slot mode places each start on a slot file, from each start surface. It
   routes an exec id and a by-id lookup to their file. A list, the count,
   the admin views and the reports read every file, and each row names the
   shard of its file. `GET /admin/shards/health` reports each file as a
-  shard. A queue or activity hold reaches every file, and so do the
-  dead-letter routes. A
+  shard, and `GET /admin/status` merges the reads of each file. A queue
+  or activity hold reaches every file, and so do the dead-letter routes. A
   search, a batch operation and a runtime schedule
   still use the control file only. Slot files have no replica.
 

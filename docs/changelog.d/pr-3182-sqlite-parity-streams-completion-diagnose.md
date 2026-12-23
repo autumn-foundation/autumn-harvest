@@ -821,3 +821,15 @@ file that holds the row. A front sends each of these writes through the
 inbox to the driver of the file. Tests: the `dlq_parity` module of
 `sqlite_plugin_slots`, and
 `a_front_replays_and_discards_the_dead_letters_of_a_driven_slot`.
+
+**SQLite serves `GET /admin/status`.** The report has the Postgres body and
+the Postgres verdicts. The shared `status_summary` builder merges three
+reads: the shard health report, the dead letters, claimable tasks and
+stalled runs of each Harvest file, and the worker registry. A file that
+cannot be read, such as a slot of another host, is in `unavailable_shards`
+and degrades each block except `shards`.
+`HarvestPlugin::with_status_thresholds` now applies on SQLite too. The
+workers block lists no outliers, because the SQLite worker registry records
+no task statistics (#2948). Tests: the `status_parity` modules of
+`sqlite_plugin` and `sqlite_plugin_slots`, and
+`admin_status_matches_the_postgres_contract`.

@@ -671,6 +671,28 @@ that this process cannot open is `unavailable` with `shard_unreachable`.
   scheduler of a shard runs while a live, active row covers it. Its last
   tick is the latest heartbeat of those rows.
 
+#### Status summary
+
+`GET /admin/status` answers the Postgres body with the Postgres verdicts.
+The shared builder of `status_summary` merges the reads and applies the
+thresholds of `HarvestPlugin::with_status_thresholds`.
+
+- **Shards.** The block reads the report of `GET /admin/shards/health`.
+- **Dead letters, queues and stalled runs.** Each file gives its dead
+  letters, the age of its newest dead letter, its claimable tasks by queue
+  and its stalled runs. The claimable count is the one of the shard health
+  report. The stalled count is the one of the stalled list, and it stops
+  at the critical threshold plus one, as on Postgres.
+- **Workers.** The block reads the worker registry on the control file.
+  A failed read of the registry makes the control shard unavailable.
+- **An unavailable file.** A file that this process cannot read, such as
+  a slot of another host, is in `unavailable_shards`. Each block except
+  `shards` is then at least `degraded` with `shard_unreachable`.
+
+The workers block lists no outliers. The SQLite worker registry records
+no task statistics of a worker, so this backend finds no gray failure
+(#2948).
+
 ### Ownership
 
 When `[database.fleet.ownership]` is set, the slot fleet joins the slot
@@ -1276,8 +1298,7 @@ agent routes. A route that the plugin does not serve yet answers `501` and
 links the epic. These are the routes of these groups:
 
 - the queue, build routing and task eligibility routes, and
-  `PATCH /tasks/{id}` (#2948);
-- `GET /admin/status` (#2949).
+  `PATCH /tasks/{id}` (#2948).
 
 The test `route_parity` in the SQLite plugin suite holds this list. It fails
 when a listed route is served, or when a route answers `501` and is not
