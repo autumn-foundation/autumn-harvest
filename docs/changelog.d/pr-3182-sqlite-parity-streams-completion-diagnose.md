@@ -1309,6 +1309,21 @@ caps count the reference, as on Postgres. A purge and the orphan sweep keep
 each referenced blob. Tests: the `payload_offload` module of the SQLite
 integration suite and `an_offloaded_payload_blob_is_never_swept`.
 
+**SQLite activates and retires a codec key with the durable key state.**
+Each Harvest file now holds `harvest_codec_key_state`, as each Postgres
+shard does, and a runtime open adds it to an older file.
+`CodecKeyFiles::activate_codec_key` and `CodecKeyFiles::retire_codec_key`
+in `autumn_harvest_sqlite::codec_keys` keep the Postgres checks over each
+file: the live worker check and its recheck, the staleness window, the
+census and its recheck, and the fail-closed answer for a missing, failed
+or omitted file. The new backend-neutral `codec_key_state` module holds
+these decisions, and the Postgres functions now call it too. Each SQLite
+driver tick reads the active key of its file before the sweep. Each row of
+the SQLite worker registry advertises the codec capability of its
+process, as a Postgres worker row does. Tests: the `codec_keys` module of
+the SQLite integration suite, `codec_key_parity` of `sqlite_plugin_slots`
+and `the_worker_row_advertises_the_codec_capability`.
+
 **The SQLite plugin serves the build routing routes.** The eight
 `/admin/build-routing` routes keep the Postgres bodies, status codes and
 audit rows. Each Harvest file stores its policies, ramps, compat pairs and

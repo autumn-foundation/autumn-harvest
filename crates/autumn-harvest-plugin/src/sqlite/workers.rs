@@ -63,6 +63,7 @@ use std::time::{Duration, Instant};
 
 use autumn_harvest::audit::{OP_WORKER_DRAIN, STATUS_FAILED, STATUS_SUCCEEDED, TARGET_WORKER};
 use autumn_harvest::models::HarvestWorker;
+use autumn_harvest::payload_codec::{advertise_codec_capability, string_valued_labels};
 use autumn_harvest::types::ShardId;
 use autumn_harvest::workers::{
     DrainOutcome, DrainPreviewItem, DrainResponse, PinnedExecutionRow, WorkerFilters, WorkerHealth,
@@ -471,7 +472,9 @@ impl Workers {
             {
                 return Some(FileDriver {
                     worker_id: row.worker_id.clone(),
-                    labels: serde_json::from_str(&row.labels).unwrap_or_default(),
+                    labels: string_valued_labels(
+                        &serde_json::from_str(&row.labels).unwrap_or_else(|_| json!({})),
+                    ),
                 });
             }
         }
@@ -784,6 +787,19 @@ impl Heartbeat {
         }
     }
 
+    /// The labels of the beat: the operator labels, with the codec
+    /// capability of this process, as the Postgres heartbeat writes them.
+    ///
+    /// Each beat reads the codecs again, so a key that the process registers
+    /// later reaches the row. An activation reads the row to check that each
+    /// live worker can read the key.
+    fn labels(&self) -> String {
+        let operator: Value =
+            serde_json::from_str(&self.template.labels).unwrap_or_else(|_| json!({}));
+        let codecs = self.state.flags.payload_codecs();
+        advertise_codec_capability(&operator, &codecs.registered_key_ids()).to_string()
+    }
+
     /// Write one beat, and act on a drain of an operator.
     async fn tick(&self, drain_seen: &mut Option<i64>) -> Result<Flow, String> {
         let driven = driven(&self.state);
@@ -798,6 +814,7 @@ impl Heartbeat {
             shard_assignments: json!(shards).to_string(),
             driven_files: json!(files).to_string(),
             in_flight_count: in_flight,
+            labels: self.labels(),
             ..self.template.clone()
         };
         let Some(row) = self.workers.registry.beat(&beat).await? else {

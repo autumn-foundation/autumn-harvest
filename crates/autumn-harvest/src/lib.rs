@@ -271,6 +271,8 @@ pub mod chaos;
 /// Per-activity circuit breaker that stops dispatch during downstream
 /// outages (issues #369, #1809).
 pub mod circuit_breaker;
+/// The rules of the durable codec key state, shared by each backend.
+pub mod codec_key_state;
 /// Payload-codec key rotation and the lazy re-encryption sweep (issue #948).
 ///
 /// Home of **sanctioned in-place mutation exception #3** — see the module docs
