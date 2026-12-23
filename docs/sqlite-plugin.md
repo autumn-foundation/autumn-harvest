@@ -1920,9 +1920,16 @@ it the active key. The sweep then moves each stored envelope onto it.
 `GET /admin/codec/rotation` keeps the Postgres body and needs harvest
 admin. It reports the rows under each key id and the sweep cursor of each
 file, by its shard. A failed read reports the shard as unavailable, never
-as zero rows remaining. The activation and retirement of a key with the
-Postgres key state table are not ported. Read this report before you
-retire a key.
+as zero rows remaining.
+
+Each driver reads the active key of its file on each tick, before its
+sweep batch, as the Postgres timeout scanner does. The row of each process
+in the worker registry advertises its codec capability, as a Postgres
+worker row does: the keyed envelope version and the key ids that its
+codecs hold. To activate or retire a key, pass each slot file, the control
+file and each tenant file to `CodecKeyFiles`, with the live workers of the
+`/workers` rows. See the codec key section of
+[the SQLite backend guide](sqlite-backend.md).
 
 ### Update-with-start
 

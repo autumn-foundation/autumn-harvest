@@ -26,14 +26,6 @@ Statements: 1. Tables with no usable index: none.
 |---|---|---|
 | 1 | `SELECT key_id FROM harvest_codec_key_state WHERE state = 'active' LIMIT 1` | `harvest_codec_key_state`: full scan of partial index `harvest_codec_key_state_one_active_idx` |
 
-## `db::blocking_workers`
-
-Statements: 1. Tables with no usable index: `harvest_workers`.
-
-| # | Statement | Access |
-|---|---|---|
-| 1 | `SELECT worker_id, host, CASE WHEN COALESCE( CASE WHEN labels ->> $2 ~ '^[0-9]+$' THEN (labels ->>...` | `harvest_workers`: no usable index |
-
 ## `db::claim_completed_cursor_revalidation_statement`
 
 Statements: 1. Tables with no usable index: none.
@@ -65,6 +57,14 @@ Statements: 1. Tables with no usable index: none.
 | # | Statement | Access |
 |---|---|---|
 | 1 | `SELECT to_regclass('harvest_codec_rotation_cursor') IS NOT NULL AS present` | no table |
+
+## `db::live_workers`
+
+Statements: 1. Tables with no usable index: `harvest_workers`.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT worker_id, host, labels FROM harvest_workers WHERE status <> 'Stopped' AND NOW() - last_heartb...` | `harvest_workers`: no usable index |
 
 ## `db::load_cursor`
 

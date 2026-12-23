@@ -2357,8 +2357,38 @@ driver runs one batch per tick with
 `WorkerConfig::codec_rotation_batch_size`, and serves
 `GET /admin/codec/rotation`.
 
-Key activation and retirement with the key state table are not ported.
-Retire a key only when the progress report shows no row under it.
+### Codec key activation and retirement
+
+Each file holds `harvest_codec_key_state`, as each Postgres shard does. A
+key row is `active`, `retiring` or `retired`, and at most one row is
+`active`. The table is new, so a runtime open adds it to an older file.
+`CodecKeyFiles` in `autumn_harvest_sqlite::codec_keys` takes each file
+of the deployment, by its shard. Its two calls keep the Postgres rules:
+
+- `activate_codec_key` refuses while a live worker cannot read the keyed
+  envelope or does not hold the key. A `LiveWorkers` source names the live
+  workers of each file. A process that is the only worker of its files
+  passes `NoWorkerRegistry`. The call checks each file, then checks each
+  file again before its own write. The write demotes the old active key
+  to `retiring`, and the codecs then use the new key.
+- `retire_codec_key` refuses the active key, a key that a sweep batch
+  pins and a key that the codecs do not hold. With
+  `FleetWriteFence::NotConfirmed`, each file must show the key as
+  `retiring` for the staleness window. The census then runs twice, with
+  `recheck_delay` between the passes, and each file must hold no row
+  under the key. Each file then records the key as `retired`.
+
+Each call fails closed. A file that it cannot open, a census that fails and
+a known file that the caller leaves out each block the call, as an
+unreachable or omitted Postgres shard does. A key operation never creates
+a file. The decisions live in the shared `codec_key_state` module, so the
+two backends apply the same rules.
+
+A file has no database clock. The clock of `CodecKeyFiles` stamps each
+transition and measures the staleness window. Each driver tick calls
+`SqliteRuntime::refresh_active_codec_key` before its sweep batch, as the
+Postgres timeout scanner does. So an activation reaches each process that
+drives the file within one tick.
 
 ### Payload store, the offload and the fan-out result writer
 
@@ -3578,8 +3608,7 @@ rejected by name until their issue ships. So a partial, silently-wrong
 implementation does not ship. The silent gaps follow the list.
 
 - The codec column encoding of the context headers, the task rows, the
-  schedule inputs and the start buffers, and the activation and retirement
-  of a codec key with the key state table: #2945.
+  schedule inputs and the start buffers: #2945.
 - The audit row of a webhook or connector start: #2947. The runtime keeps the run tenant, the management API binds
   it, and retention honours the tenant ages. The cost hold runs, and each
   workflow write route writes its Postgres audit rows. Each agent option
