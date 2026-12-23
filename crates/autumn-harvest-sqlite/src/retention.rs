@@ -28,8 +28,9 @@ use rusqlite::{Connection, TransactionBehavior, params};
 
 use crate::error::SqliteResult;
 
-/// The runs that one transaction removes. A batch keeps each write short, so
-/// a large purge does not hold the write lock for long.
+/// The runs that one transaction removes by default. A batch keeps each
+/// write short, so a large purge does not hold the write lock for long.
+/// [`PurgePolicy::batch_size()`] sets another size.
 pub const PURGE_BATCH: u32 = 256;
 
 /// The tables that hold rows of a run. Each has an index that leads with
@@ -204,6 +205,9 @@ pub struct PurgePolicy {
     /// Where a call starts. `None` starts at the oldest run of the first
     /// scope.
     pub resume_from: Option<PurgeCursor>,
+    /// The runs of one write transaction, as the Postgres
+    /// `RetentionConfig::batch_size`. `None` takes [`PURGE_BATCH`].
+    pub batch_size: Option<u32>,
 }
 
 impl PurgePolicy {
@@ -248,7 +252,28 @@ impl PurgePolicy {
         self
     }
 
-    /// Stop each call after `batches` batches of [`PURGE_BATCH`] runs.
+    /// Remove at most `rows` runs in one write transaction, as the Postgres
+    /// `RetentionConfig::batch_size` does. A size of zero counts as one, as
+    /// on Postgres. A size past `u32::MAX` counts as `u32::MAX`.
+    #[must_use]
+    pub fn batch_size(mut self, rows: usize) -> Self {
+        self.batch_size = Some(u32::try_from(rows).unwrap_or(u32::MAX).max(1));
+        self
+    }
+
+    /// The runs of one write transaction: [`batch_size`](Self::batch_size()),
+    /// or [`PURGE_BATCH`] when it is not set.
+    #[must_use]
+    pub const fn rows_per_batch(&self) -> u32 {
+        match self.batch_size {
+            Some(0) => 1,
+            Some(rows) => rows,
+            None => PURGE_BATCH,
+        }
+    }
+
+    /// Stop each call after `batches` batches of
+    /// [`rows_per_batch`](Self::rows_per_batch) runs.
     ///
     /// A call that stops early names its position in
     /// [`PurgeReport::next_cursor`]. Pass it to
@@ -364,6 +389,8 @@ pub struct Scope<'a> {
     pub dry_run: bool,
     /// The summary tier. `None` removes a run with no trace.
     pub summary: Option<SummaryPolicy>,
+    /// The most runs of one write transaction.
+    pub batch: u32,
 }
 
 /// A position in one scope: the close time and the id of the last run
@@ -397,6 +424,7 @@ pub fn purge_terminal(
         except_tenants: "[]".to_owned(),
         dry_run: false,
         summary: None,
+        batch: PURGE_BATCH,
     };
     reclaim_orphaned_deliveries(conn)?;
     // No caller releases the blobs here. The orphan sweep deletes them.
@@ -516,6 +544,7 @@ pub fn scopes(now_micros: i64, policy: &PurgePolicy) -> SqliteResult<Vec<ScopedP
             except_tenants,
             dry_run: policy.dry_run,
             summary: policy.summary,
+            batch: policy.rows_per_batch(),
         };
         passes.push(ScopedPass {
             key,
@@ -569,7 +598,7 @@ fn purge_scope(
             return Ok(Some(cursor));
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let rows = candidates(&tx, cutoff_micros, scope, &cursor, PURGE_BATCH)?;
+        let rows = candidates(&tx, cutoff_micros, scope, &cursor, scope.batch)?;
         let Some(last) = rows.last().map(|(at, id, _)| (*at, id.clone())) else {
             return Ok(None);
         };
@@ -600,7 +629,7 @@ fn purge_scope(
             }
         }
         report.removed += count as u64;
-        if rows.len() < PURGE_BATCH as usize {
+        if rows.len() < scope.batch as usize {
             return Ok(None);
         }
         if let Some(left) = budget {

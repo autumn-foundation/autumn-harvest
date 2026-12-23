@@ -550,12 +550,44 @@ answer `503`. The boot refuses a front only with no control database.
 Tests: the front cases of the `sqlite_plugin_processes` suite and
 `the_sqlite_driver_ignores_the_role_default`.
 
+**SQLite plugin processes wake each other across one control database.**
+Postgres wakes a worker with `LISTEN` and `NOTIFY`. Each SQLite plugin
+process now runs one watcher that reads `PRAGMA data_version` of the
+control database every 25 ms. A commit there wakes the inbox drain, the
+relay and each waiting front. So a front start reaches an idle driver at
+once, also with a tick of one minute. A post that rolls back sends no
+wake, and a post wakes the watcher after its commit only. The tick stays
+the floor, so a lost wake costs latency only. Tests: the wake cases of the
+`sqlite_plugin_processes` suite, twins of `notify_post_commit_tests`.
+
+**SQLite stamps a signal arrival on the runtime clock.** Each SQLite signal
+call stamped `received_at` from the wall clock. The drive arms a deadline
+timer on the runtime clock that `set_clock` sets. So after `set_clock`, a
+signal sent before its deadline could lose to the timeout. `send_signal`,
+`send_signal_idempotent`, `send_signal_by_workflow_id` and
+`signal_with_start` now stamp from the runtime clock. Postgres has no
+settable clock, so its signal-before-deadline tests are the twins. Tests:
+the four `*_before_the_deadline_wins_under_a_runtime_clock` tests in the
+SQLite `signal_timeout` suite.
+
+**SQLite retention takes the configured batch size.** The SQLite purge,
+summary GC and completion trigger fire GC used a fixed batch of 256 rows.
+Postgres takes `RetentionConfig::batch_size`. `PurgePolicy::batch_size`
+and `SqliteRuntime::purge_expired_summaries_in_batches` now take a size,
+and the SQLite plugin sets both from `batch_size`. A size of zero counts as
+one, as on Postgres. The rows that each backend deletes do not change.
+Tests: `a_purge_honours_the_configured_batch_size`,
+`summary_gc_honours_the_configured_batch_size`,
+`fire_gc_honours_the_configured_batch_size`,
+`the_purge_policy_takes_the_postgres_batch_size` and
+`the_summary_gc_takes_the_configured_batch_size`.
+
 **A SQLite drive fits its debug-build stack again.** A durable agent op
 on `SqliteRuntime` needed 450 KiB of stack in a Linux debug build, over
 its 448 KiB budget. The context headers of a run added the last 4 KiB to
-the cycle and the query replay. The cycle, the resident resume, the query replay and
-the entity loop each made a large future or context in the frame that
-polls the workflow body. Each one now makes it in a boxed frame, or in a
-plain function that returns before the poll. The agent op now needs
+the cycle and the query replay. The cycle, the resident resume, the query
+replay and the entity loop each made a large future or context in the
+frame that polls the workflow body. Each one now makes it in a boxed
+frame, or in a plain function that returns before the poll. The agent op now needs
 341 KiB, the `agent_loop` run 217 KiB and the refine walk 394 KiB. No
 budget changes. Test: `a_durable_agent_op_fits_the_stack_budget`.

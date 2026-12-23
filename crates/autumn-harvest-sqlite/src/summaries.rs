@@ -21,8 +21,9 @@ use serde_json::Value;
 use crate::error::{SqliteError, SqliteResult};
 use crate::visibility::{MAX_FILTER_TERMS, Param, bind, search_attr_term};
 
-/// The rows that one GC transaction removes. The fire GC of the summary
-/// tier takes the same bound.
+/// The rows that one GC transaction removes by default. The fire GC of the
+/// summary tier takes the same bound. A caller can pass another size, as
+/// the Postgres `RetentionConfig::batch_size` does.
 pub const GC_BATCH: i64 = 256;
 
 /// One row of `harvest_execution_summaries`: a run that a purge removed.
@@ -172,7 +173,9 @@ pub fn purge_expired(
     now_micros: i64,
     age: Duration,
     dry_run: bool,
+    batch: i64,
 ) -> SqliteResult<BTreeMap<String, u64>> {
+    let batch = batch.max(1);
     let mut counts = BTreeMap::new();
     let Some(cutoff) = cutoff(now_micros, age) else {
         return Ok(counts);
@@ -192,14 +195,14 @@ pub fn purge_expired(
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let names: Vec<String> = tx
             .prepare_cached(DELETE_EXPIRED)?
-            .query_map(params![cutoff, GC_BATCH], |row| row.get(0))?
+            .query_map(params![cutoff, batch], |row| row.get(0))?
             .collect::<Result<_, _>>()?;
         tx.commit()?;
         let removed = names.len();
         for name in names {
             *counts.entry(name).or_default() += 1;
         }
-        if i64::try_from(removed).unwrap_or(i64::MAX) < GC_BATCH {
+        if i64::try_from(removed).unwrap_or(i64::MAX) < batch {
             return Ok(counts);
         }
     }

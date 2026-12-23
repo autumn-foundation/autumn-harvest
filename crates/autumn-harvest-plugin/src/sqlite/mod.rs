@@ -43,6 +43,7 @@ mod canary;
 mod circuits;
 mod completion_callbacks;
 mod completion_triggers;
+mod control_watch;
 pub(crate) mod dags;
 mod dead_letters;
 mod decode;
@@ -103,9 +104,11 @@ use autumn_web::app::AppBuilder;
 use autumn_web::error::AutumnError;
 use tokio_util::sync::CancellationToken;
 
+pub use control_watch::{ControlWake, ControlWatch};
 pub use driver::{RoutedSignal, RoutedUpdate, SignalWithStartParams, StopAck};
 pub use fleet::{HarvestFleet, HarvestTenant, tenant_harvest_file};
 pub use handle::{HarvestSqlite, HarvestSqliteError};
+pub use inbox::SCHEMA_SQL as FLEET_INBOX_SCHEMA_SQL;
 pub use layout::SCHEMA_SQL as FLEET_LAYOUT_SCHEMA_SQL;
 pub use outbox::{SCHEMA_SQL as OUTBOX_SCHEMA_SQL, enqueue_workflow_start_outbox};
 pub(crate) use outbox::{SqliteOutbox, warn_if_stranded};
@@ -2946,5 +2949,19 @@ mod tests {
             Some(&Duration::from_secs(45))
         );
         assert_eq!(policy.max_age, None);
+    }
+
+    /// The purge takes the Postgres batch size: the runs of one write
+    /// transaction.
+    #[test]
+    fn the_purge_policy_takes_the_postgres_batch_size() {
+        use autumn_harvest::retention::RetentionConfig;
+        let config = RetentionConfig {
+            max_age_secs: Some(60),
+            batch_size: 7,
+            ..RetentionConfig::default()
+        };
+        let policy = driver::purge_policy(&config).expect("an age is set");
+        assert_eq!(policy.batch_size, Some(7));
     }
 }

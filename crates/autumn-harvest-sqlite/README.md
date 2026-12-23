@@ -33,7 +33,7 @@ you need:
 - **Distributed / multi-worker** execution or **multi-server** crash recovery.
 - **High throughput** — a single writer with `BEGIN IMMEDIATE` is not built for
   a fleet claiming thousands of tasks per second.
-- **`LISTEN`/`NOTIFY` push wake-ups**, the full management API, or
+- The full management API, or
   sharding. These are gaps, not non-goals: each has an issue
   under epic #2019 (see below).
 
@@ -225,7 +225,6 @@ epic #2019, and `docs/sqlite-backend.md` §12 lists them. Until its issue
 ships, a gap is rejected by name:
 
 - Distributed / multi-writer workers; crash recovery across hosts (#2948).
-- `LISTEN`/`NOTIFY` push wake-ups (#2948).
 - Sharding (#2949). `HarvestPlugin` serves the management API of
   Postgres since issue #2941. Slot mode places runs and code schedules on
   slot files. An `all_writable_shards` schedule fires on each slot file.
