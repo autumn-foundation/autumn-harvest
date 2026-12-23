@@ -2,8 +2,8 @@
 
 use super::list_filters::WorkflowFilters;
 use super::list_query::{
-    apply_canary_list_exclusion, apply_min_history_events_filter, apply_search_attr_filters,
-    observe_shards,
+    apply_canary_list_exclusion, apply_failure_cause_filter, apply_min_history_events_filter,
+    apply_search_attr_filters, observe_shards,
 };
 use super::state::HarvestApiState;
 use super::workflow_detail::StalledWorkflowRow;
@@ -170,6 +170,9 @@ pub async fn load_stalled_workflows(
         &filters.search_attr_predicates,
         &filters.filter,
     );
+    // The list accepts `failure_cause` on this path too, so the key must filter. Without the
+    // predicate, `?no_progress_minutes=N&failure_cause=X` returns every stalled row.
+    query = apply_failure_cause_filter(query, filters.failure_cause.as_deref());
 
     if !filters.include_sleeping {
         // Include an execution if it has any non-timer pending work. Also
@@ -393,7 +396,7 @@ pub async fn load_history_bloat_workflows(
     filters: &WorkflowFilters,
 ) -> HarvestResult<Vec<StalledWorkflowRow>> {
     use diesel::dsl::sql;
-    use diesel::sql_types::{BigInt, Bool, Jsonb, Text};
+    use diesel::sql_types::{BigInt, Bool, Text};
 
     // Correlated subquery computing each candidate's EXACT current recorded event count, for the
     // `SELECT`/`ORDER BY` pair below. Ranking and reporting need the real number, so this instance
@@ -477,10 +480,7 @@ pub async fn load_history_bloat_workflows(
     // Mirror `load_workflows`'s `failure_cause` handling. Omitting it would broaden the result to
     // unrelated bloated executions when the two filters are combined. It must narrow to the ones
     // blocked by the named cause (e.g. non-determinism).
-    if let Some(cause) = &filters.failure_cause {
-        let predicate = serde_json::json!({ "failure_cause": cause });
-        query = query.filter(sql::<Bool>("search_attrs @> ").bind::<Jsonb, _>(predicate));
-    }
+    query = apply_failure_cause_filter(query, filters.failure_cause.as_deref());
     if filters.sla_breached {
         query = query.filter(harvest_workflow_executions_ext::sla_breached.eq(true));
     }

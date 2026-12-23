@@ -168,7 +168,8 @@ async fn the_stalled_list_reads_each_slot_file() {
 }
 
 /// `failure_cause` and `start_source` filter each slot file, and the merge
-/// keeps the newest run first. Twin of the Postgres fan-out filter test
+/// keeps the newest run first. Each merged row carries its `start_source`.
+/// Twin of the Postgres fan-out filter test
 /// `workflow_list_filters_apply_across_shards`.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_cause_and_source_keys_filter_each_slot_file() {
@@ -220,6 +221,16 @@ async fn the_cause_and_source_keys_filter_each_slot_file() {
     assert_eq!(workflow_ids(&body), [id(2), id(0)]);
     let (_, body) = get(&host, "/workflows?start_source=schedule").await;
     assert_eq!(workflow_ids(&body), [id(1), id(0)]);
+    // Each merged row carries the source of its run, as a Postgres row does.
+    let (_, body) = get(&host, "/workflows").await;
+    for row in body.as_array().expect("a bare array") {
+        let n = runs
+            .iter()
+            .position(|(_, id, _)| row["workflow_id"] == id.as_str())
+            .expect("a run of this test");
+        let source = if n < 2 { "schedule" } else { "api" };
+        assert_eq!(row["start_source"], source, "{row}");
+    }
     let (_, body) = get(
         &host,
         "/workflows?start_source=api&failure_cause=timeout&order=asc",

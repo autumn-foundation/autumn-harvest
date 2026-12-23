@@ -179,6 +179,32 @@ impl Workers {
         self.witness.health(row, threshold, Instant::now())
     }
 
+    /// How each worker of `ids` looks to the task market of this process.
+    ///
+    /// A `Stopped` row is dead at once. An `Active` or `Draining` row is
+    /// dead when the witness reads it stale.
+    ///
+    /// # Errors
+    ///
+    /// A message when the registry read fails.
+    pub(super) async fn sightings(
+        &self,
+        ids: &std::collections::HashSet<String>,
+        threshold: Duration,
+    ) -> Result<HashMap<String, Sighting>, String> {
+        let rows = self.registry.rows().await?;
+        Ok(rows
+            .iter()
+            .filter(|row| ids.contains(&row.worker_id))
+            .map(|row| {
+                let dead = row.status == WorkerStatus::Stopped.as_str()
+                    || self.health(row, threshold) == WorkerHealth::Stale;
+                let sighting = if dead { Sighting::Dead } else { Sighting::Live };
+                (row.worker_id.clone(), sighting)
+            })
+            .collect())
+    }
+
     /// The time when `row` goes stale, on the clocks of this process.
     fn live_until(&self, row: &Stored, threshold: Duration) -> jiff::Timestamp {
         self.witness
@@ -230,6 +256,7 @@ impl Workers {
             .map(|row| OwnedRow {
                 row: self.row_of(row, threshold),
                 owner: row.owner.clone(),
+                scheduler: row.fires_schedules(),
             })
             .collect())
     }
@@ -494,6 +521,19 @@ pub(super) struct OwnedRow {
     pub(super) row: WorkerRow,
     /// The slot owner of the host, or the host name.
     pub(super) owner: String,
+    /// Whether the process fires schedules.
+    pub(super) scheduler: bool,
+}
+
+/// How a claimant of the task market looks to this process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Sighting {
+    /// The row is fresh, or its beat moves.
+    Live,
+    /// The row is `Stopped`, or stale on both signs.
+    Dead,
+    /// The registry has no row of the worker.
+    Absent,
 }
 
 /// The beat of each row as this process last saw it change.
@@ -1142,6 +1182,7 @@ mod tests {
             owner: "h".to_owned(),
             beat,
             driven_files: "[]".to_owned(),
+            scheduler: 1,
         }
     }
 

@@ -1045,3 +1045,55 @@ a Postgres process with no janitor does. `GET /admin/circuits` names the
 worker that holds the breakers in memory. Tests:
 `a_front_retention_status_says_that_another_process_runs_it` and
 `a_front_circuit_read_names_the_worker_that_drives_the_file`.
+
+**A SQLite slot fleet routes activity tasks by queue.** Each driving
+process serves the queues of its `WorkerConfig::queues`, as a Postgres
+worker polls only its own queues. The driver of a file claims inline the
+tasks of those queues and each session task. Each other activity task goes
+through the new task market `harvest_fleet_tasks` on the control database
+to a process that serves its queue. The driver applies each result, fenced
+by attempt and reclaim count. A claim of a dead claimant returns with a
+crash strike, and the last strike waits for a second sweep. The
+`[harvest.worker] queues` key stays refused. Tests: the `remote_tasks`
+module of the SQLite integration suite, the `market` tests of the plugin,
+and the task market tests of `sqlite_plugin_processes`.
+
+**The canary tests read the SQLite schedule contract.** SQLite now stores
+the Postgres probe schedule, which asks for every writable shard. One file
+fires it once. A plugin test still expected a refusal. It now stores both
+shapes, fires one slot of each and compares the runs. The SQLite canary
+keeps its own shape, because that shape starts the probe on the `default`
+queue. Tests: `the_single_writer_schedule_opens_on_a_sqlite_runtime` and
+`each_probe_shape_fires_once_on_a_sqlite_file`.
+
+**SQLite shard health reads the scheduler switch of each worker.**
+`GET /admin/shards/health` counted each live worker as a scheduler. A
+worker with `harvest.scheduler_enabled = false` fires no schedule, so the
+route reported a ready scheduler while scheduled work stayed unfired.
+Each row of `harvest_fleet_workers` now records the switch in a new
+`scheduler` column, and the route counts only the rows with the switch
+on. A shard with an active schedule and no such row reports
+`scheduler_not_running`, as Postgres does. The first open adds the column
+to an older table, and a process that loses the add race still starts.
+Tests: `a_worker_with_the_scheduler_off_is_no_scheduler_in_shard_health`
+and `a_column_add_after_a_stale_check_still_opens_the_registry`.
+
+**Each SQLite list row carries `start_source`.** A Postgres row of
+`GET /workflows` flattens the run, so it carries `start_source`, with
+`unknown` for a run with none, and `start_source_ref` only when it is set.
+The SQLite rows of the plain list, the slot fan-out list, the stalled list
+and the history size list now carry both fields with the same rules. The
+SQLite run describe now reads them with the same rules too, so a run with
+no source reads `unknown` there and not `null`. Tests:
+`each_list_row_carries_the_start_source`,
+`the_cause_and_source_keys_filter_each_slot_file` and the Postgres
+`history_bloat_min_events_returns_live_executions_sorted_by_size_descending`.
+
+**The stalled list reads `failure_cause` on both backends.** The list
+accepts the key, and the plain list and the history size list filter by
+it. The Postgres stalled loader left it out, so
+`?no_progress_minutes=N&failure_cause=X` listed every stalled run. SQLite
+copied that gap. Both stalled paths now apply the key, and Postgres uses
+one helper for the three loaders. Tests:
+`test_failure_cause_filters_the_stalled_list` and its SQLite twin
+`the_stalled_list_reads_failure_cause`.

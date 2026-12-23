@@ -87,6 +87,11 @@ impl SqliteRuntime {
         if crate::outbox::has_pending(&self.conn, exec)? {
             return Ok(RunState::WaitingDelivery);
         }
+        // A task that another process runs waits for the market to deliver
+        // its result.
+        if crate::remote_task::has_running(&self.conn, exec)? {
+            return Ok(RunState::WaitingDelivery);
+        }
         Err(SqliteError::Stuck(exec))
     }
 

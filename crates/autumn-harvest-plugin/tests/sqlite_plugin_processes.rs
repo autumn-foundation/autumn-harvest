@@ -70,6 +70,15 @@ const SLOTS_VAR: &str = "HARVEST_PROCESSES_CHILD_SLOTS";
 /// The heartbeat interval of the child in milliseconds, if set.
 const BEAT_VAR: &str = "HARVEST_PROCESSES_CHILD_BEAT_MS";
 
+/// The queues that the child serves, comma separated, if set.
+const QUEUES_VAR: &str = "HARVEST_PROCESSES_CHILD_QUEUES";
+
+/// How long each body of [`pid_step`] sleeps in the child, in milliseconds.
+const SLEEP_VAR: &str = "HARVEST_PROCESSES_CHILD_SLEEP_MS";
+
+/// The queue that only a serving child serves.
+const REMOTE: &str = "remote";
+
 /// The slot count of each deployment.
 const N: u32 = 4;
 
@@ -236,11 +245,79 @@ impl autumn_harvest::HistoryArchiver for EmptyArchive {
 }
 
 /// The control Harvest file of the deployment in `dir`.
+/// Names the process that runs it, on the `remote` queue. It sleeps for
+/// [`SLEEP_VAR`] first, with a heartbeat every 100 ms.
+#[activity(queue = "remote")]
+async fn pid_step(ctx: &ActivityContext, _n: i64) -> Result<String, String> {
+    println!("PROBE:BODY");
+    let sleep_ms: u64 = std::env::var(SLEEP_VAR)
+        .ok()
+        .and_then(|raw| raw.parse().ok())
+        .unwrap_or(0);
+    let until = Instant::now() + Duration::from_millis(sleep_ms);
+    while Instant::now() < until {
+        ctx.heartbeat(json!({ "pid": std::process::id() }))
+            .await
+            .map_err(|e| e.to_string())?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(format!("pid-{}", std::process::id()))
+}
+
+/// Runs [`pid_step`] and returns the process that ran it.
+#[workflow]
+async fn remote_flow(ctx: &WorkflowContext, _input: Value) -> Result<String, String> {
+    ctx.execute_activity::<_, String>(&pid_step_info(), 0)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Runs [`pid_step`] as a member of a session on the `remote` queue.
+#[workflow]
+async fn session_remote_flow(ctx: &WorkflowContext, _input: Value) -> Result<String, String> {
+    let session = ctx
+        .create_session(SessionOptions::new(REMOTE))
+        .await
+        .map_err(|e| e.to_string())?;
+    let out = session
+        .execute_activity_raw("pid_step", json!(0), REMOTE)
+        .await
+        .map_err(|e| e.to_string())?;
+    session.complete().await.map_err(|e| e.to_string())?;
+    Ok(out.as_str().unwrap_or_default().to_owned())
+}
+
+/// The worker knobs of one process.
+#[derive(Default)]
+struct Knobs {
+    /// The heartbeat interval in milliseconds.
+    beat_ms: Option<u64>,
+    /// The queues that the process serves.
+    queues: Option<Vec<String>>,
+    /// Whether the process hosts worker sessions.
+    sessions: bool,
+}
+
+impl Knobs {
+    /// The knobs of the child, from its environment.
+    fn of_env() -> Self {
+        Self {
+            beat_ms: std::env::var(BEAT_VAR)
+                .ok()
+                .and_then(|raw| raw.parse().ok()),
+            queues: std::env::var(QUEUES_VAR)
+                .ok()
+                .map(|raw| raw.split(',').map(ToOwned::to_owned).collect()),
+            sessions: false,
+        }
+    }
+}
+
 fn control_file(dir: &Path) -> PathBuf {
     dir.join("fleet.harvest.db")
 }
 
-fn plugin(dir: &Path, scheduled: bool) -> HarvestPlugin {
+fn plugin(dir: &Path, scheduled: bool, knobs: &Knobs) -> HarvestPlugin {
     let plugin = HarvestPlugin::new()
         .workflows(workflows![
             stuck_flow,
@@ -250,24 +327,31 @@ fn plugin(dir: &Path, scheduled: bool) -> HarvestPlugin {
             signal_id_flow,
             cancel_id_flow,
             schema_flow,
-            capped_flow
+            capped_flow,
+            remote_flow,
+            session_remote_flow
         ])
         .signals(vec![schema_go()])
-        .activities(activities![stuck, proc_step])
+        .activities(activities![stuck, proc_step, pid_step])
         .dags(dags![proc_dag])
         .sqlite_slots(N)
         .sqlite_path(control_file(dir))
         .history_archiver(EmptyArchive)
         .api("/harvest");
-    let plugin = match std::env::var(BEAT_VAR)
-        .ok()
-        .and_then(|raw| raw.parse().ok())
-    {
-        Some(ms) => plugin.worker(autumn_harvest::builder::WorkerConfig {
-            worker_heartbeat_interval: Duration::from_millis(ms),
-            ..autumn_harvest::builder::WorkerConfig::default()
-        }),
-        None => plugin,
+    let mut worker = autumn_harvest::builder::WorkerConfig::default();
+    if let Some(ms) = knobs.beat_ms {
+        worker.worker_heartbeat_interval = Duration::from_millis(ms);
+    }
+    if let Some(queues) = &knobs.queues {
+        worker.queues.clone_from(queues);
+    }
+    if knobs.sessions {
+        worker.max_concurrent_sessions = 4;
+    }
+    let plugin = if knobs.beat_ms.is_some() || knobs.queues.is_some() || knobs.sessions {
+        plugin.worker(worker)
+    } else {
+        plugin
     };
     if scheduled {
         plugin.workflow_schedule(every_slot_each_second())
@@ -292,10 +376,34 @@ fn boot(dir: &Path, scheduled: bool) -> TestClient {
     boot_with(dir, scheduled, |_| {})
 }
 
+/// The worker knobs of this process: from the environment in a child.
+fn own_knobs() -> Knobs {
+    if in_child() {
+        Knobs::of_env()
+    } else {
+        Knobs::default()
+    }
+}
+
 /// As [`boot`], with `init` on the app state before the plugin boots.
 fn boot_with(
     dir: &Path,
     scheduled: bool,
+    init: impl FnOnce(&AppState) + Send + 'static,
+) -> TestClient {
+    boot_full(dir, scheduled, &own_knobs(), init)
+}
+
+/// As [`boot`], with the worker knobs `knobs`.
+fn boot_knobs(dir: &Path, scheduled: bool, knobs: &Knobs) -> TestClient {
+    boot_full(dir, scheduled, knobs, |_| {})
+}
+
+/// As [`boot`], with the worker knobs `knobs` and `init` on the app state.
+fn boot_full(
+    dir: &Path,
+    scheduled: bool,
+    knobs: &Knobs,
     init: impl FnOnce(&AppState) + Send + 'static,
 ) -> TestClient {
     let control_db = dir.join("control.db");
@@ -306,7 +414,7 @@ fn boot_with(
         .profile("dev")
         .with_db(control_pool(&control_db))
         .state_initializer(init)
-        .plugin(plugin(dir, scheduled))
+        .plugin(plugin(dir, scheduled, knobs))
         .build()
 }
 
@@ -2417,5 +2525,232 @@ async fn a_front_circuit_read_names_the_worker_that_drives_the_file() {
     };
     assert_eq!(status, 503, "{body}");
     assert!(body.to_string().contains(&worker_id), "{worker_id}: {body}");
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+// ── The task market ──────────────────────────────────────────────────────────
+
+/// The worker knobs of a parent that watches its siblings closely.
+const fn watching() -> Knobs {
+    Knobs {
+        beat_ms: Some(200),
+        queues: None,
+        sessions: false,
+    }
+}
+
+/// The environment of a child that serves `remote` and sleeps `sleep_ms`
+/// in each body, with a heartbeat interval of `beat_ms`.
+const fn serving(
+    beat_ms: &'static str,
+    sleep_ms: &'static str,
+) -> [(&'static str, &'static str); 3] {
+    [
+        (QUEUES_VAR, "default,remote"),
+        (BEAT_VAR, beat_ms),
+        (SLEEP_VAR, sleep_ms),
+    ]
+}
+
+/// The output of `exec` in the file at `path`.
+fn output_in(path: &Path, exec: &str) -> Value {
+    let conn = rusqlite::Connection::open(path).expect("the slot file");
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT output_json FROM harvest_executions WHERE exec_id = ?1",
+            [exec],
+            |row| row.get(0),
+        )
+        .expect("the run row");
+    raw.map_or(Value::Null, |raw| {
+        serde_json::from_str(&raw).expect("an output")
+    })
+}
+
+/// The reclaims of the `pid_step` task of `exec` in the file at `path`.
+fn pid_step_reclaims(path: &Path, exec: &str) -> i64 {
+    let conn = rusqlite::Connection::open(path).expect("the slot file");
+    conn.query_row(
+        "SELECT reclaims FROM harvest_tasks WHERE exec_id = ?1 AND name = 'pid_step'",
+        [exec],
+        |row| row.get(0),
+    )
+    .expect("the task row")
+}
+
+/// The count of the `ActivityStarted` events in `history`.
+fn starts_in(history: &[WorkflowEvent]) -> usize {
+    history
+        .iter()
+        .filter(|event| matches!(event, WorkflowEvent::ActivityStarted { .. }))
+        .count()
+}
+
+/// The output that [`pid_step`] returns in the process `pid`.
+fn ran_on(pid: u32) -> Value {
+    json!(format!("pid-{pid}"))
+}
+
+impl Sibling {
+    /// Wait up to `within` for the line `marker` of the child.
+    fn wait_for(&self, marker: &str, within: Duration) {
+        let deadline = Instant::now() + within;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = self
+                .lines
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("the child prints {marker}"));
+            if line == marker {
+                return;
+            }
+        }
+    }
+
+    /// Whether the child printed `marker` since the last read.
+    fn printed(&self, marker: &str) -> bool {
+        self.lines.try_iter().any(|line| line == marker)
+    }
+}
+
+/// Start `remote_flow` on a slot, and return the run and its file.
+async fn start_remote(client: &TestClient, workflow: &str, raw: usize) -> (String, PathBuf) {
+    let slot = fleet_slot_shards(N).unwrap()[raw];
+    let exec = start_with(
+        client,
+        workflow,
+        &id_on(workflow, slot, "market"),
+        Value::Null,
+    )
+    .await;
+    (exec, slot_file(client, slot))
+}
+
+/// Wait until `exec` in `file` completes.
+async fn completes(file: &Path, exec: &str, within: Duration) {
+    eventually(within, "the run completes", || {
+        state_in(file, exec).as_deref() == Some("COMPLETED")
+    })
+    .await;
+}
+
+/// The driver process serves only `default`. A task of the `remote` queue
+/// goes through the task market of the control database to the sibling
+/// that serves it. The driver applies its result, and the history
+/// replays. Twin of a Postgres worker that polls only its own queues.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_of_an_unserved_queue_runs_on_the_serving_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let sibling = Sibling::spawn_with(dir.path(), "drive", &[], &serving("1000", "0"));
+    let (exec, file) = start_remote(&client, "remote_flow", 2).await;
+
+    completes(&file, &exec, Duration::from_secs(30)).await;
+    assert_eq!(output_in(&file, &exec), ran_on(sibling.child.id()));
+    let history = history_in(&file, &exec);
+    assert_eq!(starts_in(&history), 1, "{history:?}");
+    assert_replays(history, remote_flow_info()).await;
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A session member of the `remote` queue runs on the worker of its
+/// session, the driver process. The sibling that serves `remote` never
+/// gets it. Twin of the Postgres session pin.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_task_goes_only_to_its_session_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let knobs = Knobs {
+        sessions: true,
+        ..Knobs::default()
+    };
+    let client = boot_knobs(dir.path(), false, &knobs);
+    let sibling = Sibling::spawn_with(dir.path(), "drive", &[], &serving("1000", "0"));
+    let (exec, file) = start_remote(&client, "session_remote_flow", 1).await;
+
+    completes(&file, &exec, Duration::from_secs(30)).await;
+    assert_eq!(output_in(&file, &exec), ran_on(std::process::id()));
+    assert!(
+        !sibling.printed("PROBE:BODY"),
+        "the sibling never runs a session member"
+    );
+    assert_replays(history_in(&file, &exec), session_remote_flow_info()).await;
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// The claimant beats while its long body runs, so the witness never
+/// returns its claim. The body runs once. Twin of
+/// `poison_pill_tests::live_worker_task_is_not_reclaimed`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_remote_claim_is_not_reclaimed() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot_knobs(dir.path(), false, &watching());
+    let sibling = Sibling::spawn_with(dir.path(), "drive", &[], &serving("200", "3000"));
+    let (exec, file) = start_remote(&client, "remote_flow", 3).await;
+
+    completes(&file, &exec, Duration::from_secs(30)).await;
+    assert_eq!(output_in(&file, &exec), ran_on(sibling.child.id()));
+    assert_eq!(pid_step_reclaims(&file, &exec), 0, "no reclaim");
+    let history = history_in(&file, &exec);
+    assert_eq!(starts_in(&history), 1, "{history:?}");
+    assert_replays(history, remote_flow_info()).await;
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// The first claimant beats too seldom, so the witness reads it as dead
+/// and returns its claim. A second claimant runs the task and wins. The
+/// late result of the first claimant changes nothing. Twin of
+/// `activity_claim_epoch_tests::stale_completion_while_b_runs_changes_nothing_and_b_wins`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_remote_result_changes_nothing_and_the_new_claim_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot_knobs(dir.path(), false, &watching());
+    let slow = Sibling::spawn_with(dir.path(), "drive", &[], &serving("60000", "6000"));
+    let (exec, file) = start_remote(&client, "remote_flow", 0).await;
+    slow.wait_for("PROBE:BODY", Duration::from_secs(30));
+
+    let fast = Sibling::spawn_with(dir.path(), "drive", &[], &serving("200", "0"));
+    completes(&file, &exec, Duration::from_secs(30)).await;
+    assert_eq!(output_in(&file, &exec), ran_on(fast.child.id()));
+    assert_eq!(pid_step_reclaims(&file, &exec), 1, "one reclaim");
+
+    // The slow body posts its result after about six seconds.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(output_in(&file, &exec), ran_on(fast.child.id()));
+    let history = history_in(&file, &exec);
+    let completions = history
+        .iter()
+        .filter(|event| matches!(event, WorkflowEvent::ActivityCompleted { .. }))
+        .count();
+    assert_eq!(completions, 1, "{history:?}");
+    assert_replays(history, remote_flow_info()).await;
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A claimant dies while its body runs. The witness sees its registry row
+/// go stale and returns the claim with one crash strike. Another serving
+/// process runs the task. Twin of
+/// `poison_pill_tests::last_strike_waits_for_a_second_sweep`: under the
+/// threshold the return is at once, and the quarantine waits for two
+/// sweeps. The market unit tests prove the second half.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crashed_claimant_task_is_reclaimed_and_last_strike_waits_for_a_second_sweep() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot_knobs(dir.path(), false, &watching());
+    let mut doomed = Sibling::spawn_with(dir.path(), "drive", &[], &serving("200", "600000"));
+    let (exec, file) = start_remote(&client, "remote_flow", 1).await;
+    doomed.wait_for("PROBE:BODY", Duration::from_secs(30));
+    doomed.kill();
+
+    let survivor = Sibling::spawn_with(dir.path(), "drive", &[], &serving("200", "0"));
+    completes(&file, &exec, Duration::from_secs(30)).await;
+    assert_eq!(output_in(&file, &exec), ran_on(survivor.child.id()));
+    assert_eq!(pid_step_reclaims(&file, &exec), 1, "one reclaim");
+    let history = history_in(&file, &exec);
+    assert_eq!(
+        starts_in(&history),
+        1,
+        "only the applied claim starts: {history:?}"
+    );
+    assert_replays(history, remote_flow_info()).await;
     fleet_of(&client).database_fleet().close_all().await;
 }

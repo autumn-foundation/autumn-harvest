@@ -159,6 +159,24 @@ pub(super) fn apply_search_attr_filters<'a>(
 /// SQLite list calls the same rule.
 pub(super) use autumn_harvest::canary::exclude_canary_from_list;
 
+/// Keep the runs whose search attribute `failure_cause` equals `cause`.
+///
+/// `GET /workflows` accepts the key on each discovery path. So the plain,
+/// the stalled and the history size loaders each call this one rule.
+pub(super) fn apply_failure_cause_filter<'a>(
+    query: harvest_workflow_executions::BoxedQuery<'a, diesel::pg::Pg>,
+    cause: Option<&str>,
+) -> harvest_workflow_executions::BoxedQuery<'a, diesel::pg::Pg> {
+    use diesel::dsl::sql;
+    use diesel::sql_types::{Bool, Jsonb};
+
+    let Some(cause) = cause else {
+        return query;
+    };
+    let predicate = serde_json::json!({ "failure_cause": cause });
+    query.filter(sql::<Bool>("search_attrs @> ").bind::<Jsonb, _>(predicate))
+}
+
 /// Apply the synthetic liveness canary list exclusion to a workflow-list query.
 ///
 /// When [`exclude_canary_from_list`] is true, filters out rows whose
@@ -270,7 +288,7 @@ fn workflow_list_query(
     filters: &WorkflowFilters,
 ) -> harvest_workflow_executions::BoxedQuery<'static, diesel::pg::Pg> {
     use diesel::dsl::sql;
-    use diesel::sql_types::{Bool, Jsonb, Text, Timestamptz, Uuid as SqlUuid};
+    use diesel::sql_types::{Bool, Text, Timestamptz, Uuid as SqlUuid};
 
     // Honor `filters.limit` exactly. Direct callers (e.g. the DAG-runs UI loader
     // `load_dag_runs_from_owning_shard`) render every row returned, so the
@@ -378,10 +396,7 @@ fn workflow_list_query(
         &filters.search_attr_predicates,
         &filters.filter,
     );
-    if let Some(cause) = &filters.failure_cause {
-        let predicate = serde_json::json!({ "failure_cause": cause });
-        query = query.filter(sql::<Bool>("search_attrs @> ").bind::<Jsonb, _>(predicate));
-    }
+    query = apply_failure_cause_filter(query, filters.failure_cause.as_deref());
     if filters.sla_breached {
         query = query.filter(harvest_workflow_executions_ext::sla_breached.eq(true));
     }

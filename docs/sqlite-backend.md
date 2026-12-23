@@ -3160,6 +3160,53 @@ A exits or crashes ──► the kernel frees each lock of A
 `crates/autumn-harvest-plugin/tests/sqlite_plugin_processes.rs` drives two
 real processes against one fleet root and proves each rule above.
 
+### The task market (issue #2948)
+
+A Postgres worker polls only its own queues. Each driving process of a slot
+fleet serves the queues of its `WorkerConfig::queues` in the same way. The
+driver of a file claims inline only the tasks of those queues, and each
+session task. It hands each other ready activity task to the task market,
+the table `harvest_fleet_tasks` on the control database.
+
+```text
+driver pass ──► publish: the task goes RUNNING as a remote task
+            ──► upsert the market row: PENDING
+serving process ──► claim: RUNNING, claimant = its worker id
+                ──► run the body, heartbeat the row, post DONE
+driver pass ──► apply the result, fenced by attempt and reclaims
+```
+
+- **The publish runs the inline gates.** A task past its start or total
+  deadline times out at the publish. The concurrency cap and the rate
+  limit gate it. The publish marks the task `RUNNING` with its publish
+  time in `harvest_tasks.remote_at`. An open never reclaims such a task.
+- **Each write is fenced.** A post, a heartbeat and each sweep write
+  compare the attempt, the reclaim count, the claimant and the state. The
+  apply compares the attempt and the reclaim count in the file. So a late
+  result of a returned claim changes nothing, and the new claim wins.
+- **A dead claimant loses its claim.** Each driving process sweeps the
+  claims. It reads the claimant of each claim in the worker registry, with
+  the witness of the `/workers` routes. Under the poison-pill threshold, a
+  claim of a dead claimant returns at once, with one crash strike. The
+  driver puts its task back to `PENDING`, with one more reclaim and the
+  last heartbeat of the claim. At the threshold, the claim is quarantined
+  only when two sweeps in a row saw it dead, as on Postgres.
+- **A quarantine fails the activity.** The driver writes an activity dead
+  letter and appends a non-retryable `ActivityFailed` with the error type
+  `PoisonPill`. Postgres fails the whole run at this point. On SQLite,
+  the workflow decides.
+- **A lost row returns.** A remote task with no market row after twice the
+  stale window, ten seconds at least, returns to `PENDING`.
+- **A session task stays on its worker.** Its session lives on the driver,
+  so the market never gets it.
+- **A commit wakes the market.** Each commit on the control database wakes
+  each serving process and each driver with remote tasks. A serving
+  process opens a closed file of its own slots when the market holds a
+  settled row of it.
+
+A process with no control database, a front, a single-file deployment and a
+per-tenant deployment have no market. Their drivers claim each queue.
+
 ### Front processes (issue #2948)
 
 A process that does not drive a file serves it through a front handle. A
@@ -3379,10 +3426,13 @@ implementation does not ship. The silent gaps follow the list.
   it, and retention honours the tenant ages. The cost hold runs, and each
   workflow write route writes its Postgres audit rows. Each agent option
   runs, also with a Harvest per tenant.
-- Queues, several workers on one database, the forward of a request to
-  the process that drives its file and crash recovery across hosts:
-  #2948. The worker registry records no task statistics, so the workers
-  block of `GET /admin/status` lists no outliers.
+- The queue of a workflow task, the `[harvest.worker] queues` key,
+  several workers on one database, the forward of a request to the
+  process that drives its file and crash recovery across hosts: #2948.
+  The activity tasks of a queue go to the processes that serve it,
+  through the task market of slot mode. The worker registry records no
+  task statistics, so the workers block of `GET /admin/status` lists no
+  outliers.
 - Sharding and the Vantage write pages: #2949. The runtime stores,
   replays and redrives dead letters, and the plugin serves their routes.
   Slot mode places each start on a slot file, from each start surface. It

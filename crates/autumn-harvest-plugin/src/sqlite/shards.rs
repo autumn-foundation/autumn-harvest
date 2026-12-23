@@ -31,9 +31,13 @@
 //! refuses `[harvest.worker] queues`. So a row that covers a shard covers
 //! each required queue of it.
 //!
-//! The driver of a file also fires its schedules. So the scheduler of a
-//! shard runs while a live row covers it. Its last tick is the latest
-//! heartbeat of those rows.
+//! The driver of a file also fires its schedules, unless its process runs
+//! with `harvest.scheduler_enabled = false`. The registry row records that
+//! switch. So the scheduler of a shard runs while a live row with the
+//! scheduler on covers it. Its last tick is the latest heartbeat of those
+//! rows. On Postgres, the report reads the scheduler of its own process,
+//! which is offline with the switch off. So both backends then report
+//! `scheduler_not_running`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -261,7 +265,7 @@ impl Read<'_> {
         let required_queues = required_queues(catalog, probes.as_deref());
         let workers = self.covering(&required_queues);
         let schedule_count = probes.as_deref().map_or(0, persisted_schedule_count);
-        let snapshot = self.scheduler(workers.as_deref().unwrap_or_default());
+        let snapshot = self.scheduler();
         let scheduler = scheduler_coverage_of(
             &snapshot,
             schedule_count,
@@ -320,11 +324,15 @@ impl Read<'_> {
             .collect())
     }
 
-    /// The scheduler of this shard: the live rows that cover it. A row
-    /// beats each half stale window, so that is the tick interval.
-    fn scheduler(&self, covering: &[WorkerRow]) -> SchedulerSnapshot {
-        let live: Vec<&WorkerRow> = covering
+    /// The scheduler of this shard: the live rows that cover it and fire
+    /// schedules. A row beats each half stale window, so that is the tick
+    /// interval.
+    fn scheduler(&self) -> SchedulerSnapshot {
+        let rows = self.workers.as_deref().unwrap_or_default();
+        let live: Vec<&WorkerRow> = rows
             .iter()
+            .filter(|row| row.scheduler && self.fleet.covers(row, self.shard_id))
+            .map(|row| &row.row)
             .filter(|row| {
                 row.health == WorkerHealth::Healthy
                     && row.worker.status == WorkerStatus::Active.as_str()

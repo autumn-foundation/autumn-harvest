@@ -583,6 +583,78 @@ async fn the_stalled_list_reads_min_history_events_as_a_filter() {
     assert_eq!(body[0]["stall_reason"], "no_pending_work", "{body}");
 }
 
+/// Twin of `test_failure_cause_filters_the_stalled_list`. The stalled list
+/// reads `failure_cause`, as the plain list and the history size list do.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_stalled_list_reads_failure_cause() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = bloat_app(dir.path());
+    let matching = parked_with(&client, "st-cause-match", json!({})).await;
+    let other = parked_with(&client, "st-cause-other", json!({})).await;
+    for (exec, cause) in [(&matching, "non_determinism"), (&other, "timeout")] {
+        raw(dir.path())
+            .execute(
+                "UPDATE harvest_executions SET search_attrs = ?2 WHERE exec_id = ?1",
+                rusqlite::params![exec, json!({ "failure_cause": cause }).to_string()],
+            )
+            .unwrap();
+        age(dir.path(), exec, 1);
+    }
+
+    let (status, body) = get(
+        &client,
+        "/workflows?no_progress_minutes=5&failure_cause=non_determinism",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(workflow_ids(&body), ["st-cause-match"]);
+    let (_, body) = get(&client, "/workflows?no_progress_minutes=5&failure_cause=+").await;
+    assert_eq!(sorted_ids(&body), ["st-cause-match", "st-cause-other"]);
+}
+
+/// The row of `id` in the bare array `body`.
+fn row_of<'a>(body: &'a Value, id: &str) -> &'a Value {
+    body.as_array()
+        .unwrap_or_else(|| panic!("a bare array: {body}"))
+        .iter()
+        .find(|row| row["workflow_id"] == id)
+        .unwrap_or_else(|| panic!("no row {id} in {body}"))
+}
+
+/// Twin of `list_filter_by_start_source_narrows_results`, which reads
+/// `start_source` from each list row. A run with no stored source reads
+/// `unknown`, and a row with no reference has no `start_source_ref`, as on
+/// Postgres. The stalled list and the history size list flatten the run, so
+/// their rows carry both fields too.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_list_row_carries_the_start_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = bloat_app(dir.path());
+    let forked = parked_with(&client, "src-fork", json!({})).await;
+    let bare = parked_with(&client, "src-none", json!({})).await;
+    raw(dir.path())
+        .execute(
+            "UPDATE harvest_executions SET start_source = 'fork', start_source_ref = ?2 \
+             WHERE exec_id = ?1",
+            rusqlite::params![forked, bare],
+        )
+        .unwrap();
+    set_start_source(dir.path(), &bare, None);
+    age(dir.path(), &forked, 1);
+    age(dir.path(), &bare, 1);
+
+    for path in ["", "no_progress_minutes=5", "history_bloat_min_events=1"] {
+        let (status, body) = get(&client, &format!("/workflows?{path}")).await;
+        assert_eq!(status, 200, "{path}: {body}");
+        let fork = row_of(&body, "src-fork");
+        assert_eq!(fork["start_source"], "fork", "{path}: {fork}");
+        assert_eq!(fork["start_source_ref"], json!(bare), "{path}: {fork}");
+        let none = row_of(&body, "src-none");
+        assert_eq!(none["start_source"], "unknown", "{path}: {none}");
+        assert!(none.get("start_source_ref").is_none(), "{path}: {none}");
+    }
+}
+
 /// Percent-encode `raw` for a query value.
 fn enc(raw: &str) -> String {
     raw.bytes()
