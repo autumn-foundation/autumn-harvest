@@ -36,7 +36,10 @@ fn init_sql() -> Vec<u8> {
 
 type HarvestApiApp = axum::Router;
 
-async fn setup_database() -> (String, ContainerAsync<Postgres>) {
+async fn setup_database() -> (String, Option<ContainerAsync<Postgres>>) {
+    if let Ok(url) = std::env::var("HARVEST_TEST_DATABASE_URL") {
+        return (url, None);
+    }
     let container = Postgres::default()
         .with_init_sql(init_sql())
         .with_tag("16")
@@ -46,7 +49,7 @@ async fn setup_database() -> (String, ContainerAsync<Postgres>) {
     let host = container.get_host().await.expect("host");
     let port = container.get_host_port_ipv4(5432).await.expect("port");
     let database_url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-    (database_url, container)
+    (database_url, Some(container))
 }
 
 fn build_pool(database_url: &str) -> DbPool {
