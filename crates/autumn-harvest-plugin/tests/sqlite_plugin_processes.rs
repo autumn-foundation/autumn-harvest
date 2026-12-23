@@ -555,10 +555,14 @@ async fn two_processes_never_drive_one_slot() {
     }
 
     // A probe marks the file for one tick, so the survivor drives it from
-    // the next tick on.
+    // the next tick on. A start inside that tick goes through the inbox.
+    // The sweep of the survivor applies it and closes the file again.
     sibling.kill();
     let (status, body) = start(&client, "park_flow", &id_on("park_flow", slots[0], "c")).await;
     assert_eq!(status, 201, "the survivor serves the file now: {body}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (status, body) = start(&client, "park_flow", &id_on("park_flow", slots[0], "d")).await;
+    assert_eq!(status, 201, "the survivor opens the file now: {body}");
     eventually(
         Duration::from_secs(5),
         "the survivor drives the file",
