@@ -357,6 +357,7 @@ impl SqliteRuntime {
             queue,
             start_source,
             start_source_ref,
+            idempotency_key: _,
         } = options;
         let fields = RunFields {
             memo: memo.as_ref(),

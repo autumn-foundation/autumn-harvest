@@ -270,8 +270,8 @@ impl Paging {
 pub enum Posted {
     /// A signal, a cancel or an await of the relay.
     Relay(InboxOp),
-    /// A write of a front process.
-    Front(FrontOp),
+    /// A write of a front process. It is boxed, as the larger variant.
+    Front(Box<FrontOp>),
 }
 
 /// What the relay reads of an inbox row.
@@ -1182,7 +1182,7 @@ enum Pending {
 fn pending_of(id: &str, json: &str) -> Pending {
     match parse_op(id, json) {
         Some(Posted::Relay(op)) => return Pending::Relay(op),
-        Some(Posted::Front(op)) => return Pending::Front(Box::new(op)),
+        Some(Posted::Front(op)) => return Pending::Front(op),
         None => {}
     }
     serde_json::from_str::<serde_json::Value>(json)

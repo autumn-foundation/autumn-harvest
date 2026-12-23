@@ -117,6 +117,11 @@ pub struct StartOutcome {
     /// `true` for a fresh insert (a new `WorkflowStarted` was appended); `false`
     /// when the policy returned an existing execution without starting a new run.
     pub created: bool,
+    /// `true` when a live claim of the start idempotency key resolved the
+    /// start to an existing run. `created` is then `false`. A row of an
+    /// older build has no field, and reads as `false`.
+    #[serde(default)]
+    pub deduplicated: bool,
 }
 
 /// Options for [`SqliteRuntime::start_workflow_with_options`](crate::SqliteRuntime::start_workflow_with_options) (issue #2027).
@@ -158,6 +163,11 @@ pub struct StartOptions {
     /// column records it. A broker start names the coordinates of its
     /// message. `None` stores no reference. A held start keeps it.
     pub start_source_ref: Option<String>,
+    /// The request idempotency key of the start (issue #808). A second
+    /// start of the key within the window returns the run of the first
+    /// start, whatever its workflow id and reuse policy. `None` gives the
+    /// start no key.
+    pub idempotency_key: Option<String>,
 }
 
 impl StartOptions {
@@ -240,6 +250,14 @@ impl StartOptions {
     #[must_use]
     pub fn start_source_ref(mut self, reference: impl Into<String>) -> Self {
         self.start_source_ref = Some(reference.into());
+        self
+    }
+
+    /// Set the request idempotency key, as the `idempotency_key` field
+    /// documents it.
+    #[must_use]
+    pub fn idempotency_key(mut self, key: impl Into<String>) -> Self {
+        self.idempotency_key = Some(key.into());
         self
     }
 }

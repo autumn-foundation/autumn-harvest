@@ -84,6 +84,9 @@ const DECIDE_VAR: &str = "HARVEST_PROCESSES_CHILD_DECIDE_MS";
 /// The build id of the child, if set.
 const BUILD_VAR: &str = "HARVEST_PROCESSES_CHILD_BUILD";
 
+/// Set to bind the broker source [`orders_source`] to [`conn_flow`].
+const CONNECTOR_VAR: &str = "HARVEST_PROCESSES_CHILD_CONNECTOR";
+
 /// The config list of the child, as `[harvest.worker] queues` sets it.
 const WORKER_QUEUES_ENV: &str = "AUTUMN_HARVEST__WORKER__QUEUES";
 
@@ -142,6 +145,12 @@ async fn query_flow(ctx: &WorkflowContext, _input: Value) -> Result<(), String> 
         .await
         .map_err(|error| error.to_string())?;
     Ok(())
+}
+
+/// Ends at once. A broker message starts it.
+#[workflow]
+async fn conn_flow(_ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    Ok(input)
 }
 
 /// Waits for its signal, so its slot file stays open.
@@ -437,6 +446,8 @@ struct Knobs {
     sessions: bool,
     /// The build id of the process.
     build_id: Option<String>,
+    /// Whether the process binds [`orders_source`] to [`conn_flow`].
+    connector: bool,
 }
 
 impl Knobs {
@@ -451,6 +462,7 @@ impl Knobs {
                 .map(|raw| raw.split(',').map(ToOwned::to_owned).collect()),
             sessions: false,
             build_id: std::env::var(BUILD_VAR).ok(),
+            connector: std::env::var_os(CONNECTOR_VAR).is_some(),
         }
     }
 }
@@ -479,7 +491,8 @@ fn plugin(dir: &Path, scheduled: bool, knobs: &Knobs) -> HarvestPlugin {
             agent_compensation,
             backoff_flow,
             paced_flow,
-            built_flow
+            built_flow,
+            conn_flow
         ])
         .signals(vec![schema_go()])
         .activities(activities![
@@ -519,11 +532,60 @@ fn plugin(dir: &Path, scheduled: bool, knobs: &Knobs) -> HarvestPlugin {
     } else {
         plugin
     };
+    let plugin = with_connector(plugin, knobs);
     if scheduled {
         plugin.workflow_schedule(every_slot_each_second())
     } else {
         plugin
     }
+}
+
+/// The broker source of this process. It holds one message from its
+/// creation, so each process sees the same delivery.
+#[cfg(feature = "connectors")]
+fn orders_source() -> Arc<autumn_harvest_plugin::connector::MockSource> {
+    static SOURCE: OnceLock<Arc<autumn_harvest_plugin::connector::MockSource>> = OnceLock::new();
+    Arc::clone(SOURCE.get_or_init(|| {
+        let source = Arc::new(autumn_harvest_plugin::connector::MockSource::new("orders"));
+        source.push_kafka(0, 404, br#"{"order_id":"o-404"}"#);
+        source
+    }))
+}
+
+/// Maps each message to the run `conn-order`, with the message as input.
+#[cfg(feature = "connectors")]
+fn conn_mapper(
+    ctx: &autumn_harvest_plugin::connector::MessageCtx,
+) -> Result<
+    autumn_harvest_plugin::connector::MappedMessage,
+    autumn_harvest_plugin::connector::MappingError,
+> {
+    use autumn_harvest_plugin::connector::{MappedMessage, MappingError};
+    let payload: Value = serde_json::from_slice(&ctx.raw_body)
+        .map_err(|e| MappingError::Deserialize(e.to_string()))?;
+    Ok(MappedMessage {
+        workflow_id: WorkflowId::new("conn-order"),
+        payload,
+    })
+}
+
+/// Binds [`orders_source`] to [`conn_flow`] in the default
+/// `BrokerCoordinates` mode, when `knobs` asks for it.
+#[cfg(feature = "connectors")]
+fn with_connector(plugin: HarvestPlugin, knobs: &Knobs) -> HarvestPlugin {
+    use autumn_harvest_plugin::connector::SourceBinding;
+    if !knobs.connector {
+        return plugin;
+    }
+    let binding = SourceBinding::starts("orders", "orders", "conn_flow").map_raw(conn_mapper);
+    plugin.connector(binding, orders_source() as _)
+}
+
+/// A build with no connectors binds no source.
+#[cfg(not(feature = "connectors"))]
+const fn with_connector(plugin: HarvestPlugin, knobs: &Knobs) -> HarvestPlugin {
+    assert!(!knobs.connector, "a source needs the connectors feature");
+    plugin
 }
 
 fn control_pool(
@@ -1221,6 +1283,80 @@ async fn the_standby_takes_over_the_control_file_after_a_kill() {
     let control = (*client.state().extension::<HarvestSqlite>().unwrap()).clone();
     fleet_of(&client).database_fleet().close_all().await;
     control.shutdown().await.expect("the control driver stops");
+}
+
+/// The runs of `workflow_name` in the file at `path`: each execution id
+/// and its state.
+#[cfg(feature = "connectors")]
+fn runs_in(path: &Path, workflow_name: &str) -> Vec<(String, String)> {
+    if !path.exists() {
+        return Vec::new();
+    }
+    let conn = rusqlite::Connection::open(path).expect("the slot file");
+    let mut statement = conn
+        .prepare("SELECT exec_id, state FROM harvest_executions WHERE workflow_name = ?1")
+        .expect("the run query");
+    statement
+        .query_map([workflow_name], |row| Ok((row.get(0)?, row.get(1)?)))
+        .expect("the run rows")
+        .map(|row| row.expect("a run row"))
+        .collect()
+}
+
+/// The start idempotency claims of `workflow_name` in the file at `path`.
+#[cfg(feature = "connectors")]
+fn claims_in(path: &Path, workflow_name: &str) -> i64 {
+    rusqlite::Connection::open(path)
+        .expect("the slot file")
+        .query_row(
+            "SELECT COUNT(*) FROM harvest_start_idempotency WHERE workflow_name = ?1",
+            [workflow_name],
+            |row| row.get(0),
+        )
+        .expect("the claim count")
+}
+
+/// A broker redelivery on another process starts no second run. The first
+/// process drives the control file, takes the message and starts the run,
+/// which ends. It dies before the ack reaches the broker. The standby takes
+/// the control file over, and the broker delivers the message again. The
+/// key of the coordinates dedups the start, so the slot file holds one run.
+/// With no key, an `AllowDuplicate` start of the ended run starts a second.
+#[cfg(feature = "connectors")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broker_coordinates_redelivery_on_another_process_starts_one_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut sibling = Sibling::spawn_with(dir.path(), "drive", &[], &[(CONNECTOR_VAR, "1")]);
+    let knobs = Knobs {
+        connector: true,
+        ..Knobs::default()
+    };
+    let client = boot_knobs(dir.path(), false, &knobs);
+    let slot = router().pick_for_new_workflow("conn_flow", "conn-order");
+    let file = slot_file(&client, slot);
+    eventually(Duration::from_secs(30), "the end of the first run", || {
+        let runs = runs_in(&file, "conn_flow");
+        runs.len() == 1 && runs[0].1 == "COMPLETED"
+    })
+    .await;
+    let exec = runs_in(&file, "conn_flow")[0].0.clone();
+    assert!(
+        orders_source().acked().is_empty(),
+        "the standby takes no message"
+    );
+
+    sibling.kill();
+    let source = orders_source();
+    eventually(Duration::from_secs(30), "the ack of the redelivery", || {
+        !source.acked().is_empty()
+    })
+    .await;
+    let runs = runs_in(&file, "conn_flow");
+    assert_eq!(runs.len(), 1, "the redelivery starts no run: {runs:?}");
+    assert_eq!(runs[0].0, exec, "{runs:?}");
+    assert_eq!(claims_in(&file, "conn_flow"), 1, "one claim names the run");
+    assert_replays(history_in(&file, &exec), conn_flow_info()).await;
+    fleet_of(&client).database_fleet().close_all().await;
 }
 
 /// Each slot fires its schedule once per slot time under two processes.
@@ -2794,6 +2930,7 @@ const fn watching() -> Knobs {
         queues: None,
         sessions: false,
         build_id: None,
+        connector: false,
     }
 }
 

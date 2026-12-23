@@ -1987,6 +1987,7 @@ fn start_once(
         return Ok(StartOutcome {
             exec_id,
             created: false,
+            deduplicated: false,
         });
     }
     runtime.start_workflow_undeferred(workflow_name, input, options)

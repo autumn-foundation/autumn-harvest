@@ -162,6 +162,7 @@ impl SqliteRuntime {
             queue,
             start_source,
             start_source_ref,
+            idempotency_key: _,
         } = options;
         let fields = RunFields {
             memo: memo.as_ref(),
@@ -321,6 +322,20 @@ impl SqliteRuntime {
         // (issue #2026).
         self.forget_sealed_strikes()?;
         Ok(outcome)
+    }
+
+    /// Set the retention window of a start idempotency key.
+    #[expect(clippy::missing_const_for_fn, reason = "the store comes next")]
+    pub fn set_start_idempotency_window(&mut self, _window: std::time::Duration) {}
+
+    /// Delete the start idempotency claims past the window.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence failure.
+    #[expect(clippy::missing_const_for_fn, reason = "the store comes next")]
+    pub fn sweep_expired_start_idempotency(&mut self) -> SqliteResult<usize> {
+        Ok(0)
     }
 
     /// Set the fleet ceilings of the run timeouts, as `HarvestBuilder` sets
