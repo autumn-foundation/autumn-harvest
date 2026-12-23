@@ -9,6 +9,8 @@
 //! scope. A request open creates a missing slot file for it. So those
 //! writes can create their file, as a start can.
 
+use std::collections::HashMap;
+
 use autumn_harvest::activity_pause::{ActivityPauseOutcome, ActivityResumeOutcome};
 use autumn_harvest::admission_gate::{AdmissionGateView, GateScope};
 use autumn_harvest::build_routing::{BuildCompatEntry, BuildPolicy};
@@ -31,7 +33,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::front::Forward;
+use super::front::{Forward, Reach};
 use super::handle::{HarvestSqlite, HarvestSqliteError};
 
 /// Run `job` on the driver task of `file`, and fold its store error into
@@ -480,7 +482,7 @@ impl Settled {
 
 /// The run of the external token `token`, so an erasure of the run finds
 /// the inbox row of its settle.
-fn token_exec(
+pub(super) fn token_exec(
     runtime: &SqliteRuntime,
     token: ExternalActivityToken,
 ) -> Result<Option<ExecutionId>, SqliteError> {
@@ -494,6 +496,10 @@ fn token_exec(
 impl Forward for SettleExternal {
     type Output = Settled;
     const PAYLOAD: &'static [&'static str] = &["/write/settle/output"];
+
+    fn reach(&self) -> Reach {
+        Reach::Token(self.token)
+    }
 
     fn output_exec(output: &Self::Output) -> Option<ExecutionId> {
         output.exec
@@ -892,16 +898,54 @@ impl Forward for DeleteCalendar {
 ///
 /// Some routes answer a refusal with a body of their own, or write its text
 /// to the audit row. The driver renders such a refusal, and the front
-/// answers the same status and body. An `AutumnError` keeps its status and
-/// its text. The front builds the error again, so the error filters of the
-/// app see it, as on the driver process.
+/// answers the same status and body. An `AutumnError` keeps its status, its
+/// text, its field errors and its problem kind. The front builds the error
+/// again, so the error filters of the app see it, as on the driver process.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "form", rename_all = "snake_case")]
 pub enum Rendered {
-    /// An `AutumnError`.
-    Problem { status: u16, message: String },
+    /// An `AutumnError`. An older build sends no `details` and no `kind`.
+    Problem {
+        status: u16,
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<HashMap<String, Vec<String>>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<ProblemKind>,
+    },
     /// A JSON body.
     Body { status: u16, body: Value },
+}
+
+/// A problem type that an `AutumnError` names apart from its status.
+///
+/// The problem type and the code of the body follow the status, except
+/// for these kinds. A front builds the error of the same kind again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProblemKind {
+    Conflict,
+    Gone,
+    QueryTimeout,
+}
+
+impl ProblemKind {
+    /// The kind of the problem code `code`, such as `autumn.gone`.
+    fn of_code(code: &str) -> Option<Self> {
+        match code.strip_prefix("autumn.")? {
+            "conflict" => Some(Self::Conflict),
+            "gone" => Some(Self::Gone),
+            "query_timeout" => Some(Self::QueryTimeout),
+            _ => None,
+        }
+    }
+
+    /// The kind of the problem type URI `uri`. Its last path segment names
+    /// the code, as `autumn-web` derives it.
+    fn of_type(uri: &str) -> Option<Self> {
+        let slug = uri.rsplit('/').next().unwrap_or(uri);
+        Self::of_code(&format!("autumn.{}", slug.replace('-', "_")))
+    }
 }
 
 impl Rendered {
@@ -910,6 +954,8 @@ impl Rendered {
         Self::Problem {
             status: error.status().as_u16(),
             message: error.message(),
+            details: error.details().cloned(),
+            kind: ProblemKind::of_code(&error.code()),
         }
     }
 
@@ -921,6 +967,8 @@ impl Rendered {
             return Self::Problem {
                 status,
                 message: info.message.clone(),
+                details: info.details.clone(),
+                kind: info.problem_type.and_then(ProblemKind::of_type),
             };
         }
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -935,7 +983,12 @@ impl Rendered {
     /// the text.
     pub fn into_error(self) -> AutumnError {
         match self {
-            Self::Problem { status, message } => problem(status, message),
+            Self::Problem {
+                status,
+                message,
+                details,
+                kind,
+            } => rebuilt(status, message, details, kind),
             Self::Body { status, body } => problem(status, body.to_string()),
         }
     }
@@ -944,10 +997,31 @@ impl Rendered {
 impl IntoResponse for Rendered {
     fn into_response(self) -> Response {
         match self {
-            Self::Problem { status, message } => problem(status, message).into_response(),
+            Self::Problem { .. } => self.into_error().into_response(),
             Self::Body { status, body } => (status_of(status), Json(body)).into_response(),
         }
     }
+}
+
+/// The `AutumnError` of a rendered problem.
+///
+/// Field errors make a validation error, as `AutumnError::validation`
+/// makes it on the driver. A kind makes the error of that kind. Each one
+/// then takes the status of the driver, so the body is that of the driver.
+fn rebuilt(
+    status: u16,
+    message: String,
+    details: Option<HashMap<String, Vec<String>>>,
+    kind: Option<ProblemKind>,
+) -> AutumnError {
+    let error = match (details, kind) {
+        (Some(details), _) => AutumnError::validation(details),
+        (None, Some(ProblemKind::Conflict)) => AutumnError::conflict_msg(message),
+        (None, Some(ProblemKind::Gone)) => AutumnError::gone_msg(message),
+        (None, Some(ProblemKind::QueryTimeout)) => AutumnError::query_timeout(message),
+        (None, None) => return problem(status, message),
+    };
+    error.with_status(status_of(status))
 }
 
 /// The status `status`, or `500` for a number that is not a status.
@@ -1016,6 +1090,75 @@ impl<T> Tri<T> {
             Self::Keep => None,
             Self::Clear => Some(None),
             Self::Set(value) => Some(Some(value)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use autumn_web::error::AutumnError;
+    use autumn_web::reexports::axum;
+    use axum::http::StatusCode;
+    use axum::response::{IntoResponse, Response};
+    use serde_json::Value;
+
+    use super::Rendered;
+
+    /// The status and the JSON body of `response`.
+    async fn body_of(response: Response) -> (u16, Value) {
+        let status = response.status().as_u16();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("a body");
+        (status, serde_json::from_slice(&bytes).expect("a JSON body"))
+    }
+
+    /// `rendered` after a trip across the inbox.
+    fn across(rendered: &Rendered) -> Rendered {
+        serde_json::from_str(&serde_json::to_string(rendered).unwrap()).unwrap()
+    }
+
+    /// The error number `index`: field details, a problem type of its own,
+    /// or neither.
+    fn error(index: usize) -> AutumnError {
+        let details = HashMap::from([
+            ("resource".to_owned(), vec!["history_bytes".to_owned()]),
+            ("limit".to_owned(), vec!["10".to_owned()]),
+        ]);
+        match index {
+            0 => AutumnError::validation(details).with_status(StatusCode::TOO_MANY_REQUESTS),
+            1 => AutumnError::query_timeout("the statement ran too long"),
+            2 => AutumnError::conflict_msg("a run holds the key"),
+            3 => AutumnError::gone_msg("the run is archived"),
+            _ => AutumnError::not_found_msg("no such run"),
+        }
+    }
+
+    /// A front answers the problem body of the driver: its code, its type,
+    /// its title and its field errors. Each wire form keeps them.
+    #[tokio::test]
+    async fn a_rendered_refusal_keeps_the_problem_body_of_the_driver() {
+        for index in 0..5 {
+            let driver = body_of(error(index).into_response()).await;
+            let rendered = across(&Rendered::of(error(index).into_response()).await);
+            assert_eq!(
+                body_of(rendered.clone().into_response()).await,
+                driver,
+                "the response of error {index}"
+            );
+            assert_eq!(
+                body_of(rendered.into_error().into_response()).await,
+                driver,
+                "the error of error {index}"
+            );
+            let of_error = across(&Rendered::of_error(&error(index)));
+            assert_eq!(
+                body_of(of_error.into_response()).await,
+                driver,
+                "the error form of error {index}"
+            );
         }
     }
 }
