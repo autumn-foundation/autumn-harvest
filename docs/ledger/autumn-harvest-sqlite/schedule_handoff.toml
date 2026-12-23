@@ -6,6 +6,7 @@ backend = ["sqlite"]
 kind = ["read", "write"]
 tables = ["harvest_backfill_log", "harvest_schedule_handoffs", "harvest_schedule_overrides", "harvest_schedules"]
 measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule_handoff.md"
 
 ["list"]
 driver = "setup"
@@ -13,6 +14,7 @@ backend = ["sqlite"]
 kind = ["read"]
 tables = ["harvest_schedule_handoffs"]
 measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule_handoff.md"
 
 ["take"]
 driver = "setup"
@@ -20,3 +22,4 @@ backend = ["sqlite"]
 kind = ["read", "write"]
 tables = ["harvest_schedule_handoff_takes", "harvest_schedule_overrides", "harvest_schedules"]
 measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule_handoff.md"

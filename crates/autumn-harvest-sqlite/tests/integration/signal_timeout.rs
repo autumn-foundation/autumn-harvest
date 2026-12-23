@@ -397,3 +397,126 @@ async fn receive_signal_timeout_signal_wins_with_trailing_activity_completes() {
         "the signal-win-plus-activity history must replay on the core:\n{report}"
     );
 }
+
+// ── Arrival time follows the runtime clock ─────────────────────────────────────
+//
+// The ingest compares a staged `received_at` with the `fire_at` of the
+// deadline timer. The drive arms `fire_at` on the runtime clock. So each
+// signal call must stamp `received_at` on the same clock.
+
+/// Await a signal with a ten-second deadline.
+#[workflow]
+async fn short_gate(ctx: &WorkflowContext, _n: i64) -> Result<String, String> {
+    let decision = ctx
+        .wait_for_signal_timeout("approval", Duration::from_secs(10))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(decision.map_or_else(
+        || "auto_rejected".to_string(),
+        |payload| format!("approved:{}", payload.as_str().unwrap_or_default()),
+    ))
+}
+
+/// The start of the runtime clock: 2020-01-01T00:00:00Z.
+const CLOCK_T0: i64 = 1_577_836_800;
+
+/// A runtime with a settable clock in epoch seconds.
+fn clocked_runtime() -> (SqliteRuntime, std::sync::Arc<std::sync::atomic::AtomicI64>) {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    rt.register_workflow(&short_gate_info());
+    let clock = std::sync::Arc::new(AtomicI64::new(CLOCK_T0));
+    let read = std::sync::Arc::clone(&clock);
+    rt.set_clock(move || Timestamp::new(read.load(Ordering::SeqCst), 0).unwrap());
+    (rt, clock)
+}
+
+/// Block `exec` in the wait at the clock start, then move the clock 5s on.
+async fn block_then_advance(
+    rt: &mut SqliteRuntime,
+    clock: &std::sync::atomic::AtomicI64,
+    exec: ExecutionId,
+) {
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(state, RunState::WaitingSignal(ref s) if s == "approval"),
+        "got {state:?}"
+    );
+    clock.store(CLOCK_T0 + 5, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Move the clock past the deadline, drive, and check that the signal won.
+async fn assert_signal_wins(
+    rt: &mut SqliteRuntime,
+    clock: &std::sync::atomic::AtomicI64,
+    exec: ExecutionId,
+) {
+    clock.store(CLOCK_T0 + 20, std::sync::atomic::Ordering::SeqCst);
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == "approved:alice"),
+        "a signal sent before the deadline on the runtime clock must win, got {state:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_signal_before_the_deadline_wins_under_a_runtime_clock() {
+    let (mut rt, clock) = clocked_runtime();
+    let exec = rt.start_workflow("short_gate", json!(0)).unwrap();
+    block_then_advance(&mut rt, &clock, exec).await;
+    rt.send_signal(exec, "approval", json!("alice")).unwrap();
+    assert_signal_wins(&mut rt, &clock, exec).await;
+}
+
+#[tokio::test]
+async fn a_keyed_signal_before_the_deadline_wins_under_a_runtime_clock() {
+    let (mut rt, clock) = clocked_runtime();
+    let exec = rt.start_workflow("short_gate", json!(0)).unwrap();
+    block_then_advance(&mut rt, &clock, exec).await;
+    let staged = rt
+        .send_signal_idempotent(exec, "approval", json!("alice"), Some("k1"))
+        .unwrap();
+    assert!(staged, "the keyed signal must stage");
+    assert_signal_wins(&mut rt, &clock, exec).await;
+}
+
+#[tokio::test]
+async fn a_signal_by_workflow_id_before_the_deadline_wins_under_a_runtime_clock() {
+    let (mut rt, clock) = clocked_runtime();
+    let exec = rt
+        .start_workflow_with_id("short_gate", "gate-1", json!(0))
+        .unwrap();
+    block_then_advance(&mut rt, &clock, exec).await;
+    let delivery = rt
+        .send_signal_by_workflow_id("short_gate", "gate-1", "approval", json!("alice"), None)
+        .unwrap();
+    assert!(delivery.delivered, "the signal must reach the running run");
+    assert_signal_wins(&mut rt, &clock, exec).await;
+}
+
+#[tokio::test]
+async fn a_signal_with_start_before_the_deadline_wins_under_a_runtime_clock() {
+    let (mut rt, clock) = clocked_runtime();
+    let exec = rt
+        .start_workflow_with_id("short_gate", "gate-2", json!(0))
+        .unwrap();
+    block_then_advance(&mut rt, &clock, exec).await;
+    let outcome = rt
+        .signal_with_start(autumn_harvest_sqlite::SignalWithStart {
+            workflow_name: "short_gate",
+            workflow_id: "gate-2",
+            input: json!(0),
+            reuse_policy: autumn_harvest::WorkflowIdReusePolicy::AllowDuplicate,
+            signal_name: "approval",
+            signal_payload: json!("alice"),
+            idempotency_key: None,
+            tenant: None,
+        })
+        .unwrap();
+    assert_eq!(
+        outcome.exec_id, exec,
+        "the call must attach to the live run"
+    );
+    assert!(outcome.signal_delivered, "the signal must stage");
+    assert_signal_wins(&mut rt, &clock, exec).await;
+}

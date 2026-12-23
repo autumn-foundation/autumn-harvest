@@ -21,6 +21,10 @@ impl SqliteRuntime {
     /// It is [`send_signal_idempotent`](Self::send_signal_idempotent) with no
     /// key, so every call stages a row.
     ///
+    /// Each signal call stamps its arrival time from the runtime clock, as
+    /// [`set_clock`](Self::set_clock) sets it. The drive arms a deadline timer
+    /// on the same clock. So the ingest compares two times on one clock.
+    ///
     /// # Errors
     ///
     /// Returns [`SqliteError::ExecutionNotFound`] for an unknown id and
@@ -39,8 +43,8 @@ impl SqliteRuntime {
         payload: Value,
     ) -> SqliteResult<()> {
         let payload = capped("signal_payload", payload)?;
-        let now = (self.now_fn)().as_millisecond();
-        self.signal_execution(exec, name, &payload, None, Timestamp::now(), now)
+        let now = (self.now_fn)();
+        self.signal_execution(exec, name, &payload, None, now, now.as_millisecond())
             .map(|_staged| ())
     }
 
@@ -52,8 +56,8 @@ impl SqliteRuntime {
     /// wake-event ingest compares the staged `received_at` against a deadline
     /// timer's `fire_at` (issue #476). So, like the driver caveat on
     /// [`run_until_blocked_as_of`](Self::run_until_blocked_as_of), do **not** mix
-    /// a wall-clock `send_signal` with `*_as_of` drivers (or vice versa) for the
-    /// *same* execution. The two clocks are incomparable, so a signal's arrival
+    /// a runtime-clock `send_signal` with `*_as_of` drivers (or vice versa) for
+    /// the *same* execution. The two clocks are incomparable, so a signal's arrival
     /// could order surprisingly against the deadline. A pending signal only
     /// interleaves with a deadline timer that is already **due** at drive time.
     /// So a plain `wait_for_signal`, and any wait driven *before* its deadline,
@@ -107,8 +111,15 @@ impl SqliteRuntime {
         idempotency_key: Option<&str>,
     ) -> SqliteResult<bool> {
         let payload = capped("signal_payload", payload)?;
-        let now = (self.now_fn)().as_millisecond();
-        self.signal_execution(exec, name, &payload, idempotency_key, Timestamp::now(), now)
+        let now = (self.now_fn)();
+        self.signal_execution(
+            exec,
+            name,
+            &payload,
+            idempotency_key,
+            now,
+            now.as_millisecond(),
+        )
     }
 
     /// Signal the run that a `(workflow_name, workflow_id)` key names (issue
@@ -145,6 +156,7 @@ impl SqliteRuntime {
         let key = signal_key(name, &payload, idempotency_key)?;
         self.seal_key_if_overdue(workflow_name, workflow_id)?;
         let check = self.signal_check(workflow_name, name).cloned();
+        let received_at = (self.now_fn)();
         let tx = self.conn.transaction()?;
         if let Some(holder) = key_in_chain(&tx, workflow_name, workflow_id, name, key)? {
             return Ok(SignalDelivery {
@@ -157,15 +169,7 @@ impl SqliteRuntime {
                 workflow_name: workflow_name.to_string(),
                 workflow_id: workflow_id.to_string(),
             })?;
-        let delivered = stage_keyed(
-            &tx,
-            exec,
-            name,
-            &payload,
-            key,
-            Timestamp::now(),
-            check.as_ref(),
-        )?;
+        let delivered = stage_keyed(&tx, exec, name, &payload, key, received_at, check.as_ref())?;
         tx.commit()?;
         Ok(SignalDelivery {
             exec_id: exec,
@@ -250,7 +254,8 @@ impl SqliteRuntime {
         let key = signal_key(signal_name, &signal_payload, idempotency_key)?;
         // An overdue prior ends first, so the call replaces it.
         self.seal_key_if_overdue(workflow_name, workflow_id)?;
-        let now = (self.now_fn)().as_millisecond();
+        let clock = (self.now_fn)();
+        let now = clock.as_millisecond();
         let mut config = self.start_config(workflow_name, now)?;
         config.tenant = tenant.map(str::to_owned);
         // Checked only where they apply: the input when a run is created, the
@@ -308,7 +313,7 @@ impl SqliteRuntime {
             signal_name,
             &signal_payload,
             key,
-            Timestamp::now(),
+            clock,
             signal_check.as_ref(),
         )?;
         tx.commit()?;

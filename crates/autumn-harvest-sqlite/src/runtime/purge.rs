@@ -111,10 +111,11 @@ impl SqliteRuntime {
     /// #2031). Returns the number of runs removed.
     ///
     /// The purge removes the run's events, tasks, timers, signals, activity
-    /// attempts and row. It works in batches of 256 runs, one short
-    /// transaction each. A `RUNNING` run is never removed. A run closed
-    /// before issue #2027 has no close time, so it stays. A run under an
-    /// active legal hold stays too.
+    /// attempts and row. It works in batches of
+    /// [`PURGE_BATCH`](crate::PURGE_BATCH) runs, one short transaction each.
+    /// A `RUNNING` run is never removed. A run closed before issue #2027 has
+    /// no close time, so it stays. A run under an active legal hold stays
+    /// too.
     ///
     /// The rule is the Postgres one: only the close time counts. So the
     /// purge also removes an old run of a chain whose newest run still runs.
@@ -183,6 +184,23 @@ impl SqliteRuntime {
     }
 
     /// Like [`purge_expired_summaries`](Self::purge_expired_summaries), with
+    /// at most `batch_size` rows in each write transaction of both GC
+    /// passes. It is the Postgres `RetentionConfig::batch_size`. A size of
+    /// zero counts as one, as on Postgres.
+    ///
+    /// # Errors
+    ///
+    /// See [`purge_expired_summaries`](Self::purge_expired_summaries).
+    pub fn purge_expired_summaries_in_batches(
+        &mut self,
+        policy: &autumn_harvest::retention::SummaryPolicy,
+        dry_run: bool,
+        batch_size: usize,
+    ) -> SqliteResult<BTreeMap<String, u64>> {
+        self.purge_expired_summaries_in_batches_as_of(Timestamp::now(), policy, dry_run, batch_size)
+    }
+
+    /// Like [`purge_expired_summaries`](Self::purge_expired_summaries), with
     /// the age counted back from `now`. A test seam that ages rows without a
     /// sleep.
     ///
@@ -196,11 +214,31 @@ impl SqliteRuntime {
         policy: &autumn_harvest::retention::SummaryPolicy,
         dry_run: bool,
     ) -> SqliteResult<BTreeMap<String, u64>> {
+        let batch = usize::try_from(crate::summaries::GC_BATCH).unwrap_or(usize::MAX);
+        self.purge_expired_summaries_in_batches_as_of(now, policy, dry_run, batch)
+    }
+
+    /// Like [`purge_expired_summaries_in_batches`](Self::purge_expired_summaries_in_batches),
+    /// with the age counted back from `now`. A test seam that ages rows
+    /// without a sleep.
+    ///
+    /// # Errors
+    ///
+    /// See [`purge_expired_summaries`](Self::purge_expired_summaries).
+    #[doc(hidden)]
+    pub fn purge_expired_summaries_in_batches_as_of(
+        &mut self,
+        now: Timestamp,
+        policy: &autumn_harvest::retention::SummaryPolicy,
+        dry_run: bool,
+        batch_size: usize,
+    ) -> SqliteResult<BTreeMap<String, u64>> {
         let Some(age) = policy.retention_age() else {
             return Ok(BTreeMap::new());
         };
+        let batch = i64::try_from(batch_size).unwrap_or(i64::MAX).max(1);
         let now = now.as_microsecond();
-        let counts = crate::summaries::purge_expired(&mut self.conn, now, age, dry_run);
+        let counts = crate::summaries::purge_expired(&mut self.conn, now, age, dry_run, batch);
         if dry_run {
             return counts;
         }
@@ -210,11 +248,7 @@ impl SqliteRuntime {
             }
         }
         let fires = crate::summaries::cutoff(now, age).map_or(Ok(0), |cutoff| {
-            crate::completion_trigger::purge_expired_fires(
-                &mut self.conn,
-                cutoff,
-                crate::summaries::GC_BATCH,
-            )
+            crate::completion_trigger::purge_expired_fires(&mut self.conn, cutoff, batch)
         });
         let counts = counts?;
         let deleted = fires?;

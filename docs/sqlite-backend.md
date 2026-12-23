@@ -1554,6 +1554,9 @@ more than `older_than` ago, with its events, tasks, timers, signals,
 activity attempts and cost ledger rows. It returns the number of runs removed. It works in batches
 of 256 runs, one short transaction each. Indexes on `closed_at` and on each
 table's `exec_id` keep each batch a set of seeks. A damaged row is skipped.
+`PurgePolicy::batch_size` sets another batch size for `purge_with`, as
+`RetentionConfig::batch_size` does on Postgres. A size of zero counts as
+one. The SQLite plugin sets it from `batch_size`.
 
 - A `RUNNING` run is never removed.
 - Only the close time counts, as on Postgres. So an old run of a chain goes
@@ -1614,9 +1617,10 @@ offloaded result becomes the `offloaded` marker. A dry run writes no row.
 - The same call then deletes each completion trigger fires row older than
   the summary age, as the Postgres summary GC does. A fire stays while its
   source run row or its outbox row exists. A dry run deletes no fire.
-  Both GC passes delete 256 rows in each write transaction. Postgres uses
-  the configured `batch_size`. The rows that each backend deletes are the
-  same.
+  Both GC passes delete 256 rows in each write transaction.
+  `purge_expired_summaries_in_batches` takes another batch size, as the
+  Postgres GC takes `RetentionConfig::batch_size`. The SQLite plugin passes
+  `batch_size`, so both backends use the same batch.
 - `SqliteReader::list_summaries` lists the rows with the Postgres
   `SummaryQuery`: the filters, the order and the keyset cursor.
 - A file has one residence, so a row has no residence history. Postgres

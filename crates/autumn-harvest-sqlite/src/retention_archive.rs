@@ -46,7 +46,7 @@ use crate::{ExecutionId, SqliteRuntime};
 ///
 /// A batch holds the history of each run in memory until its archive. A
 /// smaller batch than [`PURGE_BATCH`](crate::PURGE_BATCH) bounds that
-/// memory.
+/// memory. A smaller [`PurgePolicy::batch_size()`] bounds it further.
 pub const ARCHIVE_BATCH: u32 = 32;
 
 /// Whether the run `?1` is still a retention candidate at the commit.
@@ -220,7 +220,8 @@ pub fn select(
     policy: &PurgePolicy,
 ) -> SqliteResult<Option<ArchiveBatch>> {
     for pass in scopes(now_micros, policy)? {
-        let rows = candidates(conn, pass.cutoff, &pass.scope, &pass.from, ARCHIVE_BATCH)?;
+        let limit = ARCHIVE_BATCH.min(pass.scope.batch);
+        let rows = candidates(conn, pass.cutoff, &pass.scope, &pass.from, limit)?;
         let Some(last) = rows.last().map(|(at, id, _)| (*at, id.clone())) else {
             continue;
         };

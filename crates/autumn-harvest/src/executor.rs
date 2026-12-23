@@ -2316,44 +2316,50 @@ async fn lend_cycle(
     // The key holds the inputs that the parked context depends on. A resume
     // under another key declines.
     let key = keep.then(|| crate::resident::ResidentKey::new(handler, span_meta, &context_headers));
-    let mut ctx = build_task_context(
-        exec_id,
-        history,
-        state,
-        history_policy,
-        span_meta,
-        declarative_query_handlers,
-        declarative_update_handlers,
-        workflow_name,
-        max_activity_input_bytes,
-        max_signal_payload_bytes,
-        max_workflow_input_bytes,
-        max_current_details_bytes,
-        workflow_log_policy,
-        context_headers,
-        payload_offload_threshold,
-        metrics,
-        default_activity_retry_policy,
-        default_activity_start_to_close,
-    );
-    // A declared cap of an activity raises the global input cap. It never
-    // lowers it.
-    for (name, bytes) in activity_input_caps {
-        ctx = ctx.with_activity_input_override(name, *bytes);
-    }
-    if let CycleRouter::Placement(router) = router {
-        ctx = ctx.with_placement_router(router);
-    }
-    // A typed call then resolves the operator override, as on a Postgres
-    // worker.
-    if let Some(cache) = activity_overrides {
-        ctx = ctx.with_activity_overrides(cache);
-    }
-    ctx.lend_history_counted(counted);
     // The keep future holds the context by value. On the heap, it adds only a
     // pointer to each caller frame in a debug build (issue #2752).
-    let mut result =
-        crate::frame::boxed(|| drive_workflow_keep(ctx, handler, input, span_meta, key)).await;
+    //
+    // The closure builds the context in the frame of the box. That frame ends
+    // before the poll. A debug build gives a function one frame for all of
+    // its locals, so each copy of the context would stay in this frame.
+    let mut result = crate::frame::boxed(|| {
+        let mut ctx = build_task_context(
+            exec_id,
+            history,
+            state,
+            history_policy,
+            span_meta,
+            declarative_query_handlers,
+            declarative_update_handlers,
+            workflow_name,
+            max_activity_input_bytes,
+            max_signal_payload_bytes,
+            max_workflow_input_bytes,
+            max_current_details_bytes,
+            workflow_log_policy,
+            context_headers,
+            payload_offload_threshold,
+            metrics,
+            default_activity_retry_policy,
+            default_activity_start_to_close,
+        );
+        // A declared cap of an activity raises the global input cap. It never
+        // lowers it.
+        for (name, bytes) in activity_input_caps {
+            ctx = ctx.with_activity_input_override(name, *bytes);
+        }
+        if let CycleRouter::Placement(router) = router {
+            ctx = ctx.with_placement_router(router);
+        }
+        // A typed call then resolves the operator override, as on a Postgres
+        // worker.
+        if let Some(cache) = activity_overrides {
+            ctx = ctx.with_activity_overrides(cache);
+        }
+        ctx.lend_history_counted(counted);
+        drive_workflow_keep(ctx, handler, input, span_meta, key)
+    })
+    .await;
     let history = result.history.take();
     LentCycle::from_drive(result, history)
 }

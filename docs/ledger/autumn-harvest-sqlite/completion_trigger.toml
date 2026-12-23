@@ -70,6 +70,7 @@ backend = ["sqlite"]
 kind = ["read", "write"]
 tables = ["harvest_completion_trigger_fires", "harvest_completion_trigger_outbox", "harvest_executions"]
 measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/completion_trigger.md"
 
 ["load_source"]
 driver = "per_task"

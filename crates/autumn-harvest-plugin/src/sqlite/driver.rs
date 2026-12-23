@@ -468,7 +468,9 @@ impl Retention {
         let Some(policy) = self.config.summary.filter(|_| self.collects_summaries()) else {
             return;
         };
-        if let Err(error) = runtime.purge_expired_summaries(&policy, false) {
+        if let Err(error) =
+            runtime.purge_expired_summaries_in_batches(&policy, false, self.config.batch_size)
+        {
             tracing::warn!(
                 %error,
                 "harvest-sqlite execution-summary or completion-trigger fire GC failed"
@@ -776,7 +778,9 @@ pub fn purge_policy(config: &RetentionConfig) -> Option<PurgePolicy> {
     {
         return None;
     }
-    let mut policy = PurgePolicy::new().dry_run(config.dry_run);
+    let mut policy = PurgePolicy::new()
+        .dry_run(config.dry_run)
+        .batch_size(config.batch_size);
     if let Some(summary) = config.summary {
         policy = policy.summary(summary);
     }
@@ -2464,6 +2468,7 @@ mod tests {
             workflows: vec![done_info()],
             retention: RetentionConfig {
                 max_age_secs: Some(0),
+                batch_size: 4,
                 ..RetentionConfig::default()
             },
             ..Registry::empty()
@@ -2471,7 +2476,7 @@ mod tests {
         let mut runtime = Driver::open(&path, &registry).expect("open");
         let mut retention = Retention::new(&registry.retention);
         retention.policy = retention.policy.map(|policy| policy.batch_limit(1));
-        let total = i64::from(autumn_harvest_sqlite::PURGE_BATCH) + 1;
+        let total = 5;
         for n in 0..total {
             pinned_run(&mut runtime, n).await;
         }
@@ -2490,6 +2495,62 @@ mod tests {
         // Only pinned runs are left. A new pass still ends.
         steps_of_one_pass(&retention, &mut runtime).await;
         assert_eq!(retention.status().per_shard[0].deleted_count, 0);
+    }
+
+    /// The summary GC of the driver deletes at most the configured batch
+    /// size in one write transaction, as the Postgres loop does.
+    #[tokio::test]
+    async fn the_summary_gc_takes_the_configured_batch_size() {
+        use std::sync::{Arc, Mutex};
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let registry = Registry {
+            retention: RetentionConfig {
+                summary: Some(autumn_harvest::retention::SummaryPolicy::for_days(1)),
+                batch_size: 2,
+                ..RetentionConfig::default()
+            },
+            ..Registry::empty()
+        };
+        let mut runtime = Driver::open(&path, &registry).expect("open");
+        let old = jiff::Timestamp::now().as_microsecond() - 3 * 86_400_000_000;
+        let raw = rusqlite::Connection::open(&path).expect("raw");
+        for n in 0..5_i64 {
+            raw.execute(
+                "INSERT INTO harvest_execution_summaries (exec_id, workflow_name, \
+                 workflow_id, state, started_at, completed_at, duration_ms, summarized_at) \
+                 VALUES (?1, 'w', ?1, 'COMPLETED', ?2, ?2, 0, ?2)",
+                rusqlite::params![format!("s{n}"), old - n],
+            )
+            .expect("insert");
+        }
+        let deletes = Arc::new(Mutex::new(0_u32));
+        let sink = Arc::clone(&deletes);
+        runtime
+            .observe_statements(move |trace| {
+                if trace
+                    .sql
+                    .contains("DELETE FROM harvest_execution_summaries")
+                {
+                    *sink.lock().expect("lock") += 1;
+                }
+            })
+            .expect("observe");
+        Retention::new(&registry.retention).collect_summaries(&mut runtime);
+        runtime.stop_observing_statements().expect("stop");
+        let left: i64 = raw
+            .query_row(
+                "SELECT COUNT(*) FROM harvest_execution_summaries",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count");
+        assert_eq!(left, 0, "each expired summary goes");
+        assert_eq!(
+            *deletes.lock().expect("lock"),
+            3,
+            "five rows in batches of two take three deletes"
+        );
     }
 
     /// A tenant file of a fleet app runs no orphan sweep. The control file

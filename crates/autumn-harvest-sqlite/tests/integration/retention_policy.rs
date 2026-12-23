@@ -182,6 +182,54 @@ async fn a_batch_limit_splits_a_purge_into_short_calls() {
     assert!(unbounded.complete);
 }
 
+/// A batch size bounds the runs of one write transaction, as the Postgres
+/// `RetentionConfig::batch_size` does. A one-batch call then removes that
+/// many runs.
+#[tokio::test]
+async fn a_purge_honours_the_configured_batch_size() {
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    rt.register_workflow(&short_info());
+    for n in 0..5 {
+        rt.start_workflow("short", json!(n)).unwrap();
+    }
+    rt.run_until_idle().await.unwrap();
+
+    let policy = PurgePolicy::new()
+        .max_age(HOUR)
+        .batch_size(2)
+        .batch_limit(1);
+    let first = rt.purge_with_as_of(two_hours_on(), &policy).unwrap();
+    assert_eq!(first.removed, 2, "one batch removes two runs");
+    assert!(!first.complete, "more runs remain after one batch");
+
+    let rest = PurgePolicy::new().max_age(HOUR).batch_size(2);
+    let report = rt.purge_with_as_of(two_hours_on(), &rest).unwrap();
+    assert_eq!(report.removed, 3, "the unbounded call removes the rest");
+    assert!(report.complete);
+}
+
+/// A batch size of zero counts as one, as on Postgres.
+#[tokio::test]
+async fn a_zero_purge_batch_size_counts_as_one() {
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    rt.register_workflow(&short_info());
+    for n in 0..3 {
+        rt.start_workflow("short", json!(n)).unwrap();
+    }
+    rt.run_until_idle().await.unwrap();
+
+    let policy = PurgePolicy::new()
+        .max_age(HOUR)
+        .batch_size(0)
+        .batch_limit(1);
+    let first = rt.purge_with_as_of(two_hours_on(), &policy).unwrap();
+    assert_eq!(
+        first.removed, 1,
+        "a zero batch size removes one run a batch"
+    );
+    assert!(!first.complete);
+}
+
 /// Start `workflow` with `tenant` as `workflow_id`, and drive it to its end.
 ///
 /// The history replays on the core replayer before the purge.
