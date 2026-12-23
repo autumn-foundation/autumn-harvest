@@ -1146,6 +1146,15 @@ deadline. Tests: `a_front_query_answers_as_the_driver_process`,
 `a_front_query_round_trips_and_leaves_no_record` and
 `a_drain_refuses_a_front_op_of_a_newer_build`.
 
+**A SQLite front process forwards a signal by workflow id.** A front sent
+a signal by execution id to the driver process, but a signal by workflow
+id answered `503`. So the by-id signal route, the by-key agent answer
+routes and an agent send to a live run failed on a front. The front now
+posts the signal to the inbox. The driver resolves the key and delivers
+the signal in one command, and the answer names the resolved run. An
+erasure tombstones the payload in the row. Test:
+`a_front_by_id_signal_reaches_the_run_of_the_driver_process`.
+
 **A SQLite slot fleet routes decisions by queue, and the boot honours
 `[harvest.worker] queues`.** A driver decides only the runs of its served
 queues. A decision of another run goes to the task market with its history
