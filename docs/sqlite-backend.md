@@ -2378,7 +2378,9 @@ file. The caller then applies the Postgres rule of `inline_delivery_allowed`:
 
 `harvest_external_outbox_pending` keeps each such request, as on Postgres.
 The same trigger rules write it: a request event adds a row, and an outcome
-event deletes it. The caller parks as `RunState::WaitingDelivery`. Each pass
+event deletes it. A request adds no row when its run already holds its
+outcome. The partial index `harvest_events_external_outcome_idx` finds that
+outcome by run and correlation id, so the check reads no other event. The caller parks as `RunState::WaitingDelivery`. Each pass
 of a driver hands the pending rows to the relay of the plugin:
 
 - The relay finds the target. An execution id names its file. A key fans out

@@ -424,3 +424,17 @@ still told a relay to read the outbox with `SqliteRuntime::external_requests`.
 That read returns the same oldest page each time, so it starves. The docs
 now name `SqliteRuntime::next_external_requests`. Tests: the `relay_docs`
 module of the SQLite suite.
+
+**A SQLite request append no longer reads the whole caller history.** The
+outbox request trigger looks for an earlier outcome of the same request.
+That lookup read each event of the caller run, so a run that signals,
+cancels or awaits often paid for its whole history on each request. One
+append took 39,196 VM steps after 2,000 events and 156,197 after 8,000.
+The partial index `harvest_events_external_outcome_idx` now keys the
+outcome events by run and correlation id. The lookup and the backfill
+seek it, and one append takes 198 steps at both sizes. Each open adds the
+index to an older file. Postgres already seeks its three resolved indexes
+here, so it does not change. Tests:
+`the_outcome_lookup_seeks_the_outcome_index` and
+`a_request_append_does_not_read_the_whole_history` in the `outbox` unit
+tests of the SQLite crate.
