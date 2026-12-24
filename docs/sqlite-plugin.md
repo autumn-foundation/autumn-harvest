@@ -2543,6 +2543,11 @@ and the drain audit rows follow Postgres.
   its open slot and tenant files, and the sibling takes their locks. The
   row then reads `Stopped`. A drain with no deadline uses
   `WorkerConfig::shutdown_timeout`.
+- **A drain stops the market claims.** The draining process claims no new
+  activity or decision from the task market. `in_flight_count` counts its
+  claims in flight. At the deadline each such claim stops its body and goes
+  back with no crash strike, before the row reads `Stopped`. See
+  [The task market](sqlite-backend.md#the-task-market-issue-2948).
 - **The control file keeps its driver.** A drain does not hand over the
   control file or a single Harvest file. So after the deadline the process
   still runs their tasks, although its row reads `Stopped`. Stop the

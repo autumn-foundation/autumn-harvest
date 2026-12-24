@@ -1630,6 +1630,12 @@ impl WorkersBoot {
             template,
             interval,
             shutdown_timeout: config.shutdown_timeout,
+            market: self
+                .registry
+                .relay
+                .as_ref()
+                .and_then(|relay| relay.market())
+                .cloned(),
         };
         let stop = CancellationToken::new();
         let task = tokio::spawn(heartbeat.run(stop.clone()));

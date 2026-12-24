@@ -15,13 +15,16 @@
 use std::path::Path;
 use std::time::Duration;
 
-use autumn_harvest::WorkflowEvent;
 use autumn_harvest::policy::RetryPolicy;
 use autumn_harvest::prelude::*;
-use autumn_harvest_sqlite::{RemoteResult, RemoteTask, RunState, SqliteRuntime, run_remote_task};
+use autumn_harvest::{HarvestError, TimeoutType, WorkflowEvent};
+use autumn_harvest_sqlite::{
+    RemoteResult, RemoteRunning, RemoteTask, RunState, SqliteRuntime, remote_task_bound,
+    run_remote_task,
+};
 use serde_json::json;
 
-use super::dispatch_support::{assert_replays, file_runtime, task_states};
+use super::dispatch_support::{T0, TestClock, assert_replays, file_runtime, task_states};
 
 /// Doubles its input on the `remote` queue.
 #[activity(queue = "remote")]
@@ -99,6 +102,7 @@ async fn run_remote(task: &RemoteTask, worker: &str) -> RemoteResult {
     let handler = match task.name.as_str() {
         "far" => far_info().handler,
         "flaky" => flaky_info().handler,
+        "bounded" => bounded_info().handler,
         other => panic!("no remote body for {other}"),
     };
     let state = autumn_harvest::context::empty_shared_state();
@@ -447,4 +451,192 @@ async fn a_remote_result_after_erase_restores_no_payload() {
     let history = rt.load_history(exec).unwrap();
     assert_eq!(completions(&history), 1, "{history:?}");
     assert_eq!(starts_by(&history, "worker-b"), 0, "{history:?}");
+}
+
+/// Answers at once on the `remote` queue, with a one second start budget.
+#[activity(queue = "remote", schedule_to_start = "1s")]
+async fn prompt(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+/// Answers at once on the `remote` queue, with a one second total budget.
+#[activity(queue = "remote", schedule_to_close = "1s")]
+async fn bounded(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+/// One slot of the `busy` key on the `remote` queue.
+#[activity(queue = "remote", max_concurrent = 1, concurrency_key = "busy")]
+async fn capped(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+/// Runs the activity that `name` names, and reports how it ended.
+#[workflow]
+async fn deadline_flow(ctx: &WorkflowContext, name: String) -> Result<String, String> {
+    let info = match name.as_str() {
+        "prompt" => prompt_info(),
+        "bounded" => bounded_info(),
+        _ => capped_info(),
+    };
+    match ctx.execute_activity::<_, i64>(&info, 1).await {
+        Ok(n) => Ok(format!("ran {n}")),
+        Err(HarvestError::Timeout { timeout_type, .. }) => Ok(format!("timed out {timeout_type}")),
+        Err(other) => Err(other.to_string()),
+    }
+}
+
+/// A runtime that serves only `default`, on a clock at [`T0`].
+fn clocked(dir: &tempfile::TempDir) -> (SqliteRuntime, TestClock) {
+    let (mut rt, _path) = served(dir);
+    let clock = TestClock::install(&mut rt, T0);
+    rt.register_workflow(&deadline_flow_info());
+    rt.register_activity(&prompt_info());
+    rt.register_activity(&bounded_info());
+    rt.register_activity(&capped_info());
+    (rt, clock)
+}
+
+/// Start `deadline_flow` on `name`, and publish its one remote task.
+async fn published(rt: &mut SqliteRuntime, name: &str) -> (ExecutionId, RemoteTask) {
+    let exec = rt.start_workflow("deadline_flow", json!(name)).unwrap();
+    rt.run_until_blocked(exec).await.unwrap();
+    let mut tasks = rt.publish_remote_tasks(16).unwrap();
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    (exec, tasks.remove(0))
+}
+
+/// The timeouts of `history`, with whether any attempt started.
+fn timeouts(history: &[WorkflowEvent]) -> (Vec<TimeoutType>, bool) {
+    let timeouts = history
+        .iter()
+        .filter_map(|event| match event {
+            WorkflowEvent::ActivityTimedOut { timeout_type, .. } => Some(timeout_type.clone()),
+            _ => None,
+        })
+        .collect();
+    let started = history
+        .iter()
+        .any(|event| matches!(event, WorkflowEvent::ActivityStarted { .. }));
+    (timeouts, started)
+}
+
+/// Drive `exec` to its end, and assert its output and its replay.
+async fn ends_with(rt: &mut SqliteRuntime, exec: ExecutionId, output: &str) {
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == &json!(output)),
+        "{state:?}"
+    );
+    assert_replays(
+        "deadline_flow",
+        deadline_flow_info().handler,
+        rt.load_history(exec).unwrap(),
+    )
+    .await;
+}
+
+/// A remote task that no process claims times out at its total deadline,
+/// as the Postgres timeout scanner times out a `PENDING` row. No attempt
+/// started, and a late result changes nothing. Twin of
+/// `activity_timeout_retry_tests::pending_schedule_to_close_timeout_does_not_feed_the_breaker`.
+#[tokio::test]
+async fn an_unclaimed_remote_task_times_out_at_its_schedule_to_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let (exec, task) = published(&mut rt, "bounded").await;
+    assert_eq!(task.schedule_to_close_at, Some(T0 + 1_000));
+    assert!(
+        !rt.expire_remote_task(&task.key(), false).unwrap(),
+        "the deadline has not passed"
+    );
+
+    clock.advance(1_000);
+    assert!(rt.expire_remote_task(&task.key(), false).unwrap());
+    assert_eq!(rt.remote_running_tasks().unwrap(), [] as [RemoteRunning; 0]);
+    let history = rt.load_history(exec).unwrap();
+    assert_eq!(
+        timeouts(&history),
+        (vec![TimeoutType::ScheduleToClose], false)
+    );
+    let late = run_remote(&task, "worker-b").await;
+    assert!(!rt.apply_remote_result(&late).await.unwrap());
+    ends_with(&mut rt, exec, "timed out ScheduleToClose").await;
+}
+
+/// A remote task that no process claims times out at its start deadline.
+/// A claimed task keeps running past it: its attempt started in time.
+/// Twin of `activity_timeout_retry_tests::schedule_to_start_timeout_stays_terminal`.
+#[tokio::test]
+async fn an_unclaimed_remote_task_times_out_at_its_schedule_to_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let (exec, task) = published(&mut rt, "prompt").await;
+    assert_eq!(task.schedule_to_start_at, Some(T0 + 1_000));
+
+    clock.advance(1_000);
+    assert!(
+        !rt.expire_remote_task(&task.key(), true).unwrap(),
+        "a claimed task started in time"
+    );
+    assert!(rt.expire_remote_task(&task.key(), false).unwrap());
+    let history = rt.load_history(exec).unwrap();
+    assert_eq!(
+        timeouts(&history),
+        (vec![TimeoutType::ScheduleToStart], false)
+    );
+    ends_with(&mut rt, exec, "timed out ScheduleToStart").await;
+}
+
+/// A claim that comes after the start deadline runs no body. The serving
+/// process reads the deadline from the task. It gives the claim back, and
+/// the next publish times the task out with `ScheduleToStart`.
+#[tokio::test]
+async fn a_late_claim_past_schedule_to_start_runs_no_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let (exec, task) = published(&mut rt, "prompt").await;
+    assert_eq!(remote_task_bound(&task, T0 + 999), None);
+    assert_eq!(
+        remote_task_bound(&task, T0 + 1_000),
+        Some(TimeoutType::ScheduleToStart)
+    );
+
+    clock.advance(1_000);
+    assert!(rt.return_remote_task(&task.key()).unwrap());
+    assert_eq!(rt.publish_remote_tasks(16).unwrap(), [] as [RemoteTask; 0]);
+    let history = rt.load_history(exec).unwrap();
+    assert_eq!(
+        timeouts(&history),
+        (vec![TimeoutType::ScheduleToStart], false)
+    );
+    ends_with(&mut rt, exec, "timed out ScheduleToStart").await;
+}
+
+/// A ready task behind a full page of tasks of a saturated key still goes
+/// to the market. The publish reads past each task that its gate skips.
+/// Twin of `concurrency_cap_null_key_tasks_are_unaffected_by_saturated_key`.
+#[tokio::test]
+async fn a_concurrency_blocked_head_does_not_starve_later_remote_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, _clock) = clocked(&dir);
+    let (_, first) = published(&mut rt, "capped").await;
+    assert_eq!(first.name, "capped");
+    for _ in 0..3 {
+        let exec = rt.start_workflow("deadline_flow", json!("capped")).unwrap();
+        rt.run_until_blocked(exec).await.unwrap();
+    }
+    assert_eq!(
+        rt.publish_remote_tasks(2).unwrap(),
+        [] as [RemoteTask; 0],
+        "the key holds its one slot"
+    );
+    let exec = rt
+        .start_workflow("deadline_flow", json!("bounded"))
+        .unwrap();
+    rt.run_until_blocked(exec).await.unwrap();
+
+    let tasks = rt.publish_remote_tasks(2).unwrap();
+    let names: Vec<&str> = tasks.iter().map(|task| task.name.as_str()).collect();
+    assert_eq!(names, ["bounded"]);
 }

@@ -150,6 +150,8 @@ impl SqliteRuntime {
             .map(|outstanding| RemoteRunning {
                 key: outstanding.decision.key(),
                 published_at: outstanding.decision.published_at,
+                schedule_to_start_at: None,
+                schedule_to_close_at: None,
             })
             .collect())
     }

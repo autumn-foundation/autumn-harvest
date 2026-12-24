@@ -1800,6 +1800,26 @@ until an operator lifts gates under the cap. Tests:
 `a_trigger_on_a_current_thread_runtime_reads_the_schedule_queue_of_another_host`
 and `a_move_over_the_cap_keeps_each_gate_and_refuses_a_create`.
 
+The claim lifecycle of the SQLite task market had four gaps. A drained
+process kept its market claims and its row went `Stopped` while a body
+still ran, so the sweep could return a live claim. A failed post dropped
+its result, and the run then waited forever. A remote task in the market
+had no deadline check, and it lost its start deadline. A full page of
+tasks of a saturated concurrency key hid each later task from the publish.
+A drain now stops the market claims and gives back each claim in flight at
+its deadline, with no crash strike. A post runs again until the claim
+settles. The sync times out a remote task past a deadline, with the rule
+of the inline claim, and a late claim runs no body. The publish reads its
+candidates page after page. Postgres needed no change. Tests:
+`a_draining_worker_claims_no_market_task`,
+`a_drain_deadline_releases_a_market_claim_without_a_strike`,
+`a_failed_post_is_retried_until_the_claim_settles`,
+`a_claim_past_its_start_deadline_runs_no_body`,
+`an_unclaimed_remote_task_times_out_at_its_schedule_to_close`,
+`an_unclaimed_remote_task_times_out_at_its_schedule_to_start`,
+`a_late_claim_past_schedule_to_start_runs_no_body` and
+`a_concurrency_blocked_head_does_not_starve_later_remote_tasks`.
+
 **SQLite codec twins and the activity dead letter.** Each Postgres test in
 `codec_column_coverage_tests.rs` now has a SQLite twin, apart from
 `a_reset_without_a_registry_copies_the_stored_bytes`: a SQLite runtime

@@ -43,6 +43,19 @@
 //!   a fresh decision.
 //! - Each commit on the control database wakes the drivers with remote
 //!   tasks, and each serving process. The poll interval stays the floor.
+//! - The sync times out a remote task past a deadline, as the Postgres
+//!   timeout scanner does. A `PENDING` row goes first, by a fenced delete,
+//!   so no claim can start the task. Then the start and the total deadline
+//!   apply. A claimed row keeps its task until the total deadline. A
+//!   serving process reads the deadlines before the body, so a late claim
+//!   runs no body. It gives the claim back, and the publish times it out.
+//! - A post that fails keeps its result. The serving process retries it,
+//!   with a backoff, until the row takes it or the claim is gone.
+//! - A drain stops the claims of the process. At the drain deadline, each
+//!   claim in flight goes back with no crash strike, and its body stops.
+//!   The worker row goes `Stopped` only after that, so the sweep never
+//!   returns a claim whose body still runs. A stop gives back each claim
+//!   in flight the same way.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -170,6 +183,15 @@ const PUBLISH_BATCH: usize = 64;
 
 /// The poll interval of a serving process, when no commit wakes it.
 const POLL: Duration = Duration::from_secs(1);
+
+/// The first wait before a failed post runs again.
+const POST_RETRY_FIRST: Duration = Duration::from_millis(100);
+
+/// The longest wait before a failed post runs again.
+const POST_RETRY_MAX: Duration = Duration::from_secs(5);
+
+/// The longest wait of a drain for the release of its claims in flight.
+const RELEASE_WAIT: Duration = Duration::from_secs(5);
 
 /// How long a `RETURNED` row stays when its task is not running. The row
 /// keeps the crash strikes until the next publish of its task.
@@ -438,6 +460,31 @@ pub struct Market {
     dirty: Mutex<HashSet<String>>,
     /// The inbox, for its wake. The boot fills it.
     inbox: OnceLock<Arc<Inbox>>,
+    /// Cancelled when an operator drains this process. It then claims no
+    /// new row.
+    draining: CancellationToken,
+    /// Cancelled at the drain deadline. Each claim in flight then stops its
+    /// body and goes back.
+    releasing: CancellationToken,
+    /// The claims of this process whose work is in flight.
+    in_flight: std::sync::atomic::AtomicUsize,
+}
+
+/// One claim in flight. The count drops when the claim settles.
+struct InFlight<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> InFlight<'a> {
+    /// Count one more claim in flight on `count`.
+    fn hold(count: &'a std::sync::atomic::AtomicUsize) -> Self {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl std::fmt::Debug for Market {
@@ -476,6 +523,41 @@ impl Market {
             synced: Mutex::new(HashMap::new()),
             dirty: Mutex::new(HashSet::new()),
             inbox: OnceLock::new(),
+            draining: CancellationToken::new(),
+            releasing: CancellationToken::new(),
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Drain this process: it claims no new row from now on. A claim in
+    /// flight runs on until [`release_in_flight`](Self::release_in_flight).
+    pub(crate) fn drain(&self) {
+        self.draining.cancel();
+    }
+
+    /// Whether an operator drains this process.
+    fn is_draining(&self) -> bool {
+        self.draining.is_cancelled()
+    }
+
+    /// The claims of this process whose work is in flight.
+    pub(crate) fn in_flight(&self) -> usize {
+        self.in_flight.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Stop each claim in flight, and wait for its release.
+    ///
+    /// The drain calls it at its deadline, before the worker row goes
+    /// `Stopped`. Each body stops, and its claim goes back with no crash
+    /// strike. A sibling then claims the task at once. The wait ends after
+    /// [`RELEASE_WAIT`] at most. A claim that a failed write could not
+    /// give back then waits for the sweep, as after a crash.
+    pub(crate) async fn release_in_flight(&self) {
+        self.drain();
+        self.releasing.cancel();
+        let start = Instant::now();
+        while self.in_flight() > 0 && start.elapsed() < RELEASE_WAIT {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
@@ -673,6 +755,12 @@ impl Market {
                 .get(remote.key.task_id.as_str())
                 .filter(|row| row.key() == remote.key);
             match row {
+                Some(row)
+                    if row.kind == ACTIVITY
+                        && remote.past_deadline(now, row.state != "PENDING") =>
+                {
+                    self.expire(row, own).await?;
+                }
                 Some(row) => self.settle(row, own).await?,
                 None if now.saturating_sub(remote.published_at) > grace => {
                     let key = remote.key.clone();
@@ -696,6 +784,31 @@ impl Market {
                 self.delete(row).await?;
             }
         }
+        Ok(())
+    }
+
+    /// Time out the task of the activity `row` past a deadline, through
+    /// the driver `own`.
+    ///
+    /// A `PENDING` row goes first, by a delete fenced on its state. No
+    /// claim can then start the task, and its start deadline applies. A
+    /// claim that won the race keeps the task. A claimed row keeps its row:
+    /// only its total deadline applies, and the next sync deletes the row.
+    /// A settled row waits for its settle.
+    async fn expire(&self, row: &Row, own: &mpsc::WeakSender<Command>) -> Result<(), String> {
+        let claimed = match row.state.as_str() {
+            "PENDING" => false,
+            "RUNNING" => true,
+            _ => return self.settle(row, own).await,
+        };
+        if !claimed && !self.withdraw(row).await? {
+            return Ok(());
+        }
+        let key = row.key();
+        run_on(own, move |runtime| {
+            runtime.expire_remote_task(&key, claimed)
+        })
+        .await;
         Ok(())
     }
 
@@ -874,8 +987,14 @@ impl Market {
 
     /// Delete `row`, while it is in the state that the read saw.
     async fn delete(&self, row: &Row) -> Result<(), String> {
+        self.withdraw(row).await.map(|_| ())
+    }
+
+    /// Delete `row`, while it is in the state that the read saw. Returns
+    /// `false` when the row changed since the read.
+    async fn withdraw(&self, row: &Row) -> Result<bool, String> {
         let mut conn = self.conn().await?;
-        diesel::sql_query(
+        let changed = diesel::sql_query(
             "DELETE FROM harvest_fleet_tasks WHERE target_key = ? AND task_id = ? \
              AND attempt = ? AND reclaims = ? AND state = ?",
         )
@@ -888,7 +1007,7 @@ impl Market {
         .execute(&mut conn)
         .await
         .map_err(|error| format!("task market delete: {error}"))?;
-        Ok(())
+        Ok(changed > 0)
     }
 
     /// Delete each row of the runs `runs`. See [`forget_runs`].
@@ -1025,6 +1144,32 @@ impl Market {
     ) -> Result<bool, String> {
         let text = serde_json::to_string(verdict).map_err(|error| error.to_string())?;
         self.post_done(&claim.fence(), text).await
+    }
+
+    /// Give back the claim `fence` with no crash strike. The row goes
+    /// `RETURNED`, with the sealed `heartbeat` of the body if it wrote one.
+    /// The driver then puts the task back to `PENDING`, as a Postgres
+    /// drain releases a claim. Returns `false` when the claim is no longer
+    /// current.
+    async fn give_back(
+        &self,
+        fence: &ClaimFence<'_>,
+        heartbeat: Option<String>,
+    ) -> Result<bool, String> {
+        let sql = format!(
+            "UPDATE harvest_fleet_tasks SET state = 'RETURNED', \
+             heartbeat = COALESCE(?, heartbeat), updated_at = ? WHERE {FENCE}"
+        );
+        let query = diesel::sql_query(sql)
+            .into_boxed::<autumn_web::db::RuntimeBackend>()
+            .bind::<Nullable<Text>, _>(heartbeat)
+            .bind::<BigInt, _>(now_ms());
+        let mut conn = self.conn().await?;
+        let changed = fenced(query, fence)
+            .execute(&mut conn)
+            .await
+            .map_err(|error| format!("task market give back: {error}"))?;
+        Ok(changed > 0)
     }
 
     /// Post the result `text` of the claim `fence` as `DONE`.
@@ -1320,8 +1465,8 @@ pub struct Serving {
 }
 
 impl Serving {
-    /// Serve and sweep until `stop`. A claim in flight at the stop drops. Its
-    /// claimant row goes `Stopped`, so the sweep returns the claim.
+    /// Serve and sweep until `stop`. A claim in flight at the stop goes
+    /// back with no crash strike, and its body stops.
     pub(crate) async fn run(self, stop: CancellationToken) {
         let decider = self
             .decider
@@ -1345,24 +1490,33 @@ impl Serving {
         names.sort_unstable();
         let mut wake = self.market.wake();
         loop {
-            if stop.is_cancelled() {
+            if !self.admits(stop).await {
                 return;
             }
             match self.market.claim_decision(&names, &self.worker_id).await {
                 Ok(Some(claim)) => {
+                    let _held = InFlight::hold(&self.market.in_flight);
                     let verdict = tokio::select! {
-                        () = stop.cancelled() => return,
-                        verdict = decider.decide_remote(&claim.decision) => verdict,
+                        () = stop.cancelled() => None,
+                        () = self.market.releasing.cancelled() => None,
+                        verdict = decider.decide_remote(&claim.decision) => Some(verdict),
                     };
-                    match self.market.post_verdict(&claim, &verdict).await {
-                        Ok(true) => {}
-                        Ok(false) => tracing::debug!(
+                    let posted = match &verdict {
+                        Some(verdict) => {
+                            self.post_until_settled(stop, || {
+                                self.market.post_verdict(&claim, verdict)
+                            })
+                            .await
+                        }
+                        None => None,
+                    };
+                    match posted {
+                        Some(true) => {}
+                        Some(false) => tracing::debug!(
                             decision = %claim.decision.decision_id,
                             "a remote verdict lost its claim and changes nothing"
                         ),
-                        Err(error) => {
-                            tracing::warn!(%error, "harvest-sqlite task market post failed");
-                        }
+                        None => self.give_back(&claim.fence(), None).await,
                     }
                     continue;
                 }
@@ -1371,10 +1525,20 @@ impl Serving {
             }
             tokio::select! {
                 () = stop.cancelled() => return,
+                () = self.market.draining.cancelled() => {}
                 () = tokio::time::sleep(POLL) => {}
                 () = wake.changed() => {}
             }
         }
+    }
+
+    /// Whether this process may claim a new row. A drained process claims
+    /// nothing more, so the call waits for `stop` and answers `false`.
+    async fn admits(&self, stop: &CancellationToken) -> bool {
+        if self.market.is_draining() {
+            stop.cancelled().await;
+        }
+        !stop.is_cancelled()
     }
 
     /// Claim and run one task at a time.
@@ -1383,15 +1547,12 @@ impl Serving {
         names.sort_unstable();
         let mut wake = self.market.wake();
         loop {
-            if stop.is_cancelled() {
+            if !self.admits(stop).await {
                 return;
             }
             match self.market.claim(&names, &self.worker_id).await {
                 Ok(Some(claim)) => {
-                    tokio::select! {
-                        () = stop.cancelled() => return,
-                        () = self.run_claim(claim) => {}
-                    }
+                    self.run_claim(claim, stop).await;
                     continue;
                 }
                 Ok(None) => {}
@@ -1399,6 +1560,7 @@ impl Serving {
             }
             tokio::select! {
                 () = stop.cancelled() => return,
+                () = self.market.draining.cancelled() => {}
                 () = tokio::time::sleep(POLL) => {}
                 () = wake.changed() => {}
             }
@@ -1406,10 +1568,26 @@ impl Serving {
     }
 
     /// Run the body of `claim`, write its heartbeats, and post its result.
-    async fn run_claim(&self, claim: Claim) {
+    ///
+    /// A task past its start or total deadline runs no body. Its claim
+    /// goes back, and the driver times the task out. A `stop` or a drain
+    /// deadline stops the body, and the claim goes back with its last
+    /// heartbeat. A post that fails runs again until the claim settles.
+    async fn run_claim(&self, claim: Claim, stop: &CancellationToken) {
+        let _held = InFlight::hold(&self.market.in_flight);
         let Some(handler) = self.handlers.get(&claim.task.name).copied() else {
+            self.give_back(&claim.fence(), None).await;
             return;
         };
+        if let Some(bound) = autumn_harvest_sqlite::remote_task_bound(&claim.task, now_ms()) {
+            tracing::debug!(
+                task_id = %claim.task.task_id,
+                %bound,
+                "a remote task passed its deadline before its claim and runs no body"
+            );
+            self.give_back(&claim.fence(), None).await;
+            return;
+        }
         let latest: Arc<Mutex<Option<Value>>> = Arc::default();
         let mut beat = {
             let latest = Arc::clone(&latest);
@@ -1429,7 +1607,9 @@ impl Serving {
         tokio::pin!(run);
         let result = loop {
             tokio::select! {
-                result = &mut run => break result,
+                result = &mut run => break Some(result),
+                () = stop.cancelled() => break None,
+                () = self.market.releasing.cancelled() => break None,
                 () = tokio::time::sleep(self.market.flush) => {
                     let details = latest.lock().unwrap_or_else(PoisonError::into_inner).take();
                     if let Some(details) = details
@@ -1440,13 +1620,65 @@ impl Serving {
                 }
             }
         };
-        match self.market.post(&claim, &result, &self.codecs).await {
-            Ok(true) => {}
-            Ok(false) => tracing::debug!(
+        let Some(result) = result else {
+            let details = latest.lock().unwrap_or_else(PoisonError::into_inner).take();
+            let sealed = details
+                .and_then(|details| remote_wire::seal_heartbeat(&self.codecs, &details).ok())
+                .map(|sealed| sealed.to_string());
+            self.give_back(&claim.fence(), sealed).await;
+            return;
+        };
+        let posted = self
+            .post_until_settled(stop, || self.market.post(&claim, &result, &self.codecs))
+            .await;
+        match posted {
+            Some(true) => {}
+            Some(false) => tracing::debug!(
                 task_id = %claim.task.task_id,
                 "a remote result lost its claim and changes nothing"
             ),
-            Err(error) => tracing::warn!(%error, "harvest-sqlite task market post failed"),
+            None => self.give_back(&claim.fence(), None).await,
+        }
+    }
+
+    /// Run `post` until it answers, with a backoff between the failures.
+    ///
+    /// A failed post keeps its claim, and nothing else settles a claim of
+    /// a live process. So the post runs again until the row takes the
+    /// result, or the fence shows that the claim is gone. `None` when a
+    /// stop or a drain deadline came first.
+    async fn post_until_settled<F, Fut>(
+        &self,
+        stop: &CancellationToken,
+        mut post: F,
+    ) -> Option<bool>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<bool, String>>,
+    {
+        let mut wait = POST_RETRY_FIRST;
+        loop {
+            match post().await {
+                Ok(current) => return Some(current),
+                Err(error) => {
+                    tracing::warn!(%error, "harvest-sqlite task market post failed; it runs again");
+                }
+            }
+            tokio::select! {
+                () = stop.cancelled() => return None,
+                () = self.market.releasing.cancelled() => return None,
+                () = tokio::time::sleep(wait) => {}
+            }
+            wait = wait.saturating_mul(2).min(POST_RETRY_MAX);
+        }
+    }
+
+    /// Give back the claim `fence` with no crash strike, with the sealed
+    /// `heartbeat`. A failed write leaves the claim to the sweep, which
+    /// returns it once this worker stops.
+    async fn give_back(&self, fence: &ClaimFence<'_>, heartbeat: Option<String>) {
+        if let Err(error) = self.market.give_back(fence, heartbeat).await {
+            tracing::warn!(%error, "harvest-sqlite cannot give back a task market claim");
         }
     }
 
@@ -1512,6 +1744,9 @@ impl Serving {
 }
 
 #[cfg(test)]
+mod serving_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1545,6 +1780,7 @@ mod tests {
             max_attempts: 3,
             start_to_close_ms: None,
             schedule_to_close_at: None,
+            schedule_to_start_at: None,
             heartbeat_timeout_ms: None,
             heartbeat_details: None,
             last_error: None,

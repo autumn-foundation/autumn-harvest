@@ -9,7 +9,14 @@ kind = ["read", "write"]
 tables = ["harvest_fleet_tasks"]
 measured = "unmeasured"
 
-["Market::delete"]
+["Market::withdraw"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["Market::give_back"]
 driver = "per_task"
 backend = ["postgres", "sqlite"]
 kind = ["write"]

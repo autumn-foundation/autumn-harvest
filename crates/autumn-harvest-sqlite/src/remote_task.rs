@@ -68,6 +68,10 @@ pub struct RemoteTask {
     pub start_to_close_ms: Option<i64>,
     /// The total deadline in epoch milliseconds, if any.
     pub schedule_to_close_at: Option<i64>,
+    /// The start deadline in epoch milliseconds, if any. A publish from an
+    /// older process has none.
+    #[serde(default)]
+    pub schedule_to_start_at: Option<i64>,
     /// The heartbeat timeout in milliseconds, if any.
     pub heartbeat_timeout_ms: Option<i64>,
     /// The last stored heartbeat of the task.
@@ -113,7 +117,7 @@ impl RemoteTask {
             last_error: self.last_error.clone(),
             session_id: None,
             session_worker_id: None,
-            schedule_to_start_at: None,
+            schedule_to_start_at: self.schedule_to_start_at,
             reclaims: self.reclaims,
             start_credit_ms: 0,
             close_credit_ms: 0,
@@ -173,26 +177,47 @@ impl RemoteResult {
     }
 }
 
-/// One remote task that is `RUNNING`, with its publish time.
+/// One remote task that is `RUNNING`, with its publish time and its
+/// deadlines.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteRunning {
     /// The fence of the claim.
     pub key: RemoteKey,
     /// When the publish marked the task, in epoch milliseconds.
     pub published_at: i64,
+    /// The start deadline in epoch milliseconds, if any.
+    pub schedule_to_start_at: Option<i64>,
+    /// The total deadline in epoch milliseconds, if any.
+    pub schedule_to_close_at: Option<i64>,
+}
+
+impl RemoteRunning {
+    /// Whether a deadline of the task passed at `now`. A `claimed` task
+    /// started, so only its total deadline applies.
+    ///
+    /// The market reads it to pick the tasks that it hands to
+    /// [`expire_remote_task`](crate::SqliteRuntime::expire_remote_task),
+    /// which applies the timeout rule of the inline claim.
+    #[must_use]
+    pub const fn past_deadline(&self, now: i64, claimed: bool) -> bool {
+        crate::worker::schedule_to_close_exceeded(now, self.schedule_to_close_at)
+            || (!claimed
+                && crate::worker::schedule_to_close_exceeded(now, self.schedule_to_start_at))
+    }
 }
 
 /// The ready tasks of the unserved queues of the running runs, oldest
 /// first.
 ///
 /// `?1` is the clock, `?2` the served queue list as a JSON array and `?3`
-/// the limit. The readiness rules are those of the inline claim. A session
-/// task and a reserved session step never match.
+/// the limit. `?4` is the worker build, and `?5` the last `seq` that the
+/// publish read. The readiness rules are those of the inline claim. A
+/// session task and a reserved session step never match.
 const CANDIDATES_SQL: &str = concat!(
     "SELECT ",
     crate::queue::claim_columns_sql!(),
     ", exec_id FROM harvest_tasks \
-     WHERE state = 'PENDING' AND run_at <= ?1 \
+     WHERE state = 'PENDING' AND seq > ?5 AND run_at <= ?1 \
      AND (parked = 0 OR schedule_to_start_at <= ?1 OR schedule_to_close_at <= ?1) \
      AND (schedule_to_close_at <= ?1 OR NOT ",
     crate::dispatch_pause::held_task_sql!("harvest_tasks"),
@@ -225,25 +250,48 @@ const FENCED_SQL: &str = concat!(
 /// The error text of a remote task whose run closed while it ran.
 pub(crate) const CLOSED_RUN_ERROR: &str = "the run closed while its remote attempt ran";
 
-/// Read the ready tasks of the unserved queues, with their runs. A task of
-/// a run that the worker build `build` may not run is a candidate too.
+/// One page of candidates of a publish.
+pub(crate) struct Page<'a> {
+    /// The served queue list as a JSON array.
+    pub served: &'a str,
+    /// The worker build of this runtime.
+    pub build: &'a str,
+    /// The clock.
+    pub now: i64,
+    /// The last `seq` that the publish read. The page starts after it.
+    pub after: i64,
+    /// The most rows of the page.
+    pub limit: usize,
+}
+
+/// Read one page of the ready tasks of the unserved queues, with their
+/// runs and their `seq`. A task of a run that the worker build may not
+/// run is a candidate too.
+///
+/// A publish reads page after page, so a task that a gate skips never
+/// hides a later task. The inline claim reads after a `seq` the same way.
 ///
 /// # Errors
 ///
 /// Returns a persistence error, or a corrupt row.
 pub(crate) fn candidates(
     conn: &Connection,
-    served: &str,
-    build: &str,
-    now: i64,
-    limit: usize,
-) -> SqliteResult<Vec<(ExecutionId, ClaimedTask)>> {
-    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    page: &Page<'_>,
+) -> SqliteResult<Vec<(ExecutionId, i64, ClaimedTask)>> {
+    let limit = i64::try_from(page.limit).unwrap_or(i64::MAX);
     let mut stmt = conn.prepare_cached(CANDIDATES_SQL)?;
     let rows = stmt
-        .query_map(params![now, served, limit, build], read_row)?
+        .query_map(
+            params![page.now, page.served, limit, page.build, page.after],
+            read_row,
+        )?
         .collect::<Result<Vec<_>, _>>()?;
-    rows.into_iter().map(parse_row).collect()
+    rows.into_iter()
+        .map(|row| {
+            let (exec, seq, task) = parse_seq_row(row)?;
+            Ok((exec, seq, task))
+        })
+        .collect()
 }
 
 /// Read the task row of the remote claim `key`, if the claim is current.
@@ -268,10 +316,16 @@ fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(ClaimRow, String)> {
 }
 
 /// Parse a claim row and its run id.
-fn parse_row((row, exec): (ClaimRow, String)) -> SqliteResult<(ExecutionId, ClaimedTask)> {
-    let exec = exec.parse().map_err(|_| SqliteError::corrupt("exec_id"))?;
-    let (_, task) = claimed_task(row)?;
+fn parse_row(row: (ClaimRow, String)) -> SqliteResult<(ExecutionId, ClaimedTask)> {
+    let (exec, _, task) = parse_seq_row(row)?;
     Ok((exec, task))
+}
+
+/// Parse a claim row and its run id, with its `seq`.
+fn parse_seq_row((row, exec): (ClaimRow, String)) -> SqliteResult<(ExecutionId, i64, ClaimedTask)> {
+    let exec = exec.parse().map_err(|_| SqliteError::corrupt("exec_id"))?;
+    let (seq, task) = claimed_task(row)?;
+    Ok((exec, seq, task))
 }
 
 /// Mark the task `task_id` `RUNNING` as a remote task published at `now`.
@@ -297,7 +351,8 @@ pub(crate) fn mark_remote(conn: &Connection, task_id: &str, now: i64) -> SqliteR
 /// Returns a persistence error.
 pub(crate) fn running(conn: &Connection) -> SqliteResult<Vec<RemoteRunning>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT task_id, attempt, reclaims, remote_at FROM harvest_tasks \
+        "SELECT task_id, attempt, reclaims, remote_at, schedule_to_start_at, \
+         schedule_to_close_at FROM harvest_tasks \
          WHERE state = 'RUNNING' AND remote_at IS NOT NULL \
          AND EXISTS (SELECT 1 FROM harvest_executions e \
                      WHERE e.exec_id = harvest_tasks.exec_id \
@@ -310,11 +365,13 @@ pub(crate) fn running(conn: &Connection) -> SqliteResult<Vec<RemoteRunning>> {
             row.get::<_, i64>(1)?,
             row.get::<_, i64>(2)?,
             row.get::<_, i64>(3)?,
+            row.get::<_, Option<i64>>(4)?,
+            row.get::<_, Option<i64>>(5)?,
         ))
     })?;
     let mut running = Vec::new();
     for row in rows {
-        let (task_id, attempt, reclaims, published_at) = row?;
+        let (task_id, attempt, reclaims, published_at, start_at, close_at) = row?;
         running.push(RemoteRunning {
             key: RemoteKey {
                 task_id,
@@ -322,6 +379,8 @@ pub(crate) fn running(conn: &Connection) -> SqliteResult<Vec<RemoteRunning>> {
                 reclaims: u32::try_from(reclaims).map_err(|_| SqliteError::corrupt("reclaims"))?,
             },
             published_at,
+            schedule_to_start_at: start_at,
+            schedule_to_close_at: close_at,
         });
     }
     Ok(running)
@@ -477,10 +536,10 @@ mod tests {
         let plan = plan_of(
             &conn,
             super::CANDIDATES_SQL,
-            rusqlite::params![0, r#"["default"]"#, 8, "v1"],
+            rusqlite::params![0, r#"["default"]"#, 8, "v1", -1],
         );
         assert!(
-            plan.contains("USING INDEX idx_harvest_tasks_exec_state_seq (exec_id=? AND state=?)"),
+            plan.contains("USING INDEX idx_harvest_tasks_exec_state_seq (exec_id=? AND state=?"),
             "expected a seek on the run and the state: {plan}"
         );
         assert!(

@@ -43,6 +43,11 @@ impl SqliteRuntime {
     /// then marks it `RUNNING` with its publish time. Session tasks never
     /// leave this runtime. With no served list, nothing is published.
     ///
+    /// The publish reads its candidates page after page, `limit` rows a
+    /// page, until it marked `limit` tasks or read each ready task. A task
+    /// that a gate skips stays `PENDING`. So a full page of tasks of a
+    /// saturated key never hides a later task of another key.
+    ///
     /// The `requires` labels of a task are not checked: no serving process
     /// reports its labels yet.
     ///
@@ -54,101 +59,44 @@ impl SqliteRuntime {
             return Ok(Vec::new());
         };
         let now = (self.now_fn)().as_millisecond();
+        let build = self.worker_build.clone();
+        let mut page = remote_task::Page {
+            served: &served,
+            build: &build,
+            now,
+            after: i64::MIN,
+            limit: 1,
+        };
         // A read with no write lock first. Most passes publish nothing.
-        if remote_task::candidates(&self.conn, &served, &self.worker_build, now, 1)?.is_empty() {
+        if remote_task::candidates(&self.conn, &page)?.is_empty() {
             return Ok(Vec::new());
         }
+        page.limit = limit.max(1);
         let defaults = Arc::clone(self.run_defaults());
         let tx = queue::begin_claim(&mut self.conn)?;
+        let marker = Publisher {
+            activities: &self.activities,
+            codecs: &self.payload_codecs,
+            worker_id: &self.worker_id,
+            defaults: &defaults,
+            now,
+        };
         let mut published = Vec::new();
-        let build = self.worker_build.clone();
-        for (exec, mut task) in remote_task::candidates(&tx, &served, &build, now, limit)? {
-            let spec = self.activities.get(&task.name);
-            match spec {
-                Some(spec) => worker::freeze_defaults_at_claim(
-                    &tx,
-                    exec,
-                    &mut task,
-                    spec,
-                    &defaults,
-                    &self.activities,
-                )?,
-                // No body is registered here. A frozen task still carries its
-                // defaults, so it can go.
-                None if task.defaults_frozen => {}
-                None => continue,
-            }
-            if let Some(bound) = worker::passed_bound(&task, now) {
-                queue::mark_running(&tx, &task.task_id)?;
-                worker::finalize_timeout_within_tx(&tx, exec, &task, bound)?;
-                continue;
-            }
-            let mut unlabelled = task.clone();
-            unlabelled.dispatch.required_capabilities = None;
-            let gates = dispatch::Gates {
-                labels: &HashMap::new(),
-                rate: spec.and_then(|spec| spec.dispatch.rate_limit.as_ref()),
-                take_token: true,
-                cost_held: false,
-            };
-            match dispatch::gate(&tx, &unlabelled, &gates, now)? {
-                dispatch::Verdict::Take => {}
-                dispatch::Verdict::Park | dispatch::Verdict::Skip => continue,
-                dispatch::Verdict::Defer(run_at) => {
-                    queue::postpone_task(&tx, &task.task_id, run_at)?;
-                    continue;
+        loop {
+            let rows = remote_task::candidates(&tx, &page)?;
+            let last_page = rows.len() < page.limit;
+            for (exec, seq, task) in rows {
+                page.after = seq;
+                if let Some(task) = marker.publish_one(&tx, exec, task)? {
+                    published.push(task);
+                    if published.len() >= limit {
+                        break;
+                    }
                 }
             }
-            let (workflow_id, workflow_type, tenant, stored_headers) =
-                remote_task::run_facts(&tx, exec)?;
-            let max_attempts = task
-                .max_attempts
-                .or_else(|| spec.map(|spec| spec.max_attempts))
-                .unwrap_or(1)
-                .max(1);
-            // A header cell that does not decode fails only the attempt of
-            // this task, as the Postgres worker fails a claimed task. The
-            // other tasks of the pass still go. The task carries the stored
-            // cell, so the market never holds the decoded headers.
-            match self
-                .payload_codecs
-                .decode_headers_opt(stored_headers.as_ref())
-            {
-                Ok(_) => {}
-                Err(error) => {
-                    let failed = worker::UndecodableTask {
-                        exec_id: exec,
-                        task: &task,
-                        max_attempts,
-                        worker_id: &self.worker_id,
-                    };
-                    failed.fail_within_tx(&tx, &error, now)?;
-                    continue;
-                }
+            if last_page || published.len() >= limit {
+                break;
             }
-            remote_task::mark_remote(&tx, &task.task_id, now)?;
-            published.push(RemoteTask {
-                task_id: task.task_id,
-                exec_id: exec,
-                activity_id: task.activity_id,
-                name: task.name,
-                queue: task.queue,
-                input: task.input,
-                attempt: task.attempt,
-                reclaims: task.reclaims,
-                max_attempts,
-                start_to_close_ms: task.start_to_close_ms,
-                schedule_to_close_at: task.schedule_to_close_at,
-                heartbeat_timeout_ms: task.dispatch.heartbeat_timeout_ms,
-                heartbeat_details: task.heartbeat_details,
-                last_error: task.last_error,
-                workflow_id,
-                workflow_type,
-                tenant,
-                context_headers: stored_headers,
-                published_at: now,
-                builds: crate::build_routing::allowed_builds_of_run(&tx, exec)?,
-            });
         }
         tx.commit()?;
         Ok(published)
@@ -195,6 +143,41 @@ impl SqliteRuntime {
             self.history_cache.forget(exec);
         }
         Ok(applied.is_some())
+    }
+
+    /// Time out the remote task of `key` when a deadline passed. Returns
+    /// `false` when no deadline passed, or the claim is no longer current.
+    ///
+    /// The Postgres timeout scanner times out a `PENDING` row past its
+    /// start or total deadline, whether a worker polls or not. It also
+    /// times out a `RUNNING` row past its total deadline. A remote task
+    /// waits in the market, where no inline claim reads its deadlines. So
+    /// the market asks here.
+    ///
+    /// A task that no process `claimed` gets the rule of the inline claim,
+    /// [`worker::passed_bound`]. A claimed task started, so only its total
+    /// deadline applies. The finalize is that of the inline claim. A late
+    /// result of the claim then changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub fn expire_remote_task(&mut self, key: &RemoteKey, claimed: bool) -> SqliteResult<bool> {
+        let now = (self.now_fn)().as_millisecond();
+        let tx = self.conn.transaction()?;
+        let Some((exec, mut task)) = remote_task::fenced(&tx, key)? else {
+            return Ok(false);
+        };
+        if claimed {
+            task.schedule_to_start_at = None;
+        }
+        let Some(bound) = worker::passed_bound(&task, now) else {
+            return Ok(false);
+        };
+        worker::finalize_timeout_within_tx(&tx, exec, &task, bound)?;
+        tx.commit()?;
+        self.history_cache.forget(exec);
+        Ok(true)
     }
 
     /// Put the remote task of `key` back to `PENDING` with one more reclaim.
@@ -284,5 +267,113 @@ impl SqliteRuntime {
         tx.commit()?;
         self.history_cache.forget(exec);
         Ok(true)
+    }
+}
+
+/// What a publish reads to mark one task remote.
+struct Publisher<'a> {
+    activities: &'a HashMap<String, crate::runtime::spec::ActivitySpec>,
+    codecs: &'a autumn_harvest::payload_codec::PayloadCodecs,
+    worker_id: &'a str,
+    defaults: &'a autumn_harvest::run_defaults::RunDefaultsCache,
+    /// The clock of the publish.
+    now: i64,
+}
+
+impl Publisher<'_> {
+    /// Pass the steps of an inline claim on `task` of the run `exec`, and
+    /// mark it remote. `None` when a step settled the task or left it
+    /// `PENDING`.
+    fn publish_one(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        exec: autumn_harvest::ExecutionId,
+        mut task: queue::ClaimedTask,
+    ) -> SqliteResult<Option<RemoteTask>> {
+        let now = self.now;
+        let spec = self.activities.get(&task.name);
+        match spec {
+            Some(spec) => worker::freeze_defaults_at_claim(
+                tx,
+                exec,
+                &mut task,
+                spec,
+                self.defaults,
+                self.activities,
+            )?,
+            // No body is registered here. A frozen task still carries its
+            // defaults, so it can go.
+            None if task.defaults_frozen => {}
+            None => return Ok(None),
+        }
+        if let Some(bound) = worker::passed_bound(&task, now) {
+            queue::mark_running(tx, &task.task_id)?;
+            worker::finalize_timeout_within_tx(tx, exec, &task, bound)?;
+            return Ok(None);
+        }
+        let mut unlabelled = task.clone();
+        unlabelled.dispatch.required_capabilities = None;
+        let gates = dispatch::Gates {
+            labels: &HashMap::new(),
+            rate: spec.and_then(|spec| spec.dispatch.rate_limit.as_ref()),
+            take_token: true,
+            cost_held: false,
+        };
+        match dispatch::gate(tx, &unlabelled, &gates, now)? {
+            dispatch::Verdict::Take => {}
+            dispatch::Verdict::Park | dispatch::Verdict::Skip => return Ok(None),
+            dispatch::Verdict::Defer(run_at) => {
+                queue::postpone_task(tx, &task.task_id, run_at)?;
+                return Ok(None);
+            }
+        }
+        let (workflow_id, workflow_type, tenant, stored_headers) =
+            remote_task::run_facts(tx, exec)?;
+        let max_attempts = task
+            .max_attempts
+            .or_else(|| spec.map(|spec| spec.max_attempts))
+            .unwrap_or(1)
+            .max(1);
+        // A header cell that does not decode fails only the attempt of
+        // this task, as the Postgres worker fails a claimed task. The
+        // other tasks of the pass still go. The task carries the stored
+        // cell, so the market never holds the decoded headers.
+        match self.codecs.decode_headers_opt(stored_headers.as_ref()) {
+            Ok(_) => {}
+            Err(error) => {
+                let failed = worker::UndecodableTask {
+                    exec_id: exec,
+                    task: &task,
+                    max_attempts,
+                    worker_id: self.worker_id,
+                };
+                failed.fail_within_tx(tx, &error, now)?;
+                return Ok(None);
+            }
+        }
+        remote_task::mark_remote(tx, &task.task_id, now)?;
+        Ok(Some(RemoteTask {
+            task_id: task.task_id,
+            exec_id: exec,
+            activity_id: task.activity_id,
+            name: task.name,
+            queue: task.queue,
+            input: task.input,
+            attempt: task.attempt,
+            reclaims: task.reclaims,
+            max_attempts,
+            start_to_close_ms: task.start_to_close_ms,
+            schedule_to_close_at: task.schedule_to_close_at,
+            schedule_to_start_at: task.schedule_to_start_at,
+            heartbeat_timeout_ms: task.dispatch.heartbeat_timeout_ms,
+            heartbeat_details: task.heartbeat_details,
+            last_error: task.last_error,
+            workflow_id,
+            workflow_type,
+            tenant,
+            context_headers: stored_headers,
+            published_at: now,
+            builds: crate::build_routing::allowed_builds_of_run(tx, exec)?,
+        }))
     }
 }

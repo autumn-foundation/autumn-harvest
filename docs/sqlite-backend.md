@@ -3618,6 +3618,11 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   deadline times out at the publish. The concurrency cap and the rate
   limit gate it. The publish marks the task `RUNNING` with its publish
   time in `harvest_tasks.remote_at`. An open never reclaims such a task.
+- **A saturated key starves no other task.** The publish reads its
+  candidates page after page, after the last `seq` that it read, as the
+  inline claim does. It stops when it marked a full batch or read each
+  ready task. A task that its gate skips stays `PENDING`. Postgres gates
+  the concurrency cap inside its claim statement, with the same effect.
 - **Each write is fenced.** A post, a heartbeat and each sweep write
   compare the attempt, the reclaim count, the claimant and the state. The
   apply compares the attempt and the reclaim count in the file. So a late
@@ -3635,6 +3640,30 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   the workflow decides.
 - **A lost row returns.** A remote task with no market row after twice the
   stale window, ten seconds at least, returns to `PENDING`.
+- **A deadline holds while a task waits in the market.** Each sync times
+  out a remote task past a deadline, as the Postgres timeout scanner times
+  out a `PENDING` row. The sync deletes a `PENDING` row first, fenced on
+  its state, so no claim can start the task. The start and the total
+  deadline then apply, with the rule of the inline claim. A claimed task
+  times out only at its total deadline. A remote task carries its start
+  deadline, and a serving process reads both deadlines before the body. A
+  late claim runs no body: it goes back, and the publish times it out
+  with `ScheduleToStart` or `ScheduleToClose`. The driver passes at least
+  once every five seconds, so a timeout can come that much late.
+- **A failed post keeps its result.** A serving process retries a post
+  that fails, with a backoff from 100 milliseconds to 5 seconds, until the
+  row takes it or the fence shows that the claim is gone. A Postgres
+  worker also keeps its claim when its completion write fails.
+- **A drain stops the claims of the process.** A drained process claims
+  no new activity or decision. Its in-flight claims count in
+  `in_flight_count`. At the drain deadline each claim in flight stops its
+  body and goes back with no crash strike, with its last heartbeat. A
+  sibling then claims it at once. Only then does the row go `Stopped`, so
+  the sweep never returns a claim whose body still runs. A stop of the
+  process gives back its claims in the same way. A claim that a failed
+  write could not give back waits for the sweep, as after a crash. A
+  Postgres drain also stops its claims, and releases each claim that it
+  joins at its deadline.
 - **Each payload is sealed.** A market row holds the envelopes that the
   file holds. The driver seals the input, the history, the planned events
   and the context headers with the codecs of its file. The serving process
