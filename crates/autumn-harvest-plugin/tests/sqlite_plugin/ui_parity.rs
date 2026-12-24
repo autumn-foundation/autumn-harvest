@@ -942,7 +942,7 @@ async fn ui_dead_letters_summary_invalid_group_by_returns_400() {
 
 /// Twin of `vantage_and_dlq_mutations_reject_cross_site_post`. Each post
 /// carries neither `Origin` nor `Sec-Fetch-Site`, as a hostile form does.
-/// The gate and build-routing families are not served on this backend yet.
+/// The build-routing family is not served on this backend yet.
 #[tokio::test(flavor = "multi_thread")]
 async fn vantage_mutations_reject_cross_site_post() {
     let dir = tempfile::tempdir().unwrap();
@@ -951,6 +951,7 @@ async fn vantage_mutations_reject_cross_site_post() {
     let targets = [
         ("workflow", format!("/ui/workflows/{placeholder}/cancel")),
         ("dlq", "/dead-letters/replay".to_owned()),
+        ("gate", format!("/ui/admin/gates/{placeholder}/lift")),
         (
             "dag",
             format!("/ui/dags/ui_linear/runs/{placeholder}/retry"),
@@ -1208,4 +1209,114 @@ async fn nemesis_vantage_mutations_fail_closed_and_pages_stay_open() {
         assert_ne!(read.status, 401, "GET {uri}: {read:?}");
         assert_eq!(read.status, 200, "GET {uri}: {read:?}");
     }
+}
+
+// ── The live script and the admission gates ──────────────────────────────────
+
+/// Twin of `ui::tests::live_script_asset_is_served`.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_script_asset_is_served() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let response = client.get("/harvest/ui/assets/live.js").send().await;
+    assert_eq!(response.status.as_u16(), 200);
+    assert_eq!(
+        response.header("content-type"),
+        Some("text/javascript; charset=utf-8")
+    );
+    assert_eq!(response.header("x-content-type-options"), Some("nosniff"));
+    assert!(!response.body.is_empty());
+}
+
+/// Create a gate on `ui_payment` through the JSON route. Return its id.
+async fn create_gate(client: &TestClient, reason: &str) -> String {
+    let created = post(
+        client,
+        "/admin/gates",
+        &json!({
+            "scope_kind": "workflow_name",
+            "scope_value": "ui_payment",
+            "reason": reason,
+            "message": "back soon",
+        }),
+    )
+    .await;
+    assert_eq!(created.status, 201, "{created:?}");
+    created.json()["id"].as_str().unwrap().to_owned()
+}
+
+/// The gates page lists an active gate, and its lift form lifts it with
+/// the Postgres redirect and audit row.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_gates_page_lists_an_active_gate_and_lifts_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let empty = get(&client, "/ui/admin/gates").await;
+    assert_eq!(empty.status, 200, "{empty:?}");
+    assert!(
+        empty.text.contains("No active admission gates."),
+        "{empty:?}"
+    );
+
+    let id = create_gate(&client, "payments freeze").await;
+    let listed = get(&client, "/ui/admin/gates").await;
+    assert_eq!(listed.status, 200, "{listed:?}");
+    for needle in [
+        "Admission Gates",
+        "payments freeze",
+        "back soon",
+        "workflow_name",
+        "ui_payment",
+        "ACTIVE",
+        &format!("gates/{id}/lift"),
+    ] {
+        assert!(listed.text.contains(needle), "{needle}: {listed:?}");
+    }
+
+    let lifted = post_form(&client, &format!("/ui/admin/gates/{id}/lift"), "").await;
+    assert_eq!(lifted.status, 303, "{lifted:?}");
+    assert_eq!(lifted.location.as_deref(), Some("../../gates"));
+    let gates = get(&client, "/admin/gates").await;
+    assert_eq!(gates.json()["gates"], json!([]), "{gates:?}");
+    let after = get(&client, "/ui/admin/gates").await;
+    assert!(
+        after.text.contains("No active admission gates."),
+        "{after:?}"
+    );
+
+    let rows = audit_rows(&client, autumn_harvest::audit::OP_GATE_LIFT).await;
+    let row = rows
+        .iter()
+        .find(|row| row["target_id"] == id.as_str())
+        .unwrap_or_else(|| panic!("no lift audit row: {rows:?}"));
+    assert_eq!(row["route_or_command"], "POST /ui/admin/gates/{id}/lift");
+    assert_eq!(row["source"], "ui", "{row}");
+    assert_eq!(row["actor"], "ui", "{row}");
+    assert_eq!(row["status"], "succeeded", "{row}");
+}
+
+/// A lift of an unknown gate goes back to the list and writes no audit
+/// row, as on Postgres.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_gate_lift_of_an_unknown_gate_redirects_without_an_audit_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let unknown = uuid::Uuid::new_v4();
+    let lifted = post_form(&client, &format!("/ui/admin/gates/{unknown}/lift"), "").await;
+    assert_eq!(lifted.status, 303, "{lifted:?}");
+    assert_eq!(lifted.location.as_deref(), Some("../../gates"));
+    let rows = audit_rows(&client, autumn_harvest::audit::OP_GATE_LIFT).await;
+    assert!(rows.is_empty(), "{rows:?}");
+}
+
+/// The lift form needs an admin, as on Postgres. The page stays open.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_gate_lift_requires_admin() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app_with(dir.path(), "test");
+    let bogus = uuid::Uuid::new_v4();
+    let lifted = post_form(&client, &format!("/ui/admin/gates/{bogus}/lift"), "").await;
+    assert_eq!(lifted.status, 401, "{lifted:?}");
+    let page = get(&client, "/ui/admin/gates").await;
+    assert_eq!(page.status, 200, "{page:?}");
 }
