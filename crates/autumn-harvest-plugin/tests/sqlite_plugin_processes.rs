@@ -4652,43 +4652,175 @@ async fn a_front_writes_a_calendar_as_the_driver_process() {
     fleet_of(&client).database_fleet().close_all().await;
 }
 
+/// Open the Harvest file at `path` for a test read or write.
+fn open_file(path: &Path) -> rusqlite::Connection {
+    assert!(path.exists(), "no Harvest file at {}", path.display());
+    let conn = rusqlite::Connection::open(path).expect("open the Harvest file");
+    conn.busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
+    conn
+}
+
+/// The stored SLA budget of the run `exec` of the file at `path`.
+fn sla_ms(path: &Path, exec: &str) -> Option<i64> {
+    open_file(path)
+        .query_row(
+            "SELECT sla_ms FROM harvest_executions WHERE exec_id = ?1",
+            rusqlite::params![exec],
+            |row| row.get(0),
+        )
+        .expect("the run row")
+}
+
+/// Insert a pending task row of `capped_step` under its code cap, on a
+/// queue that no worker polls. Returns its id.
+fn parked_capped_task(path: &Path) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    open_file(path)
+        .execute(
+            "INSERT INTO harvest_tasks (task_id, exec_id, activity_id, name, input_json, queue, \
+             state, attempt, run_at, seq, scheduled_at, concurrency_key, concurrency_cap) \
+             VALUES (?1, ?2, ?3, 'capped_step', 'null', 'parked', 'PENDING', 0, 0, \
+                     (SELECT COALESCE(MAX(seq), 0) + 1 FROM harvest_tasks), 0, 'capped_step', 3)",
+            rusqlite::params![
+                id,
+                uuid::Uuid::new_v4().to_string(),
+                uuid::Uuid::new_v4().to_string()
+            ],
+        )
+        .expect("insert a task row");
+    id
+}
+
+/// The stored cap of the task row `id` of the file at `path`.
+fn task_cap(path: &Path, id: &str) -> Option<i64> {
+    open_file(path)
+        .query_row(
+            "SELECT concurrency_cap FROM harvest_tasks WHERE task_id = ?1",
+            rusqlite::params![id],
+            |row| row.get(0),
+        )
+        .expect("the task row")
+}
+
 /// A front changes the run defaults of a workflow type and the defaults of
-/// an activity type. The job that moves the stored rows reaches the
-/// control file through the driver process, so the answer is that of the
-/// driver process.
+/// an activity type. The job reaches the rows of each slot file through the
+/// driver process of that file, as a Postgres change reaches each shard.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_front_type_default_change_reaches_the_control_file_as_the_driver_process() {
+async fn a_front_type_default_change_reaches_every_slot_file() {
     let dir = tempfile::tempdir().unwrap();
     let client = boot(dir.path(), false);
     let mut front = Sibling::spawn(dir.path(), "front", &[]);
-    let volatile = ["created_at", "updated_at"];
-    let changes = [
+    let mut runs = Vec::new();
+    for slot in fleet_slot_shards(N).unwrap() {
+        let exec = start_with(
+            &client,
+            "park_flow",
+            &id_on("park_flow", slot, "sla"),
+            Value::Null,
+        )
+        .await;
+        let file = slot_file(&client, slot);
+        let task = parked_capped_task(&file);
+        runs.push((file, exec, task));
+    }
+
+    let (status, answer) = front.call(
+        "PATCH",
+        "/harvest/admin/workflow-types/park_flow/run-defaults",
+        &json!({ "sla_secs": 600, "recompute_in_flight": true }),
+    );
+    assert_eq!(status, 200, "{answer}");
+    let report = &answer["recompute"];
+    assert_eq!(report["moved_runs"], 4, "{report}");
+    assert_eq!(report["unavailable_shards"], json!([]), "{report}");
+    let (status, answer) = front.call(
+        "PATCH",
+        "/harvest/admin/activity-types/capped_step/defaults",
+        &json!({ "max_concurrent": 2 }),
+    );
+    assert_eq!(status, 200, "{answer}");
+    let report = &answer["cap_rewrite"];
+    assert_eq!(report["rewritten_tasks"], 4, "{report}");
+    assert_eq!(report["unavailable_shards"], json!([]), "{report}");
+    for (file, exec, task) in &runs {
+        assert_eq!(sla_ms(file, exec), Some(600_000), "{}", file.display());
+        assert_eq!(task_cap(file, task), Some(2), "{}", file.display());
+    }
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// The refill rate and the override refill rate of the bucket `key` in
+/// the table `table` of the file at `path`. `None` when no row exists.
+fn bucket(path: &Path, table: &str, key: &str) -> Option<(f64, Option<f64>)> {
+    use rusqlite::OptionalExtension as _;
+    open_file(path)
+        .query_row(
+            &format!("SELECT refill_rate, override_refill_rate FROM {table} WHERE bucket_key = ?1"),
+            rusqlite::params![key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .expect("a bucket read")
+}
+
+/// A front sets a rate-limit baseline and each pacing override. Each write
+/// reaches the bucket of every slot file and of the control file, as the
+/// Postgres routes write every shard.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_pacing_write_reaches_every_slot_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let files: Vec<PathBuf> = fleet_slot_shards(N)
+        .unwrap()
+        .into_iter()
+        .map(|slot| slot_file(&client, slot))
+        .chain([control_file(dir.path())])
+        .collect();
+
+    let answer = front.call(
+        "POST",
+        "/harvest/admin/rate-limits/front-key",
+        &json!({ "refill_rate": 4.0, "burst": 8.0 }),
+    );
+    assert_eq!(answer, (200, json!({ "ok": true })));
+    for file in &files {
+        let row = bucket(file, "harvest_rate_limit_buckets", "front-key");
+        assert_eq!(row.map(|row| row.0), Some(4.0), "{}", file.display());
+    }
+
+    let overrides = [
         (
-            "/harvest/admin/workflow-types/park_flow/run-defaults",
-            json!({ "sla_secs": 600, "recompute_in_flight": true }),
-            "recompute",
+            "/harvest/admin/rate-limits/paced_step/override",
+            json!({ "refill_rate": 2.0, "burst": 3.0, "ttl_secs": 600 }),
+            "harvest_rate_limit_buckets",
         ),
         (
-            "/harvest/admin/activity-types/capped_step/defaults",
-            json!({ "max_concurrent": 2 }),
-            "cap_rewrite",
+            "/harvest/admin/start-throttle/paced_flow/override",
+            json!({ "refill_per_sec": 2.0, "burst": 3.0, "ttl_secs": 600 }),
+            "harvest_start_throttle_buckets",
         ),
     ];
-    for (path, body, report) in &changes {
-        let from_driver = send(&client, "PATCH", path, body).await;
-        assert_eq!(from_driver.0, 200, "{path}: {from_driver:?}");
-        let unavailable = from_driver.1[report]["unavailable_shards"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        assert!(
-            unavailable.iter().all(|shard| shard["reason"]
-                .as_str()
-                .is_some_and(|reason| reason.contains("does not fan out"))),
-            "the driver process reaches the control file: {from_driver:?}"
-        );
-        let from_front = front.call("PATCH", path, body);
-        same_answer((from_front, &[]), (from_driver, &[]), &volatile, path);
+    for (path, body, table) in &overrides {
+        let (status, set) = front.call("POST", path, body);
+        assert_eq!(status, 200, "{path}: {set}");
+        let key = set["key"].as_str().expect("the bucket key").to_owned();
+        for file in &files {
+            let row = bucket(file, table, &key);
+            assert_eq!(
+                row.and_then(|row| row.1),
+                Some(2.0),
+                "{path}: {}",
+                file.display()
+            );
+        }
+        let (status, cleared) = front.call("DELETE", path, &Value::Null);
+        assert_eq!(status, 200, "{path}: {cleared}");
+        for file in &files {
+            let row = bucket(file, table, &key).expect("the bucket stays");
+            assert_eq!(row.1, None, "{path}: {}", file.display());
+        }
     }
     fleet_of(&client).database_fleet().close_all().await;
 }

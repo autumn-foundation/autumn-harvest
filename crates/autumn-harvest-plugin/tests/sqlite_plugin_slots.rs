@@ -61,6 +61,9 @@ mod status_parity;
 #[path = "sqlite_plugin_slots/external_token_parity.rs"]
 mod external_token_parity;
 
+#[path = "sqlite_plugin_slots/admin_write_parity.rs"]
+mod admin_write_parity;
+
 #[path = "support/wire_contract.rs"]
 mod wire_contract;
 
@@ -188,8 +191,10 @@ fn plugin(shard_count: u32, harvest_file: &Path) -> HarvestPlugin {
         .workflows(dlq_parity::workflows())
         .workflows(workers_parity::workflows())
         .workflows(external_token_parity::workflows())
+        .workflows(admin_write_parity::workflows())
         .activities(activities![whereami, hold, slot_step, slot_capped])
         .activities(workers_parity::activities())
+        .activities(admin_write_parity::activities())
         .updates(updates![poke])
         .dags(dags![slot_dag])
         .sqlite_slots(shard_count)
@@ -1938,84 +1943,6 @@ async fn a_tenant_run_is_served_from_the_slot_of_its_id() {
         .send()
         .await
         .assert_status(404);
-    host.close_all().await;
-}
-
-/// In slot mode the run-defaults recompute moves the runs of the control
-/// file only. No route fans out over the slots yet. So the report names each
-/// slot as an unavailable shard, and a slot run keeps its SLA.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_run_defaults_recompute_names_each_slot_as_unavailable() {
-    let dir = tempfile::tempdir().unwrap();
-    let host = boot(dir.path(), "a", 4, None);
-    let response = host
-        .client
-        .patch("/harvest/admin/workflow-types/slot_flow/run-defaults")
-        .json(&json!({ "sla_secs": 60, "recompute_in_flight": true }))
-        .send()
-        .await;
-    response.assert_ok();
-    let body: Value = response.json();
-    let report = &body["recompute"];
-    assert_eq!(report["moved_runs"], 0, "{report}");
-    assert_eq!(report["superseded"], false, "{report}");
-    let named: Vec<i64> = report["unavailable_shards"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|shard| {
-            assert!(
-                shard["reason"].as_str().unwrap().contains("slot"),
-                "{report}"
-            );
-            shard["shard_id"].as_i64().unwrap()
-        })
-        .collect();
-    let slots: Vec<i64> = fleet_slot_shards(4)
-        .unwrap()
-        .iter()
-        .map(|slot| i64::from(slot.as_i32()))
-        .collect();
-    assert_eq!(named, slots);
-    host.close_all().await;
-}
-
-/// In slot mode the activity cap rewrite sets the live rows of the control
-/// file only. No route fans out over the slots yet. So the report names each
-/// slot as an unavailable shard.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_activity_cap_rewrite_names_each_slot_as_unavailable() {
-    let dir = tempfile::tempdir().unwrap();
-    let host = boot(dir.path(), "a", 4, None);
-    let response = host
-        .client
-        .patch("/harvest/admin/activity-types/slot_capped/defaults")
-        .json(&json!({ "max_concurrent": 1 }))
-        .send()
-        .await;
-    response.assert_ok();
-    let body: Value = response.json();
-    let report = &body["cap_rewrite"];
-    assert_eq!(report["rewritten_tasks"], 0, "{report}");
-    assert_eq!(report["superseded"], false, "{report}");
-    let named: Vec<i64> = report["unavailable_shards"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|shard| {
-            assert!(
-                shard["reason"].as_str().unwrap().contains("slot"),
-                "{report}"
-            );
-            shard["shard_id"].as_i64().unwrap()
-        })
-        .collect();
-    let slots: Vec<i64> = fleet_slot_shards(4)
-        .unwrap()
-        .iter()
-        .map(|slot| i64::from(slot.as_i32()))
-        .collect();
-    assert_eq!(named, slots);
     host.close_all().await;
 }
 

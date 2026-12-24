@@ -605,6 +605,7 @@ pub struct SetThrottleOverride {
 
 impl Forward for SetThrottleOverride {
     type Output = ThrottleBucket;
+    const CREATES_FILE: bool = true;
 
     async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
         let Self {
@@ -651,6 +652,7 @@ pub struct SetRateLimit {
 
 impl Forward for SetRateLimit {
     type Output = Result<(), String>;
+    const CREATES_FILE: bool = true;
 
     async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
         let Self {
@@ -680,6 +682,7 @@ pub struct SetRateLimitOverride {
 
 impl Forward for SetRateLimitOverride {
     type Output = (f64, f64);
+    const CREATES_FILE: bool = true;
 
     async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
         let Self {

@@ -17,8 +17,11 @@
 //! read then answers `partial`, as on Postgres.
 //!
 //! An admin write with no shard scope, such as a queue pause, reaches each
-//! file. It creates a missing slot file, so a run that lands on that slot
-//! later sees the hold. A slot that it cannot open is a failed shard.
+//! file. A write that leaves a hold or a setting, such as a pause or a
+//! rate-limit baseline, creates a missing slot file. So a run that lands on
+//! that slot later sees it. A write that moves stored rows, such as a
+//! type-defaults job, opens no missing slot file, which holds no row. A
+//! slot that a write cannot open is a failed shard.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Display;
@@ -279,6 +282,90 @@ pub(super) fn scoped_shards(state: &ApiState, scope: Option<i32>) -> Vec<i32> {
         .into_iter()
         .filter(|shard| scope.is_none_or(|wanted| wanted == *shard))
         .collect()
+}
+
+/// The outcome of one admin write on each file of a fan-out.
+pub(super) struct Applied<T> {
+    /// The answer of each file that took the write, by shard.
+    pub(super) per_shard: Vec<(i32, T)>,
+    /// The error of each file that failed, by shard, in shard order.
+    pub(super) failed: Vec<(i32, HarvestSqliteError)>,
+    /// How many files the write tried. A slot with no file counts as tried.
+    pub(super) targets: usize,
+}
+
+impl<T> Applied<T> {
+    /// One line for each file that failed, as one Postgres shard reports it.
+    pub(super) fn failures(&self) -> Vec<String> {
+        self.failed
+            .iter()
+            .map(|(shard_id, error)| format!("shard {shard_id}: {error}"))
+            .collect()
+    }
+
+    /// The failures, joined. It is empty when no file failed.
+    pub(super) fn summary(&self) -> String {
+        self.failures().join("; ")
+    }
+
+    /// The failures, joined, when some file failed.
+    pub(super) fn partial(&self) -> Option<String> {
+        (!self.failed.is_empty()).then(|| self.summary())
+    }
+}
+
+/// Run `write` on each file of `targets`, in ascending shard order.
+///
+/// A failed open or a failed write does not stop the others, as a failed
+/// Postgres shard does not. A slot with no file takes no write. The caller
+/// reads the failed files and decides the answer, so a write that missed a
+/// file never reads as done.
+pub(super) async fn apply_each<T, F, Fut>(mut targets: FanOut<'_>, mut write: F) -> Applied<T>
+where
+    F: FnMut(i32, HarvestSqlite) -> Fut,
+    Fut: Future<Output = Result<T, HarvestSqliteError>>,
+{
+    let mut applied = Applied {
+        per_shard: Vec::new(),
+        failed: Vec::new(),
+        targets: 0,
+    };
+    while let Some(ShardFile { shard_id, file }) = targets.next().await {
+        applied.targets += 1;
+        let outcome = match file {
+            Ok(Some(handle)) => write(shard_id, handle).await,
+            Ok(None) => continue,
+            Err(error) => Err(error),
+        };
+        match outcome {
+            Ok(outcome) => applied.per_shard.push((shard_id, outcome)),
+            Err(error) => applied.failed.push((shard_id, error)),
+        }
+    }
+    applied
+}
+
+/// Run `write` on every file of an admin write with no shard scope.
+///
+/// It is the control file outside slot mode, or the file of a tenant
+/// route. In slot mode it is each slot file and the control file. `create`
+/// opens a missing slot file, so a run that lands there later sees the
+/// change. Without it, a slot with no file takes no write.
+pub(super) async fn write_every_file<T, F, Fut>(
+    state: &ApiState,
+    create: bool,
+    write: F,
+) -> Applied<T>
+where
+    F: FnMut(i32, HarvestSqlite) -> Fut,
+    Fut: Future<Output = Result<T, HarvestSqliteError>>,
+{
+    apply_each(files(state, create), write).await
+}
+
+/// Whether `state` serves slot mode.
+pub(super) fn slot_mode(state: &ApiState) -> bool {
+    slot_fleet(state).is_some()
 }
 
 /// The open files of a reader that visits the shards in any order.

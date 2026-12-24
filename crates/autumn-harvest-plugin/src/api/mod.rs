@@ -250,7 +250,7 @@ pub(crate) use quotas::{
 #[cfg(feature = "sqlite")]
 pub(crate) use rate_limits::{
     PacingOverrideResponse, RateLimitBucketView, RateLimitPacingOverrideRequest,
-    SetRateLimitRequest, pacing_override_expiry,
+    SetRateLimitRequest, pacing_override_expiry, pacing_override_reply,
 };
 pub use reserved_names::{
     AGENT_ANSWER_KEY_PREFIX, AnswerRouteForm, RESERVED_SIGNAL_NAMESPACE, RESERVED_WORKFLOW_TYPE,
