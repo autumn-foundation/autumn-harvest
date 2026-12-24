@@ -23,8 +23,7 @@ use autumn_harvest::payload_codec::{
 };
 use autumn_harvest::prelude::*;
 use autumn_harvest_sqlite::{
-    Admission, ExecutionId, RunState, SqliteError, SqliteRerunRequest, SqliteRuntime,
-    StartOptions,
+    Admission, ExecutionId, RunState, SqliteError, SqliteRerunRequest, SqliteRuntime, StartOptions,
 };
 use serde_json::{Value, json};
 
@@ -327,7 +326,9 @@ fn hold_throttled(rt: &mut SqliteRuntime) -> String {
 fn deferred_at(path: &std::path::Path, workflow_id: &str) -> i64 {
     int(
         path,
-        &format!("SELECT deferred_at FROM harvest_start_throttle WHERE workflow_id = '{workflow_id}'"),
+        &format!(
+            "SELECT deferred_at FROM harvest_start_throttle WHERE workflow_id = '{workflow_id}'"
+        ),
     )
 }
 
@@ -459,7 +460,10 @@ async fn a_flush_that_cannot_decode_gets_a_short_deadline_and_keeps_its_elements
     else {
         panic!("a keyed start is batched");
     };
-    assert!(outcome.flushed.is_none(), "no run starts without its headers");
+    assert!(
+        outcome.flushed.is_none(),
+        "no run starts without its headers"
+    );
     assert!(
         outcome.fire_at.as_millisecond() < now + 120_000,
         "the outcome reports the deadline that the fire pass uses: {}",
@@ -688,7 +692,11 @@ async fn a_rerun_keeps_the_headers_one_layer_deep_and_fails_on_a_cell_it_cannot_
         rt.rerun(source, SqliteRerunRequest::default()).is_err(),
         "a rerun never drops the headers"
     );
-    assert_eq!(runs_of(&path, "bcf_echo"), 1, "the refused rerun adds no run");
+    assert_eq!(
+        runs_of(&path, "bcf_echo"),
+        1,
+        "the refused rerun adds no run"
+    );
 
     rt.set_payload_codecs(codecs.clone()).unwrap();
     let outcome = rt
@@ -764,7 +772,11 @@ async fn an_overlap_policy_disturbs_no_run_when_the_schedule_input_cannot_decode
         "RUNNING",
         "the in-flight run is left alone"
     );
-    assert_eq!(runs_of(&path, "bcf_waiter"), 1, "no run starts on ciphertext");
+    assert_eq!(
+        runs_of(&path, "bcf_waiter"),
+        1,
+        "no run starts on ciphertext"
+    );
 
     // Positive control: with the cells restored, the policy replaces the run.
     raw(&path)
@@ -779,5 +791,9 @@ async fn an_overlap_policy_disturbs_no_run_when_the_schedule_input_cannot_decode
         "RUNNING",
         "the policy replaces the in-flight run"
     );
-    assert_eq!(runs_of(&path, "bcf_waiter"), 2, "the replacement run started");
+    assert_eq!(
+        runs_of(&path, "bcf_waiter"),
+        2,
+        "the replacement run started"
+    );
 }

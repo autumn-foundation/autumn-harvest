@@ -1615,3 +1615,19 @@ becomes ciphertext at the next registration on Postgres too. Tests:
 `a_schedule_input_stored_in_clear_becomes_ciphertext_at_the_next_registration`,
 `a_schedule_patch_encodes_a_new_input_and_keeps_a_stored_one` and
 `stored_input_in_clear_reads_as_drift_under_an_encrypting_default_codec`.
+
+**SQLite twins of the Postgres codec failure tests.** Each Postgres test in
+`codec_column_coverage_tests.rs` that covers a buffered start, a batch job,
+a schedule, a rerun or a copied run row now has a SQLite twin. Two twins
+found defects, and both are fixed. A full batch whose flush does not decode
+kept its `max_wait` deadline on SQLite. Its fire now moves in to 30 seconds,
+as on Postgres. A successor, a retry, a reset and a fork copied a clear
+legacy memo in clear on SQLite. The copy now calls the Postgres rule,
+`PayloadCodecs::recode_column_for_copy`, through the SQL function
+`harvest_recode_column`. So a clear memo is encoded, and an encoded memo is
+wrapped once. Tests:
+`a_flush_that_cannot_decode_gets_a_short_deadline_and_keeps_its_elements`,
+`a_successor_of_a_legacy_row_encodes_its_memo`,
+`a_reset_fork_of_a_legacy_row_encodes_input_and_memo` and
+`a_fork_of_a_legacy_row_encodes_input_and_memo`. The other twins guard the
+existing behaviour.

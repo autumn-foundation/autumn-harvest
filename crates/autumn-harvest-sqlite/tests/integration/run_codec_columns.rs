@@ -243,7 +243,10 @@ async fn a_promise_settlement_with_codecs_is_ciphertext() {
         .collect();
     assert_eq!(payloads.len(), 2, "one row per promise");
     for payload in &payloads {
-        assert!(!payload.contains(PLAIN), "a settlement holds plaintext: {payload}");
+        assert!(
+            !payload.contains(PLAIN),
+            "a settlement holds plaintext: {payload}"
+        );
         assert!(is_codec_envelope(&serde_json::from_str(payload).unwrap()));
     }
 }
@@ -265,7 +268,11 @@ async fn a_workflow_retry_runs_on_the_plaintext_input() {
         input(),
         "the retry runs on the plaintext input"
     );
-    assert_one_layer(&run_cell(&path, &retry, "input_json"), &input(), "the retry input");
+    assert_one_layer(
+        &run_cell(&path, &retry, "input_json"),
+        &input(),
+        "the retry input",
+    );
     assert_one_layer(&run_cell(&path, &retry, "memo"), &memo(), "the retry memo");
 }
 
@@ -282,8 +289,16 @@ async fn a_child_workflow_runs_on_plaintext_and_its_rows_hold_ciphertext() {
         "the child saw plaintext and the parent got the plaintext child result"
     );
     let child = linked_run(&path, "parent_exec_id", exec);
-    assert_one_layer(&run_cell(&path, &child, "input_json"), &input(), "the child input");
-    assert_one_layer(&run_cell(&path, &child, "output_json"), &input(), "the child output");
+    assert_one_layer(
+        &run_cell(&path, &child, "input_json"),
+        &input(),
+        "the child input",
+    );
+    assert_one_layer(
+        &run_cell(&path, &child, "output_json"),
+        &input(),
+        "the child output",
+    );
 }
 
 /// Drive `exec` of `rc_continue_once` to its successor, and return it.
@@ -300,14 +315,26 @@ async fn a_successor_of_a_legacy_row_encodes_its_memo() {
     let (_dir, path) = temp_db();
     let mut rt = runtime(&path, codecs(false));
     let exec = rt
-        .start_workflow_with_options("rc_continue_once", json!({}), StartOptions::new().memo(memo()))
+        .start_workflow_with_options(
+            "rc_continue_once",
+            json!({}),
+            StartOptions::new().memo(memo()),
+        )
         .unwrap()
         .exec_id;
-    assert_eq!(run_cell(&path, &exec.to_string(), "memo"), memo(), "a legacy row");
+    assert_eq!(
+        run_cell(&path, &exec.to_string(), "memo"),
+        memo(),
+        "a legacy row"
+    );
 
     rt.set_payload_codecs(codecs(true)).unwrap();
     let next = successor(&mut rt, exec).await;
-    assert_one_layer(&run_cell(&path, &next, "memo"), &memo(), "the successor memo");
+    assert_one_layer(
+        &run_cell(&path, &next, "memo"),
+        &memo(),
+        "the successor memo",
+    );
 }
 
 /// Mirrors `a_successor_of_an_encoded_row_wraps_its_memo_once`.
@@ -316,11 +343,19 @@ async fn a_successor_of_an_encoded_row_wraps_its_memo_once() {
     let (_dir, path) = temp_db();
     let mut rt = runtime(&path, codecs(true));
     let exec = rt
-        .start_workflow_with_options("rc_continue_once", json!({}), StartOptions::new().memo(memo()))
+        .start_workflow_with_options(
+            "rc_continue_once",
+            json!({}),
+            StartOptions::new().memo(memo()),
+        )
         .unwrap()
         .exec_id;
     let next = successor(&mut rt, exec).await;
-    assert_one_layer(&run_cell(&path, &next, "memo"), &memo(), "the successor memo");
+    assert_one_layer(
+        &run_cell(&path, &next, "memo"),
+        &memo(),
+        "the successor memo",
+    );
 }
 
 /// A parked `rc_waiter` run with [`input`] and [`memo`], started under
@@ -358,11 +393,19 @@ async fn a_reset_fork_of_a_legacy_row_encodes_input_and_memo() {
     let (_dir, path) = temp_db();
     let mut rt = runtime(&path, codecs(false));
     let exec = parked(&mut rt).await;
-    assert_eq!(run_cell(&path, &exec.to_string(), "input_json"), input(), "a legacy row");
+    assert_eq!(
+        run_cell(&path, &exec.to_string(), "input_json"),
+        input(),
+        "a legacy row"
+    );
 
     rt.set_payload_codecs(codecs(true)).unwrap();
     let fork = reset_fork(&mut rt, exec);
-    assert_one_layer(&run_cell(&path, &fork, "input_json"), &input(), "the fork input");
+    assert_one_layer(
+        &run_cell(&path, &fork, "input_json"),
+        &input(),
+        "the fork input",
+    );
     assert_one_layer(&run_cell(&path, &fork, "memo"), &memo(), "the fork memo");
 }
 
@@ -373,7 +416,11 @@ async fn a_fork_of_a_legacy_row_encodes_input_and_memo() {
     let (_dir, path) = temp_db();
     let mut rt = runtime(&path, codecs(false));
     let exec = parked(&mut rt).await;
-    assert_eq!(run_cell(&path, &exec.to_string(), "input_json"), input(), "a legacy row");
+    assert_eq!(
+        run_cell(&path, &exec.to_string(), "input_json"),
+        input(),
+        "a legacy row"
+    );
 
     rt.set_payload_codecs(codecs(true)).unwrap();
     let fork = rt
@@ -381,7 +428,11 @@ async fn a_fork_of_a_legacy_row_encodes_input_and_memo() {
         .unwrap()
         .new_exec_id
         .to_string();
-    assert_one_layer(&run_cell(&path, &fork, "input_json"), &input(), "the fork input");
+    assert_one_layer(
+        &run_cell(&path, &fork, "input_json"),
+        &input(),
+        "the fork input",
+    );
     assert_one_layer(&run_cell(&path, &fork, "memo"), &memo(), "the fork memo");
 }
 
@@ -392,7 +443,11 @@ async fn a_reset_fork_of_an_encoded_row_wraps_once() {
     let mut rt = runtime(&path, codecs(true));
     let exec = parked(&mut rt).await;
     let fork = reset_fork(&mut rt, exec);
-    assert_one_layer(&run_cell(&path, &fork, "input_json"), &input(), "the fork input");
+    assert_one_layer(
+        &run_cell(&path, &fork, "input_json"),
+        &input(),
+        "the fork input",
+    );
     assert_one_layer(&run_cell(&path, &fork, "memo"), &memo(), "the fork memo");
 }
 
