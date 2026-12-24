@@ -794,7 +794,7 @@ impl Inbox {
     /// Answer each PENDING row of the file `key` as a file that holds no
     /// run, under the epoch `epoch`. The owner of a slot with no file calls
     /// it. Returns how many rows it marked DONE, and whether a front start
-    /// waits for the file.
+    /// or a child start waits for the file.
     async fn answer_absent(&self, key: &FleetDbKey, epoch: u64) -> Result<(usize, bool), String> {
         let name = key.name();
         let mut changed = 0;
@@ -808,6 +808,11 @@ impl Inbox {
                 let outcome = match op {
                     Pending::Unreadable => continue,
                     Pending::UnknownFront(front) => refuse_unknown(&front)?.0,
+                    // A child start creates the file of its child.
+                    Pending::Relay(op) if op.creates_file() => {
+                        start = true;
+                        continue;
+                    }
                     Pending::Relay(op) => op.not_found(),
                     Pending::Front(op) if op.creates_file() => {
                         start = true;

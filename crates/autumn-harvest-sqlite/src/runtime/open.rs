@@ -217,9 +217,12 @@ impl SqliteRuntime {
     ///
     /// In a claimed file, such a start takes an id that the router hashes to
     /// the slot of the file. A later start that names the id then routes to
-    /// this file. The router never reaches the workflow context. So a
-    /// non-default child placement keeps its `Config` refusal, and a child
-    /// never lands outside this file.
+    /// this file. The router also reaches the workflow context and each
+    /// update handler. So a `Distributed`, `Shard` or `ResidencyKey` child
+    /// resolves to a slot, as on a Postgres worker. A child of another slot
+    /// gets a row of `harvest_cross_shard_children` in this file, and the
+    /// relay of the fleet creates it in its own file. Without a fleet, the
+    /// cycle of such a child fails closed and waits.
     pub fn set_shard_router(&mut self, router: Option<autumn_harvest::shard::ShardRouter>) {
         self.shard_router = router;
     }
@@ -421,6 +424,7 @@ impl SqliteRuntime {
             codec_column_cursor: crate::codec_rotation::ColumnCursor::default(),
             codec_rotation_batch_size: autumn_harvest::codec_rotation::CODEC_ROTATION_DEFAULT_BATCH,
             relay_cursor: std::cell::Cell::new(None),
+            cross_slot_cursor: std::cell::RefCell::new(None),
             shard_identity,
             shard_router: None,
             fleet_occupancy: None,
@@ -544,14 +548,18 @@ impl SqliteRuntime {
     /// In slot mode, a request to a run in another file waits in the outbox
     /// for the relay of the plugin. The relay runs after each drive. So a
     /// pending request of a running caller is due at the recheck time, as
-    /// each sweep of the Postgres outbox is. A single file never relays, so
+    /// each sweep of the Postgres outbox is. A row of a child in another
+    /// slot file is due at the same time. A single file never relays, so
     /// its pending await adds no deadline.
     fn with_outbox_wake(
         &self,
         deadline: Option<i64>,
         wake: &crate::wake::Wake<'_>,
     ) -> SqliteResult<Option<i64>> {
-        if self.fleet_occupancy.is_none() || crate::outbox::pending(&self.conn, 1)?.is_empty() {
+        if self.fleet_occupancy.is_none()
+            || (crate::outbox::pending(&self.conn, 1)?.is_empty()
+                && !crate::cross_slot_child::any(&self.conn)?)
+        {
             return Ok(deadline);
         }
         let recheck = wake.now.saturating_add(OUTBOX_RECHECK_MS);

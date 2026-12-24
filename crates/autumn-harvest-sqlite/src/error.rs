@@ -509,6 +509,20 @@ pub enum SqliteError {
         current: u64,
     },
 
+    /// A child of this run belongs to another slot file, and this runtime
+    /// has no fleet to relay it there.
+    ///
+    /// The cycle writes nothing. The run waits a short backoff, then the
+    /// cycle runs again. This mirrors
+    /// [`HarvestError::ShardUnavailable`](autumn_harvest::HarvestError::ShardUnavailable).
+    #[error("shard {shard} is unavailable: {reason}")]
+    ShardUnavailable {
+        /// The slot of the child.
+        shard: i32,
+        /// Why the slot cannot take the child now.
+        reason: String,
+    },
+
     /// A plain start of a workflow whose debounce, throttle or batch policy
     /// can defer it.
     ///

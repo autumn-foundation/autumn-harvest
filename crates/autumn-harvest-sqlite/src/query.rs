@@ -49,6 +49,9 @@ pub struct ReplayInput {
     deadline: (Option<jiff::SignedDuration>, Option<jiff::Timestamp>),
     /// The ambient context headers of the run. `None` = the run has none.
     context_headers: Option<HashMap<String, String>>,
+    /// The stored header cell of a stored load. A codec envelope stays an
+    /// envelope. `None` for a decoded load.
+    stored_headers: Option<Value>,
     /// The queue of the run, so `ctx.queue_name()` matches the drive.
     queue_name: String,
 }
@@ -87,6 +90,15 @@ impl ReplayInput {
                     &store::stored_execution_input(conn, exec)?,
                 )
             },
+            |conn, exec| {
+                let headers = store::stored_context_headers(conn, exec)?
+                    .map(|cell| {
+                        crate::codec::decode_stored_column(codecs, &cell.to_string())
+                            .and_then(|plain| Ok(serde_json::from_value(plain)?))
+                    })
+                    .transpose()?;
+                Ok((headers, None))
+            },
         )
     }
 
@@ -94,7 +106,13 @@ impl ReplayInput {
     ///
     /// A runtime and a reader put their codecs on their own connection.
     pub(crate) fn load_installed(conn: &Connection, exec: ExecutionId) -> SqliteResult<Self> {
-        Self::load_with(conn, exec, store::load_history, store::execution_input)
+        Self::load_with(
+            conn,
+            exec,
+            store::load_history,
+            store::execution_input,
+            |conn, exec| Ok((store::context_headers(conn, exec)?, None)),
+        )
     }
 
     /// Read the rows of `exec`, with the history as the store holds it.
@@ -120,17 +138,23 @@ impl ReplayInput {
                     conn, exec,
                 )?)?)
             },
+            |conn, exec| {
+                let stored = store::stored_context_headers(conn, exec)?;
+                Ok((store::clear_headers(stored.as_ref()), stored))
+            },
         )
     }
 
-    /// Read the rows of `exec`, with the history that `history` reads and
-    /// the input that `input` reads. The two read the same form, so a
-    /// stored history goes with a stored input.
+    /// Read the rows of `exec`, with the history that `history` reads, the
+    /// input that `input` reads and the headers that `headers` reads. The
+    /// three read the same form, so a stored history goes with a stored
+    /// input and a stored header cell.
     fn load_with(
         conn: &Connection,
         exec: ExecutionId,
         history: impl FnOnce(&Connection, ExecutionId) -> SqliteResult<Vec<WorkflowEvent>>,
         input: impl FnOnce(&Connection, ExecutionId) -> SqliteResult<Value>,
+        headers: impl FnOnce(&Connection, ExecutionId) -> SqliteResult<StoredHeaders>,
     ) -> SqliteResult<Self> {
         // The state read goes first. It is the read that rejects an unknown id.
         let state = store::execution_state(conn, exec)?;
@@ -143,6 +167,7 @@ impl ReplayInput {
             store::cancel_request(conn, exec)?.map(|(reason, _)| reason)
         };
         let config = store::run_config(conn, exec)?;
+        let (context_headers, stored_headers) = headers(conn, exec)?;
         Ok(Self {
             exec,
             history: history(conn, exec)?,
@@ -157,7 +182,8 @@ impl ReplayInput {
             queue_name: config.queue().to_owned(),
             // The drive gives the stored headers to its context, so the
             // replay sees them too.
-            context_headers: store::context_headers(conn, exec)?,
+            context_headers,
+            stored_headers,
         })
     }
 
@@ -204,6 +230,14 @@ impl ReplayInput {
         self.context_headers.as_ref()
     }
 
+    /// The stored header cell of a stored load, as the file holds it. A
+    /// codec envelope stays an envelope, so an export decodes it only under
+    /// its own gate. `None` for a decoded load or a run with no headers.
+    #[must_use]
+    pub const fn stored_context_headers(&self) -> Option<&Value> {
+        self.stored_headers.as_ref()
+    }
+
     /// The queue of the run, as the drive gives it to the workflow context.
     #[must_use]
     pub fn queue_name(&self) -> &str {
@@ -244,6 +278,9 @@ impl ReplayInput {
         (ctx, self.input)
     }
 }
+
+/// The decoded headers of a load, and the stored cell of a stored load.
+type StoredHeaders = (Option<HashMap<String, String>>, Option<Value>);
 
 /// The rows one query replays, with the handler of the run's workflow.
 pub struct QueryReplay {

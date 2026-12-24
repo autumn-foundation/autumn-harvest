@@ -404,6 +404,63 @@ async fn bad_envelope_degrades_per_field_response_still_200_with_marker() {
     assert_eq!(rows.len(), 1, "{rows:?}");
 }
 
+/// Twin of `export_headers_leaves_out_an_envelope_the_decoder_cannot_read`.
+/// An embedder stores the run headers under a codec that the plugin does not
+/// have. Each export leaves the headers out, so no part of it holds the
+/// plaintext.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_history_export_leaves_out_headers_that_it_cannot_decode() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = harvest_file(dir.path());
+    let mut codecs = PayloadCodecs::default();
+    codecs.set_default(Arc::new(ReverseCodec));
+    codecs.set_column_encoding(true);
+    let exec = {
+        let mut runtime = autumn_harvest_sqlite::SqliteRuntime::open(&file).unwrap();
+        runtime.set_payload_codecs(codecs).unwrap();
+        runtime.register_workflow(&mirror_info());
+        let headers =
+            std::collections::HashMap::from([("tier".to_owned(), "plain-gold".to_owned())]);
+        let exec = runtime
+            .start_workflow_with_options(
+                "mirror",
+                json!({}),
+                autumn_harvest_sqlite::StartOptions::new().context_headers(headers),
+            )
+            .unwrap()
+            .exec_id;
+        runtime.run_until_blocked(exec).await.unwrap();
+        exec.to_string()
+    };
+    let stored: String = rusqlite::Connection::open(&file)
+        .unwrap()
+        .query_row(
+            "SELECT context_headers FROM harvest_executions WHERE exec_id = ?1",
+            [&exec],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!stored.contains("plain-gold"), "{stored}");
+
+    let client = app(dir.path(), "dev", plugin(&file).decode_payloads_on_read());
+    for policy in ["full", "redacted"] {
+        let export = get(
+            &client,
+            &format!("/workflows/{exec}/history/export?payload_policy={policy}"),
+        )
+        .await;
+        assert_eq!(export.status, 200, "{policy}: {export:?}");
+        assert!(
+            export.body["context_headers"].is_null(),
+            "{policy}: {export:?}"
+        );
+        assert!(
+            !export.body.to_string().contains("plain-gold"),
+            "{policy}: {export:?}"
+        );
+    }
+}
+
 // ── Replay diagnosis ────────────────────────────────────────────────────────
 
 async fn post_diagnosis(client: &TestClient, exec: &str) -> Answer {

@@ -237,6 +237,8 @@ impl SqliteRuntime {
     ///   registers it.
     /// - A quota refusal only logs a warning. The slot stays due, so a later
     ///   pass tries it again, as a later Postgres tick does.
+    /// - A stored input that does not decode only logs a warning, as on
+    ///   Postgres. The slot stays due, so a restored key fires it.
     /// - Any other error, such as a failed write, goes to `first_error`, as
     ///   a run's error does. So the caller sees that a due slot did not fire.
     pub(super) fn fire_due_schedules(
@@ -272,13 +274,24 @@ impl SqliteRuntime {
                             | SqliteError::Corrupt(_)
                             | SqliteError::Json(_)
                             | SqliteError::QuotaExceeded { .. }
-                    ) {
+                    ) && !self.schedule_input_undecodable(&name)
+                    {
                         first_error.get_or_insert(err);
                     }
                 }
             }
         }
         Ok(started)
+    }
+
+    /// Whether the stored input of the schedule `name` does not decode. Such
+    /// a row only logs a warning, as on Postgres. Its slot stays due, so a
+    /// restored key fires it.
+    fn schedule_input_undecodable(&self, name: &str) -> bool {
+        schedule::stored_input(&self.conn, name)
+            .ok()
+            .flatten()
+            .is_some_and(|cell| self.payload_codecs.decode_column(&cell).is_err())
     }
 
     /// The start options of a run of the schedule `due`. The retry policy

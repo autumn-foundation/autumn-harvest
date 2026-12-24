@@ -371,6 +371,83 @@ pub fn decode_stored_column(codecs: &PayloadCodecs, text: &str) -> SqliteResult<
     })
 }
 
+/// Encode one codec-column value with the codec function of `conn`.
+///
+/// A write that builds its cell in Rust uses it, as the Postgres
+/// `PayloadCodecs::encode_column` does. Column encoding off keeps the value,
+/// except that an envelope shape goes in an identity envelope.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the codec
+/// cannot encode the value.
+pub fn encode_value(
+    conn: &Connection,
+    value: &serde_json::Value,
+) -> SqliteResult<serde_json::Value> {
+    let text: String = conn
+        .prepare_cached("SELECT harvest_encode_column(?1)")?
+        .query_row([value.to_string()], |row| row.get(0))?;
+    Ok(serde_json::from_str(&text)?)
+}
+
+/// Decode one stored codec-column cell with the codec function of `conn`.
+///
+/// A cell with no envelope comes back as it is, so a row written in clear
+/// still reads.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the codec
+/// cannot decode the cell.
+pub fn decode_value(
+    conn: &Connection,
+    cell: &serde_json::Value,
+) -> SqliteResult<serde_json::Value> {
+    if !names_the_envelope_key(&cell.to_string()) {
+        return Ok(cell.clone());
+    }
+    let text: String = conn
+        .prepare_cached("SELECT harvest_decode_column(?1)")?
+        .query_row([cell.to_string()], |row| row.get(0))?;
+    Ok(serde_json::from_str(&text)?)
+}
+
+/// The stored text of start options: each payload key encoded by `conn`,
+/// as the Postgres buffered starts store them.
+///
+/// # Errors
+///
+/// As [`encode_value`].
+pub fn encode_start_options(conn: &Connection, options: serde_json::Value) -> SqliteResult<String> {
+    let stored = autumn_harvest::payload_codec::map_start_option_payloads(options, |cell| {
+        encode_value(conn, cell)
+    })?;
+    Ok(stored.to_string())
+}
+
+/// Undo [`encode_start_options`]. A key in clear passes through.
+///
+/// # Errors
+///
+/// As [`decode_value`]. A text that is not JSON is a JSON error.
+pub fn decode_start_options(conn: &Connection, text: &str) -> SqliteResult<serde_json::Value> {
+    autumn_harvest::payload_codec::map_start_option_payloads(serde_json::from_str(text)?, |cell| {
+        decode_value(conn, cell)
+    })
+}
+
+/// Decode each element of a stored payload array. An element in clear
+/// passes through.
+///
+/// # Errors
+///
+/// As [`decode_value`]. A text that is not JSON is a JSON error.
+pub fn decode_elements(conn: &Connection, text: &str) -> SqliteResult<serde_json::Value> {
+    let stored: serde_json::Value = serde_json::from_str(text)?;
+    autumn_harvest::payload_codec::map_column_elements(&stored, |item| decode_value(conn, item))
+}
+
 /// Decode the stored event `text` under `codecs`, with no codec function.
 ///
 /// An embedder connection has no codec function. Its replay load decodes

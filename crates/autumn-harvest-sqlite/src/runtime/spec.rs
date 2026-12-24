@@ -497,7 +497,7 @@ pub fn child_run_config(
 /// A deadline past the jiff range but inside the range of a Postgres
 /// timestamp saturates to [`Timestamp::MAX`]. A deadline past that range is
 /// `None`, so the run has no chain deadline. It is never `i64::MAX`.
-pub(super) fn chain_deadline_at(anchor: i64, timeout_ms: i64) -> Option<i64> {
+pub fn chain_deadline_at(anchor: i64, timeout_ms: i64) -> Option<i64> {
     autumn_harvest::time::checked_add_chrono_range(
         autumn_harvest::time::from_millisecond_clamped(anchor),
         jiff::SignedDuration::from_millis(timeout_ms),

@@ -401,12 +401,18 @@ pub(super) fn apply_cancel_race_losers(
     // never started has no row, and Postgres skips it too. A scope cancel
     // gives its own reason (issue #1984).
     for child in children {
-        if composition::state_of(conn, *child)?
-            .as_deref()
-            .is_some_and(crate::pause::is_live)
-        {
-            composition::cancel_execution(conn, *child, reason.message(), now, fire)?;
-            changed = true;
+        match composition::state_of(conn, *child)? {
+            Some(state) if crate::pause::is_live(&state) => {
+                composition::cancel_execution(conn, *child, reason.message(), now, fire)?;
+                changed = true;
+            }
+            // A loser in another slot file gets a cancel request on its
+            // row. The relay ends it in its own file, as the Postgres race
+            // path asks the shard of the child.
+            None => {
+                crate::cross_slot_child::request_cancel(conn, *child, Some(reason.message()))?;
+            }
+            Some(_) => {}
         }
     }
     for timer_id in timers {

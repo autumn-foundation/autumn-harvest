@@ -698,6 +698,20 @@ by workflow id reports `ExternalCancelDelivered` only after a complete
 read of the files. [Requests between files](sqlite-backend.md#requests-between-files)
 has the rules.
 
+### Children in another slot file
+
+A `Distributed`, `Shard` or `ResidencyKey` child resolves through the
+router of its parent file, as on a Postgres worker. A child of another
+slot gets one row of `harvest_cross_shard_children` in the parent file, and
+the parent transaction writes nothing else. After each pass, a driver hands
+the due rows to the relay of the process. The relay creates the child in
+the file of its slot, through the driver of that file or through
+`harvest_fleet_inbox`. The owner of a slot with no file creates the file.
+The relay then pulls the terminal back, and moves a race-loser cancel and a
+parent-close cascade over the boundary. A slot that no host serves keeps
+the row pending, and the child never falls back to the parent file. See
+[Children in another slot file](sqlite-backend.md#children-in-another-slot-file).
+
 ### Schedules in slot mode
 
 Each slot file holds the code schedules that the Postgres shard rules give
@@ -1957,13 +1971,17 @@ task market decode them before the body runs.
 `HarvestSqlite::result` decodes the output with the codecs of the handle,
 as the Postgres `WorkflowHandle` does.
 
-The other codec columns are not ported yet
-([#2945](https://github.com/autumn-foundation/autumn-harvest/issues/2945)).
-These hold plain values with column encoding on: the context headers of a
-run, a schedule input and a schedule override input, the debounce, throttle
-and batch buffers and their start options, and the payload of a batch
-signal job. The rows of the task market hold the heartbeat and the result
-of a remote attempt in clear until the driver applies them.
+With column encoding on, the context headers of a run, a schedule input,
+a schedule override input, the debounce, throttle and batch buffers and
+their start options, and the payload of a batch signal job hold envelopes,
+as on Postgres. The engine decodes each one before a run starts or a
+signal goes out. The schedule reads return the stored input, as the
+Postgres schedule reads do. The history exports decode the stored headers
+under the read-path gate.
+
+The rows of the task market hold the heartbeat and the result of a remote
+attempt in clear until the driver applies them. They also hold the decoded
+context headers of a remote task or decision while the row is open.
 
 ### Payload store
 
@@ -2821,7 +2839,7 @@ fleet suite boots a tenant fleet. It covers each tenant's file and driver,
 the tenant routes, a close, a reopen and a delete.
 The slots suite, `sqlite_plugin_slots`, boots slot mode. It covers start
 placement on each start surface, exec-id and by-id routing, `421`, `503`,
-the layout row and a wake.
+the layout row, a wake and children placed on another slot file.
 The processes suite, `sqlite_plugin_processes`, runs two real processes on
 one slot fleet root. It covers the standby boot, one driver for each file,
 the crash takeover of a slot file and of the control file, and one

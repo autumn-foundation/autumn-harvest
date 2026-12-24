@@ -106,10 +106,12 @@ impl SqliteRuntime {
         let dag = row.dag_name.is_some();
         let dispatch = Dispatch {
             row: &row,
+            // The list keeps the stored form, as the Postgres operator read
+            // does. The engine decodes it before a run starts.
             input: if dag {
                 json!({"_harvest_run_source": "backfill"})
             } else {
-                row.input.clone()
+                crate::codec::decode_value(&tx, &row.input)?
             },
             dag,
             config: &config,

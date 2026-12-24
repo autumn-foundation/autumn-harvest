@@ -70,14 +70,20 @@ impl SqliteRuntime {
         // re-drive a superseded run's handler.
         //
         // One read gets each column of the run row that the cycle needs.
-        let mut row = store::cycle_row(&self.conn, exec)?;
+        let mut row = match self.cycle_row_or_fail(exec, now, failure_now())? {
+            Ok(row) => row,
+            Err(state) => return Ok(state),
+        };
         // A paused run runs no cycle, so its activities and timers wait too.
         // A pause past its ceiling resumes here, and the cycle then runs.
         if row.state == PAUSED_STATE {
             if !self.resume_if_expired(exec, now)? {
                 return Ok(RunState::Paused);
             }
-            row = store::cycle_row(&self.conn, exec)?;
+            row = match self.cycle_row_or_fail(exec, now, failure_now())? {
+                Ok(row) => row,
+                Err(state) => return Ok(state),
+            };
         }
         if autumn_harvest::erase::is_terminal_state(&row.state) {
             return self.terminal_run_state(exec, &row.state);
@@ -95,6 +101,56 @@ impl SqliteRuntime {
         };
         self.record_cycle_end(&workflow_name, &end, &result);
         result
+    }
+
+    /// The cycle row of `exec`, or the state of a run that runs no cycle.
+    ///
+    /// A run whose stored input or headers do not decode fails here, as on
+    /// Postgres. A header can carry a tenant or a trace, so the body never
+    /// runs without them. The failure starts no retry. `closed_at` is the
+    /// instant of that close.
+    fn cycle_row_or_fail(
+        &mut self,
+        exec: ExecutionId,
+        now: i64,
+        closed_at: i64,
+    ) -> SqliteResult<Result<store::CycleRow, RunState>> {
+        let error = match store::cycle_row(&self.conn, exec) {
+            Ok(row) => return Ok(Ok(row)),
+            Err(error @ SqliteError::ExecutionNotFound(_)) => return Err(error),
+            Err(error) => error,
+        };
+        // Only a cell that the codecs cannot decode fails the run. Any other
+        // error goes to the caller as it is.
+        let Ok(Some(reason)) = self.undecodable_run_cell(exec) else {
+            return Err(error);
+        };
+        let state = store::execution_state(&self.conn, exec)?;
+        if autumn_harvest::erase::is_terminal_state(&state) {
+            return self.terminal_run_state(exec, &state).map(Err);
+        }
+        if state == PAUSED_STATE && !self.resume_if_expired(exec, now)? {
+            return Ok(Err(RunState::Paused));
+        }
+        tracing::warn!(
+            %exec,
+            error = %reason,
+            "the stored run input or headers could not be decoded; failing the run"
+        );
+        let event = WorkflowEvent::workflow_failed(reason.clone());
+        self.seal_failed(exec, &event, &reason, now, closed_at)?;
+        Ok(Err(RunState::Failed(reason)))
+    }
+
+    /// The codec error of the first stored run cell of `exec` that does not
+    /// decode, as text. `None` when each cell decodes.
+    fn undecodable_run_cell(&self, exec: ExecutionId) -> SqliteResult<Option<String>> {
+        let input: Value = serde_json::from_str(&store::stored_execution_input(&self.conn, exec)?)?;
+        let headers = store::stored_context_headers(&self.conn, exec)?;
+        Ok(std::iter::once(&input)
+            .chain(headers.as_ref())
+            .find_map(|cell| self.payload_codecs.decode_column(cell).err())
+            .map(|error| error.to_string()))
     }
 
     /// The stored outcome of a run in the terminal state `state`.
@@ -236,9 +292,11 @@ impl SqliteRuntime {
             loaded.residence = None;
         }
         // A child over its quota rolls the cycle back. The run waits a short,
-        // jittered backoff, then the cycle runs again, as on Postgres.
+        // jittered backoff, then the cycle runs again, as on Postgres. A
+        // child in a slot file that this runtime cannot reach waits the same
+        // way.
         let result = match result {
-            Err(SqliteError::QuotaExceeded { .. }) => {
+            Err(SqliteError::QuotaExceeded { .. } | SqliteError::ShardUnavailable { .. }) => {
                 store::set_local_retry_at(
                     &self.conn,
                     exec,
@@ -495,6 +553,7 @@ impl SqliteRuntime {
         // A typed call resolves the operator override here, as on a
         // Postgres worker.
         let run_defaults = std::sync::Arc::clone(self.run_defaults());
+        let router = self.shard_router.clone();
         async move {
             let ColdDrive {
                 exec,
@@ -537,11 +596,12 @@ impl SqliteRuntime {
                 None,
                 None,
                 keep,
-                // The context gets no router. A non-default child
-                // placement then keeps the `Config` refusal, and never
-                // reads the Postgres process router. A `ParentShard`
-                // child takes the slot of the file from `span_meta`.
-                None,
+                // The router of a slot file places a non-default child on
+                // a slot, as a Postgres worker does. A file with no router
+                // keeps the `Config` refusal, and never reads the Postgres
+                // process router. A `ParentShard` child takes the slot of
+                // the file from `span_meta`.
+                router,
                 Some(run_defaults),
                 counted,
             )

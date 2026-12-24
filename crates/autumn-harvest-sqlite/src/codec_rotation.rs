@@ -29,9 +29,9 @@ use std::collections::{BTreeMap, HashSet};
 
 use autumn_harvest::append_only::EventRewrite;
 use autumn_harvest::codec_rotation::{
-    COMPLETED_CURSOR_REVALIDATION_SECS, CodecRotationCursor, ShardRotationProgress, event_key_ids,
-    has_non_active_key, reencrypt_column_value_under, reencrypt_event_payload_fields_under,
-    sweep_error_kind,
+    COMPLETED_CURSOR_REVALIDATION_SECS, CellShape, CodecRotationCursor, ShardRotationProgress,
+    event_key_ids, has_non_active_key, reencrypt_event_payload_fields_under,
+    reencrypt_shaped_cell_under, sweep_error_kind,
 };
 use autumn_harvest::payload_codec::{PayloadCodecs, codec_envelope_key_id};
 use autumn_harvest::time::from_microsecond_clamped;
@@ -45,14 +45,36 @@ use crate::error::SqliteResult;
 /// The one shard of a file.
 pub(crate) const SHARD: i32 = 0;
 
-/// One codec column outside `harvest_events`. Its cell holds a whole
-/// payload, so its envelope sits at the cell root.
+/// One codec column outside `harvest_events`.
 pub(crate) struct CodecColumn {
     table: &'static str,
     column: &'static str,
     /// The SQL predicate of the rows that hold the column form. A row
     /// outside it keeps a plain value, which the sweep never reads.
     rows: &'static str,
+    /// Where the envelopes sit inside the cell, as on Postgres.
+    shape: CellShape,
+}
+
+/// A column whose cell holds one whole payload, with its envelope at the
+/// cell root.
+const fn cell(table: &'static str, column: &'static str) -> CodecColumn {
+    CodecColumn {
+        table,
+        column,
+        rows: "1",
+        shape: CellShape::Cell,
+    }
+}
+
+/// A column whose cell is an object with one payload under `key`.
+const fn field(table: &'static str, column: &'static str, key: &'static str) -> CodecColumn {
+    CodecColumn {
+        table,
+        column,
+        rows: "1",
+        shape: CellShape::Field(key),
+    }
 }
 
 /// Each codec column of a file.
@@ -70,77 +92,61 @@ pub(crate) struct CodecColumn {
 /// Postgres. Its `CALLBACK` dead letter keeps one envelope layer of that
 /// envelope.
 ///
+/// The spec of a child in another slot file holds its input, as the
+/// Postgres `child_spec` cell does.
+///
 /// An activity task holds its input and its checkpoint in the column form,
 /// as the Postgres task row does. A successful attempt holds its output in
 /// that form, as the Postgres task row holds its result. A failed attempt
 /// keeps its error text in clear, so only the rows with `ok = 1` count. An
 /// external handoff holds the column form of its input.
+///
+/// The run headers, the buffered starts and their start options, a batch
+/// signal payload and each schedule input hold envelopes, as the Postgres
+/// columns do. A batch holds one envelope per element. Start options hold
+/// one envelope under each payload key. A schedule row holds its input in
+/// three cells. A slot handoff copies the override fields as stored.
 pub(crate) const CODEC_COLUMNS: &[CodecColumn] = &[
-    CodecColumn {
-        table: "harvest_executions",
-        column: "input_json",
-        rows: "1",
-    },
-    CodecColumn {
-        table: "harvest_executions",
-        column: "output_json",
-        rows: "1",
-    },
-    CodecColumn {
-        table: "harvest_executions",
-        column: "memo",
-        rows: "1",
-    },
-    CodecColumn {
-        table: "harvest_signals",
-        column: "payload_json",
-        rows: "1",
-    },
-    CodecColumn {
-        table: "harvest_execution_summaries",
-        column: "result",
-        rows: "1",
-    },
-    CodecColumn {
-        table: "harvest_entity_state",
-        column: "snapshot",
-        rows: "1",
-    },
-    CodecColumn {
-        table: "harvest_completion_trigger_outbox",
-        column: "target_input",
-        rows: "1",
-    },
-    CodecColumn {
-        table: "harvest_completion_deliveries",
-        column: "payload",
-        rows: "1",
-    },
-    CodecColumn {
-        table: "harvest_dead_letters",
-        column: "input_json",
-        rows: "1",
-    },
-    CodecColumn {
-        table: "harvest_tasks",
-        column: "input_json",
-        rows: "1",
-    },
-    CodecColumn {
-        table: "harvest_tasks",
-        column: "heartbeat_details",
-        rows: "1",
-    },
+    cell("harvest_executions", "input_json"),
+    cell("harvest_executions", "output_json"),
+    cell("harvest_executions", "memo"),
+    cell("harvest_executions", "context_headers"),
+    cell("harvest_signals", "payload_json"),
+    cell("harvest_execution_summaries", "result"),
+    cell("harvest_entity_state", "snapshot"),
+    cell("harvest_completion_trigger_outbox", "target_input"),
+    cell("harvest_completion_deliveries", "payload"),
+    cell("harvest_dead_letters", "input_json"),
+    cell("harvest_tasks", "input_json"),
+    cell("harvest_tasks", "heartbeat_details"),
     CodecColumn {
         table: "harvest_activity_attempts",
         column: "detail",
         rows: "ok = 1",
+        shape: CellShape::Cell,
     },
+    cell("harvest_external_tasks", "input_json"),
+    cell("harvest_debounce", "last_input"),
+    field("harvest_debounce", "start_options", "context_headers"),
+    field("harvest_debounce", "start_options", "memo"),
+    cell("harvest_start_throttle", "input"),
+    field("harvest_start_throttle", "start_options", "context_headers"),
+    field("harvest_start_throttle", "start_options", "memo"),
     CodecColumn {
-        table: "harvest_external_tasks",
-        column: "input_json",
+        table: "harvest_event_batches",
+        column: "buffered_payloads",
         rows: "1",
+        shape: CellShape::Elements,
     },
+    cell("harvest_cross_shard_children", "child_spec"),
+    field("harvest_event_batches", "start_options", "context_headers"),
+    field("harvest_event_batches", "start_options", "memo"),
+    cell("harvest_batch_jobs", "signal_payload_json"),
+    cell("harvest_schedules", "input_json"),
+    field("harvest_schedules", "code_json", "input"),
+    field("harvest_schedules", "effective_json", "input"),
+    field("harvest_schedule_overrides", "fields_json", "input"),
+    field("harvest_schedule_handoffs", "override_fields_json", "input"),
 ];
 
 /// Where the column pass of one key stopped. The runtime keeps it in
@@ -214,7 +220,14 @@ pub(crate) fn count_rows_by_key_id(conn: &Connection) -> SqliteResult<BTreeMap<S
         let mut cells = stmt.query([QUOTED_ENVELOPE_KEY])?;
         while let Some(cell) = cells.next()? {
             let value: Value = serde_json::from_str(&cell.get::<_, String>(0)?)?;
-            if let Some(key_id) = codec_envelope_key_id(&value) {
+            // A row counts once per distinct key id, as on Postgres.
+            let key_ids: std::collections::BTreeSet<&str> = column
+                .shape
+                .values(&value)
+                .into_iter()
+                .filter_map(codec_envelope_key_id)
+                .collect();
+            for key_id in key_ids {
                 count_key(&mut counts, key_id);
             }
         }
@@ -513,7 +526,7 @@ fn sweep_columns(
             for (rowid, text) in page {
                 cursor.after = Some(rowid);
                 let value: Value = serde_json::from_str(&text)?;
-                if !cell_pending(&value, active_key_id) {
+                if !cell_pending(column.shape, &value, active_key_id) {
                     continue;
                 }
                 examined += 1;
@@ -558,9 +571,13 @@ fn sweep_columns(
     Ok(pass)
 }
 
-/// Whether a cell holds an envelope under a key other than `active_key_id`.
-fn cell_pending(value: &Value, active_key_id: &str) -> bool {
-    codec_envelope_key_id(value).is_some_and(|key_id| key_id != active_key_id)
+/// Whether a cell of `shape` holds an envelope under a key other than
+/// `active_key_id`.
+fn cell_pending(shape: CellShape, value: &Value, active_key_id: &str) -> bool {
+    shape
+        .values(value)
+        .into_iter()
+        .any(|value| codec_envelope_key_id(value).is_some_and(|key_id| key_id != active_key_id))
 }
 
 /// Re-encrypt one codec-column cell and classify the result.
@@ -574,7 +591,7 @@ fn sweep_cell(
     active_key_id: &str,
 ) -> SqliteResult<CellOutcome> {
     Ok(
-        match reencrypt_column_value_under(codecs, active_key_id, value) {
+        match reencrypt_shaped_cell_under(codecs, active_key_id, column.shape, value) {
             Ok(Some(candidate)) => {
                 let sql = format!(
                     "UPDATE {table} SET {col} = ?1 WHERE rowid = ?2 AND {col} = ?3 AND {rows}",
@@ -602,7 +619,12 @@ fn sweep_cell(
                     table = column.table,
                     column = column.column,
                     row_id = rowid,
-                    key_id = ?codec_envelope_key_id(value),
+                    key_ids = ?column
+                        .shape
+                        .values(value)
+                        .into_iter()
+                        .filter_map(codec_envelope_key_id)
+                        .collect::<Vec<_>>(),
                     shard_id = SHARD,
                     error_kind = sweep_error_kind(&error),
                     "codec re-encryption skipped: the column cell could not be decoded"
@@ -632,7 +654,7 @@ fn column_cell_pending(
         .query_row([rowid], |r| r.get(0))
         .optional()?;
     Ok(match text {
-        Some(text) => cell_pending(&serde_json::from_str(&text)?, active_key_id),
+        Some(text) => cell_pending(column.shape, &serde_json::from_str(&text)?, active_key_id),
         None => false,
     })
 }

@@ -7,8 +7,6 @@
 //!
 //! [`SqliteReader::stored_replay_input`]: crate::SqliteReader::stored_replay_input
 
-use std::collections::HashMap;
-
 use jiff::Timestamp;
 use rusqlite::{Connection, params};
 
@@ -42,8 +40,9 @@ pub struct HistoryExportRow {
     pub state: String,
     /// The parent run, for a child run.
     pub parent: Option<autumn_harvest::ExecutionId>,
-    /// The ambient context headers of the run.
-    pub context_headers: Option<HashMap<String, String>>,
+    /// The stored header cell of the run. A codec envelope stays an
+    /// envelope, so an export decodes it only under its own gate.
+    pub context_headers: Option<serde_json::Value>,
     /// The queue of the run.
     pub queue_name: String,
     /// The time of the newest event. A run with no event time takes its
@@ -115,7 +114,7 @@ pub fn history_export_rows(
                     parent: parent
                         .map(|parent| parse_exec(&parent, "parent_exec_id"))
                         .transpose()?,
-                    context_headers: crate::store::parse_context_headers(headers.as_deref())?,
+                    context_headers: crate::store::parse_stored_headers(headers.as_deref())?,
                     queue_name: queue,
                     last_history_event_at: autumn_harvest::time::from_microsecond_clamped(last_at),
                 })
@@ -159,8 +158,9 @@ pub struct HistorySampleRow {
     pub state: String,
     /// The parent run, for a child run.
     pub parent: Option<autumn_harvest::ExecutionId>,
-    /// The ambient context headers of the run.
-    pub context_headers: Option<HashMap<String, String>>,
+    /// The stored header cell of the run. A codec envelope stays an
+    /// envelope, so an export decodes it only under its own gate.
+    pub context_headers: Option<serde_json::Value>,
     /// The queue of the run.
     pub queue_name: String,
     /// The start time of the run. A run with no start time takes the Unix
@@ -273,7 +273,7 @@ pub fn history_sample_rows(
                     parent: parent
                         .map(|parent| parse_exec(&parent, "parent_exec_id"))
                         .transpose()?,
-                    context_headers: crate::store::parse_context_headers(headers.as_deref())?,
+                    context_headers: crate::store::parse_stored_headers(headers.as_deref())?,
                     queue_name: queue,
                     started_at: autumn_harvest::time::from_microsecond_clamped(started_at),
                     in_flight_total: u64::try_from(total).unwrap_or(0),

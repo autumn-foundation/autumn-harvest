@@ -48,7 +48,7 @@ pub fn source_row(conn: &Connection, exec: ExecutionId) -> SqliteResult<Option<R
         .prepare_cached(
             "SELECT state, workflow_name, workflow_id, harvest_decode_column(input_json), \
                harvest_decode_column(memo), search_attrs, schedule_name, scheduled_for, \
-               completion_callbacks, context_headers \
+               completion_callbacks, harvest_decode_column(context_headers) \
              FROM harvest_executions WHERE exec_id = ?1",
         )?
         .query_row(params![exec.to_string()], |r| {

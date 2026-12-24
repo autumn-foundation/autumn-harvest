@@ -288,10 +288,7 @@ fn document(
         execution_id: exec,
         shard_id: 0,
         state: crate::store::execution_state(conn, exec)?,
-        context_headers: replay
-            .context_headers()
-            .map(serde_json::to_value)
-            .transpose()?,
+        context_headers: replay.stored_context_headers().cloned(),
         execution_timeout,
         deadline_at,
         parent_execution_id: replay.parent(),

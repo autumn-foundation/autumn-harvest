@@ -1416,6 +1416,36 @@ suite, `a_front_settles_the_token_of_a_run_in_a_slot_file`,
 `a_refused_front_settle_keeps_its_run_on_the_inbox_row` and
 `a_refused_front_signal_with_start_keeps_its_run_on_the_inbox_row`.
 
+**Slot mode places a child on another slot file.** A `Distributed`,
+`Shard` or `ResidencyKey` child now resolves through the router of the
+parent file, as on a Postgres worker. Before, it failed with the `Config`
+refusal of a context with no router. A child of another slot gets one row
+of `harvest_cross_shard_children` in the parent file, and the parent
+transaction writes nothing else. The relay creates the child in the file
+of its slot, through its driver or the inbox. It pulls the terminal back,
+and moves a race-loser cancel and a parent-close cascade over the
+boundary. A runtime with no fleet fails the cycle closed and waits, as a
+Postgres worker with no pool for the target shard does. Tests: the
+`children` module of `sqlite_plugin_slots` and
+`a_child_of_another_slot_writes_only_its_row_to_the_parent_file`.
+
+**SQLite encodes the buffered start, schedule, batch job and header
+columns.** With column encoding on, the context headers of a run, a
+schedule input, a schedule override input, a batch signal job payload and
+the debounce, throttle and batch buffers hold envelopes, as on Postgres. A
+batch holds one envelope per element, and start options hold one under
+`memo` and one under `context_headers`. The engine decodes each cell
+before a run starts or a signal goes out. A held start that does not
+decode moves back by 30 seconds and starts no run, as on Postgres. A run
+whose stored input or headers do not decode fails with no retry, and its
+body never runs. A schedule input that does not decode no longer fails the
+pass, and its slot stays due. The history exports decode the stored
+headers under the read-path gate. The rotation sweep and the census cover
+the new columns, and an erasure still clears the headers. Tests: the
+`buffered_codec_columns` module of the SQLite integration suite and
+`a_history_export_leaves_out_headers_that_it_cannot_decode` of the SQLite
+plugin suite.
+
 **A type-defaults change and each pacing write reach every slot file.**
 In slot mode the SLA recompute and the activity cap rewrite moved the
 rows of the control file only, and named each slot as an unavailable

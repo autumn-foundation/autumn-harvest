@@ -68,6 +68,9 @@ use super::inbox::{Inbox, Settled};
 use super::market::Market;
 use super::slots::{ExecTarget, exec_target, key_of};
 
+#[path = "relay_children.rs"]
+mod children;
+
 /// The most requests that one pass of a driver hands to the relay. Each
 /// pass reads the page after the page of the pass before, so a full batch
 /// of pending requests never hides a later one.

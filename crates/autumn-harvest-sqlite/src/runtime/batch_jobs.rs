@@ -195,34 +195,55 @@ impl SqliteRuntime {
     /// changed.
     pub(super) fn drive_batch_jobs(&mut self) -> SqliteResult<bool> {
         let jobs = batch::open_jobs(&self.conn)?;
-        let progressed = !jobs.is_empty();
+        let mut progressed = false;
         for job in jobs {
-            self.drive_batch_job(&job)?;
+            progressed |= self.drive_batch_job(&job)?;
         }
         Ok(progressed)
     }
 
     /// Claim `job`, dispatch its next chunk and record the progress.
-    fn drive_batch_job(&mut self, job: &JobRow) -> SqliteResult<()> {
+    /// Returns `false` when the job stays as it is.
+    fn drive_batch_job(&mut self, job: &JobRow) -> SqliteResult<bool> {
         let action: BatchAction = match job.action.parse() {
             Ok(action) => action,
-            Err(reason) => return batch::mark_failed(&self.conn, &job.id, &reason, micros(self)),
+            Err(reason) => {
+                return batch::mark_failed(&self.conn, &job.id, &reason, micros(self))
+                    .map(|()| true);
+            }
         };
         let filter: BatchFilter = match serde_json::from_str(&job.filter_json) {
             Ok(filter) => filter,
             Err(error) => {
-                return batch::mark_failed(&self.conn, &job.id, &error.to_string(), micros(self));
+                return batch::mark_failed(&self.conn, &job.id, &error.to_string(), micros(self))
+                    .map(|()| true);
             }
         };
         let payload: Option<Value> = match job
             .signal_payload_json
             .as_deref()
-            .map(serde_json::from_str)
+            .map(serde_json::from_str::<Value>)
         {
-            None => None,
-            Some(Ok(payload)) => Some(payload),
+            // Only a signal job reads the payload, as on Postgres. A payload
+            // that does not decode leaves the job as it is. It runs after an
+            // operator restores the key.
+            Some(Ok(stored)) if action == BatchAction::Signal => {
+                match crate::codec::decode_value(&self.conn, &stored) {
+                    Ok(payload) => Some(payload),
+                    Err(error) => {
+                        tracing::warn!(
+                            job_id = %job.id,
+                            error = %error,
+                            "batch signal payload could not be decoded; the job stays as it is"
+                        );
+                        return Ok(false);
+                    }
+                }
+            }
+            None | Some(Ok(_)) => None,
             Some(Err(error)) => {
-                return batch::mark_failed(&self.conn, &job.id, &error.to_string(), micros(self));
+                return batch::mark_failed(&self.conn, &job.id, &error.to_string(), micros(self))
+                    .map(|()| true);
             }
         };
         let targets = job_targets(&self.conn, action, &filter, None)?;
@@ -263,7 +284,7 @@ impl SqliteRuntime {
             batch::mark_completed(&tx, &job.id, now)?;
         }
         tx.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     /// Apply `action` to `target`. A failure is the reason text, as on
