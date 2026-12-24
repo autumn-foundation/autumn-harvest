@@ -1997,3 +1997,19 @@ process. Tests: `an_unclaimed_remote_task_is_backlog_in_scaling_and_a_claimed_on
 `an_unclaimed_remote_activity_with_no_serving_worker_diagnoses_no_worker`,
 `a_remote_activity_of_a_dead_claimant_diagnoses_orphaned` and
 `a_remote_decided_run_with_no_decider_diagnoses_workflow_no_worker`.
+
+**SQLite: a cross-slot child keeps its terminal past a cascade.** A
+child in another slot file whose close cascades to a live detached
+grandchild ends its history with `ChildWorkflowCascadeApplied`. The relay
+read that last row, so its parent got `child workflow completed` in place
+of the output, an untyped failure, or a bare cancel reason. The relay now
+reads the last event whose type ends a run. The core list
+`RUN_END_EVENT_TYPES` and `WorkflowEvent::ends_run` name those types. The
+successor and retry links read the same terminal. Postgres reads the
+output column and the `WorkflowFailed` event, so it needed no fix. Tests:
+`an_awaited_cross_slot_child_with_a_live_detached_grandchild_delivers_its_output`,
+`a_failed_cross_slot_child_with_a_cascade_keeps_its_typed_failure`,
+`a_cancelled_cross_slot_child_with_a_cascade_keeps_its_reason`,
+`a_terminated_cross_slot_child_with_a_cascade_keeps_its_reason`,
+`terminal_event_skips_trailing_cascade_events`, and the Postgres guard
+`an_awaited_cross_shard_child_with_a_live_detached_grandchild_delivers_its_output`.

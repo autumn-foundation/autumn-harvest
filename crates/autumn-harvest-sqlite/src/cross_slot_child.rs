@@ -611,6 +611,10 @@ fn create(
 /// A terminal child gives the event that its parent records, as the
 /// same-file close writes it. So a parent cannot tell where its child
 /// lived from the event.
+///
+/// It reads the terminal event, not the last row. A close appends
+/// `ChildWorkflowCascadeApplied` after the terminal, one for each live
+/// detached child of the run.
 pub(crate) fn observe(conn: &Connection, child: ExecutionId) -> SqliteResult<ChildAnswer> {
     let Some(state) = composition::state_of(conn, child)? else {
         return Ok(ChildAnswer::NotFound);
@@ -622,7 +626,7 @@ pub(crate) fn observe(conn: &Connection, child: ExecutionId) -> SqliteResult<Chi
         store::execution_error(conn, child)?
             .map(|error| WorkflowEvent::child_workflow_failed(child, error))
     } else {
-        store::last_event(conn, child)?.and_then(|terminal| {
+        store::terminal_event(conn, child)?.and_then(|terminal| {
             composition::child_result_event(child, &terminal, state == "TERMINATED")
         })
     };

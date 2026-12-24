@@ -720,7 +720,10 @@ the due rows to the relay of the process. The relay creates the child in
 the file of its slot, through the driver of that file or through
 `harvest_fleet_inbox`. The owner of a slot with no file creates the file.
 The relay then pulls the terminal back, and moves a race-loser cancel and a
-parent-close cascade over the boundary. A slot that no host serves keeps
+parent-close cascade over the boundary. It reads the terminal event of the
+child, not its last row. So a child whose close cascades to a detached
+grandchild still gives its parent its output, its typed failure or its
+cancel reason. A slot that no host serves keeps
 the row pending, and the child never falls back to the parent file. See
 [Children in another slot file](sqlite-backend.md#children-in-another-slot-file).
 
