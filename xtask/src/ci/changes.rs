@@ -7,7 +7,7 @@
 //! - `base_sha`: the base of this push or pull request. The issue #794
 //!   schema gate compares against it.
 //! - `code`: `true` when any changed path is not docs. The test matrix runs
-//!   only then.
+//!   only then. It is always `true` for a tag, which is a release.
 //! - `chapter`: `true` when the standalone chapter, its reference or its
 //!   crate changed. Issue #1614 runs the `standalone-chapter` job then, also
 //!   on a docs-only change.
@@ -77,6 +77,11 @@ pub fn classify(changed: &str) -> Result<Verdict> {
     })
 }
 
+/// Whether `gref` is a tag, so the run is the gate of a release.
+fn is_tag(gref: &str) -> bool {
+    gref.starts_with("refs/tags/")
+}
+
 fn git(args: &[&str]) -> sh::CommandBuilder {
     sh::cmd("git").args(args).dir(crate::util::repo_root())
 }
@@ -140,7 +145,10 @@ pub fn run(_args: &Args) -> Result<ExitCode> {
         .quiet()
         .output()?;
     println!("Changed files:\n{}", changed.trim_end());
-    let verdict = classify(&changed)?;
+    let mut verdict = classify(&changed)?;
+    // A release runs every suite, also when only docs changed since the last
+    // commit (issue #3185).
+    verdict.code |= is_tag(&gref);
     append_github_output("code", &verdict.code.to_string())?;
     append_github_output("chapter", &verdict.chapter.to_string())?;
     println!("code={} chapter={}", verdict.code, verdict.chapter);
@@ -179,6 +187,13 @@ mod tests {
             assert!(verdict(path).code, "{path}");
         }
         assert!(!verdict("docs/other.json").code);
+    }
+
+    #[test]
+    fn a_tag_is_a_release_and_a_branch_is_not() {
+        assert!(is_tag("refs/tags/v0.12.1"));
+        assert!(!is_tag("refs/heads/trunk-dev"));
+        assert!(!is_tag(""));
     }
 
     #[test]

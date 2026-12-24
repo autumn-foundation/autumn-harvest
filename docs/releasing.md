@@ -27,8 +27,11 @@ a yank does not undo a published crate.
    `cargo xtask check crate-packaging`, which packages and verifies each
    crate below with no token. Merge when every check passes.
 5. After the merge, tag the head of `trunk` as `vX.Y.Z`, and push the tag. `release.yml` checks the
-   tag, then builds, signs and publishes the CLI archives, the TypeScript
-   client tarball and the worker image.
+   tag and runs every suite of `ci.yml`. Then it signs and publishes the CLI
+   archives, the TypeScript client tarball and the worker image.
+   Check that the run is green and that the GitHub release lists its files. A
+   failed run publishes nothing. To run the suites and the builds before you
+   tag, start the `Release` workflow by hand on `trunk`.
 6. Publish the crates by hand, in the order below.
 
 ## Publish the crates

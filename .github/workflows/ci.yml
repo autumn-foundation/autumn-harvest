@@ -34,9 +34,26 @@ on:
     # Not trunk: the push run on trunk-dev covers the release PR. See item 4
     # of the header.
     branches: [trunk-dev]
+  # `release.yml` calls this workflow, so a tag passes the same test suites as
+  # a push (issue #3185). The `github` context is then the one of the caller.
+  workflow_call:
+    secrets:
+      KACHE_S3_BUCKET:
+        required: false
+      KACHE_S3_REGION:
+        required: false
+      KACHE_S3_ENDPOINT:
+        required: false
+      KACHE_S3_ACCESS_KEY_ID:
+        required: false
+      KACHE_S3_SECRET_ACCESS_KEY:
+        required: false
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # In a call, `github.workflow` is `Release`. Group names ignore case, so
+  # without the `ci-` prefix this group equals the group of `release.yml`.
+  # The called run would then wait for its own caller.
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 env:

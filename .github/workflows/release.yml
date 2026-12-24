@@ -3,6 +3,8 @@
 # A `v*` tag push builds, signs and publishes a release. Issue #1826 adds the
 # supply-chain steps:
 #
+# - `tests` calls `ci.yml`, so a tag passes the suites that a push passes
+#   (issue #3185). Every sign job waits for it.
 # - `binaries` builds the `harvest` CLI with `cargo auditable`, so
 #   `cargo audit bin` can scan a shipped binary. It writes a CycloneDX SBOM
 #   for the same package and target. It holds no write or OIDC permission,
@@ -24,6 +26,7 @@
 # A manual run is a dry run. So is a pull request that changes a file in
 # `pull_request.paths` below. A dry run runs `binaries`, `sign` and `image`,
 # and keeps the result as a workflow artifact. It writes no attestation.
+# A manual run also runs `tests`, so run one before you push a tag.
 # `gh attestation verify --repo` accepts any workflow run of this
 # repository, so a dry-run attestation would verify like a release.
 name: Release
@@ -89,17 +92,22 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      # `cargo test --workspace` builds every test, bench and example in one
-      # target directory. The 0.8.0 tag run filled the runner disk here.
-      # Free the disk as the ci.yml `test` jobs do.
-      - name: Free runner disk before the workspace test build
-        run: cargo xtask ci runner free-disk
-      - name: Run tests
-        env:
-          # No debug info. It halves the size of the debug build, as in the
-          # ci.yml mixed-version smoke job.
-          CARGO_PROFILE_DEV_DEBUG: "0"
-        run: cargo test --workspace
+
+  # Issue #3185. `cargo test --workspace` ran every database test in one
+  # process, in parallel. Those tests need one process each, so that run
+  # failed for 0.9.0 to 0.12.0. `ci.yml` runs them as they need. A pull
+  # request already runs `ci.yml` itself.
+  tests:
+    name: CI suites
+    if: github.event_name != 'pull_request'
+    uses: ./.github/workflows/ci.yml
+    # The compiler cache only. The call gets no other secret.
+    secrets:
+      KACHE_S3_BUCKET: ${{ secrets.KACHE_S3_BUCKET }}
+      KACHE_S3_REGION: ${{ secrets.KACHE_S3_REGION }}
+      KACHE_S3_ENDPOINT: ${{ secrets.KACHE_S3_ENDPOINT }}
+      KACHE_S3_ACCESS_KEY_ID: ${{ secrets.KACHE_S3_ACCESS_KEY_ID }}
+      KACHE_S3_SECRET_ACCESS_KEY: ${{ secrets.KACHE_S3_SECRET_ACCESS_KEY }}
 
   meta:
     name: Release version
@@ -182,16 +190,17 @@ jobs:
 
   sign:
     name: Sign and attest (${{ matrix.target }})
-    # On a tag push, a failed `validate` stops signing, so no Rekor entry or
-    # attestation names a release that never ships. A dry run skips
-    # `validate`.
-    needs: [meta, binaries, validate]
+    # On a tag push, a failed `validate` or `tests` stops signing, so no Rekor
+    # entry or attestation names a release that never ships. A dry run skips
+    # `validate`. A pull request skips `tests` too.
+    needs: [meta, binaries, validate, tests]
     # A fork pull request gets no OIDC token, so it cannot sign. A Dependabot
     # pull request gets a read-only token, so it skips signing too.
     if: >-
       !cancelled() &&
       needs.binaries.result == 'success' &&
       (needs.validate.result == 'success' || needs.validate.result == 'skipped') &&
+      (needs.tests.result == 'success' || needs.tests.result == 'skipped') &&
       (github.event_name != 'pull_request' ||
       (github.event.pull_request.head.repo.full_name == github.repository &&
       github.actor != 'dependabot[bot]'))
@@ -299,7 +308,7 @@ jobs:
   # code.
   sign-client:
     name: Sign and attest the TypeScript client
-    needs: [validate, client]
+    needs: [validate, tests, client]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -407,7 +416,7 @@ jobs:
   # digest, because a tag can move.
   publish-image:
     name: Publish and sign the worker image
-    needs: [meta, validate, image, sign, sign-client]
+    needs: [meta, validate, tests, image, sign, sign-client]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -492,7 +501,7 @@ jobs:
   # checkout keeps no credentials on disk.
   release:
     name: Create GitHub Release
-    needs: [meta, validate, sign, client, sign-client, publish-image]
+    needs: [meta, validate, tests, sign, client, sign-client, publish-image]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
