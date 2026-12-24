@@ -32,6 +32,11 @@ impl SqliteRuntime {
     /// caps count the reference. A fan-out with the result writer stores
     /// each result in the store too.
     ///
+    /// Each offload records `harvest.payload.offloaded` on the recorder of
+    /// [`set_metrics`](Self::set_metrics), as the Postgres builder gives its
+    /// offloader the recorder of the engine. The recorder of `offloader`
+    /// itself records nothing here.
+    ///
     /// # Errors
     ///
     /// Returns [`SqliteError::Sqlite`] when `SQLite` refuses the codec
@@ -40,6 +45,8 @@ impl SqliteRuntime {
         &mut self,
         offloader: Option<Arc<PayloadOffloader>>,
     ) -> SqliteResult<()> {
+        let offloader =
+            offloader.map(|offloader| Arc::new(offloader.with_metrics(Arc::clone(&self.metrics))));
         crate::codec::install_with_store(
             &self.conn,
             self.payload_codecs.clone(),

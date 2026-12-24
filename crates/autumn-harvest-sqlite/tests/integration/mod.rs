@@ -68,6 +68,7 @@ mod history_export;
 mod history_page;
 mod ingress_depth;
 mod legal_hold;
+mod lifecycle_metrics;
 mod llm_ledger;
 mod local_activities;
 mod next_wake_at;

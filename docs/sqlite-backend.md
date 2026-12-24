@@ -1647,6 +1647,55 @@ gauges `harvest.rate_limit.tokens_available` and
 records neither gauge. A task that the decision market claims for a remote
 worker records no `harvest.rate_limit.throttled` here.
 
+The lifecycle metrics go through the shared rules of `telemetry`, as on
+Postgres. A saga unwind records `harvest.saga.compensated{workflow, queue}`
+once, with the queue of the run. An unwind with a failed compensation also
+records `harvest.saga.compensation_failed`. Each debounced admission records
+`harvest.workflow.debounced{workflow}` after its commit. Postgres counts it
+at its HTTP start route. Here `admit_start` counts it, so a direct call
+counts too. Each debounce fire that starts or finds its run records
+`harvest.workflow.debounce_fired{workflow, queue}` and the exempt bypass
+`harvest.admission.bypassed{producer="debounce"}` after its commit. Each
+activity attempt that ends in a contained panic records
+`harvest.activity.panic{activity, queue}` once, and so does each local
+attempt. Each contained workflow panic records
+`harvest.workflow.panic{workflow, queue}`: each strike under the panic
+budget, and the strike that fails the run. A breaker that trips records
+`harvest.activity.circuit.tripped`, and a breaker that closes records
+`harvest.activity.circuit.closed`. Each task that an open `Defer` breaker
+moves records `harvest.activity.circuit.deferred`. Each requeued retry
+records `harvest.activity.retries{activity, queue}`, and so does a
+heartbeat timeout that retries. A seal at the total deadline, a terminal
+failure and a lost claim record no retry.
+
+A cycle that ends a run records `harvest.workflow.history_size{workflow}`
+with the event count of the closed history, as on Postgres. A canary
+records none. Postgres adds one event for its decision boundary when the
+history policy turns boundaries on. Both backends take that reserve from
+`WorkflowHistoryPolicy::decision_boundary_reserve`. This backend writes no
+boundary, and its policy keeps them off, so the reserve here is zero. Each
+offloaded payload field records
+`harvest.payload.offloaded{payload.field, store.id}` on the recorder of
+`set_metrics`. `set_payload_offloader` and `set_metrics` bind the
+offloader to that recorder, as the Postgres builder gives its offloader the
+recorder of the engine. A drive pass samples
+`harvest.dlq.entries{shard}` at most once in each 15 seconds of the
+runtime clock. That is the default interval of the Postgres sampler. The
+first pass samples at once. The label `shard` is the slot of the file, or
+`0`. A recorder that is off samples nothing, as on Postgres. The scrape
+recorder of the plugin renders `harvest_dlq_entries` on both backends. It
+renders none of the other metrics of this paragraph or the last one, on
+either backend.
+
+Two lifecycle records differ from Postgres. This backend never records
+`harvest.workflow.task_timeout`. The Postgres worker bounds each decision
+with `workflow_task_timeout` and counts a decision that passes it. This
+runtime has no such wall budget, so no decision times out. An activity
+task that the task market serves for a remote worker records no
+`harvest.activity.panic`, no breaker transition and no
+`harvest.activity.retries` here. A task of the inline drain records all
+three.
+
 A synthetic canary probe records only the `harvest.canary.*` metrics, as on
 Postgres. A completed probe records `harvest.canary.success` and its round
 trip, from its start to the end of the cycle that completes it. A failed

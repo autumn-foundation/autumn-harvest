@@ -299,6 +299,9 @@ pub struct SqliteRuntime {
     /// The runtime clock, in epoch milliseconds, of the last pass that
     /// recorded `harvest.admission.gates_active`. `None` before the first.
     gates_gauge_at: Option<i64>,
+    /// The runtime clock, in epoch milliseconds, of the last pass that
+    /// recorded `harvest.dlq.entries`. `None` before the first.
+    dlq_gauge_at: Option<i64>,
     /// Where the live progress chunks go. `None` drops them. See
     /// [`set_progress_sink`](Self::set_progress_sink).
     progress_sink: Option<std::sync::Arc<dyn ProgressSink>>,

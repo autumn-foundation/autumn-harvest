@@ -10,6 +10,7 @@
 
 use std::time::Duration;
 
+use autumn_harvest::builder::DEFAULT_GAUGE_SAMPLE_INTERVAL;
 use autumn_harvest::canary::{is_canary_workflow, probe_queue};
 use autumn_harvest::telemetry::{
     UpdateResultMetric, WorkflowStatus, emit_update_result_metrics, emit_workflow_terminal,
@@ -129,6 +130,9 @@ impl SqliteRuntime {
     /// duration of each cycle. This runtime drives a waiting run on each
     /// pass, so it records only the cycle that ends the run.
     ///
+    /// The cycle also records `harvest.workflow.history_size`, as the
+    /// Postgres worker does for each decision that ends a run.
+    ///
     /// A canary probe records only `harvest.canary.*`, as on Postgres. A
     /// completed probe records its success and its round trip. A failed
     /// probe records a failure. A timed-out probe records its failure at the
@@ -136,6 +140,7 @@ impl SqliteRuntime {
     /// records nothing.
     pub(super) fn record_cycle_end(
         &self,
+        exec: ExecutionId,
         workflow_name: &str,
         end: &CycleEnd,
         result: &SqliteResult<RunState>,
@@ -162,12 +167,77 @@ impl SqliteRuntime {
             end.elapsed.as_secs_f64(),
             status,
         );
+        self.record_history_size(exec, workflow_name);
         // A continue-as-new also counts on its own counter, as the Postgres
         // worker counts it beside the duration.
         if matches!(status, WorkflowStatus::ContinuedAsNew) {
             self.metrics.record_workflow_continue_as_new(workflow_name);
         }
         emit_workflow_terminal(self.metrics.as_ref(), workflow_name, QUEUE, status);
+    }
+}
+
+impl SqliteRuntime {
+    /// Record `harvest.workflow.history_size` for a run that a cycle ended.
+    ///
+    /// The size is the count of events in the closed history. The Postgres
+    /// worker counts the events that its terminal batch reaches, so the two
+    /// values agree. Postgres also adds the decision-boundary reserve of the
+    /// shared policy rule. This runtime writes no boundary and keeps the
+    /// boundaries of its policy off, so the reserve is 0 here.
+    ///
+    /// A failed read logs a warning and records nothing, because a metric
+    /// never fails a run.
+    fn record_history_size(&self, exec: ExecutionId, workflow_name: &str) {
+        match store::next_seq(&self.conn, exec) {
+            Ok(next) => {
+                let events = u64::try_from(next)
+                    .unwrap_or(0)
+                    .saturating_add(self.history_policy.decision_boundary_reserve(true));
+                self.metrics
+                    .record_workflow_history_size(workflow_name, events);
+            }
+            Err(error) => {
+                tracing::warn!(%exec, %error, "history size read failed; gauge not recorded");
+            }
+        }
+    }
+}
+
+impl SqliteRuntime {
+    /// The `shard` label of this file: the slot of its shard identity, or
+    /// `0` for a file with no identity.
+    pub(super) fn shard_label(&self) -> u16 {
+        self.shard_identity
+            .as_ref()
+            .and_then(|identity| u16::try_from(identity.slot.as_i32()).ok())
+            .unwrap_or(0)
+    }
+
+    /// Record `harvest.dlq.entries` at most once per gauge interval of the
+    /// runtime clock.
+    ///
+    /// Each pass calls it. The Postgres sampler records the dead-letter
+    /// depth of each shard once per interval, and only for a recorder that
+    /// is on. This file is one shard. A failed read logs a warning and
+    /// records nothing, as a failed Postgres sample does.
+    pub(super) fn sample_dlq_depth(&mut self, now_ms: i64) {
+        // The interval of the Postgres gauge samplers, in milliseconds.
+        let interval = i64::try_from(DEFAULT_GAUGE_SAMPLE_INTERVAL.as_millis()).unwrap_or(i64::MAX);
+        if !self.metrics.is_enabled()
+            || self
+                .dlq_gauge_at
+                .is_some_and(|at| now_ms.saturating_sub(at) < interval)
+        {
+            return;
+        }
+        self.dlq_gauge_at = Some(now_ms);
+        match crate::dead_letter::count(&self.conn) {
+            Ok(depth) => self
+                .metrics
+                .record_dlq_entries(self.shard_label(), u64::try_from(depth).unwrap_or(0)),
+            Err(error) => tracing::warn!(%error, "dead-letter depth sample failed"),
+        }
     }
 }
 

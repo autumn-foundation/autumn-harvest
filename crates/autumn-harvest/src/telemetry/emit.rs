@@ -212,3 +212,61 @@ pub fn emit_race_loser_metrics<M: MetricsRecorder + ?Sized>(
 
 /// The error type of the synthetic `ActivityFailed` of a race loser.
 const RACE_LOSER_ERROR_TYPE: &str = "Error";
+
+/// Emit `harvest.activity.panic` once if `result` is a contained handler
+/// panic (issue #782).
+///
+/// A contained panic carries the typed `HandlerPanic` error type in its
+/// envelope. A worker calls this once for each attempt, before any write of
+/// the result, because that write can repeat (issue #1788). The Postgres
+/// worker and the `SQLite` runtime share this rule.
+pub fn emit_activity_panic<M: MetricsRecorder + ?Sized>(
+    metrics: &M,
+    activity_name: &str,
+    queue_name: &str,
+    result: &Result<serde_json::Value, String>,
+) {
+    if let Err(error) = result
+        && crate::failure::parse_error_payload_full(error).error_type
+            == crate::failure::ERROR_TYPE_HANDLER_PANIC
+    {
+        metrics.record_activity_panic(activity_name, queue_name);
+    }
+}
+
+/// Emit the breaker metric of `transition`, if there is one.
+///
+/// A trip records `harvest.activity.circuit.tripped`, and a close records
+/// `harvest.activity.circuit.closed`. The Postgres worker and the `SQLite`
+/// runtime share this rule.
+pub fn emit_circuit_transition<M: MetricsRecorder + ?Sized>(
+    metrics: &M,
+    activity_name: &str,
+    transition: Option<crate::circuit_breaker::CircuitTransition>,
+) {
+    match transition {
+        Some(crate::circuit_breaker::CircuitTransition::Tripped) => {
+            metrics.record_circuit_tripped(activity_name);
+        }
+        Some(crate::circuit_breaker::CircuitTransition::Closed) => {
+            metrics.record_circuit_closed(activity_name);
+        }
+        None => {}
+    }
+}
+
+/// Emit the metrics of a debounced start that fired.
+///
+/// The fire records `harvest.workflow.debounce_fired`. The fired start skips
+/// the admission gate, so it also records the exempt bypass of the
+/// `debounce` producer (issue #2290). Call it once for each held start that
+/// the fire started or found, after the write commits. The Postgres scanner
+/// and the `SQLite` runtime share this rule.
+pub fn emit_debounce_fired<M: MetricsRecorder + ?Sized>(
+    metrics: &M,
+    workflow_name: &str,
+    queue_name: &str,
+) {
+    metrics.record_debounce_fired(workflow_name, queue_name);
+    metrics.record_admission_bypassed(crate::admission_gate::StartProducer::Debounce.as_str());
+}

@@ -7,6 +7,7 @@ use autumn_harvest::builder::DEFAULT_DEBOUNCE_MAX_WAIT;
 use autumn_harvest::debounce::{DEBOUNCE_KEY_MAX_BYTES, DebouncePolicy};
 use autumn_harvest::event_batch::BatchPolicy;
 use autumn_harvest::policy::RetryPolicy;
+use autumn_harvest::telemetry::emit_debounce_fired;
 use autumn_harvest::throttle::{THROTTLE_KEY_MAX_BYTES, ThrottlePolicy};
 use autumn_harvest::types::StartSource;
 use autumn_harvest::workflow_retry::RetryPolicySource;
@@ -17,7 +18,6 @@ use crate::error::{SqliteError, SqliteResult};
 use crate::shard_identity::IdMint;
 use crate::store;
 
-use super::super::SqliteRuntime;
 use super::super::cancel_seal::CANCELLED_STATE;
 use super::super::checks::capped_start;
 use super::super::completion::{Fire, TerminalEffects};
@@ -27,6 +27,7 @@ use super::super::spec::{fresh_run_config, stored_retry_json};
 use super::super::start::check_options;
 use super::super::start_tx::{FreshRun, StartMatrix, stamp_schedule_source, start_in_tx};
 use super::super::support::duration_to_millis_ceil;
+use super::super::{METRICS_QUEUE, SqliteRuntime};
 use super::deferred::{self, HeldKind, OpenBatch, StoredOptions, millis};
 use super::throttle::{self, HeldStart};
 use super::{Admission, AdmissionPolicy, BatchAdmission, PendingStart};
@@ -430,6 +431,9 @@ impl SqliteRuntime {
             (window, max_wait),
         )?;
         tx.commit()?;
+        // The Postgres start route counts each debounced admission after
+        // its upsert commits.
+        self.metrics.record_workflow_debounced(workflow_name);
         Ok(Admission::Debounced(held))
     }
 
@@ -761,6 +765,9 @@ impl SqliteRuntime {
             &options,
             now,
         );
+        // The Postgres scanner counts each debounce fire that starts or finds
+        // its run.
+        let fired = matches!(due.kind, HeldKind::Debounce) && result.is_ok();
         let settled = settle(result, &due.workflow_name)?;
         let tx = if matches!(settled, Settle::Done(true)) {
             tx
@@ -785,6 +792,9 @@ impl SqliteRuntime {
             }
         };
         tx.commit()?;
+        if fired {
+            emit_debounce_fired(self.metrics.as_ref(), &due.workflow_name, METRICS_QUEUE);
+        }
         Ok(created)
     }
 

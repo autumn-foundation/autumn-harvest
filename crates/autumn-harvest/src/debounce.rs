@@ -930,13 +930,11 @@ pub(crate) async fn fire_due_debounced_starts_on_conn_shard(
                 .await;
             }
             crate::execution::emit_start_cancel_metrics(metrics, &cancel_metrics);
-            metrics.record_debounce_fired(&workflow_name, &queue_name);
             // Issue #618, F1: the debounce scanner relays a start that the gate
             // already admitted at HTTP time. The deferred fire counts as an
             // exempt bypass, so an operator sees that it never slips a gate
             // silently. See `admission_gate::producer_contract`.
-            metrics
-                .record_admission_bypassed(crate::admission_gate::StartProducer::Debounce.as_str());
+            crate::telemetry::emit_debounce_fired(metrics, &workflow_name, &queue_name);
         }
         count
     }

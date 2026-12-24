@@ -524,15 +524,7 @@ impl<'a> ProvisionalTimeoutMark<'a> {
     }
 
     fn record(&self, transition: Option<crate::circuit_breaker::CircuitTransition>) {
-        match transition {
-            Some(crate::circuit_breaker::CircuitTransition::Tripped) => {
-                self.metrics.record_circuit_tripped(self.activity_name);
-            }
-            Some(crate::circuit_breaker::CircuitTransition::Closed) => {
-                self.metrics.record_circuit_closed(self.activity_name);
-            }
-            None => {}
-        }
+        crate::telemetry::emit_circuit_transition(self.metrics, self.activity_name, transition);
     }
 }
 

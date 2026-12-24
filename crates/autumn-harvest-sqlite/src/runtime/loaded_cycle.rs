@@ -102,7 +102,7 @@ impl SqliteRuntime {
             started_at,
             ended_at_ms: failure_now(),
         };
-        self.record_cycle_end(&workflow_name, &end, &result);
+        self.record_cycle_end(exec, &workflow_name, &end, &result);
         result
     }
 
@@ -753,11 +753,7 @@ impl SqliteRuntime {
             activity_defaults: &activity_defaults,
             served_queues: served_queues.as_deref(),
             worker_build: &worker_build,
-            shard_label: self
-                .shard_identity
-                .as_ref()
-                .and_then(|identity| u16::try_from(identity.slot.as_i32()).ok())
-                .unwrap_or(0),
+            shard_label: self.shard_label(),
             write_ledger: write_ledger.as_ref(),
             progress,
         };
@@ -833,6 +829,10 @@ impl SqliteRuntime {
             ..
         } = &outcome
         {
+            // Each panic entry counts, under the budget and at it, as the
+            // Postgres worker counts it before its strike.
+            self.metrics
+                .record_workflow_panic(workflow_name, super::engine_metrics::QUEUE);
             let clock = CycleClock { now, decided_at };
             return self
                 .contain_workflow_panic(exec, ingest, error, caps, clock)

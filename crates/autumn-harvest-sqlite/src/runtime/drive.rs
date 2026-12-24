@@ -325,6 +325,9 @@ impl SqliteRuntime {
         // The gate gauge refreshes at most once a second, as the Postgres
         // gate refresh does. It is no progress.
         self.refresh_gates_active((self.now_fn)().as_millisecond());
+        // The dead-letter depth samples once per gauge interval, as the
+        // Postgres sampler does. It is no progress either.
+        self.sample_dlq_depth((self.now_fn)().as_millisecond());
         Ok((progress, first_error))
     }
 
@@ -376,6 +379,8 @@ impl SqliteRuntime {
             }
         }
         self.scan_sla_breaches(now_us)?;
+        // The dead-letter depth samples on the clock of this pass.
+        self.sample_dlq_depth(now);
         first_error.map_or_else(|| Ok(progress), Err)
     }
 

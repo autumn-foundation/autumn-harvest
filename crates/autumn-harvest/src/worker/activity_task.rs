@@ -1434,14 +1434,11 @@ pub(super) async fn process_activity_task(
                 }
             })
         {
-            match transition {
-                crate::circuit_breaker::CircuitTransition::Tripped => {
-                    telemetry.metrics.record_circuit_tripped(activity_name);
-                }
-                crate::circuit_breaker::CircuitTransition::Closed => {
-                    telemetry.metrics.record_circuit_closed(activity_name);
-                }
-            }
+            crate::telemetry::emit_circuit_transition(
+                telemetry.metrics.as_ref(),
+                activity_name,
+                Some(transition),
+            );
         }
     };
 
