@@ -55,7 +55,7 @@ use uuid::Uuid;
 
 use super::HarvestSqliteError;
 use super::api::{ApiState, map_error};
-use super::fanout::ShardFile;
+use super::fanout::{ShardFile, write_every_file};
 use super::ops::{Audit, audit_row};
 use super::shards::Fleet;
 use super::workers::OwnedRow;
@@ -499,35 +499,31 @@ struct Written<T> {
     outage: bool,
 }
 
-/// Run `write` on each file of the request. A failed file does not stop
-/// the others, as a failed Postgres shard does not.
+/// Run `write` on each file of the request through the shared fan-out. A
+/// failed file does not stop the others, as a failed Postgres shard does
+/// not. A cap refusal and an outage stay apart, so the caller can tell a
+/// `409` from a `500`.
 async fn write_each<T, F, Fut>(state: &ApiState, mut write: F) -> Written<T>
 where
     F: FnMut(super::HarvestSqlite) -> Fut,
     Fut: std::future::Future<Output = Result<T, HarvestSqliteError>>,
 {
+    let applied = write_every_file(state, false, |_, handle| write(handle)).await;
     let mut written = Written {
-        applied: Vec::new(),
+        applied: applied.per_shard.into_iter().map(|(_, row)| row).collect(),
         failures: Vec::new(),
         cap: None,
         outage: false,
     };
-    let mut files = super::fanout::files(state, false);
-    while let Some(ShardFile { shard_id, file }) = files.next().await {
-        let outcome = match file {
-            Ok(Some(handle)) => write(handle).await,
-            Ok(None) => continue,
-            Err(error) => Err(error),
-        };
-        match outcome {
-            Ok(outcome) => written.applied.push(outcome),
-            Err(HarvestSqliteError::Sqlite(SqliteError::FairnessCapReached(message))) => {
+    for (shard_id, error) in applied.failed {
+        match error {
+            HarvestSqliteError::Sqlite(SqliteError::FairnessCapReached(message)) => {
                 written
                     .failures
                     .push(format!("shard {shard_id}: {message}"));
                 written.cap.get_or_insert(message);
             }
-            Err(error) => {
+            error => {
                 written.failures.push(format!("shard {shard_id}: {error}"));
                 written.outage = true;
             }

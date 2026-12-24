@@ -1504,3 +1504,8 @@ Tests: the `gate_parity` module of the slot suite,
 `a_front_gate_blocks_a_front_start_in_a_slot_file`,
 `a_control_gate_blocks_a_start_in_each_tenant_file`, and the gate store
 tests of the SQLite admission and completion trigger suites.
+
+**The fairness weight writes use the shared fan-out.** The weight set and
+clear routes had their own loop over the files. They now run on
+`write_every_file`, as the other admin writes do. The answers do not
+change. Test: `a_weight_write_that_misses_a_slot_file_is_partial`.
