@@ -148,6 +148,11 @@ pub async fn scope_as_driver<F: Future>(future: F) -> F::Output {
 /// A query replay, ready to run off the driver task.
 pub type QueryFuture = Pin<Box<dyn Future<Output = SqliteResult<Value>> + Send>>;
 
+/// The one circuit breaker registry of a process. The first runtime that
+/// opens puts its own registry here, and each later runtime takes it.
+pub type SharedBreakers =
+    std::sync::OnceLock<Arc<autumn_harvest::circuit_breaker::CircuitBreakerRegistry>>;
+
 /// What the driver registers before it opens the file.
 ///
 /// The control driver and each tenant driver register from one registry.
@@ -229,6 +234,12 @@ pub struct Registry {
     /// shard reads the one gate store. The control runtime reads its own
     /// file, so it does not take this store.
     pub gate_store: Option<Arc<dyn autumn_harvest_sqlite::GateStore>>,
+    /// The one circuit breaker registry of this process in slot mode. The
+    /// control runtime and each slot runtime share it, as the shards of a
+    /// Postgres worker process share one registry. So a force or a trip
+    /// holds the activity in each file that this process drives. `None`
+    /// keeps one registry for each file.
+    pub circuit_breakers: Option<Arc<SharedBreakers>>,
     /// `WorkerConfig::codec_rotation_batch_size`. Each driver sweeps its own
     /// file with it. `0` or less turns the sweep off, as on Postgres.
     pub codec_rotation_batch_size: i64,
@@ -289,6 +300,7 @@ impl Registry {
             history_archiver: None,
             payload_ref_scope: None,
             gate_store: None,
+            circuit_breakers: None,
             codec_rotation_batch_size: autumn_harvest::codec_rotation::CODEC_ROTATION_DEFAULT_BATCH,
             metrics: Arc::new(autumn_harvest::telemetry::NoOpMetrics),
             completion_triggers: Vec::new(),
@@ -1201,6 +1213,17 @@ impl Driver {
             register(&mut runtime, registry);
         }))
         .map_err(autumn_harvest::error::panic_message)?;
+        // A file that cannot share the registry would miss each force and
+        // each trip of the process. So the open fails, and the file reads as
+        // unavailable, never as held.
+        if let Some(shared) = &registry.circuit_breakers
+            && !runtime.share_circuit_breakers(shared)
+        {
+            return Err(format!(
+                "the circuit breaker policies of {} differ from the shared registry",
+                path.display()
+            ));
+        }
         runtime.set_schedules_enabled(registry.scheduler_enabled);
         runtime.set_max_concurrent_sessions(registry.max_sessions);
         // With a task market, the driver claims and decides only the served

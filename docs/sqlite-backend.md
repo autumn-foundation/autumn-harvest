@@ -311,6 +311,12 @@ Postgres routes change the breaker registry and the bucket table.
 - `rt.force_circuit(activity, open)` forces a breaker open, or clears the
   force and closes it. The next claim of the activity obeys it. An activity
   with no breaker returns `None`.
+- `rt.share_circuit_breakers(&shared)` gives several runtimes of one
+  process one registry, as the shards of a Postgres worker share one. The
+  first runtime puts its registry in the `OnceLock`, and each later runtime
+  takes it. A runtime with other breaker policies keeps its own registry,
+  and the call returns `false`. The plugin shares one registry over the
+  files of slot mode.
 - `rt.set_rate_limit(key, rate, burst)` sets the permanent baseline of a
   bucket. A new key starts full. A start throttle key writes the throttle
   bucket. A later registration keeps the baseline.

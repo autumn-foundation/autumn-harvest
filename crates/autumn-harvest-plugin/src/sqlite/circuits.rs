@@ -3,7 +3,9 @@
 //! Each route keeps its Postgres path, status codes and body. Every route
 //! needs harvest admin, as on Postgres. The breakers live in the runtime of
 //! the Harvest file, and the drain of that runtime reads them. So a force
-//! holds the next claim of the activity.
+//! holds the next claim of the activity. In slot mode each runtime of one
+//! process shares one registry, as the shards of a Postgres worker do. So
+//! a force on the control file holds each slot file of that process.
 
 // An audit route label names an axum path parameter, not a format argument.
 #![allow(clippy::literal_string_with_formatting_args)]

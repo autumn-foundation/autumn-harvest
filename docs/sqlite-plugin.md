@@ -832,9 +832,18 @@ Each file is one shard, and each row names the shard of its file:
   closed, as on Postgres. See [Admission gates](#admission-gates).
 - **Some routes stay on one file.** The batch operations, the canary
   probes and the preflight checks read and write the file of the request.
-  Each names the shard of that file. The circuit forces write the control
-  file only. In slot mode a run in a slot file does not see them. Issue
-  #2949 tracks the rest of the fan-out.
+  Each names the shard of that file. Issue #2949 tracks the rest of the
+  fan-out.
+- **One process keeps one set of circuit breakers.** A Postgres worker
+  process keeps one breaker registry for all of its shards. In slot mode
+  the control file and each slot file of one process share one registry.
+  So a force, and each automatic trip, holds the activity in each file
+  that the process drives. A slot file that opens later shares it too. A
+  file that cannot share it does not open, so no file misses a force
+  silently. A force from a front goes to the driver of the control file. A sibling
+  process that drives other slot files keeps its own breakers, as a second
+  Postgres worker process does. A force is in memory only, so a slot file
+  that moves to that sibling does not take it.
 
 #### Shard health
 
@@ -2412,10 +2421,12 @@ cannot drift.
   file. See [Shard ids in slot mode](#shard-ids-in-slot-mode).
 
 Breaker state lives in each process on both backends. On Postgres, a
-force reaches the worker of the API process only. SQLite keeps the breakers
-in the runtime of each file. A force reaches the runtime of the file of the
-request. In slot mode that is the control file, so a force does not hold a
-claim in a slot file yet. Issue #2949 tracks that fan-out.
+force reaches the worker of the API process only, and that worker holds
+the activity on each shard that it polls. In slot mode each runtime of one
+process shares one registry. A force reaches the driver process of the
+control file, so it holds the claims of each slot file of that process. A
+tenant file keeps its own breakers. A tenant route forces the breaker of
+its own tenant file only.
 
 ### Worker routes
 

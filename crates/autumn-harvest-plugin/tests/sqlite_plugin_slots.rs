@@ -75,6 +75,12 @@ mod gate_parity;
 #[path = "sqlite_plugin_slots/fairness_parity.rs"]
 mod fairness_parity;
 
+#[path = "sqlite_plugin_slots/circuit_parity.rs"]
+mod circuit_parity;
+
+#[path = "sqlite_plugin_slots/fanout_failure_parity.rs"]
+mod fanout_failure_parity;
+
 #[path = "support/wire_contract.rs"]
 mod wire_contract;
 
@@ -204,9 +210,11 @@ fn plugin(shard_count: u32, harvest_file: &Path) -> HarvestPlugin {
         .workflows(children::workflows())
         .workflows(external_token_parity::workflows())
         .workflows(admin_write_parity::workflows())
+        .workflows(circuit_parity::workflows())
         .activities(activities![whereami, hold, slot_step, slot_capped])
         .activities(workers_parity::activities())
         .activities(admin_write_parity::activities())
+        .activities(circuit_parity::activities())
         .updates(updates![poke])
         .dags(dags![slot_dag])
         .sqlite_slots(shard_count)
