@@ -141,12 +141,80 @@ pub struct RemoteVerdict {
 }
 
 /// One decided cycle, in a form that crosses a process.
+///
+/// The serving process does each step that reads a type registration or
+/// runs user code. So a driver settles the cycle with no registration of
+/// its own. The verdict carries the frozen defaults of each new activity
+/// and the recorded attempts of a local activity.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WireCycle {
     /// How the cycle ended.
     pub outcome: WireOutcome,
     /// The commands that the executor drained after a final outcome.
     pub pending: Vec<WireCommand>,
+    /// The defaults that the serving process resolved for each scheduled
+    /// activity that it registers. A verdict of an older process has none.
+    #[serde(default)]
+    pub frozen: Vec<FrozenActivity>,
+    /// The attempts of the local activity of the batch, which the serving
+    /// process ran. `None` when the batch runs no local activity.
+    #[serde(default)]
+    pub local: Option<RecordedLocal>,
+}
+
+/// The defaults that a schedule freezes onto the task row of an activity.
+///
+/// The process that decides the cycle resolves them from its registry, as
+/// a Postgres worker resolves them from its own. A driver writes them as
+/// they are, so it needs no registration of the activity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrozenActivity {
+    /// The activity of the `ScheduleActivity` command.
+    pub activity_id: ActivityExecId,
+    /// The attempt cap.
+    pub max_attempts: u32,
+    /// The whole retry policy as JSON, if any.
+    pub retry_policy_json: Option<String>,
+    /// The budget of one attempt, in milliseconds.
+    pub start_to_close_ms: Option<i64>,
+    /// The budget of all attempts, in milliseconds. The schedule anchors
+    /// it at its own clock.
+    pub schedule_to_close_ms: Option<i64>,
+    /// The declared queue. A call with an empty queue takes it.
+    pub default_queue: Option<String>,
+    /// The heartbeat timeout, in milliseconds.
+    pub heartbeat_timeout_ms: Option<i64>,
+    /// The start budget, in milliseconds.
+    pub schedule_to_start_ms: Option<i64>,
+    /// The concurrency key.
+    pub concurrency_key: Option<String>,
+    /// The cap of the concurrency key.
+    pub concurrency_cap: Option<u32>,
+    /// The bucket key of the rate limit.
+    pub rate_limit_key: Option<String>,
+    /// The `requires` expression.
+    pub required_capabilities: Option<String>,
+}
+
+/// The attempts of one local activity that a serving process ran.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordedLocal {
+    /// The activity of the `RunLocalActivity` command.
+    pub activity_id: ActivityExecId,
+    /// Each attempt that ran, oldest first.
+    pub attempts: Vec<RecordedAttempt>,
+}
+
+/// One attempt of a local activity that a serving process ran.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordedAttempt {
+    /// The attempt number, from 1.
+    pub attempt: u32,
+    /// The output of the body, or its error text.
+    pub result: Result<Value, String>,
+    /// The LLM calls of a completed attempt.
+    #[serde(default)]
+    pub llm_calls: Vec<crate::remote_task::RemoteLlmCall>,
 }
 
 impl WireCycle {
@@ -159,6 +227,8 @@ impl WireCycle {
         Ok(Self {
             outcome: WireOutcome::of(outcome)?,
             pending: wire_commands(pending)?,
+            frozen: Vec::new(),
+            local: None,
         })
     }
 
@@ -169,6 +239,8 @@ impl WireCycle {
         Self {
             outcome: WireOutcome::TaskFailed { error },
             pending: Vec::new(),
+            frozen: Vec::new(),
+            local: None,
         }
     }
 
@@ -182,7 +254,24 @@ impl WireCycle {
         for command in &mut self.pending {
             payloads.extend(command.payloads_mut());
         }
+        // The file stores the output of a local attempt as an event
+        // payload, and its error text in clear.
+        if let Some(local) = &mut self.local {
+            payloads.extend(
+                local
+                    .attempts
+                    .iter_mut()
+                    .filter_map(|attempt| attempt.result.as_mut().ok()),
+            );
+        }
         payloads
+    }
+
+    /// Take the frozen defaults and the recorded local attempts of this
+    /// cycle. [`into_core`](Self::into_core) drops them.
+    #[must_use]
+    pub fn take_recorded(&mut self) -> (Vec<FrozenActivity>, Option<RecordedLocal>) {
+        (std::mem::take(&mut self.frozen), self.local.take())
     }
 
     /// The core outcome and the pending commands.

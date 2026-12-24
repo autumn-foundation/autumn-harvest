@@ -1037,6 +1037,18 @@ the build must equal the build of the run, or a compat pair must name it.
 With a decision market, a drive publishes each other decision and task with
 the builds that may take them. With no market, the run waits.
 
+The serving process of a decision runs its user code.
+`SqliteRuntime::decide_remote` runs each local activity of the cycle. It
+resolves the defaults of each new activity from its own registry. The
+verdict carries the attempts and the frozen defaults.
+`apply_remote_decision` appends them, so the driver needs no registration
+of either. The settle reads the clock of the driver, so a timer of the
+verdict counts from the settle. A suspended verdict that appends nothing
+parks the run. The next drive then publishes no decision until a signal, a
+due timer or a cancel arrives. A due timer of a parked run fires before the
+publish. A child type still needs a registration on the driver. A session
+of a run that the driver may not run waits in its file.
+
 `SqliteReader::pending_queue_demand` counts the `PENDING` activity tasks of
 each queue, with five sample task ids and run ids. The queue coverage report
 of the plugin reads it, as the Postgres report reads its shard.

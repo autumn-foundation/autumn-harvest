@@ -32,6 +32,7 @@ use super::commands::{Applied, is_dispatch};
 use super::completion::Fire;
 use super::fork::recorded_fork_refusal;
 use super::outcome::RunState;
+use super::remote_decisions::Recorded;
 use super::run_rows::{FailedRun, retry_plan};
 use super::start_tx::SEALED_STATE;
 use super::support::drive_span_meta;
@@ -511,6 +512,7 @@ impl SqliteRuntime {
             base,
             ingest,
             seen,
+            recorded: None,
         };
         boxed(|| self.settle_cycle(exec, now, failure_now, loaded, decided, cycle)).await
     }
@@ -635,6 +637,7 @@ impl SqliteRuntime {
             base,
             ingest,
             seen,
+            recorded,
         } = decided;
         let LentCycle {
             outcome,
@@ -759,6 +762,7 @@ impl SqliteRuntime {
                 failure_now,
                 cancel_reason.as_deref(),
                 parking,
+                recorded.as_ref(),
             )
         })
         .await;
@@ -1139,9 +1143,28 @@ impl SqliteRuntime {
         failure_now: &(dyn Fn() -> i64 + Send + Sync),
         cancel_reason: Option<&str>,
         parking: Parking<'_>,
+        recorded: Option<&Recorded>,
     ) -> SqliteResult<RunState> {
         let now = clock.now;
-        let applied = match self.apply_commands(exec, ingest, history, commands, caps, clock)? {
+        let batch = self.apply_commands(exec, ingest, history, commands, caps, clock, recorded)?;
+        let applied = match batch {
+            // A remote cycle never runs a body here. It appends the attempts
+            // that the deciding process ran, then replays again.
+            Applied::Committed {
+                local: Some(run), ..
+            } if recorded.is_some() => {
+                let attempts = recorded.and_then(|recorded| recorded.local.as_ref());
+                let terminal = self.append_recorded_local(
+                    exec,
+                    &run,
+                    attempts,
+                    caps,
+                    now,
+                    failure_now,
+                    cancel_reason,
+                )?;
+                return Ok(terminal.unwrap_or(RunState::InProgress));
+            }
             // Issue #2029: run the local activity now, then replay again.
             Applied::Committed {
                 local: Some(run), ..
@@ -1264,6 +1287,9 @@ pub(super) struct Decided {
     pub(super) ingest: worker::SignalIngest,
     /// The length of the history that the drive saw.
     pub(super) seen: usize,
+    /// What the verdict of a remote cycle carries. `None` for a local
+    /// cycle.
+    pub(super) recorded: Option<Recorded>,
 }
 
 /// The parts of a settled cycle that the outcome arms read.

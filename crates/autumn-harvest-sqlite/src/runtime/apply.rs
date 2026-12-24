@@ -16,6 +16,7 @@ use super::commands::{
 use super::completion::Fire;
 use super::features::command_name;
 use super::fork::serve_recorded_activities;
+use super::remote_decisions::Recorded;
 use super::schedule_activity::apply_schedule_activity;
 use super::start_tx::acquired_keys;
 use super::terminal::{CycleClock, RaceLosers, apply_cancel_race_losers};
@@ -38,7 +39,13 @@ impl SqliteRuntime {
     ///
     /// The cap check (issue #2023) runs after the appends and before the
     /// commit. A breach drops the transaction, so the decision rolls back.
+    ///
+    /// `recorded` is what the verdict of a remote cycle carries. A remote
+    /// batch reads no registration of this runtime. It freezes the defaults
+    /// of the verdict, and it schedules a local activity whose body the
+    /// deciding process ran.
     #[allow(clippy::too_many_lines)] // one arm per `WorkflowCommand` variant
+    #[allow(clippy::too_many_arguments)] // the inputs of one decision cycle
     pub(super) fn apply_commands(
         &mut self,
         exec: ExecutionId,
@@ -47,6 +54,7 @@ impl SqliteRuntime {
         commands: &[WorkflowCommand],
         caps: &CapCheck<'_>,
         clock: CycleClock,
+        recorded: Option<&Recorded>,
     ) -> SqliteResult<Applied> {
         let now = clock.now;
         let dedicated = session::is_dedicated_batch(commands);
@@ -107,6 +115,7 @@ impl SqliteRuntime {
                         history,
                         cmd,
                         now,
+                        recorded.and_then(|recorded| recorded.frozen_of(cmd)),
                     )? {
                         produced = true;
                         if let WorkflowCommand::ScheduleActivity { activity_id, .. } = cmd {
@@ -310,7 +319,13 @@ impl SqliteRuntime {
                 // next cycle, as on Postgres.
                 cmd @ WorkflowCommand::RunLocalActivity { .. } => {
                     if local.is_none() {
-                        local = schedule_local_activity(&tx, &self.activities, exec, cmd)?;
+                        local = schedule_local_activity(
+                            &tx,
+                            &self.activities,
+                            exec,
+                            cmd,
+                            recorded.is_some(),
+                        )?;
                         produced = true;
                     } else {
                         deferred = true;
