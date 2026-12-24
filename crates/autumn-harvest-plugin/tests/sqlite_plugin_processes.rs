@@ -287,6 +287,24 @@ async fn breaker_step(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n)
 }
 
+/// An activity with a circuit breaker and a cooldown of one second. A
+/// forced breaker defers its task by five seconds.
+#[activity(circuit_breaker = CircuitBreakerPolicy::new(
+    3,
+    Duration::from_secs(60),
+    Duration::from_secs(1)
+))]
+async fn front_breaker_step(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+#[workflow]
+async fn front_breaker_flow(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_activity(&front_breaker_step_info(), n)
+        .await
+        .map_err(|error| error.to_string())
+}
+
 /// An activity with a static rate limit. No test runs it.
 #[activity(rate_limit_rps = 0.001, rate_limit_burst = 1.0)]
 async fn paced_step(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
@@ -524,7 +542,8 @@ fn plugin(dir: &Path, scheduled: bool, knobs: &Knobs) -> HarvestPlugin {
             backoff_flow,
             paced_flow,
             built_flow,
-            conn_flow
+            conn_flow,
+            front_breaker_flow
         ])
         .signals(vec![schema_go()])
         .activities(activities![
@@ -533,6 +552,7 @@ fn plugin(dir: &Path, scheduled: bool, knobs: &Knobs) -> HarvestPlugin {
             fail_step,
             pid_step,
             breaker_step,
+            front_breaker_step,
             paced_step,
             capped_step,
             backoff_step,
@@ -3041,6 +3061,63 @@ async fn a_front_reads_and_forces_the_circuit_breakers_of_the_driver_process() {
         statuses_of(&rows, "breaker_step"),
         [json!("succeeded"), json!("succeeded")]
     );
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// Whether the task of `exec` in the file at `path` waits as a breaker
+/// deferral: `PENDING`, due more than one second from now.
+fn deferred_in(path: &Path, exec: &str) -> bool {
+    let Ok(conn) = rusqlite::Connection::open(path) else {
+        return false;
+    };
+    let now = jiff::Timestamp::now().as_millisecond();
+    conn.query_row(
+        "SELECT COUNT(*) FROM harvest_tasks \
+         WHERE exec_id = ?1 AND state = 'PENDING' AND run_at > ?2",
+        rusqlite::params![exec, now + 1_000],
+        |row| row.get::<_, i64>(0),
+    )
+    .is_ok_and(|held| held > 0)
+}
+
+/// A force from a front reaches the driver process. That process shares
+/// one breaker registry over each file that it drives, as a Postgres worker
+/// process shares one over its shards. So the force holds the activity of
+/// a run in a slot file, the read of the front reports it, and a force
+/// close from the front frees the run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_force_holds_an_activity_in_a_slot_file_of_the_driver_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let one = "/harvest/admin/circuits/front_breaker_step";
+    let target = fleet_slot_shards(N).unwrap()[2];
+
+    let forced = front.call("POST", &format!("{one}/force-open"), &Value::Null);
+    assert_eq!(forced.0, 200, "{forced:?}");
+    assert_eq!(forced.1["forced_open"], true, "{forced:?}");
+    let id = id_on("front_breaker_flow", target, "front-held");
+    let exec = start_with(&client, "front_breaker_flow", &id, json!(5)).await;
+    let path = slot_file(&client, target);
+    eventually(Duration::from_secs(15), "a breaker deferral", || {
+        assert_ne!(
+            state_in(&path, &exec).as_deref(),
+            Some("COMPLETED"),
+            "the forced breaker did not hold the run of the slot file"
+        );
+        deferred_in(&path, &exec)
+    })
+    .await;
+    let read = front.call("GET", one, &Value::Null);
+    assert_eq!(read.1["forced_open"], true, "{read:?}");
+    assert_eq!(read.1["state"], "open", "{read:?}");
+
+    let closed = front.call("POST", &format!("{one}/force-close"), &Value::Null);
+    assert_eq!(closed.0, 200, "{closed:?}");
+    eventually(Duration::from_secs(15), "the freed run", || {
+        state_in(&path, &exec).as_deref() == Some("COMPLETED")
+    })
+    .await;
     fleet_of(&client).database_fleet().close_all().await;
 }
 
