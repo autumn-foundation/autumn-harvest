@@ -479,6 +479,17 @@ impl Market {
         }
     }
 
+    /// Drain this process. A stub.
+    pub(crate) const fn drain(&self) {}
+
+    /// The claims in flight. A stub.
+    pub(crate) const fn in_flight(&self) -> usize {
+        0
+    }
+
+    /// Release the claims in flight. A stub.
+    pub(crate) async fn release_in_flight(&self) {}
+
     /// The queues that this process serves.
     pub(crate) fn served(&self) -> &[String] {
         &self.served
@@ -1512,6 +1523,9 @@ impl Serving {
 }
 
 #[cfg(test)]
+mod serving_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1545,6 +1559,7 @@ mod tests {
             max_attempts: 3,
             start_to_close_ms: None,
             schedule_to_close_at: None,
+            schedule_to_start_at: None,
             heartbeat_timeout_ms: None,
             heartbeat_details: None,
             last_error: None,

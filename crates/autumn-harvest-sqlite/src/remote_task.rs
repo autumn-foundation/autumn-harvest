@@ -68,6 +68,10 @@ pub struct RemoteTask {
     pub start_to_close_ms: Option<i64>,
     /// The total deadline in epoch milliseconds, if any.
     pub schedule_to_close_at: Option<i64>,
+    /// The start deadline in epoch milliseconds, if any. A publish from an
+    /// older process has none.
+    #[serde(default)]
+    pub schedule_to_start_at: Option<i64>,
     /// The heartbeat timeout in milliseconds, if any.
     pub heartbeat_timeout_ms: Option<i64>,
     /// The last stored heartbeat of the task.

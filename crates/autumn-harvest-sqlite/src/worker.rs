@@ -428,6 +428,12 @@ pub async fn run_remote_task(
     }
 }
 
+/// The deadline that the remote task `task` passed at `now`, if any.
+#[must_use]
+pub fn remote_task_bound(task: &crate::remote_task::RemoteTask, now: i64) -> Option<TimeoutType> {
+    passed_bound(&task.to_claimed(), now)
+}
+
 /// Read the task of the remote claim of `result`, and commit its start and
 /// its last heartbeat. `None` when the claim is no longer current.
 ///

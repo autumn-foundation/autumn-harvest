@@ -1237,7 +1237,7 @@ pub use crate::visibility::{
     DEFAULT_LIST_LIMIT, ExecutionDescription, ExecutionFilter, ExecutionPage, ExecutionSummary,
     ListCursor, ListOrder, MAX_FILTER_TERMS, MAX_LIST_LIMIT, SqliteReader, Stored,
 };
-pub use crate::worker::run_remote_task;
+pub use crate::worker::{remote_task_bound, run_remote_task};
 pub use crate::workflow_log::{
     LogFilter, LogLine, WORKFLOW_LOG_TRUNCATION_MESSAGE, WORKFLOW_LOG_TRUNCATION_SEQ,
 };

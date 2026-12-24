@@ -139,6 +139,7 @@ impl SqliteRuntime {
                 max_attempts,
                 start_to_close_ms: task.start_to_close_ms,
                 schedule_to_close_at: task.schedule_to_close_at,
+                schedule_to_start_at: None,
                 heartbeat_timeout_ms: task.dispatch.heartbeat_timeout_ms,
                 heartbeat_details: task.heartbeat_details,
                 last_error: task.last_error,
@@ -195,6 +196,16 @@ impl SqliteRuntime {
             self.history_cache.forget(exec);
         }
         Ok(applied.is_some())
+    }
+
+    /// Time out the remote task of `key` when a deadline passed. A stub.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub fn expire_remote_task(&mut self, key: &RemoteKey, claimed: bool) -> SqliteResult<bool> {
+        let _ = (key, claimed);
+        Ok(false)
     }
 
     /// Put the remote task of `key` back to `PENDING` with one more reclaim.
