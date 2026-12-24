@@ -1094,6 +1094,9 @@ pub struct StartFiles {
 impl StartFiles {
     /// The file of a start. See [`start_file`].
     ///
+    /// A slot of another host gets a front handle. The owner applies the
+    /// start from the inbox. See [`HarvestFleet::forward_to_owner`].
+    ///
     /// # Errors
     ///
     /// Returns the refusal of the open.
@@ -1105,6 +1108,7 @@ impl StartFiles {
         match &self.fleet {
             Some(fleet) => start_file(fleet, &self.control, workflow_name, route)
                 .await
+                .or_else(|refusal| fleet.forward_to_owner(refusal))
                 .map_err(super::api::map_error),
             None => Ok(self.control.clone()),
         }

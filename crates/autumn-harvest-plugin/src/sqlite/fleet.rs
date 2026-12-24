@@ -398,6 +398,31 @@ impl HarvestFleet {
         .for_tenant(key.clone()))
     }
 
+    /// A front handle of the slot file that another host owns, for a start
+    /// surface with no client to redirect.
+    ///
+    /// An HTTP route answers `421` for such a slot, so the client retries on
+    /// the owner. A broker connector or a webhook has no such client. So its
+    /// start goes through the inbox, and the owner of the slot applies it.
+    /// The owner restores the file before it applies the op.
+    ///
+    /// # Errors
+    ///
+    /// Returns `refusal` for any refusal other than `NotOwner`, and the
+    /// refusal of [`Self::front_of`] otherwise.
+    pub(crate) fn forward_to_owner(
+        &self,
+        refusal: HarvestSqliteError,
+    ) -> Result<HarvestSqlite, HarvestSqliteError> {
+        let HarvestSqliteError::Fleet(FleetError::NotOwner { slot, .. }) = &refusal else {
+            return Err(refusal);
+        };
+        let Ok(key) = FleetDbKey::slot(*slot) else {
+            return Err(refusal);
+        };
+        self.front_of(&key, false)
+    }
+
     /// `opened`, or a front handle when another process drives the file.
     fn or_front(
         &self,
