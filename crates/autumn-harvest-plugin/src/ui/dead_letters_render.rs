@@ -8,6 +8,7 @@ use super::DLQ_SUMMARY_SAMPLES_PER_GROUP;
 use super::common::format_timestamp;
 use super::common::pretty_json;
 use super::common::url_encode;
+use super::dead_letters::DeadLetterPageQuery;
 use super::dead_letters::DeadLetterUiFilterRaw;
 use super::forms::DeadLetterTaskKind;
 use super::forms::DeadLetterUiFilters;
@@ -96,28 +97,21 @@ pub(super) fn render_dead_letters_page(
 // DLQ root-cause summary view (issue #385)
 // ---------------------------------------------------------------------------
 
-/// Render the DLQ summary view: in-process root-cause aggregation, the same
-/// computation behind `GET /dead-letters/aggregate`, surfaced as a UI toggle.
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn render_dead_letters_summary_view(
-    pool: &crate::HarvestDbPool,
+/// The aggregation parameters of the DLQ summary view, and its grouping.
+///
+/// An unknown `group_by` dimension is a `400`, as on the aggregation
+/// endpoint. Each backend runs the aggregation with these parameters.
+pub fn dead_letter_summary_params(
     filters: &DeadLetterUiFilters,
-    filter_raw: &DeadLetterUiFilterRaw,
     group_by_raw: Option<&str>,
-    limit: i64,
-    limit_raw: &str,
-    limit_error: Option<&str>,
-    refresh: Option<u64>,
-    refresh_error: Option<&str>,
-    flash: Option<&str>,
-) -> Result<Markup, AutumnError> {
+) -> Result<
+    (
+        autumn_harvest::dlq::DlqAggregateParams,
+        Vec<autumn_harvest::dlq::DlqGroupDimension>,
+    ),
+    AutumnError,
+> {
     let group_by = parse_dlq_summary_group_by(group_by_raw)?;
-    let group_by_value = group_by
-        .iter()
-        .map(|dim| dim.as_wire())
-        .collect::<Vec<_>>()
-        .join(",");
-
     let params = autumn_harvest::dlq::DlqAggregateParams {
         group_by: group_by.clone(),
         time_bucket: autumn_harvest::dlq::TimeBucketGranularity::Hour,
@@ -131,30 +125,51 @@ pub(super) async fn render_dead_letters_summary_view(
         limit_groups: DLQ_SUMMARY_GROUP_LIMIT,
         samples_per_group: DLQ_SUMMARY_SAMPLES_PER_GROUP,
     };
+    Ok((params, group_by))
+}
 
-    let (response, shard_errors) =
-        aggregate_dead_letters_for_ui(pool, &params, filters.shard_id).await;
+/// Render the DLQ summary view: in-process root-cause aggregation, the same
+/// computation behind `GET /dead-letters/aggregate`, surfaced as a UI toggle.
+///
+/// `response` is the merged aggregate of each shard. `shard_errors` names
+/// each shard that could not be read.
+pub fn render_dead_letters_summary_view(
+    query: &DeadLetterPageQuery,
+    group_by: &[autumn_harvest::dlq::DlqGroupDimension],
+    response: &autumn_harvest::dlq::DlqAggregateResponse,
+    shard_errors: &[(ShardId, String)],
+) -> Markup {
+    let filters = &query.filters;
+    let filter_raw = &query.filter_raw;
+    let limit = query.limit;
+    let limit_raw = query.limit_raw.as_str();
+    let refresh = query.refresh;
+    let group_by_value = group_by
+        .iter()
+        .map(|dim| dim.as_wire())
+        .collect::<Vec<_>>()
+        .join(",");
 
     let body = html! {
         h2 { "Dead Letters" }
-        @if let Some(message) = flash {
+        @if let Some(message) = query.flash.as_deref() {
             div.flash role="status" tabindex="-1" autofocus { (message) }
         }
-        @if let Some(error) = refresh_error {
+        @if let Some(error) = query.refresh_error.as_deref() {
             span.field-error role="alert" { (error) }
         }
         (render_dead_letter_view_toggle(filters, filter_raw, limit, limit_raw, refresh, Some(&group_by_value), true))
-        (render_dead_letter_filters(filters, filter_raw, limit, limit_raw, limit_error, refresh))
-        (render_dlq_summary_group_by_form(filters, filter_raw, limit, limit_raw, refresh, &group_by))
+        (render_dead_letter_filters(filters, filter_raw, limit, limit_raw, query.limit_error.as_deref(), refresh))
+        (render_dlq_summary_group_by_form(filters, filter_raw, limit, limit_raw, refresh, group_by))
 
-        @for (shard_id, error) in &shard_errors {
+        @for (shard_id, error) in shard_errors {
             div.shard-error {
                 strong { "Shard " (shard_id.as_i32()) " unavailable: " }
                 (error)
             }
         }
 
-        (render_dlq_summary_stats(&response))
+        (render_dlq_summary_stats(response))
 
         @if response.groups.is_empty() {
             div.card.empty {
@@ -165,7 +180,7 @@ pub(super) async fn render_dead_letters_summary_view(
                 }
             }
         } @else {
-            (render_dlq_summary_table(&response, &group_by, filters, filter_raw, limit, limit_raw, refresh))
+            (render_dlq_summary_table(response, group_by, filters, filter_raw, limit, limit_raw, refresh))
         }
     };
 
@@ -178,12 +193,12 @@ pub(super) async fn render_dead_letters_summary_view(
         "../ui/dead-letters?view=summary{}{group_by_query}",
         build_dead_letter_query_string(limit, limit_raw, filters, filter_raw, refresh)
     );
-    Ok(layout_dead_letters(
+    layout_dead_letters(
         "Dead Letters · Summary · Vantage",
         &body,
         refresh,
         &refresh_target,
-    ))
+    )
 }
 
 /// Parse the comma-separated `group_by` query value into validated dimensions,
@@ -225,7 +240,7 @@ fn parse_dlq_summary_group_by(
 /// Fan out the per-shard aggregation and merge into a single response, mirroring
 /// the management endpoint's `iter_shards()` merge. Per-shard errors are
 /// surfaced rather than failing the whole view.
-async fn aggregate_dead_letters_for_ui(
+pub(super) async fn aggregate_dead_letters_for_ui(
     pool: &crate::HarvestDbPool,
     params: &autumn_harvest::dlq::DlqAggregateParams,
     shard_filter: Option<i32>,

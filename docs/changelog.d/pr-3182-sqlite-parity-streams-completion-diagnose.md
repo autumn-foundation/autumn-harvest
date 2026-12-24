@@ -1575,6 +1575,17 @@ names it as an unavailable shard. One slot file that cannot open fails a
 calendar create with `503`. Tests: the `fanout_failure_parity` module of
 the slot suite.
 
+**Vantage serves the schedule, DAG, timeline and dead-letter pages on
+SQLite.** The SQLite plugin served only the run list and the run page.
+It now serves the schedule list with its filters, bulk actions, pause,
+resume, delete, trigger-now and preview, the DAG list, detail and retry
+flow, the run timeline, and the dead-letter list and summary. The run page
+has the cancel, terminate, pause, resume and signal forms. Each page
+renders with the Postgres render function. A form post passes the
+same-origin check, the mutation gate and the admin gates of the Postgres
+router. Tests: the `ui_parity` suites of `sqlite_plugin` and
+`sqlite_plugin_slots`.
+
 **A gate store that stops answering keeps its last gates.** A throttle
 fire, a completion trigger start and its outbox relay go on when the
 control file does not answer. They matched the gates of their own file

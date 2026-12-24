@@ -78,7 +78,7 @@ fn filter_of(
 ///
 /// The SQLite row id is an integer. Its UUID carries that integer in the
 /// low 64 bits, so the ids keep their order.
-fn decision_of(
+pub(super) fn decision_of(
     row: autumn_harvest_sqlite::ScheduleDecision,
     slot: Option<autumn_harvest::types::ShardId>,
 ) -> ScheduleDecision {

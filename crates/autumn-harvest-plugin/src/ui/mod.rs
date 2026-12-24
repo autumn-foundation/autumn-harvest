@@ -37,10 +37,55 @@ use crate::api::KNOWN_WORKFLOW_STATES;
 
 pub(crate) use archived_history::{archived_history_hint_card, render_archived_history_body};
 #[cfg(feature = "sqlite")]
-pub(crate) use common::{format_timestamp, json_card, kv, short_id, state_badge, url_encode};
+pub(crate) use common::{
+    format_timestamp, json_card, kv, layout, short_id, state_badge, url_encode,
+};
+#[cfg(feature = "sqlite")]
+pub(crate) use dag::{
+    DagDetailPage, DagDetailParams, DagRetryCommitForm, DagRetryConfirmParams, DagScheduleState,
+    dag_detail_page, dag_detail_relative_url, dag_list_page, render_dag_retry_confirm,
+    resolve_dag_run_selection,
+};
+#[cfg(feature = "sqlite")]
+pub(crate) use dag_render::{dag_retry_commit_redirect, dag_retry_default_reason};
+#[cfg(feature = "sqlite")]
+pub(crate) use dead_letters::{
+    DeadLetterPageQuery, decode_dead_letter_rows, page_dead_letter_rows,
+    parse_dead_letter_page_query, render_paged_dead_letters,
+};
+#[cfg(feature = "sqlite")]
+pub(crate) use dead_letters_render::{
+    dead_letter_summary_params, render_dead_letters_summary_view,
+};
+#[cfg(feature = "sqlite")]
+pub(crate) use forms::{
+    DeadLetterListParams, DeadLetterUiFilters, DeadLetterUiRow, ShardDeadLetterResult,
+    WorkflowActionEcho, WorkflowCancelForm, WorkflowPauseForm, WorkflowSignalForm,
+    WorkflowTerminateForm,
+};
 pub use router::harvest_ui_router;
 #[cfg(feature = "sqlite")]
+pub(crate) use schedule_actions::{
+    parse_schedule_bulk_filters, render_schedule_list, schedule_bulk_redirect_to,
+    schedule_redirect_from,
+};
+#[cfg(feature = "sqlite")]
+pub(crate) use schedule_drilldown::{
+    SchedulePreviewUiParams, parse_schedule_preview_count_query_field, render_schedule_preview_page,
+};
+#[cfg(feature = "sqlite")]
+pub(crate) use schedules::{ScheduleBulkParams, ScheduleListParams};
+#[cfg(feature = "sqlite")]
 pub(crate) use style::STYLE;
+#[cfg(feature = "sqlite")]
+pub(crate) use timeline::render_timeline_body;
+#[cfg(feature = "sqlite")]
+pub(crate) use workflow_actions::{
+    action_outcome, cancel_flash_message, pause_flash_message, resume_flash_message,
+    terminate_flash_message, workflow_redirect,
+};
+#[cfg(feature = "sqlite")]
+pub(crate) use workflow_detail_render::{OperatorForms, render_operator_actions};
 
 const DEFAULT_PAGE_SIZE: i64 = 25;
 

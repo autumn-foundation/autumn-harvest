@@ -253,6 +253,13 @@ const SITES: &[Site] = &[
         "the Vantage signal form refuses a reserved name before the send",
     ),
     site(
+        "sqlite/ui_pages/actions.rs",
+        "signal",
+        "signal_routed",
+        ReservedChecked,
+        "the SQLite Vantage signal form refuses a reserved name before the send",
+    ),
+    site(
         "mcp_tasks.rs",
         "sqlite_tasks::answer",
         "signal_routed",

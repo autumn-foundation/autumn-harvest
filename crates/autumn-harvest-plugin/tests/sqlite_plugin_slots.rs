@@ -66,6 +66,9 @@ mod external_token_parity;
 #[path = "sqlite_plugin_slots/admin_write_parity.rs"]
 mod admin_write_parity;
 
+#[path = "sqlite_plugin_slots/ui_parity.rs"]
+mod ui_parity;
+
 #[path = "sqlite_plugin_slots/gate_parity.rs"]
 mod gate_parity;
 

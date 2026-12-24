@@ -593,7 +593,7 @@ async fn vantage_renders_the_run_list_and_one_run_page() {
     let page = String::from_utf8(list.body.clone()).unwrap();
     assert!(page.contains("Vantage"), "{page}");
     assert!(page.contains(&format!("workflows/{exec}")), "{page}");
-    for postgres_only in ["dags", "workers", "schedules", "dead-letters"] {
+    for postgres_only in ["workers", "build-routing"] {
         assert!(
             !page.contains(&format!("href=\"{postgres_only}")),
             "{postgres_only}"

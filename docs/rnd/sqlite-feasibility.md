@@ -483,7 +483,7 @@ Of the Postgres-gated suites, portability splits three ways:
 | Replay determinism, event-schema fidelity | **Yes — and ported.** | Cross-backend replay, golden encoding, typed-failure metadata |
 | Single-execution lifecycle | **Yes — ported with substitutes.** | Retry policy/backoff, timers across restart, signals, payload caps, reuse-policy matrix |
 | Multi-worker contention | **No — semantically void.** | SKIP LOCKED claim exclusivity, HA scheduler claim (#350), sticky routing (#235), poison-pill peer-liveness reclaim (#367) |
-| Fleet/operational surfaces | **No — out of model.** | Sharding and the Vantage write pages. The SQLite plugin now keeps a worker registry on its control database. Each Harvest file keeps the build routing state of the SQLite store. |
+| Fleet/operational surfaces | **No — out of model.** | Sharding and the Vantage worker, build routing and gate pages. The SQLite plugin now keeps a worker registry on its control database. Each Harvest file keeps the build routing state of the SQLite store. |
 
 The third row is the honest one: those tests are not "hard to port", they are
 **not meaningful**. A claim-exclusivity test on a single-writer backend asserts
@@ -535,7 +535,7 @@ the `flock` of its lock file.
 
 Multi-worker, and several writer processes on one file; per-key fleet
 concurrency (#247); sticky routing (#235); poison-pill peer reclaim (#367);
-sharding; the Vantage write pages; and a cross-type
+sharding; the Vantage worker, build routing and gate pages; and a cross-type
 continue-as-new (same-type `continue_as_new` shipped in #2023) — each
 **rejected loudly by name** at the command layer rather than silently
 ignored. The management API shipped in #2941. External activities shipped in #2607. Local activities, cancellable timers, the

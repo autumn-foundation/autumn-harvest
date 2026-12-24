@@ -100,6 +100,7 @@ mod triage;
 pub(crate) mod triggers;
 mod type_defaults;
 mod ui;
+mod ui_pages;
 mod version_reads;
 mod wake;
 mod workers;

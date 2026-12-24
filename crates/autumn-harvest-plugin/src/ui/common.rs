@@ -109,12 +109,7 @@ pub(super) fn js_escape(s: &str) -> String {
 /// `<base href="..">` there re-establishes the same directory context the
 /// canonical url would give. It fixes all of them at once, rather than
 /// rewriting each link to be mount-depth-aware.
-pub(super) fn layout(
-    title: &str,
-    body: &Markup,
-    base_href: &str,
-    html_base: Option<&str>,
-) -> Markup {
+pub fn layout(title: &str, body: &Markup, base_href: &str, html_base: Option<&str>) -> Markup {
     layout_live(title, body, base_href, html_base, None)
 }
 

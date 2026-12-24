@@ -65,6 +65,36 @@ pub(super) async fn list_schedules_ui(
     Extension(api_state): Extension<HarvestApiState>,
     Query(params): Query<ScheduleListParams>,
 ) -> Result<Markup, AutumnError> {
+    let shard_results = load_schedules_from_shards_ui(&api_state).await;
+    let markup = render_schedule_list(&params, shard_results, |ids| async move {
+        load_recent_decisions(&api_state, &ids).await
+    })
+    .await;
+    Ok(markup)
+}
+
+/// Filter, sort, page and render the schedule list from the rows of each
+/// shard.
+///
+/// Each backend loads its own rows and its own recent decisions. The rules
+/// of the page stay here, so the Postgres and the SQLite page agree.
+/// `load_decisions` reads the recent decisions of the ids on the page.
+// One linear page build: parse, filter, page, render. A split would only move the lines.
+#[allow(clippy::too_many_lines)]
+pub async fn render_schedule_list<F, Fut>(
+    params: &ScheduleListParams,
+    shard_results: Vec<(ShardId, Result<Vec<HarvestSchedule>, String>)>,
+    load_decisions: F,
+) -> Markup
+where
+    F: FnOnce(Vec<uuid::Uuid>) -> Fut,
+    Fut: std::future::Future<
+            Output = std::collections::HashMap<
+                uuid::Uuid,
+                Vec<autumn_harvest::models::ScheduleDecision>,
+            >,
+        >,
+{
     // `page`/`limit` used to `?`-propagate a bare 400 on a non-numeric
     // value. That aborted the whole request before the filter form ever
     // rendered. It is the same mechanism #1540/#1560/#1588 already fixed
@@ -120,7 +150,6 @@ pub(super) async fn list_schedules_ui(
         shard_id_error,
     };
 
-    let shard_results = load_schedules_from_shards_ui(&api_state).await;
     let is_multi_shard = shard_results.len() > 1;
 
     let shard_errors: Vec<(ShardId, String)> = shard_results
@@ -155,9 +184,9 @@ pub(super) async fn list_schedules_ui(
         .collect();
 
     let schedule_ids: Vec<uuid::Uuid> = page_rows.iter().map(|(_, r)| r.id).collect();
-    let decisions = load_recent_decisions(&api_state, &schedule_ids).await;
+    let decisions = load_decisions(schedule_ids).await;
 
-    Ok(render_schedules_page(
+    render_schedules_page(
         &page_rows,
         &shard_errors,
         is_multi_shard,
@@ -176,7 +205,7 @@ pub(super) async fn list_schedules_ui(
         params.flash.as_deref(),
         limit_error.as_deref(),
         page_error.as_deref(),
-    ))
+    )
 }
 
 /// Parses a `ScheduleUiFilters` for the bulk-action POST forms
@@ -200,7 +229,7 @@ pub(super) async fn list_schedules_ui(
 /// "not applied" would mean "every shard", not "not this shard". A
 /// malformed `shard_id` in a bulk form is therefore rejected outright,
 /// restoring the pre-PR behavior for this one field.
-pub(super) fn parse_schedule_bulk_filters(
+pub fn parse_schedule_bulk_filters(
     params: &ScheduleBulkParams,
 ) -> Result<ScheduleUiFilters, AutumnError> {
     let kind = params
@@ -1011,7 +1040,7 @@ pub(super) async fn schedule_bulk_resume_ui(
 /// request URL. `/schedules/bulk-pause` is one segment deep, so a bare
 /// `schedules?flash=…` is right there; `/schedules/{id}/pause` is **two**, where
 /// the same string resolves to `<mount>/schedules/{id}/schedules` and 404s.
-pub(super) fn schedule_redirect_from(depth: usize, flash: &str) -> axum::response::Response {
+pub fn schedule_redirect_from(depth: usize, flash: &str) -> axum::response::Response {
     use axum::response::IntoResponse as _;
     let up = "../".repeat(depth.saturating_sub(1));
     let location = format!("{up}schedules?flash={}", url_encode(flash));
@@ -1057,10 +1086,7 @@ fn schedule_redirect(flash: &str) -> axum::response::Response {
 /// verified by reading `axum-0.8.9`'s own `Redirect::
 /// into_response`. It is still the wrong response after a mutation that
 /// already succeeded.
-pub(super) fn schedule_bulk_redirect_to(
-    return_to: Option<&str>,
-    flash: &str,
-) -> axum::response::Response {
+pub fn schedule_bulk_redirect_to(return_to: Option<&str>, flash: &str) -> axum::response::Response {
     use axum::response::IntoResponse as _;
     let base = return_to
         .map(str::trim)

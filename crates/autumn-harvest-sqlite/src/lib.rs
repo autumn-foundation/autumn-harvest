@@ -1188,6 +1188,7 @@ pub use crate::outbox::{
 pub use crate::overlay_log::SqliteConnector;
 #[doc(hidden)]
 pub use crate::overlay_log::SqliteOverlayLog;
+pub use crate::pause::PauseState;
 pub use crate::payload_scope::{PayloadRefScope, PayloadScopeError, PayloadScopeFuture};
 pub use crate::query::{DEFAULT_QUERY_TIMEOUT, ReplayInput};
 pub use crate::rate_limit_admin::{RateLimitBucketRow, RatePacing};

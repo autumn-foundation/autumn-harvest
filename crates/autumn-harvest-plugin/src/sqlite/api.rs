@@ -497,7 +497,7 @@ async fn slot_scope(
 
 /// The file of the run `exec` in slot mode. A standby process has no
 /// `control`, and still serves a run of a slot file.
-async fn exec_route_file(
+pub(super) async fn exec_route_file(
     fleet: &HarvestFleet,
     control: Option<&HarvestSqlite>,
     exec: ExecutionId,
@@ -1060,7 +1060,7 @@ fn parse_stored_json(text: &Stored<String>) -> Value {
         .unwrap_or(Value::Null)
 }
 
-fn execution_json(description: &ExecutionDescription) -> Value {
+pub(super) fn execution_json(description: &ExecutionDescription) -> Value {
     let mut execution = summary_json(&description.summary);
     if let Value::Object(fields) = &mut execution {
         fields.insert("input".into(), parse_stored_json(&description.input_json));

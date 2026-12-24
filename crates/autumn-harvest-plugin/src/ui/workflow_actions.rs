@@ -67,22 +67,13 @@ pub(super) async fn cancel_workflow_ui(
     let metrics_ref = crate::api::metrics_recorder_or_noop(&api_state);
     let cancel_result =
         cancel_workflow_execution(&mut conn, exec_id, &reason, metrics_ref.as_ref()).await;
-    let (status, error_summary, flash) = match &cancel_result {
-        Ok(cancelled) if cancelled.deferred => (
-            STATUS_SUCCEEDED,
-            None,
-            url_encode("Cancel deferred until the open non-cancellable block closes"),
-        ),
-        Ok(_) => (STATUS_SUCCEEDED, None, url_encode("Workflow cancelled")),
-        Err(e) => {
-            let msg = e.to_string();
-            (
-                STATUS_FAILED,
-                Some(msg.clone()),
-                url_encode(&format!("Cancel failed: {msg}")),
-            )
-        }
-    };
+    let (status, error_summary, flash) = action_outcome(
+        cancel_result
+            .as_ref()
+            .map(|cancelled| cancel_flash_message(cancelled.deferred))
+            .map_err(ToString::to_string),
+        "Cancel failed",
+    );
     let _ = insert_audit(
         &mut conn,
         &NewAuditRecord {
@@ -101,8 +92,7 @@ pub(super) async fn cancel_workflow_ui(
     )
     .await;
 
-    let redirect_url = format!("../../workflows/{id}?flash={flash}");
-    Ok(axum::response::Redirect::to(&redirect_url).into_response())
+    Ok(workflow_redirect(&id, &flash))
 }
 
 /// Force-terminate a single workflow execution from the detail page (issue #788).
@@ -126,22 +116,13 @@ pub(super) async fn terminate_workflow_ui(
     let metrics_ref = crate::api::metrics_recorder_or_noop(&api_state);
     let terminate_result =
         terminate_workflow_execution(&mut conn, exec_id, &reason, metrics_ref.as_ref()).await;
-    let (status, error_summary, flash) = match &terminate_result {
-        Ok(r) if r.newly_cancelled => (STATUS_SUCCEEDED, None, url_encode("Workflow terminated")),
-        Ok(_) => (
-            STATUS_SUCCEEDED,
-            None,
-            url_encode("Workflow was already terminal — no change made"),
-        ),
-        Err(e) => {
-            let msg = e.to_string();
-            (
-                STATUS_FAILED,
-                Some(msg.clone()),
-                url_encode(&format!("Terminate failed: {msg}")),
-            )
-        }
-    };
+    let (status, error_summary, flash) = action_outcome(
+        terminate_result
+            .as_ref()
+            .map(|r| terminate_flash_message(r.newly_cancelled))
+            .map_err(ToString::to_string),
+        "Terminate failed",
+    );
     if let Err(audit_err) = insert_audit(
         &mut conn,
         &NewAuditRecord {
@@ -167,14 +148,58 @@ pub(super) async fn terminate_workflow_ui(
         );
     }
 
+    Ok(workflow_redirect(&id, &flash))
+}
+
+/// The audit status, the error summary and the encoded flash of one
+/// workflow action.
+///
+/// `result` holds the flash of a success, or the error text of a failure.
+/// `failed` starts the flash of a failure, such as `Cancel failed`.
+pub fn action_outcome(
+    result: Result<&str, String>,
+    failed: &str,
+) -> (&'static str, Option<String>, String) {
+    match result {
+        Ok(flash) => (STATUS_SUCCEEDED, None, url_encode(flash)),
+        Err(msg) => {
+            let flash = url_encode(&format!("{failed}: {msg}"));
+            (STATUS_FAILED, Some(msg), flash)
+        }
+    }
+}
+
+/// The redirect of a workflow action to the run page of `id`, with the
+/// encoded `flash`.
+pub fn workflow_redirect(id: &str, flash: &str) -> axum::response::Response {
     let redirect_url = format!("../../workflows/{id}?flash={flash}");
-    Ok(axum::response::Redirect::to(&redirect_url).into_response())
+    axum::response::Redirect::to(&redirect_url).into_response()
+}
+
+/// Flash text for the cancel action. A deferred cancel waits for an open
+/// non-cancellable block.
+pub const fn cancel_flash_message(deferred: bool) -> &'static str {
+    if deferred {
+        "Cancel deferred until the open non-cancellable block closes"
+    } else {
+        "Workflow cancelled"
+    }
+}
+
+/// Flash text for the terminate action. A run that was terminal already
+/// does not change.
+pub const fn terminate_flash_message(newly_terminated: bool) -> &'static str {
+    if newly_terminated {
+        "Workflow terminated"
+    } else {
+        "Workflow was already terminal — no change made"
+    }
 }
 
 /// Flash text for the pause action (issue #609). An idempotent repeat
 /// (`newly_paused: false`) is called out so the operator is not misled into
 /// thinking their click performed the transition.
-pub(super) const fn pause_flash_message(newly_paused: bool) -> &'static str {
+pub const fn pause_flash_message(newly_paused: bool) -> &'static str {
     if newly_paused {
         "Workflow paused"
     } else {
@@ -185,7 +210,7 @@ pub(super) const fn pause_flash_message(newly_paused: bool) -> &'static str {
 /// Flash text for the resume action. Since issue #609, resuming a non-paused
 /// run is a success no-op (`newly_resumed: false`). The flash must say so
 /// rather than claim a resume happened.
-pub(super) const fn resume_flash_message(newly_resumed: bool) -> &'static str {
+pub const fn resume_flash_message(newly_resumed: bool) -> &'static str {
     if newly_resumed {
         "Workflow resumed"
     } else {
@@ -212,21 +237,13 @@ pub(super) async fn pause_workflow_ui(
     let metrics_ref = crate::api::metrics_recorder_or_noop(&api_state);
     let result =
         pause_workflow_execution(&mut conn, exec_id, reason, &actor, metrics_ref.as_ref()).await;
-    let (status, error_summary, flash) = match &result {
-        Ok(paused) => (
-            STATUS_SUCCEEDED,
-            None,
-            url_encode(pause_flash_message(paused.newly_paused)),
-        ),
-        Err(e) => {
-            let msg = e.to_string();
-            (
-                STATUS_FAILED,
-                Some(msg.clone()),
-                url_encode(&format!("Pause failed: {msg}")),
-            )
-        }
-    };
+    let (status, error_summary, flash) = action_outcome(
+        result
+            .as_ref()
+            .map(|paused| pause_flash_message(paused.newly_paused))
+            .map_err(ToString::to_string),
+        "Pause failed",
+    );
     let _ = insert_audit(
         &mut conn,
         &NewAuditRecord {
@@ -245,8 +262,7 @@ pub(super) async fn pause_workflow_ui(
     )
     .await;
 
-    let redirect_url = format!("../../workflows/{id}?flash={flash}");
-    Ok(axum::response::Redirect::to(&redirect_url).into_response())
+    Ok(workflow_redirect(&id, &flash))
 }
 
 pub(super) async fn resume_workflow_ui(
@@ -261,21 +277,13 @@ pub(super) async fn resume_workflow_ui(
 
     let metrics_ref = crate::api::metrics_recorder_or_noop(&api_state);
     let result = resume_workflow_execution(&mut conn, exec_id, &actor, metrics_ref.as_ref()).await;
-    let (status, error_summary, flash) = match &result {
-        Ok(resumed) => (
-            STATUS_SUCCEEDED,
-            None,
-            url_encode(resume_flash_message(resumed.newly_resumed)),
-        ),
-        Err(e) => {
-            let msg = e.to_string();
-            (
-                STATUS_FAILED,
-                Some(msg.clone()),
-                url_encode(&format!("Resume failed: {msg}")),
-            )
-        }
-    };
+    let (status, error_summary, flash) = action_outcome(
+        result
+            .as_ref()
+            .map(|resumed| resume_flash_message(resumed.newly_resumed))
+            .map_err(ToString::to_string),
+        "Resume failed",
+    );
     let _ = insert_audit(
         &mut conn,
         &NewAuditRecord {
@@ -294,8 +302,7 @@ pub(super) async fn resume_workflow_ui(
     )
     .await;
 
-    let redirect_url = format!("../../workflows/{id}?flash={flash}");
-    Ok(axum::response::Redirect::to(&redirect_url).into_response())
+    Ok(workflow_redirect(&id, &flash))
 }
 
 // One linear form handler: refusal, payload checks, delivery, audit and render. A split would only

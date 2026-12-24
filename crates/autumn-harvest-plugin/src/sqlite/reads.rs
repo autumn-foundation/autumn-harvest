@@ -674,29 +674,47 @@ pub(super) async fn timeline(
     Path(IdParams { id }): Path<IdParams>,
 ) -> Result<Json<autumn_harvest::Timeline>, AutumnError> {
     let exec = parse_exec(&id)?;
-    let (run, rows) = state
+    let now = Timestamp::now();
+    let (_, timeline) = state
         .handle()?
-        .read(move |reader| {
-            let run = Run::read(reader, exec)?;
-            let rows = timed_rows(reader, exec, or_epoch(run.started_at))?;
-            Ok((run, rows))
-        })
+        .read(move |reader| read_timeline(reader, exec, now))
         .await
         .map_err(map_error)?;
-    let rows: Vec<autumn_harvest::timeline::TimelineEventRow> = rows
-        .into_iter()
-        .map(|(timestamp, event)| autumn_harvest::timeline::TimelineEventRow { timestamp, event })
-        .collect();
-    Ok(Json(autumn_harvest::derive_timeline(
+    Ok(Json(timeline))
+}
+
+/// The describe of `exec` and its timeline at `now`.
+///
+/// The JSON route and the Vantage page derive the timeline here, so the two
+/// agree. A run that has not started takes the epoch as its start.
+pub(super) fn read_timeline(
+    reader: &SqliteReader,
+    exec: ExecutionId,
+    now: Timestamp,
+) -> autumn_harvest_sqlite::SqliteResult<(ExecutionDescription, autumn_harvest::Timeline)> {
+    let description = reader.describe(exec)?;
+    let run = Run::of(exec, &description);
+    let rows: Vec<autumn_harvest::timeline::TimelineEventRow> =
+        timed_rows(reader, exec, or_epoch(run.started_at))?
+            .into_iter()
+            .map(
+                |(timestamp, event)| autumn_harvest::timeline::TimelineEventRow {
+                    timestamp,
+                    event,
+                },
+            )
+            .collect();
+    let timeline = autumn_harvest::derive_timeline(
         &rows,
         or_epoch(run.started_at),
-        Timestamp::now(),
+        now,
         run.closed_at,
         exec.to_string(),
         run.workflow_id,
         run.workflow_name,
         run.state,
-    )))
+    );
+    Ok((description, timeline))
 }
 
 // ── Logs ────────────────────────────────────────────────────────────────────
