@@ -451,3 +451,79 @@ fn a_trigger_on_a_current_thread_runtime_reads_the_schedule_queue_of_another_hos
     owner.join().expect("host a stops");
     assert_eq!(queue, SCHEDULE_QUEUE, "the queue of the schedule on host a");
 }
+
+/// The ids of the route triggers of the file at `path`. A missing file
+/// holds none.
+fn route_triggers(path: &Path) -> Vec<String> {
+    if !path.exists() {
+        return Vec::new();
+    }
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.busy_timeout(Duration::from_secs(5)).unwrap();
+    let mut select = conn
+        .prepare("SELECT id FROM harvest_completion_triggers WHERE is_static = 0 ORDER BY id")
+        .unwrap();
+    let rows = select.query_map([], |row| row.get(0)).unwrap();
+    rows.collect::<Result<_, _>>().unwrap()
+}
+
+/// A route trigger that host `a` creates reaches the slot file of host
+/// `b` through the inbox, and a run in that file fires it. A Postgres
+/// create writes the row to every shard, whatever process serves it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_route_trigger_of_one_host_reaches_the_slot_files_of_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let extend = |plugin: HarvestPlugin| plugin.workflows(workflows![takeover_target]);
+    let b = boot_with(
+        dir.path(),
+        &Options::replicated("host-b").owning("8192-16383"),
+        extend,
+    );
+    let a = boot_with(
+        dir.path(),
+        &Options::replicated("host-a").owning("0-8191"),
+        extend,
+    );
+    let id = uuid::Uuid::new_v4();
+    let (status, body) = post(
+        &a.client,
+        "/harvest/admin/completion-triggers",
+        &json!({
+            "id": id,
+            "source_workflow_name": "takeover_flow",
+            "target_workflow_name": "takeover_target",
+        }),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let (slot, key) = slot_key();
+    assert_eq!(
+        route_triggers(&b.slot_file(&key)),
+        vec![id.to_string()],
+        "the slot file of host b"
+    );
+
+    let source = start(&b.client, &id_on(slot, "route-src"), json!({})).await;
+    completed(&b.client, &source).await;
+    let target_id = format!("completion-trigger-{id}-{source}");
+    let file = b.slot_file(&key);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let conn = rusqlite::Connection::open(&file).unwrap();
+        conn.busy_timeout(Duration::from_secs(5)).unwrap();
+        let found: Option<String> = conn
+            .query_row(
+                "SELECT exec_id FROM harvest_executions WHERE workflow_id = ?1",
+                [&target_id],
+                |row| row.get(0),
+            )
+            .ok();
+        if found.is_some() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no trigger target on host b");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    a.close_all().await;
+    b.close_all().await;
+}
