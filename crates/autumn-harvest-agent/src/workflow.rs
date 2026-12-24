@@ -22,6 +22,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
@@ -101,7 +102,7 @@ use crate::sampling::{MAX_SWEEP_REASON_BYTES, SWEEP_WORKFLOW_NAME, SweepInput, S
 use crate::skill::{self, LOAD_SKILL_TOOL};
 use crate::sweep_tool::{self, SWEEP_TOOL, SweepTool};
 use crate::tool::ToolEffect;
-use crate::transcript::{PREFIX_MISSING, PrefixRef, Sent, TRANSCRIPT_DELTA_PATCH};
+use crate::transcript::{KeptWindow, PREFIX_MISSING, PrefixRef, Sent, TRANSCRIPT_DELTA_PATCH};
 use crate::types::{
     AgentReport, AgentStop, AgentTask, MAX_PARALLEL_CHILDREN, ModelTurn, ModelTurnRequest,
     RunIdSource, ToolCallRequest, ToolOutcome, without_system,
@@ -273,6 +274,9 @@ pub(crate) struct Progress {
     pub(crate) delta: bool,
     /// The last window that a turn sent, when `delta` is on.
     pub(crate) sent: Option<Sent>,
+    /// The messages of the last delta turn. The prefix check of the next
+    /// segment reads them in place of a hash.
+    pub(crate) kept_window: Option<Arc<KeptWindow>>,
     /// The memory blocks of a durable agent with state memory (issue
     /// #2273). The workflow runs the `memory` tool on them.
     pub(crate) memory: Option<Vec<MemoryBlock>>,
@@ -376,6 +380,7 @@ impl Progress {
             interrupted: false,
             delta: false,
             sent: None,
+            kept_window: None,
             memory: None,
             parked_until: None,
             workspace: None,
@@ -1108,11 +1113,9 @@ async fn open_segment(
     // A save turn that ended its segment has no reset to run.
     progress.reset.pending = false;
     progress.reset.kept = None;
-    if progress
-        .sent
-        .as_ref()
-        .is_some_and(|sent| !sent.is_prefix_of(&progress.messages))
-    {
+    if progress.sent.as_ref().is_some_and(|sent| {
+        !sent.is_prefix_of_with(progress.kept_window.as_deref(), &progress.messages)
+    }) {
         progress.sent = None;
     }
     Ok(labels)
@@ -1556,6 +1559,7 @@ fn plan_reset(
 fn reset_now(task: &AgentTask, progress: &mut Progress, input: &str) -> Vec<ChatMessage> {
     progress.reset.count = progress.reset.count.saturating_add(1);
     progress.sent = None;
+    progress.kept_window = None;
     let window = reset_window(task, progress, input);
     // A later reset drops the kept round like any other turn.
     progress.reset.kept = None;
@@ -1743,7 +1747,9 @@ async fn send_turn(
             Err(error) if error.activity_error_type() == Some(PREFIX_MISSING) => {}
             other => {
                 if matches!(other, Ok(Some(_))) {
-                    progress.sent = Some(sent.after(&window));
+                    let sent = sent.after(&window);
+                    progress.kept_window = Some(KeptWindow::new(&sent, window));
+                    progress.sent = Some(sent);
                 }
                 return other;
             }

@@ -3186,6 +3186,12 @@ standalone note rather than part of the claim-path attribution table above:
   prefix on every turn (`harness.rs:433`), so a run of T turns costs O(T²):
   82.9% of all `Ir` at T=200, and 21x the full-form body. Ideas with upper
   bounds, none implemented.
+* [`docs/performance-agent-sqlite-drive.md`](performance-agent-sqlite-drive.md)
+  — a live agent run on `SqliteRuntime`, end to end. A chat session of N
+  messages is cubic, because each decision replays each earlier message. The
+  prefix check of each replayed message hashed the whole window. `chain` was
+  45.97% of all `Ir` at N=50. It now compares with the last window in memory:
+  -41.54% `Ir` at N=50.
 * [`docs/performance-transcript-hex.md`](performance-transcript-hex.md)
   — `transcript::hex`, the digest hex of each message in an agent model turn.
   It formatted each byte with `write!`: 13.57% of all `Ir` in the `delta`

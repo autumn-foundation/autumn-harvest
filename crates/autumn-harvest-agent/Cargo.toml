@@ -401,6 +401,14 @@ harness = false
 name = "durable_agent_replay_profile"
 harness = false
 
+# Deterministic instruction-count harness for a live agent run on a SQLite
+# file: decisions, activities and commits. See
+# `benches/agent_sqlite_drive_profile.rs`.
+[[bench]]
+name = "agent_sqlite_drive_profile"
+harness = false
+required-features = ["sqlite"]
+
 [[test]]
 name = "approval_notices"
 required-features = ["sqlite"]
