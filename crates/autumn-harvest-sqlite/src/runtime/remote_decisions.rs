@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 
+use autumn_harvest::event::ForkEffects;
 use autumn_harvest::executor::LentCycle;
 use autumn_harvest::frame::boxed;
 use autumn_harvest::resident::Residency;
@@ -25,6 +26,7 @@ use crate::{store, worker};
 use super::SqliteRuntime;
 use super::cancel_seal::CANCEL_CLEANUP_EVENT_BUDGET;
 use super::commands::{check_batch_shape, local_run_of};
+use super::fork::fork_effects_refusal;
 use super::loaded_cycle::{ColdDrive, Decided};
 use super::local_activity::record_local_attempts;
 use super::outcome::RunState;
@@ -153,6 +155,8 @@ struct DecidedRemote<'a> {
     input: &'a Value,
     /// The plain context headers of the run.
     headers: &'a HashMap<String, String>,
+    /// The effects of the last fork marker of the history, if any.
+    fork: Option<ForkEffects>,
 }
 
 /// One published decision that waits for its verdict.
@@ -370,6 +374,7 @@ impl SqliteRuntime {
             execution_timeout_ms: execution_timeout
                 .map(|timeout| i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX)),
             deadline_at: deadline_at.map(jiff::Timestamp::as_millisecond),
+            first_deadline_at: row.config.earliest_deadline().map(|(at, _)| at),
             context_headers,
             context_shard: self.id_mint().context_shard(),
             published_at,
@@ -426,6 +431,10 @@ impl SqliteRuntime {
                     context_headers,
                 } = opened;
                 lent.extend(ingest);
+                // The executor takes the history, so the fork marker is read
+                // first. The steps after the drive refuse a recorded fork.
+                let fork =
+                    autumn_harvest::fork_plan::fork_marker(&lent).map(|(_, effects)| effects);
                 // The steps after the drive read the input and the headers
                 // again.
                 let plain_input = input.clone();
@@ -446,6 +455,7 @@ impl SqliteRuntime {
                     decision,
                     input: &plain_input,
                     headers: &headers,
+                    fork,
                 };
                 boxed(|| self.record_remote_steps(decided, cycle)).await
             }
@@ -471,6 +481,9 @@ impl SqliteRuntime {
     ///   frozen defaults.
     /// - The first local activity of the batch runs here, as a Postgres
     ///   worker runs it inline. The verdict carries its attempts.
+    /// - A recorded fork runs no local activity that its record cannot
+    ///   serve. The settle of the driver fails the run with the same rule,
+    ///   as an inline cycle fails it before the body runs.
     ///
     /// So the driver settles the verdict with no registration of its own. A
     /// local activity that this process does not register fails the task,
@@ -492,7 +505,11 @@ impl SqliteRuntime {
                 ));
             }
         };
+        // The settle refuses this cycle before the batch applies. So no
+        // body runs here, and no registration of the body is needed.
+        let refused = fork_effects_refusal(decided.fork, &cycle.outcome, &cycle.pending).is_some();
         let local = match self.first_local_activity(commands) {
+            _ if refused => None,
             Ok(local) => local,
             Err(error) => return WireCycle::task_failed(error),
         };
@@ -634,7 +651,7 @@ impl SqliteRuntime {
             &owner,
             spec,
             &run,
-            decision.deadline_at,
+            decision.attempt_deadline(),
             &now,
         )
         .await

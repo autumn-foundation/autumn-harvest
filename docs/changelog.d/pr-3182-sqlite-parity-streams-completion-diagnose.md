@@ -2112,3 +2112,16 @@ row id of the driver. Tests:
 `a_retention_run_now_purges_a_run_of_a_slot_file`,
 `a_route_trigger_reaches_each_tenant_file` and
 `a_route_trigger_of_one_host_reaches_the_slot_files_of_another`.
+
+**SQLite: a remote local activity keeps the inline guards.** A recorded
+fork that a serving process decided ran its new local activity before the
+driver refused the cycle. The decider now applies the same refusal rule to
+the history of the decision, so no body runs and the run fails with the
+Postgres text. A remote local attempt read only the run deadline. A run
+with a chain cap kept a hung body for the whole local budget. The decision
+now carries the first deadline of the run, and that deadline bounds each
+remote attempt, as inline. A remote local body still runs before the driver
+checks the history caps of its batch. The SQLite docs name that gap. Tests:
+`a_remote_recorded_fork_fails_before_its_local_activity_runs`,
+`the_chain_deadline_bounds_a_remote_local_attempt` and
+`an_earlier_chain_deadline_bounds_a_remote_local_attempt`.
