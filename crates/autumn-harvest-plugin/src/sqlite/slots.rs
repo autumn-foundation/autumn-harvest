@@ -166,7 +166,7 @@ pub fn build_fleet(
 /// of the slot fleet `fleet`.
 ///
 /// The slot fleet takes `restore_missing` and the ownership of the app
-/// fleet section, so a slot file moves between hosts with the app
+/// fleet section. So a slot file moves between hosts with the app
 /// databases of its range.
 ///
 /// # Errors
