@@ -1675,6 +1675,15 @@ parsers and the redirects. Tests: the workers, gate, live script, schedule
 drill-down, run form and build routing tests of the `ui_parity` suite of
 `sqlite_plugin`.
 
+**A guard keeps each Vantage page served on SQLite.**
+`every_postgres_vantage_route_is_served_or_backed_by_a_listed_route_gap`
+reads the routes of the Postgres Vantage router and probes each one on
+SQLite. A route that answers `501` or `405` fails the guard, unless
+`ROUTE_GAPS` lists the JSON route behind the page. The guard derives its
+exceptions from `ROUTE_GAPS`, so it adds no gap list.
+`every_vantage_route_names_a_postgres_backing_route` checks that each
+Postgres page names a real JSON route.
+
 **SQLite twins of the Postgres codec failure tests.** The Postgres tests in
 `codec_column_coverage_tests.rs` for the buffered starts, the batch jobs,
 the schedules, a rerun and the copied run rows now have SQLite twins. Two

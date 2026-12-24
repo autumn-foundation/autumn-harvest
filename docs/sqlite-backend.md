@@ -3896,6 +3896,11 @@ is in a test, and each entry names its issue:
 | Command shapes | `coverage.rs` in `autumn-harvest-conformance` | `COMMAND_GAPS` |
 | Plugin options | `sqlite/parity.rs` in `autumn-harvest-plugin` | `OPTION_GAPS` |
 | Management routes | `tests/sqlite_plugin/route_parity.rs` in `autumn-harvest-plugin` | `ROUTE_GAPS` |
+| Vantage pages | `tests/sqlite_plugin/ui_parity.rs` in `autumn-harvest-plugin` | `ROUTE_GAPS`, through the JSON route of each page |
+
+The page guard reads each route of the Postgres Vantage router. A page
+that does not serve on SQLite fails the guard, unless `ROUTE_GAPS` lists
+the JSON route behind it. The page guard has no list of its own.
 
 Each guard also fails on a stale entry. So when a gap closes, its entry
 goes in the same change. `cargo xtask audit parity-gaps` fails a change

@@ -10,6 +10,7 @@
 // The `#[workflow]` macro reads the unused `_n` input through its expansion.
 #![allow(clippy::used_underscore_binding)]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -1220,7 +1221,12 @@ async fn nemesis_vantage_mutations_fail_closed_and_pages_stay_open() {
         let posted = post(&client, uri, &json!({})).await;
         assert_eq!(posted.status, 401, "POST {uri}: {posted:?}");
     }
-    for uri in ["/ui/workflows", "/ui/workers"] {
+    for uri in [
+        "/ui/workflows",
+        "/ui/workers",
+        "/ui/build-routing",
+        "/ui/admin/gates",
+    ] {
         let read = get(&client, uri).await;
         assert_ne!(read.status, 401, "GET {uri}: {read:?}");
         assert_eq!(read.status, 200, "GET {uri}: {read:?}");
@@ -2034,4 +2040,223 @@ async fn ui_build_routing_forms_require_admin() {
     }
     let page = get(&client, "/ui/build-routing").await;
     assert_eq!(page.status, 200, "{page:?}");
+}
+
+// ── The page guard ───────────────────────────────────────────────────────────
+
+/// The source of the Postgres Vantage router. The guard reads its routes from
+/// it, so a new Postgres page joins the guard by itself.
+const POSTGRES_UI_ROUTER: &str = include_str!("../../src/ui/router.rs");
+
+/// The JSON route behind each Postgres Vantage route, relative to the API
+/// mount. A page may stay unserved on SQLite only while its JSON route is in
+/// `route_parity::ROUTE_GAPS`.
+const PAGE_BACKING: &[(&str, &str)] = &[
+    ("GET /", "GET /workflows"),
+    ("GET /dags", "GET /dags"),
+    ("GET /dags/{dag_name}", "GET /dags/{dag_name}/runs"),
+    (
+        "GET /dags/{dag_name}/runs/{run_exec_id}/retry",
+        "POST /dags/{dag_name}/runs/{run_exec_id}/retry",
+    ),
+    (
+        "POST /dags/{dag_name}/runs/{run_exec_id}/retry",
+        "POST /dags/{dag_name}/runs/{run_exec_id}/retry",
+    ),
+    ("GET /workflows", "GET /workflows"),
+    ("GET /assets/live.js", "GET /workflows/changes/stream"),
+    ("GET /workflows/{id}", "GET /workflows/{id}"),
+    (
+        "GET /workflows/{id}/timeline",
+        "GET /workflows/{id}/timeline",
+    ),
+    (
+        "GET /workflows/{id}/archived-history",
+        "GET /workflows/{id}/archived-history",
+    ),
+    ("POST /workflows/{id}/cancel", "POST /workflows/{id}/cancel"),
+    (
+        "POST /workflows/{id}/terminate",
+        "POST /workflows/{id}/terminate",
+    ),
+    ("POST /workflows/{id}/pause", "POST /workflows/{id}/pause"),
+    ("POST /workflows/{id}/resume", "POST /workflows/{id}/resume"),
+    (
+        "POST /workflows/{id}/signal",
+        "POST /workflows/{id}/signal/{signal_name}",
+    ),
+    (
+        "POST /workflows/{id}/agent-answers/{kind}",
+        "POST /workflows/{id}/agent-answers/approval/{signal_name}",
+    ),
+    ("POST /workflows/{id}/reset", "POST /workflows/{id}/reset"),
+    (
+        "POST /workflows/{id}/trigger-update",
+        "POST /workflows/{id}/update/{update_name}",
+    ),
+    ("GET /workers", "GET /workers"),
+    ("GET /dead-letters", "GET /dead-letters"),
+    ("GET /build-routing", "GET /admin/build-routing"),
+    (
+        "POST /build-routing/set-policy",
+        "POST /admin/build-routing/policies",
+    ),
+    (
+        "POST /build-routing/declare-compat",
+        "POST /admin/build-routing/compat",
+    ),
+    (
+        "POST /build-routing/revoke-compat",
+        "DELETE /admin/build-routing/compat/{build_id}/{compat_with}",
+    ),
+    (
+        "POST /build-routing/retire",
+        "POST /admin/build-routing/retire",
+    ),
+    ("GET /schedules", "GET /admin/schedules"),
+    (
+        "POST /schedules/bulk-pause",
+        "POST /admin/schedules/{id}/pause",
+    ),
+    (
+        "POST /schedules/bulk-resume",
+        "POST /admin/schedules/{id}/resume",
+    ),
+    (
+        "POST /schedules/{id}/pause",
+        "POST /admin/schedules/{id}/pause",
+    ),
+    (
+        "POST /schedules/{id}/resume",
+        "POST /admin/schedules/{id}/resume",
+    ),
+    (
+        "POST /schedules/{id}/delete",
+        "DELETE /admin/schedules/{id}",
+    ),
+    (
+        "POST /schedules/{id}/trigger-now",
+        "POST /admin/schedules/{id}/trigger",
+    ),
+    (
+        "GET /schedules/{id}/preview",
+        "GET /admin/schedules/{id}/preview",
+    ),
+    ("GET /schedules/{id}/runs", "GET /admin/schedules/{id}/runs"),
+    (
+        "GET /schedules/{id}/backfill",
+        "POST /admin/schedules/{id}/backfill",
+    ),
+    (
+        "POST /schedules/{id}/backfill",
+        "POST /admin/schedules/{id}/backfill",
+    ),
+    ("GET /admin/gates", "GET /admin/gates"),
+    ("POST /admin/gates/{id}/lift", "DELETE /admin/gates/{id}"),
+];
+
+/// The first string literal of `text`.
+fn first_literal(text: &str) -> Option<&str> {
+    let start = text.find('"')? + 1;
+    let len = text[start..].find('"')?;
+    Some(&text[start..start + len])
+}
+
+/// Whether `text` calls the routing function `name`, as in `get(handler)`.
+fn calls(text: &str, name: &str) -> bool {
+    let pattern = format!("{name}(");
+    text.match_indices(&pattern).any(|(at, _)| {
+        text[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+    })
+}
+
+/// Each `"METHOD /path"` of the Postgres Vantage router.
+fn postgres_vantage_routes() -> BTreeSet<String> {
+    let code: String = POSTGRES_UI_ROUTER
+        .lines()
+        .map(|line| line.split("//").next().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let body = code
+        .split_once("Router::new()")
+        .expect("the router builds a Router")
+        .1;
+    let mut routes = BTreeSet::new();
+    for chunk in body.split(".route(").skip(1) {
+        let path = first_literal(chunk).expect("each route names its path");
+        for (call, method) in [("get", "GET"), ("post", "POST")] {
+            if calls(chunk, call) {
+                routes.insert(format!("{method} {path}"));
+            }
+        }
+    }
+    routes
+}
+
+/// The Postgres Vantage routes that the guard reads, and their backing
+/// routes, are real Postgres routes.
+#[test]
+fn every_vantage_route_names_a_postgres_backing_route() {
+    let pages = postgres_vantage_routes();
+    assert!(pages.contains("GET /workers"), "{pages:?}");
+    assert!(pages.contains("POST /admin/gates/{id}/lift"), "{pages:?}");
+    let backing: BTreeMap<&str, &str> = PAGE_BACKING.iter().copied().collect();
+    let json: BTreeSet<String> = autumn_harvest_plugin::management_api_routes()
+        .iter()
+        .map(|(method, path)| format!("{method} {path}"))
+        .collect();
+    for page in &pages {
+        let route = backing
+            .get(page.as_str())
+            .unwrap_or_else(|| panic!("PAGE_BACKING names no JSON route for {page}"));
+        assert!(json.contains(*route), "{route} is not a Postgres route");
+    }
+    for (page, _) in PAGE_BACKING {
+        assert!(
+            pages.contains(*page),
+            "{page} is not a Postgres Vantage route"
+        );
+    }
+}
+
+/// Each Postgres Vantage route is served on SQLite, or the JSON route behind
+/// it is in `ROUTE_GAPS`. The list of pages that may stay unserved derives
+/// from `ROUTE_GAPS`, so this guard adds no gap list.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_postgres_vantage_route_is_served_or_backed_by_a_listed_route_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let backing: BTreeMap<&str, &str> = PAGE_BACKING.iter().copied().collect();
+    let gaps: BTreeSet<&str> = super::route_parity::ROUTE_GAPS
+        .iter()
+        .map(|(route, _)| *route)
+        .collect();
+    let mut unserved = Vec::new();
+    for page in postgres_vantage_routes() {
+        let (method, path) = page.split_once(' ').expect("a method and a path");
+        let uri = format!("/harvest/ui{}", super::route_parity::concrete(path));
+        let request = match method {
+            "GET" => client.get(&uri),
+            _ => client
+                .post(&uri)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(""),
+        };
+        let status = request.send().await.status.as_u16();
+        let listed = backing
+            .get(page.as_str())
+            .is_some_and(|route| gaps.contains(route));
+        if matches!(status, 501 | 405) && !listed {
+            unserved.push(format!("    {page}: {status}"));
+        }
+    }
+    assert!(
+        unserved.is_empty(),
+        "the SQLite plugin does not serve these Postgres Vantage routes, and \
+         ROUTE_GAPS does not list their JSON routes. Port the page:\n{}",
+        unserved.join("\n")
+    );
 }

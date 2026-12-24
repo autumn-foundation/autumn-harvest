@@ -2776,6 +2776,12 @@ of one run or one schedule reads the file that holds it. A form post
 passes the same-origin check and the #1802 mutation gate, as on Postgres.
 `maud` escapes every stored value.
 
+Each Vantage route of Postgres serves here. The test
+`every_postgres_vantage_route_is_served_or_backed_by_a_listed_route_gap`
+reads the Postgres Vantage router and sends one request to each route. A
+route that answers `501` or `405` fails it, unless `ROUTE_GAPS` lists the
+JSON route behind the page.
+
 ### Where the contract differs
 
 - A cancel is cooperative. It answers `202` with `state: "RUNNING"` and
