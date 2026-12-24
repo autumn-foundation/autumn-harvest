@@ -19,6 +19,21 @@ use crate::worker::LOCAL_ACTIVITY_START_TO_CLOSE_CAP;
 use super::SqliteRuntime;
 use super::outcome::RunState;
 
+/// Await `body` within `budget`. `Err` holds the budget when the body
+/// passed it, and the body is dropped. With no budget the body runs to its
+/// end.
+pub(super) async fn under_budget<F: std::future::Future>(
+    budget: Option<Duration>,
+    body: F,
+) -> Result<F::Output, Duration> {
+    match budget {
+        Some(budget) => crate::worker::within_budget(body, budget)
+            .await
+            .ok_or(budget),
+        None => Ok(body.await),
+    }
+}
+
 impl SqliteRuntime {
     /// Set the workflow task timeout, as `WorkerConfig::workflow_task_timeout`
     /// does on Postgres. `Duration::ZERO` turns the budget off.
@@ -53,7 +68,10 @@ impl SqliteRuntime {
 
     /// The budget of one decision. `None` when the timeout is off.
     pub(super) const fn workflow_task_budget(&self) -> Option<Duration> {
-        let budget = effective_budget(self.workflow_task_timeout, LOCAL_ACTIVITY_START_TO_CLOSE_CAP);
+        let budget = effective_budget(
+            self.workflow_task_timeout,
+            LOCAL_ACTIVITY_START_TO_CLOSE_CAP,
+        );
         if budget.is_zero() { None } else { Some(budget) }
     }
 
@@ -83,7 +101,8 @@ impl SqliteRuntime {
             *count = count.saturating_add(1);
             *count
         };
-        self.metrics.record_workflow_task_timeout(workflow_name, queue);
+        self.metrics
+            .record_workflow_task_timeout(workflow_name, queue);
         tracing::warn!(
             %exec,
             strikes,
@@ -104,7 +123,7 @@ impl SqliteRuntime {
                 let event = WorkflowEvent::workflow_failed(error.clone());
                 self.seal_failed_with_dead_letter(exec, &event, &error, now)?;
                 self.workflow_task_timeout_strikes.remove(&exec);
-                self.cycle_quarantined = true;
+                self.quarantined_run = Some(exec);
                 Ok(RunState::Failed(error))
             }
         }

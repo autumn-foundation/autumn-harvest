@@ -115,7 +115,10 @@ impl Spy {
 
 impl MetricsRecorder for Spy {
     fn record_workflow_task_timeout(&self, workflow_name: &str, queue: &str) {
-        self.push(Call::TaskTimeout(workflow_name.to_owned(), queue.to_owned()));
+        self.push(Call::TaskTimeout(
+            workflow_name.to_owned(),
+            queue.to_owned(),
+        ));
     }
 
     fn record_workflow_terminal(&self, workflow_name: &str, queue: &str, outcome: WorkflowStatus) {
@@ -208,7 +211,11 @@ async fn a_cut_decision_leaves_the_run_running() {
 
     assert_eq!((strikes, timeout_secs), (1, BUDGET.as_secs()));
     assert_eq!(state_of(&rt, exec), "RUNNING");
-    assert_eq!(rt.load_history(exec).unwrap().len(), before, "a cut writes no event");
+    assert_eq!(
+        rt.load_history(exec).unwrap().len(),
+        before,
+        "a cut writes no event"
+    );
     assert_eq!(rt.dead_letter_count().unwrap(), 0);
     assert_eq!(
         spy.calls(),

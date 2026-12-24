@@ -53,17 +53,14 @@ pub(super) struct OwningRun<'a> {
 /// workflow-task timeout below the local cap would dominate the reported
 /// deadline of every local attempt. It would cut the attempt short, not only
 /// bound it.
+///
+/// The rule is [`crate::workflow_task_timeout::effective_budget`], which the
+/// `SQLite` runtime applies too.
 pub(super) const fn effective_workflow_task_timeout(
     configured: Duration,
     local_cap: Duration,
 ) -> Duration {
-    if configured.is_zero() {
-        Duration::ZERO
-    } else if configured.as_nanos() >= local_cap.as_nanos() {
-        configured
-    } else {
-        local_cap
-    }
+    crate::workflow_task_timeout::effective_budget(configured, local_cap)
 }
 
 /// The poison-pill reclaimer's stuck-running backstop threshold (issue

@@ -38,6 +38,7 @@ use super::remote_decisions::Recorded;
 use super::run_rows::{FailedRun, retry_plan};
 use super::start_tx::SEALED_STATE;
 use super::support::drive_span_meta;
+use super::task_timeout::under_budget;
 use super::terminal::{
     CycleClock, CycleFailure, RetryStart, TerminalCycle, TerminalDrain,
     persist_terminal_pending_commands,
@@ -97,11 +98,13 @@ impl SqliteRuntime {
         let began = std::time::Instant::now();
         // The open cycle goes on the heap. So this frame holds no copy of its
         // future while the workflow body runs.
+        self.quarantined_run = None;
         let result = boxed(|| self.drive_open_cycle(exec, now, failure_now, row)).await;
         let end = super::engine_metrics::CycleEnd {
             elapsed: began.elapsed(),
             started_at,
             ended_at_ms: failure_now(),
+            quarantined: self.quarantined_run.take() == Some(exec),
         };
         self.record_cycle_end(exec, (&workflow_name, &queue), &end, &result);
         result
@@ -299,6 +302,12 @@ impl SqliteRuntime {
         if result.is_err() {
             loaded.residence = None;
         }
+        // A cut decision dropped the lent history, so the cache entry of the
+        // run goes. The next cycle reads the stored history.
+        if matches!(result, Err(SqliteError::WorkflowTaskTimedOut { .. })) {
+            self.history_cache.forget(exec);
+            return result;
+        }
         // A child over its quota rolls the cycle back. The run waits a short,
         // jittered backoff, then the cycle runs again, as on Postgres. A
         // child in a slot file that this runtime cannot reach waits the same
@@ -444,6 +453,8 @@ impl SqliteRuntime {
         // makes no copy of it for the checks below. The planned signal events
         // are in the lent history, as the replay must see them.
         let keep = self.resident_workflows && self.history_cache.is_on();
+        // The workflow task budget bounds the poll of the body (issue #494).
+        let budget = self.workflow_task_budget();
         let mut outcome_label = keep.then(|| {
             residence
                 .as_ref()
@@ -464,16 +475,27 @@ impl SqliteRuntime {
             let mut history = std::mem::take(&mut loaded.events);
             // The key holds the headers that the cold drive passes.
             let kept = workflow.counted_prefix(parked_seen);
-            let resumed = boxed(|| {
-                workflow.resume_lending_cycle(
-                    &mut history,
-                    parked_seen,
-                    handler,
-                    Some(&span_meta),
-                    &context_headers,
-                )
-            })
+            let resumed = under_budget(
+                budget,
+                boxed(|| {
+                    workflow.resume_lending_cycle(
+                        &mut history,
+                        parked_seen,
+                        handler,
+                        Some(&span_meta),
+                        &context_headers,
+                    )
+                }),
+            )
             .await;
+            // A cut drops the parked body and the lent history. The close
+            // of the cycle then forgets the cache entry of the run.
+            let resumed = match resumed {
+                Ok(resumed) => resumed,
+                Err(cut) => {
+                    return self.cut_decision(exec, (&workflow_name, config.queue()), cut, now);
+                }
+            };
             match resumed {
                 Ok(resumed) => cycle = Some(resumed),
                 // The history did not come back whole. Read it again, with
@@ -508,9 +530,16 @@ impl SqliteRuntime {
                 keep,
                 counted,
             };
-            let cycle = boxed(|| self.cold_cycle(drive)).await;
+            let cycle = match under_budget(budget, boxed(|| self.cold_cycle(drive))).await {
+                Ok(cycle) => cycle,
+                Err(cut) => {
+                    return self.cut_decision(exec, (&workflow_name, config.queue()), cut, now);
+                }
+            };
             (cycle, seen)
         };
+        // The body ended within the budget, so its run has no strike.
+        self.clear_task_timeout_strikes(exec);
         if let Some(label) = outcome_label {
             self.metrics
                 .record_workflow_resident(&workflow_name, config.queue(), label);

@@ -179,9 +179,10 @@ pub struct SqliteRuntime {
     /// restart, like the strike map of the Postgres worker. A decision
     /// within the budget clears the strikes of its run.
     workflow_task_timeout_strikes: HashMap<ExecutionId, i32>,
-    /// Set when the cycle that runs now fails its run for its strikes. That
-    /// end records a terminal and no duration, as a Postgres quarantine does.
-    cycle_quarantined: bool,
+    /// The run that the cycle that runs now failed for its cut decisions.
+    /// That end records a terminal and no duration, as a Postgres quarantine
+    /// does.
+    quarantined_run: Option<ExecutionId>,
     /// The deliveries of the decision cycle that runs now. The drive
     /// records their metrics once the cycle ends. See
     /// [`engine_metrics::CycleWatch`].

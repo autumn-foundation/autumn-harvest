@@ -2134,3 +2134,17 @@ decision still names the queue `default` on SQLite. Tests: the
 `a_terminate_records_its_terminal_once`,
 `a_cancel_of_a_paused_run_records_its_terminal_once` and the Postgres
 `a_direct_debounced_admission_records_its_counter_once`.
+
+**SQLite decisions get the workflow task timeout.** A SQLite decision had
+no wall-clock budget, so it never timed out and never recorded
+`harvest.workflow.task_timeout`. `SqliteRuntime::set_workflow_task_timeout`
+and `set_poison_pill_threshold` now take the values of `WorkerConfig`,
+with the same defaults. A decision past the budget is cut off, and the
+run stays `RUNNING` for the next drive. Each cut records the metric and
+adds one strike. The cut at the threshold fails the run with a
+`WorkflowTaskTimeout` dead letter, as a Postgres quarantine does. The
+rules now live in `autumn_harvest::workflow_task_timeout`, and the Postgres
+worker calls them too. The budget bounds the poll of the body only. A
+decision of the task market and the plugin wiring of the two settings are
+not ported yet. Tests: the `workflow_task_timeout` suite of the SQLite
+crate and the unit tests of `workflow_task_timeout.rs`.
