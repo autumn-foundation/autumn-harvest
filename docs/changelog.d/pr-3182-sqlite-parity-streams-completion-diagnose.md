@@ -1954,6 +1954,31 @@ results, the query status and the unfinished count moved to
 `workflow_completed_with_unfinished_updates_emits_metric` and
 `a_run_with_resolved_updates_records_no_unfinished_handler`.
 
+**SQLite records the pause, trigger and throttle metrics.** SQLite
+recorded no `harvest.workflow.paused`, no `harvest.workflow.pause_duration`,
+no `harvest_activity_pause_actions_total`, no
+`harvest.schedule.manual_trigger`, no `harvest.schedule.fire_attempts`, no
+`harvest.workflow.start_throttled` and no `harvest.rate_limit.throttled`.
+Postgres records each one. Now a pause or a resume that changes a run
+records its metric after the commit, and so does an automatic resume. The
+plugin activity pause routes record each hold change. Each manual trigger
+records its Postgres outcome. Each fire of a due slot records a `claimed`
+attempt. Each held start records a throttled start, and each claim that
+waits for a rate token records a throttle. The pause gates, the
+unregistered activity bucket and the outcome names moved to
+`autumn_harvest::telemetry`, and both backends use them. SQLite still
+records no rate-limit gauge, because it has no bucket sampler. Tests:
+`a_pause_and_a_resume_record_their_metrics_once`,
+`an_auto_resume_records_the_pause_duration`,
+`a_manual_trigger_records_its_outcome`,
+`a_held_and_an_exhausted_trigger_record_their_outcomes`,
+`a_due_slot_records_one_claimed_fire_attempt`,
+`a_held_slot_records_a_throttled_start`,
+`a_held_start_records_a_throttled_start`,
+`a_task_with_no_rate_token_records_a_throttle`,
+`a_hold_change_counts_once_with_the_activity_name` and
+`an_unregistered_name_counts_under_the_sentinel`.
+
 **SQLite: the queue reads and the diagnosis read the task market.** A
 task that a driver hands to the task market of a slot fleet stays
 `RUNNING` in its file, but no process may hold it yet. The scaling

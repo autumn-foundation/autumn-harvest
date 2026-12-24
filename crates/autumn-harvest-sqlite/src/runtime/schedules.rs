@@ -355,7 +355,33 @@ impl SqliteRuntime {
     ///   workflow. The call spends no slot of the run budget.
     /// - [`SqliteError::Corrupt`] or [`SqliteError::Sqlite`]: a stored value
     ///   does not parse, or the write fails.
+    ///
+    /// Each call records `harvest.schedule.manual_trigger` with its outcome,
+    /// as the Postgres route does. See [`trigger_outcome`].
     pub fn trigger_schedule(
+        &mut self,
+        workflow_name: &str,
+        force: bool,
+        overlap: Option<OverlapPolicy>,
+    ) -> SqliteResult<ScheduleTrigger> {
+        let result = self.trigger_schedule_once(workflow_name, force, overlap);
+        if matches!(result, Ok(ScheduleTrigger::Deferred { .. })) {
+            self.metrics.record_start_throttled(workflow_name);
+        }
+        let throttled = self
+            .workflow_policies
+            .get(workflow_name)
+            .is_some_and(|policy| policy.admission().throttle.is_some());
+        if let Some(outcome) = trigger_outcome(&result, throttled) {
+            self.metrics
+                .record_schedule_manual_trigger(workflow_name, outcome);
+        }
+        result
+    }
+
+    /// The body of [`trigger_schedule`](Self::trigger_schedule), with no
+    /// metric.
+    fn trigger_schedule_once(
         &mut self,
         workflow_name: &str,
         force: bool,
@@ -471,5 +497,33 @@ impl SqliteRuntime {
             exec_id: outcome.exec_id,
             workflow_id,
         })
+    }
+}
+
+/// The `outcome` label of a manual trigger that ended with `result`, as the
+/// Postgres route names it. `throttled` tells whether the workflow has a
+/// start throttle.
+///
+/// An unknown schedule and an admission gate record no outcome, as on
+/// Postgres. A gate records `harvest.admission.blocked` instead. The
+/// Postgres route checks the input cap of a throttled trigger itself, as
+/// `rejected_oversized_input`. Without a throttle, the start meets the cap,
+/// so a refusal is a failed start. Each other error is a failed start too.
+const fn trigger_outcome(
+    result: &SqliteResult<ScheduleTrigger>,
+    throttled: bool,
+) -> Option<&'static str> {
+    use autumn_harvest::telemetry as t;
+    match result {
+        Ok(ScheduleTrigger::Fired { .. }) => Some(t::MANUAL_TRIGGER_FIRED),
+        Ok(ScheduleTrigger::SkippedOverlap { .. }) => Some(t::MANUAL_TRIGGER_SKIPPED_OVERLAP),
+        Ok(ScheduleTrigger::Deferred { .. }) => Some(t::MANUAL_TRIGGER_DEFERRED),
+        Ok(ScheduleTrigger::Paused) => Some(t::MANUAL_TRIGGER_REJECTED_PAUSED),
+        Ok(ScheduleTrigger::Exhausted) => Some(t::MANUAL_TRIGGER_REJECTED_EXHAUSTED),
+        Err(SqliteError::ScheduleNotFound(_) | SqliteError::AdmissionBlocked { .. }) => None,
+        Err(SqliteError::PayloadTooLarge { .. }) if throttled => {
+            Some(t::MANUAL_TRIGGER_REJECTED_OVERSIZED_INPUT)
+        }
+        Err(_) => Some(t::MANUAL_TRIGGER_START_FAILED),
     }
 }

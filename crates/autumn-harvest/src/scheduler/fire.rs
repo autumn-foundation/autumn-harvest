@@ -220,7 +220,10 @@ pub async fn claim_and_fire_workflow_schedule(
     .map_err(crate::error::database_error)?;
 
     if claim_rows_affected == 0 {
-        metrics.record_schedule_fire_attempt(snapshot_wf_name, "lost_race");
+        metrics.record_schedule_fire_attempt(
+            snapshot_wf_name,
+            crate::telemetry::FIRE_ATTEMPT_LOST_RACE,
+        );
         tracing::debug!(
             schedule_id = %snapshot.id,
             workflow_name = %snapshot_wf_name,
@@ -228,7 +231,7 @@ pub async fn claim_and_fire_workflow_schedule(
         );
         return Ok(());
     }
-    metrics.record_schedule_fire_attempt(snapshot_wf_name, "claimed");
+    metrics.record_schedule_fire_attempt(snapshot_wf_name, crate::telemetry::FIRE_ATTEMPT_CLAIMED);
 
     // Chaos: kill/delay after the HA claim UPDATE commits but before the fire —
     // the #350 window where the claiming replica crashes mid-fire. The 30 s
