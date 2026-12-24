@@ -557,9 +557,11 @@ of the new run, as Postgres matches the resolved queue of each producer:
   type, else `default`. The target run gets the same queue. The trigger
   reads the schedule in its own file first. Slot mode keeps each workflow
   schedule in the file of the default slot. So a miss in another file reads
-  that file through the fleet probe, as Postgres reads the default shard. A
-  default slot of another host cannot be read, so such a trigger takes
-  `default`.
+  that file through the fleet probe, as Postgres reads the default shard.
+  With ownership on, the probe reads a default slot of another host through
+  `SlotFileOccupancy::set_remote_schedule_queue`. The plugin sends that read
+  through the control inbox, with a bound of two seconds. A read with no
+  answer is a lookup error, so the trigger takes `default`, as on Postgres.
 
 The shard is the slot of a slot file, else 0. An `owner` gate
 matches the `owner` of the workflow type, or of the DAG. The expiry uses
@@ -570,8 +572,16 @@ Postgres keeps its gates in one store on the default shard, and a start on
 each shard reads that store. `set_gate_store` gives a file the same store:
 each producer then reads the gates of the store beside the gates of its own
 file. `FileGateStore` reads the gates of another Harvest file, read only.
-The plugin gives each slot file and each tenant file the store of its
-control file. A store that does not answer fails closed, as on Postgres:
+`FleetGateStore` keeps the gates of a fleet in the table
+`harvest_fleet_admission_gates` of the control database. Its create, lift
+and list follow the rules of a Harvest file. A fleet app with a control
+database file gives that store to each slot file, each tenant file and the
+control file. Each host of a fleet shares the control database, so a gate
+binds the files of every host, and each host lists one gate set. The
+control file moves its own gates there at its open, with their ids, then
+keeps each one as lifted. A fleet with no control database file gives each
+file the store of its control file. A store that does not answer fails
+closed, as on Postgres:
 
 - A fresh start is refused with the sentinel gate: the nil gate id and the
   reason `UNREAD_GATE_REASON`. The caller retries, as the Postgres

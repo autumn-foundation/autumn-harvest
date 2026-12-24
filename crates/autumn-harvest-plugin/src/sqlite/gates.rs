@@ -2,15 +2,23 @@
 //!
 //! Each route keeps its Postgres path, status codes and body. The list is
 //! open to each caller, as on Postgres. A create and a lift need harvest
-//! admin. The gates live in the Harvest file, and each start producer of the
-//! runtime reads them in its start transaction.
+//! admin. Each start producer of the runtime reads the gates in its start
+//! transaction.
+//!
+//! A fleet app keeps its gates on the control database, which each host
+//! shares, as Postgres keeps them on the default shard. So a route of any
+//! host creates, lifts and lists the same gates. A write that the control
+//! database refuses answers `503`, and no host applies it. One file, or a
+//! request of one tenant file, keeps the gates in the Harvest file.
 
 // An audit route label names an axum path parameter, not a format argument.
 #![allow(clippy::literal_string_with_formatting_args)]
 
-use autumn_harvest::admission_gate::{AdmissionGateView, GateScope};
+use std::sync::Arc;
+
+use autumn_harvest::admission_gate::{AdmissionGate, AdmissionGateView, GateScope};
 use autumn_harvest::audit::{OP_GATE_CREATE, OP_GATE_LIFT, TARGET_GATE};
-use autumn_harvest_sqlite::{SqliteError, admission_producer_contract};
+use autumn_harvest_sqlite::{FleetGateStore, SqliteError, admission_producer_contract};
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
 use axum::Json;
@@ -72,14 +80,88 @@ fn bad_request(message: &str) -> Response {
     (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response()
 }
 
+/// The gate store of the fleet, for a request that names no file.
+///
+/// One file has no such store, and an app with no control database file
+/// has none either. A request of one tenant file gets `None` too, because
+/// that file keeps its own gates.
+fn fleet_store(state: &ApiState) -> Option<Arc<FleetGateStore>> {
+    if super::api::request_file().is_some() {
+        return None;
+    }
+    state.gates.get().cloned()
+}
+
+/// Run `job` on the gate store of the fleet, off the async workers.
+///
+/// A refusal of the gate rules keeps its error. Any other error means that
+/// the control database did not answer, so it becomes a `503`.
+async fn on_store<T: Send + 'static>(
+    store: Arc<FleetGateStore>,
+    job: impl FnOnce(&FleetGateStore) -> Result<T, SqliteError> + Send + 'static,
+) -> Result<T, HarvestSqliteError> {
+    let answer = tokio::task::spawn_blocking(move || job(&store))
+        .await
+        .map_err(|error| unanswered(&error))?;
+    answer.map_err(|error| match error {
+        SqliteError::InvalidGate(_) | SqliteError::GateLimitReached { .. } => {
+            HarvestSqliteError::Sqlite(error)
+        }
+        other => unanswered(&other),
+    })
+}
+
+/// The `503` of a gate store that did not answer.
+fn unanswered(error: &dyn std::fmt::Display) -> HarvestSqliteError {
+    HarvestSqliteError::Remote {
+        status: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+        message: format!(
+            "the admission gate store of the control database did not answer: {error}"
+        ),
+    }
+}
+
+/// The gates that are not lifted, oldest first: those of the fleet store,
+/// else those of the file of the request.
+///
+/// # Errors
+///
+/// Returns the HTTP form of a store or a file that does not answer.
+pub(super) async fn listed_gates(state: &ApiState) -> Result<Vec<AdmissionGate>, AutumnError> {
+    match fleet_store(state) {
+        Some(store) => on_store(store, FleetGateStore::gates).await,
+        None => {
+            state
+                .handle()?
+                .read(autumn_harvest_sqlite::SqliteReader::admission_gates)
+                .await
+        }
+    }
+    .map_err(map_error)
+}
+
+/// Lift the gate `id` in the fleet store, else in the file of the request.
+/// The answer says whether a live gate was lifted.
+///
+/// # Errors
+///
+/// Returns the error of a store or a file that does not answer.
+pub(super) async fn lift_gate(
+    state: &ApiState,
+    id: uuid::Uuid,
+    actor: String,
+) -> Result<bool, AutumnError> {
+    match fleet_store(state) {
+        Some(store) => on_store(store, move |store| store.lift_gate(id, &actor)).await,
+        None => state.handle()?.forward(LiftGate { id, actor }).await,
+    }
+    .map_err(map_error)
+}
+
 /// `GET /admin/gates`: the gates that are not lifted, and the producer
 /// contract of this backend.
 async fn list(State(state): State<ApiState>) -> Result<Response, AutumnError> {
-    let gates = state
-        .handle()?
-        .read(autumn_harvest_sqlite::SqliteReader::admission_gates)
-        .await
-        .map_err(map_error)?;
+    let gates = listed_gates(&state).await?;
     let views: Vec<AdmissionGateView> = gates.into_iter().map(AdmissionGateView::from).collect();
     let body = json!({ "gates": views, "producers": admission_producer_contract() });
     Ok((StatusCode::OK, Json(body)).into_response())
@@ -97,22 +179,36 @@ async fn create(
             "scope_kind 'fleet' must not include a scope_value",
         ));
     }
-    if GateScope::from_db(&body.scope_kind, body.scope_value.as_deref()).is_none() {
+    let Some(scope) = GateScope::from_db(&body.scope_kind, body.scope_value.as_deref()) else {
         return Ok(bad_request(&format!(
             "unknown scope_kind '{}'",
             body.scope_kind
         )));
-    }
-    let (actor, _, _) = crate::api::audit_context(&headers, &state.flags);
-    let write = CreateGate {
-        scope_kind: body.scope_kind,
-        scope_value: body.scope_value,
-        reason: body.reason,
-        message: body.message,
-        actor,
-        expires_at: body.expires_at,
     };
-    let created = state.handle()?.forward(write).await;
+    let (actor, _, _) = crate::api::audit_context(&headers, &state.flags);
+    let created = if let Some(store) = fleet_store(&state) {
+        let SqliteCreateGateRequest {
+            reason,
+            message,
+            expires_at,
+            ..
+        } = body;
+        on_store(store, move |store| {
+            store.create_gate(&scope, &reason, message.as_deref(), &actor, expires_at)
+        })
+        .await
+        .map(AdmissionGateView::from)
+    } else {
+        let write = CreateGate {
+            scope_kind: body.scope_kind,
+            scope_value: body.scope_value,
+            reason: body.reason,
+            message: body.message,
+            actor,
+            expires_at: body.expires_at,
+        };
+        state.handle()?.forward(write).await
+    };
     match created {
         Ok(gate) => {
             let id = gate.id.to_string();
@@ -155,11 +251,7 @@ async fn lift(
     Path(GateParams { id }): Path<GateParams>,
 ) -> Result<Response, AutumnError> {
     let (actor, _, _) = crate::api::audit_context(&headers, &state.flags);
-    let lifted = state
-        .handle()?
-        .forward(LiftGate { id, actor })
-        .await
-        .map_err(map_error)?;
+    let lifted = lift_gate(&state, id, actor).await?;
     if lifted {
         let id = id.to_string();
         let row = Audit {

@@ -1,10 +1,10 @@
 //! The admission gates over the slot files.
 //!
 //! Postgres keeps its gates in one store on the default shard, and each
-//! start producer of every shard reads that store. Slot mode keeps them in
-//! the control file, and each producer of a slot file reads the control
-//! file. So a gate that the admin route sets blocks a run that lands in any
-//! slot file, and a lift frees each slot file. The tests mirror
+//! start producer of every shard reads that store. Slot mode keeps them on
+//! the control database, and each producer of a slot file reads them there.
+//! So a gate that the admin route sets blocks a run that lands in any slot
+//! file, and a lift frees each slot file. The tests mirror
 //! `admission_gate_authoritative_localpg.rs`.
 
 use super::*;
@@ -258,7 +258,7 @@ async fn a_control_gate_holds_the_code_schedule_of_a_slot_file() {
     stop(host).await;
 }
 
-/// A queue gate of the control file matches the queue of a start that lands
+/// A queue gate of the control route matches the queue of a start that lands
 /// in a slot file. A Postgres shard matches the queue of its start. A
 /// gate on `billing` refuses a start on `billing` and admits one on
 /// `default`. A gate on `default` admits a start on `billing`.

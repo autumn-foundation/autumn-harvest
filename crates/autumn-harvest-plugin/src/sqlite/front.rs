@@ -562,6 +562,9 @@ front_writes! {
     CreateGate(forwarded::CreateGate),
     /// `DELETE /admin/gates/{id}`.
     LiftGate(forwarded::LiftGate),
+    /// The schedule queue of a completion trigger target, in the default
+    /// slot file of another host.
+    ScheduleQueue(forwarded::ScheduleQueue),
     /// `POST /calendars`.
     CreateCalendar(forwarded::CreateCalendar),
     /// `PUT /calendars/{name}`.

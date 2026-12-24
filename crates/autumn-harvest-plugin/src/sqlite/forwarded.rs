@@ -842,6 +842,34 @@ impl Forward for LiftGate {
     }
 }
 
+/// The task queue of the schedule of a workflow type, read in a file that
+/// another host drives.
+///
+/// Slot mode keeps each workflow schedule in the default slot file. A
+/// completion trigger with no queue takes the queue of the schedule of its
+/// target, as a Postgres trigger reads it on the default shard. With
+/// ownership on, another host can own that file, so the read goes to it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduleQueue {
+    pub workflow_name: String,
+}
+
+impl Forward for ScheduleQueue {
+    type Output = Option<String>;
+    const READ: bool = true;
+
+    /// A file that does not exist has no schedule row.
+    fn absent(&self) -> Result<Self::Output, HarvestSqliteError> {
+        Ok(None)
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { workflow_name } = self;
+        file.read(move |reader| reader.schedule_queue(&workflow_name))
+            .await
+    }
+}
+
 /// The create of a custom calendar.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateCalendar {

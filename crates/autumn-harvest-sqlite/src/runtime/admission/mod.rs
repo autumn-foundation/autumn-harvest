@@ -10,6 +10,7 @@
 
 mod admit;
 mod deferred;
+mod fleet_gates;
 pub(super) mod gate;
 mod quota;
 pub mod status;
@@ -36,6 +37,7 @@ use super::outcome::StartOutcome;
 pub(in crate::runtime) use admit::{
     SlotGate, SlotRun, gate_slot, give_back_slot, is_throttled, slot_is_held,
 };
+pub use fleet_gates::{FLEET_GATES_DDL, FleetGateStore};
 pub use gate::{FileGateStore, GateStore, UNREAD_GATE_REASON, producer_contract};
 pub(in crate::runtime) use quota::enforce_history_bytes;
 pub use quota::llm_budget;

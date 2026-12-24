@@ -102,8 +102,16 @@ async fn a_workflow_gate_of_one_host_binds_the_slot_files_of_another() {
         }),
     )
     .await;
-    assert_eq!(listed(&a.client).await, [gate.clone()], "host a");
-    assert_eq!(listed(&b.client).await, [gate.clone()], "host b");
+    assert_eq!(
+        listed(&a.client).await,
+        std::slice::from_ref(&gate),
+        "host a"
+    );
+    assert_eq!(
+        listed(&b.client).await,
+        std::slice::from_ref(&gate),
+        "host b"
+    );
     let answer = try_start(&b.client, &id_on(slot, "gated"), None).await;
     assert_blocked(&answer, &gate);
 
@@ -155,7 +163,11 @@ async fn a_gate_created_while_a_host_is_down_binds_it_at_its_boot() {
         &Options::replicated("host-b").owning("8192-16383"),
     );
     let (slot, _) = slot_key();
-    assert_eq!(listed(&b.client).await, [gate.clone()], "host b");
+    assert_eq!(
+        listed(&b.client).await,
+        std::slice::from_ref(&gate),
+        "host b"
+    );
     let answer = try_start(&b.client, &id_on(slot, "late"), None).await;
     assert_blocked(&answer, &gate);
     a.close_all().await;
@@ -185,7 +197,11 @@ async fn a_create_that_cannot_reach_the_fleet_gate_store_fails_closed() {
     assert_eq!(answer.0, 201, "{}", answer.1);
 
     let gate = create_gate(&a.client, &body).await;
-    assert_eq!(listed(&b.client).await, [gate.clone()], "host b");
+    assert_eq!(
+        listed(&b.client).await,
+        std::slice::from_ref(&gate),
+        "host b"
+    );
     let answer = try_start(&b.client, &id_on(slot, "retried"), None).await;
     assert_blocked(&answer, &gate);
     a.close_all().await;

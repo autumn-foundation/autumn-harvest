@@ -9,7 +9,6 @@
 use autumn_harvest::admission_gate::AdmissionGate;
 use autumn_harvest::audit::{OP_GATE_LIFT, SOURCE_UI, STATUS_SUCCEEDED, TARGET_GATE};
 use autumn_harvest::models::AdmissionGateRow;
-use autumn_harvest_sqlite::SqliteReader;
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
 use axum::extract::{Path, State};
@@ -18,8 +17,7 @@ use axum::response::Redirect;
 use maud::Markup;
 use serde::Deserialize;
 
-use super::super::api::{ApiState, map_error};
-use super::super::forwarded::LiftGate;
+use super::super::api::ApiState;
 use super::super::ops::{Audit, AuditOutcome, audit_outcome};
 
 /// The actor of a lift from the page, as on Postgres.
@@ -50,11 +48,7 @@ fn row_of(gate: AdmissionGate) -> AdmissionGateRow {
 
 /// `GET ui/admin/gates`: the gates that are not lifted, oldest first.
 pub(super) async fn list(State(state): State<ApiState>) -> Result<Markup, AutumnError> {
-    let gates = state
-        .handle()?
-        .read(SqliteReader::admission_gates)
-        .await
-        .map_err(map_error)?;
+    let gates = super::super::gates::listed_gates(&state).await?;
     let rows: Vec<AdmissionGateRow> = gates.into_iter().map(row_of).collect();
     Ok(crate::ui::render_gates_page(&rows))
 }
@@ -70,14 +64,8 @@ pub(super) async fn lift(
     Path(GateParams { id }): Path<GateParams>,
 ) -> Redirect {
     let back = Redirect::to(crate::ui::GATE_LIST_FROM_LIFT);
-    let Ok(handle) = state.handle() else {
-        return back;
-    };
-    let write = LiftGate {
-        id,
-        actor: UI_ACTOR.to_owned(),
-    };
-    if matches!(handle.forward(write).await, Ok(true)) {
+    let lifted = super::super::gates::lift_gate(&state, id, UI_ACTOR.to_owned()).await;
+    if matches!(lifted, Ok(true)) {
         let id = id.to_string();
         let row = Audit {
             operation: OP_GATE_LIFT,

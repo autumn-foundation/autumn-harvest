@@ -55,6 +55,10 @@ use super::wake::{WakeBook, WakeReport};
 /// How long a caller waits for a tenant driver that another task starts.
 const START_WAIT: Duration = Duration::from_secs(10);
 
+/// How long a driver waits for another host to answer a read of the
+/// default slot file. The wait blocks the driver thread.
+const REMOTE_READ: Duration = Duration::from_secs(2);
+
 /// The files that a delete removes with a Harvest file: the SQLite
 /// sidecars and the replica records.
 ///
@@ -422,6 +426,72 @@ impl HarvestFleet {
             return Err(refusal);
         };
         self.front_of(&key, false)
+    }
+
+    /// Let the slot probe read the schedule queue of the default slot when
+    /// another host owns that slot.
+    ///
+    /// A completion trigger with no queue takes the queue of the schedule of
+    /// its target. Slot mode keeps that schedule in the default slot file,
+    /// as Postgres keeps it on the default shard. The probe reads a file of
+    /// this host directly. For a slot of another host, it sends a read
+    /// through the inbox, and the owner answers it from a reader of the file.
+    /// A fleet of tenant files has no default slot, so this does nothing.
+    pub(crate) fn reach_default_slot_schedules(&self) {
+        let Placement::Slot {
+            router, occupancy, ..
+        } = &self.shared.placement
+        else {
+            return;
+        };
+        let Some(key) = u16::try_from(router.default_shard().as_i32())
+            .ok()
+            .and_then(|slot| FleetDbKey::slot(slot).ok())
+        else {
+            return;
+        };
+        // A weak link: the probe lives inside the fleet that it reads.
+        let shared = Arc::downgrade(&self.shared);
+        occupancy.set_remote_schedule_queue(Box::new(move |workflow_name| {
+            let shared = shared
+                .upgrade()
+                .ok_or_else(|| "the slot fleet has stopped".to_owned())?;
+            Self { shared }.remote_schedule_queue(&key, workflow_name)
+        }));
+    }
+
+    /// The schedule queue of `workflow_name` in the file `key` of another
+    /// host, through the inbox.
+    ///
+    /// The probe runs on the driver thread inside a terminal transaction, so
+    /// the read blocks that thread. [`REMOTE_READ`] bounds it. The owner
+    /// answers from a reader of the file, never from its driver. So two
+    /// hosts that read each other do not wait on each other.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the owner does not answer in time, or when
+    /// the runtime cannot block this thread.
+    fn remote_schedule_queue(
+        &self,
+        key: &FleetDbKey,
+        workflow_name: &str,
+    ) -> Result<Option<String>, String> {
+        let tokio = tokio::runtime::Handle::try_current().map_err(|error| error.to_string())?;
+        if tokio.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+            return Err("a read of another host needs the multi-thread runtime".to_owned());
+        }
+        let file = self
+            .front_of(key, false)
+            .map_err(|error| error.to_string())?;
+        let read = super::forwarded::ScheduleQueue {
+            workflow_name: workflow_name.to_owned(),
+        };
+        tokio::task::block_in_place(|| {
+            tokio.block_on(tokio::time::timeout(REMOTE_READ, file.forward(read)))
+        })
+        .map_err(|_| format!("the owner of {key} did not answer in time"))?
+        .map_err(|error| error.to_string())
     }
 
     /// `opened`, or a front handle when another process drives the file.

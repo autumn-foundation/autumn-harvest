@@ -99,6 +99,9 @@ pub struct ApiState {
     /// The inbox of the control database. The startup hook fills it when
     /// the app has a control database, with one file or with many.
     pub(crate) inbox: Arc<OnceLock<Arc<super::inbox::Inbox>>>,
+    /// The gate store of a fleet on the control database. The startup hook
+    /// fills it when the app has a fleet and a control database file.
+    pub(crate) gates: Arc<OnceLock<Arc<autumn_harvest_sqlite::FleetGateStore>>>,
     /// The flags that the #1802 mutation gate reads.
     pub flags: HarvestApiState,
 }
