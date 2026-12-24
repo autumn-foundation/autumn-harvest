@@ -801,6 +801,28 @@ pub enum SqliteError {
         details: String,
     },
 
+    /// A decision of the run passed the workflow task budget, and the drive
+    /// cut it off (issue #494).
+    ///
+    /// The cut writes nothing, and the run stays `RUNNING`. The next drive
+    /// decides again from the same history, as a Postgres worker claims the
+    /// re-pended task again. The strike that reaches
+    /// [`SqliteRuntime::poison_pill_threshold`](crate::SqliteRuntime::poison_pill_threshold)
+    /// fails the run instead. That drive returns a normal
+    /// [`RunState::Failed`](crate::RunState::Failed), not this error.
+    #[error(
+        "execution {execution_id}: the decision passed the workflow task budget of \
+         {timeout_secs}s and was cut off (strike {strikes}; the run stays RUNNING)"
+    )]
+    WorkflowTaskTimedOut {
+        /// The run of the cut decision. It is still `RUNNING`.
+        execution_id: ExecutionId,
+        /// The consecutive cut decisions of the run, this one included.
+        strikes: i32,
+        /// The effective budget in whole seconds, as the dead letter holds it.
+        timeout_secs: u64,
+    },
+
     /// The run has no query handler with this name (issue #2022).
     ///
     /// The replay registers every query that the workflow reaches before its

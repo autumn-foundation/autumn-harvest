@@ -452,6 +452,18 @@ impl SqliteRuntime {
         Ok(RunState::Failed(error.to_owned()))
     }
 
+    /// [`seal_failed`](Self::seal_failed) at `now`, with the dead letter of
+    /// the run in the same transaction.
+    pub(super) fn seal_failed_with_dead_letter(
+        &mut self,
+        exec: ExecutionId,
+        event: &WorkflowEvent,
+        error: &str,
+        now: i64,
+    ) -> SqliteResult<()> {
+        self.seal_failed_with(exec, event, error, now, now, DeadLetter::Write)
+    }
+
     /// Plan the staged signals of `exec` within the room the history caps
     /// leave after `count` events and `bytes` stored bytes (issue #2020).
     pub(super) fn plan_ingest(

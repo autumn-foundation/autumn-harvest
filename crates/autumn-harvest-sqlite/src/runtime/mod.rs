@@ -65,6 +65,7 @@ mod start_tx;
 mod successor;
 mod superseded_runs;
 mod support;
+mod task_timeout;
 mod terminal;
 mod triage;
 mod updates;
@@ -167,6 +168,20 @@ pub struct SqliteRuntime {
     /// Any non-panic outcome clears it, so only *consecutive* panics count
     /// against [`WORKFLOW_PANIC_MAX_ATTEMPTS`](outcome::WORKFLOW_PANIC_MAX_ATTEMPTS).
     workflow_panic_strikes: HashMap<ExecutionId, u32>,
+    /// The workflow task timeout, as `WorkerConfig::workflow_task_timeout`
+    /// sets it on Postgres. `ZERO` turns the budget off. See
+    /// [`task_timeout`].
+    workflow_task_timeout: std::time::Duration,
+    /// The strikes that fail a run, as `WorkerConfig::poison_pill_threshold`
+    /// sets them on Postgres. `0` or less never fails a run.
+    poison_pill_threshold: i32,
+    /// Consecutive cut decisions, by run. It is in-process and resets on
+    /// restart, like the strike map of the Postgres worker. A decision
+    /// within the budget clears the strikes of its run.
+    workflow_task_timeout_strikes: HashMap<ExecutionId, i32>,
+    /// Set when the cycle that runs now fails its run for its strikes. That
+    /// end records a terminal and no duration, as a Postgres quarantine does.
+    cycle_quarantined: bool,
     /// The deliveries of the decision cycle that runs now. The drive
     /// records their metrics once the cycle ends. See
     /// [`engine_metrics::CycleWatch`].
