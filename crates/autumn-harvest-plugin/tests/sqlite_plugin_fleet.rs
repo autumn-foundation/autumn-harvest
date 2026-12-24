@@ -603,6 +603,74 @@ async fn the_rate_limit_routes_serve_each_tenant_file() {
     fx.fleet.close_all().await;
 }
 
+/// Post a gate of `tenant_flow` to `path`, and return its id.
+async fn gate_tenant_flow(client: &TestClient, path: &str, reason: &str) -> String {
+    let response = client
+        .post(path)
+        .json(&json!({
+            "scope_kind": "workflow_name",
+            "scope_value": "tenant_flow",
+            "reason": reason,
+        }))
+        .send()
+        .await;
+    response.assert_status(201);
+    let body: Value = response.json();
+    body["id"].as_str().expect("a gate id").to_owned()
+}
+
+/// The status and the body of a start of `tenant_flow` on `tenant`.
+async fn try_start(client: &TestClient, tenant: &str) -> (u16, Value) {
+    let response = client
+        .post(&format!(
+            "/harvest/tenants/{tenant}/workflows/tenant_flow/start"
+        ))
+        .json(&json!({ "input": false }))
+        .send()
+        .await;
+    let status = response.status.as_u16();
+    (
+        status,
+        serde_json::from_slice(&response.body).unwrap_or(Value::Null),
+    )
+}
+
+/// A gate that the control route sets blocks a start in each tenant file.
+/// The one Postgres gate store binds a start of each tenant alike. A lift
+/// frees the start. A gate that a tenant route sets binds that tenant file
+/// only.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_control_gate_blocks_a_start_in_each_tenant_file() {
+    let fx = boot("dev");
+    provision(&fx.fleet, &["acme", "bee"]).await;
+    let id = gate_tenant_flow(&fx.client, "/harvest/admin/gates", "freeze").await;
+    for tenant in ["acme", "bee"] {
+        assert_eq!(
+            try_start(&fx.client, tenant).await,
+            (
+                503,
+                json!({ "error": "admission blocked", "gate_id": id, "reason": "freeze" })
+            ),
+            "{tenant}"
+        );
+    }
+    fx.client
+        .delete(&format!("/harvest/admin/gates/{id}"))
+        .send()
+        .await
+        .assert_ok();
+    let exec = start(&fx.client, "acme", false).await;
+    completed(&fx.client, "acme", &exec).await;
+
+    let own = gate_tenant_flow(&fx.client, "/harvest/tenants/acme/admin/gates", "acme only").await;
+    let (status, body) = try_start(&fx.client, "acme").await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["gate_id"], own.as_str(), "{body}");
+    let (status, body) = try_start(&fx.client, "bee").await;
+    assert_eq!(status, 201, "a tenant gate binds its own file only: {body}");
+    fx.fleet.close_all().await;
+}
+
 /// One request, sent to the control route and to the same route of tenant
 /// `acme`. Each tenant route reads its parameters by name, so it answers
 /// as the control route does. Returns the shared status.

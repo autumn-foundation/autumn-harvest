@@ -10,7 +10,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use autumn_harvest::admission_gate::{AdmissionGate, GateScope, MAX_ACTIVE_GATES};
+use autumn_harvest::admission_gate::{
+    AdmissionGate, GateScope, MAX_ACTIVE_GATES, sentinel_gate_id,
+};
 use autumn_harvest::batch_start::{BatchStartItem, BatchStartItemStatus};
 use autumn_harvest::fork_plan::WorkflowForkRequest;
 use autumn_harvest::policy::{Schedule, WorkflowSchedule};
@@ -19,8 +21,9 @@ use autumn_harvest::telemetry::MetricsRecorder;
 use autumn_harvest::{UpdateId, WorkflowIdReusePolicy};
 use autumn_harvest_sqlite::{
     Admission, BackfillRequest, BatchStartReport, BatchStartRequest, DecisionFilter,
-    ExecutionFilter, ExecutionId, ExecutionSummary, PendingKind, SignalWithStart, SqliteError,
-    SqliteRerunRequest, SqliteRuntime, StartOptions, UpdateWithStart,
+    ExecutionFilter, ExecutionId, ExecutionSummary, FileGateStore, PendingKind, SignalWithStart,
+    SqliteError, SqliteRerunRequest, SqliteRuntime, StartOptions, UNREAD_GATE_REASON,
+    UpdateWithStart,
 };
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -769,4 +772,127 @@ fn the_producer_contract_names_the_sqlite_producers() {
             "outbox",
         ]
     );
+}
+
+// ── The gate store of a fleet ────────────────────────────────────────────────
+
+/// A file runtime that reads the gates of the control file at `control`,
+/// with `infos()` registered and a clock at `T0`.
+fn fleet_file(control: &std::path::Path) -> (SqliteRuntime, super::Clock) {
+    let (mut rt, clock) = runtime(&infos());
+    rt.set_gate_store(Some(Arc::new(FileGateStore::new(control))));
+    (rt, clock)
+}
+
+/// The block of the sentinel gate that a store that does not answer gives.
+#[track_caller]
+fn assert_sentinel<T: std::fmt::Debug>(result: Result<T, SqliteError>) {
+    match result {
+        Err(SqliteError::AdmissionBlocked { gate_id, reason }) => {
+            assert_eq!(gate_id, sentinel_gate_id());
+            assert_eq!(reason, UNREAD_GATE_REASON);
+        }
+        other => panic!("expected the sentinel block, got {other:?}"),
+    }
+}
+
+/// A gate of the control file blocks a start of another file of the fleet.
+/// A Postgres gate on the default shard blocks a start on each shard alike. A
+/// lift on the control file frees the start.
+#[tokio::test]
+async fn a_gate_of_the_control_file_blocks_a_start_of_a_fleet_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("control.harvest.db");
+    let mut control = SqliteRuntime::open(&path).unwrap();
+    let row = gate(&mut control, &by_name("gated_plain"), "freeze");
+    let waiting = gate(&mut control, &by_name("gated_waiting"), "hold");
+    let (mut rt, _clock) = fleet_file(&path);
+
+    assert_blocked(rt.start_workflow("gated_plain", json!(1)), &row);
+    assert_blocked(
+        rt.signal_with_start(signal_with_start("s-1")).map(|_| ()),
+        &waiting,
+    );
+    rt.start_workflow("gated_other", json!(1)).unwrap();
+    assert_eq!(run_count(&rt, "gated_plain"), 0);
+    assert_eq!(run_count(&rt, "gated_waiting"), 0);
+
+    control.lift_admission_gate(row.id.0, "ops").unwrap();
+    let exec = rt.start_workflow("gated_plain", json!(1)).unwrap();
+    rt.run_until_idle().await.unwrap();
+    assert_replays(&rt, exec, &infos()).await;
+}
+
+/// A slot file matches a shard gate with its slot, as a Postgres run
+/// matches with its shard. A gate of another slot does not block it.
+#[tokio::test]
+async fn a_slot_file_matches_a_shard_gate_with_its_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("control.harvest.db");
+    let mut control = SqliteRuntime::open(&path).unwrap();
+    let (mut rt, _clock) = fleet_file(&path);
+    let slots = autumn_harvest::shard_rules::fleet_slot_shards(4).unwrap();
+    rt.claim_shard(slots[1], "slot-04096").unwrap();
+    rt.set_shard_router(Some(autumn_harvest::shard::ShardRouter::new(
+        slots.clone(),
+        slots.clone(),
+        slots[0],
+    )));
+    gate(&mut control, &GateScope::ShardId(0), "slot zero");
+    rt.start_workflow("gated_plain", json!(1)).unwrap();
+
+    let row = gate(&mut control, &GateScope::ShardId(4096), "slot one");
+    assert_blocked(rt.start_workflow("gated_plain", json!(2)), &row);
+}
+
+/// A gate store that does not answer refuses each fresh start with the
+/// sentinel gate, as the fail-closed Postgres cache does. An attach to a
+/// live run is no fresh start, so it passes.
+#[tokio::test]
+async fn an_unread_gate_store_refuses_a_fresh_start_with_the_sentinel() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, _clock) = fleet_file(&dir.path().join("missing.harvest.db"));
+
+    assert_sentinel(rt.start_workflow("gated_plain", json!(1)));
+    assert_sentinel(rt.signal_with_start(signal_with_start("s-1")).map(|_| ()));
+    assert_sentinel(
+        rt.update_with_start(update_with_start("u-1"))
+            .await
+            .map(|_| ()),
+    );
+    assert_eq!(run_count(&rt, "gated_plain"), 0);
+    assert_eq!(run_count(&rt, "gated_waiting"), 0);
+
+    rt.set_gate_store(None);
+    rt.start_workflow("gated_plain", json!(1)).unwrap();
+}
+
+/// A gate store that does not answer fails the fire, so the slot stays due.
+/// No decision skips it, as the Postgres tick skips itself. The pass
+/// reports the error, and the driver tries again after one tick. The slot
+/// fires once the store answers.
+#[tokio::test]
+async fn an_unread_gate_store_keeps_a_schedule_slot_due() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = fleet_file(&dir.path().join("missing.harvest.db"));
+    let schedule =
+        WorkflowSchedule::new("gated_plain", Schedule::Interval(Duration::from_secs(60)))
+            .with_input(json!(7));
+    rt.upsert_schedule(&schedule).unwrap();
+
+    clock.set(60_000);
+    let error = rt.run_until_idle().await.unwrap_err();
+    assert!(matches!(error, SqliteError::Sqlite(_)), "{error:?}");
+    assert_eq!(run_count(&rt, "gated_plain"), 0);
+    let decisions = rt
+        .list_schedule_decisions(&DecisionFilter::new().schedule_name("gated_plain"))
+        .unwrap();
+    assert!(
+        decisions.iter().all(|row| row.decision != "skipped"),
+        "{decisions:?}"
+    );
+
+    rt.set_gate_store(None);
+    rt.run_until_idle().await.unwrap();
+    assert_eq!(run_count(&rt, "gated_plain"), 1, "the kept slot fires");
 }
