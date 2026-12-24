@@ -4825,6 +4825,85 @@ async fn a_front_pacing_write_reaches_every_slot_file() {
     fleet_of(&client).database_fleet().close_all().await;
 }
 
+/// The excluded dates of the calendar `name` in the file at `path`, in date
+/// order. `None` when the file holds no such calendar.
+fn calendar_dates(path: &Path, name: &str) -> Option<Vec<String>> {
+    use rusqlite::OptionalExtension as _;
+    let conn = open_file(path);
+    conn.query_row(
+        "SELECT 1 FROM harvest_calendars WHERE name = ?1",
+        rusqlite::params![name],
+        |_| Ok(()),
+    )
+    .optional()
+    .expect("a calendar read")?;
+    let mut statement = conn
+        .prepare(
+            "SELECT excluded_date FROM harvest_calendar_exclusions \
+             WHERE calendar_name = ?1 ORDER BY excluded_date",
+        )
+        .expect("prepare the date read");
+    let dates = statement
+        .query_map(rusqlite::params![name], |row| row.get(0))
+        .expect("the date read")
+        .collect::<Result<Vec<String>, _>>()
+        .expect("each date");
+    Some(dates)
+}
+
+/// A front creates, fills and deletes a calendar. Each slot file holds a
+/// run first. Each write reaches every slot file and the control file, as
+/// each Postgres calendar write reaches every shard.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_calendar_write_reaches_every_slot_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    drive_every_slot(&client).await;
+    let (status, created) = front.call(
+        "POST",
+        "/harvest/calendars",
+        &json!({ "name": "front-days", "description": "holidays" }),
+    );
+    assert_eq!(status, 201, "{created}");
+    let files: Vec<PathBuf> = fleet_slot_shards(N)
+        .unwrap()
+        .into_iter()
+        .map(|slot| slot_file(&client, slot))
+        .chain([control_file(dir.path())])
+        .collect();
+    for file in &files {
+        assert_eq!(
+            calendar_dates(file, "front-days"),
+            Some(Vec::new()),
+            "{}",
+            file.display()
+        );
+    }
+
+    let dates = json!({ "exclusion_dates": ["2027-01-01", "2027-12-25"] });
+    let path = "/harvest/calendars/front-days";
+    assert_eq!(front.call("PUT", path, &dates), (204, Value::Null));
+    for file in &files {
+        assert_eq!(
+            calendar_dates(file, "front-days"),
+            Some(vec!["2027-01-01".to_owned(), "2027-12-25".to_owned()]),
+            "{}",
+            file.display()
+        );
+    }
+    assert_eq!(front.call("DELETE", path, &Value::Null), (204, Value::Null));
+    for file in &files {
+        assert_eq!(
+            calendar_dates(file, "front-days"),
+            None,
+            "{}",
+            file.display()
+        );
+    }
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
 /// A front sets and clears a fairness weight in each file, as the driver
 /// process does.
 #[tokio::test(flavor = "multi_thread")]
