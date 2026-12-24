@@ -24,7 +24,7 @@ use autumn_harvest::policy::RetryPolicy;
 use autumn_harvest::prelude::*;
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest_sqlite::{
-    ExternalHandoffFilter, RunState, SqliteReader, SqliteRuntime, run_remote_task,
+    ExternalHandoffFilter, RunState, SqliteReader, SqliteRuntime, StartOptions, run_remote_task,
 };
 use serde_json::{Value, json};
 
@@ -488,6 +488,53 @@ async fn an_activity_that_cannot_decode_its_input_fails_the_attempt_and_never_ru
         "{attempts:?}"
     );
     assert_replays(rt.load_history(exec).unwrap(), cc_guarded_flow_info()).await;
+}
+
+/// Mirrors `an_activity_that_cannot_decode_its_headers_fails_the_attempt_and_never_runs`.
+///
+/// A Postgres task row keeps its own copy of the headers, so only its
+/// attempt fails. A `SQLite` task has no header cell. Its activity reads the
+/// headers of its run, so the run fails, as in
+/// `a_workflow_whose_headers_cannot_decode_fails_and_never_runs`. The body
+/// never runs on either backend. A remote task carries its own headers, and
+/// `a_remote_task_whose_headers_do_not_decode_fails_only_its_attempt` covers
+/// that attempt.
+#[tokio::test]
+async fn an_activity_that_cannot_decode_its_headers_fails_the_attempt_and_never_runs() {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path, column_codecs());
+    rt.pause_activity("cc_guarded", "hold", "test").unwrap();
+    let headers = std::collections::HashMap::from([("tier".to_owned(), format!("{PLAIN}tier"))]);
+    let exec = rt
+        .start_workflow_with_options(
+            "cc_guarded_flow",
+            input(),
+            StartOptions::new().context_headers(headers),
+        )
+        .unwrap()
+        .exec_id;
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(!matches!(state, RunState::Completed(_)), "{state:?}");
+    raw(&path)
+        .execute(
+            "UPDATE harvest_executions SET context_headers = ?1 WHERE exec_id = ?2",
+            [foreign_envelope(), exec.to_string()],
+        )
+        .unwrap();
+    rt.resume_activity("cc_guarded").unwrap();
+
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::Failed(_)), "{state:?}");
+    assert_eq!(
+        GUARDED_RUNS.load(Ordering::SeqCst),
+        0,
+        "the body never runs without its headers"
+    );
+    assert_eq!(
+        attempt_cells(&path, "cc_guarded"),
+        [] as [(i64, String); 0],
+        "no attempt runs without the headers"
+    );
 }
 
 /// Mirrors `a_decode_failure_the_policy_skips_is_counted_as_non_retryable`.

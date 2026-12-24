@@ -391,8 +391,9 @@ async fn a_throttled_start_is_ciphertext_and_the_fire_starts_on_plaintext() {
 }
 
 /// Mirrors `a_buffered_batch_payload_is_ciphertext_and_the_fire_starts_on_plaintext`
-/// and `batched_start_headers_are_ciphertext_and_both_start_paths_decode_them`.
-/// Each element holds its own envelope. The flush and the timer fire both
+/// `batched_start_headers_are_ciphertext_and_both_start_paths_decode_them`
+/// and `an_immediate_batch_flush_starts_on_plaintext`. Each element holds
+/// its own envelope. The flush and the timer fire both
 /// start on plaintext.
 #[tokio::test]
 async fn a_batch_is_ciphertext_and_both_start_paths_decode_it() {
@@ -437,7 +438,8 @@ async fn a_batch_is_ciphertext_and_both_start_paths_decode_it() {
     );
 }
 
-/// Mirrors `batch_payloads_stay_in_clear_while_column_encoding_is_off`.
+/// Mirrors `batch_payloads_stay_in_clear_while_column_encoding_is_off` and
+/// `headers_stay_in_clear_while_column_encoding_is_off`.
 #[tokio::test]
 async fn held_starts_stay_clear_while_column_encoding_is_off() {
     let (_dir, path) = temp_db();

@@ -103,6 +103,7 @@ mod retention_trigger_fires;
 mod retry_override;
 mod retry_policy_and_failure_fidelity;
 mod reuse_policy;
+mod run_codec_columns;
 mod review_fixes;
 mod review_fixes_48d54b2;
 mod run_defaults;
