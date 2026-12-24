@@ -126,7 +126,7 @@ pub(super) async fn list(
 
 /// The schedule `{id}` and the handle of its file. A malformed id is a
 /// `400` answer.
-async fn find(
+pub(super) async fn find(
     state: &ApiState,
     raw: &str,
 ) -> Result<Option<(ScheduleSummary, HarvestSqlite)>, AutumnError> {

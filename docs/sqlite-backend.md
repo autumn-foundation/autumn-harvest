@@ -2289,7 +2289,10 @@ let run = rt.describe(started.exec_id)?;
   returns an existing run leaves its memo and its search attributes as they
   are.
 - **Continue-as-new and retry.** The successor keeps the memo and the
-  search attributes, as on Postgres.
+  search attributes, as on Postgres. The successor is a new write, so the
+  memo takes the copy rule of Postgres, `recode_column_for_copy`. With
+  column encoding on, a clear legacy memo is encoded, and an encoded memo
+  is wrapped once. A reset and a fork copy the memo under the same rule.
 
 Limits:
 
@@ -2440,7 +2443,12 @@ While writes encrypt, a cell in clear reads as a change, so the next upsert
 stores it encoded. A `PATCH` without an input keeps the stored envelope.
 
 A held start that does not decode moves back by 30 seconds and starts no
-run, as on Postgres. A full batch that does not decode stays buffered. A
+run, as on Postgres. A full batch that does not decode stays buffered, and
+its fire moves in to 30 seconds from the admission, as on Postgres. So a
+restored key does not wait for `max_wait`. A row that does not decode never
+holds up the next due row. An admission that only appends to a batch reads
+no header. A start that an admission gate refuses needs no encode, and a
+cancel batch job stores no payload, so neither needs the encoder. A
 signal batch job whose payload does not decode stays as it is. A schedule
 input that does not decode only logs a warning, so the pass goes on. Its
 slot stays due, and a restored key fires it.
@@ -3847,9 +3855,9 @@ implementation does not ship. The silent gaps follow the list.
   outliers. A run takes no fairness key and no priority, so the claim
   reads no fairness weight and `PATCH /tasks/{id}` answers `501`. The
   eligibility routes answer `501` too.
-- Sharding and the last Vantage pages: #2949. The build routing page,
-  the schedule run and backfill pages, and the reset, update and agent
-  answer forms of the run page answer `501`. The schedule, DAG, timeline,
+- Sharding and the last Vantage pages: #2949. The build routing page and
+  the reset, update and agent answer forms of the run page answer `501`.
+  The schedule, schedule run history, backfill, DAG, timeline,
   dead-letter, workers and admission gate pages serve, with the cancel,
   terminate, pause, resume and signal forms. The runtime stores,
   replays and redrives dead letters, and the plugin serves their routes.

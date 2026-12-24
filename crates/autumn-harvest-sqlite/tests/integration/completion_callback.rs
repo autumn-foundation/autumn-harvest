@@ -1621,6 +1621,7 @@ async fn a_late_apply_from_an_expired_lease_changes_nothing() {
     assert_eq!(last_status, Some(200));
 }
 
+/// Mirrors `a_callback_body_that_cannot_decode_is_not_posted_and_backs_off`.
 /// A body that does not decode is not sent. The attempt fails and backs
 /// off, as on Postgres.
 #[tokio::test]

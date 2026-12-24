@@ -1647,5 +1647,25 @@ handler and the SQLite handler call one shared page builder. The SQLite run
 list links to the workers page, as the Postgres navigation does. The gates
 page `ui/admin/gates` now serves too. Its lift form lifts a gate, writes the
 Postgres audit row and goes back to the list. `ui/assets/live.js` serves the
-live refresh script. Tests: the workers, gate and live script tests of the
+live refresh script. The run history and backfill pages of a schedule serve
+too, with the shared Postgres page builders. The backfill form runs the
+backfill of the JSON route and writes its audit rows with the source `ui`.
+Tests: the workers, gate, live script and schedule drill-down tests of the
 `ui_parity` suite of `sqlite_plugin`.
+
+**SQLite twins of the Postgres codec failure tests.** The Postgres tests in
+`codec_column_coverage_tests.rs` for the buffered starts, the batch jobs,
+the schedules, a rerun and the copied run rows now have SQLite twins. Two
+twins
+found defects, and both are fixed. A full batch whose flush does not decode
+kept its `max_wait` deadline on SQLite. Its fire now moves in to 30 seconds,
+as on Postgres. A successor, a retry, a reset and a fork copied a clear
+legacy memo in clear on SQLite. The copy now calls the Postgres rule,
+`PayloadCodecs::recode_column_for_copy`, through the SQL function
+`harvest_recode_column`. So a clear memo is encoded, and an encoded memo is
+wrapped once. Tests:
+`a_flush_that_cannot_decode_gets_a_short_deadline_and_keeps_its_elements`,
+`a_successor_of_a_legacy_row_encodes_its_memo`,
+`a_reset_fork_of_a_legacy_row_encodes_input_and_memo` and
+`a_fork_of_a_legacy_row_encodes_input_and_memo`. The other twins guard the
+existing behaviour.
