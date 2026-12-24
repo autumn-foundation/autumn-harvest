@@ -14,7 +14,15 @@
 //! The coverage and the scaling signal read the worker registry on the
 //! control database. A registry row polls a queue when its `queues` list
 //! names it, as a Postgres worker row does. The row covers a shard when its
-//! process drives the file, or may drive it. See [`super::shards`].
+//! process drives the file, or may drive it. See [`super::shards`]. In a
+//! slot fleet, each live row covers each slot. Its process claims a task
+//! of a queue that it serves from the task market of each slot.
+//!
+//! A task that a driver hands to the task market stays `RUNNING` in its
+//! file. Its market row says whether a process holds it. So both reads
+//! count each remote task by that row. A task that waits is backlog and
+//! pending demand. A task that a process holds is in flight. See
+//! [`super::market::claim_state`].
 //!
 //! A driver whose queue list comes from the code serves each queue of its
 //! files. Its row names only the declared queues. So the coverage report
@@ -56,6 +64,7 @@ use uuid::Uuid;
 use super::HarvestSqliteError;
 use super::api::{ApiState, map_error};
 use super::fanout::{ShardFile, write_every_file};
+use super::market::claim_state::{self, ClaimStates, FileCounts};
 use super::ops::{Audit, audit_row};
 use super::shards::Fleet;
 use super::workers::OwnedRow;
@@ -116,6 +125,8 @@ async fn coverage_report(state: &ApiState, query: QueueCoverageQuery) -> QueueCo
     let declared = workers.map(|workers| declared_queues(workers.declared(), filter.as_deref()));
     let fleet = Fleet::of(state);
     let writable = writable_shards(state);
+    let slot_fleet = super::fanout::slot_mode(state);
+    let threshold = state.flags.worker_stale_threshold();
     let mut shards = Vec::new();
     let mut files = super::fanout::files(state, false);
     while let Some(ShardFile { shard_id, file }) = files.next().await {
@@ -127,7 +138,9 @@ async fn coverage_report(state: &ApiState, query: QueueCoverageQuery) -> QueueCo
             shard_id,
             rows: &rows,
             fleet: &fleet,
+            slot_fleet,
             declared: checked,
+            market: workers.map(|workers| (workers.as_ref(), threshold)),
         };
         shards.push(read.observe(file, filter.clone()).await);
     }
@@ -153,18 +166,79 @@ struct CoverageRead<'a> {
     shard_id: i32,
     rows: &'a Result<Vec<OwnedRow>, String>,
     fleet: &'a Fleet,
+    /// Whether the files are the slots of a slot fleet. Each live row then
+    /// covers each slot.
+    slot_fleet: bool,
     /// The declared queues that this shard must poll.
     declared: &'a [String],
+    /// The registry and the stale window that read the market rows of the
+    /// remote tasks. `None` before the registry opens.
+    market: Option<(&'a super::workers::Workers, std::time::Duration)>,
 }
 
 impl CoverageRead<'_> {
     /// Whether a live registry row that covers this shard polls `queue`.
     fn covers(&self, rows: &[OwnedRow], queue: &str) -> bool {
+        if self.slot_fleet {
+            return claim_state::polled(rows, queue);
+        }
         rows.iter().any(|row| {
             worker_is_live(&row.row)
                 && self.fleet.covers(row, self.shard_id)
                 && worker_lists_queue(&row.row, queue)
         })
+    }
+
+    /// `demand` with each remote task of the file that waits in the task
+    /// market. Postgres counts such a task `PENDING`. Its samples follow the
+    /// samples of the file, in publish order, up to the sample cap.
+    async fn with_remote(
+        &self,
+        key: String,
+        mut demand: Vec<QueueDemand>,
+        remote: Vec<autumn_harvest_sqlite::RemoteTaskRow>,
+        filter: Option<&str>,
+    ) -> Result<Vec<QueueDemand>, String> {
+        let remote: Vec<_> = remote
+            .into_iter()
+            .filter(|task| filter.is_none_or(|queue| task.queue == queue))
+            .collect();
+        if remote.is_empty() {
+            return Ok(demand);
+        }
+        let states = match self.market {
+            Some((workers, threshold)) => {
+                ClaimStates::of_files(workers, &BTreeSet::from([key.clone()]), threshold).await?
+            }
+            None => ClaimStates::default(),
+        };
+        for task in remote {
+            if !states.of_task(&key, &task.key).waits() {
+                continue;
+            }
+            let index = demand
+                .iter()
+                .position(|row| row.queue == task.queue)
+                .unwrap_or_else(|| {
+                    demand.push(QueueDemand {
+                        queue: task.queue.clone(),
+                        pending_count: 0,
+                        sample_task_ids: Vec::new(),
+                        sample_exec_ids: Vec::new(),
+                    });
+                    demand.len() - 1
+                });
+            let row = &mut demand[index];
+            row.pending_count += 1;
+            let cap = usize::try_from(autumn_harvest_sqlite::QUEUE_DEMAND_SAMPLE_CAP)
+                .unwrap_or(usize::MAX);
+            if row.sample_task_ids.len() < cap {
+                row.sample_task_ids.push(task.key.task_id);
+                row.sample_exec_ids.push(task.exec_id);
+            }
+        }
+        demand.sort_by(|left, right| left.queue.cmp(&right.queue));
+        Ok(demand)
     }
 
     /// The coverage of the file, as the Postgres shard read gives it.
@@ -178,24 +252,35 @@ impl CoverageRead<'_> {
         let shard_id = self.shard_id;
         let read = match file {
             Err(error) => return ShardCoverage::failed(shard_id, error.to_string()),
-            Ok(None) => Ok((Vec::new(), BTreeSet::new())),
+            Ok(None) => Ok((String::new(), Vec::new(), Vec::new(), BTreeSet::new())),
             Ok(Some(handle)) => {
+                let key = claim_state::key_of(&handle);
+                let now = Timestamp::now();
+                let filter = filter.clone();
                 handle
                     .read(move |reader| {
                         let demand = reader.pending_queue_demand(filter.as_deref())?;
+                        let remote = reader.remote_tasks(now)?;
                         let paused = reader
                             .list_paused_queues()?
                             .into_iter()
                             .map(|row| row.queue_name)
                             .collect::<BTreeSet<_>>();
-                        Ok((demand, paused))
+                        Ok((key, demand, remote, paused))
                     })
                     .await
             }
         };
-        let (demand, paused) = match read {
+        let (key, demand, remote, paused) = match read {
             Ok(read) => read,
             Err(error) => return ShardCoverage::failed(shard_id, error.to_string()),
+        };
+        let demand = match self
+            .with_remote(key, demand, remote, filter.as_deref())
+            .await
+        {
+            Ok(demand) => demand,
+            Err(error) => return ShardCoverage::failed(shard_id, error),
         };
         if demand.is_empty() && self.declared.is_empty() {
             return ShardCoverage::idle(shard_id, Some(BTreeSet::new()));
@@ -273,17 +358,32 @@ async fn queues_scaling(
 /// The scaling signal of each queue, as the Postgres aggregate gives it.
 ///
 /// The task counts add up over each file. A file that fails to read fails
-/// the whole read, as a Postgres shard does. `active_workers` counts each
-/// healthy `Active` registry row that names the queue.
+/// the whole read, as a Postgres shard does. Each remote task counts once,
+/// by its market row. `active_workers` counts each healthy `Active`
+/// registry row that names the queue.
 async fn scaling_signals(state: &ApiState) -> Result<Vec<QueueScalingSignal>, AutumnError> {
     let now = Timestamp::now();
-    let counts = super::fanout::gather(state, |_, handle| async move {
+    let files = super::fanout::gather(state, |_, handle| async move {
+        let key = claim_state::key_of(&handle);
         handle
-            .read(move |reader| reader.queue_task_counts(now))
+            .read(move |reader| {
+                Ok(vec![FileCounts {
+                    key,
+                    counts: reader.queue_task_counts(now)?,
+                    remote: reader.remote_tasks(now)?,
+                }])
+            })
             .await
             .map_err(map_error)
     })
     .await?;
+    let counts = claim_state::settle_counts(
+        state.workers.get().map(std::sync::Arc::as_ref),
+        state.flags.worker_stale_threshold(),
+        files,
+    )
+    .await
+    .map_err(AutumnError::internal_server_error_msg)?;
     let mut signals: BTreeMap<String, QueueScalingSignal> = BTreeMap::new();
     for count in counts {
         let signal = signals

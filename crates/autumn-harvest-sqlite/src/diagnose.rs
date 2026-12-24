@@ -62,6 +62,9 @@ pub struct DiagnoseRunRow {
     pub started_at: Option<Timestamp>,
     /// The durable replay divergence block, when the run has one.
     pub nd_block: Option<NdBlockFacts>,
+    /// The task queue of the run. A driver that does not serve it hands
+    /// each decision of the run to the task market.
+    pub queue: String,
 }
 
 /// One open activity task row of a run.
@@ -98,6 +101,9 @@ pub struct DiagnoseTaskRow {
     /// Whether the row froze its options. A row that was scheduled before
     /// its activity was registered freezes them at its first claim.
     pub defaults_frozen: bool,
+    /// The fence of a task that the task market holds. The file keeps such
+    /// a task `RUNNING`, and only its market row says who holds it.
+    pub remote: Option<crate::RemoteKey>,
 }
 
 /// Everything that a diagnosis reads from one file.
@@ -247,7 +253,7 @@ fn run_row(conn: &Connection, id: &str) -> SqliteResult<Option<DiagnoseRunRow>> 
     conn.prepare_cached(
         "SELECT workflow_id, workflow_name, state, error, closed_at, paused_at, pause_actor, \
                 start_at, local_retry_at, start_pending, started_at, nd_blocked_at, \
-                nd_block_reason, nd_block_count \
+                nd_block_reason, nd_block_count, queue_name \
          FROM harvest_executions WHERE exec_id = ?1",
     )?
     .query_row([id], |row| {
@@ -271,6 +277,7 @@ fn run_row(conn: &Connection, id: &str) -> SqliteResult<Option<DiagnoseRunRow>> 
                 reason: nd_block_reason,
                 block_count: i32::try_from(nd_block_count).unwrap_or(i32::MAX),
             }),
+            queue: row.get(14)?,
         })
     })
     .optional()
@@ -290,7 +297,7 @@ fn open_tasks(conn: &Connection, id: &str) -> SqliteResult<Vec<DiagnoseTaskRow>>
     let mut statement = conn.prepare_cached(
         "SELECT state, name, queue, attempt, last_error, run_at, rate_limit_key, \
                 concurrency_key, concurrency_cap, required_capabilities, session_id, \
-                session_worker_id, parked, defaults_frozen \
+                session_worker_id, parked, defaults_frozen, task_id, attempt, reclaims, remote_at \
          FROM harvest_tasks WHERE exec_id = ?1 AND state IN ('PENDING', 'RUNNING') \
          ORDER BY run_at, seq, task_id",
     )?;
@@ -313,6 +320,7 @@ fn open_tasks(conn: &Connection, id: &str) -> SqliteResult<Vec<DiagnoseTaskRow>>
                 session_worker_id: row.get(11)?,
                 parked: row.get::<_, i64>(12)? != 0,
                 defaults_frozen: row.get::<_, i64>(13)? != 0,
+                remote: crate::operator::remote_key(row, 14)?,
             },
             row.get::<_, Option<String>>(10)?,
         ))

@@ -92,6 +92,7 @@ fn pending_task(now: jiff::Timestamp) -> DiagnoseTask {
         sticky_worker_id: None,
         worker_id: None,
         parked: false,
+        remote: false,
     }
 }
 

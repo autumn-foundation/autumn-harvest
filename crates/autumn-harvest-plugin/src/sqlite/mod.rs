@@ -1627,6 +1627,21 @@ impl WorkersBoot {
             pid: i64::from(std::process::id()),
             driven_files: "[]".to_owned(),
             scheduler: self.registry.scheduler_enabled,
+            handlers: serde_json::to_string(&market::claim_state::Handlers {
+                activities: self
+                    .registry
+                    .activities
+                    .iter()
+                    .map(|info| info.name.to_owned())
+                    .collect(),
+                workflows: self
+                    .registry
+                    .workflows
+                    .iter()
+                    .map(|info| info.name.to_owned())
+                    .collect(),
+            })
+            .ok(),
         };
         self.serve_market(&registry, slot, handles);
         let heartbeat = workers::Heartbeat {

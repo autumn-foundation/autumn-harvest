@@ -10,7 +10,7 @@ use autumn_harvest::stall_diagnosis::{
 use autumn_harvest_sqlite::{DiagnoseFacts, DiagnoseRunRow, DiagnoseTaskRow};
 use jiff::{SignedDuration, Timestamp};
 
-use super::{SqliteLiveness, WORKFLOW_QUEUE, snapshot};
+use super::{MarketLiveness, SqliteLiveness, WORKFLOW_QUEUE, snapshot};
 use crate::diagnose_core::{DiagnoseTask, DiagnoseWorkflowTask, Liveness};
 
 const WORKER: &str = "worker-a";
@@ -27,6 +27,7 @@ fn liveness() -> SqliteLiveness {
         breakers_live: true,
         activities: HashSet::from(["charge".to_owned(), "render".to_owned()]),
         workflow_registered: true,
+        market: MarketLiveness::default(),
     }
 }
 
@@ -48,6 +49,7 @@ fn task(state: &str) -> DiagnoseTask {
         sticky_worker_id: None,
         worker_id: None,
         parked: false,
+        remote: false,
     }
 }
 
@@ -203,6 +205,7 @@ fn run_row() -> DiagnoseRunRow {
         start_pending: false,
         started_at: Some(t0()),
         nd_block: None,
+        queue: "default".to_owned(),
     }
 }
 
@@ -222,6 +225,7 @@ fn task_row() -> DiagnoseTaskRow {
         session_worker_id: None,
         parked: true,
         defaults_frozen: true,
+        remote: None,
     }
 }
 

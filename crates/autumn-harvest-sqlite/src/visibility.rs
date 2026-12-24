@@ -1256,6 +1256,16 @@ impl SqliteReader {
         crate::operator::pending_queue_demand(&self.conn, queue)
     }
 
+    /// The activity tasks of the file that the task market holds, in
+    /// publish order. `now` decides whether a claim may start each one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn remote_tasks(&self, now: Timestamp) -> SqliteResult<Vec<crate::RemoteTaskRow>> {
+        crate::operator::remote_tasks(&self.conn, now)
+    }
+
     /// The claimable activity tasks of each queue, by queue name, as the
     /// Postgres shard health report counts them. A task is claimable when it
     /// is `PENDING`, due at `now`, inside its close deadline, not held, and

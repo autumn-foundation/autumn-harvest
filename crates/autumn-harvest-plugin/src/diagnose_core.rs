@@ -150,6 +150,13 @@ pub struct DiagnoseTask {
         expect(dead_code, reason = "only the SQLite liveness reads it")
     )]
     pub parked: bool,
+    /// Whether another process runs the row through the task market of a
+    /// SQLite slot fleet. Postgres leaves it `false`.
+    #[cfg_attr(
+        not(feature = "sqlite"),
+        expect(dead_code, reason = "only the SQLite liveness reads it")
+    )]
+    pub remote: bool,
 }
 
 /// The open workflow task row of the run.

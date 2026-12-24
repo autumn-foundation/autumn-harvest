@@ -4,6 +4,18 @@
 //! shared [`DiagnoseSnapshot`]. [`SqliteLiveness`] answers the worker
 //! questions of each row for the one worker of a file: its driver. The shared
 //! `finish` then gives the verdict, so both backends share one rule.
+//!
+//! A slot fleet hands a task or a decision of a queue that the driver does
+//! not serve to the task market. Such work stays `RUNNING` in the file, but
+//! the driver does not run it. Its market row says who holds it. So the
+//! snapshot maps it through [`ClaimStates`], and [`MarketLiveness`] answers
+//! for it from the live rows of the worker registry:
+//!
+//! - Work that waits in the market is `PENDING`. A live process that serves
+//!   its queue and registers its type is its worker.
+//! - Held work is `RUNNING`. The registry row of its claimant says whether
+//!   the claimant lives. A dead claimant makes the row an orphan.
+//! - A posted outcome waits for the driver. It is `RUNNING` and live.
 
 use std::collections::{HashMap, HashSet};
 
@@ -13,6 +25,7 @@ use autumn_harvest::eligibility::{matches_requirements, parse_requirements};
 use autumn_harvest_sqlite::{DiagnoseFacts, DiagnoseTaskRow};
 use jiff::Timestamp;
 
+use super::market::claim_state::{ClaimState, ClaimStates, MarketDecision, Pollers};
 use crate::diagnose_core::{
     DiagnoseRun, DiagnoseSnapshot, DiagnoseTask, DiagnoseWorkflowTask, Liveness, TaskLiveness,
     WorkflowTaskLiveness,
@@ -42,6 +55,40 @@ pub struct SqliteLiveness {
     pub activities: HashSet<String>,
     /// Whether the driver can run the workflow type of the run.
     pub workflow_registered: bool,
+    /// The workers of the work that the task market holds.
+    pub market: MarketLiveness,
+}
+
+/// The worker model of the work that the task market of a slot fleet holds.
+#[derive(Debug, Clone, Default)]
+pub struct MarketLiveness {
+    /// The live processes of the registry.
+    pub(super) pollers: Pollers,
+    /// Whether each claimant of the run lives, by worker id.
+    pub(super) claimants: HashMap<String, bool>,
+    /// Whether the market holds the next decision of the run.
+    pub(super) decides_elsewhere: bool,
+    /// The workflow type of the run.
+    pub(super) workflow_name: String,
+}
+
+impl MarketLiveness {
+    /// The market view of a run with the market rows `claims`, the live
+    /// processes `pollers` and the workflow type `workflow_name`.
+    pub(super) fn of(claims: &ClaimStates, pollers: Pollers, workflow_name: String) -> Self {
+        Self {
+            pollers,
+            claimants: claims.claimants(),
+            decides_elsewhere: claims.decision().is_some(),
+            workflow_name,
+        }
+    }
+
+    /// Whether the claimant of a held row lives. A row with no claimant
+    /// holds a posted outcome, so it is live.
+    fn claimant_is_live(&self, worker_id: Option<&str>) -> bool {
+        worker_id.is_none_or(|id| self.claimants.get(id).copied().unwrap_or(false))
+    }
 }
 
 impl SqliteLiveness {
@@ -81,6 +128,27 @@ const RESERVED_ACTIVITY_PREFIX: &str = "__harvest_";
 
 impl Liveness for SqliteLiveness {
     fn activity(&self, task: &DiagnoseTask, locally_tracked: bool) -> TaskLiveness {
+        if task.remote {
+            let market = &self.market;
+            return TaskLiveness {
+                has_live_worker: !task.parked
+                    && task.activity_name.as_deref().is_some_and(|name| {
+                        market.pollers.run(
+                            &task.queue_name,
+                            name,
+                            task.required_capabilities
+                                .as_ref()
+                                .and_then(serde_json::Value::as_str),
+                        )
+                    }),
+                claimant_is_live: (task.state == "RUNNING")
+                    .then(|| market.claimant_is_live(task.worker_id.as_deref())),
+                // The breakers of the driver do not gate a claim of the task
+                // market.
+                local_breaker_authoritative: false,
+                rate_limit_gate_applies: !locally_tracked,
+            };
+        }
         TaskLiveness {
             has_live_worker: self.driver_runs
                 && !task.parked
@@ -100,7 +168,18 @@ impl Liveness for SqliteLiveness {
     }
 
     fn workflow_task(&self, task: &DiagnoseWorkflowTask) -> WorkflowTaskLiveness {
-        // The synthesized row is never held. Each drive runs in one call.
+        let market = &self.market;
+        if market.decides_elsewhere {
+            return WorkflowTaskLiveness {
+                has_live_worker: market
+                    .pollers
+                    .decide(&task.queue_name, &market.workflow_name),
+                claimant_is_live: (task.state == "RUNNING")
+                    .then(|| market.claimant_is_live(task.worker_id.as_deref())),
+            };
+        }
+        // The synthesized row of a local drive is never held. Each drive
+        // runs in one call.
         debug_assert!(task.worker_id.is_none(), "a drive holds no row");
         WorkflowTaskLiveness {
             has_live_worker: self.driver_runs && self.workflow_registered,
@@ -109,18 +188,48 @@ impl Liveness for SqliteLiveness {
     }
 }
 
-/// The shared snapshot of the facts of `exec`.
+/// The shared snapshot of the facts of `exec`, with no task market.
 ///
 /// `report_started_at` backs the event age only. `now` is the instant of
 /// every comparison, as the reader used it. `registered` holds the `requires`
 /// of each registered activity, by name. The caller adds the breakers of the
 /// driver.
+#[cfg(test)]
 pub fn snapshot(
     exec: ExecutionId,
     facts: DiagnoseFacts,
     report_started_at: Timestamp,
     now: Timestamp,
     registered: &HashMap<String, String>,
+) -> DiagnoseSnapshot {
+    snapshot_in_market(
+        exec,
+        facts,
+        report_started_at,
+        now,
+        registered,
+        &Market::default(),
+    )
+}
+
+/// The market rows of the run of a snapshot.
+#[derive(Debug, Default)]
+pub(super) struct Market<'a> {
+    /// The market key of the file of the run.
+    pub(super) key: &'a str,
+    /// The market rows of the run.
+    pub(super) claims: ClaimStates,
+}
+
+/// The shared snapshot of the facts of `exec`. Each remote row and the
+/// market decision of the run map through `market`. See the module docs.
+pub(super) fn snapshot_in_market(
+    exec: ExecutionId,
+    facts: DiagnoseFacts,
+    report_started_at: Timestamp,
+    now: Timestamp,
+    registered: &HashMap<String, String>,
+    market: &Market<'_>,
 ) -> DiagnoseSnapshot {
     let DiagnoseFacts {
         run,
@@ -152,8 +261,21 @@ pub fn snapshot(
         last_event_at,
     );
     snapshot.now = now;
-    snapshot.tasks = tasks.into_iter().map(|row| task(row, registered)).collect();
-    snapshot.workflow_task = drive_due_at.map(workflow_task);
+    snapshot.tasks = tasks
+        .into_iter()
+        .map(|row| {
+            let state = row
+                .remote
+                .as_ref()
+                .map(|key| market.claims.of_task(market.key, key));
+            task(row, registered, state.as_ref())
+        })
+        .collect();
+    snapshot.workflow_task = market
+        .claims
+        .decision()
+        .map(market_workflow_task)
+        .or_else(|| drive_due_at.map(workflow_task));
     snapshot.external_handoffs = external_handoffs;
     snapshot.children = children;
     snapshot.timers = timers;
@@ -178,15 +300,25 @@ const ACTIVITY_TASK: &str = "activity";
 /// requirement. Its first claim freezes the registered `requires` and then
 /// gates on them. So the row takes them here, as the Postgres report falls
 /// back to the registry for a row with no snapshot. A frozen row keeps the
-/// value that it froze.
-fn task(row: DiagnoseTaskRow, registered: &HashMap<String, String>) -> DiagnoseTask {
+/// value that it froze. `market` is the claim state of a remote row.
+fn task(
+    row: DiagnoseTaskRow,
+    registered: &HashMap<String, String>,
+    market: Option<&ClaimState>,
+) -> DiagnoseTask {
     let required_capabilities = row.required_capabilities.or_else(|| {
         (!row.defaults_frozen)
             .then(|| registered.get(&row.activity_name).cloned())
             .flatten()
     });
+    let (state, worker_id) = match market {
+        None => (row.state, None),
+        Some(ClaimState::Waiting) => ("PENDING".to_owned(), None),
+        Some(ClaimState::Held { claimant, .. }) => ("RUNNING".to_owned(), Some(claimant.clone())),
+        Some(ClaimState::Posted) => ("RUNNING".to_owned(), None),
+    };
     DiagnoseTask {
-        state: row.state,
+        state,
         activity_name: Some(row.activity_name),
         queue_name: row.queue,
         attempt: row.attempt,
@@ -201,10 +333,33 @@ fn task(row: DiagnoseTaskRow, registered: &HashMap<String, String>) -> DiagnoseT
         required_capabilities: required_capabilities.map(serde_json::Value::String),
         session_id: row.session_id.map(|session| session.as_uuid()),
         sticky_worker_id: row.session_worker_id,
-        // The driver runs the row in its own claim, so no row records a
-        // claimant id.
-        worker_id: None,
+        // The driver runs a local row in its own claim, so no row records a
+        // claimant id. The market row names the claimant of a remote row.
+        worker_id,
         parked: row.parked,
+        remote: market.is_some(),
+    }
+}
+
+/// The workflow task of a decision that the task market holds.
+fn market_workflow_task(decision: MarketDecision) -> DiagnoseWorkflowTask {
+    let (state, worker_id) = match decision.state {
+        ClaimState::Waiting => ("PENDING", None),
+        ClaimState::Held { claimant, .. } => ("RUNNING", Some(claimant)),
+        ClaimState::Posted => ("RUNNING", None),
+    };
+    DiagnoseWorkflowTask {
+        state: state.to_owned(),
+        worker_id,
+        queue_name: decision.queue,
+        scheduled_at: decision.posted_at,
+        required_build_id: None,
+        required_capabilities: None,
+        session_id: None,
+        sticky_worker_id: None,
+        created_at: None,
+        timer_fires_at: None,
+        held_by_queue_pause: false,
     }
 }
 

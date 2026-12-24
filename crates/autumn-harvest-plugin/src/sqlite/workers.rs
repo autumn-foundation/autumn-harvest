@@ -350,6 +350,7 @@ impl Workers {
                 row: self.row_of(row, threshold),
                 owner: row.owner.clone(),
                 scheduler: row.fires_schedules(),
+                handlers: super::market::claim_state::Handlers::of_stored(row.handlers.as_deref()),
             })
             .collect())
     }
@@ -618,6 +619,8 @@ pub(super) struct OwnedRow {
     pub(super) owner: String,
     /// Whether the process fires schedules.
     pub(super) scheduler: bool,
+    /// The handler types of the process. `None` counts for each type.
+    pub(super) handlers: Option<super::market::claim_state::Handlers>,
 }
 
 /// How a claimant of the task market looks to this process.
@@ -1309,6 +1312,7 @@ mod tests {
             beat,
             driven_files: "[]".to_owned(),
             scheduler: 1,
+            handlers: None,
         }
     }
 

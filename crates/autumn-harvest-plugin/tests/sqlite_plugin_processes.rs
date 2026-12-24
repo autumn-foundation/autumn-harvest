@@ -6730,3 +6730,177 @@ async fn a_front_preflight_credits_the_queues_that_live_processes_serve() {
     );
     fleet_of(&client).database_fleet().close_all().await;
 }
+
+// ── Observability of remote work ─────────────────────────────────────────────
+
+/// The scaling signal of `queue` on the driver process, or `Null` when the
+/// route names no such queue.
+async fn scaling_of(client: &TestClient, queue: &str) -> Value {
+    let (status, body) = driver_get(client, "/harvest/admin/queues/scaling").await;
+    assert_eq!(status, 200, "{body}");
+    body.as_array()
+        .expect("a list of signals")
+        .iter()
+        .find(|signal| signal["queue"] == queue)
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+/// Read the scaling signal of `queue` until `done` holds, and return the
+/// last one.
+async fn scaling_until(client: &TestClient, queue: &str, done: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let signal = scaling_of(client, queue).await;
+        if done(&signal) || Instant::now() >= deadline {
+            return signal;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// The diagnosis of `exec` on the driver process.
+async fn diagnosis_of(client: &TestClient, exec: &str) -> Value {
+    let (status, body) = driver_get(client, &format!("/harvest/workflows/{exec}/diagnose")).await;
+    assert_eq!(status, 200, "{body}");
+    body
+}
+
+/// A task that the market got and no process claimed is backlog, as a
+/// Postgres `PENDING` row is. Once a serving process claims it and runs
+/// its body, it is in flight once, and the backlog is empty. Twin of
+/// `scaling_api_tests::single_shard_scaling_signals_endpoint_correctly_categorizes_tasks_and_workers`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unclaimed_remote_task_is_backlog_in_scaling_and_a_claimed_one_counts_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    drive_every_slot(&client).await;
+    let (_exec, _file) = start_driven(&client, "remote_flow", 2, "scale", Value::Null).await;
+    published(dir.path(), "pid_step").await;
+
+    let unclaimed = scaling_of(&client, REMOTE).await;
+    assert_eq!(unclaimed["backlog"], 1, "{unclaimed}");
+    assert_eq!(unclaimed["in_flight"], 0, "{unclaimed}");
+
+    // The sibling claims the published task while it boots, so its body
+    // can start before the ready line. The poll waits for the claim.
+    let _sibling = Sibling::spawn_with(dir.path(), "drive", &[], &serving("1000", "600000"));
+    let claimed = scaling_until(&client, REMOTE, |signal| {
+        signal["in_flight"] == 1 && signal["active_workers"] == 1
+    })
+    .await;
+    assert_eq!(claimed["backlog"], 0, "{claimed}");
+    assert_eq!(claimed["in_flight"], 1, "{claimed}");
+    assert_eq!(claimed["active_workers"], 1, "{claimed}");
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A task that the market got and no process serves is pending demand of
+/// its queue, and the report names the queue uncovered. Twin of
+/// `queue_coverage_integration::queue_with_no_workers_is_reported_uncovered`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unclaimed_remote_task_is_pending_demand_in_coverage() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    drive_every_slot(&client).await;
+    let (exec, _file) = start_driven(&client, "remote_flow", 1, "demand", Value::Null).await;
+    published(dir.path(), "pid_step").await;
+
+    let (status, report) =
+        driver_get(&client, "/harvest/admin/queue-coverage?queue_name=remote").await;
+    assert_eq!(status, 200, "{report}");
+    assert_eq!(report["uncovered"], true, "{report}");
+    assert_eq!(report["total_uncovered_queues"], 1, "{report}");
+    let item = report["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|item| item["queue_name"] == REMOTE)
+        .cloned()
+        .unwrap_or_else(|| panic!("the remote queue is uncovered: {report}"));
+    assert_eq!(item["pending_count"], 1, "{report}");
+    assert_eq!(item["sample_execution_ids"], json!([exec]), "{report}");
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A task that the market got and no process serves has no live worker,
+/// though the driver of its file runs. The report names its queue. Twin
+/// of `stall_diagnosis_integration::ac3_pending_activity_with_no_live_worker_is_stalled_and_names_the_queue`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unclaimed_remote_activity_with_no_serving_worker_diagnoses_no_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    drive_every_slot(&client).await;
+    let (exec, _file) = start_driven(&client, "remote_flow", 3, "noworker", Value::Null).await;
+    published(dir.path(), "pid_step").await;
+
+    let body = diagnosis_of(&client, &exec).await;
+    assert_eq!(body["blocked_on"]["type"], "activity_no_worker", "{body}");
+    assert_eq!(body["blocked_on"]["queue"], REMOTE, "{body}");
+    assert_eq!(body["health"], "stalled", "{body}");
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A serving process claims a task and dies while its body runs. The
+/// claim has no live holder, so the run is stalled with no live worker,
+/// though the driver of its file runs. Twin of
+/// `stall_diagnosis_integration::held_activity_whose_claimant_is_gone_reports_no_worker`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_activity_of_a_dead_claimant_diagnoses_orphaned() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot_knobs(dir.path(), false, &watching());
+    drive_every_slot(&client).await;
+    let mut doomed = Sibling::spawn_with(dir.path(), "drive", &[], &serving("200", "600000"));
+    let (exec, _file) = start_driven(&client, "remote_flow", 0, "orphan", Value::Null).await;
+    doomed.wait_for("PROBE:BODY", Duration::from_secs(30));
+    let live = diagnosis_of(&client, &exec).await;
+    assert_eq!(live["health"], "healthy", "{live}");
+    doomed.kill();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let body = loop {
+        let body = diagnosis_of(&client, &exec).await;
+        if body["health"] != "healthy" || Instant::now() >= deadline {
+            break body;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(body["blocked_on"]["type"], "activity_no_worker", "{body}");
+    assert_eq!(body["blocked_on"]["queue"], REMOTE, "{body}");
+    assert_eq!(body["health"], "stalled", "{body}");
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A run of a queue that no process serves publishes its decision to the
+/// market, and no process claims it. The report names the workflow queue
+/// with no worker, though the driver of the file runs and registers the
+/// type. Twin of
+/// `stall_diagnosis_integration::claimed_workflow_task_on_a_dead_queue_reports_workflow_no_worker`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_decided_run_with_no_decider_diagnoses_workflow_no_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let slot = fleet_slot_shards(N).unwrap()[1];
+    let response = client
+        .post("/harvest/workflows/tail_flow/start")
+        .json(&json!({
+            "workflow_id": id_on("tail_flow", slot, "nodecider"),
+            "input": null,
+            "queue": "slow",
+        }))
+        .send()
+        .await;
+    let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+    assert_eq!(response.status.as_u16(), 201, "{body}");
+    let exec = body["execution_id"].as_str().expect("an id").to_owned();
+    eventually(Duration::from_secs(30), "a published decision", || {
+        decision_rows(dir.path(), "PENDING") == 1
+    })
+    .await;
+
+    let body = diagnosis_of(&client, &exec).await;
+    assert_eq!(body["blocked_on"]["type"], "workflow_no_worker", "{body}");
+    assert_eq!(body["blocked_on"]["queue"], "slow", "{body}");
+    assert_eq!(body["health"], "stalled", "{body}");
+    fleet_of(&client).database_fleet().close_all().await;
+}

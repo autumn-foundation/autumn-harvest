@@ -9,6 +9,10 @@
 //!   runs on the driver task, so it has no task row.
 //! - The driver is the one worker of each queue. So `active_workers` is `1`
 //!   for each listed queue while the driver runs.
+//!
+//! A task that the driver hands to the task market counts by its market
+//! row, as on `GET /admin/queues/scaling`. A task that waits is backlog. A
+//! task that a process holds is in flight.
 
 use autumn_harvest::queue::QueueScalingSignal;
 use autumn_web::error::AutumnError;
@@ -32,11 +36,25 @@ pub fn routes() -> Router<ApiState> {
 /// `GET /admin/metrics`: the four queue gauges in the Prometheus text form.
 async fn prometheus_metrics(State(state): State<ApiState>) -> Result<Response, AutumnError> {
     let now = jiff::Timestamp::now();
-    let counts = state
-        .handle()?
-        .read(move |reader| reader.queue_task_counts(now))
+    let handle = state.handle()?;
+    let key = super::market::claim_state::key_of(&handle);
+    let file = handle
+        .read(move |reader| {
+            Ok(super::market::claim_state::FileCounts {
+                key,
+                counts: reader.queue_task_counts(now)?,
+                remote: reader.remote_tasks(now)?,
+            })
+        })
         .await
         .map_err(map_error)?;
+    let counts = super::market::claim_state::settle_counts(
+        state.workers.get().map(std::sync::Arc::as_ref),
+        state.flags.worker_stale_threshold(),
+        vec![file],
+    )
+    .await
+    .map_err(AutumnError::internal_server_error_msg)?;
     let signals: Vec<QueueScalingSignal> = counts
         .into_iter()
         .map(|row| QueueScalingSignal {
