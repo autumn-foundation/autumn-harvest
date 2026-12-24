@@ -162,6 +162,35 @@ pub fn build_fleet(
     ))
 }
 
+/// The fleet config that `[replication]` reads to install the replication
+/// of the slot fleet `fleet`.
+///
+/// The slot fleet takes `restore_missing` and the ownership of the app
+/// fleet section. So a slot file moves between hosts with the app
+/// databases of its range.
+///
+/// # Errors
+///
+/// Returns a message when the config does not build.
+pub fn replication_config(
+    fleet: &DatabaseFleet,
+    app: Option<&autumn_web::config::DatabaseFleetConfig>,
+) -> Result<autumn_web::config::DatabaseFleetConfig, String> {
+    let mut config: autumn_web::config::DatabaseFleetConfig =
+        serde_json::from_value(serde_json::json!({
+            "mode": "slot",
+            "root": fleet.root().display().to_string(),
+            "max_open": fleet.max_open(),
+            "create_on_demand": true,
+        }))
+        .map_err(|error| format!("harvest.sqlite.slots: {error}"))?;
+    if let Some(app) = app {
+        config.restore_missing = app.restore_missing;
+        config.ownership.clone_from(&app.ownership);
+    }
+    Ok(config)
+}
+
 /// The probe over the files of a slot fleet, for a cross-type
 /// continue-as-new.
 ///
@@ -249,9 +278,13 @@ impl SlotLoops {
     }
 
     /// Close every slot file, stop the loops, then release the ranges of
-    /// this host when it is the last process of the volume.
+    /// this host when it is the last process of the volume. The close ships
+    /// each file once more, so the replication stops after it.
     pub async fn stop(self) {
         self.fleet.close_all().await;
+        if let Some(replication) = self.fleet.replication() {
+            replication.stop();
+        }
         self.stop.cancel();
         for task in self.tasks {
             if task.await.is_err() {
@@ -1061,6 +1094,9 @@ pub struct StartFiles {
 impl StartFiles {
     /// The file of a start. See [`start_file`].
     ///
+    /// A slot of another host gets a front handle. The owner applies the
+    /// start from the inbox. See [`HarvestFleet::forward_to_owner`].
+    ///
     /// # Errors
     ///
     /// Returns the refusal of the open.
@@ -1072,6 +1108,7 @@ impl StartFiles {
         match &self.fleet {
             Some(fleet) => start_file(fleet, &self.control, workflow_name, route)
                 .await
+                .or_else(|refusal| fleet.forward_to_owner(refusal))
                 .map_err(super::api::map_error),
             None => Ok(self.control.clone()),
         }

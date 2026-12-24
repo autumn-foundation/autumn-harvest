@@ -2476,10 +2476,13 @@ of the deployment, by its shard. Its two calls keep the Postgres rules:
 
 - `activate_codec_key` refuses while a live worker cannot read the keyed
   envelope or does not hold the key. A `LiveWorkers` source names the live
-  workers of each file. It leaves out a stopped worker and a worker whose
-  heartbeat is stale, as the Postgres liveness query does. A process that
-  is the only worker of its files passes `NoWorkerRegistry`. The call checks each file, then checks each
-  file again before its own write. The write demotes the old active key
+  workers of each file. The shared rule `codec_key_state::is_live_worker`
+  decides which row is live, as the Postgres liveness query does: a
+  stopped worker and a worker whose heartbeat is older than the window
+  never block. The SQLite plugin ships `RegistryLiveWorkers` over its
+  worker registry, with that rule. A process that is the only worker of
+  its files passes `NoWorkerRegistry`. The call checks each file, then
+  checks each file again before its own write. The write demotes the old active key
   to `retiring`, and the codecs then use the new key.
 - `retire_codec_key` refuses the active key, a key that a sweep batch
   pins and a key that the codecs do not hold. With
@@ -3394,7 +3397,10 @@ activity body* — a crash while a body is executing leaves the task `RUNNING` a
 is recovered (re-running the body, at-least-once) by the orphan reclaim on the
 next `open`. A runtime has no heartbeat-timeout reclaimer for a *live* peer.
 A plugin process on the same volume takes over the files of a peer that
-exits, as the next section describes. Recovery across hosts is a gap (#2948).
+exits, as the next section describes. A fleet host takes over the tenant
+and slot files of a lapsed host from their replica, as
+[The write fence of a fleet file](#the-write-fence-of-a-fleet-file)
+describes. The control Harvest file has no takeover across hosts (#2948).
 
 ### Two processes on one volume (issue #2948)
 
@@ -3694,9 +3700,9 @@ plugin closes the tenant. The next open needs a held epoch.
 
 A takeover across hosts can lose up to `rpo_secs` of acknowledged writes:
 the new owner restores the last shipped generation. Postgres loses none.
-Without a tenant replica, the new owner starts from its own copy of each
-file, or from none. The plugin warns at boot when ownership is on and the
-tenant Harvest files have no replica.
+Without a replica, the new owner starts from its own copy of each file, or
+from none. The plugin warns at boot when ownership is on and the tenant or
+slot Harvest files have no replica. The boot refuses nothing.
 
 Each fleet file is one shard. `SqliteRuntime::claim_shard(shard, key)`
 stamps the slot of the file, and its key name, once. A claim with another
@@ -3711,8 +3717,17 @@ activity counts. The plugin claims the routing slot of each tenant file. In slot
 start then picks its slot with the Postgres shard rules. See
 [Slot mode](sqlite-plugin.md#slot-mode).
 
-Slot files have no replica. A takeover of a slot range starts from the
-local copy of each slot file, or from none.
+`HarvestPlugin::sqlite_tenant_replica` ships the slot files too, under the
+root of the fleet `harvest`. Without it, the plugin uses the `[replication]`
+settings of the app. Each slot Harvest file ships under the epoch of its
+slot. With `[database.fleet] restore_missing`, a new owner restores a
+missing slot file at its first open. The wake sweep opens an owned slot
+with due work, so a run on a slot of a lapsed host goes on with no
+request. See [Slot mode](sqlite-plugin.md#ownership).
+
+A broker connector, a webhook or an MCP tool start on a slot of another
+host goes through the control inbox, and the owner applies it. An HTTP
+start route answers `421` for such a slot.
 
 ---
 
@@ -3788,7 +3803,8 @@ implementation does not ship. The silent gaps follow the list.
   workflow write route writes its Postgres audit rows. Each agent option
   runs, also with a Harvest per tenant.
 - Several workers on one database, the forward of a request to the
-  process that drives its file and crash recovery across hosts: #2948.
+  process that drives its file and the takeover of the control Harvest
+  file across hosts: #2948.
   The activity tasks and the decisions of a queue go to the processes
   that serve it, through the task market of slot mode. The worker registry records no
   task statistics, so the workers block of `GET /admin/status` lists no
@@ -3805,7 +3821,7 @@ implementation does not ship. The silent gaps follow the list.
   or activity hold reaches every file, and so do the dead-letter routes. A
   `Distributed`, `Shard` or `ResidencyKey` child starts in the file of its
   slot. A search, a batch operation and a runtime schedule
-  still use the control file only. Slot files have no replica.
+  still use the control file only.
 
 The silent gaps have issues too. Two retry rules differ. Postgres retries
 a start-to-close timeout per the retry policy, and this backend seals it.

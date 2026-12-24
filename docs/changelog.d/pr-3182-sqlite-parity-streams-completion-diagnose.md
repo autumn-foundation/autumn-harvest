@@ -1467,6 +1467,18 @@ file only in slot mode. Tests: the
 `a_front_type_default_change_reaches_every_slot_file` and
 `a_front_pacing_write_reaches_every_slot_file`.
 
+**The SQLite plugin ships the live workers of a key activation.**
+`CodecKeyFiles::activate_codec_key` takes a `LiveWorkers` source, and the
+plugin shipped none. An embedder had to read the worker registry and leave
+out each stopped or stale worker itself. The plugin now installs
+`RegistryLiveWorkers` as an app extension once its worker registry opens.
+It reads the registry on each pass of the activation. The new shared rule
+`codec_key_state::is_live_worker` keeps a row as the Postgres liveness
+query does: the status is not `Stopped`, and the heartbeat is at most twice
+the heartbeat interval old. Tests: `the_shipped_source_skips_a_stale_and_a_stopped_worker`
+and `activation_ignores_a_worker_whose_heartbeat_is_stale` in the
+`codec_key_parity` module of the slot suite.
+
 **Each calendar write reaches every slot file.** In slot mode a calendar
 create, a date replace and a delete wrote the control file only. A slot
 schedule reads the calendars of its own file, and an unknown calendar
@@ -1488,6 +1500,22 @@ each slot file keeps the declared limit until an operator posts the
 baseline again. The slot doc now says so, as it does for an older
 calendar. An older override expires with its TTL. Test:
 `the_slot_doc_tells_an_operator_to_post_an_older_baseline_again`.
+
+**A slot file moves to the host that takes its slot over.** In slot mode
+with `[database.fleet.ownership]`, a slot Harvest file had no replica. A
+host that took a lapsed range over started from its own copy of each
+file, or from none. The slot fleet now installs its replication from
+`HarvestPlugin::sqlite_tenant_replica` or from `[replication]`, under the
+root suffix `fleets/harvest`. Each slot file ships under the epoch of its
+slot. With `[database.fleet] restore_missing`, the new owner restores a
+missing file at its first open, and the wake sweep opens an owned slot
+with due work. A host that lost the range commits nothing and ships
+nothing. A broker connector, a webhook or an MCP tool start on a slot of
+another host goes through the control inbox, and the owner applies it.
+A takeover loses up to `rpo_secs` of acknowledged writes, and Postgres
+loses none. Without a replica the boot warns, and it refuses nothing.
+The control Harvest file does not move across hosts yet. Tests: the
+`sqlite_plugin_fleet_takeover` suite.
 
 **Each slot file and tenant file reads the gates of the control file.**
 In slot mode the admission gate routes wrote the control file only, and

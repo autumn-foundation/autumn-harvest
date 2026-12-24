@@ -31,6 +31,8 @@
 //! - [`staleness_verdict`] decides the structural fence of a retirement
 //!   from the key state of each shard.
 //! - [`census_remainder`] turns the census of one shard into its blocker.
+//! - [`is_live_worker`] decides whether one worker row is live, so it can
+//!   block an activation.
 //! - [`worker_blocking_reason`] decides whether one live worker blocks an
 //!   activation.
 
@@ -380,6 +382,35 @@ pub struct WorkerCapability {
     pub labels: Value,
 }
 
+/// The status of a worker row whose process has stopped. A stopped worker
+/// never blocks an activation. The `db` feature names it `WorkerStatus::Stopped`.
+pub const STOPPED_WORKER_STATUS: &str = "Stopped";
+
+/// Whether a worker row is live for the check of an activation.
+///
+/// A row is live when its status is not `Stopped` and its heartbeat is at
+/// most `worker_stale_secs` older than `now`. A heartbeat after `now` is
+/// live. The Postgres capability query applies the same rule in its
+/// `WHERE` clause, with the database clock as `now`.
+///
+/// Pass [`worker_stale_secs`](crate::shard_rules::worker_stale_secs) of the
+/// heartbeat interval of the deployment, as Postgres does.
+#[must_use]
+pub fn is_live_worker(
+    status: &str,
+    last_heartbeat_at: Timestamp,
+    now: Timestamp,
+    worker_stale_secs: i64,
+) -> bool {
+    if status == STOPPED_WORKER_STATUS {
+        return false;
+    }
+    let age_micros = now
+        .as_microsecond()
+        .saturating_sub(last_heartbeat_at.as_microsecond());
+    age_micros <= worker_stale_secs.saturating_mul(1_000_000)
+}
+
 /// The envelope version that `labels` advertises. A missing or malformed
 /// label reads as version `1`, the fail-closed default.
 fn advertised_envelope_version(labels: &Value) -> i64 {
@@ -489,6 +520,41 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_live_worker_is_not_stopped_and_beats_inside_the_window() {
+        let now = Timestamp::from_second(1_000_000).unwrap();
+        let ago = |secs: i64| {
+            now.checked_sub(jiff::SignedDuration::from_secs(secs))
+                .unwrap()
+        };
+        assert!(
+            is_live_worker("Active", ago(60), now, 60),
+            "the edge is live"
+        );
+        assert!(is_live_worker("Draining", ago(5), now, 60));
+        assert!(
+            !is_live_worker("Active", ago(61), now, 60),
+            "past the window"
+        );
+        assert!(!is_live_worker("Stopped", ago(0), now, 60), "a stopped row");
+        let ahead = now
+            .checked_add(jiff::SignedDuration::from_secs(30))
+            .unwrap();
+        assert!(
+            is_live_worker("Active", ahead, now, 60),
+            "a heartbeat ahead"
+        );
+    }
+
+    #[cfg(feature = "db")]
+    #[test]
+    fn the_stopped_status_is_the_one_of_the_worker_table() {
+        assert_eq!(
+            STOPPED_WORKER_STATUS,
+            crate::workers::WorkerStatus::Stopped.as_str()
+        );
+    }
 
     #[test]
     fn a_worker_with_no_label_cannot_read_the_keyed_envelope() {

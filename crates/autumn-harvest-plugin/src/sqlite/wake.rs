@@ -774,10 +774,29 @@ impl Drop for InFlight {
 ///
 /// A failed wake tries again after the retry delay, so a broken tenant does
 /// not reopen on each tick. Only a fleet delete removes a row. A missing
-/// file can be a takeover that has not restored the tenant yet.
+/// file can be a takeover that has not restored the tenant yet. A
+/// background open never restores a file, so the wake then uses a request
+/// open. See [`restores`].
 async fn wake(fleet: &HarvestFleet, book: &WakeBook, key: &FleetDbKey) {
     // A delete during the wake drops each retry that the wake records.
     let generation = book.generation(key);
+    if restores(fleet.database_fleet(), key) {
+        match fleet.open_driven(key).await {
+            // The fleet closes the file when it is idle, as after a request.
+            Ok(handle) => settle(key, handle).await,
+            Err(
+                HarvestSqliteError::DrivenElsewhere { .. }
+                | HarvestSqliteError::Fleet(
+                    FleetError::Deleting { .. } | FleetError::NotOwner { .. },
+                ),
+            ) => {}
+            Err(error) => {
+                tracing::warn!(tenant = %key, %error, "cannot restore the woken tenant: it waits a minute");
+                book.defer(key, generation);
+            }
+        }
+        return;
+    }
     let background = match fleet.database_fleet().open_background(key).await {
         Ok(Some(background)) => background,
         // No room now, a delete that removes the row, or another host that
@@ -794,27 +813,7 @@ async fn wake(fleet: &HarvestFleet, book: &WakeBook, key: &FleetDbKey) {
     };
     let opened = background.opened;
     match fleet.handle_of(background.db).await {
-        Ok(handle) => {
-            // The pumps run apart from the driver. So the wake streams the
-            // ledger rows of the drive itself before the fleet closes the
-            // tenant. It also sends each completion callback that is due.
-            let settle = async {
-                handle.settle().await?;
-                super::ledger::drain(&handle).await;
-                super::completion_callbacks::drain(&handle).await;
-                Ok::<(), HarvestSqliteError>(())
-            };
-            match tokio::time::timeout(WAKE_BUDGET, settle).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    tracing::info!(tenant = %key, %error, "the woken tenant stopped before it was idle");
-                }
-                Err(_) => {
-                    tracing::info!(tenant = %key, "the woken tenant is still busy: the fleet closes it");
-                }
-            }
-            drop(handle);
-        }
+        Ok(handle) => settle(key, handle).await,
         Err(HarvestSqliteError::DrivenElsewhere { .. }) => {}
         Err(error) => {
             tracing::warn!(tenant = %key, %error, "cannot start the woken tenant: it waits a minute");
@@ -823,6 +822,43 @@ async fn wake(fleet: &HarvestFleet, book: &WakeBook, key: &FleetDbKey) {
     }
     if opened {
         let _ = fleet.database_fleet().close_if_unused(key);
+    }
+}
+
+/// Whether a wake of `key` must restore its file first: the file is
+/// missing here, and the fleet restores a missing file from its replica.
+///
+/// A host that takes a slot range over has no copy of each file of the
+/// range. The due row of such a file stays in the control database. So the
+/// new owner restores the file at the first wake, with no request.
+fn restores(fleet: &DatabaseFleet, key: &FleetDbKey) -> bool {
+    fleet
+        .replication()
+        .is_some_and(|replication| replication.restores_missing())
+        && !fleet.exists(key)
+}
+
+/// Run the driver of the woken `handle` until it is idle, within the wake
+/// budget.
+///
+/// The pumps run apart from the driver. So the wake streams the ledger rows
+/// of the drive itself before the fleet closes the tenant. It also sends
+/// each completion callback that is due.
+async fn settle(key: &FleetDbKey, handle: super::handle::HarvestSqlite) {
+    let settle = async {
+        handle.settle().await?;
+        super::ledger::drain(&handle).await;
+        super::completion_callbacks::drain(&handle).await;
+        Ok::<(), HarvestSqliteError>(())
+    };
+    match tokio::time::timeout(WAKE_BUDGET, settle).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            tracing::info!(tenant = %key, %error, "the woken tenant stopped before it was idle");
+        }
+        Err(_) => {
+            tracing::info!(tenant = %key, "the woken tenant is still busy: the fleet closes it");
+        }
     }
 }
 
