@@ -14,7 +14,7 @@
 //! ```text
 //! tenant or slot route ──► the file of the route
 //! control route ─────────► each slot file, then the control file
-//!                          ├─ a tenant file with a Harvest here
+//!                          ├─ each tenant file that a process drives
 //!                          └─ a file that fails ──► restore each file that
 //!                                                   took the row, then fail
 //! open of a slot file or a tenant file ──► copy the route triggers of the
@@ -184,15 +184,34 @@ impl Target {
     }
 }
 
-/// The tenant files with a Harvest in this process, in tenant mode. A
-/// tenant file that opens later copies the trigger at its open.
-fn running_tenants(state: &ApiState) -> Vec<FleetDbKey> {
-    state
+/// The tenant files that some process drives now, in tenant mode.
+///
+/// The list reads each tenant database on disk. It keeps each file that
+/// this process drives or starts, and each file whose lock a sibling holds.
+/// A front drives no file, so only the lock counts there. A file with no
+/// driver copies the trigger from the control file at its next open. The
+/// caller lists after the control write, so no such open misses the row.
+///
+/// # Errors
+///
+/// Returns the refusal of a tenant root that cannot be read.
+async fn driven_tenants(state: &ApiState) -> Result<Vec<FleetDbKey>, HarvestSqliteError> {
+    let Some(fleet) = state
         .fleet
         .get()
         .filter(|fleet| fleet.slot_placement().is_none())
-        .map(super::HarvestFleet::open_tenants)
-        .unwrap_or_default()
+    else {
+        return Ok(Vec::new());
+    };
+    let keys = fleet
+        .database_fleet()
+        .list()
+        .await
+        .map_err(HarvestSqliteError::Fleet)?;
+    Ok(keys
+        .into_iter()
+        .filter(|key| fleet.driven_anywhere(key))
+        .collect())
 }
 
 /// The rows that a fan-out wrote: each file, and the row that the write
@@ -216,10 +235,11 @@ impl Taken {
 /// Write `trigger` to every file, as the Postgres route writes every shard.
 ///
 /// The fan-out writes each slot file in ascending shard order, then the
-/// control file, then each tenant file with a Harvest in this process. A
-/// slot of another host gets the write through the inbox. The first file
-/// that fails stops the fan-out. Each file that took the row then gets its
-/// old row back, and the route fails with the error of that file.
+/// control file, then each tenant file that a process drives now. Each slot
+/// of another host and each tenant file of another process gets the write
+/// through the inbox. The first file that fails stops the fan-out. Each
+/// file that took the row then gets its old row back, and the route fails
+/// with the error of that file.
 ///
 /// # Errors
 ///
@@ -250,7 +270,14 @@ async fn create_everywhere(
         }
     }
     drop(files);
-    for key in running_tenants(state) {
+    let tenants = match driven_tenants(state).await {
+        Ok(tenants) => tenants,
+        Err(error) => {
+            let target = Target::Shard(control);
+            return Err(rolled_back(state, &taken, id, &target, error).await);
+        }
+    };
+    for key in tenants {
         let target = Target::Tenant(key);
         let outcome = match target.open(state).await {
             Ok(None) => continue,

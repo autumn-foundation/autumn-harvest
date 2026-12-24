@@ -731,6 +731,14 @@ impl HarvestFleet {
             || (!self.has_driver(key) && (self.is_draining() || self.shared.sibling_driven(key)))
     }
 
+    /// Whether some process drives the Harvest file of `key` now. It is this
+    /// process when its driver runs or starts. It is a sibling when that
+    /// sibling holds the lock of the file. A front drives no file, so only
+    /// the lock counts there.
+    pub(crate) fn driven_anywhere(&self, key: &FleetDbKey) -> bool {
+        self.has_driver(key) || self.shared.sibling_driven(key)
+    }
+
     /// Refuse an open of `key` that a sibling process drives.
     fn refuse_sibling(&self, key: &FleetDbKey) -> Result<(), HarvestSqliteError> {
         if self.sibling_driven(key) {

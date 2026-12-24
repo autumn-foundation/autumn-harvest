@@ -652,6 +652,9 @@ async fn ownership_without_a_harvest_replica_warns_at_boot() {
 #[path = "sqlite_plugin_fleet_takeover/gates.rs"]
 mod gates;
 
+#[path = "sqlite_plugin_fleet_takeover/retention.rs"]
+mod retention;
+
 /// A connector start whose id hashes to a slot of another host.
 #[cfg(feature = "connectors")]
 mod connector {

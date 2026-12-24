@@ -22,8 +22,9 @@
 //! that slot later sees it. A write that moves stored rows, such as a
 //! type-defaults job, opens no missing slot file, which holds no row. A
 //! write that leaves a setting reaches a slot of another host through the
-//! inbox, and the owner of the slot applies it. A slot that a write cannot
-//! open is a failed shard.
+//! inbox, and the owner of the slot applies it. A write that asks a driver
+//! for work, such as a retention run-now, reaches a slot of another host in
+//! the same way. A slot that a write cannot open is a failed shard.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Display;
@@ -207,6 +208,9 @@ pub(super) struct FanOut<'a> {
     state: &'a ApiState,
     shards: std::vec::IntoIter<i32>,
     create: bool,
+    /// Whether a slot of another host gets a front handle, so that its
+    /// owner applies the write. A read keeps the refusal of that slot.
+    reach_owners: bool,
     /// The slot files that this fan-out opened, oldest first.
     own: VecDeque<(i32, FleetDbKey)>,
 }
@@ -223,6 +227,7 @@ impl FanOut<'_> {
                         if let Some(key) = opened {
                             self.own.push_back((shard_id, key));
                         }
+                        let file = self.or_owner(file);
                         return Some(ShardFile { shard_id, file });
                     }
                     Some(Open::NoRoom(key)) => {
@@ -239,6 +244,21 @@ impl FanOut<'_> {
         }
         None
     }
+
+    /// The front handle of a slot of another host, when this fan-out
+    /// reaches the owner of each slot. Any other file stays as it is.
+    fn or_owner(
+        &self,
+        file: Result<Option<HarvestSqlite>, HarvestSqliteError>,
+    ) -> Result<Option<HarvestSqlite>, HarvestSqliteError> {
+        match (file, slot_fleet(self.state)) {
+            (
+                Err(refusal @ HarvestSqliteError::Fleet(FleetError::NotOwner { .. })),
+                Some(fleet),
+            ) if self.reach_owners => fleet.forward_to_owner(refusal).map(Some),
+            (file, _) => file,
+        }
+    }
 }
 
 /// Every file of a fan-out of the request, in ascending shard order. See
@@ -248,6 +268,7 @@ pub(super) fn files(state: &ApiState, create: bool) -> FanOut<'_> {
         state,
         shards: expected(state).into_iter(),
         create,
+        reach_owners: false,
         own: VecDeque::new(),
     }
 }
@@ -369,6 +390,23 @@ where
     Fut: Future<Output = Result<T, HarvestSqliteError>>,
 {
     apply_each(files(state, create), write).await
+}
+
+/// Run `write` on every file of an admin write with no shard scope, and on
+/// each slot of another host.
+///
+/// A slot with no file here takes no write, as in [`write_every_file`]
+/// without `create`. A slot of another host takes the write through the
+/// inbox. Its owner applies the write to the file, or gives the answer of
+/// the write for a missing file.
+pub(super) async fn write_every_host_file<T, F, Fut>(state: &ApiState, write: F) -> Applied<T>
+where
+    F: FnMut(i32, HarvestSqlite) -> Fut,
+    Fut: Future<Output = Result<T, HarvestSqliteError>>,
+{
+    let mut targets = files(state, false);
+    targets.reach_owners = true;
+    apply_each(targets, write).await
 }
 
 /// Whether `state` serves slot mode.

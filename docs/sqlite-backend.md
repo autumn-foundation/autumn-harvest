@@ -3316,9 +3316,10 @@ two relay tests have no twin either. No row targets a shard with no pool,
 and no peer claims a row while its backoff is stamped. The SQLite plugin
 serves `GET` and `POST /admin/completion-triggers` with the Postgres
 status codes and body. With a Harvest per tenant or in slot mode, a run
-fires the triggers of its own file. So a create writes every file, as
-Postgres writes every shard, and each file copies the route triggers of
-the control file at its open. See
+fires the triggers of its own file. So a create writes each file that a
+process drives now, as Postgres writes every shard. A file of another
+process takes the write through the inbox. Each other file copies the
+route triggers of the control file at its open, before its driver runs. See
 [Completion triggers](sqlite-plugin.md#completion-triggers) for the rules
 and the multi-host gap, and
 [§12](#12-gaps-and-follow-ups) for the queue gap.
