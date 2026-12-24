@@ -257,3 +257,58 @@ async fn a_control_gate_holds_the_code_schedule_of_a_slot_file() {
     }
     stop(host).await;
 }
+
+/// A queue gate of the control file matches the queue of a start that lands
+/// in a slot file, as a Postgres shard matches the queue of its start. A
+/// gate on `billing` refuses a start on `billing` and admits one on
+/// `default`. A gate on `default` admits a start on `billing`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queue_gate_matches_the_queue_of_a_slot_file_start() {
+    const N: u32 = 4;
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", N, None);
+    let client = &host.client;
+    let billing = create_gate(
+        client,
+        &json!({ "scope_kind": "queue", "scope_value": "billing", "reason": "billing down" }),
+    )
+    .await;
+    let path = "/harvest/workflows/slot_flow/start";
+    let blocked = id_on(N, "slot_flow", slot(12288), "queue-billing");
+    let answer = post(
+        client,
+        path,
+        &json!({ "workflow_id": blocked, "input": false, "queue": "billing" }),
+    )
+    .await;
+    assert_blocked("billing start", &answer, &billing);
+    let open = id_on(N, "slot_flow", slot(12288), "queue-default");
+    let answer = post(
+        client,
+        path,
+        &json!({ "workflow_id": open, "input": false }),
+    )
+    .await;
+    assert_eq!(answer.0, 201, "a default start passes: {}", answer.1);
+    lift_gate(client, &billing).await;
+
+    create_gate(
+        client,
+        &json!({ "scope_kind": "queue", "scope_value": "default", "reason": "default down" }),
+    )
+    .await;
+    let answer = post(
+        client,
+        path,
+        &json!({ "workflow_id": blocked, "input": false, "queue": "billing" }),
+    )
+    .await;
+    assert_eq!(answer.0, 201, "a billing start passes: {}", answer.1);
+    let exec: ExecutionId = answer.1["execution_id"]
+        .as_str()
+        .expect("an id")
+        .parse()
+        .unwrap();
+    assert_eq!(exec.shard(), slot(12288), "the run lands in the slot file");
+    host.close_all().await;
+}
