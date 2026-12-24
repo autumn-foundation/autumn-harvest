@@ -37,6 +37,12 @@ use crate::api::KNOWN_WORKFLOW_STATES;
 
 pub(crate) use archived_history::{archived_history_hint_card, render_archived_history_body};
 #[cfg(feature = "sqlite")]
+pub(crate) use build_routing::{
+    BUILD_COMPAT_DECLARE_UI_ROUTE, BUILD_COMPAT_REVOKE_UI_ROUTE, BUILD_POLICY_SET_UI_ROUTE,
+    BuildRoutingView, CompatRequest, SetPolicyRequest, build_routing_flash_redirect,
+    build_routing_page, retire_redirect, revoked_redirect,
+};
+#[cfg(feature = "sqlite")]
 pub(crate) use common::{
     format_timestamp, json_card, kv, layout, short_id, state_badge, url_encode,
 };
@@ -59,10 +65,11 @@ pub(crate) use dead_letters_render::{
 };
 #[cfg(feature = "sqlite")]
 pub(crate) use forms::{
-    DeadLetterListParams, DeadLetterUiFilters, DeadLetterUiRow, ShardDeadLetterResult,
-    ShardWorkerResult, WorkerListParams, WorkflowActionEcho, WorkflowAnswerForm,
-    WorkflowCancelForm, WorkflowPauseForm, WorkflowResetForm, WorkflowSignalForm,
-    WorkflowTerminateForm, WorkflowTriggerUpdateForm,
+    BuildRoutingCompatForm, BuildRoutingListParams, BuildRoutingRetireForm,
+    BuildRoutingSetPolicyForm, DeadLetterListParams, DeadLetterUiFilters, DeadLetterUiRow,
+    ShardDeadLetterResult, ShardWorkerResult, WorkerListParams, WorkflowActionEcho,
+    WorkflowAnswerForm, WorkflowCancelForm, WorkflowPauseForm, WorkflowResetForm,
+    WorkflowSignalForm, WorkflowTerminateForm, WorkflowTriggerUpdateForm,
 };
 #[cfg(feature = "sqlite")]
 pub(crate) use gates::{GATE_LIFT_UI_ROUTE, GATE_LIST_FROM_LIFT, render_gates_page};

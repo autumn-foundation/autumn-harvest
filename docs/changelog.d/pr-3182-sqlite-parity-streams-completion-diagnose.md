@@ -1652,8 +1652,12 @@ too, with the shared Postgres page builders. The backfill form runs the
 backfill of the JSON route and writes its audit rows with the source `ui`.
 The run page now serves the reset, update and agent answer forms. The answer
 form goes through the checks of the answer routes, and only an admin sees
-it. Tests: the workers, gate, live script, schedule drill-down and run form
-tests of the `ui_parity` suite of `sqlite_plugin`.
+it. The build routing page serves too, with its set policy, declare,
+revoke and retire forms. Each form writes every file and the Postgres audit
+row with the source `ui`. The two backends share the page builder, the form
+parsers and the redirects. Tests: the workers, gate, live script, schedule
+drill-down, run form and build routing tests of the `ui_parity` suite of
+`sqlite_plugin`.
 
 **SQLite twins of the Postgres codec failure tests.** The Postgres tests in
 `codec_column_coverage_tests.rs` for the buffered starts, the batch jobs,

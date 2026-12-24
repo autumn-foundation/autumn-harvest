@@ -30,7 +30,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use autumn_harvest::audit::{
     HEADER_IDEMPOTENCY_KEY, OP_BUILD_COMPAT_DECLARE, OP_BUILD_COMPAT_REVOKE, OP_BUILD_POLICY_SET,
-    OP_BUILD_RAMP_CLEAR, OP_BUILD_RAMP_SET, STATUS_FAILED, STATUS_SUCCEEDED, TARGET_BUILD_ROUTING,
+    OP_BUILD_RAMP_CLEAR, OP_BUILD_RAMP_SET, SOURCE_UI, STATUS_FAILED, STATUS_SUCCEEDED,
+    TARGET_BUILD_ROUTING,
 };
 use autumn_harvest::build_routing::{
     BuildCompatEntry, BuildPolicy, BuildReachability, merge_reachability, validate_ramp_percent,
@@ -51,7 +52,7 @@ use serde_json::{Value, json};
 use super::HarvestSqliteError;
 use super::api::{ApiState, map_error};
 use super::fanout::ShardFile;
-use super::ops::{Audit, audit_row};
+use super::ops::{Audit, AuditOutcome, audit_outcome};
 use crate::api::HarvestApiState;
 
 const POLICY_ROUTE: &str = "POST /admin/build-routing/policies";
@@ -170,16 +171,16 @@ where
 }
 
 /// What a write on each file gave.
-struct Written<T> {
+pub(super) struct Written<T> {
     /// The answer of each file that took the write.
-    applied: Vec<T>,
+    pub(super) applied: Vec<T>,
     /// One line for each file that failed for another reason than a
     /// conflict.
-    errors: Vec<String>,
+    pub(super) errors: Vec<String>,
     /// One line for each file that refused the write as a conflict.
-    conflicts: Vec<String>,
+    pub(super) conflicts: Vec<String>,
     /// The text of the last conflict.
-    conflict: Option<String>,
+    pub(super) conflict: Option<String>,
 }
 
 /// Run `write` on each file. A failed file does not stop the others, as a
@@ -187,7 +188,7 @@ struct Written<T> {
 ///
 /// The write creates a missing slot file. A run that starts on that file
 /// later then reads the policy, as each Postgres shard holds it.
-async fn write_each<T, F, Fut>(state: &ApiState, mut write: F) -> Written<T>
+pub(super) async fn write_each<T, F, Fut>(state: &ApiState, mut write: F) -> Written<T>
 where
     F: FnMut(super::HarvestSqlite) -> Fut,
     Fut: std::future::Future<Output = Result<T, HarvestSqliteError>>,
@@ -235,15 +236,27 @@ fn all_failed(errors: &[String]) -> Response {
         .into_response()
 }
 
+/// Who sent a write: a JSON client, or a Vantage form.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Caller {
+    /// A JSON route. The audit row takes its actor and source from the
+    /// headers.
+    Api,
+    /// A Vantage form. The audit row takes the actor and the source `ui`,
+    /// as on Postgres.
+    Ui,
+}
+
 /// Write the audit row of one write. The status is `succeeded` when no
 /// file failed.
-async fn audit(
+pub(super) async fn audit(
     state: &ApiState,
     headers: &HeaderMap,
     operation: &'static str,
     target: &str,
     route: &'static str,
     errors: &[String],
+    caller: Caller,
 ) {
     let row = Audit {
         operation,
@@ -256,7 +269,15 @@ async fn audit(
     } else {
         (STATUS_FAILED, Some(errors.join("; ")))
     };
-    audit_row(state, headers, &row, status, summary.as_deref(), None).await;
+    let ui = (caller == Caller::Ui).then_some(SOURCE_UI);
+    let outcome = AuditOutcome {
+        status,
+        summary: summary.as_deref(),
+        actor: ui,
+        source: ui,
+        ..AuditOutcome::default()
+    };
+    audit_outcome(state, headers, &row, &outcome).await;
 }
 
 /// The answer of a write: `ok_status` with `body`, or a `207` with the
@@ -320,30 +341,36 @@ async fn worker_counts(state: &ApiState) -> Result<Vec<BuildReachability>, Strin
         .collect())
 }
 
-/// `GET /admin/build-routing`: the policies and the reachability of each
-/// build, with the queues that the files disagree on.
-async fn list_build_routing(State(state): State<ApiState>) -> Response {
-    let policies = read_each(&state, |handle| async move {
-        handle.list_build_policies().await
-    })
+/// The merged routing state of each file.
+pub(super) struct RoutingRead {
+    /// The policy of each queue, sorted by queue.
+    pub(super) policies: Vec<BuildPolicy>,
+    /// The merged reachability of each build.
+    pub(super) reachability: Vec<BuildReachability>,
+    /// The queues that the files disagree on, sorted.
+    pub(super) diverged_queues: Vec<String>,
+    /// One body for each read that failed.
+    pub(super) shard_errors: Vec<Value>,
+    /// Whether each file read failed.
+    pub(super) failed_all: bool,
+}
+
+/// Read the policies and the reachability of each file, and merge them as
+/// the Postgres routing read does.
+pub(super) async fn routing_read(state: &ApiState) -> RoutingRead {
+    let policies = read_each(
+        state,
+        |handle| async move { handle.list_build_policies().await },
+    )
     .await;
     let reach = read_each(
-        &state,
+        state,
         |handle| async move { handle.build_reachability().await },
     )
     .await;
     let mut shard_errors = policies.errors;
     shard_errors.extend(reach.errors);
-    if !shard_errors.is_empty() && policies.rows.is_empty() && reach.rows.is_empty() {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "error": "All shard reads failed; routing state cannot be determined.",
-                "shard_errors": shard_errors,
-            })),
-        )
-            .into_response();
-    }
+    let failed_all = !shard_errors.is_empty() && policies.rows.is_empty() && reach.rows.is_empty();
     let mut merged: HashMap<String, BuildPolicy> = HashMap::new();
     let mut seen: Vec<HashSet<String>> = Vec::new();
     let mut diverged: HashSet<String> = HashSet::new();
@@ -377,7 +404,7 @@ async fn list_build_routing(State(state): State<ApiState>) -> Response {
         }
     }
     let mut per_shard = reach.rows;
-    match worker_counts(&state).await {
+    match worker_counts(state).await {
         Ok(counts) => per_shard.push(counts),
         Err(error) => shard_errors.push(json!({ "error": error })),
     }
@@ -385,11 +412,34 @@ async fn list_build_routing(State(state): State<ApiState>) -> Response {
     policies.sort_by(|a, b| a.queue_name.cmp(&b.queue_name));
     let mut diverged_queues: Vec<String> = diverged.into_iter().collect();
     diverged_queues.sort();
+    RoutingRead {
+        policies,
+        reachability: merge_reachability(per_shard),
+        diverged_queues,
+        shard_errors,
+        failed_all,
+    }
+}
+
+/// `GET /admin/build-routing`: the policies and the reachability of each
+/// build, with the queues that the files disagree on.
+async fn list_build_routing(State(state): State<ApiState>) -> Response {
+    let read = routing_read(&state).await;
+    if read.failed_all {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": "All shard reads failed; routing state cannot be determined.",
+                "shard_errors": read.shard_errors,
+            })),
+        )
+            .into_response();
+    }
     Json(json!({
-        "policies": policies,
-        "reachability": merge_reachability(per_shard),
-        "diverged_queues": diverged_queues,
-        "shard_errors": shard_errors,
+        "policies": read.policies,
+        "reachability": read.reachability,
+        "diverged_queues": read.diverged_queues,
+        "shard_errors": read.shard_errors,
     }))
     .into_response()
 }
@@ -446,6 +496,7 @@ async fn set_build_policy(
         queue_name,
         POLICY_ROUTE,
         &errors,
+        Caller::Api,
     )
     .await;
     let body = serde_json::to_value(&policy).unwrap_or(Value::Null);
@@ -523,6 +574,7 @@ async fn set_build_ramp(
         queue_name,
         RAMP_ROUTE,
         &errors,
+        Caller::Api,
     )
     .await;
     let body = serde_json::to_value(&policy).unwrap_or(Value::Null);
@@ -558,6 +610,7 @@ async fn clear_build_ramp(
         name,
         CLEAR_ROUTE,
         &errors,
+        Caller::Api,
     )
     .await;
     let body = serde_json::to_value(&policy).unwrap_or(Value::Null);
@@ -567,18 +620,50 @@ async fn clear_build_ramp(
 /// `GET /admin/build-routing/compat`: the compat pairs of each file, with
 /// the pairs that the files disagree on.
 async fn list_build_compat(State(state): State<ApiState>) -> Response {
-    let read = read_each(
-        &state,
-        |handle| async move { handle.list_build_compat().await },
-    )
-    .await;
-    if read.rows.is_empty() {
-        let error = read.errors.into_iter().next().map_or_else(
+    let read = compat_read(&state).await;
+    if read.read_none {
+        let error = read.shard_errors.into_iter().next().map_or_else(
             || "invalid configuration: no shards configured".to_owned(),
             |error| error["error"].as_str().unwrap_or_default().to_owned(),
         );
         return AutumnError::service_unavailable_msg(error).into_response();
     }
+    let diverged_pairs: Vec<Value> = read
+        .diverged_pairs
+        .iter()
+        .map(|(build_id, compatible_with)| {
+            json!({ "build_id": build_id, "compatible_with": compatible_with })
+        })
+        .collect();
+    Json(json!({
+        "entries": read.entries,
+        "diverged_pairs": diverged_pairs,
+        "shard_errors": read.shard_errors,
+    }))
+    .into_response()
+}
+
+/// The merged compat pairs of each file.
+pub(super) struct CompatRead {
+    /// The pairs, sorted by build and then by the compatible build.
+    pub(super) entries: Vec<BuildCompatEntry>,
+    /// The pairs that some files lack, in the order of `entries`.
+    pub(super) diverged_pairs: Vec<(String, String)>,
+    /// One body for each file that failed.
+    pub(super) shard_errors: Vec<Value>,
+    /// Whether no file answered.
+    pub(super) read_none: bool,
+}
+
+/// Read the compat pairs of each file, and merge them as the Postgres
+/// compat read does.
+pub(super) async fn compat_read(state: &ApiState) -> CompatRead {
+    let read = read_each(
+        state,
+        |handle| async move { handle.list_build_compat().await },
+    )
+    .await;
+    let read_none = read.rows.is_empty();
     let mut merged: HashMap<(String, String), BuildCompatEntry> = HashMap::new();
     let mut seen: Vec<HashSet<(String, String)>> = Vec::new();
     for entries in read.rows {
@@ -603,26 +688,21 @@ async fn list_build_compat(State(state): State<ApiState>) -> Response {
             .cmp(&b.build_id)
             .then(a.compatible_with.cmp(&b.compatible_with))
     });
-    let diverged_pairs: Vec<Value> = if seen.len() > 1 {
+    let diverged_pairs = if seen.len() > 1 {
         entries
             .iter()
-            .filter(|entry| {
-                let key = (entry.build_id.clone(), entry.compatible_with.clone());
-                seen.iter().any(|on_shard| !on_shard.contains(&key))
-            })
-            .map(|entry| {
-                json!({ "build_id": entry.build_id, "compatible_with": entry.compatible_with })
-            })
+            .map(|entry| (entry.build_id.clone(), entry.compatible_with.clone()))
+            .filter(|key| seen.iter().any(|on_shard| !on_shard.contains(key)))
             .collect()
     } else {
         Vec::new()
     };
-    Json(json!({
-        "entries": entries,
-        "diverged_pairs": diverged_pairs,
-        "shard_errors": read.errors,
-    }))
-    .into_response()
+    CompatRead {
+        entries,
+        diverged_pairs,
+        shard_errors: read.errors,
+        read_none,
+    }
 }
 
 /// `POST /admin/build-routing/compat`: declare on each file that a worker
@@ -654,6 +734,7 @@ async fn declare_compat(
         &target,
         DECLARE_ROUTE,
         &errors,
+        Caller::Api,
     )
     .await;
     let body = serde_json::to_value(&entry).unwrap_or(Value::Null);
@@ -685,6 +766,7 @@ async fn revoke_compat(
         &target,
         REVOKE_ROUTE,
         &errors,
+        Caller::Api,
     )
     .await;
     // The Postgres revoke body is flat, with the shard errors beside it.
@@ -698,6 +780,35 @@ async fn revoke_compat(
         .into_response()
 }
 
+/// The merged reachability of `build_id` over each file.
+///
+/// A build that no file knows is safe to retire. A failed file fails the
+/// check, so a missed file cannot hide an open run.
+pub(super) async fn retire_check(
+    state: &ApiState,
+    build_id: &str,
+) -> Result<BuildReachability, String> {
+    let read = read_each(
+        state,
+        |handle| async move { handle.build_reachability().await },
+    )
+    .await;
+    if let Some(error) = read.errors.into_iter().next() {
+        return Err(error["error"].as_str().unwrap_or_default().to_owned());
+    }
+    Ok(merge_reachability(read.rows)
+        .into_iter()
+        .find(|reach| reach.build_id == build_id)
+        .unwrap_or_else(|| BuildReachability {
+            build_id: build_id.to_owned(),
+            open_executions: 0,
+            pending_tasks: 0,
+            active_workers: 0,
+            stale_workers: 0,
+            safe_to_retire: true,
+        }))
+}
+
 /// `POST /admin/build-routing/retire`: whether a build is safe to retire.
 /// It reads the reachability of each file and writes nothing.
 async fn retire_build(
@@ -708,28 +819,10 @@ async fn retire_build(
     if build_id.is_empty() {
         return AutumnError::bad_request_msg("build_id must not be empty").into_response();
     }
-    let read = read_each(
-        &state,
-        |handle| async move { handle.build_reachability().await },
-    )
-    .await;
-    if let Some(error) = read.errors.into_iter().next() {
-        return AutumnError::service_unavailable_msg(
-            error["error"].as_str().unwrap_or_default().to_owned(),
-        )
-        .into_response();
-    }
-    let reach = merge_reachability(read.rows)
-        .into_iter()
-        .find(|reach| reach.build_id == build_id)
-        .unwrap_or_else(|| BuildReachability {
-            build_id: build_id.to_owned(),
-            open_executions: 0,
-            pending_tasks: 0,
-            active_workers: 0,
-            stale_workers: 0,
-            safe_to_retire: true,
-        });
+    let reach = match retire_check(&state, build_id).await {
+        Ok(reach) => reach,
+        Err(error) => return AutumnError::service_unavailable_msg(error).into_response(),
+    };
     let status = if reach.safe_to_retire {
         StatusCode::OK
     } else {

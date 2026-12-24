@@ -958,7 +958,6 @@ async fn ui_dead_letters_summary_invalid_group_by_returns_400() {
 
 /// Twin of `vantage_and_dlq_mutations_reject_cross_site_post`. Each post
 /// carries neither `Origin` nor `Sec-Fetch-Site`, as a hostile form does.
-/// The build-routing family is not served on this backend yet.
 #[tokio::test(flavor = "multi_thread")]
 async fn vantage_mutations_reject_cross_site_post() {
     let dir = tempfile::tempdir().unwrap();
@@ -974,6 +973,7 @@ async fn vantage_mutations_reject_cross_site_post() {
         ),
         ("schedule", format!("/ui/schedules/{placeholder}/pause")),
         ("bulk", "/ui/schedules/bulk-pause".to_owned()),
+        ("build-routing", "/ui/build-routing/set-policy".to_owned()),
     ];
     for (family, path) in targets {
         let response = client
@@ -1952,6 +1952,32 @@ async fn ui_build_routing_forms_write_the_routing_and_audit() {
         "{retire:?}"
     );
 
+    assert_one_ui_audit_row(
+        &client,
+        autumn_harvest::audit::OP_BUILD_POLICY_SET,
+        "POST /ui/build-routing/set-policy",
+    )
+    .await;
+    assert_one_ui_audit_row(
+        &client,
+        autumn_harvest::audit::OP_BUILD_COMPAT_DECLARE,
+        "POST /ui/build-routing/declare-compat",
+    )
+    .await;
+    assert_one_ui_audit_row(
+        &client,
+        autumn_harvest::audit::OP_BUILD_COMPAT_REVOKE,
+        "POST /ui/build-routing/revoke-compat",
+    )
+    .await;
+}
+
+/// A set policy form with an empty queue goes back to the page with the
+/// error and the entered values, as on Postgres.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_build_routing_set_policy_with_an_empty_queue_echoes_the_form() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
     let empty = post_form(
         &client,
         "/ui/build-routing/set-policy",
@@ -1967,30 +1993,28 @@ async fn ui_build_routing_forms_write_the_routing_and_audit() {
         "{empty:?}"
     );
 
-    for (operation, route) in [
-        (
-            autumn_harvest::audit::OP_BUILD_POLICY_SET,
-            "POST /ui/build-routing/set-policy",
-        ),
-        (
-            autumn_harvest::audit::OP_BUILD_COMPAT_DECLARE,
-            "POST /ui/build-routing/declare-compat",
-        ),
-        (
-            autumn_harvest::audit::OP_BUILD_COMPAT_REVOKE,
-            "POST /ui/build-routing/revoke-compat",
-        ),
-    ] {
-        let rows = audit_rows(&client, operation).await;
-        let ui: Vec<&Value> = rows
-            .iter()
-            .filter(|row| row["route_or_command"] == route)
-            .collect();
-        assert_eq!(ui.len(), 1, "{operation}: {rows:?}");
-        assert_eq!(ui[0]["source"], "ui", "{operation}: {rows:?}");
-        assert_eq!(ui[0]["actor"], "ui", "{operation}: {rows:?}");
-        assert_eq!(ui[0]["status"], "succeeded", "{operation}: {rows:?}");
-    }
+    let to = empty.location.unwrap();
+    let to = to
+        .strip_prefix("../")
+        .expect("a redirect relative to the form");
+    let echoed = get(&client, &format!("/ui/{to}")).await;
+    assert_eq!(echoed.status, 200, "{echoed:?}");
+    assert!(echoed.text.contains("sha-v3"), "{echoed:?}");
+    assert!(echoed.text.contains("must not be empty"), "{echoed:?}");
+}
+
+/// Assert one succeeded audit row of `operation` on `route`, with the actor
+/// and the source `ui`.
+async fn assert_one_ui_audit_row(client: &TestClient, operation: &str, route: &str) {
+    let rows = audit_rows(client, operation).await;
+    let ui: Vec<&Value> = rows
+        .iter()
+        .filter(|row| row["route_or_command"] == route)
+        .collect();
+    assert_eq!(ui.len(), 1, "{operation}: {rows:?}");
+    assert_eq!(ui[0]["source"], "ui", "{operation}: {rows:?}");
+    assert_eq!(ui[0]["actor"], "ui", "{operation}: {rows:?}");
+    assert_eq!(ui[0]["status"], "succeeded", "{operation}: {rows:?}");
 }
 
 /// The build routing forms need an admin, as on Postgres. The page stays

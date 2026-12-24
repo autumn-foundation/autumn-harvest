@@ -15,6 +15,8 @@
 //!   history and the backfill form of one schedule.
 //! - `ui/admin/gates`: the admission gates and their lift form.
 //! - `ui/assets/live.js`: the live refresh script of the Postgres pages.
+//! - `ui/build-routing`: the build policies, the reachability and the
+//!   compat pairs, with the set policy, declare, revoke and retire forms.
 //!
 //! Each page reads and writes through the SQLite handles. Each page renders
 //! with the Postgres render function, so the two backends show one page.
@@ -22,6 +24,7 @@
 //! A list reads each file of the fleet.
 
 mod actions;
+mod build_routing;
 mod dags;
 mod dead_letters;
 mod gates;
@@ -47,7 +50,8 @@ use crate::api::HarvestApiState;
 ///
 /// The admin gates follow the Postgres router. The DAG retry, the
 /// terminate form and the gate lift need an admin. So do the answer form,
-/// the schedule run history and the dead-letter list.
+/// the schedule run history and the dead-letter list. So do the four build
+/// routing forms.
 pub(super) fn routes(flags: &HarvestApiState) -> Router<ApiState> {
     let admin = middleware::from_fn_with_state(flags.clone(), crate::api::require_harvest_admin);
     Router::new()
@@ -102,6 +106,23 @@ pub(super) fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         .route(
             "/ui/admin/gates/{id}/lift",
             post(gates::lift).route_layer(admin.clone()),
+        )
+        .route("/ui/build-routing", get(build_routing::page))
+        .route(
+            "/ui/build-routing/set-policy",
+            post(build_routing::set_policy).route_layer(admin.clone()),
+        )
+        .route(
+            "/ui/build-routing/declare-compat",
+            post(build_routing::declare_compat).route_layer(admin.clone()),
+        )
+        .route(
+            "/ui/build-routing/revoke-compat",
+            post(build_routing::revoke_compat).route_layer(admin.clone()),
+        )
+        .route(
+            "/ui/build-routing/retire",
+            post(build_routing::retire).route_layer(admin.clone()),
         )
         .route(
             "/ui/dead-letters",
