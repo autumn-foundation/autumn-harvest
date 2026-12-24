@@ -90,8 +90,14 @@ mod queue_market_parity;
 #[path = "sqlite_plugin_slots/trigger_fanout_parity.rs"]
 mod trigger_fanout_parity;
 
+#[path = "sqlite_plugin_slots/change_stream_parity.rs"]
+mod change_stream_parity;
+
 #[path = "support/wire_contract.rs"]
 mod wire_contract;
+
+#[path = "support/change_stream.rs"]
+mod change_stream;
 
 /// Names the slot whose driver runs it.
 /// Capped at 2 under its own key. No test runs it.
