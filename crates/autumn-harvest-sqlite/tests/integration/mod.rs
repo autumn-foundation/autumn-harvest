@@ -33,6 +33,7 @@ mod completion_trigger;
 mod composition;
 mod context_headers;
 mod continue_as_new;
+mod control_metrics;
 mod cost_hold;
 mod cross_backend;
 mod cross_slot_outbox;

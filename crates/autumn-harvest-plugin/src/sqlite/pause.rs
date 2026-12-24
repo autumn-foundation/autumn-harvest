@@ -858,3 +858,6 @@ async fn resume_activity(
     });
     hold_answer(body, partial)
 }
+
+#[cfg(test)]
+mod tests;
