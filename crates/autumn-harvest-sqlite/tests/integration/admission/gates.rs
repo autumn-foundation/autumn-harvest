@@ -22,9 +22,9 @@ use autumn_harvest::telemetry::MetricsRecorder;
 use autumn_harvest::{UpdateId, WorkflowIdReusePolicy};
 use autumn_harvest_sqlite::{
     Admission, BackfillRequest, BatchStartReport, BatchStartRequest, DecisionFilter,
-    ExecutionFilter, ExecutionId, ExecutionSummary, FileGateStore, PendingKind, SignalWithStart,
-    SqliteError, SqliteRerunRequest, SqliteRuntime, StartOptions, UNREAD_GATE_REASON,
-    UpdateWithStart,
+    ExecutionFilter, ExecutionId, ExecutionSummary, FileGateStore, FleetGateStore, PendingKind,
+    SignalWithStart, SqliteError, SqliteRerunRequest, SqliteRuntime, StartOptions,
+    UNREAD_GATE_REASON, UpdateWithStart,
 };
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -1245,4 +1245,114 @@ async fn an_operator_cadence_on_a_dag_keeps_the_queue_of_the_dag() {
     clock.set(120_000);
     rt.run_until_idle().await.unwrap();
     assert_eq!(run_count(&rt, "gated_etl_dag"), 1, "the etl slot fires");
+}
+
+// ── The gate store on the control database ───────────────────────────────────
+
+/// A gate store on the control database at `dir`, with its table.
+fn control_store(dir: &std::path::Path) -> Arc<FleetGateStore> {
+    Arc::new(FleetGateStore::open(dir.join("control.db")).unwrap())
+}
+
+/// The ids of `gates`, in order.
+fn ids(gates: &[AdmissionGate]) -> Vec<uuid::Uuid> {
+    gates.iter().map(|gate| gate.id.0).collect()
+}
+
+/// A runtime with `infos()` that reads the gates of `store`.
+fn reading(store: &Arc<FleetGateStore>) -> (SqliteRuntime, super::Clock) {
+    let (mut rt, clock) = runtime(&infos());
+    rt.set_gate_store(Some(
+        Arc::clone(store) as Arc<dyn autumn_harvest_sqlite::GateStore>
+    ));
+    (rt, clock)
+}
+
+/// The control database keeps one gate store for each file of a fleet, on
+/// each host, as Postgres keeps one store on the default shard. A gate
+/// binds each file, and the list names it once. A lift frees each file.
+#[tokio::test]
+async fn a_control_database_gate_binds_each_file_and_lists_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = control_store(dir.path());
+    let (mut one, _c1) = reading(&store);
+    let (mut two, _c2) = reading(&store);
+    let row = store
+        .create_gate(&by_name("gated_plain"), "freeze", None, "ops", None)
+        .unwrap();
+
+    assert_eq!(ids(&store.gates().unwrap()), [row.id.0]);
+    assert_blocked(one.start_workflow("gated_plain", json!(1)), &row);
+    assert_blocked(two.start_workflow("gated_plain", json!(1)), &row);
+    one.start_workflow("gated_other", json!(1)).unwrap();
+
+    assert!(store.lift_gate(row.id.0, "ops").unwrap());
+    assert!(!store.lift_gate(row.id.0, "ops").unwrap(), "a repeat lift");
+    assert_eq!(ids(&store.gates().unwrap()), [] as [uuid::Uuid; 0]);
+    let exec = two.start_workflow("gated_plain", json!(1)).unwrap();
+    two.run_until_idle().await.unwrap();
+    assert_replays(&two, exec, &infos()).await;
+}
+
+/// A create on the control database refuses a blank reason and a full cap,
+/// as a create on a Harvest file does.
+#[tokio::test]
+async fn a_control_database_gate_refuses_a_blank_reason_and_a_full_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = control_store(dir.path());
+    assert!(matches!(
+        store.create_gate(&GateScope::Fleet, " ", None, "ops", None),
+        Err(SqliteError::InvalidGate(_))
+    ));
+    for n in 0..MAX_ACTIVE_GATES {
+        store
+            .create_gate(&by_name(&format!("w{n}")), "cap", None, "ops", None)
+            .unwrap();
+    }
+    assert!(matches!(
+        store.create_gate(&GateScope::Fleet, "one more", None, "ops", None),
+        Err(SqliteError::GateLimitReached { .. })
+    ));
+}
+
+/// A control database whose gates cannot be read refuses each fresh start
+/// with the sentinel gate, as the fail-closed Postgres cache does.
+#[tokio::test]
+async fn an_unread_control_database_refuses_a_fresh_start_with_the_sentinel() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = control_store(dir.path());
+    let (mut rt, _clock) = reading(&store);
+    rt.start_workflow("gated_plain", json!(1)).unwrap();
+    rusqlite::Connection::open(dir.path().join("control.db"))
+        .unwrap()
+        .execute_batch("DROP TABLE harvest_fleet_admission_gates")
+        .unwrap();
+
+    assert_sentinel(rt.start_workflow("gated_plain", json!(2)));
+    assert!(
+        store
+            .create_gate(&GateScope::Fleet, "x", None, "ops", None)
+            .is_err()
+    );
+}
+
+/// The gates of a control file move to the control database once, with
+/// their ids. The control file then keeps each one as lifted, so it binds
+/// through the control database only.
+#[tokio::test]
+async fn the_gates_of_a_control_file_move_to_the_control_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = control_store(dir.path());
+    let mut control = SqliteRuntime::open(dir.path().join("control.harvest.db")).unwrap();
+    let row = gate(&mut control, &by_name("gated_plain"), "freeze");
+
+    assert_eq!(control.move_gates_to(&store).unwrap(), 1);
+    assert_eq!(control.move_gates_to(&store).unwrap(), 0, "a second move");
+    assert_eq!(ids(&store.gates().unwrap()), [row.id.0]);
+    assert_eq!(
+        ids(&control.admission_gates().unwrap()),
+        [] as [uuid::Uuid; 0]
+    );
+    let (mut rt, _clock) = reading(&store);
+    assert_blocked(rt.start_workflow("gated_plain", json!(1)), &row);
 }

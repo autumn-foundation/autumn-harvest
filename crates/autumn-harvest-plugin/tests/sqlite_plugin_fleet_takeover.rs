@@ -161,7 +161,6 @@ impl<'a> Options<'a> {
     }
 
     /// A host that owns the slot range `slots` only.
-    #[cfg_attr(not(feature = "connectors"), allow(dead_code))]
     const fn owning(mut self, slots: &'a str) -> Self {
         self.slots = slots;
         self
@@ -635,6 +634,9 @@ async fn ownership_without_a_harvest_replica_warns_at_boot() {
     );
     shipped.close_all().await;
 }
+
+#[path = "sqlite_plugin_fleet_takeover/gates.rs"]
+mod gates;
 
 /// A connector start whose id hashes to a slot of another host.
 #[cfg(feature = "connectors")]
