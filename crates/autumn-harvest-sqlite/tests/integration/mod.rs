@@ -60,6 +60,7 @@ mod external_activities;
 mod fleet_fault_isolation;
 mod fork;
 mod freeze_activity_defaults;
+mod handler_metrics;
 mod history_cap_codec;
 mod history_caps;
 mod history_export;

@@ -18,7 +18,8 @@
 //! needs no task row here: the next drive resumes the run. A spread redrive
 //! holds each run until its slot with the `start_at` column, as a retry
 //! backoff does. A spread replay or redrive of a `CALLBACK` dead letter
-//! makes its delivery due at its slot.
+//! makes its delivery due at its slot. A spread replay of an `activity`
+//! dead letter makes its requeued task due at its slot.
 
 use std::collections::HashSet;
 
@@ -137,9 +138,12 @@ impl SqliteRuntime {
         self.replay_dead_letter_at(id, None)
     }
 
-    /// [`replay_dead_letter`](Self::replay_dead_letter) with a slot. Only a
-    /// `CALLBACK` row reads `not_before`: its delivery becomes due then. A
-    /// run row schedules nothing.
+    /// [`replay_dead_letter`](Self::replay_dead_letter) with a slot.
+    ///
+    /// The delivery of a `CALLBACK` row becomes due at `not_before`. So
+    /// does the requeued task of an `activity` row, as on Postgres. A
+    /// `workflow` row schedules nothing, because the drive pass resumes its
+    /// run.
     fn replay_dead_letter_at(
         &mut self,
         id: Uuid,
@@ -162,7 +166,7 @@ impl SqliteRuntime {
             });
         }
         let requeued = if row.task_type.eq_ignore_ascii_case("activity") {
-            requeue_activity(&tx, &row, exec, &self.payload_codecs, now)?
+            requeue_activity(&tx, &row, exec, &self.payload_codecs, not_before, now)?
         } else {
             None
         };
@@ -177,9 +181,9 @@ impl SqliteRuntime {
     /// A missing row counts as skipped. Each other refusal goes into the
     /// failures. The result has `matched` at zero, and the caller sets it.
     ///
-    /// `spread_secs` spreads the rows over a window, as on Postgres. Only
-    /// the deliveries of `CALLBACK` rows wait for their slots. A run row
-    /// schedules nothing here.
+    /// `spread_secs` spreads the rows over a window, as on Postgres. The
+    /// delivery of a `CALLBACK` row and the requeued task of an `activity`
+    /// row wait for their slots. A `workflow` row schedules nothing here.
     ///
     /// # Errors
     ///
@@ -714,11 +718,15 @@ fn dry_run_result(matched: usize, ids: &[Uuid]) -> BulkDlqResult {
 /// activity, the task would have no work. The Postgres worker drops such a
 /// task at its claim, so this replay adds none and returns `None`.
 ///
+/// The task becomes due at `not_before`, or at `now` without a slot. Its
+/// `scheduled_at` anchor is the same time, as the Postgres `requeue_params`
+/// sets it. So a spread replay holds each task until its slot.
+///
 /// The input is decoded once under the shared `open_dead_letter_input`
 /// rule. A decoded input takes the column form of the enqueue. An input
-/// that does not decode keeps its stored bytes. The task keeps the attempt
-/// cap of the dead letter, and the worker resolves the other defaults of
-/// the activity at its first claim.
+/// that does not decode keeps its stored bytes, and no codec sees it. The
+/// task keeps the attempt cap of the dead letter, and the worker resolves
+/// the other defaults of the activity at its first claim.
 ///
 /// # Errors
 ///
@@ -730,6 +738,7 @@ fn requeue_activity(
     row: &DeadLetter,
     exec: ExecutionId,
     codecs: &autumn_harvest::payload_codec::PayloadCodecs,
+    not_before: Option<Timestamp>,
     now: Timestamp,
 ) -> SqliteResult<Option<Uuid>> {
     use autumn_harvest::dlq_model::{ReplayedActivity, open_dead_letter_input, replayed_activity};
@@ -748,23 +757,34 @@ fn requeue_activity(
     };
     let (input, decoded) = open_dead_letter_input(codecs, row.input.clone());
     let max_attempts = u32::try_from(row.attempts.max(1)).unwrap_or(1);
-    let task_id = crate::queue::enqueue_activity(
-        tx,
-        exec,
-        activity_id,
-        name,
-        &input,
-        &row.queue_name,
-        now.as_millisecond(),
-        Some(max_attempts),
-        None,
-        None,
-        None,
-        false,
-    )?;
-    if !decoded {
-        crate::queue::set_task_input_cell(tx, &task_id, &input)?;
-    }
+    let due = not_before.unwrap_or(now).as_millisecond();
+    let task_id = if decoded {
+        crate::queue::enqueue_activity(
+            tx,
+            exec,
+            activity_id,
+            name,
+            &input,
+            &row.queue_name,
+            due,
+            Some(max_attempts),
+            None,
+            None,
+            None,
+            false,
+        )?
+    } else {
+        crate::queue::enqueue_activity_stored(
+            tx,
+            exec,
+            activity_id,
+            name,
+            &input,
+            &row.queue_name,
+            due,
+            Some(max_attempts),
+        )?
+    };
     task_id
         .parse()
         .map_err(|error| SqliteError::Corrupt(format!("task id {task_id:?}: {error}")))

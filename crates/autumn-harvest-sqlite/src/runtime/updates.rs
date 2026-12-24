@@ -1,6 +1,9 @@
 //! Update ingress.
 
-use autumn_harvest::context::WorkflowContext;
+use autumn_harvest::context::{WorkflowCommand, WorkflowContext};
+use autumn_harvest::telemetry::{
+    MetricsRecorder, collect_update_result_metrics, emit_update_result_metrics,
+};
 use autumn_harvest::types::StartSource;
 use autumn_harvest::{
     ExecutionId, HistoryMatch, HistoryMatcher, UpdateHandlerInfo, UpdateId, WorkflowEvent,
@@ -17,6 +20,7 @@ use super::SqliteRuntime;
 use super::cancel_seal::CANCEL_CLEANUP_EVENT_BUDGET;
 use super::checks::{capped, capped_pair, refuse_unless_running};
 use super::completion::Fire;
+use super::engine_metrics::QUEUE;
 use super::outcome::{AdmittedUpdate, UpdateWithStart, UpdateWithStartOutcome};
 use super::run_rows::RunFields;
 use super::spec::WorkflowPolicy;
@@ -38,6 +42,10 @@ impl SqliteRuntime {
     /// `UpdateAdmitted` and its `UpdateCompleted` or `UpdateFailed`, so a crash
     /// leaves no admitted update without a result. The events are the core
     /// update events, so the history replays on any backend.
+    ///
+    /// After the commit, the update records `harvest.update.admitted`, its
+    /// result counter and `harvest.update.duration`. A validator refusal
+    /// records `harvest.update.rejected`.
     ///
     /// The update does not drive the run. Drive it with
     /// [`run_until_blocked`](Self::run_until_blocked), as after
@@ -136,6 +144,7 @@ impl SqliteRuntime {
             });
         }
         tx.commit()?;
+        prepared.record(self.metrics.as_ref());
         Ok(prepared.into_admitted())
     }
 
@@ -192,17 +201,25 @@ impl SqliteRuntime {
                 "update validator panicked: {}",
                 autumn_harvest::error::panic_message(panic)
             ))
-        })?;
-        validated.map_err(|error| match error {
-            autumn_harvest::HarvestError::UpdateRejected { reason } => rejected(reason),
-            autumn_harvest::HarvestError::UpdateHandlerNotFound(_) => {
-                SqliteError::UpdateHandlerNotFound {
-                    execution_id: exec,
-                    name: name.to_string(),
+        })
+        .and_then(|validated| {
+            validated.map_err(|error| match error {
+                autumn_harvest::HarvestError::UpdateRejected { reason } => rejected(reason),
+                autumn_harvest::HarvestError::UpdateHandlerNotFound(_) => {
+                    SqliteError::UpdateHandlerNotFound {
+                        execution_id: exec,
+                        name: name.to_string(),
+                    }
                 }
-            }
-            other => rejected(other.to_string()),
-        })?;
+                other => rejected(other.to_string()),
+            })
+        });
+        // A refusal of the validator counts before admission, as the
+        // Postgres route counts it. An unknown name counts nothing.
+        if matches!(validated, Err(SqliteError::UpdateRejected { .. })) {
+            self.metrics.record_update_rejected(&workflow_name, name);
+        }
+        validated?;
 
         // The rebuild replayed every event, so the new update has no result in
         // history. `execute_admitted_update` therefore runs the handler live.
@@ -244,6 +261,7 @@ impl SqliteRuntime {
             base,
             workflow_name,
             now: now.as_millisecond(),
+            at: now,
             result,
         })
     }
@@ -395,17 +413,19 @@ impl SqliteRuntime {
         }
         // A caller can drop this future while the handler runs. The scope
         // then rolls the start back when it drops.
-        let result = scope
+        let prepared = scope
             .admit_to_fresh_run(exec, update_name, update_input, update_id)
             .await;
-        scope.end(result.is_ok())?;
+        scope.end(prepared.is_ok())?;
+        let prepared = prepared?;
+        prepared.record(self.metrics.as_ref());
         Ok(UpdateWithStartOutcome {
             exec_id: exec,
             state: "RUNNING".to_string(),
             started_fresh: true,
             update_id,
             update_admitted: true,
-            result: Some(result?),
+            result: Some(prepared.result),
         })
     }
 
@@ -438,7 +458,7 @@ impl SqliteRuntime {
         name: &str,
         input: Value,
         update_id: UpdateId,
-    ) -> SqliteResult<Result<Value, String>> {
+    ) -> SqliteResult<PreparedUpdate> {
         let prepared = self.prepare_update(exec, name, input, update_id).await?;
         if let Some(reason) = prepared.append(&self.conn, exec)? {
             return Err(SqliteError::UpdateHistoryCapReached {
@@ -447,7 +467,7 @@ impl SqliteRuntime {
                 reason,
             });
         }
-        Ok(prepared.result)
+        Ok(prepared)
     }
 
     /// The outcome of a keyed retry: the run that admitted `update_id`, and
@@ -545,6 +565,8 @@ struct PreparedUpdate {
     workflow_name: String,
     /// The epoch-millisecond time of the admission.
     now: i64,
+    /// The time of the admission, which `UpdateAdmitted` records.
+    at: jiff::Timestamp,
     result: Result<Value, String>,
 }
 
@@ -561,6 +583,25 @@ impl PreparedUpdate {
         store::append_event(conn, exec, &self.admitted)?;
         store::append_event(conn, exec, &self.outcome)?;
         CapCheck::appending(self.policy, self.base, &self.workflow_name).reached(conn, exec)
+    }
+
+    /// Record the update metrics, after the commit of both events.
+    ///
+    /// The admission counts as on Postgres. The handler ran before the
+    /// commit, so its result counts at the same commit, through the rule
+    /// that the Postgres worker uses. Its duration is the time from the
+    /// admission to the result, so it is zero here.
+    fn record(&self, metrics: &dyn MetricsRecorder) {
+        metrics.record_update_admitted(&self.workflow_name, QUEUE);
+        let command = WorkflowCommand::RecordUpdateResult {
+            update_id: self.update_id,
+            result: self.result.clone(),
+        };
+        let results = collect_update_result_metrics(
+            std::slice::from_ref(&self.admitted),
+            std::slice::from_ref(&command),
+        );
+        emit_update_result_metrics(metrics, &self.workflow_name, QUEUE, &results, self.at);
     }
 
     fn into_admitted(self) -> AdmittedUpdate {

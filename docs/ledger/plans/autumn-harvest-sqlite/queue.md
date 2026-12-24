@@ -99,14 +99,6 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 |---|---|---|
 | 1 | `SELECT timer_id, fire_at FROM harvest_timers WHERE exec_id = ?1 AND fired = 0 AND fire_at <= ?2 O...` | `harvest_timers`: Search on `sqlite_autoindex_harvest_timers_1` |
 
-## `enqueue_activity`
-
-Statements: 1. Backend: SQLite. Tables with no usable index: none.
-
-| # | Statement | Access |
-|---|---|---|
-| 1 | `INSERT INTO harvest_tasks (task_id, exec_id, activity_id, name, input_json, queue, state, attempt...` | no table |
-
 ## `enqueue_timer`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: none.
@@ -146,6 +138,14 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 | # | Statement | Access |
 |---|---|---|
 | 1 | `SELECT COUNT(*) FROM harvest_timers WHERE exec_id = ?1 AND fired = 0` | `harvest_timers`: Search on `sqlite_autoindex_harvest_timers_1` |
+
+## `insert_activity`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `INSERT INTO harvest_tasks (task_id, exec_id, activity_id, name, input_json, queue, state, attempt...` | no table |
 
 ## `mark_timer_fired`
 

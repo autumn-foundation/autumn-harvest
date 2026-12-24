@@ -1870,6 +1870,18 @@ Tests: `a_percent_encoded_control_url_shares_the_gates_of_the_fleet`,
 `an_in_memory_control_database_has_no_control_file` and
 `a_fleet_refuses_a_control_database_that_is_not_a_sqlite_file`.
 
+The replay of a SQLite `activity` dead letter now follows the Postgres
+replay in two more ways. A spread replay makes each requeued task due at
+its slot, and the slot is its `scheduled_at` anchor. Before, each task was
+due at once. An input that does not decode goes to the new task row as it
+is, and no codec sees it. Before, the insert ran it through the encoder,
+so a codec that was down refused the replay. A SQLite activity also tries
+an unsaved heartbeat checkpoint again each second, on the shared
+`heartbeat::FLUSH_INTERVAL`. Before, only the next poll of the body tried
+it. Tests: `a_spread_replay_holds_the_requeued_activity_until_its_slot`,
+`a_replay_requeues_an_undecodable_input_while_the_key_service_is_down` and
+`a_kept_checkpoint_is_retried_while_the_body_waits`.
+
 **Remote attempts keep the gates and the effects of an inline attempt.**
 The task market of a slot fleet ran remote work with fewer gates than
 the inline claim. The publish took the rate token, so spent tokens piled
@@ -1918,3 +1930,26 @@ Tests: `a_remote_local_activity_runs_on_the_decider_and_its_outcome_settles`,
 `a_timer_scheduled_after_a_queue_wait_fires_at_its_full_duration`,
 `a_remote_decision_with_distributed_child_placement_starts_the_child` and
 `a_driver_of_an_incompatible_build_leaves_the_decision_to_a_compatible_worker`.
+
+**SQLite records the signal, update, query and unfinished-handler
+metrics.** The SQLite runtime recorded no `harvest.signal.received`, no
+`harvest.update.*` counter or duration, no `harvest.query.duration` and
+no `harvest.workflow.unfinished_handlers`. Postgres records each one. Now
+a drive records each signal that its cycle commits into a history. An
+update records its admission, its result and its duration after the
+commit of its admission. A validator refusal records
+`harvest.update.rejected`. A body that runs an admitted update records the
+result after the commit of its cycle. Each query records the time of its
+handler. A cycle that ends a run with an admitted update and no result
+records `harvest.workflow.unfinished_handlers`. The rules of the update
+results, the query status and the unfinished count moved to
+`autumn_harvest::telemetry`, and both backends call them. Tests:
+`each_delivered_signal_records_signal_received_once`,
+`an_update_records_admitted_and_its_result`,
+`a_rejected_update_records_rejected_only`,
+`an_update_with_start_records_admitted_once`,
+`an_update_with_start_attach_records_admitted_once`,
+`update_completed_metric_fires_on_the_suspend_path`,
+`a_query_records_query_completed`,
+`workflow_completed_with_unfinished_updates_emits_metric` and
+`a_run_with_resolved_updates_records_no_unfinished_handler`.

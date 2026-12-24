@@ -387,6 +387,7 @@ impl SqliteRuntime {
             log_policy: None,
             update_timeout: UPDATE_TIMEOUT,
             workflow_panic_strikes: HashMap::new(),
+            cycle_watch: None,
             now_fn: Arc::new(Timestamp::now),
             writer_lock,
             fence: None,

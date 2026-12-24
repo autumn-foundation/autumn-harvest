@@ -1452,7 +1452,10 @@ such a task. More than one such activity is `DeadLetterRefused`, because
 the Postgres worker refuses that task. The task keeps the attempt cap of
 the row, and takes its queue. The input is decoded once under the shared
 `dlq_model::open_dead_letter_input` rule. A decoded input takes the column
-form of the enqueue, and an input that does not decode keeps its bytes.
+form of the enqueue. An input that does not decode keeps its bytes, and no
+codec sees it, so a codec that is down does not refuse the replay. A spread
+replay makes each requeued task due at its slot. The slot is also the
+`scheduled_at` anchor of the task, as on Postgres.
 
 A `CALLBACK` dead letter belongs to a completion delivery, not to a run.
 A replay or a redrive of one calls `redrive_completion_delivery` and never
@@ -1575,6 +1578,38 @@ its row, and records no terminal here. A schedule records each run that it creat
 each skip for a gate or a calendar. Each label `queue` is `default`. Set
 the recorder before the first drive, so that no start goes to the default
 recorder.
+
+Each signal that a cycle delivers into a history records
+`harvest.signal.received{workflow, queue}` once, after the commit, as on
+Postgres. A cycle that rolls back records nothing. The next cycle delivers
+the signal again and records it then. An update records
+`harvest.update.admitted{workflow, queue}` after the commit of its
+admission. Its handler runs before that commit, so the same commit records
+`harvest.update.completed` or `harvest.update.failed`, and
+`harvest.update.duration`, through the shared rule of the Postgres worker.
+Postgres measures that duration from the admission to a result in a later
+cycle. Here both commit together, so the duration is zero. A body that runs
+an admitted update in its own cycle records the result after the commit of
+that cycle, as on Postgres. A validator refusal records
+`harvest.update.rejected{workflow, name}`. Postgres counts only a refusal of
+a declarative validator at its HTTP route. There an imperative validator
+runs after the admission, so its refusal counts as a failed update. Here
+each validator runs before the admission, so each refusal counts as
+rejected. Each query records `harvest.query.duration{query.name, status}`
+with the time of its handler, and a query that no handler serves records
+nothing, as on Postgres. The runtime records it for each call of `query`,
+so the HTTP route and a direct call count alike.
+
+A cycle that ends a run whose history holds an admitted update with no
+result records `harvest.workflow.unfinished_handlers{workflow, kind}` with
+the kind `update`, through the shared rule. An update here commits its
+result with its admission, so only a history that holds an admission
+without its result can end so. Postgres also checks a run that a cancel or
+a terminate outside a cycle, a timeout scan, a parent-close cascade or a
+replacing start closes. Here those closes check nothing. A cycle that the
+decision market runs for a remote worker records no
+`harvest.signal.received` and no update result metric here. The scrape
+recorder of the plugin renders none of these metrics on either backend.
 
 Each quota refusal records `harvest.quota.rejected{workflow, resource}`
 once, as on Postgres. A refused start, child, trigger start, outbox relay
@@ -2498,8 +2533,10 @@ external handoff holds the column form of its input. Postgres keeps that
 input only in the encoded event.
 
 A checkpoint that the codec cannot encode is never stored in clear. The
-attempt keeps it, and the next poll of the body writes it again, as the
-Postgres flusher retries on its next flush. A newer heartbeat replaces it.
+attempt keeps it and tries it again each second, the flush interval of the
+Postgres flusher. A timer wakes the drive for each try, so a body that
+waits in one long call does not hold the checkpoint back. A newer
+heartbeat replaces it.
 
 The worker decodes the input and the checkpoint after its claim, so the
 body gets the plain values. A cell that does not decode fails the attempt

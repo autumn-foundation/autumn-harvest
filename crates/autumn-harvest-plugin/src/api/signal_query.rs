@@ -850,15 +850,13 @@ pub(super) async fn query_workflow(
     let start = Instant::now(); // measure handler invocation latency, not hydration cost
 
     let harvest_result = ctx.execute_query(&query_name);
-    // Skip metric for not-found: query_name is user-supplied and recording it
-    // creates unbounded cardinality; registered names are low-cardinality.
-    if !matches!(&harvest_result, Err(HarvestError::QueryHandlerNotFound(_)))
-        && let Ok(runtime) = api_state.runtime()
-    {
-        runtime.registry.telemetry().metrics.record_query_completed(
+    // The shared rule records no not-found query, so the label stays bounded.
+    if let Ok(runtime) = api_state.runtime() {
+        autumn_harvest::telemetry::emit_query_completed(
+            runtime.registry.telemetry().metrics.as_ref(),
             &query_name,
             start.elapsed().as_secs_f64(),
-            harvest_result.is_ok(),
+            &harvest_result,
         );
     }
     harvest_result.map_err(map_error).map(Json)
@@ -922,14 +920,13 @@ pub(super) async fn query_workflow_post(
     };
 
     let harvest_result = ctx.execute_query_with_args(&query_name, args);
-    // Skip metric for not-found: user-supplied names create unbounded cardinality.
-    if !matches!(&harvest_result, Err(HarvestError::QueryHandlerNotFound(_)))
-        && let Ok(runtime) = api_state.runtime()
-    {
-        runtime.registry.telemetry().metrics.record_query_completed(
+    // The shared rule records no not-found query, so the label stays bounded.
+    if let Ok(runtime) = api_state.runtime() {
+        autumn_harvest::telemetry::emit_query_completed(
+            runtime.registry.telemetry().metrics.as_ref(),
             &query_name,
             start.elapsed().as_secs_f64(),
-            harvest_result.is_ok(),
+            &harvest_result,
         );
     }
     harvest_result

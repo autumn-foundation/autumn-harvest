@@ -17,6 +17,7 @@ use autumn_harvest::executor::{
 };
 use autumn_harvest::frame::boxed;
 use autumn_harvest::payload_codec::PayloadCodecs;
+use autumn_harvest::telemetry::{MetricsRecorder, emit_query_completed};
 use autumn_harvest::{
     ExecutionId, HarvestError, QueryHandlerInfo, WorkflowCommand, WorkflowEvent, WorkflowHandlerFn,
     WorkflowHistoryPolicy,
@@ -335,16 +336,29 @@ impl QueryReplay {
     /// Returns [`SqliteError::QueryNotFound`], [`SqliteError::QueryFailed`],
     /// [`SqliteError::QueryPanicked`], [`SqliteError::QueryTimedOut`] or
     /// [`SqliteError::QueryUnavailable`].
-    pub async fn run(self, name: String, args: Value, timeout: Duration) -> SqliteResult<Value> {
+    pub async fn run(
+        self,
+        name: String,
+        args: Value,
+        timeout: Duration,
+        metrics: &dyn MetricsRecorder,
+    ) -> SqliteResult<Value> {
         let exec = self.rows.exec;
         // On the heap, the replay adds only a pointer to this frame and to
         // the future of each caller in a debug build.
         let (ctx, name) = boxed(|| self.replay(name, timeout)).await?;
+        // The metric times the handler, not the replay, as the Postgres
+        // route does.
+        let start = std::time::Instant::now();
         // The core does not catch a panic in an imperative handler. Catch it
         // here, so the panic does not reach the caller.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             ctx.execute_query_with_args(&name, args)
         }));
+        // A panic records nothing, as a panic in the Postgres route does.
+        if let Ok(answer) = &result {
+            emit_query_completed(metrics, &name, start.elapsed().as_secs_f64(), answer);
+        }
         handler_result(exec, name, result)
     }
 

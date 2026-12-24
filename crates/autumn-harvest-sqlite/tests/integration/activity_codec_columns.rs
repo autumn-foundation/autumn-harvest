@@ -321,6 +321,96 @@ async fn cc_flaky_checkpoint_flow(ctx: &WorkflowContext, input: Value) -> Result
         .map_err(|e| e.to_string())
 }
 
+/// The codec of a key service that goes down for a time. While `failing`
+/// is set, each encode fails and counts in `failures`. A decode always
+/// works, so a stored row stays readable.
+#[derive(Debug)]
+struct Outage {
+    codec_id: &'static str,
+    failing: &'static AtomicBool,
+    failures: &'static AtomicUsize,
+}
+
+impl PayloadCodec for Outage {
+    fn codec_id(&self) -> &'static str {
+        self.codec_id
+    }
+
+    fn encode(&self, raw: &[u8]) -> Result<Vec<u8>, CodecError> {
+        if self.failing.load(Ordering::SeqCst) {
+            self.failures.fetch_add(1, Ordering::SeqCst);
+            return Err(CodecError("the key service is down".to_owned()));
+        }
+        ReverseCodec.encode(raw)
+    }
+
+    fn decode(&self, encoded: &[u8]) -> Result<Vec<u8>, CodecError> {
+        ReverseCodec.decode(encoded)
+    }
+}
+
+/// The [`Outage`] codec as the active key, with column encoding on.
+fn outage_codecs(
+    codec_id: &'static str,
+    failing: &'static AtomicBool,
+    failures: &'static AtomicUsize,
+) -> PayloadCodecs {
+    let codecs = PayloadCodecs::default();
+    let codec = Outage {
+        codec_id,
+        failing,
+        failures,
+    };
+    codecs.register_key(codec_id, Arc::new(codec)).unwrap();
+    codecs.set_active_key(codec_id).unwrap();
+    codecs.set_column_encoding(true);
+    codecs
+}
+
+/// While set, each encode of the stalled checkpoint test fails.
+static STALL_FAILING: AtomicBool = AtomicBool::new(false);
+/// The encodes that failed in the stalled checkpoint test.
+static STALL_FAILURES: AtomicUsize = AtomicUsize::new(0);
+/// The file of the stalled checkpoint test, for the body to read.
+static STALL_FILE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// The stored checkpoint of `cc_stall_checkpoint`.
+fn stall_cell() -> Option<String> {
+    raw(STALL_FILE.get().expect("the test sets the file"))
+        .query_row(
+            "SELECT heartbeat_details FROM harvest_tasks WHERE name = 'cc_stall_checkpoint'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// Sends one checkpoint while the codec fails, then waits in one long call
+/// and sends no other. Another thread heals the codec during the wait, so
+/// no poll of the body follows the heal. The body returns the stored cell
+/// that it reads after the wait, and its input.
+#[activity]
+async fn cc_stall_checkpoint(ctx: &ActivityContext, input: Value) -> Result<Value, String> {
+    STALL_FAILING.store(true, Ordering::SeqCst);
+    ctx.heartbeat(checkpoint())
+        .await
+        .map_err(|e| e.to_string())?;
+    tokio::task::yield_now().await;
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(300));
+        STALL_FAILING.store(false, Ordering::SeqCst);
+    });
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    Ok(json!({ "cell": stall_cell(), "input": input }))
+}
+
+#[workflow]
+async fn cc_stall_checkpoint_flow(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    ctx.execute_activity(&cc_stall_checkpoint_info(), input)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 // ── Harness ──────────────────────────────────────────────────────────────────
 
 fn temp_db() -> (tempfile::TempDir, std::path::PathBuf) {
@@ -341,6 +431,7 @@ fn runtime(path: &std::path::Path, codecs: PayloadCodecs) -> SqliteRuntime {
         cc_bridge_info(),
         cc_remote_flow_info(),
         cc_flaky_checkpoint_flow_info(),
+        cc_stall_checkpoint_flow_info(),
     ] {
         rt.register_workflow(&info);
     }
@@ -352,6 +443,7 @@ fn runtime(path: &std::path::Path, codecs: PayloadCodecs) -> SqliteRuntime {
         cc_guarded_cb_info(),
         cc_remote_info(),
         cc_flaky_checkpoint_info(),
+        cc_stall_checkpoint_info(),
     ] {
         rt.register_activity(&info);
     }
@@ -1426,6 +1518,117 @@ async fn a_checkpoint_that_fails_to_encode_is_retried_on_the_next_flush() {
             .unwrap(),
         checkpoint(),
         "the retry stores the checkpoint that the activity sent"
+    );
+}
+
+/// Mirrors `a_checkpoint_that_fails_to_encode_is_retried_on_the_next_flush`
+/// for a body that waits in one long call. The Postgres flusher tries the
+/// kept checkpoint again each second, whatever the body does. So the
+/// checkpoint reaches the row during the wait, and no poll of the body is
+/// needed for it.
+#[tokio::test]
+async fn a_kept_checkpoint_is_retried_while_the_body_waits() {
+    let (_dir, path) = temp_db();
+    STALL_FILE.set(path.clone()).unwrap();
+    let codecs = outage_codecs("stall", &STALL_FAILING, &STALL_FAILURES);
+    let mut rt = runtime(&path, codecs);
+    let exec = rt
+        .start_workflow("cc_stall_checkpoint_flow", input())
+        .unwrap();
+
+    let output = completed(&mut rt, exec).await;
+
+    assert!(
+        STALL_FAILURES.load(Ordering::SeqCst) > 0,
+        "the drive must try to encode the checkpoint"
+    );
+    let stored = output["cell"]
+        .as_str()
+        .expect("the retry stores the checkpoint during the wait")
+        .to_owned();
+    assert_envelope_cell(&stored, "stall", "task checkpoint");
+    assert_eq!(
+        rt.decode_column(&serde_json::from_str(&stored).unwrap())
+            .unwrap(),
+        checkpoint(),
+        "the retry stores the checkpoint that the activity sent"
+    );
+}
+
+/// Mirrors `bulk_replay_of_1000_tasks_spreads_scheduled_at_across_the_window`.
+/// A spread replay makes the requeued activity task due at its slot. The
+/// slot is also the `scheduled_at` anchor of the task, as on Postgres.
+#[tokio::test]
+async fn a_spread_replay_holds_the_requeued_activity_until_its_slot() {
+    use autumn_harvest::dlq_model::{redrive_schedule, redrive_spread_window};
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path, column_codecs());
+    let (exec, task) = held_activity(&mut rt, &path).await;
+    let entry = activity_entry(exec, &task, dead_letter_input());
+    let id = dead_letter_the_task(&mut rt, &path, &entry);
+    rt.resume_activity("cc_resume").unwrap();
+    let now = jiff::Timestamp::now();
+    rt.set_clock(move || now);
+
+    let result = rt.replay_dead_letter_batch(&[id], Some(600)).unwrap();
+
+    assert_eq!(result.acted_on, 1, "{:?}", result.failures);
+    let slot = redrive_schedule(now, redrive_spread_window(Some(600), 1), &[id])[0]
+        .expect("a spread replay gives the row a slot")
+        .as_millisecond();
+    let (run_at, scheduled_at): (i64, i64) = raw(&path)
+        .query_row(
+            "SELECT run_at, scheduled_at FROM harvest_tasks WHERE name = 'cc_resume'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(run_at, slot, "the requeued task waits for its slot");
+    assert_eq!(scheduled_at, slot, "the slot anchors the schedule deadline");
+}
+
+/// While set, each encode of the outage replay test fails.
+static REPLAY_OUTAGE: AtomicBool = AtomicBool::new(false);
+/// The encodes that failed in the outage replay test.
+static REPLAY_OUTAGE_FAILURES: AtomicUsize = AtomicUsize::new(0);
+
+/// Mirrors `seal_requeued_input` of the Postgres replay. An input that does
+/// not decode is requeued as it is, and no codec sees it. So a key service
+/// that is down does not refuse the replay.
+#[tokio::test]
+async fn a_replay_requeues_an_undecodable_input_while_the_key_service_is_down() {
+    let (_dir, path) = temp_db();
+    let codecs = outage_codecs("outage", &REPLAY_OUTAGE, &REPLAY_OUTAGE_FAILURES);
+    let mut rt = runtime(&path, codecs);
+    let (exec, task) = held_activity(&mut rt, &path).await;
+    let foreign: Value = serde_json::from_str(&foreign_envelope()).unwrap();
+    let id = dead_letter_the_task(
+        &mut rt,
+        &path,
+        &activity_entry(exec, &task, foreign.clone()),
+    );
+    rt.resume_activity("cc_resume").unwrap();
+
+    REPLAY_OUTAGE.store(true, Ordering::SeqCst);
+    let replayed = rt.replay_dead_letter(id);
+    REPLAY_OUTAGE.store(false, Ordering::SeqCst);
+
+    let requeued = replayed
+        .expect("the replay requeues the stored bytes")
+        .to_string();
+    assert_eq!(
+        REPLAY_OUTAGE_FAILURES.load(Ordering::SeqCst),
+        0,
+        "no codec encodes an input that does not decode"
+    );
+    assert_plain_cell(
+        &input_of_task(&path, &requeued),
+        &foreign,
+        "the requeued input keeps its stored bytes",
+    );
+    assert!(
+        rt.list_dead_letters(10, None).unwrap().is_empty(),
+        "the replay consumes the dead letter"
     );
 }
 

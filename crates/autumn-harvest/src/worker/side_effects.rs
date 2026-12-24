@@ -71,190 +71,27 @@ pub(super) async fn persist_update_result_commands(
     Ok(())
 }
 
-/// Collect `(update_name, completed)` pairs for every `RecordUpdateResult`
-/// command in `pending_cmds`, resolving the update name from the
-/// `UpdateAdmitted` events in `history_events` (issue #684).
-///
-/// Pure (no DB), unit-tested. `completed` is `true` for an `Ok` result
-/// (→ `harvest.update.completed`) and `false` for an `Err` result
-/// (→ `harvest.update.failed`). The pairs are collected **before** the persist
-/// transaction (which moves `pending_cmds`) but emitted only in the worker's
-/// `Persisted` arm, so a persist failure never over-counts. `RecordUpdateResult`
-/// is produced once on live execution (replay short-circuits in
-/// `execute_admitted_update`), so each update result is counted exactly once.
-/// An update whose name cannot be resolved from history is labeled `"unknown"`
-/// rather than dropped, which keeps the label bounded. That should not happen,
-/// because admission always precedes the result.
-///
-/// The `name` label is bounded to the actual handler set (issue #684). The
-/// **result** is the discriminator, not the declarative registry. The raw route
-/// `POST /workflows/{id}/update/{name}` can admit an unregistered name. That
-/// name then fails the workflow's handler lookup with the exact
-/// `"update handler '<name>' not found"` error (see
-/// [`crate::context::WorkflowContext::execute_admitted_update`]). Only that case
-/// is bucketed to the
-/// [`UNREGISTERED_UPDATE_NAME`](crate::telemetry::UNREGISTERED_UPDATE_NAME)
-/// sentinel. Every real handler keeps its name, whether registered
-/// declaratively via `#[update]` **or** imperatively via
-/// `ctx.register_update_handler`. Bucketing against `registry.update_handlers`
-/// would be wrong here. It is declarative-only and does not capture
-/// imperatively-registered handlers (the common pattern). So it would mislabel
-/// legitimate updates as unregistered.
-pub(super) fn collect_update_result_metrics(
-    history_events: &[WorkflowEvent],
-    pending_cmds: &[WorkflowCommand],
-) -> Vec<(String, bool, Option<jiff::Timestamp>)> {
-    // Fast path: nothing to resolve or emit.
-    if !pending_cmds
-        .iter()
-        .any(|c| matches!(c, WorkflowCommand::RecordUpdateResult { .. }))
-    {
-        return Vec::new();
-    }
+pub(super) use crate::telemetry::{collect_update_result_metrics, update_result_command_source};
+#[cfg(test)]
+pub(super) use crate::telemetry::{is_unregistered_update_failure, update_admit_duration_secs};
 
-    // Resolve both the update name AND its admit timestamp (issue #781) from the
-    // `UpdateAdmitted` events in history. The timestamp is the start point of
-    // the admit→terminal latency histogram. A `RecordUpdateResult` whose admit
-    // is not in the loaded history yields name "unknown" AND a `None` timestamp
-    // together. So its histogram sample is skipped rather than fabricated. That
-    // should not happen, because admission always precedes the result.
-    let mut admitted: std::collections::HashMap<crate::types::UpdateId, (&str, jiff::Timestamp)> =
-        std::collections::HashMap::new();
-    for event in history_events {
-        if let WorkflowEvent::UpdateAdmitted {
-            update_id,
-            name,
-            timestamp,
-            ..
-        } = event
-        {
-            admitted.insert(*update_id, (name.as_str(), *timestamp));
-        }
-    }
-
-    pending_cmds
-        .iter()
-        .filter_map(|cmd| match cmd {
-            WorkflowCommand::RecordUpdateResult { update_id, result } => {
-                let resolved = admitted.get(update_id).copied();
-                let name = resolved.map_or("unknown", |(name, _)| name);
-                let admit_ts = resolved.map(|(_, ts)| ts);
-                let label = if is_unregistered_update_failure(name, result) {
-                    crate::telemetry::UNREGISTERED_UPDATE_NAME
-                } else {
-                    name
-                };
-                Some((label.to_owned(), result.is_ok(), admit_ts))
-            }
-            _ => None,
-        })
-        .collect()
-}
-
-/// Admit→terminal latency in seconds for the `harvest.update.duration` histogram
-/// (issue #781).
+/// Emit the update result metrics of one worker cycle, after its commit.
 ///
-/// Pure and unit-tested. `admit_ts` is the recorded `UpdateAdmitted.timestamp`.
-/// It is `None` when the admit could not be resolved from history. Then the
-/// histogram sample is **skipped**: `None` is returned, so the caller emits
-/// nothing. `now` is the terminal time (`Timestamp::now()` at the post-commit emit).
-/// A negative delta (clock skew across event appends) clamps to `0.0`, never a
-/// garbage/negative sample.
-#[allow(clippy::cast_precision_loss)] // realistic admit→terminal latencies (ms) are far within f64's exact range
-pub(super) fn update_admit_duration_secs(
-    admit_ts: Option<jiff::Timestamp>,
-    now: jiff::Timestamp,
-) -> Option<f64> {
-    let admit = admit_ts?;
-    let millis = crate::time::num_milliseconds(now - admit).max(0);
-    Some(millis as f64 / 1000.0)
-}
-
-/// Whether a `RecordUpdateResult` is the "update handler not found" failure a
-/// genuinely-unregistered update name produces (issue #684).
-///
-/// The exact error is `format!("update handler '{name}' not found")`, minted by
-/// [`crate::context::WorkflowContext::execute_admitted_update`] when no handler
-/// is registered for the admitted name. Matching the exact string (including the
-/// name) keeps a real handler that happens to return a similar message from
-/// being mislabeled.
-pub(super) fn is_unregistered_update_failure(
-    name: &str,
-    result: &Result<serde_json::Value, String>,
-) -> bool {
-    matches!(result, Err(error) if *error == format!("update handler '{name}' not found"))
-}
-
-/// Select the command list carrying this cycle's `RecordUpdateResult`s given
-/// the workflow outcome (issue #684).
-///
-/// On a [`WorkflowOutcome::Suspended`] outcome the update results live **inside
-/// the outcome's `commands`**. The executor returns
-/// `(Suspended { commands }, vec![])`, so the worker's second tuple element
-/// (`pending_cmds`) is empty. On every other outcome (terminal-with-commands,
-/// continue-as-new) the update results ride in `pending_cmds`. Reading only
-/// `pending_cmds` silently undercounts the **common** case. There an admitted
-/// update completes and the long-running workflow loops back to a
-/// `wait_for_signal` / activity and suspends. The persist path is the same
-/// single main transaction in both cases (`handle_suspended_workflow` for
-/// suspend, `persist_terminal_outcome_commands` for terminal). So the
-/// `Persisted`-arm emission is post-commit and exactly-once for both, once the
-/// source is right.
-pub(super) fn update_result_command_source<'a>(
-    outcome: &'a WorkflowOutcome,
-    pending_cmds: &'a [WorkflowCommand],
-) -> &'a [WorkflowCommand] {
-    match outcome {
-        WorkflowOutcome::Suspended { commands } => commands,
-        _ => pending_cmds,
-    }
-}
-
-/// Emit `harvest.update.completed` / `harvest.update.failed` (issue #684) AND the
-/// `harvest.update.duration` admit→terminal latency histogram (issue #781) for
-/// each collected `(update_name, completed, admit_ts)` triple. Shared by the
-/// worker's `Persisted`-arm terminal/suspend emission and the two inline
-/// external-signal suspension branches. Those branches persist their update
-/// results outside the main transaction, and would otherwise leave them
-/// uncounted.
-///
-/// The `update_name` is already bounded by `collect_update_result_metrics`, so
-/// this helper emits the name verbatim. That function buckets the
-/// handler-not-found failure of an unregistered name to the
-/// [`UNREGISTERED_UPDATE_NAME`](crate::telemetry::UNREGISTERED_UPDATE_NAME)
-/// sentinel (issue #684).
-///
-/// The histogram (issue #781) records `now - admit_ts` in seconds, capturing a
-/// single `now` at the top so all results in one cycle share a terminal time.
-/// A result whose admit could not be resolved from history (`admit_ts == None`)
-/// records the counter but **skips** the histogram sample — never a fabricated
-/// `0`. This piggybacks on the completed/failed counters' exact post-commit
-/// path, so the histogram shares their delivery semantics.
+/// It calls the shared [`crate::telemetry::emit_update_result_metrics`] with
+/// the wall clock as the terminal time. All results of one cycle share it.
 pub(super) fn emit_update_result_metrics(
     metrics: &dyn crate::telemetry::MetricsRecorder,
     workflow_name: &str,
     queue: &str,
-    results: &[(String, bool, Option<jiff::Timestamp>)],
+    results: &[crate::telemetry::UpdateResultMetric],
 ) {
-    let now = jiff::Timestamp::now();
-    for (update_name, completed, admit_ts) in results {
-        let outcome = if *completed {
-            metrics.record_update_completed(workflow_name, update_name, queue);
-            "completed"
-        } else {
-            metrics.record_update_failed(workflow_name, update_name, queue);
-            "failed"
-        };
-        if let Some(duration_secs) = update_admit_duration_secs(*admit_ts, now) {
-            metrics.record_update_duration(
-                workflow_name,
-                update_name,
-                queue,
-                outcome,
-                duration_secs,
-            );
-        }
-    }
+    crate::telemetry::emit_update_result_metrics(
+        metrics,
+        workflow_name,
+        queue,
+        results,
+        jiff::Timestamp::now(),
+    );
 }
 
 /// Extract the terminal outcome's `unhandled_signals` map for post-commit
