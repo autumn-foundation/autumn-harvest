@@ -14,12 +14,19 @@
 //! after the commit. A refused request writes one failed audit row, best
 //! effort, as on Postgres.
 //!
-//! `recompute_in_flight` moves the SLA of the in-flight runs on the control
-//! file, as shard `0`, and on each tenant file. A tenant file reports the
-//! routing slot of its tenant as its shard. A file that does not open is an
-//! unavailable shard, and its runs keep the old SLA. In slot mode the
-//! recompute moves the runs of the control file only. It names each slot as
-//! an unavailable shard, because no route fans out over the slots yet.
+//! `recompute_in_flight` moves the SLA of the in-flight runs on every file,
+//! as Postgres moves them on every shard:
+//!
+//! - Outside slot mode, it moves the runs of the control file, as shard
+//!   `0`, and of each tenant file. A tenant file reports the routing slot of
+//!   its tenant as its shard.
+//! - In slot mode, it moves the runs of each slot file and of the control
+//!   file, through the fan-out of `super::fanout`. Each file reports its
+//!   shard, as each fan-out does. A slot with no file holds no run, so the
+//!   job opens no missing slot file.
+//!
+//! A file that does not open, or a batch that fails, is an unavailable
+//! shard, and its runs keep the old SLA.
 //!
 //! A change to the concurrency limit needs no raise of a waiting start on
 //! SQLite. The file defers one workflow task at a time and reads the limit
@@ -68,16 +75,8 @@ use crate::run_defaults_api::{
 };
 use crate::shard_fanout::UnavailableShard;
 
-/// The shard of the control file.
-const CONTROL_SHARD: i32 = 0;
-
-/// Why a slot file is an unavailable shard of a recompute.
-const SLOT_REASON: &str = "the SQLite slot fleet does not fan out a recompute over the slots \
-                           yet; the runs of this slot keep the old SLA";
-
-/// Why a slot file is an unavailable shard of a cap rewrite.
-const SLOT_CAP_REASON: &str = "the SQLite slot fleet does not fan out a cap rewrite over the \
-                               slots yet; the live tasks of this slot keep the old cap";
+/// The shard of the control file outside slot mode.
+const CONTROL_SHARD: i32 = super::fanout::FILE_SHARD;
 
 /// The four routes. Each needs harvest admin, as on Postgres.
 pub(super) fn routes(state: &ApiState) -> Router<()> {
@@ -361,8 +360,7 @@ async fn patch_run_defaults(
     Ok(Json(view(&workflow_name, code, &policies, stored, reports)))
 }
 
-/// Move the SLA of the in-flight runs of `workflow_name` on the control
-/// file and on each tenant file.
+/// Move the SLA of the in-flight runs of `workflow_name` on every file.
 async fn recompute(
     state: &ApiState,
     control: &HarvestSqlite,
@@ -428,37 +426,16 @@ impl FileJob {
         }
     }
 
-    /// Why a slot file is an unavailable shard of this job.
-    const fn slot_reason(&self) -> &'static str {
-        match self.kind {
-            JobKind::Sla { .. } => SLOT_REASON,
-            JobKind::ActivityCaps { .. } => SLOT_CAP_REASON,
-        }
-    }
-
-    /// Run the job on the control file and on each tenant file.
+    /// Run the job on every file: each slot file and the control file in
+    /// slot mode, else the control file and each tenant file.
     ///
-    /// One file that does not open does not stop the others. The pass names
-    /// it. A superseded file stops the pass, because a newer change owns the
-    /// rows now.
+    /// One file that fails does not stop the others. The pass names it.
     async fn on_every_file(&self, state: &ApiState, control: &HarvestSqlite) -> FilePass {
-        let mut pass = FilePass::default();
-        match self.on_file(control, None).await {
-            Ok(done) if done.superseded => {
-                pass.changed = done.changed;
-                pass.superseded = true;
-                return pass;
-            }
-            Ok(done) => pass.changed = done.changed,
-            Err(reason) => pass.unavailable_shards.push(UnavailableShard {
-                shard_id: CONTROL_SHARD,
-                reason,
-            }),
-        }
-        if let Some(fleet) = state.fleet.get() {
-            self.on_tenants(fleet, control.path().to_path_buf(), &mut pass)
-                .await;
-        }
+        let pass = if super::fanout::slot_mode(state) {
+            self.on_slot_files(state, control).await
+        } else {
+            self.on_tenant_files(state, control).await
+        };
         if !pass.unavailable_shards.is_empty() {
             let shard_ids: Vec<i32> = pass
                 .unavailable_shards
@@ -475,20 +452,63 @@ impl FileJob {
         pass
     }
 
+    /// Run the job on each slot file and on the control file, in ascending
+    /// shard order, through the fan-out of each admin write.
+    ///
+    /// A slot with no file holds no row, so the job opens none. A superseded
+    /// file marks the pass. Each later file then reads the newer value and
+    /// changes no row.
+    async fn on_slot_files(&self, state: &ApiState, control: &HarvestSqlite) -> FilePass {
+        let path = control.path().to_path_buf();
+        let applied = super::fanout::write_every_file(state, false, |shard_id, handle| {
+            let control = (shard_id != super::fanout::CONTROL_SHARD).then(|| path.clone());
+            async move { self.on_file(&handle, control).await }
+        })
+        .await;
+        FilePass {
+            changed: applied.per_shard.iter().map(|(_, done)| done.changed).sum(),
+            superseded: applied.per_shard.iter().any(|(_, done)| done.superseded),
+            unavailable_shards: applied
+                .failed
+                .into_iter()
+                .map(|(shard_id, error)| UnavailableShard {
+                    shard_id,
+                    reason: error.to_string(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Run the job on the control file and on each tenant file.
+    ///
+    /// A superseded file stops the pass, because a newer change owns the
+    /// rows now.
+    async fn on_tenant_files(&self, state: &ApiState, control: &HarvestSqlite) -> FilePass {
+        let mut pass = FilePass::default();
+        match self.on_file(control, None).await {
+            Ok(done) if done.superseded => {
+                pass.changed = done.changed;
+                pass.superseded = true;
+                return pass;
+            }
+            Ok(done) => pass.changed = done.changed,
+            Err(error) => pass.unavailable_shards.push(UnavailableShard {
+                shard_id: CONTROL_SHARD,
+                reason: error.to_string(),
+            }),
+        }
+        if let Some(fleet) = state.fleet.get() {
+            self.on_tenants(fleet, control.path().to_path_buf(), &mut pass)
+                .await;
+        }
+        pass
+    }
+
     /// Run the job on each tenant file of `fleet`.
     ///
-    /// In slot mode, each slot is an unavailable shard. A file that another
-    /// host owns is an unavailable shard too, because this host may not
-    /// write it.
+    /// A file that another host owns is an unavailable shard, because this
+    /// host may not write it.
     async fn on_tenants(&self, fleet: &super::HarvestFleet, control: PathBuf, pass: &mut FilePass) {
-        if let Some((_, slots)) = fleet.slot_placement() {
-            pass.unavailable_shards
-                .extend(slots.iter().map(|slot| UnavailableShard {
-                    shard_id: slot.as_i32(),
-                    reason: self.slot_reason().to_owned(),
-                }));
-            return;
-        }
         let keys = match fleet.database_fleet().list().await {
             Ok(keys) => keys,
             Err(error) => {
@@ -503,7 +523,10 @@ impl FileJob {
             let shard_id = i32::from(key.routing_slot());
             let outcome = if fleet.database_fleet().owns(&key) {
                 match fleet.open_existing(&key).await {
-                    Ok(handle) => self.on_file(&handle, Some(control.clone())).await,
+                    Ok(handle) => self
+                        .on_file(&handle, Some(control.clone()))
+                        .await
+                        .map_err(|error| error.to_string()),
                     Err(error) => Err(error.to_string()),
                 }
             } else {
@@ -534,7 +557,7 @@ impl FileJob {
         &self,
         handle: &HarvestSqlite,
         control: Option<PathBuf>,
-    ) -> Result<FileDone, String> {
+    ) -> Result<FileDone, HarvestSqliteError> {
         let mut changed = 0_u64;
         loop {
             let Some(batch) = self.batch(handle, control.clone()).await? else {
@@ -562,16 +585,13 @@ impl FileJob {
         &self,
         handle: &HarvestSqlite,
         control: Option<PathBuf>,
-    ) -> Result<Option<u64>, String> {
+    ) -> Result<Option<u64>, HarvestSqliteError> {
         let batch = TypeDefaultsBatch {
             name: self.name.clone(),
             job: self.kind,
             control,
         };
-        handle
-            .forward(batch)
-            .await
-            .map_err(|error| error.to_string())
+        handle.forward(batch).await
     }
 }
 
