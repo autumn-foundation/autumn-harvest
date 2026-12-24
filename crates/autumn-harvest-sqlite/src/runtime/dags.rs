@@ -396,8 +396,14 @@ fn with_dag_fields(
 /// A trigger honors only two overlap policies. `AllowAll` skips the run
 /// limit, and each other policy applies it, as on Postgres. So the row
 /// stores `Skip` for each policy except `AllowAll`.
+///
+/// The row takes the declared queue of the DAG, else `default`, as the
+/// Postgres `lowered_schedule` does. An operator cadence keeps that queue.
+/// So a slot, a backfill slot and a trigger of the DAG face the gates of
+/// one queue.
 fn manual_row(dag: &DagInfo) -> WorkflowSchedule {
-    let mut row = WorkflowSchedule::new(dag.name, Schedule::Manual);
+    let mut row = WorkflowSchedule::new(dag.name, Schedule::Manual)
+        .with_queue_name(dag.default_queue.unwrap_or(store::DEFAULT_QUEUE));
     row.dag_name = Some(dag.name.to_string());
     row.max_active_runs = dag.max_active_runs;
     row.overlap_policy = match dag.overlap_policy {

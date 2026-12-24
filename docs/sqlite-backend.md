@@ -548,10 +548,18 @@ of the new run, as Postgres matches the resolved queue of each producer:
   `default`.
 - A rerun and a fork take the queue of their source.
 - A schedule slot, a manual trigger and a backfill slot take the queue of
-  the schedule.
+  the schedule. The schedule row of a DAG takes the declared queue of the
+  DAG, else `default`, as the Postgres row does. An operator cadence on an
+  on-demand DAG keeps that queue. So a slot, a backfill slot and a trigger
+  of one DAG match the gates of one queue.
 - A completion trigger and its outbox relay take the queue of the trigger.
   A trigger with no queue takes the queue of the schedule of its target
-  type, else `default`. The target run gets the same queue.
+  type, else `default`. The target run gets the same queue. The trigger
+  reads the schedule in its own file first. Slot mode keeps each workflow
+  schedule in the file of the default slot. So a miss in another file reads
+  that file through the fleet probe, as Postgres reads the default shard. A
+  default slot of another host cannot be read, so such a trigger takes
+  `default`.
 
 The shard is the slot of a slot file, else 0. An `owner` gate
 matches the `owner` of the workflow type, or of the DAG. The expiry uses
