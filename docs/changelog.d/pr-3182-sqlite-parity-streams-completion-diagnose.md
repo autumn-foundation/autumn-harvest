@@ -1461,8 +1461,8 @@ clear skips it. A file that fails is an unavailable shard of a
 type-defaults report. A baseline that misses a file answers `503`. An
 override that misses a file answers the Postgres `207` with
 `shard_errors`, or `503` when no file takes it. Both backends build that
-answer with one helper. The circuit forces and the admission gates
-still write the control file only in slot mode. Tests: the
+answer with one helper. The circuit forces still write the control
+file only in slot mode. Tests: the
 `admin_write_parity` module of the slot suite,
 `a_front_type_default_change_reaches_every_slot_file` and
 `a_front_pacing_write_reaches_every_slot_file`.
@@ -1516,6 +1516,29 @@ A takeover loses up to `rpo_secs` of acknowledged writes, and Postgres
 loses none. Without a replica the boot warns, and it refuses nothing.
 The control Harvest file does not move across hosts yet. Tests: the
 `sqlite_plugin_fleet_takeover` suite.
+
+**Each slot file and tenant file reads the gates of the control file.**
+In slot mode the admission gate routes wrote the control file only, and
+each start read the gates of its own file. So a gate did not block a start
+whose run landed in a slot file. Tenant mode had the same gap for a gate of
+the control route. Postgres keeps its gates in one store on the default
+shard, and every producer reads it. Each slot file and tenant file now
+reads the gates of the control file through `FileGateStore`, beside its
+own gates. No gate is copied into a file. A slot file matches a `shard_id`
+gate with its slot. A store that does not answer fails closed as on
+Postgres: a fresh start is refused with the sentinel gate, a schedule fire
+stays due, and a throttle fire, a completion trigger and its relay go on.
+Tests: the `gate_parity` module of the slot suite,
+`a_front_gate_blocks_a_front_start_in_a_slot_file`,
+`a_control_gate_blocks_a_start_in_each_tenant_file`, and the gate store
+tests of the SQLite admission and completion trigger suites. With
+`[database.fleet.ownership]` each host keeps its own control file, so a
+gate binds the slot files of its own host only.
+
+**The fairness weight writes use the shared fan-out.** The weight set and
+clear routes had their own loop over the files. They now run on
+`write_every_file`, as the other admin writes do. The answers do not
+change. Test: `a_weight_write_that_misses_a_slot_file_is_partial`.
 
 **One undecodable codec cell no longer stalls a whole read.** A slot
 standby read the schedule handoff with identity codecs only. An encoded

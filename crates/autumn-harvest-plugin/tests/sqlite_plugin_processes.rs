@@ -4605,6 +4605,64 @@ async fn a_front_creates_and_lifts_a_gate_as_the_driver_process() {
     fleet_of(&client).database_fleet().close_all().await;
 }
 
+/// A gate that a front sets blocks a start through the front whose run
+/// lands in a slot file of the driver process. A lift through the front
+/// frees that slot file. Postgres reads its one gate store for a start on
+/// every shard the same way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_gate_blocks_a_front_start_in_a_slot_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    drive_every_slot(&client).await;
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let gate =
+        json!({ "scope_kind": "workflow_name", "scope_value": "conn_flow", "reason": "hold" });
+    let created = front.call("POST", "/harvest/admin/gates", &gate);
+    assert_eq!(created.0, 201, "{created:?}");
+    let id = created.1["id"].as_str().expect("a gate id").to_owned();
+    let listed = front.call("GET", "/harvest/admin/gates", &Value::Null);
+    assert_eq!(
+        listed.1["gates"].as_array().map(Vec::len),
+        Some(1),
+        "{listed:?}"
+    );
+
+    let workflow_id = id_on("conn_flow", ShardId::new(8192), "front-gate");
+    let start = json!({ "workflow_id": workflow_id, "input": null });
+    let path = "/harvest/workflows/conn_flow/start";
+    let blocked = front.call("POST", path, &start);
+    assert_eq!(
+        blocked,
+        (
+            503,
+            json!({ "error": "admission blocked", "gate_id": id, "reason": "hold" })
+        ),
+        "the front start meets the gate of the control file"
+    );
+    assert_eq!(
+        workflow_ids_in(&slot_file(&client, ShardId::new(8192)), "conn_flow"),
+        [] as [String; 0]
+    );
+
+    assert_eq!(
+        front.call(
+            "DELETE",
+            &format!("/harvest/admin/gates/{id}"),
+            &Value::Null
+        ),
+        (200, json!({ "lifted": true }))
+    );
+    let freed = front.call("POST", path, &start);
+    assert_eq!(freed.0, 201, "a lift frees the slot file: {freed:?}");
+    let exec: ExecutionId = freed.1["execution_id"]
+        .as_str()
+        .expect("an id")
+        .parse()
+        .unwrap();
+    assert_eq!(exec.shard(), ShardId::new(8192));
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
 /// A front creates, fills and deletes a calendar in the file of the driver
 /// process. Each answer is that of the driver process, refusals included.
 #[tokio::test(flavor = "multi_thread")]

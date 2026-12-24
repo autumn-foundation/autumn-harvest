@@ -82,6 +82,8 @@ pub struct TerminalEffects<'a> {
     pub codecs: &'a PayloadCodecs,
     /// The completion-callback config. `None` writes no delivery row.
     pub callbacks: Option<&'a CallbackRuntimeConfig>,
+    /// Where a target start reads its admission gates.
+    pub gates: super::admission::gate::GateSource<'a>,
 }
 
 /// Build the [`TerminalEffects`] of the runtime `$rt`.
@@ -101,6 +103,7 @@ macro_rules! terminal_effects {
             ),
             codecs: &$rt.payload_codecs,
             callbacks: $rt.callback_config.as_deref(),
+            gates: $crate::runtime::admission::gate::gate_source!($rt),
         }
     };
 }
@@ -404,7 +407,7 @@ pub(super) fn start_target_run(
                 },
                 input_check: None,
                 admission,
-                gated: false,
+                gated: None,
                 mint: effects.mint,
                 superseded: Fire::All(effects),
                 metrics: effects.metrics,
@@ -440,7 +443,16 @@ fn gate_blocks(
         .policies
         .get(target_name)
         .and_then(|policy| policy.admission().owner);
-    let Some(gate) = super::admission::gate::blocking_gate(conn, target_name, owner)? else {
+    // A trigger start continues admitted work. So a gate store that does
+    // not answer lets it pass, as the Postgres sentinel does.
+    let gate = super::admission::gate::blocking_gate(
+        conn,
+        effects.gates,
+        target_name,
+        owner,
+        super::admission::gate::OnUnread::Proceed,
+    )?;
+    let Some(gate) = gate else {
         return Ok(false);
     };
     let inserted = stored::insert_fire(

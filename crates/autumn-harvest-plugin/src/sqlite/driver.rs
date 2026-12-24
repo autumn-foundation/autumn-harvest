@@ -224,6 +224,11 @@ pub struct Registry {
     /// The Harvest files that share the payload store. A fleet app sets it,
     /// because each file of the fleet gets the same store.
     pub payload_ref_scope: Option<Arc<dyn autumn_harvest_sqlite::PayloadRefScope>>,
+    /// The admission gates of the control file. A fleet app sets it. Each
+    /// tenant or slot file reads it beside its own gates, as each Postgres
+    /// shard reads the one gate store. The control runtime reads its own
+    /// file, so it does not take this store.
+    pub gate_store: Option<Arc<dyn autumn_harvest_sqlite::GateStore>>,
     /// `WorkerConfig::codec_rotation_batch_size`. Each driver sweeps its own
     /// file with it. `0` or less turns the sweep off, as on Postgres.
     pub codec_rotation_batch_size: i64,
@@ -283,6 +288,7 @@ impl Registry {
             payload_offloader: None,
             history_archiver: None,
             payload_ref_scope: None,
+            gate_store: None,
             codec_rotation_batch_size: autumn_harvest::codec_rotation::CODEC_ROTATION_DEFAULT_BATCH,
             metrics: Arc::new(autumn_harvest::telemetry::NoOpMetrics),
             completion_triggers: Vec::new(),

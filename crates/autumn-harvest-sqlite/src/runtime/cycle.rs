@@ -611,7 +611,7 @@ impl SqliteRuntime {
                 fields: RunFields::default(),
                 input_check: None,
                 admission: None,
-                gated: false,
+                gated: None,
                 mint: IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
                 superseded: Fire::Off,
                 metrics: &*self.metrics,

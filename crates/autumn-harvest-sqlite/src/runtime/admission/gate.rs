@@ -4,21 +4,31 @@
 //!
 //! - A gate is one row in `harvest_admission_gates` of the Harvest file. So
 //!   a gate survives a reopen, and each process on the file sees it.
+//! - Postgres keeps its gates in one store on the default shard, and a start
+//!   on any shard reads that store. A fleet of files keeps them in one file
+//!   too, the control file. Each other file of the fleet reads the gates of
+//!   that file through a [`GateStore`], and the gates of its own file.
 //! - Each start producer reads the active gates in its start transaction.
 //!   This backend keeps no gate cache, so a create or a lift binds on the
 //!   next start.
 //! - The match is [`check_admission`], the Postgres rule. A run on this
-//!   backend has the queue `default` and the shard 0. The owner is the
-//!   `owner` of the registered type.
+//!   backend has the queue `default`. Its shard is the slot of a slot file,
+//!   else 0. The owner is the `owner` of the registered type.
 //! - The expiry uses the wall clock, as `check_admission` does. A lift
 //!   keeps the row, so the row stays as an audit of the gate.
 //! - The active gates have a cap of [`MAX_ACTIVE_GATES`]. One write
 //!   transaction counts and adds, so two creates cannot pass the cap.
+//! - A store that does not answer fails closed as Postgres does. See
+//!   [`OnUnread`].
+
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use autumn_harvest::admission_gate::{
     AdmissionGate, AdmissionGateId, GateScope, MAX_ACTIVE_GATES, ProducerContractEntry,
-    StartProducer, check_admission, reason_label,
+    StartProducer, check_admission, reason_label, sentinel_gate_id,
 };
+use autumn_harvest::shard::ShardRouter;
 use autumn_harvest::telemetry::MetricsRecorder;
 use jiff::Timestamp;
 use rusqlite::{Connection, Row, TransactionBehavior, params};
@@ -30,8 +40,12 @@ use super::super::SqliteRuntime;
 /// The queue of each run on this backend, the Postgres default queue.
 const QUEUE: &str = "default";
 
-/// The shard of each run on this backend.
+/// The shard of each run of a file that is not a slot file.
 const SHARD: i32 = 0;
+
+/// The reason of the gate that blocks a fresh start when the gate store does
+/// not answer. Its id is [`sentinel_gate_id`], as on Postgres.
+pub const UNREAD_GATE_REASON: &str = "admission gate store unreadable (fail-closed)";
 
 /// The start producers of this backend, in the Postgres contract.
 ///
@@ -113,40 +127,237 @@ fn read_gates(conn: &Connection, active_at: Option<i64>) -> SqliteResult<Vec<Adm
     Ok(gates)
 }
 
+/// Reads the gates of the one gate store of a fleet of Harvest files.
+///
+/// Postgres keeps its gates in one store on the default shard. A fleet of
+/// files keeps them in its control file. Each other file reads them here,
+/// so a gate binds a run in any file. Do not copy a gate into each file.
+///
+/// ```rust,ignore
+/// let store = Arc::new(FileGateStore::new(control_path));
+/// slot_runtime.set_gate_store(Some(store));
+/// ```
+pub trait GateStore: Send + Sync {
+    /// The gates that are not lifted and that do not expire at or before
+    /// `at_micros`, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store does not answer. The producer then
+    /// fails closed. See [`OnUnread`].
+    fn active_gates(&self, at_micros: i64) -> SqliteResult<Vec<AdmissionGate>>;
+}
+
+/// A [`GateStore`] that reads the gates of another Harvest file, read only.
+///
+/// It keeps one reader and opens it again after a failed read. A missing
+/// file does not answer, so each producer fails closed until the file is
+/// back. The runtime reads the store on its driver thread, so the read is
+/// synchronous.
+pub struct FileGateStore {
+    path: PathBuf,
+    reader: Mutex<Option<crate::SqliteReader>>,
+}
+
+impl std::fmt::Debug for FileGateStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileGateStore")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl FileGateStore {
+    /// A store over the Harvest file at `path`. The file opens at the first
+    /// read.
+    pub fn new(path: impl AsRef<Path>) -> Self {
+        Self {
+            path: path.as_ref().to_path_buf(),
+            reader: Mutex::new(None),
+        }
+    }
+}
+
+impl GateStore for FileGateStore {
+    fn active_gates(&self, at_micros: i64) -> SqliteResult<Vec<AdmissionGate>> {
+        let mut slot = self.reader.lock().unwrap_or_else(PoisonError::into_inner);
+        let reader = match slot.take() {
+            Some(reader) => reader,
+            None => crate::SqliteReader::open(&self.path)?,
+        };
+        let gates = read_gates(&reader.conn, Some(at_micros))?;
+        // A failed read drops the reader above, so the next read opens again.
+        *slot = Some(reader);
+        drop(slot);
+        Ok(gates)
+    }
+}
+
+/// What a producer does when its [`GateStore`] does not answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum OnUnread {
+    /// Refuse the start with the sentinel gate, so the caller retries. A
+    /// fresh admission does this, as Postgres `GateMode::Check` does.
+    Refuse,
+    /// Match the gates of the own file only, and go on. Admitted work that
+    /// cannot retry does this, as Postgres `GateMode::CheckCached` does.
+    Proceed,
+    /// Fail the pass, so its work stays due for the next pass. The schedule
+    /// tick does this, as the Postgres tick skips itself.
+    Fail,
+}
+
+/// Where a producer reads its gates beside its own file.
+///
+/// Build it with `gate_source!`. It borrows single fields of the runtime, so
+/// a caller can hold a transaction on the connection at the same time.
+#[derive(Clone, Copy)]
+pub struct GateSource<'a> {
+    /// The gate store of the fleet. `None` reads the own file only.
+    pub(in crate::runtime) store: Option<&'a dyn GateStore>,
+    /// The shard that a new run of this file has.
+    pub(in crate::runtime) shard: i32,
+}
+
+/// The shard of a new run of a file: the slot of a slot file, else 0. A
+/// slot file has a router and an identity. A tenant file has no router.
+pub(in crate::runtime) const fn file_shard(
+    router: Option<&ShardRouter>,
+    identity: Option<&crate::shard_identity::ShardIdentity>,
+) -> i32 {
+    match (router, identity) {
+        (Some(_), Some(identity)) => identity.slot.as_i32(),
+        _ => SHARD,
+    }
+}
+
+/// Build the [`GateSource`] of the runtime `$rt`.
+///
+/// A macro, not a method: it borrows single fields. So the caller can hold
+/// a transaction on `$rt.conn` at the same time.
+macro_rules! gate_source {
+    ($rt:ident) => {
+        $crate::runtime::admission::gate::GateSource {
+            store: $rt.gate_store.as_deref(),
+            shard: $crate::runtime::admission::gate::file_shard(
+                $rt.shard_router.as_ref(),
+                $rt.shard_identity.as_ref(),
+            ),
+        }
+    };
+}
+pub(in crate::runtime) use gate_source;
+
+/// [`check`] a new run of `$name` on `$conn`, with the gate store and the
+/// recorder of the runtime `$rt`.
+///
+/// A macro, not a method: it borrows single fields. So the caller can hold
+/// a transaction on `$rt.conn` at the same time.
+macro_rules! check_in {
+    ($rt:ident, $conn:expr, $name:expr, $owner:expr) => {
+        $crate::runtime::admission::gate::check(
+            $conn,
+            $crate::runtime::admission::gate::gate_source!($rt),
+            &*$rt.metrics,
+            $name,
+            $owner,
+        )
+    };
+}
+pub(in crate::runtime) use check_in;
+
+/// The gate that holds a due schedule of `$name` on `$conn`, with the gate
+/// store of the runtime `$rt`.
+///
+/// A gate store that does not answer fails the fire with
+/// [`OnUnread::Fail`]. So the slot stays due, as the Postgres tick skips
+/// itself.
+macro_rules! due_gate {
+    ($rt:ident, $conn:expr, $name:expr, $owner:expr) => {
+        $crate::runtime::admission::gate::blocking_gate(
+            $conn,
+            $crate::runtime::admission::gate::gate_source!($rt),
+            $name,
+            $owner,
+            $crate::runtime::admission::gate::OnUnread::Fail,
+        )
+    };
+}
+pub(in crate::runtime) use due_gate;
+
+/// The gate that blocks a fresh start when the gate store does not answer.
+fn unread_gate() -> AdmissionGate {
+    AdmissionGate {
+        id: AdmissionGateId(sentinel_gate_id()),
+        scope: GateScope::Fleet,
+        reason: UNREAD_GATE_REASON.to_string(),
+        message: None,
+        created_by: "harvest".to_string(),
+        created_at: Timestamp::now(),
+        expires_at: None,
+    }
+}
+
 /// The first active gate that matches a new run of `workflow_name`, or
-/// `None`. A producer that answers a block with no error, such as the
-/// schedule tick, reads the gate here.
+/// `None`. It reads the own file on `conn`, then the store of `source`. A
+/// producer that answers a block with no error, such as the schedule tick,
+/// reads the gate here.
 ///
 /// # Errors
 ///
-/// Returns a persistence error if the gates cannot be read.
+/// - A persistence error if the own file cannot be read.
+/// - The error of the store, with [`OnUnread::Fail`].
 pub(in crate::runtime) fn blocking_gate(
     conn: &Connection,
+    source: GateSource<'_>,
     workflow_name: &str,
     owner: Option<&str>,
+    on_unread: OnUnread,
 ) -> SqliteResult<Option<AdmissionGate>> {
-    let gates = read_gates(conn, Some(Timestamp::now().as_microsecond()))?;
-    Ok(check_admission(&gates, workflow_name, QUEUE, SHARD, owner).cloned())
+    let now = Timestamp::now().as_microsecond();
+    let mut gates = read_gates(conn, Some(now))?;
+    if let Some(store) = source.store {
+        match store.active_gates(now) {
+            Ok(shared) => gates.extend(shared),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    workflow_name,
+                    ?on_unread,
+                    "harvest: could not read the admission gate store (fail-closed)"
+                );
+                match on_unread {
+                    OnUnread::Refuse => return Ok(Some(unread_gate())),
+                    OnUnread::Proceed => {}
+                    OnUnread::Fail => return Err(error),
+                }
+            }
+        }
+    }
+    Ok(check_admission(&gates, workflow_name, QUEUE, source.shard, owner).cloned())
 }
 
 /// Refuse a new run of `workflow_name` that an active gate matches.
 ///
-/// Each start producer calls this inside its start transaction, before it
-/// writes the run. A path that attaches to a live run admits no run, so it
-/// does not call this. A refusal counts one `harvest.admission.blocked` on
-/// `metrics`, as the Postgres start primitive does.
+/// Each fresh start producer calls this inside its start transaction,
+/// before it writes the run. A path that attaches to a live run admits no
+/// run, so it does not call this. A refusal counts one
+/// `harvest.admission.blocked` on `metrics`, as the Postgres start
+/// primitive does. A store that does not answer refuses the start with the
+/// sentinel gate.
 ///
 /// # Errors
 ///
 /// - [`SqliteError::AdmissionBlocked`] with the first matching gate.
-/// - A persistence error if the gates cannot be read.
+/// - A persistence error if the own file cannot be read.
 pub(in crate::runtime) fn check(
     conn: &Connection,
+    source: GateSource<'_>,
     metrics: &dyn MetricsRecorder,
     workflow_name: &str,
     owner: Option<&str>,
 ) -> SqliteResult<()> {
-    blocking_gate(conn, workflow_name, owner)?.map_or(Ok(()), |gate| {
+    blocking_gate(conn, source, workflow_name, owner, OnUnread::Refuse)?.map_or(Ok(()), |gate| {
         count_block(metrics, &gate);
         Err(SqliteError::AdmissionBlocked {
             gate_id: gate.id.0,
@@ -171,14 +382,23 @@ impl SqliteRuntime {
     }
 
     /// [`check`] a new run of `workflow_name` with the owner of its policy,
-    /// on the file and the recorder of this runtime.
+    /// on the file, the gate store and the recorder of this runtime.
     ///
     /// # Errors
     ///
     /// The errors of [`check`].
     pub(in crate::runtime) fn check_gate(&self, workflow_name: &str) -> SqliteResult<()> {
         let owner = self.gate_owner(workflow_name);
-        check(&self.conn, &*self.metrics, workflow_name, owner)
+        check_in!(self, &self.conn, workflow_name, owner)
+    }
+
+    /// Set the gate store of the fleet of this file. `None` removes it.
+    ///
+    /// Each start producer then reads the gates of the store beside the
+    /// gates of this file. A slot file or a tenant file reads the control
+    /// file so, as a Postgres shard reads the one gate store.
+    pub fn set_gate_store(&mut self, store: Option<std::sync::Arc<dyn GateStore>>) {
+        self.gate_store = store;
     }
 
     /// Create an admission gate, as the Postgres `create_gate` does.

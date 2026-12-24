@@ -534,9 +534,26 @@ A lift of an unknown or lifted gate returns `false` and changes nothing.
 The gates are rows of the Harvest file, so a gate survives a reopen. Each
 start producer reads the active gates in its start transaction. The match
 is the Postgres `check_admission`. A run on this backend has the queue
-`default` and the shard 0. An `owner` gate matches the `owner` of the
-workflow type, or of the DAG. The expiry uses the wall clock. The cap is
-`MAX_ACTIVE_GATES` active gates, and a blank reason is refused.
+`default`. Its shard is the slot of a slot file, else 0. An `owner` gate
+matches the `owner` of the workflow type, or of the DAG. The expiry uses
+the wall clock. The cap is `MAX_ACTIVE_GATES` active gates, and a blank
+reason is refused.
+
+Postgres keeps its gates in one store on the default shard, and a start on
+each shard reads that store. `set_gate_store` gives a file the same store:
+each producer then reads the gates of the store beside the gates of its own
+file. `FileGateStore` reads the gates of another Harvest file, read only.
+The plugin gives each slot file and each tenant file the store of its
+control file. A store that does not answer fails closed, as on Postgres:
+
+- A fresh start is refused with the sentinel gate: the nil gate id and the
+  reason `UNREAD_GATE_REASON`. The caller retries, as the Postgres
+  `GateMode::Check` asks.
+- A schedule fire fails, so its slot stays due and no decision skips it.
+  The Postgres tick skips itself the same way.
+- A throttle fire, a completion trigger start and its outbox relay match
+  the gates of the own file only, and go on. Each continues admitted work
+  that cannot retry, as the Postgres `GateMode::CheckCached` does.
 
 A blocked start returns `SqliteError::AdmissionBlocked` and writes no run.
 Each producer follows the Postgres contract:

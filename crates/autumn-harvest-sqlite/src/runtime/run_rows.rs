@@ -362,7 +362,7 @@ pub(super) fn start_retry(
             fields: RunFields::default(),
             input_check: None,
             admission: None,
-            gated: false,
+            gated: None,
             mint,
             superseded: super::completion::Fire::Off,
             metrics,
