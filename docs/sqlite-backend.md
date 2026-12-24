@@ -3648,7 +3648,9 @@ This backend assumes **one writer process** against **one** SQLite file:
 - **Polling replaces `LISTEN`/`NOTIFY`** (see [§7](#7-the-drive-model)).
   The progress streams, the execution event stream and the change stream
   of the plugin use an in-process hub instead. It reaches the readers of the writer process only
-  (see [`sqlite-plugin.md`](sqlite-plugin.md#progress-streams)).
+  (see [`sqlite-plugin.md`](sqlite-plugin.md#progress-streams)). The change
+  stream of a fleet also polls the files of another process with
+  `SqliteReader::runs_changed_after`.
 - **Restart = drop the runtime + reopen the file** (see
   [§10](#10-durability-and-crash-recovery)).
 
@@ -4445,6 +4447,13 @@ notes with `take_change_notes`.
 - The recording is off by default, so a runtime that never drains the
   notes keeps no table. `record_change_notes(false)` drops the notes that
   were not taken.
+- The notes reach the writer connection only. A process that does not
+  drive the file reads `SqliteReader::event_cursor` once, then
+  `SqliteReader::runs_changed_after` with the cursor of its last read. It
+  counts the runs that gained an event after the cursor, a search on the
+  `rowid` of `harvest_events`. A highest `rowid` below the cursor, after a
+  `VACUUM` or a delete of the newest rows, sets `rewound`. A triage change
+  or a search attribute upsert appends no event, so that read misses it.
 
 The plugin driver turns it on, and gives the notes to its stream hub after
 each command, each pass and each retention step. See

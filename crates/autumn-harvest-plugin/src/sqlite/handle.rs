@@ -401,6 +401,16 @@ impl HarvestSqlite {
         self.inner.hub.subscribe_changes()
     }
 
+    /// Note the changes of every run of this file on `signal`, which the
+    /// files of a fleet share. See [`StreamHub::subscribe_changes_into`].
+    pub(crate) fn subscribe_changes_into(
+        &self,
+        signal: Arc<crate::stream_core::WorkflowChangeSignal>,
+        end: super::stream_hub::ChangeEnd,
+    ) -> ChangeSubscription {
+        self.inner.hub.subscribe_changes_into(signal, end)
+    }
+
     /// A copy that keeps its tenant database open while it lives.
     pub(crate) fn with_lease(mut self, lease: ShardLease) -> Self {
         self.lease = Some(lease);

@@ -43,6 +43,7 @@ pub mod boot_hook;
 mod build_routing;
 mod calendars;
 mod canary;
+mod change_feed;
 mod circuits;
 mod completion_callbacks;
 mod completion_triggers;

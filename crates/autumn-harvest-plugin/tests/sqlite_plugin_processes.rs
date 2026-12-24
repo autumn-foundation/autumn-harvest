@@ -6954,3 +6954,12 @@ async fn a_remote_decided_run_with_no_decider_diagnoses_workflow_no_worker() {
 
 #[path = "sqlite_plugin_processes/tenant_triggers.rs"]
 mod tenant_triggers;
+
+#[path = "sqlite_plugin_processes/change_stream_parity.rs"]
+mod change_stream_parity;
+
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
+#[path = "support/change_stream.rs"]
+mod change_stream;

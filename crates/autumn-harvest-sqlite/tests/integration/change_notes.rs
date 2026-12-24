@@ -205,3 +205,61 @@ async fn a_search_attribute_upsert_notes_its_run_row() {
     rt.run_until_blocked(exec).await.unwrap();
     assert_replays(rt.load_history(exec).unwrap(), tagged_info()).await;
 }
+
+/// A reader of another process counts the runs that gained an event after
+/// its cursor, as one drain counts the runs that it names. A delete of the
+/// newest rows rewinds the cursor, and the read reports it.
+#[tokio::test]
+async fn a_reader_counts_the_runs_with_events_after_its_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("cursor.db");
+    let mut rt = runtime(&db);
+    let reader = autumn_harvest_sqlite::SqliteReader::open(&db).unwrap();
+    let start = reader.event_cursor().unwrap();
+    assert_eq!(start, 0, "an empty file has no event");
+
+    let (a, b) = (
+        rt.start_workflow("noted", json!(0)).unwrap(),
+        rt.start_workflow("noted", json!(1)).unwrap(),
+    );
+    rt.run_until_blocked(a).await.unwrap();
+    rt.run_until_blocked(b).await.unwrap();
+    let read = reader.runs_changed_after(start).unwrap();
+    assert_eq!(read.runs, 2, "{read:?}");
+    assert!(!read.rewound, "{read:?}");
+    assert_eq!(read.cursor, reader.event_cursor().unwrap());
+    let quiet = reader.runs_changed_after(read.cursor).unwrap();
+    assert_eq!(
+        (quiet.runs, quiet.cursor, quiet.rewound),
+        (0, read.cursor, false)
+    );
+
+    rt.send_signal(a, "go", json!({})).unwrap();
+    assert!(matches!(
+        rt.run_until_blocked(a).await.unwrap(),
+        RunState::Completed(_)
+    ));
+    let next = reader.runs_changed_after(read.cursor).unwrap();
+    assert_eq!(next.runs, 1, "only the signalled run changed: {next:?}");
+    assert!(next.cursor > read.cursor, "{next:?}");
+
+    // DELETE is not guarded: retention needs it. A delete of the newest
+    // rows takes the highest rowid below the cursor.
+    let raw = rusqlite::Connection::open(&db).unwrap();
+    raw.execute(
+        "DELETE FROM harvest_events WHERE exec_id = ?1",
+        [a.to_string()],
+    )
+    .unwrap();
+    let rewound = reader.runs_changed_after(next.cursor).unwrap();
+    assert!(rewound.rewound, "{rewound:?}");
+    assert!(rewound.cursor < next.cursor, "{rewound:?}");
+    assert_eq!(rewound.runs, 0);
+    drop(raw);
+    rt.send_signal(b, "go", json!({})).unwrap();
+    assert!(matches!(
+        rt.run_until_blocked(b).await.unwrap(),
+        RunState::Completed(_)
+    ));
+    assert_replays(rt.load_history(b).unwrap(), noted_info()).await;
+}

@@ -35,6 +35,15 @@ use autumn_web::fleet_layout::FleetDbKey;
 use autumn_web::test::{TestApp, TestClient};
 use serde_json::{Value, json};
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
+#[path = "support/change_stream.rs"]
+mod change_stream;
+
+#[path = "sqlite_plugin_fleet/change_stream_parity.rs"]
+mod change_stream_parity;
+
 /// Names the tenant whose driver runs it.
 #[activity]
 async fn whoami(_ctx: &ActivityContext, _input: Value) -> Result<String, String> {

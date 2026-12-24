@@ -347,6 +347,36 @@ async fn dropping_the_sink_closes_each_change_reader() {
     assert_eq!(hub.change_channels(), 0);
 }
 
+/// Two hubs note on one shared signal. The end of a hub closes a stream
+/// reader, but only detaches a fleet reader. A closed hub takes no fleet
+/// reader.
+#[tokio::test]
+async fn a_detached_reader_shares_its_signal_and_outlives_its_hub() {
+    let (control, _control_sink) = hub();
+    let (slot, slot_sink) = hub();
+    let signal = Arc::new(WorkflowChangeSignal::default());
+    let stream = control.subscribe_changes_into(Arc::clone(&signal), ChangeEnd::Stream);
+    let detached = slot.subscribe_changes_into(Arc::clone(&signal), ChangeEnd::Detach);
+    let (a, b) = (ExecutionId::new(), ExecutionId::new());
+    control.changed(&[events_note(a)]);
+    slot.changed(&[events_note(b)]);
+    assert_eq!(signal.pending(), (2, false), "both hubs note on one signal");
+    assert!(detached.is_live());
+
+    drop(slot_sink);
+    assert_eq!(
+        signal.pending(),
+        (2, false),
+        "a fleet file end ends no stream"
+    );
+    assert!(!detached.is_live(), "a closed hub notes no change");
+    let late = slot.subscribe_changes_into(Arc::clone(&signal), ChangeEnd::Detach);
+    assert!(!late.is_live());
+    assert_eq!(signal.pending(), (2, false));
+    assert_eq!(slot.change_channels(), 0);
+    assert!(stream.is_live());
+}
+
 /// A dropped hub closes each change reader, also while no sink closed it.
 #[tokio::test]
 async fn a_dropped_hub_closes_each_change_reader() {

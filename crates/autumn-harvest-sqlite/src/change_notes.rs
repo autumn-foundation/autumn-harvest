@@ -152,3 +152,78 @@ pub(crate) fn drain(conn: &Connection) -> SqliteResult<Vec<ChangeNote>> {
     }
     Ok(out)
 }
+
+/// The new events that a reader of another process finds after its
+/// cursor.
+///
+/// The notes above reach the writer connection only. A process that does
+/// not drive the file reads the events table instead. Each read counts the
+/// runs that gained an event after the cursor, as one drain counts the
+/// runs that it names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EventCursorRead {
+    /// The runs that gained an event after the old cursor.
+    pub runs: u64,
+    /// The highest event `rowid` now. The next read starts after it.
+    pub cursor: i64,
+    /// Whether the highest `rowid` fell below the old cursor. A `VACUUM`
+    /// or a delete of the newest rows does that. The reader then cannot
+    /// count the changes, so it counts one change.
+    pub rewound: bool,
+}
+
+impl crate::SqliteReader {
+    /// The highest event `rowid` of the file, or 0 for no event. It is the
+    /// first cursor of [`runs_changed_after`](Self::runs_changed_after).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the
+    /// read fails.
+    pub fn event_cursor(&self) -> SqliteResult<i64> {
+        event_cursor(&self.conn)
+    }
+
+    /// The runs that gained an event after `cursor`, and the next cursor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the
+    /// read fails.
+    pub fn runs_changed_after(&self, cursor: i64) -> SqliteResult<EventCursorRead> {
+        runs_changed_after(&self.conn, cursor)
+    }
+}
+
+/// The highest event `rowid`, or 0 for no event.
+fn event_cursor(conn: &Connection) -> SqliteResult<i64> {
+    let mut stmt = conn.prepare_cached("SELECT COALESCE(max(rowid), 0) FROM harvest_events")?;
+    Ok(stmt.query_row([], |row| row.get(0))?)
+}
+
+/// The runs with an event after `cursor`. The `rowid` range is a search on
+/// the table, so a read costs the new rows only.
+fn runs_changed_after(conn: &Connection, cursor: i64) -> SqliteResult<EventCursorRead> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT count(DISTINCT exec_id), COALESCE(max(rowid), 0) FROM harvest_events \
+         WHERE rowid > ?1",
+    )?;
+    let (runs, top) = stmt.query_row([cursor], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    if top > 0 {
+        let runs = u64::try_from(runs).map_err(|_| SqliteError::corrupt("count"))?;
+        return Ok(EventCursorRead {
+            runs,
+            cursor: top,
+            rewound: false,
+        });
+    }
+    let now = event_cursor(conn)?;
+    Ok(EventCursorRead {
+        runs: 0,
+        cursor: now,
+        rewound: now < cursor,
+    })
+}
