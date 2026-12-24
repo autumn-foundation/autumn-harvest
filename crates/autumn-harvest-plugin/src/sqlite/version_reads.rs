@@ -531,6 +531,15 @@ async fn replay_diagnosis(
         offloader: catalog.payload_offloader.as_deref(),
         decoder: super::decode::decoder(&state, session).await,
     };
+    // A stored header envelope decodes only under the gate, as an export
+    // does. With no decoder the replay sees no headers.
+    let context_headers = replay.context_headers().cloned().or_else(|| {
+        autumn_harvest::history_export::export_headers(
+            replay.stored_context_headers(),
+            read.decoder.as_ref(),
+            &mut LossyDecodeOutcome::default(),
+        )
+    });
     let events = diagnosis_history(&state, &headers, exec, replay.history(), read).await?;
     let reached_seal = autumn_harvest::executor::history_reached_terminal_seal(&events);
     let terminal = crate::api::is_terminal_state(&run_state);
@@ -542,7 +551,7 @@ async fn replay_diagnosis(
     }
 
     let (history_policy, query_timeout) = replay_settings(&handle).await.map_err(map_error)?;
-    let snapshot = snapshot(exec, workflow_id, &replay, events);
+    let snapshot = snapshot(exec, workflow_id, &replay, context_headers, events);
     let replayer = autumn_harvest::testing::WorkflowReplayer::new()
         .with_shared_state(catalog.state())
         .with_history_policy(history_policy)
@@ -668,7 +677,8 @@ async fn run_replay_canary(
                 Ok(replay) => {
                     let workflow_id = replay.workflow_id().to_owned();
                     let events = replay.history().to_vec();
-                    let snapshot = snapshot(row.exec_id, workflow_id, &replay, events);
+                    let headers = replay.context_headers().cloned();
+                    let snapshot = snapshot(row.exec_id, workflow_id, &replay, headers, events);
                     replayer.replay_canary_snapshot(snapshot).await
                 }
                 Err(error) => autumn_harvest::testing::canary_loading_failure(row.exec_id, error),
@@ -776,6 +786,7 @@ fn snapshot(
     exec: ExecutionId,
     workflow_id: String,
     replay: &autumn_harvest_sqlite::ReplayInput,
+    context_headers: Option<std::collections::HashMap<String, String>>,
     events: Vec<WorkflowEvent>,
 ) -> autumn_harvest::testing::HistorySnapshot {
     let (execution_timeout, deadline_at) = replay.deadline();
@@ -786,7 +797,7 @@ fn snapshot(
         execution_timeout,
         deadline_at,
         events,
-        context_headers: replay.context_headers().cloned(),
+        context_headers,
         start_provenance: None,
         workflow_id: Some(workflow_id),
         queue_name: Some(replay.queue_name().to_owned()),

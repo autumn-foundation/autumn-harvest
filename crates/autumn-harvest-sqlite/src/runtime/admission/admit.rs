@@ -44,6 +44,10 @@ const BATCH_MAX_WAIT: std::time::Duration = std::time::Duration::from_hours(24);
 /// again, in milliseconds.
 const QUOTA_REFIRE_BACKOFF_MS: i64 = 5_000;
 
+/// How long a fire waits before it tries a held row that does not decode
+/// again, in milliseconds. Postgres waits the same time.
+const UNDECODABLE_REFIRE_BACKOFF_MS: i64 = 30_000;
+
 /// How long a fire waits before it tries a start that an admission gate
 /// refused again, in milliseconds. Postgres waits the same time.
 const GATE_REDEFER_BACKOFF_MS: i64 = 5_000;
@@ -302,7 +306,7 @@ impl SqliteRuntime {
             return self.admit_debounced(workflow_name, &input, options, &key, debounce, now);
         }
         if let (Some(batch), Some(key)) = (&policy.batch, batch_key) {
-            return self.admit_batched(workflow_name, input, options, key, batch, now);
+            return self.admit_batched(workflow_name, &input, options, key, batch, now);
         }
         if let (Some(throttle), Some(key)) = (policy.throttle, throttle_key) {
             return self.admit_throttled(workflow_name, input, options, &key, throttle, now, batch);
@@ -431,7 +435,7 @@ impl SqliteRuntime {
     fn admit_batched(
         &mut self,
         workflow_name: &str,
-        input: Value,
+        input: &Value,
         options: StartOptions,
         key: String,
         policy: &BatchPolicy,
@@ -458,12 +462,11 @@ impl SqliteRuntime {
             // The first admission wins each option but the callback targets.
             Some(mut batch) => {
                 if options.completion_callbacks.is_some() {
-                    let mut held: StoredOptions = serde_json::from_str(&batch.options)?;
-                    held.completion_callbacks = deferred::merge_callbacks(
-                        held.completion_callbacks.take(),
+                    let merged = deferred::merge_callbacks(
+                        deferred::stored_callbacks(&batch.options)?,
                         options.completion_callbacks,
                     );
-                    batch.options = serde_json::to_string(&held)?;
+                    batch.options = deferred::with_callbacks(&batch.options, merged)?;
                 }
                 batch
             }
@@ -474,11 +477,13 @@ impl SqliteRuntime {
                     IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
                 )?,
                 payloads: Vec::new(),
-                options: serde_json::to_string(&StoredOptions::from(options))?,
+                options: deferred::seal_options(&tx, &StoredOptions::from(options))?,
                 fire_at: now.saturating_add(duration_to_millis_ceil(policy.max_wait)),
             },
         };
-        batch.payloads.push(input);
+        // Each element holds its own envelope, as on Postgres. So an
+        // admission that only appends needs no key.
+        batch.payloads.push(crate::codec::encode_value(&tx, input)?);
         let observed = serde_json::to_string(&batch.payloads)?.len() as u64;
         if observed > cap {
             return Err(SqliteError::PayloadTooLarge {
@@ -488,10 +493,23 @@ impl SqliteRuntime {
             });
         }
         let pending_count = batch.payloads.len();
-        let flushed = if pending_count >= policy.max_size {
+        // A flush that does not decode stays buffered, as on Postgres. The
+        // fire pass then moves the row back.
+        let flush = if pending_count >= policy.max_size {
+            open_batch_inputs(&tx, &batch)
+                .inspect_err(|error| {
+                    tracing::warn!(
+                        workflow = %workflow_name,
+                        error = %error,
+                        "a full batch does not decode; it stays buffered"
+                    );
+                })
+                .ok()
+        } else {
+            None
+        };
+        let flushed = if let Some((payloads, options)) = flush {
             deferred::delete_batch(&tx, workflow_name, &key)?;
-            let options: StoredOptions = serde_json::from_str(&batch.options)?;
-            let payloads = Value::Array(std::mem::take(&mut batch.payloads));
             let outcome = start_held(
                 &tx,
                 &super::super::completion::terminal_effects!(self),
@@ -706,18 +724,26 @@ impl SqliteRuntime {
     /// Fire one due debounce or batch row.
     fn fire_held(&mut self, due: &deferred::DueStart, now: i64) -> SqliteResult<bool> {
         self.seal_key_if_overdue(&due.workflow_name, &due.workflow_id)?;
+        let held = match open_held(&self.conn, due.kind, &due.input, &due.options) {
+            Ok(held) => held,
+            Err(error) => {
+                undecodable(&due.workflow_name, &error);
+                let at = now.saturating_add(UNDECODABLE_REFIRE_BACKOFF_MS);
+                deferred::hold_until(&self.conn, due.kind, &due.workflow_name, &due.key, at)?;
+                return Ok(false);
+            }
+        };
         let tx = self.conn.transaction()?;
-        let result = parse_held(&due.input, &due.options).and_then(|(input, options)| {
-            start_held(
-                &tx,
-                &super::super::completion::terminal_effects!(self),
-                &due.workflow_name,
-                &due.workflow_id,
-                input,
-                &options,
-                now,
-            )
-        });
+        let (input, options) = held;
+        let result = start_held(
+            &tx,
+            &super::super::completion::terminal_effects!(self),
+            &due.workflow_name,
+            &due.workflow_id,
+            input,
+            &options,
+            now,
+        );
         let settled = settle(result, &due.workflow_name)?;
         let tx = if matches!(settled, Settle::Done(true)) {
             tx
@@ -749,6 +775,16 @@ impl SqliteRuntime {
     /// token, and otherwise whether the fire created a run.
     fn fire_throttled(&mut self, row: &throttle::DueRow, now: i64) -> SqliteResult<Option<bool>> {
         self.seal_key_if_overdue(&row.workflow_name, &row.workflow_id)?;
+        // A row that does not decode moves back before it takes a token.
+        let held = match open_held(&self.conn, HeldKind::Debounce, &row.input, &row.options) {
+            Ok(held) => held,
+            Err(error) => {
+                undecodable(&row.workflow_name, &error);
+                let at = now.saturating_add(UNDECODABLE_REFIRE_BACKOFF_MS);
+                throttle::hold_until(&self.conn, row.id, at)?;
+                return Ok(Some(false));
+            }
+        };
         let tx = self.conn.transaction()?;
         // The fire meets the gate, as the Postgres throttle scanner does. A
         // matching gate holds the row for a later fire and drops nothing.
@@ -767,17 +803,16 @@ impl SqliteRuntime {
         if !throttle::try_take(&tx, &row.bucket, now)? {
             return Ok(None);
         }
-        let result = parse_held(&row.input, &row.options).and_then(|(input, options)| {
-            start_held(
-                &tx,
-                &super::super::completion::terminal_effects!(self),
-                &row.workflow_name,
-                &row.workflow_id,
-                input,
-                &options,
-                now,
-            )
-        });
+        let (input, options) = held;
+        let result = start_held(
+            &tx,
+            &super::super::completion::terminal_effects!(self),
+            &row.workflow_name,
+            &row.workflow_id,
+            input,
+            &options,
+            now,
+        );
         let settled = settle(result, &row.workflow_name)?;
         // A start that created no run gives its token back. A rolled back
         // transaction took none.
@@ -806,9 +841,42 @@ impl SqliteRuntime {
     }
 }
 
-/// The input and the options of a held row.
-fn parse_held(input: &str, options: &str) -> SqliteResult<(Value, StoredOptions)> {
-    Ok((serde_json::from_str(input)?, serde_json::from_str(options)?))
+/// The plain input and options of a held row of `kind`, decoded by the
+/// codec function of `conn`. A batch row decodes each element.
+fn open_held(
+    conn: &Connection,
+    kind: HeldKind,
+    input: &str,
+    options: &str,
+) -> SqliteResult<(Value, StoredOptions)> {
+    let input = match kind {
+        HeldKind::Batch => crate::codec::decode_elements(conn, input)?,
+        HeldKind::Debounce => crate::codec::decode_value(conn, &serde_json::from_str(input)?)?,
+    };
+    Ok((input, deferred::open_options(conn, options)?))
+}
+
+/// The plain payloads and options of the full batch `batch`.
+fn open_batch_inputs(conn: &Connection, batch: &OpenBatch) -> SqliteResult<(Value, StoredOptions)> {
+    let payloads = batch
+        .payloads
+        .iter()
+        .map(|item| crate::codec::decode_value(conn, item))
+        .collect::<SqliteResult<Vec<_>>>()?;
+    Ok((
+        Value::Array(payloads),
+        deferred::open_options(conn, &batch.options)?,
+    ))
+}
+
+/// Log a held row of `workflow_name` that does not decode. The message holds
+/// no payload.
+fn undecodable(workflow_name: &str, error: &SqliteError) {
+    tracing::warn!(
+        workflow = %workflow_name,
+        error = %error,
+        "a held start does not decode; the row moves back"
+    );
 }
 
 /// Log the error of a held start of `workflow_name`, and keep the first.

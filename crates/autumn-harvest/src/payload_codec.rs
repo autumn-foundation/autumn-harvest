@@ -549,6 +549,58 @@ pub fn is_codec_envelope(payload: &Value) -> bool {
     codec_envelope_parts(payload).is_some()
 }
 
+/// The start option keys that hold payload (issue #2043).
+///
+/// A buffered start stores each one in the column form. The rotation lists of
+/// both backends name the same keys.
+pub const START_OPTION_PAYLOAD_KEYS: [&str; 2] = ["context_headers", "memo"];
+
+/// Replace each payload key of stored start options with `cell(value)`
+/// (issue #2043).
+///
+/// A key that is absent or `null` stays as it is. Each backend passes its
+/// own column encode or decode, so both apply one rule.
+///
+/// # Errors
+///
+/// The first error of `cell`. The function never returns a partial result.
+pub fn map_start_option_payloads<E>(
+    mut options: Value,
+    mut cell: impl FnMut(&Value) -> Result<Value, E>,
+) -> Result<Value, E> {
+    for key in START_OPTION_PAYLOAD_KEYS {
+        if let Some(value) = options.get_mut(key)
+            && !value.is_null()
+        {
+            *value = cell(value)?;
+        }
+    }
+    Ok(options)
+}
+
+/// Replace each element of a buffered payload array with `cell(element)`
+/// (issue #2043).
+///
+/// Each admission stores one envelope per element, so an append and an
+/// element count need no key. A value that is not an array passes through.
+///
+/// # Errors
+///
+/// The first error of `cell`. The function never returns a partial result.
+pub fn map_column_elements<E>(
+    stored: &Value,
+    cell: impl FnMut(&Value) -> Result<Value, E>,
+) -> Result<Value, E> {
+    let Some(items) = stored.as_array() else {
+        return Ok(stored.clone());
+    };
+    items
+        .iter()
+        .map(cell)
+        .collect::<Result<Vec<_>, E>>()
+        .map(Value::Array)
+}
+
 /// True if `payload`, or anything nested inside it, is shaped like a
 /// recognized codec envelope (issue #1253).
 ///

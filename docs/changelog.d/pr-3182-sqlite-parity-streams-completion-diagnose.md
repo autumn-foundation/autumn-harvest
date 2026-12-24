@@ -1415,3 +1415,16 @@ still settles. Tests: the `external_token_parity` module of the slot
 suite, `a_front_settles_the_token_of_a_run_in_a_slot_file`,
 `a_refused_front_settle_keeps_its_run_on_the_inbox_row` and
 `a_refused_front_signal_with_start_keeps_its_run_on_the_inbox_row`.
+
+**SQLite encodes the buffered start, schedule, batch job and header
+columns.** With column encoding on, the context headers of a run, a
+schedule input, a schedule override input, a batch signal job payload and
+the debounce, throttle and batch buffers hold envelopes, as on Postgres. A
+batch holds one envelope per element, and start options hold one under
+`memo` and one under `context_headers`. The engine decodes each cell
+before a run starts or a signal goes out. A held start that does not
+decode moves back by 30 seconds and starts no run, as on Postgres. The
+history exports decode the stored headers under the read-path gate. The
+rotation sweep and the census cover the new columns, and an erasure still
+clears the headers. Tests: the `buffered_codec_columns` module of the
+SQLite integration suite.

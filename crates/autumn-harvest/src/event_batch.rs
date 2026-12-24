@@ -524,14 +524,7 @@ fn decode_buffered_payloads(
     codecs: &crate::payload_codec::PayloadCodecs,
     stored: &serde_json::Value,
 ) -> HarvestResult<serde_json::Value> {
-    let Some(items) = stored.as_array() else {
-        return Ok(stored.clone());
-    };
-    items
-        .iter()
-        .map(|item| codecs.decode_column(item))
-        .collect::<HarvestResult<Vec<_>>>()
-        .map(serde_json::Value::Array)
+    crate::payload_codec::map_column_elements(stored, |item| codecs.decode_column(item))
 }
 
 /// Push a quota-blocked event-batch row's `fire_at` forward by

@@ -293,7 +293,8 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
              cancel_from_seq, harvest_decode_column(input_json), workflow_name, workflow_id, \
              parent_exec_id, sla_ms, sla_deadline_at, start_pending, tenant, \
              chain_execution_timeout_ms, \
-             chain_deadline_at, started_at, context_headers, queue_name, assigned_build_id \
+             chain_deadline_at, started_at, harvest_decode_column(context_headers), queue_name, \
+             assigned_build_id \
              FROM harvest_executions WHERE exec_id = ?1",
         )?
         .query_row(params![exec_id.to_string()], |r| {
@@ -372,23 +373,67 @@ pub fn parse_context_headers(text: Option<&str>) -> SqliteResult<Option<HashMap<
         .transpose()
 }
 
-/// The ambient context headers of `exec_id`. `None` = the run has none.
+/// The ambient context headers of `exec_id`, decoded by the codec function
+/// of `conn`. `None` = the run has none.
 ///
 /// An unknown id is [`SqliteError::ExecutionNotFound`].
 ///
 /// # Errors
 ///
-/// Returns a corrupt-row error for a cell that does not parse.
+/// Returns a corrupt-row error for a cell that does not parse, and the codec
+/// error for a cell that does not decode.
 pub fn context_headers(
     conn: &Connection,
     exec_id: ExecutionId,
 ) -> SqliteResult<Option<HashMap<String, String>>> {
     let text: Option<String> = conn
-        .prepare_cached("SELECT context_headers FROM harvest_executions WHERE exec_id = ?1")?
+        .prepare_cached(
+            "SELECT harvest_decode_column(context_headers) FROM harvest_executions \
+             WHERE exec_id = ?1",
+        )?
         .query_row(params![exec_id.to_string()], |r| r.get(0))
         .optional()?
         .ok_or(SqliteError::ExecutionNotFound(exec_id))?;
     parse_context_headers(text.as_deref())
+}
+
+/// The stored header cell of `exec_id`, as the file holds it. A codec
+/// envelope stays an envelope. `None` = the run has none.
+///
+/// An unknown id is [`SqliteError::ExecutionNotFound`].
+///
+/// # Errors
+///
+/// Returns a corrupt-row error for a cell that is not JSON.
+pub fn stored_context_headers(
+    conn: &Connection,
+    exec_id: ExecutionId,
+) -> SqliteResult<Option<Value>> {
+    let text: Option<String> = conn
+        .prepare_cached("SELECT context_headers FROM harvest_executions WHERE exec_id = ?1")?
+        .query_row(params![exec_id.to_string()], |r| r.get(0))
+        .optional()?
+        .ok_or(SqliteError::ExecutionNotFound(exec_id))?;
+    parse_stored_headers(text.as_deref())
+}
+
+/// The stored header cell `text` as JSON. `None` = the run has none.
+///
+/// # Errors
+///
+/// Returns a corrupt-row error for a cell that is not JSON.
+pub fn parse_stored_headers(text: Option<&str>) -> SqliteResult<Option<Value>> {
+    text.map(|text| serde_json::from_str(text).map_err(|_| SqliteError::corrupt("context_headers")))
+        .transpose()
+}
+
+/// The header map of a stored cell in clear. An envelope is `None`, so a
+/// reader with no key never takes it for headers.
+#[must_use]
+pub fn clear_headers(stored: Option<&Value>) -> Option<HashMap<String, String>> {
+    stored
+        .filter(|cell| !autumn_harvest::payload_codec::is_codec_envelope(cell))
+        .and_then(|cell| serde_json::from_value(cell.clone()).ok())
 }
 
 /// Copy the ambient context headers of `from` to `to`. A child inherits the
@@ -1118,7 +1163,8 @@ pub fn set_start_fields(
 ) -> SqliteResult<()> {
     conn.prepare_cached(
         "UPDATE harvest_executions SET started_at = ?2, memo = harvest_encode_column(?3), \
-         search_attrs = ?4, completion_callbacks = ?5, context_headers = ?6 WHERE exec_id = ?1",
+         search_attrs = ?4, completion_callbacks = ?5, \
+         context_headers = harvest_encode_column(?6) WHERE exec_id = ?1",
     )?
     .execute(params![
         exec_id.to_string(),

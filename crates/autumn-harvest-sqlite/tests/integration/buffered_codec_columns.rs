@@ -10,6 +10,9 @@
 
 // The `#[workflow]` and `#[activity]` macros need an `async fn`.
 #![allow(clippy::unused_async)]
+// The workflow macros read their input parameters, so an unused parameter
+// reads as a used underscore binding after the expansion.
+#![allow(clippy::used_underscore_binding)]
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -114,28 +117,28 @@ fn options() -> StartOptions {
 // ── Workflows ────────────────────────────────────────────────────────────────
 
 /// Returns its input and the `tier` header it sees.
-fn echo(ctx: &WorkflowContext, input: Value) -> Value {
+fn echo(ctx: &WorkflowContext, input: &Value) -> Value {
     json!({ "input": input, "tier": ctx.header("tier") })
 }
 
 #[workflow(debounce(key = "input.k", window = "2s"))]
 async fn bc_debounced(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
-    Ok(echo(ctx, input))
+    Ok(echo(ctx, &input))
 }
 
 #[workflow(throttle(rate = "1/h", burst = 1, key = "input.k"))]
 async fn bc_throttled(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
-    Ok(echo(ctx, input))
+    Ok(echo(ctx, &input))
 }
 
 #[workflow(batch(key = "input.k", max_size = 2, max_wait = "10s"))]
 async fn bc_batched(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
-    Ok(echo(ctx, input))
+    Ok(echo(ctx, &input))
 }
 
 #[workflow]
 async fn bc_echo(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
-    Ok(echo(ctx, input))
+    Ok(echo(ctx, &input))
 }
 
 /// Waits for `go` and returns its payload.
@@ -240,6 +243,12 @@ fn stored_headers(path: &std::path::Path, exec: ExecutionId) -> Value {
 /// The output that `echo` returns for `input`.
 fn echoed(input: &Value) -> Value {
     json!({ "input": input, "tier": format!("{PLAIN}tier") })
+}
+
+/// The output of `bc_echo` for a run that carries no headers. A schedule
+/// start sets none, on both backends.
+fn echoed_bare(input: &Value) -> Value {
+    json!({ "input": input, "tier": null })
 }
 
 async fn completed(rt: &mut SqliteRuntime, exec: ExecutionId) -> Value {
@@ -581,7 +590,7 @@ async fn a_schedule_input_is_ciphertext_and_the_fire_reads_plaintext() {
     };
     assert_eq!(
         completed(&mut rt, exec_id).await,
-        echoed(&secret("schedule"))
+        echoed_bare(&secret("schedule"))
     );
 
     advance(&mut rt, 7_300_000);
@@ -598,7 +607,10 @@ async fn a_schedule_input_is_ciphertext_and_the_fire_reads_plaintext() {
     };
     assert!(runs.len() >= 2, "the tick fires the schedule: {runs:?}");
     let fired: ExecutionId = runs[1].0.parse().unwrap();
-    assert_eq!(completed(&mut rt, fired).await, echoed(&secret("schedule")));
+    assert_eq!(
+        completed(&mut rt, fired).await,
+        echoed_bare(&secret("schedule"))
+    );
 }
 
 /// Mirrors `a_schedule_input_override_is_ciphertext_and_the_fire_reads_plaintext`.
@@ -608,14 +620,14 @@ async fn a_schedule_input_override_is_ciphertext_and_reads_plaintext() {
     let mut rt = runtime(&path, column_codecs());
     rt.upsert_schedule(&interval_schedule("bc_echo", json!({})))
         .unwrap();
-    let patch = WorkflowSchedulePatch {
+    let fields_patch = WorkflowSchedulePatch {
         input: Some(secret("override")),
         ..WorkflowSchedulePatch::default()
     };
-    let effective = rt
-        .set_schedule_override("bc_echo", &patch, "ops", None)
+    let merged = rt
+        .set_schedule_override("bc_echo", &fields_patch, "ops", None)
         .unwrap();
-    assert_eq!(effective.input, secret("override"));
+    assert_eq!(merged.input, secret("override"));
     let fields = json_cell(&path, "SELECT fields_json FROM harvest_schedule_overrides");
     assert_envelope(&fields["input"], "reverse", "override input");
     assert_envelope(
@@ -636,7 +648,7 @@ async fn a_schedule_input_override_is_ciphertext_and_reads_plaintext() {
     };
     assert_eq!(
         completed(&mut rt, exec_id).await,
-        echoed(&secret("override"))
+        echoed_bare(&secret("override"))
     );
 }
 
