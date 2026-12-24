@@ -2394,7 +2394,12 @@ A `queue` gate matches the task queue of the new run, as on Postgres. A
 start takes the `queue` of its body, else `default`. A schedule producer
 takes the queue of the schedule, and a rerun or a fork the queue of its
 source. A completion trigger takes the queue of the trigger, else the
-queue of the schedule of its target. A gate on `billing` refuses a start
+queue of the schedule of its target. In slot mode that schedule is in the
+default slot file, and a trigger of another slot file reads it there, as
+Postgres reads the default shard. With ownership on, a default slot of
+another host cannot be read, so such a trigger takes `default`. A DAG
+schedule takes the declared queue of the DAG, an operator cadence
+included. A gate on `billing` refuses a start
 on `billing` and admits a start on `default`. Its shard is the slot of a
 slot file, else 0. A blocked start, signal-with-start,
 update-with-start, rerun or fork answers the Postgres `503` body with

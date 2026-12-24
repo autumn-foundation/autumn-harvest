@@ -115,7 +115,7 @@ fn relay_row(
     }
     // The relay resolves the queue of the target run again, as the Postgres
     // relay does. A row with no queue takes the queue of a schedule.
-    let queue = target_queue(conn, row.queue_name.as_deref(), name);
+    let queue = target_queue(conn, effects, row.queue_name.as_deref(), name);
     if let Some(gate) = relay_gate(conn, effects, name, &queue)? {
         stored::delete_outbox(conn, &row.id)?;
         stored::set_fire_outcome(

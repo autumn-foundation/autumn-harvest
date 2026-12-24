@@ -17,6 +17,7 @@ use autumn_harvest::batch_start::{BatchStartItem, BatchStartItemStatus};
 use autumn_harvest::fork_plan::WorkflowForkRequest;
 use autumn_harvest::policy::{Schedule, WorkflowSchedule};
 use autumn_harvest::prelude::*;
+use autumn_harvest::schedule_patch::ScheduleOverridePatch;
 use autumn_harvest::telemetry::MetricsRecorder;
 use autumn_harvest::{UpdateId, WorkflowIdReusePolicy};
 use autumn_harvest_sqlite::{
@@ -1196,4 +1197,52 @@ async fn a_dag_trigger_matches_the_queue_of_the_dag() {
     };
     assert_eq!(queue(plain).as_deref(), Some("default"));
     assert_eq!(queue(declared).as_deref(), Some("etl"));
+}
+
+/// An operator cadence on an on-demand DAG keeps the declared queue of the
+/// DAG, as the Postgres `lowered_schedule` row does. So a slot, a backfill
+/// slot and a trigger of the DAG match a gate on that queue. A gate on
+/// `default` blocks none of them.
+#[tokio::test]
+async fn an_operator_cadence_on_a_dag_keeps_the_queue_of_the_dag() {
+    let (mut rt, clock) = runtime(&infos());
+    rt.register_activity(&gated_dag_step_info());
+    rt.register_dag(&__autumn_dag_info_gated_etl_dag());
+    let cadence = ScheduleOverridePatch {
+        schedule: Some(Some(Schedule::Interval(Duration::from_secs(60)))),
+        ..ScheduleOverridePatch::default()
+    };
+    let effective = rt
+        .set_dag_override("gated_etl_dag", &cadence, "ops", None)
+        .unwrap();
+    assert_eq!(effective.queue_name, "etl");
+    let etl = gate(&mut rt, &on_queue("etl"), "etl down");
+
+    assert_blocked(rt.trigger_dag("gated_etl_dag", None), &etl);
+    let at = |m: i64| Timestamp::from_millisecond(T0 + m * 60_000).unwrap();
+    let report = rt
+        .backfill_schedule(
+            "gated_etl_dag",
+            &BackfillRequest::new(at(1), at(1), vec![(at(1), at(1))]).by("ops", "api"),
+        )
+        .unwrap();
+    assert_eq!((report.dispatched, report.failed), (0, 1), "{report:?}");
+    clock.set(60_000);
+    rt.run_until_idle().await.unwrap();
+    assert_eq!(
+        run_count(&rt, "gated_etl_dag"),
+        0,
+        "the gate holds the slot"
+    );
+    let decisions = rt
+        .list_schedule_decisions(&DecisionFilter::new().schedule_name("gated_etl_dag"))
+        .unwrap();
+    assert_eq!(decisions.len(), 1, "{decisions:?}");
+    assert_eq!(decisions[0].reason_code, "admission_blocked");
+
+    rt.lift_admission_gate(etl.id.0, "ops").unwrap();
+    gate(&mut rt, &on_queue("default"), "default down");
+    clock.set(120_000);
+    rt.run_until_idle().await.unwrap();
+    assert_eq!(run_count(&rt, "gated_etl_dag"), 1, "the etl slot fires");
 }

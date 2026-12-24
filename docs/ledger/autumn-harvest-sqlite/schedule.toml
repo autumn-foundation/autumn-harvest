@@ -208,6 +208,13 @@ tables = ["harvest_schedules"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule.md"
 
+["stored_queue"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_schedules"]
+measured = "unmeasured"
+
 ["write_row"]
 driver = "per_request"
 backend = ["sqlite"]

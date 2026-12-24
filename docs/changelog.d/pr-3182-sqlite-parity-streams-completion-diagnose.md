@@ -1623,6 +1623,22 @@ unread gate store do not change. Tests:
 `a_queue_gate_matches_the_queue_of_a_slot_file_start` and
 `a_front_queue_gate_matches_the_queue_of_a_front_start`.
 
+**SQLite: a DAG schedule and a slot-mode trigger read the right queue.**
+The SQLite schedule row of an on-demand DAG stored the queue `default`.
+The Postgres row takes the declared queue of the DAG. So after an operator
+cadence, a slot and a backfill slot of the DAG faced the gates of
+`default`, and a trigger of the same DAG faced the gates of its declared
+queue. The row now takes the declared queue, and the next trigger or
+override rewrites a stored row. In slot mode, a completion trigger with no
+queue read the schedule of its target in its own file only. Slot mode keeps
+each workflow schedule in the default slot file. So a trigger of another
+slot took `default`, passed a gate on the real queue and ran on `default`.
+The trigger and its outbox relay now read that file through the fleet
+probe, as Postgres reads the default shard. Tests:
+`an_operator_cadence_on_a_dag_keeps_the_queue_of_the_dag`,
+`a_slot_file_reads_the_schedule_queue_of_the_default_slot` and
+`the_relay_of_a_slot_file_reads_the_queue_of_the_default_slot`.
+
 **A converged schedule upsert writes nothing on SQLite.** Postgres
 registration compares the decoded schedule input and skips a write that
 changes nothing. The SQLite upsert encoded the input on each call. So each

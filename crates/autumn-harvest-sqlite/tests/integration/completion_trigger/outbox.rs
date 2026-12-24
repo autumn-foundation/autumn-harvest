@@ -539,6 +539,43 @@ async fn the_relay_blocks_on_a_gate_of_the_real_queue() {
     assert_eq!(f.metrics.take_bypassed(), Vec::<String>::new());
 }
 
+/// The relay twin of a slot file. The row has no queue, and the schedule
+/// of the target type lives in the file of the default slot. The relay
+/// reads its queue there, as the Postgres relay reads the default shard. A
+/// gate on that queue blocks the start.
+#[tokio::test]
+async fn the_relay_of_a_slot_file_reads_the_queue_of_the_default_slot() {
+    let mut f = Fixture::new();
+    let schedule = WorkflowSchedule::new("ct_other_target", Schedule::Interval(HOUR))
+        .with_queue_name("real-q");
+    f.in_slot_fleet(&schedule);
+    let row = f.insert_outbox("ct_other_target", &json!({}), created(0));
+    f.insert_pending_fire(&row, "ct_other_target");
+    f.rt.create_admission_gate(
+        &GateScope::Queue("real-q".to_string()),
+        "real-q incident",
+        None,
+        "ops",
+        None,
+    )
+    .unwrap();
+
+    f.pass().await;
+    assert!(!f.outbox_exists(&row.id), "the relay drops the row");
+    assert!(f.run_of(&row.workflow_id).is_none(), "no target starts");
+    assert_eq!(
+        f.fire(row.trigger, row.source),
+        Some((
+            Some("admission_blocked".to_string()),
+            Some("ct_other_target".to_string())
+        ))
+    );
+    assert_eq!(
+        f.metrics.take_blocked(),
+        vec![("queue".to_string(), "real-q incident".to_string())]
+    );
+}
+
 /// A deferred start keeps the queue of its trigger. The relay starts the
 /// target on that queue, as the Postgres outbox row and relay do.
 #[tokio::test]

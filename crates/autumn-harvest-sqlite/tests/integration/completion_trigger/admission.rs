@@ -532,3 +532,50 @@ async fn a_queue_gate_matches_the_queue_of_the_target() {
     f.assert_replays(source).await;
     f.assert_replays(later).await;
 }
+
+/// Mirrors `cross_shard_gate_check_resolves_target_queue_on_target_shard`.
+/// Slot mode keeps each workflow schedule in the file of the default slot.
+/// A trigger with no queue in another slot file reads the schedule queue in
+/// that file, as Postgres reads it on the default shard. The target runs on
+/// that queue, and a gate on the queue blocks the target.
+#[tokio::test]
+async fn a_slot_file_reads_the_schedule_queue_of_the_default_slot() {
+    let mut f = Fixture::new();
+    let schedule = WorkflowSchedule::new("ct_other_target", Schedule::Interval(HOUR))
+        .with_queue_name("billing");
+    f.in_slot_fleet(&schedule);
+    let trigger = f.trigger(
+        "ct_source",
+        "ct_other_target",
+        COMPLETED,
+        InputMapping::Passthrough,
+    );
+
+    let (open, _) = f.run("ct_source", json!({ "n": 1 })).await;
+    let target = f.target(trigger, open).expect("the target starts");
+    assert_eq!(f.queue_of(target.exec), "billing");
+
+    gate(
+        &mut f,
+        &GateScope::Queue("billing".to_string()),
+        "billing down",
+    );
+    let (source, _) = f.run("ct_source", json!({ "n": 2 })).await;
+    assert!(
+        f.target(trigger, source).is_none(),
+        "the schedule queue is gated"
+    );
+    assert_eq!(
+        fires_of(&f, source),
+        vec![(
+            Some("admission_blocked".to_string()),
+            Some("ct_other_target".to_string())
+        )]
+    );
+    assert_eq!(
+        f.metrics.take_blocked(),
+        vec![("queue".to_string(), "billing down".to_string())]
+    );
+    f.assert_replays(open).await;
+    f.assert_replays(source).await;
+}
