@@ -431,6 +431,7 @@ impl SqliteRuntime {
             fleet_occupancy: None,
             gate_store: None,
             gates_gauge_at: None,
+            dlq_gauge_at: None,
             progress_sink: None,
             change_notes: crate::change_notes::Recording::Off,
             callback_config: None,
@@ -663,7 +664,8 @@ impl SqliteRuntime {
     /// activity records on it.
     /// A schedule records each run that it creates. Call it before the
     /// first drive, so that no start goes to the old recorder. A cost hold
-    /// reports its gauge to the new recorder too.
+    /// reports its gauge to the new recorder too. So does the payload
+    /// offloader, for `harvest.payload.offloaded`.
     pub fn set_metrics(
         &mut self,
         metrics: std::sync::Arc<dyn autumn_harvest::telemetry::MetricsRecorder>,
@@ -675,6 +677,13 @@ impl SqliteRuntime {
             .take()
             .map(|hold| hold.with_metrics(std::sync::Arc::clone(&metrics)));
         self.metrics = metrics;
+        // The offloader records each offload on the recorder of the runtime.
+        // A failed install keeps the old functions, which still offload.
+        if let Some(offloader) = self.payload_offloader.clone()
+            && let Err(error) = self.set_payload_offloader(Some(offloader))
+        {
+            tracing::warn!(%error, "the payload offloader keeps its old recorder");
+        }
     }
 
     /// The metrics recorder of this runtime. A host that runs a pass beside

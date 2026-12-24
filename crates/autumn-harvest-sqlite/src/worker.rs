@@ -8,7 +8,7 @@
 //! # Crash model — activity execution is at-least-once (by design)
 //!
 //! The claim (`BEGIN IMMEDIATE` → `RUNNING`) commits atomically. The finalize
-//! in [`finalize_activity_result`] also commits atomically: it records the
+//! in [`finalize_attempt`] also commits atomically: it records the
 //! attempt and the terminal event, and marks the task `DONE` or requeues it.
 //! The activity **body runs between them, outside any transaction**. `SQLite`
 //! cannot hold its single write lock across arbitrary user I/O.
@@ -41,12 +41,13 @@ use std::task::Poll;
 
 use autumn_harvest::builder::{DEFAULT_MAX_ACTIVITY_RESULT_BYTES, DEFAULT_RETRY_AFTER_CEILING};
 use autumn_harvest::circuit_breaker::{
-    AttemptOutcome, CircuitBreakerRegistry, DispatchDecision, DispatchToken,
+    AttemptOutcome, CircuitBreakerRegistry, CircuitTransition, DispatchDecision, DispatchToken,
 };
 use autumn_harvest::context::{ActivityIdentity, SharedState, StampedHeartbeat};
 use autumn_harvest::fan_out::{STORED_RESULT_KEY, StoredResult};
 use autumn_harvest::llm_ledger::LlmCall;
 use autumn_harvest::policy::RetryPolicy;
+use autumn_harvest::telemetry::{MetricsRecorder, emit_activity_panic, emit_circuit_transition};
 use autumn_harvest::write_ledger::StagedWrites;
 use autumn_harvest::{
     ActivityContext, ActivityExecId, ExecutionId, TimeoutType, TimerId, WorkflowCommand,
@@ -60,7 +61,7 @@ use tokio::sync::mpsc;
 use crate::dispatch;
 use crate::error::SqliteResult;
 use crate::queue::{self, ClaimedTask};
-use crate::runtime::{ActivityRunner, ActivitySpec, ContextFn, LedgerActivityBody};
+use crate::runtime::{ActivityRunner, ActivitySpec, ContextFn, LedgerActivityBody, METRICS_QUEUE};
 use crate::{session, store};
 
 /// Run all ready work for `exec_id` at logical time `now`.
@@ -208,21 +209,32 @@ pub async fn drain_ready(
             staged_writes,
             elapsed,
             silent,
-        } = match decode_failure {
-            Some(failure) => {
-                ticket.cancel();
-                BodyRun::refused(failure)
-            }
-            None => run_body(conn, exec_id, owner, &task, spec, claim_now, max_attempts).await?,
+        } = if let Some(failure) = decode_failure {
+            ticket.cancel();
+            BodyRun::refused(failure)
+        } else {
+            let run = run_body(conn, exec_id, owner, &task, spec, claim_now, max_attempts).await?;
+            // Each attempt that ran counts a contained panic once, before any
+            // write of its result, as on Postgres.
+            emit_activity_panic(
+                owner.metrics.as_ref(),
+                &task.name,
+                METRICS_QUEUE,
+                &run.result,
+            );
+            run
         };
         // A silent attempt times out with `Heartbeat`, as on Postgres. That
         // timeout retries per the retry policy. See
         // [`finalize_heartbeat_timeout`].
         if silent {
-            ticket.finish(AttemptOutcome::RetryableFailure);
+            ticket.finish_and_record(AttemptOutcome::RetryableFailure, owner.metrics.as_ref());
             record_timed_out_attempt(owner, &task, elapsed, TimeoutType::Heartbeat);
             let finalize_now = failure_now();
-            if finalize_heartbeat_timeout(conn, exec_id, &task, max_attempts, now, finalize_now)? {
+            let settled =
+                finalize_silent_attempt(conn, exec_id, &task, max_attempts, now, finalize_now)?;
+            record_retry(owner, &task, settled);
+            if settled.produced() {
                 produced = true;
                 if settle_after_first_terminal {
                     break;
@@ -249,7 +261,7 @@ pub async fn drain_ready(
 
         // Recheck the total (cross-retry) schedule-to-close deadline at
         // finalize time, for an Ok or an Err result (issue #378, #1069). This
-        // decision comes before the branches in `finalize_activity_result`.
+        // decision comes before the branches in `finalize_attempt`.
         // The pre-body check read the clock at claim time, and the deadline may
         // elapse while the body runs. The Postgres timeout scanner
         // (`find_timed_out_tasks` with `TimeoutReason::ScheduleToClose`) times
@@ -267,13 +279,13 @@ pub async fn drain_ready(
         // a deadline that has not elapsed yet. The timeout is terminal and not
         // retried. The body already ran, so this only selects the terminal
         // event, as the Postgres scanner does when it wins the race. The
-        // `continue` skips `finalize_activity_result`, so nothing records a
+        // `continue` skips `finalize_attempt`, so nothing records a
         // second terminal event.
         //
         // The start-to-close check comes first, so an overrun of both records
         // `StartToClose`, as before.
         if let Some(timeout) = post_body_timeout(elapsed, &task, finalize_now) {
-            ticket.finish(AttemptOutcome::RetryableFailure);
+            ticket.finish_and_record(AttemptOutcome::RetryableFailure, owner.metrics.as_ref());
             record_timed_out_attempt(owner, &task, elapsed, timeout.clone());
             finalize_activity_timeout(conn, exec_id, &task, timeout)?;
             produced = true;
@@ -284,8 +296,8 @@ pub async fn drain_ready(
         }
 
         record_attempt(owner, &task, elapsed, &result, before_body);
-        ticket.finish(breaker_outcome(&task, &result));
-        if finalize_body_result(
+        ticket.finish_and_record(breaker_outcome(&task, &result), owner.metrics.as_ref());
+        let settled = finalize_body_result(
             conn,
             exec_id,
             owner.result_store,
@@ -296,8 +308,9 @@ pub async fn drain_ready(
             &llm_calls,
             staged_writes,
         )
-        .await?
-        {
+        .await?;
+        record_retry(owner, &task, settled);
+        if settled.produced() {
             produced = true;
             // Under an unsettled race, stop at a terminal event so the workflow
             // cancels the losers before they drain (issue #600). A retryable
@@ -1539,12 +1552,24 @@ struct BreakerTicket<'a> {
 }
 
 impl BreakerTicket<'_> {
-    /// Report the outcome of the attempt.
-    fn finish(mut self, outcome: AttemptOutcome) {
-        if let Some(token) = self.token.take() {
-            self.breakers
-                .on_result(&self.name, outcome, token, std::time::Instant::now());
-        }
+    /// Report the outcome of the attempt, and return the transition of
+    /// the breaker that it caused, if any.
+    fn finish(mut self, outcome: AttemptOutcome) -> Option<CircuitTransition> {
+        self.report(outcome)
+    }
+
+    /// [`finish`](Self::finish), and record the transition through the
+    /// shared rule, as the Postgres worker records it.
+    fn finish_and_record(mut self, outcome: AttemptOutcome, metrics: &dyn MetricsRecorder) {
+        let transition = self.report(outcome);
+        emit_circuit_transition(metrics, &self.name, transition);
+    }
+
+    /// Report the outcome once. A later report finds no token.
+    fn report(&mut self, outcome: AttemptOutcome) -> Option<CircuitTransition> {
+        let token = self.token.take()?;
+        self.breakers
+            .on_result(&self.name, outcome, token, std::time::Instant::now())
     }
 
     /// Report that the call did not reach the downstream. A later
@@ -1631,6 +1656,8 @@ fn breaker_admit<'a>(
         }
         BreakerGate::Defer { run_at, start_at } => {
             queue::defer_task_to_new_start(conn, &task.task_id, run_at, start_at)?;
+            // Postgres counts each deferral that it writes.
+            owner.metrics.record_circuit_deferred(&task.name);
             Ok(BreakerAdmit::Deferred)
         }
         BreakerGate::Fail(error) => {
@@ -2400,24 +2427,9 @@ impl SignalIngest {
     }
 }
 
-/// Finalize one activity attempt in a **single transaction** (AC7).
-///
-/// The audit record, the terminal event (on success or the last retry) and the
-/// task-row move (`DONE` or requeue) commit together or not at all.
-///
-/// Returns `true` if a terminal event was appended, so the run may progress.
-/// A crash before the commit leaves the task `RUNNING` for orphan reclaim. A
-/// crash after it leaves a clean `DONE` row. The history then holds the start
-/// of the attempt and one terminal event.
-///
-/// A completion also writes `llm_calls` to the cost ledger in the same
-/// transaction (issue #2275). Any other outcome drops them. The staged
-/// write ledger entries of the attempt follow the same rule (issue #3073).
-///
-/// A task that is no longer `RUNNING` at its claimed attempt writes nothing,
-/// and the call returns `false`. An operator fail-now while the body ran has
-/// then recorded the one terminal event. The session steps call
-/// [`finalize_within_tx`] directly, because no body runs before them.
+/// [`finalize_attempt`], with `true` for a terminal event. The unit tests
+/// call it.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn finalize_activity_result(
     conn: &mut Connection,
@@ -2430,13 +2442,58 @@ pub fn finalize_activity_result(
     llm_calls: &[LlmCall],
     staged_writes: Option<StagedWrites>,
 ) -> SqliteResult<bool> {
+    finalize_attempt(
+        conn,
+        exec_id,
+        task,
+        max_attempts,
+        now,
+        failure_now,
+        result,
+        llm_calls,
+        staged_writes,
+    )
+    .map(Finalized::produced)
+}
+
+/// Finalize one activity attempt in a **single transaction** (AC7).
+///
+/// The audit record, the terminal event (on success or the last retry) and the
+/// task-row move (`DONE` or requeue) commit together or not at all.
+///
+/// Returns [`Finalized::Terminal`] if a terminal event was appended, so the
+/// run may progress, and [`Finalized::Retried`] for a requeue.
+/// A crash before the commit leaves the task `RUNNING` for orphan reclaim. A
+/// crash after it leaves a clean `DONE` row. The history then holds the start
+/// of the attempt and one terminal event.
+///
+/// A completion also writes `llm_calls` to the cost ledger in the same
+/// transaction (issue #2275). Any other outcome drops them. The staged
+/// write ledger entries of the attempt follow the same rule (issue #3073).
+///
+/// A task that is no longer `RUNNING` at its claimed attempt writes nothing,
+/// and the call returns [`Finalized::Quiet`]. An operator fail-now while the
+/// body ran has then recorded the one terminal event. The session steps call
+/// [`finalize_within_tx`] directly, because no body runs before them.
+#[allow(clippy::too_many_arguments)]
+fn finalize_attempt(
+    conn: &mut Connection,
+    exec_id: ExecutionId,
+    task: &ClaimedTask,
+    max_attempts: u32,
+    now: i64,
+    failure_now: i64,
+    result: Result<serde_json::Value, String>,
+    llm_calls: &[LlmCall],
+    staged_writes: Option<StagedWrites>,
+) -> SqliteResult<Finalized> {
     let tx = conn.transaction()?;
     // A result whose claim is lost writes nothing, not even its attempt row.
     // An operator fail-now has then recorded the one terminal event.
     if !queue::claim_is_current(&tx, &task.task_id, task.attempt)? {
-        return Ok(false);
+        return Ok(Finalized::Quiet);
     }
-    let produced = finalize_within_tx_with_writes(
+    let settled = finalize_within_tx_with_writes(
         &tx,
         exec_id,
         task,
@@ -2448,7 +2505,47 @@ pub fn finalize_activity_result(
         staged_writes,
     )?;
     tx.commit()?;
-    Ok(produced)
+    Ok(settled)
+}
+
+/// How one finalize left an activity task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Finalized {
+    /// The finalize appended a terminal event, so the run wakes.
+    Terminal,
+    /// The task went back to the queue for its next attempt.
+    Retried,
+    /// The finalize wrote nothing that wakes the run, as for a lost claim.
+    Quiet,
+}
+
+impl Finalized {
+    /// The outcome of a finalize that appends a terminal event when
+    /// `terminal` is `true`, and that never retries.
+    const fn from_terminal(terminal: bool) -> Self {
+        if terminal {
+            Self::Terminal
+        } else {
+            Self::Quiet
+        }
+    }
+
+    /// Whether the finalize appended a terminal event.
+    const fn produced(self) -> bool {
+        matches!(self, Self::Terminal)
+    }
+}
+
+/// Record `harvest.activity.retries` for a task that went back to the queue.
+///
+/// Postgres records it once for each requeue that it applies. A seal at the
+/// total deadline, a terminal failure and a lost claim record nothing.
+fn record_retry(owner: &RunOwner<'_>, task: &ClaimedTask, settled: Finalized) {
+    if settled == Finalized::Retried {
+        owner
+            .metrics
+            .record_activity_retried(&task.name, METRICS_QUEUE);
+    }
 }
 
 /// The clocks of one finalize: the cycle `now`, the finalize time, the real
@@ -2498,7 +2595,7 @@ async fn finalize_body_result(
     result: Result<Value, String>,
     llm_calls: &[LlmCall],
     staged_writes: Option<StagedWrites>,
-) -> SqliteResult<bool> {
+) -> SqliteResult<Finalized> {
     let (now, mut finalize_now, elapsed, failure_now) = clock;
     let uploads = store.is_some() && task.result_writer && result.is_ok();
     let upload_started = std::time::Instant::now();
@@ -2508,7 +2605,7 @@ async fn finalize_body_result(
         let attempt = elapsed.saturating_add(upload_started.elapsed());
         if let Some(timeout) = post_body_timeout(attempt, task, finalize_now) {
             finalize_activity_timeout(conn, exec_id, task, timeout)?;
-            return Ok(true);
+            return Ok(Finalized::Terminal);
         }
     }
     match stored {
@@ -2520,8 +2617,9 @@ async fn finalize_body_result(
             &stored,
             llm_calls,
             staged_writes,
-        ),
-        None => finalize_activity_result(
+        )
+        .map(Finalized::from_terminal),
+        None => finalize_attempt(
             conn,
             exec_id,
             task,
@@ -2692,7 +2790,7 @@ fn record_completion(
     Ok(true)
 }
 
-/// The transactional body of [`finalize_activity_result`].
+/// The transactional body of [`finalize_attempt`].
 ///
 /// A caller can run it inside its own transaction. The finalize atomicity tests
 /// call it and then *drop the transaction without a commit*. That proves the
@@ -2719,6 +2817,7 @@ pub fn finalize_within_tx(
         llm_calls,
         None,
     )
+    .map(Finalized::produced)
 }
 
 /// [`finalize_within_tx`], with the staged write ledger entries of the
@@ -2734,7 +2833,7 @@ fn finalize_within_tx_with_writes(
     result: Result<serde_json::Value, String>,
     llm_calls: &[LlmCall],
     staged_writes: Option<StagedWrites>,
-) -> SqliteResult<bool> {
+) -> SqliteResult<Finalized> {
     // Enforce the activity-result cap (issue #252, #1069), as
     // `handle_activity_result` of the Postgres worker does. An oversized
     // SUCCESSFUL result is NOT stored as `ActivityCompleted`. That would bloat
@@ -2788,7 +2887,8 @@ fn finalize_within_tx_with_writes(
             failure_now,
             llm_calls,
             staged_writes,
-        ),
+        )
+        .map(Finalized::from_terminal),
         Err(error) => {
             // Classify the failure as the core worker does. A non-retryable
             // failure fails at once with no more retries. Else this worker
@@ -2834,7 +2934,7 @@ fn finalize_within_tx_with_writes(
                     },
                 )?;
                 queue::finish_task(conn, &task.task_id)?;
-                Ok(true)
+                Ok(Finalized::Terminal)
             }
         }
     }
@@ -2885,7 +2985,7 @@ async fn run_body(
     // finalize and requeue step and leave the row `RUNNING`. The claim
     // query selects only `PENDING`, and one process has no live-peer
     // poison-pill net, so the run would wedge. A caught panic takes the
-    // normal `Err(msg)` path: `finalize_activity_result` records the attempt
+    // normal `Err(msg)` path: `finalize_attempt` records the attempt
     // and follows the retry policy. `AssertUnwindSafe` is sound: the closure
     // only reads `spec.body` and `task.input`, and a caught panic discards
     // its result. The Postgres worker contains handler panics the same way.
@@ -2976,8 +3076,8 @@ async fn run_body(
 /// The failed attempt is already recorded. A seal records
 /// `ActivityTimedOut` with `seal` as its type. Postgres records the type of
 /// the timeout that failed the attempt, so a heartbeat timeout passes
-/// `Heartbeat`. Returns `true` when it sealed the task and appended the
-/// terminal event.
+/// `Heartbeat`. Returns [`Finalized::Terminal`] when it sealed the task and
+/// appended the terminal event, else [`Finalized::Retried`].
 #[allow(clippy::too_many_arguments)]
 fn requeue_for_retry(
     conn: &Connection,
@@ -2988,7 +3088,7 @@ fn requeue_for_retry(
     failure_now: i64,
     previous: &str,
     seal: TimeoutType,
-) -> SqliteResult<bool> {
+) -> SqliteResult<Finalized> {
     // Retryable: bump the attempt counter and requeue with the
     // backoff of the whole stored retry policy, through
     // `policy::compute_retry_delay` (#1069). `attempt_num` is 1-based,
@@ -3045,7 +3145,7 @@ fn requeue_for_retry(
             },
         )?;
         queue::finish_task(conn, &task.task_id)?;
-        return Ok(true);
+        return Ok(Finalized::Terminal);
     }
     // The requeue order depends on the kind of retry (issue #1068):
     //
@@ -3071,7 +3171,7 @@ fn requeue_for_retry(
     } else {
         queue::requeue_task(conn, &task.task_id, attempt_num, run_at, start_at, previous)?;
     }
-    Ok(false)
+    Ok(Finalized::Retried)
 }
 
 /// True iff a body's real wall-clock `elapsed` exceeded its start-to-close
@@ -3130,7 +3230,7 @@ pub fn finalize_activity_timeout(
 ) -> SqliteResult<()> {
     let tx = conn.transaction()?;
     // A timeout of a lost claim writes nothing, as in
-    // [`finalize_activity_result`].
+    // [`finalize_attempt`].
     if !queue::claim_is_current(&tx, &task.task_id, task.attempt)? {
         return Ok(());
     }
@@ -3191,11 +3291,25 @@ pub fn finalize_heartbeat_timeout(
     now: i64,
     failure_now: i64,
 ) -> SqliteResult<bool> {
+    finalize_silent_attempt(conn, exec_id, task, max_attempts, now, failure_now)
+        .map(Finalized::produced)
+}
+
+/// [`finalize_heartbeat_timeout`], and say whether the task went back to the
+/// queue for a retry.
+fn finalize_silent_attempt(
+    conn: &mut Connection,
+    exec_id: ExecutionId,
+    task: &ClaimedTask,
+    max_attempts: u32,
+    now: i64,
+    failure_now: i64,
+) -> SqliteResult<Finalized> {
     let tx = conn.transaction()?;
     // A silent attempt of a lost claim writes nothing, as in
-    // [`finalize_activity_result`].
+    // [`finalize_attempt`].
     if !queue::claim_is_current(&tx, &task.task_id, task.attempt)? {
-        return Ok(false);
+        return Ok(Finalized::Quiet);
     }
     let error = heartbeat_timeout_error(&task.name);
     let attempt_num = task.attempt + 1;
@@ -3204,7 +3318,7 @@ pub fn finalize_heartbeat_timeout(
         .retry_policy
         .as_ref()
         .is_some_and(|p| p.is_non_retryable(None, &error));
-    let produced = if attempt_num < max_attempts && !non_retryable {
+    let settled = if attempt_num < max_attempts && !non_retryable {
         requeue_for_retry(
             &tx,
             exec_id,
@@ -3225,10 +3339,10 @@ pub fn finalize_heartbeat_timeout(
             },
         )?;
         queue::finish_task(&tx, &task.task_id)?;
-        true
+        Finalized::Terminal
     };
     tx.commit()?;
-    Ok(produced)
+    Ok(settled)
 }
 
 /// The per-attempt budget cap of a local activity (issue #2029). It matches
@@ -3343,6 +3457,9 @@ pub async fn run_local_attempt(
             result
         }
     };
+    // A contained panic counts once for each attempt, as the Postgres local
+    // activity path counts it.
+    emit_activity_panic(owner.metrics.as_ref(), &run.name, METRICS_QUEUE, &result);
     // Refuse a deep result at once, as the Postgres worker does. The budget
     // branch below drops the result, and a deep tree drops by recursion.
     let result = autumn_harvest::payload_depth::refuse_deep_result(&run.name, result);

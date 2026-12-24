@@ -1978,3 +1978,32 @@ records no rate-limit gauge, because it has no bucket sampler. Tests:
 `a_task_with_no_rate_token_records_a_throttle`,
 `a_hold_change_counts_once_with_the_activity_name` and
 `an_unregistered_name_counts_under_the_sentinel`.
+
+**SQLite records the lifecycle engine metrics.** SQLite recorded no
+`harvest.workflow.debounced`, no `harvest.workflow.debounce_fired`, no
+`harvest.activity.panic`, no `harvest.workflow.panic`, no breaker
+transition or deferral, no `harvest.activity.retries`, no
+`harvest.workflow.history_size` and no `harvest.dlq.entries`. Its
+offloader also recorded `harvest.payload.offloaded` on its own recorder,
+not on the recorder of the runtime. Postgres records each one. Now the
+SQLite runtime records them at the same steps, with the same labels. The
+panic, breaker and debounce rules moved to `autumn_harvest::telemetry`,
+and the boundary reserve moved to `WorkflowHistoryPolicy`. Both backends
+use them. The saga counters already matched, and their twins prove it.
+SQLite still records no `harvest.workflow.task_timeout`, because it has no
+decision wall budget. A task that the task market serves records no panic,
+breaker or retry metric. Tests:
+`a_saga_unwind_records_its_compensated_counter_once`,
+`a_failed_compensation_records_the_failed_counter_once`,
+`a_debounced_admission_and_its_fire_record_their_metrics`,
+`a_panicking_activity_records_one_panic_per_attempt`,
+`a_panicking_local_activity_records_one_panic_per_attempt`,
+`a_panicking_workflow_records_one_panic_per_entry`,
+`a_breaker_records_its_trip_its_deferrals_and_its_close`,
+`an_offloaded_field_records_on_the_recorder_of_the_runtime`,
+`a_pass_samples_the_dead_letter_depth_once_per_interval`,
+`a_closed_run_records_its_history_size_once`,
+`a_continue_as_new_records_the_size_of_each_run`,
+`a_history_cap_failure_records_its_history_size`,
+`each_requeued_retry_records_the_retry_counter` and
+`the_scrape_renders_the_dead_letter_depth`.

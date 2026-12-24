@@ -388,12 +388,11 @@ pub(super) async fn handle_suspended_workflow(
 
 /// Returns 1 when the decision writes a boundary, else 0 (issue #1833).
 ///
-/// The history-size gauge of a terminal decision adds this value. A
-/// terminal decision always writes its boundary when boundaries are on.
-/// The history-cap checks add nothing for a boundary: the boundary write
-/// never brings a running history to its cap.
-pub(super) fn decision_boundary_reserve(registry: &HandlerRegistry, appends: bool) -> u64 {
-    u64::from(appends && registry.history_policy().decision_boundaries())
+/// [`WorkflowHistoryPolicy::decision_boundary_reserve`](crate::context::WorkflowHistoryPolicy::decision_boundary_reserve)
+/// holds the rule. The history-cap checks add nothing for a boundary: the
+/// boundary write never brings a running history to its cap.
+pub(super) const fn decision_boundary_reserve(registry: &HandlerRegistry, appends: bool) -> u64 {
+    registry.history_policy().decision_boundary_reserve(appends)
 }
 
 /// Appends the boundary of this decision when the policy allows it

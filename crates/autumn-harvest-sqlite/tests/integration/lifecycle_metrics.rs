@@ -588,8 +588,11 @@ async fn a_breaker_records_its_trip_its_deferrals_and_its_close() {
         "an open breaker defers the task"
     );
 
+    // The cooldown runs on the real clock, and the deferred task waits on
+    // the runtime clock. So both move past the cooldown.
     failing.store(false, Ordering::SeqCst);
     tokio::time::sleep(Duration::from_millis(450)).await;
+    f.advance(1_000);
     let state = f.rt.run_until_blocked(exec).await.unwrap();
     assert!(
         matches!(state, RunState::Completed(ref v) if v == &json!("completed 5")),
@@ -647,9 +650,8 @@ impl PayloadStore for MemStore {
 async fn an_offloaded_field_records_on_the_recorder_of_the_runtime() {
     let mut f = Fixture::new();
     let store: Arc<dyn PayloadStore> = Arc::new(MemStore::default());
-    let offloader = PayloadOffloader::new(store, 64, Arc::new(NoOpMetrics));
-    f.rt.set_payload_offloader(Some(Arc::new(offloader)))
-        .unwrap();
+    let unbound = PayloadOffloader::new(store, 64, Arc::new(NoOpMetrics));
+    f.rt.set_payload_offloader(Some(Arc::new(unbound))).unwrap();
     let exec =
         f.rt.start_workflow("lm_echo_flow", json!("x".repeat(200)))
             .unwrap();
