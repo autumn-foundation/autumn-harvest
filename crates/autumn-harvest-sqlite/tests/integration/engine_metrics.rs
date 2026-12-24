@@ -43,6 +43,11 @@ async fn em_ping(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
 }
 
 #[activity]
+async fn em_pong(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n + 2)
+}
+
+#[activity]
 async fn em_broken(_ctx: &ActivityContext, _n: i64) -> Result<i64, String> {
     Err("broken".to_owned())
 }
@@ -106,6 +111,30 @@ async fn em_parent(ctx: &WorkflowContext, n: i64) -> Result<Value, String> {
     ctx.spawn_child_workflow_raw("em_tick", json!(n))
         .await
         .map_err(|e| e.to_string())
+}
+
+/// Races `em_ping` against `em_pong`. Branch 0 is enqueued first, so
+/// `em_ping` wins on this backend and `em_pong` loses.
+#[workflow]
+async fn em_hedged(ctx: &WorkflowContext, n: i64) -> Result<Value, String> {
+    let winner = ctx
+        .race()
+        .activity_raw("em_ping", json!(n), "default")
+        .activity_raw("em_pong", json!(n), "default")
+        .run()
+        .await
+        .map_err(|e| e.to_string())?;
+    winner.decode().map_err(|e| e.to_string())
+}
+
+/// Races `em_waiter` as a child against a one-minute deadline.
+#[workflow]
+async fn em_parent_deadline(ctx: &WorkflowContext, n: i64) -> Result<Value, String> {
+    let out = ctx
+        .spawn_child_workflow_timeout("em_waiter", json!(n), Duration::from_secs(60))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(json!({ "child": out }))
 }
 
 /// Always fails. The run retries once, ten seconds later.
@@ -214,6 +243,9 @@ enum Call {
     CanaryFailure(String, u16),
     CanaryRoundtrip(String, u16, f64),
     Failed(String, String, bool),
+    Attempt(String, String, ActivityStatus),
+    ContinueAsNew(String),
+    Retry(String, String),
 }
 
 /// Records each catalogue call.
@@ -247,6 +279,10 @@ impl Spy {
 
     fn failed(&self) -> Vec<Call> {
         self.select(|c| matches!(c, Call::Failed(..)))
+    }
+
+    fn attempts(&self) -> Vec<Call> {
+        self.select(|c| matches!(c, Call::Attempt(..)))
     }
 
     fn timers(&self) -> Vec<Call> {
@@ -326,6 +362,22 @@ impl MetricsRecorder for Spy {
         ));
     }
 
+    fn record_activity_attempt(&self, activity_name: &str, queue: &str, outcome: ActivityStatus) {
+        self.push(Call::Attempt(
+            activity_name.to_owned(),
+            queue.to_owned(),
+            outcome,
+        ));
+    }
+
+    fn record_workflow_continue_as_new(&self, workflow_name: &str) {
+        self.push(Call::ContinueAsNew(workflow_name.to_owned()));
+    }
+
+    fn record_workflow_retry(&self, workflow_name: &str, queue: &str) {
+        self.push(Call::Retry(workflow_name.to_owned(), queue.to_owned()));
+    }
+
     fn record_timer_started(&self, duration_secs: f64) {
         self.push(Call::Timer(duration_secs));
     }
@@ -376,6 +428,8 @@ fn runtime_at(path: &Path, clock: &Arc<AtomicI64>, spy: &Arc<Spy>) -> SqliteRunt
         em_tick_info(),
         em_cart_info(),
         em_parent_info(),
+        em_hedged_info(),
+        em_parent_deadline_info(),
         em_retried_info(),
         em_bounded_info(),
         em_debounced_info(),
@@ -388,6 +442,7 @@ fn runtime_at(path: &Path, clock: &Arc<AtomicI64>, spy: &Arc<Spy>) -> SqliteRunt
         rt.register_workflow(&info);
     }
     rt.register_activity(&em_ping_info());
+    rt.register_activity(&em_pong_info());
     rt.register_activity(&em_broken_info());
     rt.register_activity(&em_seed_info());
     rt.register_dag(&__autumn_dag_info_em_dag());
@@ -1243,4 +1298,125 @@ async fn normal_workflow_still_records_terminal() {
     );
     assert_eq!(f.spy.canary(), Vec::new());
     assert_replays(f.rt.load_history(exec).unwrap(), &em_tick_info()).await;
+}
+
+/// An activity that loses a race records one failed attempt, as the Postgres
+/// `emit_race_loser_metrics` does. The attempt has the error type `Error`,
+/// and `harvest.activity.failed` counts it as non-retryable. The loser body
+/// never runs. The winner records its own completed attempt.
+#[tokio::test]
+async fn a_race_loser_activity_records_a_failed_attempt() {
+    let mut f = Fixture::new();
+    let exec = f.rt.start_workflow("em_hedged", json!(1)).unwrap();
+    let done = f.rt.run_until_blocked_as_of(exec, f.now()).await.unwrap();
+    assert!(
+        matches!(done, RunState::Completed(ref v) if *v == json!(2)),
+        "em_ping wins: {done:?}"
+    );
+
+    assert_eq!(
+        f.spy.activities(),
+        vec![
+            Call::Activity(
+                "em_ping".into(),
+                "default".into(),
+                ActivityStatus::Completed
+            ),
+            Call::Activity("em_pong".into(), "default".into(), ActivityStatus::Failed),
+        ]
+    );
+    assert_eq!(
+        f.spy.attempts(),
+        vec![
+            Call::Attempt(
+                "em_ping".into(),
+                "default".into(),
+                ActivityStatus::Completed
+            ),
+            Call::Attempt("em_pong".into(), "default".into(), ActivityStatus::Failed),
+        ]
+    );
+    assert_eq!(
+        f.spy.failed(),
+        vec![Call::Failed("em_pong".into(), "Error".into(), true)]
+    );
+    assert_replays(f.rt.load_history(exec).unwrap(), &em_hedged_info()).await;
+}
+
+/// A child that loses a race to a deadline records its `cancelled`
+/// terminal once, as the Postgres race-loser cancel does. A later pass
+/// records nothing again.
+#[tokio::test]
+async fn a_race_loser_child_records_its_cancelled_terminal() {
+    let mut f = Fixture::new();
+    let exec = f.rt.start_workflow("em_parent_deadline", json!(1)).unwrap();
+    let waiting = f.rt.run_until_blocked_as_of(exec, f.now()).await.unwrap();
+    assert!(
+        matches!(waiting, RunState::WaitingWorkflow(_)),
+        "{waiting:?}"
+    );
+    f.rt.poll_once_as_of(f.now()).await.unwrap();
+    f.advance(61_000);
+    let done = f.rt.run_until_blocked_as_of(exec, f.now()).await.unwrap();
+    assert!(
+        matches!(done, RunState::Completed(ref v) if *v == json!({ "child": null })),
+        "the deadline wins: {done:?}"
+    );
+    f.rt.poll_once_as_of(f.now()).await.unwrap();
+
+    assert_eq!(
+        f.spy.terminals(),
+        vec![
+            Call::Terminal(
+                "em_waiter".into(),
+                "default".into(),
+                WorkflowStatus::Cancelled
+            ),
+            Call::Terminal(
+                "em_parent_deadline".into(),
+                "default".into(),
+                WorkflowStatus::Completed
+            ),
+        ]
+    );
+    assert_replays(f.rt.load_history(exec).unwrap(), &em_parent_deadline_info()).await;
+}
+
+/// A continue-as-new records `harvest.workflow.continue_as_new` once, as the
+/// Postgres worker does. The successor that completes records none.
+#[tokio::test]
+async fn a_continue_as_new_records_its_counter_once() {
+    let mut f = Fixture::new();
+    let exec = f.rt.start_workflow("em_looper", json!(0)).unwrap();
+    f.rt.run_until_idle().await.unwrap();
+
+    let counted: Vec<Call> = f.spy.select(|c| matches!(c, Call::ContinueAsNew(..)));
+    assert_eq!(counted, vec![Call::ContinueAsNew("em_looper".into())]);
+    assert_replays(f.rt.load_history(exec).unwrap(), &em_looper_info()).await;
+}
+
+/// A failed run that schedules a retry records `harvest.workflow.retries`
+/// once, as the Postgres terminal persist does. The successor that fails
+/// for the last time schedules no retry, so it records none.
+#[tokio::test]
+async fn a_scheduled_workflow_retry_records_its_counter_once() {
+    let mut f = Fixture::new();
+    let first = f.rt.start_workflow("em_retried", json!(1)).unwrap();
+    let failed = f.rt.run_until_blocked_as_of(first, f.now()).await.unwrap();
+    assert!(matches!(failed, RunState::Failed(_)), "{failed:?}");
+    let retries = || f.spy.select(|c| matches!(c, Call::Retry(..)));
+    assert_eq!(
+        retries(),
+        vec![Call::Retry("em_retried".into(), "default".into())]
+    );
+
+    let second = f.rt.successor(first).unwrap().expect("a retry");
+    f.advance(10_000);
+    let done = f.rt.run_until_blocked_as_of(second, f.now()).await.unwrap();
+    assert!(matches!(done, RunState::Failed(_)), "{done:?}");
+    assert_eq!(
+        retries(),
+        vec![Call::Retry("em_retried".into(), "default".into())],
+        "the last attempt schedules no retry"
+    );
 }

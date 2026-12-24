@@ -29,8 +29,10 @@
 //!   the create and the lift share their code with a Harvest file.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use autumn_harvest::admission_gate::{AdmissionGate, GateScope, MAX_ACTIVE_GATES};
+use autumn_harvest::telemetry::{MetricsRecorder, NoOpMetrics};
 use jiff::Timestamp;
 use rusqlite::Connection;
 
@@ -70,10 +72,20 @@ const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// slot_runtime.set_gate_store(Some(store.clone()));
 /// store.create_gate(&GateScope::Fleet, "incident", None, "ops", None)?;
 /// ```
-#[derive(Debug)]
 pub struct FleetGateStore {
     path: PathBuf,
     reads: FileGateStore,
+    /// The recorder of `harvest.admission.gates_active`.
+    metrics: Arc<dyn MetricsRecorder>,
+}
+
+impl std::fmt::Debug for FleetGateStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FleetGateStore")
+            .field("path", &self.path)
+            .field("reads", &self.reads)
+            .finish_non_exhaustive()
+    }
 }
 
 impl FleetGateStore {
@@ -90,7 +102,15 @@ impl FleetGateStore {
         Ok(Self {
             reads: FileGateStore::of_table(&path, GateTable::Fleet),
             path,
+            metrics: Arc::new(NoOpMetrics),
         })
+    }
+
+    /// This store with `metrics` as the recorder of the gate count.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Arc<dyn MetricsRecorder>) -> Self {
+        self.metrics = metrics;
+        self
     }
 
     /// Create a gate for every file of the fleet, as the Postgres
