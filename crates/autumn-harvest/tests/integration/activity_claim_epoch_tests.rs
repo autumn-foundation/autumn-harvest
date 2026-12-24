@@ -460,6 +460,55 @@ async fn stale_completion_after_b_completes_changes_nothing() {
     );
 }
 
+/// A terminate fails each open task of the run. The late completion of the
+/// claim then changes nothing, and a late heartbeat writes no checkpoint.
+/// Twin of the SQLite `remote_tasks::a_remote_result_after_terminate_changes_nothing`.
+#[tokio::test]
+async fn a_late_activity_completion_after_terminate_changes_nothing() {
+    let (url, _c) = setup_db().await;
+    let mut conn = connect(&url).await;
+    let fx = seed_activity(&mut conn).await;
+    let codecs = PayloadCodecs::default();
+    let a = claim(&mut conn, &fx, &fx.worker_a).await;
+    append_activity_started_for_test(&mut conn, &a, fx.exec_id, ACTIVITY, &fx.worker_a, &codecs)
+        .await
+        .expect("A starts");
+
+    autumn_harvest::execution::terminate_workflow_execution(
+        &mut conn,
+        fx.exec_id,
+        "operator terminate",
+        &autumn_harvest::telemetry::NoOpMetrics,
+    )
+    .await
+    .expect("terminate");
+    let closed = row(&mut conn, fx.task_id).await;
+    assert_eq!(closed.state, "FAILED");
+
+    let claim_a = TaskClaim::of(&a).expect("A held a claim");
+    let write = queue::record_heartbeat(&mut conn, &claim_a, serde_json::json!({"late": true}))
+        .await
+        .expect("query runs");
+    assert_eq!(write, ClaimWrite::LeaseLost);
+    finalize_activity_completion(
+        &mut conn,
+        &a,
+        fx.exec_id,
+        fx.activity_id,
+        serde_json::json!("late"),
+        None,
+        &codecs,
+    )
+    .await
+    .expect("a late completion is a no-op, not an error");
+
+    assert!(
+        completed_outputs(&events(&mut conn, fx.exec_id).await).is_empty(),
+        "a late completion of a terminated run appends no ActivityCompleted"
+    );
+    assert_eq!(row(&mut conn, fx.task_id).await, closed);
+}
+
 #[tokio::test]
 async fn stale_claim_cannot_complete_the_row_directly() {
     let (url, _c) = setup_db().await;

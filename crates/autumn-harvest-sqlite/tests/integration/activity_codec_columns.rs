@@ -945,3 +945,169 @@ async fn an_erasure_tombstones_each_encoded_activity_column() {
     assert_plain_cell(&attempts[1].1, &tombstone, "attempt result");
     assert_plain_cell(&handoff_cell(&path, bridged), &tombstone, "handoff input");
 }
+
+// ── The payloads on the task market ──────────────────────────────────────────
+
+/// The context headers of each market run. Each value holds plaintext.
+fn secret_headers() -> std::collections::HashMap<String, String> {
+    std::collections::HashMap::from([("x-account".to_owned(), format!("{PLAIN}account"))])
+}
+
+/// Assert that the wire text of `what` holds no plaintext.
+fn assert_sealed(wire: &impl serde::Serialize, what: &str) {
+    let text = serde_json::to_string(wire).unwrap();
+    assert!(!text.contains(PLAIN), "{what} holds plaintext: {text}");
+}
+
+/// Mirrors `covered_columns_hold_ciphertext_and_the_engine_reads_plaintext`.
+/// The market row of a remote task holds the input, the checkpoint and the
+/// context headers as envelopes, as the file holds them. The body reads
+/// plaintext.
+#[tokio::test]
+async fn a_published_remote_task_holds_ciphertext_and_the_body_reads_plaintext() {
+    let (_dir, path) = temp_db();
+    let codecs = column_codecs();
+    let mut rt = runtime(&path, codecs.clone());
+    rt.set_served_queues(Some(vec!["default".to_owned()]));
+    let options = StartOptions::new().context_headers(secret_headers());
+    let exec = rt
+        .start_workflow_with_options("cc_remote_flow", input(), options)
+        .unwrap()
+        .exec_id;
+    rt.run_until_blocked(exec).await.unwrap();
+
+    let task = rt.publish_remote_tasks(10).unwrap().remove(0);
+    assert_sealed(&task, "the published task");
+
+    let handler = cc_remote_info().handler;
+    let state = autumn_harvest::context::empty_shared_state();
+    let result = run_remote_task(&task, &codecs, &handler, &state, "w-remote", &mut |_| {}).await;
+    let expected = json!({ "input": input(), "seen": Value::Null });
+    assert_eq!(result.outcome.as_ref().unwrap(), &expected);
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+    assert_eq!(completed(&mut rt, exec).await, expected);
+    assert_replays(rt.load_history(exec).unwrap(), cc_remote_flow_info()).await;
+}
+
+/// Mirrors `a_heartbeat_checkpoint_is_ciphertext_and_the_retry_reads_plaintext`.
+/// The serving process seals each heartbeat and its result before the
+/// market gets them. The driver opens them, so the file stores the
+/// checkpoint as an envelope and the run reads plaintext.
+#[tokio::test]
+async fn a_remote_heartbeat_and_result_are_ciphertext_on_the_wire() {
+    use autumn_harvest_sqlite::remote_wire;
+
+    let (_dir, path) = temp_db();
+    let codecs = column_codecs();
+    let mut rt = runtime(&path, codecs.clone());
+    rt.set_served_queues(Some(vec!["default".to_owned()]));
+    let exec = rt.start_workflow("cc_remote_flow", input()).unwrap();
+    rt.run_until_blocked(exec).await.unwrap();
+    let first = rt.publish_remote_tasks(10).unwrap().remove(0);
+
+    let beat = remote_wire::seal_heartbeat(&codecs, &checkpoint()).unwrap();
+    assert_sealed(&beat, "the sealed heartbeat");
+    assert!(rt.record_remote_heartbeat(&first.key(), &beat).unwrap());
+    let (_, stored_checkpoint) = task_cells(&path, "cc_remote");
+    assert_envelope_cell(
+        stored_checkpoint.as_deref().unwrap(),
+        "reverse",
+        "the stored checkpoint",
+    );
+    assert!(rt.return_remote_task(&first.key()).unwrap());
+
+    let task = rt.publish_remote_tasks(10).unwrap().remove(0);
+    let handler = cc_remote_info().handler;
+    let state = autumn_harvest::context::empty_shared_state();
+    let plain = run_remote_task(&task, &codecs, &handler, &state, "w-remote", &mut |_| {}).await;
+    let sealed = remote_wire::seal_result(&codecs, plain);
+    assert_sealed(&sealed, "the sealed result");
+    assert!(rt.apply_remote_result(&sealed).await.unwrap());
+    assert_eq!(completed(&mut rt, exec).await, checkpoint_output());
+    assert_replays(rt.load_history(exec).unwrap(), cc_remote_flow_info()).await;
+}
+
+/// A driver that serves `default` and sends each other decision to the
+/// market, with `codecs`.
+fn decision_driver(path: &std::path::Path, codecs: PayloadCodecs) -> SqliteRuntime {
+    let mut rt = runtime(path, codecs);
+    rt.set_served_queues(Some(vec!["default".to_owned()]));
+    rt.set_decision_market(true);
+    rt
+}
+
+/// A serving process with `codecs` that decides the market decisions.
+fn decision_server(codecs: PayloadCodecs) -> SqliteRuntime {
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    rt.set_payload_codecs(codecs).unwrap();
+    rt.register_workflow(&cc_remote_flow_info());
+    rt.register_activity(&cc_remote_info());
+    rt.set_worker_id("decider");
+    rt
+}
+
+/// Start `cc_remote_flow` on the `far` queue with the secret headers, and
+/// take its first decision.
+async fn far_decision(
+    rt: &mut SqliteRuntime,
+) -> (ExecutionId, autumn_harvest_sqlite::RemoteDecision) {
+    let options = StartOptions::new()
+        .queue("far")
+        .context_headers(secret_headers());
+    let exec = rt
+        .start_workflow_with_options("cc_remote_flow", input(), options)
+        .unwrap()
+        .exec_id;
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::WaitingDelivery), "{state:?}");
+    let mut decisions = rt.take_remote_decisions();
+    assert_eq!(decisions.len(), 1, "{decisions:?}");
+    (exec, decisions.remove(0))
+}
+
+/// Mirrors `covered_columns_hold_ciphertext_and_the_engine_reads_plaintext`.
+/// A published decision holds the run input, each payload of its history
+/// and the context headers as envelopes. The serving process decodes them,
+/// so the cycle reads plaintext.
+#[tokio::test]
+async fn a_published_decision_holds_ciphertext_input_history_and_headers() {
+    let (_dir, path) = temp_db();
+    let codecs = column_codecs();
+    let mut rt = decision_driver(&path, codecs.clone());
+    let (exec, decision) = far_decision(&mut rt).await;
+    assert_sealed(&decision, "the published decision");
+
+    let mut far = decision_server(codecs);
+    let verdict = far.decide_remote(&decision).await;
+    assert!(rt.apply_remote_decision(verdict).await.unwrap());
+    let history = rt.load_history(exec).unwrap();
+    let scheduled = history.iter().find_map(|event| match event {
+        WorkflowEvent::ActivityScheduled { input, .. } => Some(input.clone()),
+        _ => None,
+    });
+    assert_eq!(scheduled, Some(input()), "the cycle read the plain input");
+}
+
+/// Mirrors `a_child_workflow_runs_on_plaintext_and_its_rows_hold_ciphertext`.
+/// The verdict carries each command payload as an envelope. The driver
+/// decodes it, and the file stores it as it stores a local cycle.
+#[tokio::test]
+async fn a_remote_verdict_carries_ciphertext_commands() {
+    let (_dir, path) = temp_db();
+    let codecs = column_codecs();
+    let mut rt = decision_driver(&path, codecs.clone());
+    let (exec, decision) = far_decision(&mut rt).await;
+    let mut far = decision_server(codecs);
+
+    let verdict = far.decide_remote(&decision).await;
+    assert_sealed(&verdict, "the posted verdict");
+    assert!(rt.apply_remote_decision(verdict).await.unwrap());
+    let history = rt.load_history(exec).unwrap();
+    assert!(
+        history.iter().any(|event| matches!(
+            event,
+            WorkflowEvent::ActivityScheduled { input: scheduled, .. } if *scheduled == input()
+        )),
+        "{history:?}"
+    );
+}

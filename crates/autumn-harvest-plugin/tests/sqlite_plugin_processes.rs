@@ -3350,6 +3350,59 @@ async fn a_crashed_claimant_task_is_reclaimed_and_last_strike_waits_for_a_second
     fleet_of(&client).database_fleet().close_all().await;
 }
 
+/// The count of market rows of the task `task_id`, or `None` while the
+/// table does not exist yet.
+fn market_rows_of(dir: &Path, task_id: &str) -> Option<i64> {
+    let conn = rusqlite::Connection::open(dir.join("control.db")).expect("the control database");
+    conn.query_row(
+        "SELECT COUNT(*) FROM harvest_fleet_tasks WHERE task_id = ?1",
+        [task_id],
+        |row| row.get(0),
+    )
+    .ok()
+}
+
+/// A settled row whose task is no remote work of its file stays after a
+/// restart: no driver lists it as running. The nudge of the market then
+/// opens the file, and its driver syncs once and deletes the row. So the
+/// row does not keep its input and its result for ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_driver_deletes_its_settled_orphan_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let slot = fleet_slot_shards(N).unwrap()[1];
+    let exec = start_with(
+        &client,
+        "built_flow",
+        &id_on("built_flow", slot, "orphan"),
+        Value::Null,
+    )
+    .await;
+    let file = slot_file(&client, slot);
+    completes(&file, &exec, Duration::from_secs(30)).await;
+    eventually(Duration::from_secs(30), "the market table", || {
+        market_rows_of(dir.path(), "orphan-task").is_some()
+    })
+    .await;
+
+    let conn = rusqlite::Connection::open(dir.path().join("control.db")).unwrap();
+    conn.execute(
+        "INSERT INTO harvest_fleet_tasks (target_key, task_id, attempt, reclaims, name, queue, \
+         task, state, kind, result, posted_at, updated_at) \
+         VALUES (?1, 'orphan-task', 0, 0, 'pid_step', 'remote', '{}', 'DONE', 'activity', \
+         '{}', 0, 0)",
+        [key_of(slot).name()],
+    )
+    .unwrap();
+    drop(conn);
+
+    eventually(Duration::from_secs(30), "the orphan row goes", || {
+        market_rows_of(dir.path(), "orphan-task") == Some(0)
+    })
+    .await;
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
 // ── Decisions routed by queue ────────────────────────────────────────────────
 
 /// The market rows of kind `decision` in `state`.

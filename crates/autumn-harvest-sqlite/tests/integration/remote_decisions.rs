@@ -281,3 +281,34 @@ async fn a_served_run_and_a_runtime_with_no_market_decide_inline() {
     let state = plain.run_until_blocked(exec).await.unwrap();
     assert!(matches!(state, RunState::Completed(_)), "{state:?}");
 }
+
+// A terminate closes the run while its decision is out. The driver stops
+// advertising the decision, so the market sync deletes its row with the
+// input and the history. The late verdict changes nothing. Twin of the
+// Postgres terminate, which fails the open workflow task of the run.
+#[tokio::test]
+async fn a_closed_run_forgets_its_outstanding_decision() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("c.db");
+    let mut rt = driver_on(SqliteRuntime::open(&path).unwrap());
+    let mut far = decider();
+    let exec = start_far(&mut rt, "tail_flow", Value::Null);
+    let decision = published(&mut rt, exec).await;
+    assert_eq!(rt.remote_decisions_running().unwrap().len(), 1);
+    let verdict = far.decide_remote(&decision).await;
+
+    rt.terminate(exec, "stop").unwrap();
+    assert!(
+        rt.remote_decisions_running().unwrap().is_empty(),
+        "a closed run advertises no decision"
+    );
+    assert!(rt.take_remote_decisions().is_empty());
+    assert!(
+        !rt.return_remote_decision(&decision.key()),
+        "a returned claim of a closed run publishes nothing"
+    );
+    let before = stored(&path, exec);
+    assert!(!rt.apply_remote_decision(verdict).await.unwrap());
+    assert_eq!(stored(&path, exec), before);
+    assert_eq!(run_state(&path, exec), "TERMINATED");
+}

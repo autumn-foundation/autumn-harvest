@@ -1635,6 +1635,98 @@ mod tests {
         assert!(none.claim(&names(), "b").await.unwrap().is_some());
     }
 
+    /// A codec that flips each byte, so a stored cell holds no plaintext.
+    #[derive(Debug)]
+    struct FlipCodec;
+
+    impl autumn_harvest::payload_codec::PayloadCodec for FlipCodec {
+        fn codec_id(&self) -> &'static str {
+            "flip"
+        }
+
+        fn encode(&self, raw: &[u8]) -> Result<Vec<u8>, autumn_harvest::payload_codec::CodecError> {
+            Ok(raw.iter().map(|byte| !byte).collect())
+        }
+
+        fn decode(
+            &self,
+            encoded: &[u8],
+        ) -> Result<Vec<u8>, autumn_harvest::payload_codec::CodecError> {
+            Ok(encoded.iter().map(|byte| !byte).collect())
+        }
+    }
+
+    /// The flip codecs with column encoding on.
+    fn flip_codecs() -> autumn_harvest::payload_codec::PayloadCodecs {
+        let mut codecs = autumn_harvest::payload_codec::PayloadCodecs::default();
+        codecs.set_default(Arc::new(FlipCodec));
+        codecs.set_column_encoding(true);
+        codecs
+    }
+
+    /// The stored `(heartbeat, result)` of the one row of the file `slot-0`.
+    async fn cells_of(market: &Market) -> (Option<String>, Option<String>) {
+        let row = market.rows_of("slot-0").await.unwrap().remove(0);
+        (row.heartbeat, row.result)
+    }
+
+    /// The heartbeat and the result that a serving process writes hold
+    /// envelopes, as the file of the run holds them. Twin of
+    /// `codec_column_coverage_tests::a_heartbeat_checkpoint_is_ciphertext_and_the_retry_reads_plaintext`.
+    #[tokio::test]
+    async fn the_market_row_of_an_encrypted_run_holds_no_plaintext() {
+        let dir = tempfile::tempdir().unwrap();
+        let market = market(dir.path(), 3);
+        market.ready().await.unwrap();
+        let codecs = flip_codecs();
+        market.publish("slot-0", &task()).await.unwrap();
+        let claim = market.claim(&names(), "a").await.unwrap().unwrap();
+        let secret = serde_json::json!({ "ssn": "plain-ssn" });
+
+        assert!(market.heartbeat(&claim, &secret, &codecs).await.unwrap());
+        let result = RemoteResult {
+            task_id: claim.task.task_id.clone(),
+            attempt: claim.task.attempt,
+            reclaims: claim.task.reclaims,
+            worker_id: claim.claimant.clone(),
+            outcome: Ok(secret.clone()),
+            heartbeat: Some(secret.clone()),
+            elapsed_ms: 0,
+            silent: false,
+        };
+        assert!(market.post(&claim, &result, &codecs).await.unwrap());
+
+        let (heartbeat, posted) = cells_of(&market).await;
+        for cell in [heartbeat.unwrap(), posted.clone().unwrap()] {
+            assert!(
+                !cell.contains("plain-"),
+                "a market cell holds plaintext: {cell}"
+            );
+        }
+        let posted: RemoteResult = serde_json::from_str(&posted.unwrap()).unwrap();
+        let opened = autumn_harvest_sqlite::remote_wire::open_result(&codecs, posted);
+        assert_eq!(opened.outcome, Ok(secret.clone()));
+        assert_eq!(opened.heartbeat, Some(secret));
+    }
+
+    /// An erasure deletes each market row of the erased runs at once. A row
+    /// of another run stays.
+    #[tokio::test]
+    async fn erasing_a_run_deletes_its_market_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let market = market(dir.path(), 3);
+        market.ready().await.unwrap();
+        let erased = task();
+        let kept = task();
+        market.publish("slot-0", &erased).await.unwrap();
+        market.publish("slot-1", &kept).await.unwrap();
+
+        let gone = market.forget_runs(&[erased.exec_id]).await.unwrap();
+        assert_eq!(gone, 1);
+        assert!(market.rows_of("slot-0").await.unwrap().is_empty());
+        assert_eq!(market.rows_of("slot-1").await.unwrap().len(), 1);
+    }
+
     /// The open adds the `builds` column to a table of an older build.
     #[tokio::test]
     async fn the_open_adds_the_builds_column() {
