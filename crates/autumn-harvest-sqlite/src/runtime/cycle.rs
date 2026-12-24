@@ -601,6 +601,7 @@ impl SqliteRuntime {
                 new_workflow_type: successor_run.named_type.clone(),
             },
         )?;
+        crate::remote_task::close_running(&tx, exec)?;
         queue::delete_pending_tasks_for_execution(&tx, exec)?;
         queue::delete_unfired_timers_for_execution(&tx, exec)?;
         let prior = store::run_config(&tx, exec)?;

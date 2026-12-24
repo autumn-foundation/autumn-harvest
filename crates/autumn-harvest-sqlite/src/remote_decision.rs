@@ -7,8 +7,9 @@
 //! Each other run goes to the task market of the fleet as one decision:
 //!
 //! 1. A drive of the run publishes a [`RemoteDecision`]. It holds the
-//!    encoded history, the planned signal events and the tail seq: the
-//!    largest `seq` of the stored history.
+//!    history, the planned signal events and the tail seq: the largest
+//!    `seq` of the stored history. Each payload is sealed, as
+//!    [`remote_wire`](crate::remote_wire) describes.
 //! 2. A serving process runs the cycle with the core executor, through
 //!    [`decide_remote`](crate::SqliteRuntime::decide_remote). It posts a
 //!    [`RemoteVerdict`] with the outcome and the command batch.
@@ -20,6 +21,10 @@
 //!
 //! The write fence of the file guards each commit of the settle, so a
 //! driver that lost its slot commits nothing.
+//!
+//! The serving process opens the payloads of a decision in memory only,
+//! and it seals each command payload of its verdict. So the control
+//! database holds the same envelopes that the file holds.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -31,7 +36,7 @@ use autumn_harvest::policy::RetryPolicy;
 use autumn_harvest::{
     ActivityExecId, ExecutionId, ExternalActivityToken, ExternalAwaitId, ExternalCancelId,
     ExternalSignalId, ExternalTarget, ParentClosePolicy, SessionId, TimerId, UpdateId,
-    WorkflowCommand, WorkflowEvent, WorkflowLogLevel, WorkflowOutcome,
+    WorkflowCommand, WorkflowLogLevel, WorkflowOutcome,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -58,13 +63,14 @@ pub struct RemoteDecision {
     pub workflow_id: String,
     /// The queue of the run.
     pub queue: String,
-    /// The input of the run.
+    /// The input of the run, sealed under the column rule.
     pub input: Value,
-    /// The stored history of the run, oldest first.
-    pub history: Vec<WorkflowEvent>,
-    /// The planned signal and timer events of the cycle. They follow
-    /// the stored history.
-    pub ingest: Vec<WorkflowEvent>,
+    /// The stored history of the run, oldest first. Each event is sealed
+    /// under the event rule, as the file stores it.
+    pub history: Vec<Value>,
+    /// The planned signal and timer events of the cycle, sealed as the
+    /// history. They follow the stored history.
+    pub ingest: Vec<Value>,
     /// The largest `seq` of the stored history.
     pub tail_seq: i64,
     /// A pending cancel request.
@@ -77,8 +83,10 @@ pub struct RemoteDecision {
     pub execution_timeout_ms: Option<i64>,
     /// The run deadline in epoch milliseconds, if any.
     pub deadline_at: Option<i64>,
-    /// The ambient context headers of the run.
-    pub context_headers: HashMap<String, String>,
+    /// The sealed cell of the ambient context headers of the run. `None`
+    /// for a run with no headers.
+    #[serde(default)]
+    pub context_headers: Option<Value>,
     /// The shard id that the context reports.
     pub context_shard: i64,
     /// When the driver published the decision, in epoch milliseconds.
@@ -164,6 +172,19 @@ impl WireCycle {
         }
     }
 
+    /// Each payload of the outcome and of the commands, in a fixed order.
+    ///
+    /// These are the fields that the file stores as event payloads. A text
+    /// that the file keeps in clear is not listed: an error text, a log
+    /// line, the current details and the search attributes.
+    pub(crate) fn payloads_mut(&mut self) -> Vec<&mut Value> {
+        let mut payloads = self.outcome.payloads_mut();
+        for command in &mut self.pending {
+            payloads.extend(command.payloads_mut());
+        }
+        payloads
+    }
+
     /// The core outcome and the pending commands.
     #[must_use]
     pub fn into_core(self) -> (WorkflowOutcome, Vec<WorkflowCommand>) {
@@ -237,6 +258,19 @@ impl WireOutcome {
                 new_workflow_type,
             },
         })
+    }
+
+    /// Each payload of this outcome. See [`WireCycle::payloads_mut`].
+    fn payloads_mut(&mut self) -> Vec<&mut Value> {
+        match self {
+            Self::Completed { output, .. } => vec![output],
+            Self::ContinuedAsNew { input, .. } => vec![input],
+            Self::Suspended { commands } => commands
+                .iter_mut()
+                .flat_map(WireCommand::payloads_mut)
+                .collect(),
+            Self::Failed { .. } | Self::TaskFailed { .. } => Vec::new(),
+        }
     }
 
     fn into_core(self) -> WorkflowOutcome {
@@ -431,6 +465,43 @@ pub enum WireCommand {
 }
 
 impl WireCommand {
+    /// Each payload of this command. See [`WireCycle::payloads_mut`].
+    fn payloads_mut(&mut self) -> Vec<&mut Value> {
+        match self {
+            Self::ScheduleActivity { input, .. }
+            | Self::StartChildWorkflow { input, .. }
+            | Self::ScheduleExternalActivity { input, .. }
+            | Self::ContinueAsNew { input, .. }
+            | Self::RunLocalActivity { input, .. }
+            | Self::SpawnDetachedChildWorkflow { input, .. } => vec![input],
+            Self::RecordMarker { details, .. } => vec![details],
+            Self::RecordSideEffect { value, .. } => vec![value],
+            Self::Complete { output }
+            | Self::RecordUpdateResult {
+                result: Ok(output), ..
+            } => vec![output],
+            Self::PublishProgress { chunk, .. } | Self::PublishDurableProgress { chunk, .. } => {
+                vec![chunk]
+            }
+            Self::SignalExternalWorkflow { payload, .. } => vec![payload],
+            Self::WaitForActivity { .. }
+            | Self::StartTimer { .. }
+            | Self::WaitForSignal { .. }
+            | Self::Fail { .. }
+            | Self::RecordUpdateResult { result: Err(_), .. }
+            | Self::UpsertSearchAttributes { .. }
+            | Self::SetCurrentDetails { .. }
+            | Self::RecordLog { .. }
+            | Self::RequestCancelExternalWorkflow { .. }
+            | Self::AwaitExternalWorkflow { .. }
+            | Self::CancelRaceLosers { .. }
+            | Self::ArmTimer { .. }
+            | Self::CancelTimer { .. }
+            | Self::AcquireMutex { .. }
+            | Self::ReleaseMutex { .. } => Vec::new(),
+        }
+    }
+
     /// The wire form of `command`. It drops the result sender.
     ///
     /// # Errors

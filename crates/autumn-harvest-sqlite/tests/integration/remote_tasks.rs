@@ -349,3 +349,102 @@ async fn a_quarantined_remote_task_fails_its_activity_with_a_dead_letter() {
     let history = rt.load_history(exec).unwrap();
     assert_replays("market_flow", market_flow_info().handler, history).await;
 }
+
+// ── The close fence ──────────────────────────────────────────────────────────
+
+/// The stored heartbeat checkpoint of the `far` task.
+fn far_heartbeat(path: &Path) -> Option<String> {
+    let raw = rusqlite::Connection::open(path).unwrap();
+    raw.query_row(
+        "SELECT heartbeat_details FROM harvest_tasks WHERE name = 'far'",
+        [],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+/// The count of `ActivityCompleted` events in `history`.
+fn completions(history: &[WorkflowEvent]) -> usize {
+    history
+        .iter()
+        .filter(|event| matches!(event, WorkflowEvent::ActivityCompleted { .. }))
+        .count()
+}
+
+/// A terminate closes the remote task of its run, as the Postgres terminate
+/// fails each open task. The late result then fails the claim fence and
+/// changes nothing. Twin of
+/// `activity_claim_epoch_tests::a_late_activity_completion_after_terminate_changes_nothing`.
+#[tokio::test]
+async fn a_remote_result_after_terminate_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, path) = served(&dir);
+    let exec = waiting_run(&mut rt).await;
+    let task = rt.publish_remote_tasks(16).unwrap().remove(0);
+    let result = run_remote(&task, "worker-b").await;
+
+    rt.terminate(exec, "stop").unwrap();
+    assert_eq!(
+        rt.remote_running_tasks().unwrap(),
+        Vec::new(),
+        "a closed run has no remote task that runs"
+    );
+    assert_ne!(task_states(&path, exec)[1], "RUNNING");
+    let before = rt.load_history(exec).unwrap();
+
+    assert!(
+        !rt.apply_remote_result(&result).await.unwrap(),
+        "a result of a closed run changes nothing"
+    );
+    let after = rt.load_history(exec).unwrap();
+    assert_eq!(after.len(), before.len(), "{after:?}");
+    assert_eq!(completions(&after), 1, "only the inline step completes");
+    assert_eq!(starts_by(&after, "worker-b"), 0, "{after:?}");
+    assert_eq!(far_heartbeat(&path), None, "no checkpoint comes back");
+}
+
+/// A heartbeat that a dead claimant left changes nothing once the run
+/// closed. Twin of the Postgres heartbeat fence of a terminated run.
+#[tokio::test]
+async fn a_remote_heartbeat_after_terminate_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, path) = served(&dir);
+    let exec = waiting_run(&mut rt).await;
+    let task = rt.publish_remote_tasks(16).unwrap().remove(0);
+
+    rt.terminate(exec, "stop").unwrap();
+    assert!(
+        !rt.record_remote_heartbeat(&task.key(), &json!({ "seen": 9 }))
+            .unwrap(),
+        "a heartbeat of a closed run changes nothing"
+    );
+    assert_eq!(far_heartbeat(&path), None);
+    assert!(
+        !rt.return_remote_task(&task.key()).unwrap(),
+        "a closed run gets no remote task back"
+    );
+    assert_ne!(task_states(&path, exec)[1], "PENDING");
+}
+
+/// An erasure tombstones the task rows. A late result of the run then
+/// restores no checkpoint and appends no output. Twin of
+/// `erasure_task_queue_db_tests::an_erasure_tombstones_the_task_queue_rows_of_the_run`.
+#[tokio::test]
+async fn a_remote_result_after_erase_restores_no_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, path) = served(&dir);
+    let exec = waiting_run(&mut rt).await;
+    let task = rt.publish_remote_tasks(16).unwrap().remove(0);
+    let result = run_remote(&task, "worker-b").await;
+    assert!(result.heartbeat.is_some());
+
+    rt.terminate(exec, "stop").unwrap();
+    rt.erase_workflow_payloads(exec, "DSR-1").unwrap();
+    let erased = far_heartbeat(&path);
+
+    assert!(!rt.apply_remote_result(&result).await.unwrap());
+    assert_eq!(far_heartbeat(&path), erased, "the checkpoint stays erased");
+    let history = rt.load_history(exec).unwrap();
+    assert_eq!(completions(&history), 1, "{history:?}");
+    assert_eq!(starts_by(&history, "worker-b"), 0, "{history:?}");
+}

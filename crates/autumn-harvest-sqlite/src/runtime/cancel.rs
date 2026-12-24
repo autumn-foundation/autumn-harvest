@@ -117,6 +117,9 @@ impl SqliteRuntime {
             Fire::All(&effects),
         )?;
         tx.commit()?;
+        // A decision of the run waits no more. Each descendant that the
+        // cascade sealed drops its decision at the next market pass.
+        self.forget_remote_decision(exec);
         // The cascade can seal detached descendants too (issue #2026).
         self.forget_sealed_strikes()
     }

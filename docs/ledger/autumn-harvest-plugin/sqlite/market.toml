@@ -37,13 +37,6 @@ kind = ["write"]
 tables = ["harvest_fleet_tasks"]
 measured = "unmeasured"
 
-["Market::ready"]
-driver = "setup"
-backend = ["postgres", "sqlite"]
-kind = ["ddl"]
-tables = ["harvest_fleet_tasks"]
-measured = "unmeasured"
-
 ["Market::rows_of"]
 driver = "per_tick"
 backend = ["postgres", "sqlite"]
@@ -72,16 +65,30 @@ kind = ["write"]
 tables = ["harvest_fleet_tasks"]
 measured = "unmeasured"
 
-["add_builds"]
+["add_column"]
 driver = "setup"
 backend = ["postgres", "sqlite"]
 kind = ["ddl"]
 tables = ["harvest_fleet_tasks"]
 measured = "unmeasured"
 
-["has_builds"]
+["has_column"]
 driver = "setup"
 backend = ["postgres", "sqlite"]
 kind = ["read"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["make_table"]
+driver = "setup"
+backend = ["postgres", "sqlite"]
+kind = ["ddl"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["forget_runs"]
+driver = "per_request"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
 tables = ["harvest_fleet_tasks"]
 measured = "unmeasured"

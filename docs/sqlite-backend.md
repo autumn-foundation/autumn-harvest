@@ -2512,9 +2512,10 @@ leaves it out with no decode. An erasure replaces an envelope with the
 tombstone as a whole, so it needs no key. It clears the context headers of
 the run, as on Postgres.
 
-A remote task and a remote decision carry the decoded headers. So the
-control database of a task market holds them in clear while the row is
-open.
+A remote task and a remote decision carry the stored header cell, and the
+serving process decodes it. So the control database of a task market never
+holds the headers in clear. The market rows hold the envelopes of each
+payload, as the [task market](#the-task-market-issue-2948) section describes.
 
 ### Codec key rotation
 
@@ -3577,6 +3578,32 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   the workflow decides.
 - **A lost row returns.** A remote task with no market row after twice the
   stale window, ten seconds at least, returns to `PENDING`.
+- **Each payload is sealed.** A market row holds the envelopes that the
+  file holds. The driver seals the input, the history, the planned events
+  and the context headers with the codecs of its file. The serving process
+  opens them in memory only. It seals the heartbeat, the result and each
+  command payload of a verdict before it writes the row. The driver opens
+  them before it applies them. A value that does not open fails the
+  attempt with `PayloadDecodeFailed`, or fails the workflow task. The
+  module `autumn_harvest_sqlite::remote_wire` holds each seal and open.
+- **A close fails the remote work of its run.** A terminate, a cancel, a
+  completion, a failure, a reset and a continue-as-new fail each running
+  remote task of the run in the same transaction, as Postgres fails the
+  open tasks of a closed run. The fence of a result, a heartbeat and a
+  return also requires a live run. So a late result of a closed or erased
+  run changes nothing. A decision of a closed run waits no more.
+- **The sync deletes each row with no live work.** A driver syncs at its
+  first pass after an open. A serving process that sees a settled row of
+  a file with no driver opens the file, and that pass syncs too. So a row
+  that no live remote task or decision names goes, with its payloads.
+- **An erasure deletes the market rows of its runs.** The erase route
+  deletes each row of each erased run after the erasure commits. A row
+  names its run in `exec_id`. A row of an older build names none, and the
+  next sync of its driver deletes it.
+- **Do not retire a key while the market holds a row sealed under it.**
+  The rotation sweep does not reach a market row, as on Postgres for a
+  `staged_task`. A row that does not open fails its attempt, and the next
+  publish seals the work again under the active key.
 - **A session task stays on its worker.** Its session lives on the driver,
   so the market never gets it.
 - **A commit wakes the market.** Each commit on the control database wakes
@@ -3586,8 +3613,8 @@ driver pass ──► apply the result, fenced by attempt and reclaims
 
 - **A decision goes to a process that serves its queue.** The driver
   publishes one decision for each tail of the run. The row holds the
-  encoded history, the planned signals and the tail seq: the largest
-  `seq` of the stored history. A serving process that registers the
+  history, the planned signals and the tail seq: the largest `seq` of the
+  stored history. A serving process that registers the
   workflow type runs the cycle with the core executor and posts the
   command batch. The driver applies the batch only while the run shows the
   same tail seq, the same planned signals and the same cancel request.

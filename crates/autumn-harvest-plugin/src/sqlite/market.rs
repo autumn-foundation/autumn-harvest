@@ -50,7 +50,9 @@ use std::time::{Duration, Instant};
 
 use autumn_harvest::dlq_model::DeadLetterReason;
 use autumn_harvest::info::ActivityHandlerFn;
+use autumn_harvest::payload_codec::PayloadCodecs;
 use autumn_harvest::poison_pill::{OrphanClaim, OrphanWitness, ReclaimAction, quarantine_decision};
+use autumn_harvest_sqlite::remote_wire;
 use autumn_harvest_sqlite::{
     ContextFn, RemoteDecision, RemoteKey, RemoteResult, RemoteRunning, RemoteTask, RemoteVerdict,
     SqliteRuntime,
@@ -74,10 +76,12 @@ use super::workers::{Sighting, Workers};
 ///
 /// Times are epoch milliseconds. `target_key` names the file of the task,
 /// as an inbox row does. `task` holds the published task as JSON, and
-/// `result` the posted result. `claimed_at` is the time of the claim, so
-/// each claim of one task has its own witness key. `builds` holds the
-/// worker builds that may claim the row as a JSON array. `NULL` lets each
-/// build claim it.
+/// `result` the posted result. Each payload in them is sealed, as
+/// `autumn_harvest_sqlite::remote_wire` describes. `claimed_at` is the time
+/// of the claim, so each claim of one task has its own witness key.
+/// `builds` holds the worker builds that may claim the row as a JSON array.
+/// `NULL` lets each build claim it. `exec_id` names the run, so an erasure
+/// deletes the rows of its runs. A row of an older build has none.
 pub const SCHEMA_SQL: &str = "\
 CREATE TABLE IF NOT EXISTS harvest_fleet_tasks (
     target_key    TEXT    NOT NULL,
@@ -100,31 +104,46 @@ CREATE TABLE IF NOT EXISTS harvest_fleet_tasks (
     posted_at     BIGINT  NOT NULL,
     updated_at    BIGINT  NOT NULL,
     builds        TEXT,
+    exec_id       TEXT,
     PRIMARY KEY (target_key, task_id)
 );
 CREATE INDEX IF NOT EXISTS idx_harvest_fleet_tasks_state
     ON harvest_fleet_tasks (state, kind, queue, posted_at);";
 
-/// Whether the market table has the `builds` column. A table of an older
-/// build lacks it.
-const HAS_BUILDS_SQL: &str = "SELECT COUNT(*) AS n FROM pragma_table_info('harvest_fleet_tasks') \
-     WHERE name = 'builds'";
+/// Whether the market table has the column `?`. A table of an older build
+/// lacks the later columns.
+const HAS_COLUMN_SQL: &str = "SELECT COUNT(*) AS n FROM pragma_table_info('harvest_fleet_tasks') \
+     WHERE name = ?";
 
-/// Add the `builds` column to a table of an older build.
-const ADD_BUILDS_SQL: &str = "ALTER TABLE harvest_fleet_tasks ADD COLUMN builds TEXT";
+/// The columns that a later build added, with the DDL of each add.
+const ADDED_COLUMNS: [(&str, &str); 2] = [
+    (
+        "builds",
+        "ALTER TABLE harvest_fleet_tasks ADD COLUMN builds TEXT",
+    ),
+    (
+        "exec_id",
+        "ALTER TABLE harvest_fleet_tasks ADD COLUMN exec_id TEXT",
+    ),
+];
+
+/// The index of the erasure delete. It names `exec_id`, so it follows the
+/// adds of an older table.
+const EXEC_INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS idx_harvest_fleet_tasks_exec \
+     ON harvest_fleet_tasks (exec_id)";
 
 /// Upsert a published task as `PENDING`. A row of the same attempt keeps
 /// its crash strikes. A new attempt starts at none.
 const PUBLISH_SQL: &str = "INSERT INTO harvest_fleet_tasks \
-     (target_key, task_id, attempt, reclaims, name, queue, kind, task, builds, state, \
+     (target_key, task_id, attempt, reclaims, name, queue, kind, task, builds, exec_id, state, \
       posted_at, updated_at) \
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?) \
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?) \
      ON CONFLICT (target_key, task_id) DO UPDATE SET \
       crash_strikes = CASE WHEN harvest_fleet_tasks.attempt = excluded.attempt \
                       THEN harvest_fleet_tasks.crash_strikes ELSE 0 END, \
       attempt = excluded.attempt, reclaims = excluded.reclaims, name = excluded.name, \
       queue = excluded.queue, kind = excluded.kind, task = excluded.task, state = 'PENDING', \
-      builds = excluded.builds, claimant = NULL, \
+      builds = excluded.builds, exec_id = excluded.exec_id, claimant = NULL, \
       claimed_at = NULL, heartbeat = NULL, result = NULL, error = NULL, \
       posted_at = excluded.posted_at, updated_at = excluded.updated_at";
 
@@ -286,6 +305,8 @@ struct Published<'a> {
     /// The worker builds that may claim the row, as a JSON array. `None`
     /// lets each build claim it.
     builds: Option<String>,
+    /// The run of the work.
+    exec: String,
 }
 
 /// The builds of a published row as a JSON array. `None` lets each build
@@ -296,37 +317,85 @@ fn builds_json(builds: Option<&[String]>) -> Result<Option<String>, String> {
         .transpose()
 }
 
-/// Add the `builds` column that a table of an older build lacks.
+/// Make the market table, and add each column that a table of an older
+/// build lacks.
+async fn make_table(conn: &mut RuntimeConnection) -> Result<(), String> {
+    conn.batch_execute(SCHEMA_SQL)
+        .await
+        .map_err(|error| format!("task market table: {error}"))?;
+    for (name, ddl) in ADDED_COLUMNS {
+        add_column(conn, name, ddl).await?;
+    }
+    conn.batch_execute(EXEC_INDEX_SQL)
+        .await
+        .map_err(|error| format!("task market table: {error}"))
+}
+
+/// Add the column `name` with `ddl` when the table lacks it.
 ///
 /// Each process of a fleet opens the shared control database. Another
 /// process can add the column between the check and the add. So a failed
 /// add is a success when the column is then in place.
-async fn add_builds(conn: &mut RuntimeConnection) -> Result<(), String> {
-    if has_builds(conn).await? {
+async fn add_column(conn: &mut RuntimeConnection, name: &str, ddl: &str) -> Result<(), String> {
+    if has_column(conn, name).await? {
         return Ok(());
     }
-    let Err(error) = conn.batch_execute(ADD_BUILDS_SQL).await else {
+    let Err(error) = conn.batch_execute(ddl).await else {
         return Ok(());
     };
-    if has_builds(conn).await? {
+    if has_column(conn, name).await? {
         Ok(())
     } else {
         Err(format!("task market table: {error}"))
     }
 }
 
-/// Whether the market table has the `builds` column.
-async fn has_builds(conn: &mut RuntimeConnection) -> Result<bool, String> {
+/// Whether the market table has the column `name`.
+async fn has_column(conn: &mut RuntimeConnection, name: &str) -> Result<bool, String> {
     #[derive(diesel::QueryableByName)]
     struct Count {
         #[diesel(sql_type = BigInt)]
         n: i64,
     }
-    let found: Vec<Count> = diesel::sql_query(HAS_BUILDS_SQL)
+    let found: Vec<Count> = diesel::sql_query(HAS_COLUMN_SQL)
+        .into_boxed::<autumn_web::db::RuntimeBackend>()
+        .bind::<Text, _>(name.to_owned())
         .load(conn)
         .await
         .map_err(|error| format!("task market table: {error}"))?;
     Ok(found.first().is_some_and(|count| count.n > 0))
+}
+
+/// Delete each market row of the runs `runs`, and return the count.
+///
+/// The erase route calls it after the erasure commits. A row holds the
+/// sealed input, history and result of its run, so the rows go at once.
+/// A row of an older build names no run, and the next sync of its driver
+/// deletes it.
+pub(super) async fn forget_runs(
+    pool: &Pool<RuntimeConnection>,
+    runs: &[String],
+) -> Result<usize, String> {
+    if runs.is_empty() {
+        return Ok(0);
+    }
+    let mut conn = pool
+        .get()
+        .await
+        .map_err(|error| format!("task market: no connection: {error}"))?;
+    make_table(&mut conn).await?;
+    let sql = format!(
+        "DELETE FROM harvest_fleet_tasks WHERE exec_id IN ({})",
+        placeholders(runs.len())
+    );
+    let mut query = diesel::sql_query(sql).into_boxed::<autumn_web::db::RuntimeBackend>();
+    for run in runs {
+        query = query.bind::<Text, _>(run.clone());
+    }
+    query
+        .execute(&mut conn)
+        .await
+        .map_err(|error| format!("task market erase: {error}"))
 }
 
 /// The kind of a row of an activity task.
@@ -360,6 +429,13 @@ pub struct Market {
     drivers: Mutex<HashMap<String, mpsc::WeakSender<Command>>>,
     /// The files whose sync is in flight. The flag asks for one more pass.
     syncing: Mutex<HashMap<String, bool>>,
+    /// The driver of each file that synced once since its open. A new
+    /// driver syncs at its first pass, so the rows that no live work names
+    /// go after a restart.
+    synced: Mutex<HashMap<String, mpsc::WeakSender<Command>>>,
+    /// The files whose settled rows the nudge saw. Their next pass syncs,
+    /// though no remote work runs.
+    dirty: Mutex<HashSet<String>>,
     /// The inbox, for its wake. The boot fills it.
     inbox: OnceLock<Arc<Inbox>>,
 }
@@ -397,6 +473,8 @@ impl Market {
             witness: Mutex::new(OrphanWitness::default()),
             drivers: Mutex::new(HashMap::new()),
             syncing: Mutex::new(HashMap::new()),
+            synced: Mutex::new(HashMap::new()),
+            dirty: Mutex::new(HashSet::new()),
             inbox: OnceLock::new(),
         }
     }
@@ -440,10 +518,7 @@ impl Market {
         self.ready
             .get_or_try_init(|| async {
                 let mut conn = self.conn().await?;
-                conn.batch_execute(SCHEMA_SQL)
-                    .await
-                    .map_err(|error| format!("task market table: {error}"))?;
-                add_builds(&mut conn).await
+                make_table(&mut conn).await
             })
             .await?;
         Ok(())
@@ -495,7 +570,13 @@ impl Market {
                 return;
             }
         };
-        running.extend(runtime.remote_decisions_running());
+        match runtime.remote_decisions_running() {
+            Ok(decisions) => running.extend(decisions),
+            Err(error) => {
+                tracing::warn!(%error, "harvest-sqlite cannot read its remote decisions");
+                return;
+            }
+        }
         let was_active = {
             let mut drivers = self.drivers.lock().unwrap_or_else(PoisonError::into_inner);
             let was = drivers.contains_key(&key);
@@ -506,7 +587,14 @@ impl Market {
             }
             was
         };
-        if published.is_empty() && decisions.is_empty() && running.is_empty() && !was_active {
+        let fresh_driver = self.first_pass_of(&key, own);
+        let dirty = self
+            .dirty
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&key);
+        let idle = published.is_empty() && decisions.is_empty() && running.is_empty();
+        if idle && !was_active && !fresh_driver && !dirty {
             return;
         }
         self.syncing
@@ -535,8 +623,32 @@ impl Market {
         });
     }
 
+    /// Whether `own` is a driver of the file `key` that did not sync yet.
+    /// It records `own`, so each driver open syncs once.
+    fn first_pass_of(&self, key: &str, own: &mpsc::WeakSender<Command>) -> bool {
+        let mut synced = self.synced.lock().unwrap_or_else(PoisonError::into_inner);
+        let same = synced
+            .get(key)
+            .and_then(mpsc::WeakSender::upgrade)
+            .zip(own.upgrade())
+            .is_some_and(|(seen, current)| seen.same_channel(&current));
+        if !same {
+            synced.insert(key.to_owned(), own.clone());
+        }
+        !same
+    }
+
+    /// Mark the file `key` for one sync at its next pass.
+    fn mark_dirty(&self, key: &str) {
+        self.dirty
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.to_owned());
+    }
+
     /// Upsert the tasks and the decisions of `fresh`, then settle each row
-    /// of the file `key` against the remote work of `running`.
+    /// of the file `key` against the remote work of `running`. Each row
+    /// that no live remote work names goes, with its payloads.
     async fn sync(
         &self,
         key: &str,
@@ -703,6 +815,7 @@ impl Market {
             kind: ACTIVITY,
             text,
             builds: builds_json(task.builds.as_deref())?,
+            exec: task.exec_id.to_string(),
         };
         self.publish_row(row).await
     }
@@ -719,6 +832,7 @@ impl Market {
             kind: DECISION,
             text,
             builds: builds_json(decision.builds.as_deref())?,
+            exec: decision.exec_id.to_string(),
         };
         self.publish_row(row).await
     }
@@ -738,6 +852,7 @@ impl Market {
             .bind::<Text, _>(row.kind.to_owned())
             .bind::<Text, _>(row.text)
             .bind::<Nullable<Text>, _>(row.builds)
+            .bind::<Text, _>(row.exec)
             .bind::<BigInt, _>(now)
             .bind::<BigInt, _>(now)
             .execute(&mut conn)
@@ -774,6 +889,13 @@ impl Market {
         .await
         .map_err(|error| format!("task market delete: {error}"))?;
         Ok(())
+    }
+
+    /// Delete each row of the runs `runs`. See [`forget_runs`].
+    #[cfg(test)]
+    async fn forget_runs(&self, runs: &[autumn_harvest::ExecutionId]) -> Result<usize, String> {
+        let runs: Vec<String> = runs.iter().map(ToString::to_string).collect();
+        forget_runs(&self.pool, &runs).await
     }
 
     /// Claim the oldest `PENDING` activity row of a served queue whose body
@@ -856,14 +978,21 @@ impl Market {
         Ok(rows.into_iter().next())
     }
 
-    /// Write the latest heartbeat of `claim`. Returns `false` when the
-    /// claim is no longer current.
-    async fn heartbeat(&self, claim: &Claim, details: &Value) -> Result<bool, String> {
+    /// Write the latest heartbeat of `claim`, sealed with `codecs`.
+    /// Returns `false` when the claim is no longer current.
+    async fn heartbeat(
+        &self,
+        claim: &Claim,
+        details: &Value,
+        codecs: &PayloadCodecs,
+    ) -> Result<bool, String> {
+        let sealed = remote_wire::seal_heartbeat(codecs, details)
+            .map_err(|error| format!("task market heartbeat: {error}"))?;
         let sql =
             format!("UPDATE harvest_fleet_tasks SET heartbeat = ?, updated_at = ? WHERE {FENCE}");
         let query = diesel::sql_query(sql)
             .into_boxed::<autumn_web::db::RuntimeBackend>()
-            .bind::<Text, _>(details.to_string())
+            .bind::<Text, _>(sealed.to_string())
             .bind::<BigInt, _>(now_ms());
         let mut conn = self.conn().await?;
         let changed = fenced(query, &claim.fence())
@@ -873,10 +1002,17 @@ impl Market {
         Ok(changed > 0)
     }
 
-    /// Post `result` of `claim` as `DONE`. Returns `false` when the claim is
-    /// no longer current: the late result then changes nothing.
-    async fn post(&self, claim: &Claim, result: &RemoteResult) -> Result<bool, String> {
-        let text = serde_json::to_string(result).map_err(|error| error.to_string())?;
+    /// Post `result` of `claim` as `DONE`, sealed with `codecs`. Returns
+    /// `false` when the claim is no longer current: the late result then
+    /// changes nothing.
+    async fn post(
+        &self,
+        claim: &Claim,
+        result: &RemoteResult,
+        codecs: &PayloadCodecs,
+    ) -> Result<bool, String> {
+        let sealed = remote_wire::seal_result(codecs, result.clone());
+        let text = serde_json::to_string(&sealed).map_err(|error| error.to_string())?;
         self.post_done(&claim.fence(), text).await
     }
 
@@ -1297,14 +1433,14 @@ impl Serving {
                 () = tokio::time::sleep(self.market.flush) => {
                     let details = latest.lock().unwrap_or_else(PoisonError::into_inner).take();
                     if let Some(details) = details
-                        && let Err(error) = self.market.heartbeat(&claim, &details).await
+                        && let Err(error) = self.market.heartbeat(&claim, &details, &self.codecs).await
                     {
                         tracing::warn!(%error, "harvest-sqlite task market heartbeat failed");
                     }
                 }
             }
         };
-        match self.market.post(&claim, &result).await {
+        match self.market.post(&claim, &result, &self.codecs).await {
             Ok(true) => {}
             Ok(false) => tracing::debug!(
                 task_id = %claim.task.task_id,
@@ -1346,6 +1482,10 @@ impl Serving {
             return;
         };
         for name in keys {
+            // A settled row with no live remote work is an orphan. Only a
+            // marked pass syncs a driver that lists no remote work, and the
+            // sync deletes the row.
+            self.market.mark_dirty(&name);
             let driver = self
                 .market
                 .drivers
@@ -1411,7 +1551,7 @@ mod tests {
             workflow_id: "w".to_owned(),
             workflow_type: "flow".to_owned(),
             tenant: None,
-            context_headers: HashMap::new(),
+            context_headers: None,
             published_at: 0,
             builds: None,
         }
@@ -1570,9 +1710,20 @@ mod tests {
             elapsed_ms: 0,
             silent: false,
         };
-        assert!(!market.post(&first, &result(&first)).await.unwrap());
-        assert!(!market.heartbeat(&first, &Value::Null).await.unwrap());
-        assert!(market.post(&second, &result(&second)).await.unwrap());
+        let codecs = PayloadCodecs::default();
+        assert!(!market.post(&first, &result(&first), &codecs).await.unwrap());
+        assert!(
+            !market
+                .heartbeat(&first, &Value::Null, &codecs)
+                .await
+                .unwrap()
+        );
+        assert!(
+            market
+                .post(&second, &result(&second), &codecs)
+                .await
+                .unwrap()
+        );
         assert_eq!(state_of(&market).await.0, "DONE");
     }
 
@@ -1635,20 +1786,117 @@ mod tests {
         assert!(none.claim(&names(), "b").await.unwrap().is_some());
     }
 
-    /// The open adds the `builds` column to a table of an older build.
+    /// A codec that flips each byte, so a stored cell holds no plaintext.
+    #[derive(Debug)]
+    struct FlipCodec;
+
+    impl autumn_harvest::payload_codec::PayloadCodec for FlipCodec {
+        fn codec_id(&self) -> &'static str {
+            "flip"
+        }
+
+        fn encode(&self, raw: &[u8]) -> Result<Vec<u8>, autumn_harvest::payload_codec::CodecError> {
+            Ok(raw.iter().map(|byte| !byte).collect())
+        }
+
+        fn decode(
+            &self,
+            encoded: &[u8],
+        ) -> Result<Vec<u8>, autumn_harvest::payload_codec::CodecError> {
+            Ok(encoded.iter().map(|byte| !byte).collect())
+        }
+    }
+
+    /// The flip codecs with column encoding on.
+    fn flip_codecs() -> autumn_harvest::payload_codec::PayloadCodecs {
+        let mut codecs = autumn_harvest::payload_codec::PayloadCodecs::default();
+        codecs.set_default(Arc::new(FlipCodec));
+        codecs.set_column_encoding(true);
+        codecs
+    }
+
+    /// The stored `(heartbeat, result)` of the one row of the file `slot-0`.
+    async fn cells_of(market: &Market) -> (Option<String>, Option<String>) {
+        let row = market.rows_of("slot-0").await.unwrap().remove(0);
+        (row.heartbeat, row.result)
+    }
+
+    /// The heartbeat and the result that a serving process writes hold
+    /// envelopes, as the file of the run holds them. Twin of
+    /// `codec_column_coverage_tests::a_heartbeat_checkpoint_is_ciphertext_and_the_retry_reads_plaintext`.
+    #[tokio::test]
+    async fn the_market_row_of_an_encrypted_run_holds_no_plaintext() {
+        let dir = tempfile::tempdir().unwrap();
+        let market = market(dir.path(), 3);
+        market.ready().await.unwrap();
+        let codecs = flip_codecs();
+        market.publish("slot-0", &task()).await.unwrap();
+        let claim = market.claim(&names(), "a").await.unwrap().unwrap();
+        let secret = serde_json::json!({ "ssn": "plain-ssn" });
+
+        assert!(market.heartbeat(&claim, &secret, &codecs).await.unwrap());
+        let result = RemoteResult {
+            task_id: claim.task.task_id.clone(),
+            attempt: claim.task.attempt,
+            reclaims: claim.task.reclaims,
+            worker_id: claim.claimant.clone(),
+            outcome: Ok(secret.clone()),
+            heartbeat: Some(secret.clone()),
+            elapsed_ms: 0,
+            silent: false,
+        };
+        assert!(market.post(&claim, &result, &codecs).await.unwrap());
+
+        let (heartbeat, posted) = cells_of(&market).await;
+        for cell in [heartbeat.unwrap(), posted.clone().unwrap()] {
+            assert!(
+                !cell.contains("plain-"),
+                "a market cell holds plaintext: {cell}"
+            );
+        }
+        let posted: RemoteResult = serde_json::from_str(&posted.unwrap()).unwrap();
+        let opened = autumn_harvest_sqlite::remote_wire::open_result(&codecs, posted);
+        assert_eq!(opened.outcome, Ok(secret.clone()));
+        assert_eq!(opened.heartbeat, Some(secret));
+    }
+
+    /// An erasure deletes each market row of the erased runs at once. A row
+    /// of another run stays.
+    #[tokio::test]
+    async fn erasing_a_run_deletes_its_market_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let market = market(dir.path(), 3);
+        market.ready().await.unwrap();
+        let erased = task();
+        let kept = task();
+        market.publish("slot-0", &erased).await.unwrap();
+        market.publish("slot-1", &kept).await.unwrap();
+
+        let gone = market.forget_runs(&[erased.exec_id]).await.unwrap();
+        assert_eq!(gone, 1);
+        assert!(market.rows_of("slot-0").await.unwrap().is_empty());
+        assert_eq!(market.rows_of("slot-1").await.unwrap().len(), 1);
+    }
+
+    /// The open adds the `builds` and `exec_id` columns to a table of an
+    /// older build.
     #[tokio::test]
     async fn the_open_adds_the_builds_column() {
         let dir = tempfile::tempdir().unwrap();
         let market = market(dir.path(), 3);
-        let old_schema = SCHEMA_SQL.replace("    builds        TEXT,\n", "");
+        let old_schema = SCHEMA_SQL
+            .replace("    builds        TEXT,\n", "")
+            .replace("    exec_id       TEXT,\n", "");
         assert_ne!(old_schema, SCHEMA_SQL);
         let mut conn = market.conn().await.unwrap();
         conn.batch_execute(&old_schema).await.unwrap();
-        assert!(!has_builds(&mut conn).await.unwrap());
+        assert!(!has_column(&mut conn, "builds").await.unwrap());
+        assert!(!has_column(&mut conn, "exec_id").await.unwrap());
         drop(conn);
         market.ready().await.unwrap();
         let mut conn = market.conn().await.unwrap();
-        assert!(has_builds(&mut conn).await.unwrap());
+        assert!(has_column(&mut conn, "builds").await.unwrap());
+        assert!(has_column(&mut conn, "exec_id").await.unwrap());
         market.publish("slot-0", &task()).await.unwrap();
     }
 }

@@ -1907,9 +1907,19 @@ task rows, the context headers of a run, the schedule and schedule override
 inputs, the debounce, throttle and batch buffers with their start options,
 and the batch signal job payload. Its rotation sweep moves the events and
 each of these columns onto the active key. The control database of a task
-market holds the heartbeat and the result of a remote attempt in clear
-until the driver applies them. It also holds the decoded context headers of
-a remote task or decision while the row is open.
+market holds the same envelopes as the file of the run. The driver seals
+the input, the history and the context headers of a remote task or
+decision. The serving process seals the heartbeat, the result and each
+command payload of a remote attempt or cycle. Only a serving process opens
+them, in memory. A close of a run fails its remote work, and an erasure
+deletes the market rows of each erased run. The rotation sweep does not
+reach a market row, as it does not reach a Postgres `staged_task`. Do not
+retire a key while the market holds a row sealed under it. A row that does
+not open fails its attempt, and the next publish seals the work again under
+the active key. The inbox of the control database is not sealed yet. It
+holds the payload of a cross-file signal, the body of a front op and the
+outcome of an awaited run in clear while its row lives. An erasure
+tombstones them.
 Key activation and retirement keep the Postgres key state table and its
 fail-closed checks on each file. See
 [`sqlite-plugin.md`](sqlite-plugin.md). The Redis backend does not use the

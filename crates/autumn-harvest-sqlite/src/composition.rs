@@ -391,11 +391,13 @@ fn child_recorded(history: &[WorkflowEvent], child_id: ExecutionId) -> bool {
 /// Settle what a closed run owes other runs.
 ///
 /// Call it in the transaction that closes `exec`, after the caller appends
-/// `terminal` and sets the row state. It does two things:
+/// `terminal` and sets the row state. It does three things:
 ///
 /// 1. An awaited child writes its result to its live parent.
 /// 2. Each live detached child gets its parent-close policy. The parent
 ///    then records `ChildWorkflowCascadeApplied` for that child.
+/// 3. Each running remote task of `exec` fails, as Postgres fails the open
+///    tasks of a closed run. So a late result of the market changes nothing.
 ///
 /// Every terminal path calls it. A path that skips it leaves a parent parked
 /// permanently, or a detached child running after its parent closed.
@@ -413,6 +415,7 @@ pub fn close_execution(
     // The close of a scheduled run counts against the failure limit of its
     // schedule, as on Postgres.
     crate::schedule::on_run_closed(conn, exec, now)?;
+    crate::remote_task::close_running(conn, exec)?;
     // A worklist, not recursion: a deep chain of detached children must not
     // overflow the stack. Each entry is a run that just closed.
     let mut closed = vec![(exec, terminal.clone(), fire.root())];
@@ -651,7 +654,9 @@ fn seal_failed(conn: &Connection, exec: ExecutionId, error: &str) -> SqliteResul
 ///
 /// A dropped drive can leave a task `RUNNING` with no owner (issue #2024).
 /// No drive reclaims it after this seal, so it goes with the pending ones.
+/// A remote task fails, so a late result of the market changes nothing.
 pub fn release_open_work(conn: &Connection, exec: ExecutionId) -> SqliteResult<()> {
+    crate::remote_task::close_running(conn, exec)?;
     queue::reclaim_running_for_execution(conn, exec)?;
     queue::delete_pending_tasks_for_execution(conn, exec)?;
     queue::delete_unfired_timers_for_execution(conn, exec)?;

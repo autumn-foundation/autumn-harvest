@@ -12,6 +12,7 @@ use crate::dispatch;
 use crate::error::SqliteResult;
 use crate::queue;
 use crate::remote_task::{self, RemoteKey, RemoteResult, RemoteRunning, RemoteTask};
+use crate::remote_wire;
 use crate::{store, worker};
 
 use super::SqliteRuntime;
@@ -107,12 +108,13 @@ impl SqliteRuntime {
                 .max(1);
             // A header cell that does not decode fails only the attempt of
             // this task, as the Postgres worker fails a claimed task. The
-            // other tasks of the pass still go.
-            let context_headers = match self
+            // other tasks of the pass still go. The task carries the stored
+            // cell, so the market never holds the decoded headers.
+            match self
                 .payload_codecs
                 .decode_headers_opt(stored_headers.as_ref())
             {
-                Ok(headers) => headers,
+                Ok(_) => {}
                 Err(error) => {
                     let failed = worker::UndecodableTask {
                         exec_id: exec,
@@ -123,7 +125,7 @@ impl SqliteRuntime {
                     failed.fail_within_tx(&tx, &error, now)?;
                     continue;
                 }
-            };
+            }
             remote_task::mark_remote(&tx, &task.task_id, now)?;
             published.push(RemoteTask {
                 task_id: task.task_id,
@@ -143,7 +145,7 @@ impl SqliteRuntime {
                 workflow_id,
                 workflow_type,
                 tenant,
-                context_headers,
+                context_headers: stored_headers,
                 published_at: now,
                 builds: crate::build_routing::allowed_builds_of_run(&tx, exec)?,
             });
@@ -161,14 +163,18 @@ impl SqliteRuntime {
         remote_task::running(&self.conn)
     }
 
-    /// Finalize the result of a remote attempt. Returns `false` when the
-    /// claim of the result is no longer current: a return, a reset or an
-    /// operator fail-now took the task.
+    /// Finalize the sealed result of a remote attempt. Returns `false` when
+    /// the claim of the result is no longer current. A return, a reset, an
+    /// operator fail-now or a close of the run can take the task.
+    ///
+    /// The runtime opens the result with its codecs first. A result that
+    /// does not open fails the attempt with `PayloadDecodeFailed`.
     ///
     /// # Errors
     ///
     /// Returns a persistence error.
     pub async fn apply_remote_result(&mut self, result: &RemoteResult) -> SqliteResult<bool> {
+        let result = &remote_wire::open_result(&self.payload_codecs, result.clone());
         let now_fn = Arc::clone(&self.now_fn);
         let failure_now = move || now_fn().as_millisecond();
         let offloader = self.payload_offloader.clone();
@@ -204,9 +210,13 @@ impl SqliteRuntime {
         remote_task::give_back(&self.conn, key)
     }
 
-    /// Store `details` as the heartbeat of the remote task of `key`, while
-    /// its claim is current. A returned task then starts its next attempt
-    /// from the last checkpoint of the dead claimant.
+    /// Store the sealed `details` as the heartbeat of the remote task of
+    /// `key`, while its claim is current. A returned task then starts its
+    /// next attempt from the last checkpoint of the dead claimant.
+    ///
+    /// Returns `false` when the claim is no longer current, or when the
+    /// details do not open with the codecs of the runtime. The stored
+    /// checkpoint then stays.
     ///
     /// # Errors
     ///
@@ -219,7 +229,18 @@ impl SqliteRuntime {
         if remote_task::fenced(&self.conn, key)?.is_none() {
             return Ok(false);
         }
-        queue::record_heartbeat(&self.conn, &key.task_id, details)?;
+        let details = match remote_wire::open_heartbeat(&self.payload_codecs, details) {
+            Ok(details) => details,
+            Err(error) => {
+                tracing::warn!(
+                    task_id = %key.task_id,
+                    error_kind = autumn_harvest::codec_rotation::sweep_error_kind(&error),
+                    "a remote heartbeat could not be decoded"
+                );
+                return Ok(false);
+            }
+        };
+        queue::record_heartbeat(&self.conn, &key.task_id, &details)?;
         Ok(true)
     }
 

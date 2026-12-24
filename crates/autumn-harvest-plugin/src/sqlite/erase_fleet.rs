@@ -85,7 +85,8 @@ pub(super) async fn reach(
 }
 
 /// Tombstone the payload copies that the inbox of the control database
-/// holds for each run that `outcome` erased.
+/// holds for each run that `outcome` erased. Delete the task market rows of
+/// those runs too.
 ///
 /// A single-file app with a control database has an inbox too, and a front
 /// posts its ops of the control file there. So the route reads the inbox
@@ -108,6 +109,16 @@ pub(super) async fn erase_inbox_outcomes(state: &ApiState, outcome: &mut EraseOu
         outcome.failures.push(EraseFailure {
             execution_id: outcome.execution_id.clone(),
             reason: format!("the inbox of the control database keeps a payload copy: {reason}"),
+        });
+    }
+    // A market row holds the sealed input, history and result of its run.
+    // The rows go with the erasure, so no envelope outlives it.
+    if let Err(reason) = inbox.erase_market_rows(&runs).await {
+        outcome.failures.push(EraseFailure {
+            execution_id: outcome.execution_id.clone(),
+            reason: format!(
+                "the task market of the control database keeps a payload copy: {reason}"
+            ),
         });
     }
 }

@@ -233,10 +233,12 @@ impl SqliteRuntime {
     }
 
     /// Drop the cached history of each erased run. The cache holds the
-    /// events from before the scrub.
+    /// events from before the scrub. Drop its waiting market decision too,
+    /// so the next market sync deletes the row with its payloads.
     fn forget_erased(&mut self, visited: HashSet<ExecutionId>) {
         for erased in visited {
             self.history_cache.forget(erased);
+            self.forget_remote_decision(erased);
         }
     }
 }
