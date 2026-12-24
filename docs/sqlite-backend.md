@@ -2353,10 +2353,27 @@ reads with column encoding on, because a cell with no envelope decodes as it
 is. The operator reads, such as `describe`, return the stored cell, as the
 Postgres operator reads do.
 
-The context headers of a run stay plain. So do the input, the result and
-the checkpoint of an activity task, a schedule input, a schedule override
-input, the debounce, throttle and batch buffers, and a batch signal job
-payload. Column encoding is not ported for these yet. An erasure replaces
+An activity task holds its input and its checkpoint in the column form, as
+the Postgres task row does. The attempt log holds the output of each
+successful attempt in that form, as the Postgres task row holds the result.
+A failed attempt keeps its error text in clear, as on Postgres. A
+stored-result reference stays as it is, because it holds no payload. An
+external handoff holds the column form of its input. Postgres keeps that
+input only in the encoded event.
+
+The worker decodes the input and the checkpoint after its claim, so the
+body gets the plain values. A cell that does not decode fails the attempt
+with `PayloadDecodeFailed`, and the body never runs. The retry policy then
+applies, as on Postgres. A remote task carries the stored cells, and the
+serving process decodes them in the same way. The dispatcher list of the
+external handoffs decodes each input.
+`SqliteRuntime::stored_external_handoffs` keeps the stored cell for an
+operator read. The stack decodes the input and the checkpoint of each
+pending activity under the read-path gate, as on Postgres.
+
+The context headers of a run stay plain. So do a schedule input, a schedule
+override input, the debounce, throttle and batch buffers, and a batch signal
+job payload. Column encoding is not ported for these yet. An erasure replaces
 an envelope with the tombstone as a whole, so it needs no key. It clears
 the context headers of the run, as on Postgres. See
 [Gaps and follow-ups](#12-gaps-and-follow-ups).
@@ -2389,7 +2406,9 @@ The sweep keeps the Postgres rules:
 The codec columns outside the event log are the input, the output and the
 memo of a run, a signal payload, a summary result, the entity snapshot, the
 input of a deferred completion trigger start, the payload of a completion
-delivery and the input of a dead letter. A summary copies the stored
+delivery and the input of a dead letter. The input and the checkpoint of an
+activity task, the output of a successful attempt and the input of an
+external handoff are codec columns too. A summary copies the stored
 output, and the entity state trigger copies an encoded value. The
 completion rows keep the column form of the codec, as on Postgres. A
 `CALLBACK` dead letter keeps one envelope layer of its delivery. Each
@@ -3713,8 +3732,8 @@ backends, and each gap below has an issue under epic #2019. Most gaps are
 rejected by name until their issue ships. So a partial, silently-wrong
 implementation does not ship. The silent gaps follow the list.
 
-- The codec column encoding of the context headers, the task rows, the
-  schedule inputs and the start buffers: #2945.
+- The codec column encoding of the context headers, the schedule inputs
+  and the start buffers: #2945.
 - The audit row of a webhook or connector start: #2947. The runtime keeps the run tenant, the management API binds
   it, and retention honours the tenant ages. The cost hold runs, and each
   workflow write route writes its Postgres audit rows. Each agent option

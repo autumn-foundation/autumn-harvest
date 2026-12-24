@@ -286,6 +286,20 @@ impl SqliteRuntime {
     ) -> SqliteResult<Vec<ExternalHandoff>> {
         external_task::list(&self.conn, filter)
     }
+
+    /// The external handoffs that `filter` selects, with each input as
+    /// stored. An operator read uses it, so a cell that does not decode
+    /// never fails the read.
+    ///
+    /// # Errors
+    ///
+    /// As [`list_external_handoffs`](Self::list_external_handoffs).
+    pub fn stored_external_handoffs(
+        &self,
+        filter: &ExternalHandoffFilter,
+    ) -> SqliteResult<Vec<ExternalHandoff>> {
+        external_task::list_stored(&self.conn, filter)
+    }
 }
 
 impl crate::SqliteReader {
@@ -302,5 +316,20 @@ impl crate::SqliteReader {
         filter: &ExternalHandoffFilter,
     ) -> SqliteResult<Vec<ExternalHandoff>> {
         external_task::list(&self.conn, filter)
+    }
+
+    /// The external handoffs that `filter` selects, with each input as
+    /// stored, as
+    /// [`SqliteRuntime::stored_external_handoffs`](super::SqliteRuntime::stored_external_handoffs)
+    /// reads them.
+    ///
+    /// # Errors
+    ///
+    /// As [`list_external_handoffs`](Self::list_external_handoffs).
+    pub fn stored_external_handoffs(
+        &self,
+        filter: &ExternalHandoffFilter,
+    ) -> SqliteResult<Vec<ExternalHandoff>> {
+        external_task::list_stored(&self.conn, filter)
     }
 }

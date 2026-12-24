@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use autumn_harvest::payload_codec::{CodecError, PayloadCodec, PayloadCodecs};
+use autumn_harvest::policy::RetryPolicy;
 use autumn_harvest::prelude::*;
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest_plugin::HarvestPlugin;
@@ -627,4 +628,120 @@ mod mcp_tasks {
             Vec::<Value>::new()
         );
     }
+}
+
+// ── Stack ───────────────────────────────────────────────────────────────────
+
+/// Writes [`lookalike`] as its checkpoint and fails on its first call. The
+/// retry waits a minute, so the task stays open with its checkpoint.
+#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(60)))]
+async fn stack_step(ctx: &ActivityContext, input: Value) -> Result<Value, String> {
+    if ctx.attempt() == 1 {
+        ctx.heartbeat(lookalike())
+            .await
+            .map_err(|e| e.to_string())?;
+        return Err("retry after a checkpoint".to_owned());
+    }
+    Ok(input)
+}
+
+/// Runs [`stack_step`] with its input.
+#[workflow]
+async fn stack_flow(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    ctx.execute_activity(&stack_step_info(), input)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+fn stack_plugin(harvest_file: &Path) -> HarvestPlugin {
+    HarvestPlugin::new()
+        .workflows(workflows![stack_flow])
+        .activities(activities![stack_step])
+        .sqlite_path(harvest_file)
+        .api("/harvest")
+}
+
+/// Start `stack_flow` with [`lookalike`] and wait for its task to hold a
+/// checkpoint. The wait reads the file, so it writes no audit row.
+async fn backing_off(client: &TestClient, file: &Path) -> String {
+    let response = client
+        .post("/harvest/workflows/stack_flow/start")
+        .json(&json!({ "input": lookalike() }))
+        .send()
+        .await;
+    assert_eq!(response.status.as_u16(), 201);
+    let body: Value = serde_json::from_slice(&response.body).unwrap();
+    let exec = body["execution_id"].as_str().unwrap().to_owned();
+    let raw = rusqlite::Connection::open(file).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let stored: Option<String> = raw
+            .query_row(
+                "SELECT heartbeat_details FROM harvest_tasks \
+                 WHERE exec_id = ?1 AND state = 'PENDING'",
+                [&exec],
+                |row| row.get(0),
+            )
+            .unwrap_or(None);
+        if stored.is_some() {
+            return exec;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for a checkpoint"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Twin of the Postgres stack read with the flag off. The checkpoint is the
+/// stored cell, and the input stays out. The read writes no audit row.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_stack_carries_the_stored_checkpoint_when_the_flag_is_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = harvest_file(dir.path());
+    let client = app(dir.path(), "dev", stack_plugin(&file));
+    let exec = backing_off(&client, &file).await;
+
+    let stack = get(&client, &format!("/workflows/{exec}/stack")).await;
+    assert_eq!(stack.status, 200, "{stack:?}");
+    let activity = &stack.body["pending_activities"][0];
+    assert_stored_envelope(&activity["heartbeat_details"]);
+    assert!(activity["input"].is_null(), "{activity}");
+    assert!(
+        stack.body.get("inputs_truncated_for_budget").is_none()
+            || stack.body["inputs_truncated_for_budget"].is_null(),
+        "{stack:?}"
+    );
+    assert_eq!(decode_audit_rows(&client, &exec).await, Vec::<Value>::new());
+}
+
+/// Twin of the Postgres stack read for an admin with the flag on. The
+/// checkpoint decodes one layer, and the input decodes as a column. The
+/// read writes one audit row with no payload in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_stack_decodes_the_input_and_the_checkpoint_for_an_admin() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = harvest_file(dir.path());
+    let client = app(
+        dir.path(),
+        "dev",
+        stack_plugin(&file).decode_payloads_on_read(),
+    );
+    let exec = backing_off(&client, &file).await;
+
+    let stack = get(&client, &format!("/workflows/{exec}/stack")).await;
+    assert_eq!(stack.status, 200, "{stack:?}");
+    let activity = &stack.body["pending_activities"][0];
+    assert_eq!(activity["heartbeat_details"], lookalike(), "{activity}");
+    assert_eq!(activity["input"], lookalike_column_read(), "{activity}");
+    assert_eq!(activity["input_truncated"], false, "{activity}");
+    assert_eq!(
+        stack.body["inputs_truncated_for_budget"], false,
+        "{stack:?}"
+    );
+    let rows = decode_audit_rows(&client, &exec).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["route_or_command"], "GET /workflows/{id}/stack");
+    assert!(!rows[0].to_string().contains("plain-vendor"), "{rows:?}");
 }

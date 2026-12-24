@@ -475,6 +475,15 @@ directory `app.harvest-slots`.
   mints each exec id on it. An id with no shard names the control file. A
   route under `{api}/workflows/{exec_id}/..` reads that one file, with no
   scan. An id on a slot outside the set is `404`.
+- **Each external task token names its file.** A workflow mints the token
+  of an external activity on the shard of its run, as Postgres does. A
+  token route, `{api}/activities/external/{token}/complete`, `/fail` or
+  `/heartbeat`, reads the slot that the token names first, then the
+  control file. A token of an older build names no slot, so the route
+  then reads each other slot file, as Postgres reads each shard. A front
+  forwards the settle to the driver of the file of the token. When a
+  file cannot be read and no other file holds the token, the route
+  answers `503`, never a false `404`.
 - **A by-id lookup reads the hash slot first.** A live run there answers.
   Otherwise the lookup reads each slot file and the control file. A live
   run wins, and the newest run answers next. When it finds no live run and
@@ -1920,8 +1929,19 @@ These reads decode the run columns under the same gate:
   attributes and the error of the run. A decoded read writes one audit row
   with the route `MCP tasks/get`.
 
+- `GET /workflows/{id}/stack` and its by-id form decode the input and the
+  checkpoint of each pending activity, as on Postgres. The input then meets
+  the input cap and the response budget. A decoded read writes one audit
+  row with the route `GET /workflows/{id}/stack`. With no decode, the input
+  stays out and the checkpoint is the stored value.
+
 The Postgres and the SQLite reads share one decode of the run fields, so
 the two backends decode the same fields.
+
+An activity task holds its input and its checkpoint in the column form, and
+the attempt log holds the output of each successful attempt in that form.
+An external handoff holds the column form of its input. The worker and the
+task market decode them before the body runs.
 
 `HarvestSqlite::result` decodes the output with the codecs of the handle,
 as the Postgres `WorkflowHandle` does.
@@ -1929,10 +1949,10 @@ as the Postgres `WorkflowHandle` does.
 The other codec columns are not ported yet
 ([#2945](https://github.com/autumn-foundation/autumn-harvest/issues/2945)).
 These hold plain values with column encoding on: the context headers of a
-run, the input, result and checkpoint of an activity task, a schedule
-input and a schedule override input, the debounce, throttle and batch
-buffers and their start options, and the payload of a batch signal job.
-So the stack read decodes no checkpoint.
+run, a schedule input and a schedule override input, the debounce, throttle
+and batch buffers and their start options, and the payload of a batch
+signal job. The rows of the task market hold the heartbeat and the result
+of a remote attempt in clear until the driver applies them.
 
 ### Payload store
 

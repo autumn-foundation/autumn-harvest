@@ -657,6 +657,7 @@ impl SqliteRuntime {
             tenant: config.tenant.as_deref(),
             context_headers: &context_headers,
             state: &shared_state,
+            codecs: &codecs,
             sessions: crate::session::SessionHost {
                 worker_id: &worker_id,
                 max_sessions: self.max_sessions,

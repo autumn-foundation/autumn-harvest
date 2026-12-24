@@ -239,6 +239,18 @@ async fn schema_flow(ctx: &WorkflowContext, _input: Value) -> Result<(), String>
     Ok(())
 }
 
+/// Awaits one external approval, and answers its output or its error.
+#[workflow]
+async fn approval_flow(ctx: &WorkflowContext, _input: Value) -> Result<String, String> {
+    match ctx
+        .execute_activity_external("proc_sign_off", json!(null), "approvals", 3600)
+        .await
+    {
+        Ok(output) => Ok(format!("ok:{output}")),
+        Err(error) => Ok(format!("err:{error}")),
+    }
+}
+
 /// The object schema of the `go` signal of [`schema_flow`].
 fn object_schema() -> Value {
     json!({ "type": "object" })
@@ -501,6 +513,7 @@ fn plugin(dir: &Path, scheduled: bool, knobs: &Knobs) -> HarvestPlugin {
             signal_id_flow,
             cancel_id_flow,
             schema_flow,
+            approval_flow,
             capped_flow,
             remote_flow,
             session_remote_flow,
@@ -4268,6 +4281,206 @@ async fn a_front_external_token_call_answers_as_the_driver_process() {
             "{operation}"
         );
     }
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// The token of the one pending handoff of `exec`, read on the driver
+/// process. The handoff list reads every file.
+async fn token_of(client: &TestClient, exec: &str) -> String {
+    let path = format!("/harvest/admin/external-handoffs?execution_id={exec}");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let (_, body) = driver_get(client, &path).await;
+        if let Some(token) = body["items"][0]["token"].as_str() {
+            return token.to_owned();
+        }
+        assert!(Instant::now() < deadline, "no handoff of {exec}: {body}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A front settles and beats the token of a run in a slot file that the
+/// driver process drives. Each call goes through the inbox to that driver,
+/// as a Postgres token route reaches the shard of its run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_settles_the_token_of_a_run_in_a_slot_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let slot = fleet_slot_shards(N).unwrap()[2];
+    let file = slot_file(&client, slot);
+    let approved = start_with(
+        &client,
+        "approval_flow",
+        &id_on("approval_flow", slot, "approved"),
+        Value::Null,
+    )
+    .await;
+    let denied = start_with(
+        &client,
+        "approval_flow",
+        &id_on("approval_flow", slot, "denied"),
+        Value::Null,
+    )
+    .await;
+
+    let token = token_of(&client, &approved).await;
+    let beat = front.call(
+        "POST",
+        &format!("/harvest/activities/external/{token}/heartbeat"),
+        &json!({ "extend_by_secs": 60 }),
+    );
+    assert_eq!(beat.0, 200, "{beat:?}");
+    assert_eq!(beat.1["status"], "extended", "{beat:?}");
+    let ack = front.call(
+        "POST",
+        &format!("/harvest/activities/external/{token}/complete"),
+        &json!({ "output": "yes" }),
+    );
+    assert_eq!(ack.0, 200, "{ack:?}");
+    assert_eq!(ack.1["status"], "completed", "{ack:?}");
+
+    let token = token_of(&client, &denied).await;
+    let ack = front.call(
+        "POST",
+        &format!("/harvest/activities/external/{token}/fail"),
+        &json!({ "error": "no" }),
+    );
+    assert_eq!(ack.0, 200, "{ack:?}");
+    assert_eq!(ack.1["status"], "failed", "{ack:?}");
+
+    for exec in [&approved, &denied] {
+        eventually(Duration::from_secs(10), "the run completes", || {
+            state_in(&file, exec).as_deref() == Some("COMPLETED")
+        })
+        .await;
+        assert_replays(history_in(&file, exec), approval_flow_info()).await;
+    }
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// Erase the payloads of `exec` through the driver process, and check that
+/// no inbox row keeps [`FRONT_MARKER`]. Each row stays.
+async fn assert_erasure_tombstones_the_inbox(client: &TestClient, dir: &Path, exec: &str) {
+    let before = inbox_rows(dir);
+    let (status, body) = call(
+        client,
+        &format!("/harvest/workflows/{exec}/erase-payloads"),
+        &json!({ "reason": "gdpr" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body["failures"].as_array().is_none_or(Vec::is_empty),
+        "{body}"
+    );
+    let rows = inbox_rows(dir);
+    assert_eq!(rows.len(), before.len(), "each row stays: {rows:?}");
+    for (id, op, outcome) in &rows {
+        assert!(
+            !op.contains(FRONT_MARKER),
+            "the op of {id} holds a payload of the erased run: {op}"
+        );
+        assert!(op.contains("_harvest_erased"), "{op}");
+        let outcome = outcome.as_deref().unwrap_or_default();
+        assert!(!outcome.contains(FRONT_MARKER), "{outcome}");
+    }
+}
+
+/// The trigger that refuses each completion of an external token in a
+/// Harvest file. A test adds it to make the driver refuse a settle.
+const REFUSE_SETTLE: &str = "CREATE TRIGGER test_refuse_settle \
+    BEFORE UPDATE OF state ON harvest_external_tasks WHEN NEW.state = 'COMPLETED' \
+    BEGIN SELECT RAISE(ABORT, 'the test refuses the settle'); END";
+
+/// Run `sql` on the Harvest file `file`.
+fn execute_on(file: &Path, sql: &str) {
+    let conn = rusqlite::Connection::open(file).expect("the Harvest file");
+    conn.busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
+    conn.execute_batch(sql).expect("the statement runs");
+}
+
+/// The driver refuses a settle that a front forwards. The inbox row of the
+/// settle keeps its output, so the row names the run of the token. An
+/// erasure of that run then tombstones the row, as it tombstones each
+/// Postgres row of the run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_front_settle_keeps_its_run_on_the_inbox_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let slot = fleet_slot_shards(N).unwrap()[1];
+    let file = slot_file(&client, slot);
+    let exec = start_with(
+        &client,
+        "approval_flow",
+        &id_on("approval_flow", slot, "refused"),
+        Value::Null,
+    )
+    .await;
+    let token = token_of(&client, &exec).await;
+    execute_on(&file, REFUSE_SETTLE);
+
+    let path = format!("/harvest/activities/external/{token}/complete");
+    let body = json!({ "output": { "secret": FRONT_MARKER } });
+    let fronted = front.call("POST", &path, &body);
+    assert!(
+        fronted.0 >= 400 && fronted.0 != 404,
+        "the driver refuses the settle: {fronted:?}"
+    );
+    let rows = inbox_rows(dir.path());
+    assert_eq!(rows.len(), 1, "the settle row: {rows:?}");
+    assert!(rows[0].1.contains(FRONT_MARKER), "{rows:?}");
+
+    execute_on(&file, "DROP TRIGGER test_refuse_settle");
+    terminate_each(&client, dir.path(), std::slice::from_ref(&exec)).await;
+    assert_erasure_tombstones_the_inbox(&client, dir.path(), &exec).await;
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// The driver refuses a signal-with-start that a front forwards, because
+/// its signal breaks the schema. The inbox row keeps the signal payload,
+/// so the row names the live run of the key. An erasure of that run then
+/// tombstones the row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_front_signal_with_start_keeps_its_run_on_the_inbox_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let slot = fleet_slot_shards(N).unwrap()[3];
+    let file = slot_file(&client, slot);
+    let workflow_id = id_on("schema_flow", slot, "refused-sws");
+    let exec = start_with(&client, "schema_flow", &workflow_id, Value::Null).await;
+
+    let body = json!({
+        "workflow_id": workflow_id,
+        "signal_name": "go",
+        "signal_payload": FRONT_MARKER,
+    });
+    let fronted = front.call(
+        "POST",
+        "/harvest/workflows/schema_flow/signal-with-start",
+        &body,
+    );
+    assert_eq!(fronted.0, 400, "{fronted:?}");
+    assert!(fronted.1["violations"].is_array(), "{fronted:?}");
+    let rows = inbox_rows(dir.path());
+    assert_eq!(rows.len(), 1, "the signal-with-start row: {rows:?}");
+    assert!(rows[0].1.contains(FRONT_MARKER), "{rows:?}");
+
+    let (status, answer) = call(
+        &client,
+        &format!("/harvest/workflows/{exec}/signal/go"),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(status, 202, "{answer}");
+    eventually(Duration::from_secs(10), "the run completes", || {
+        state_in(&file, &exec).as_deref() == Some("COMPLETED")
+    })
+    .await;
+    assert_erasure_tombstones_the_inbox(&client, dir.path(), &exec).await;
     fleet_of(&client).database_fleet().close_all().await;
 }
 

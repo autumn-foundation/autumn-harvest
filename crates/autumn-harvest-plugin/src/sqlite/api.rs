@@ -388,8 +388,9 @@ async fn probe_start(
 /// A route that names an exec id opens only the slot of that id, with a
 /// background open, so a read never creates a file. A start opens its
 /// router slot with a request open, which creates the file. A by-id route
-/// and a route of one schedule fan out over the files. Every other route
-/// reads the control file.
+/// and a route of one schedule fan out over the files. A token route reads
+/// the slot that its token names first. Every other route reads the
+/// control file.
 async fn slot_scope(
     state: &ApiState,
     fleet: &HarvestFleet,
@@ -478,6 +479,15 @@ async fn slot_scope(
                 Err(error) => return error.into_response(),
             },
         },
+        // A front reads the file of the token, then forwards the settle to
+        // the driver of that file.
+        SlotRoute::Token(token) => {
+            match super::slots::locate_token(fleet, control.as_ref().ok(), token).await {
+                Ok(Some(handle)) => (request, Ok(handle)),
+                Ok(None) => return next.run(request).await,
+                Err(error) => return error.into_response(),
+            }
+        }
     };
     match handle {
         Ok(handle) => TENANT.scope(handle, next.run(request)).await,

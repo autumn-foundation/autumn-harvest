@@ -356,8 +356,8 @@ pub(crate) use workflow_bodies::{RerunWorkflowRequest, RerunWorkflowResponse};
 #[cfg(feature = "sqlite")]
 pub(crate) use workflow_detail::{
     BufferedSignal, LastFailure, PendingActivity, PendingChildWorkflow, PendingTimer,
-    WorkflowStackResponse, apply_checkpoint_response_budget, fold_pending_local_activities,
-    latest_failures_by_activity, project_heartbeat_details,
+    WorkflowStackResponse, apply_checkpoint_response_budget, apply_input_response_budget,
+    fold_pending_local_activities, latest_failures_by_activity, project_heartbeat_details,
 };
 pub(crate) use workflow_detail::{
     ExternalHandoffShardCoverage, checkpoint_budget_decisions, heartbeat_details_truncation,

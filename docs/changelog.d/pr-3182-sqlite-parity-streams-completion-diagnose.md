@@ -1388,6 +1388,34 @@ expired claims each tick. A `Starts` connector binding in the default
 `a_broker_coordinates_redelivery_on_another_process_starts_one_run` and
 `a_front_keyed_start_dedups_on_the_driver_process`.
 
+**SQLite encodes the activity task columns.** With column encoding on, an
+activity task holds its input and its checkpoint in the column form, as
+the Postgres task row does. The attempt log holds the output of each
+successful attempt in that form, and an external handoff holds its input
+in that form. The worker and the task market decode the input and the
+checkpoint after the claim. A cell that does not decode fails the attempt
+with `PayloadDecodeFailed`, and the body never runs. The stack decodes
+the input and the checkpoint of each pending activity under the read-path
+gate and writes its audit row, as on Postgres. The rotation sweep and the
+census cover the new columns, and an erasure still tombstones them. Tests:
+the `activity_codec_columns` module of the SQLite integration suite and
+the stack tests of the `payload_codec_parity` module of the SQLite plugin
+suite.
+
+**An external task token of a slot-file run settles in slot mode.** The
+token routes read the control file only. So `/complete`, `/fail` and
+`/heartbeat` answered `404` for a run in a slot file, on the driver and
+through a front. Postgres finds a token on the shard of its run. A
+workflow now mints the token of an external activity on the shard of its
+run, as an execution id carries it. A token route reads the slot that the
+token names, then the control file. A token of an older build then reads
+each other slot file. A front forwards the settle to the driver of that
+file. A single-file deployment reads its one file, so an older token
+still settles. Tests: the `external_token_parity` module of the slot
+suite, `a_front_settles_the_token_of_a_run_in_a_slot_file`,
+`a_refused_front_settle_keeps_its_run_on_the_inbox_row` and
+`a_refused_front_signal_with_start_keeps_its_run_on_the_inbox_row`.
+
 **Slot mode places a child on another slot file.** A `Distributed`,
 `Shard` or `ResidencyKey` child now resolves through the router of the
 parent file, as on a Postgres worker. Before, it failed with the `Config`

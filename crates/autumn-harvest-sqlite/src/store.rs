@@ -1530,6 +1530,11 @@ pub fn pending_timer_arms(events: &[WorkflowEvent], timer_id: &str) -> i64 {
 
 // ── Activity attempt audit log ───────────────────────────────────────────────
 
+/// Record one attempt of `name` in the attempt log.
+///
+/// A success stores its output in the column form of the codecs of `conn`,
+/// as the Postgres task row stores an activity result. A failure keeps its
+/// error text in clear, as Postgres keeps failure text (issue #1920).
 pub fn record_attempt(
     conn: &Connection,
     exec_id: ExecutionId,
@@ -1538,30 +1543,61 @@ pub fn record_attempt(
     result: &Result<Value, String>,
 ) -> SqliteResult<()> {
     let (ok, detail) = match result {
-        Ok(v) => (1_i64, serde_json::to_string(v)?),
-        Err(e) => (0_i64, e.clone()),
+        Ok(v) => (true, serde_json::to_string(v)?),
+        Err(e) => (false, e.clone()),
     };
+    insert_attempt(conn, exec_id, name, attempt, ok, &detail, ok)
+}
+
+/// Record the success of a result writer. Its output is a stored-result
+/// reference, which holds no payload. So the row keeps it as it is, as the
+/// Postgres finalize keeps the reference.
+pub fn record_reference_attempt(
+    conn: &Connection,
+    exec_id: ExecutionId,
+    name: &str,
+    attempt: u32,
+    reference: &Value,
+) -> SqliteResult<()> {
+    let detail = serde_json::to_string(reference)?;
+    insert_attempt(conn, exec_id, name, attempt, true, &detail, false)
+}
+
+/// Insert one attempt row. `encode` wraps `detail` in the column codec.
+fn insert_attempt(
+    conn: &Connection,
+    exec_id: ExecutionId,
+    name: &str,
+    attempt: u32,
+    ok: bool,
+    detail: &str,
+    encode: bool,
+) -> SqliteResult<()> {
     conn.prepare_cached(
         "INSERT INTO harvest_activity_attempts (exec_id, name, attempt, ok, detail) \
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+         VALUES (?1, ?2, ?3, ?4, CASE WHEN ?6 THEN harvest_encode_column(?5) ELSE ?5 END)",
     )?
     .execute(params![
         exec_id.to_string(),
         name,
         i64::from(attempt),
-        ok,
-        detail
+        i64::from(ok),
+        detail,
+        encode
     ])?;
     Ok(())
 }
 
+/// The attempts of `name` in `exec`, in record order. Each output is
+/// decoded with the codecs of `conn`. A row written in clear reads as it is.
 pub fn load_attempts(
     conn: &Connection,
     exec_id: ExecutionId,
     name: &str,
 ) -> SqliteResult<Vec<ActivityAttempt>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT attempt, ok, detail FROM harvest_activity_attempts \
+        "SELECT attempt, ok, CASE WHEN ok = 1 THEN harvest_decode_column(detail) ELSE detail END \
+         FROM harvest_activity_attempts \
          WHERE exec_id = ?1 AND name = ?2 ORDER BY attempt_seq",
     )?;
     let rows = stmt.query_map(params![exec_id.to_string(), name], |row| {

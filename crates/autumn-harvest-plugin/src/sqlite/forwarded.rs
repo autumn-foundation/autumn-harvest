@@ -488,7 +488,7 @@ pub(super) fn token_exec(
 ) -> Result<Option<ExecutionId>, SqliteError> {
     let filter = ExternalHandoffFilter::new().token(token).limit(1);
     Ok(runtime
-        .list_external_handoffs(&filter)?
+        .stored_external_handoffs(&filter)?
         .first()
         .map(|handoff| handoff.execution_id))
 }

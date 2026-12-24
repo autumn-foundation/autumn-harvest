@@ -260,7 +260,7 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 |---|---|---|
 | 1 | `SELECT parent_exec_id, parent_close_policy FROM harvest_executions WHERE exec_id = ?1` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
 
-## `record_attempt`
+## `insert_attempt`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: none.
 

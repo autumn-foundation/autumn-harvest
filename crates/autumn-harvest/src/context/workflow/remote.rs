@@ -20,7 +20,8 @@ impl WorkflowContext {
     ///
     /// The scheduling step generates a durable, opaque **task token** (UUID)
     /// embedded in event history. On replay the recorded outcome is returned
-    /// without contacting anything external.
+    /// without contacting anything external. The first two bytes of the
+    /// token encode the shard of the run, as the execution id does.
     ///
     /// # Errors
     ///
@@ -106,9 +107,11 @@ impl WorkflowContext {
                 self.check_payload_depth(PayloadKind::ActivityInput, Some(name), &input)?;
                 self.check_strict_replay_no_match(&format!("ExternalActivityScheduled({name})"))?;
 
-                // First time — generate a fresh token and schedule.
+                // First time — generate a fresh token and schedule. The token
+                // names the shard of the run, so a token route finds the run
+                // without a scan.
                 let activity_id = self.next_activity_id();
-                let token = ExternalActivityToken::new();
+                let token = ExternalActivityToken::new_for_shard(self.exec_id.shard());
                 let (tx, rx) = oneshot::channel();
                 self.push_command(WorkflowCommand::ScheduleExternalActivity {
                     activity_id,

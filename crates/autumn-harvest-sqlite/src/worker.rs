@@ -99,7 +99,7 @@ use crate::{session, store};
 /// terminal event, so it does not stop the pass. `false` keeps the drain-all
 /// default. Fan-out (wait-all) and single or sequential activities never set
 /// the flag, so their behavior does not change.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub async fn drain_ready(
     conn: &mut Connection,
     exec_id: ExecutionId,
@@ -150,7 +150,7 @@ pub async fn drain_ready(
             break;
         };
         owner.metrics.record_shard_dispatched(owner.shard_label);
-
+        let (task, decode_failure) = decode_claimed(owner.codecs, task);
         let gate = session_gate(conn, exec_id, &task, spec, owner, failure_now)?;
         let (session::Gate::Admit, Some(spec)) = (gate, spec) else {
             let settled = gate == session::Gate::Settled(true);
@@ -204,7 +204,10 @@ pub async fn drain_ready(
             staged_writes,
             elapsed,
             silent,
-        } = run_body(conn, exec_id, owner, &task, spec, claim_now, max_attempts).await?;
+        } = match decode_failure {
+            Some(failure) => BodyRun::refused(failure),
+            None => run_body(conn, exec_id, owner, &task, spec, claim_now, max_attempts).await?,
+        };
         // A silent attempt times out with `Heartbeat`, as on Postgres. That
         // timeout retries per the retry policy. See
         // [`finalize_heartbeat_timeout`].
@@ -314,6 +317,10 @@ pub async fn drain_ready(
 
 /// Run one remote attempt of `task` with `handler`, as a serving process.
 ///
+/// The task carries the stored column form of its input and checkpoint.
+/// `codecs` decodes them before the body runs, as an inline claim does. A
+/// cell that does not decode fails the attempt, and the body never runs.
+///
 /// The context is the one of an inline attempt, with the run facts that the
 /// task carries. `beat` gets the latest heartbeat of each poll. The result
 /// holds the last heartbeat, the real runtime and whether the attempt broke
@@ -325,12 +332,25 @@ pub async fn drain_ready(
 /// inline result does.
 pub async fn run_remote_task(
     task: &crate::remote_task::RemoteTask,
+    codecs: &autumn_harvest::payload_codec::PayloadCodecs,
     handler: &ContextFn,
     state: &SharedState,
     worker_id: &str,
     beat: &mut (dyn FnMut(&Value) + Send),
 ) -> crate::remote_task::RemoteResult {
-    let claimed = task.to_claimed();
+    let (claimed, decode_failure) = decode_claimed(codecs, task.to_claimed());
+    if let Some(failure) = decode_failure {
+        return crate::remote_task::RemoteResult {
+            task_id: task.task_id.clone(),
+            attempt: task.attempt,
+            reclaims: task.reclaims,
+            worker_id: worker_id.to_owned(),
+            outcome: Err(failure),
+            heartbeat: None,
+            elapsed_ms: 0,
+            silent: false,
+        };
+    }
     let labels = HashMap::new();
     let breakers = CircuitBreakerRegistry::empty();
     let metrics: std::sync::Arc<dyn autumn_harvest::telemetry::MetricsRecorder> =
@@ -342,6 +362,7 @@ pub async fn run_remote_task(
         tenant: task.tenant.as_deref(),
         context_headers: &task.context_headers,
         state,
+        codecs,
         sessions: session::SessionHost {
             worker_id,
             max_sessions: 0,
@@ -795,6 +816,9 @@ pub struct RunOwner<'a> {
     pub context_headers: &'a HashMap<String, String>,
     /// The app state that `ctx.state::<T>()` reads (issue #2467).
     pub state: &'a SharedState,
+    /// The codecs of the runtime. The drain decodes the stored input and
+    /// checkpoint of each claimed task with them before the body runs.
+    pub codecs: &'a autumn_harvest::payload_codec::PayloadCodecs,
     /// The worker that hosts the sessions of the run.
     pub sessions: crate::session::SessionHost<'a>,
     /// The quota of the workflow type. Its LLM caps bound each activity
@@ -835,6 +859,47 @@ pub struct RunOwner<'a> {
     /// them. A local activity gets no sink, as on Postgres.
     pub progress:
         Option<std::sync::Arc<dyn autumn_harvest::activity_progress::ActivityProgressSink>>,
+}
+
+/// Decode the stored input and checkpoint of `task`, as the Postgres worker
+/// does after its claim (issue #2043).
+///
+/// The row stores the column form, and the body gets the plain values. A
+/// cell that does not decode returns the task as stored, with the failure
+/// of the attempt. The body then never runs. The retry policy applies to
+/// the failure, and an operator can restore the key.
+fn decode_claimed(
+    codecs: &autumn_harvest::payload_codec::PayloadCodecs,
+    task: ClaimedTask,
+) -> (ClaimedTask, Option<String>) {
+    let decoded = codecs.decode_column(&task.input).and_then(|input| {
+        let checkpoint = codecs.decode_column_opt(task.heartbeat_details.as_ref())?;
+        Ok((input, checkpoint))
+    });
+    match decoded {
+        Ok((input, heartbeat_details)) => (
+            ClaimedTask {
+                input,
+                heartbeat_details,
+                ..task
+            },
+            None,
+        ),
+        Err(error) => {
+            use autumn_harvest::failure::IntoActivityErrorString as _;
+            tracing::warn!(
+                task_id = %task.task_id,
+                error_kind = autumn_harvest::codec_rotation::sweep_error_kind(&error),
+                "activity payload could not be decoded"
+            );
+            let failure = autumn_harvest::failure::ActivityFailure::retryable(
+                autumn_harvest::failure::ERROR_TYPE_PAYLOAD_DECODE_FAILED,
+                "the stored activity input or checkpoint could not be decoded",
+            )
+            .into_error_payload();
+            (task, Some(failure))
+        }
+    }
 }
 
 /// The payload store and the codecs of the fan-out result writer.
@@ -2106,13 +2171,7 @@ fn finalize_stored_result(
         return Ok(false);
     }
     let output = stored.to_recorded_value();
-    store::record_attempt(
-        &tx,
-        exec_id,
-        &task.name,
-        task.attempt + 1,
-        &Ok(output.clone()),
-    )?;
+    store::record_reference_attempt(&tx, exec_id, &task.name, task.attempt + 1, &output)?;
     let blob = autumn_harvest::payload_store::OffloadedRef {
         blob_key: stored.key.clone(),
         store_id: stored.store_id.clone(),
@@ -2350,6 +2409,20 @@ struct BodyRun {
     elapsed: std::time::Duration,
     /// `true` when the attempt broke its heartbeat timeout.
     silent: bool,
+}
+
+impl BodyRun {
+    /// The run of a body that never started, with the failure that stopped
+    /// it.
+    const fn refused(failure: String) -> Self {
+        Self {
+            result: Err(failure),
+            llm_calls: Vec::new(),
+            staged_writes: None,
+            elapsed: std::time::Duration::ZERO,
+            silent: false,
+        }
+    }
 }
 
 /// Run the body of a claimed task once, outside any transaction.
@@ -3189,6 +3262,8 @@ mod tests {
         std::sync::LazyLock::new(autumn_harvest::context::empty_shared_state);
 
     /// The labels and the context headers the drain tests pass. There are none.
+    static TEST_CODECS: std::sync::LazyLock<autumn_harvest::payload_codec::PayloadCodecs> =
+        std::sync::LazyLock::new(autumn_harvest::payload_codec::PayloadCodecs::default);
     static TEST_LABELS: std::sync::LazyLock<HashMap<String, String>> =
         std::sync::LazyLock::new(HashMap::new);
 
@@ -3213,6 +3288,7 @@ mod tests {
             tenant: None,
             context_headers: &TEST_LABELS,
             state: &TEST_STATE,
+            codecs: &TEST_CODECS,
             sessions: crate::session::SessionHost {
                 worker_id: "worker-test",
                 max_sessions: u32::MAX,

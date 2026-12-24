@@ -1596,6 +1596,7 @@ impl WorkersBoot {
                 .map(|info| (info.name.to_owned(), info.handler))
                 .collect(),
             state: Arc::clone(&self.registry.state),
+            codecs: self.registry.codecs.clone(),
             worker_id: self.registry.worker_id.clone(),
             fleet: Arc::clone(&handles.fleet),
             decider: Mutex::new(self.decider()),
