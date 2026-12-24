@@ -369,7 +369,8 @@ const fn is_await_arm(cmd: &WorkflowCommand) -> bool {
 fn check_external_alone(commands: &[WorkflowCommand]) -> SqliteResult<()> {
     let suspending: Vec<&'static str> = commands
         .iter()
-        .filter(|c| !is_batch_bookkeeping(c) && !session::is_drop_release_command(c))
+        // Bookkeeping parks nothing. The Postgres worker skips the same set.
+        .filter(|c| !c.is_batch_bookkeeping() && !session::is_drop_release_command(c))
         .map(command_name)
         .collect();
     if suspending.len() < 2 || !suspending.contains(&"ScheduleExternalActivity") {
@@ -380,31 +381,6 @@ fn check_external_alone(commands: &[WorkflowCommand]) -> SqliteResult<()> {
          batch; found {}. Await the external activity on its own.",
         suspending.join(", ")
     )))
-}
-
-/// True for a command that the solo rule ignores. Each one records a fact,
-/// arms a timer or tears down a loser, and parks nothing. Postgres ignores
-/// the same commands.
-///
-/// `WorkflowCommand::is_batch_bookkeeping` in the core crate holds the same
-/// set. It is crate-private, so this copy stays. Change both together.
-const fn is_batch_bookkeeping(cmd: &WorkflowCommand) -> bool {
-    matches!(
-        cmd,
-        WorkflowCommand::RecordMarker { .. }
-            | WorkflowCommand::RecordSideEffect { .. }
-            | WorkflowCommand::RecordUpdateResult { .. }
-            | WorkflowCommand::UpsertSearchAttributes { .. }
-            | WorkflowCommand::SetCurrentDetails { .. }
-            | WorkflowCommand::PublishProgress { .. }
-            | WorkflowCommand::PublishDurableProgress { .. }
-            | WorkflowCommand::RecordLog { .. }
-            | WorkflowCommand::SpawnDetachedChildWorkflow { .. }
-            | WorkflowCommand::CancelRaceLosers { .. }
-            | WorkflowCommand::ArmTimer { .. }
-            | WorkflowCommand::CancelTimer { .. }
-            | WorkflowCommand::ReleaseMutex { .. }
-    )
 }
 
 /// True for a command that parks the body on durable work (issue #2029).
