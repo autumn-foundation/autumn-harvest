@@ -5,9 +5,12 @@
 //! - A gate is one row in `harvest_admission_gates` of the Harvest file. So
 //!   a gate survives a reopen, and each process on the file sees it.
 //! - Postgres keeps its gates in one store on the default shard, and a start
-//!   on any shard reads that store. A fleet of files keeps them in one file
-//!   too, the control file. Each other file of the fleet reads the gates of
-//!   that file through a [`GateStore`], and the gates of its own file.
+//!   on any shard reads that store. A fleet of files keeps them in one store
+//!   too. With a control database, that store is the table
+//!   `harvest_fleet_admission_gates` of the control database, which each host
+//!   of the fleet shares. See [`FleetGateStore`]. Without one, it is the
+//!   control file. Each file of the fleet reads that store through a
+//!   [`GateStore`], and the gates of its own file.
 //! - Each start producer reads the active gates in its start transaction.
 //!   So a create or a lift binds on the next start. A [`GateStore`] keeps
 //!   the gates of its last good read, for a read that fails.
@@ -40,6 +43,9 @@ use super::super::SqliteRuntime;
 
 /// The shard of each run of a file that is not a slot file.
 const SHARD: i32 = 0;
+
+/// The actor of the lift of a gate that moved to the control database.
+const MOVED_BY: &str = "harvest:moved-to-control-database";
 
 /// The reason of the gate that blocks a fresh start when the gate store does
 /// not answer. Its id is [`sentinel_gate_id`], as on Postgres.
@@ -108,15 +114,63 @@ fn gate_of(row: &Row<'_>) -> SqliteResult<Option<AdmissionGate>> {
     }))
 }
 
-/// The gates that are not lifted, oldest first. With `active_at`, the read
-/// also leaves out each gate that expires at or before that time.
-fn read_gates(conn: &Connection, active_at: Option<i64>) -> SqliteResult<Vec<AdmissionGate>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT id, scope_kind, scope_value, reason, message, created_by, created_at, \
-         expires_at FROM harvest_admission_gates \
-         WHERE lifted_at IS NULL AND (?1 IS NULL OR expires_at IS NULL OR expires_at > ?1) \
-         ORDER BY created_at, rowid",
-    )?;
+/// The table that keeps the gates of a store.
+///
+/// A Harvest file keeps its gates in `harvest_admission_gates`. The control
+/// database of a fleet keeps the gates of every file in
+/// `harvest_fleet_admission_gates`. Both tables have the same columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GateTable {
+    /// `harvest_admission_gates` of a Harvest file.
+    File,
+    /// `harvest_fleet_admission_gates` of the control database.
+    Fleet,
+}
+
+/// The gates that are not lifted, of a Harvest file.
+const SELECT_FILE_SQL: &str = "SELECT id, scope_kind, scope_value, reason, message, created_by, \
+     created_at, expires_at FROM harvest_admission_gates \
+     WHERE lifted_at IS NULL AND (?1 IS NULL OR expires_at IS NULL OR expires_at > ?1) \
+     ORDER BY created_at, rowid";
+
+/// The gates that are not lifted, of the control database.
+const SELECT_FLEET_SQL: &str = "SELECT id, scope_kind, scope_value, reason, message, created_by, \
+     created_at, expires_at FROM harvest_fleet_admission_gates \
+     WHERE lifted_at IS NULL AND (?1 IS NULL OR expires_at IS NULL OR expires_at > ?1) \
+     ORDER BY created_at, rowid";
+
+/// Add a gate to a Harvest file.
+const INSERT_FILE_SQL: &str = "INSERT INTO harvest_admission_gates \
+     (id, scope_kind, scope_value, reason, message, created_at, created_by, expires_at) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
+
+/// Add a gate to the control database. A gate that moves from a control
+/// file keeps its id, so a second move of the same gate adds nothing.
+const INSERT_FLEET_SQL: &str = "INSERT INTO harvest_fleet_admission_gates \
+     (id, scope_kind, scope_value, reason, message, created_at, created_by, expires_at) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT (id) DO NOTHING";
+
+/// Lift a gate of a Harvest file.
+const LIFT_FILE_SQL: &str = "UPDATE harvest_admission_gates SET lifted_at = ?2, lifted_by = ?3 \
+     WHERE id = ?1 AND lifted_at IS NULL";
+
+/// Lift a gate of the control database.
+const LIFT_FLEET_SQL: &str = "UPDATE harvest_fleet_admission_gates \
+     SET lifted_at = ?2, lifted_by = ?3 WHERE id = ?1 AND lifted_at IS NULL";
+
+/// The gates of `table` that are not lifted, oldest first. With
+/// `active_at`, the read also leaves out each gate that expires at or
+/// before that time.
+pub(super) fn read_gates(
+    conn: &Connection,
+    table: GateTable,
+    active_at: Option<i64>,
+) -> SqliteResult<Vec<AdmissionGate>> {
+    let sql = match table {
+        GateTable::File => SELECT_FILE_SQL,
+        GateTable::Fleet => SELECT_FLEET_SQL,
+    };
+    let mut stmt = conn.prepare_cached(sql)?;
     let mut rows = stmt.query(params![active_at])?;
     let mut gates = Vec::new();
     while let Some(row) = rows.next()? {
@@ -125,11 +179,108 @@ fn read_gates(conn: &Connection, active_at: Option<i64>) -> SqliteResult<Vec<Adm
     Ok(gates)
 }
 
+/// Add `gate` to `table` in `conn`. A gate of the control database with
+/// the same id stays, and the add changes nothing.
+pub(super) fn insert_gate(
+    conn: &Connection,
+    table: GateTable,
+    gate: &AdmissionGate,
+) -> SqliteResult<usize> {
+    let sql = match table {
+        GateTable::File => INSERT_FILE_SQL,
+        GateTable::Fleet => INSERT_FLEET_SQL,
+    };
+    Ok(conn.execute(
+        sql,
+        params![
+            gate.id.0.to_string(),
+            gate.scope.kind_str(),
+            gate.scope.value_str(),
+            gate.reason,
+            gate.message,
+            gate.created_at.as_microsecond(),
+            gate.created_by,
+            gate.expires_at.map(Timestamp::as_microsecond),
+        ],
+    )?)
+}
+
+/// Create a gate in `table`, as the Postgres `create_gate` does.
+///
+/// One immediate transaction counts the active gates and adds the new one.
+/// So two creates cannot pass [`MAX_ACTIVE_GATES`].
+///
+/// # Errors
+///
+/// - [`SqliteError::InvalidGate`] for a blank reason.
+/// - [`SqliteError::GateLimitReached`] when the cap is full.
+/// - A persistence error if the gate cannot be written.
+pub(super) fn create_gate(
+    conn: &mut Connection,
+    table: GateTable,
+    scope: &GateScope,
+    reason: &str,
+    message: Option<&str>,
+    actor: &str,
+    expires_at: Option<Timestamp>,
+) -> SqliteResult<AdmissionGate> {
+    if reason.trim().is_empty() {
+        return Err(SqliteError::InvalidGate(
+            "admission gate reason must not be empty".to_string(),
+        ));
+    }
+    let now = stored(Timestamp::now(), "gate created_at")?;
+    let gate = AdmissionGate {
+        id: AdmissionGateId(uuid::Uuid::new_v4()),
+        scope: scope.clone(),
+        reason: reason.to_string(),
+        message: message.map(str::to_string),
+        created_by: actor.to_string(),
+        created_at: now,
+        expires_at: expires_at
+            .map(|at| stored(at, "gate expires_at"))
+            .transpose()?,
+    };
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if read_gates(&tx, table, Some(now.as_microsecond()))?.len() >= MAX_ACTIVE_GATES {
+        return Err(SqliteError::GateLimitReached {
+            limit: MAX_ACTIVE_GATES,
+        });
+    }
+    insert_gate(&tx, table, &gate)?;
+    tx.commit()?;
+    Ok(gate)
+}
+
+/// Lift the gate `id` of `table`. Returns `false` for an unknown gate and
+/// for a gate that is already lifted.
+///
+/// # Errors
+///
+/// Returns a persistence error if the lift cannot be written.
+pub(super) fn lift_gate(
+    conn: &Connection,
+    table: GateTable,
+    id: uuid::Uuid,
+    actor: &str,
+) -> SqliteResult<bool> {
+    let sql = match table {
+        GateTable::File => LIFT_FILE_SQL,
+        GateTable::Fleet => LIFT_FLEET_SQL,
+    };
+    let lifted = conn.execute(
+        sql,
+        params![id.to_string(), Timestamp::now().as_microsecond(), actor],
+    )?;
+    Ok(lifted > 0)
+}
+
 /// Reads the gates of the one gate store of a fleet of Harvest files.
 ///
 /// Postgres keeps its gates in one store on the default shard. A fleet of
-/// files keeps them in its control file. Each other file reads them here,
-/// so a gate binds a run in any file. Do not copy a gate into each file.
+/// files keeps them in its control database, or in its control file when it
+/// has no control database. Each file reads them here, so a gate binds a run
+/// in any file. Do not copy a gate into each file.
 ///
 /// ```rust,ignore
 /// let store = Arc::new(FileGateStore::new(control_path));
@@ -164,6 +315,7 @@ pub trait GateStore: Send + Sync {
 /// thread, so the read is synchronous.
 pub struct FileGateStore {
     path: PathBuf,
+    table: GateTable,
     state: Mutex<FileGateState>,
 }
 
@@ -179,6 +331,7 @@ impl std::fmt::Debug for FileGateStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FileGateStore")
             .field("path", &self.path)
+            .field("table", &self.table)
             .finish_non_exhaustive()
     }
 }
@@ -187,8 +340,14 @@ impl FileGateStore {
     /// A store over the Harvest file at `path`. The file opens at the first
     /// read.
     pub fn new(path: impl AsRef<Path>) -> Self {
+        Self::of_table(path, GateTable::File)
+    }
+
+    /// A store over the gates of `table` in the database at `path`.
+    pub(super) fn of_table(path: impl AsRef<Path>, table: GateTable) -> Self {
         Self {
             path: path.as_ref().to_path_buf(),
+            table,
             state: Mutex::new(FileGateState::default()),
         }
     }
@@ -201,7 +360,7 @@ impl GateStore for FileGateStore {
             Some(reader) => reader,
             None => crate::SqliteReader::open(&self.path)?,
         };
-        let gates = read_gates(&reader.conn, Some(at_micros))?;
+        let gates = read_gates(&reader.conn, self.table, Some(at_micros))?;
         // A failed read drops the reader above, so the next read opens again.
         // It also keeps the last gates, so a producer can still match them.
         state.reader = Some(reader);
@@ -376,7 +535,7 @@ pub(in crate::runtime) fn blocking_gate(
         owner,
     } = run;
     let now = Timestamp::now().as_microsecond();
-    let mut gates = read_gates(conn, Some(now))?;
+    let mut gates = read_gates(conn, GateTable::File, Some(now))?;
     if let Some(store) = source.store {
         match store.active_gates(now) {
             Ok(shared) => gates.extend(shared),
@@ -485,48 +644,15 @@ impl SqliteRuntime {
         actor: &str,
         expires_at: Option<Timestamp>,
     ) -> SqliteResult<AdmissionGate> {
-        if reason.trim().is_empty() {
-            return Err(SqliteError::InvalidGate(
-                "admission gate reason must not be empty".to_string(),
-            ));
-        }
-        let now = stored(Timestamp::now(), "gate created_at")?;
-        let gate = AdmissionGate {
-            id: AdmissionGateId(uuid::Uuid::new_v4()),
-            scope: scope.clone(),
-            reason: reason.to_string(),
-            message: message.map(str::to_string),
-            created_by: actor.to_string(),
-            created_at: now,
-            expires_at: expires_at
-                .map(|at| stored(at, "gate expires_at"))
-                .transpose()?,
-        };
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if read_gates(&tx, Some(now.as_microsecond()))?.len() >= MAX_ACTIVE_GATES {
-            return Err(SqliteError::GateLimitReached {
-                limit: MAX_ACTIVE_GATES,
-            });
-        }
-        tx.execute(
-            "INSERT INTO harvest_admission_gates \
-             (id, scope_kind, scope_value, reason, message, created_at, created_by, expires_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                gate.id.0.to_string(),
-                scope.kind_str(),
-                scope.value_str(),
-                gate.reason,
-                gate.message,
-                now.as_microsecond(),
-                gate.created_by,
-                gate.expires_at.map(Timestamp::as_microsecond),
-            ],
-        )?;
-        tx.commit()?;
-        Ok(gate)
+        create_gate(
+            &mut self.conn,
+            GateTable::File,
+            scope,
+            reason,
+            message,
+            actor,
+            expires_at,
+        )
     }
 
     /// Lift an admission gate, as the Postgres `lift_gate` does.
@@ -538,12 +664,30 @@ impl SqliteRuntime {
     ///
     /// Returns a persistence error if the lift cannot be written.
     pub fn lift_admission_gate(&mut self, id: uuid::Uuid, actor: &str) -> SqliteResult<bool> {
-        let lifted = self.conn.execute(
-            "UPDATE harvest_admission_gates SET lifted_at = ?2, lifted_by = ?3 \
-             WHERE id = ?1 AND lifted_at IS NULL",
-            params![id.to_string(), Timestamp::now().as_microsecond(), actor],
-        )?;
-        Ok(lifted > 0)
+        lift_gate(&self.conn, GateTable::File, id, actor)
+    }
+
+    /// Move the gates of this file to the gate store on the control
+    /// database, with their ids. Returns the count of gates that moved.
+    ///
+    /// The store adds each gate, then this file lifts it. A crash between
+    /// the two steps leaves a gate in both. The next move adds nothing for
+    /// it and lifts it here. So a gate never stops binding, and it binds
+    /// through the store after the move.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error of this file or of the store.
+    pub fn move_gates_to(
+        &mut self,
+        store: &super::fleet_gates::FleetGateStore,
+    ) -> SqliteResult<usize> {
+        let gates = read_gates(&self.conn, GateTable::File, None)?;
+        store.adopt(&gates)?;
+        for gate in &gates {
+            lift_gate(&self.conn, GateTable::File, gate.id.0, MOVED_BY)?;
+        }
+        Ok(gates.len())
     }
 
     /// The gates that are not lifted, oldest first, as the Postgres
@@ -553,7 +697,7 @@ impl SqliteRuntime {
     ///
     /// Returns a persistence error if the gates cannot be read.
     pub fn admission_gates(&self) -> SqliteResult<Vec<AdmissionGate>> {
-        read_gates(&self.conn, None)
+        read_gates(&self.conn, GateTable::File, None)
     }
 }
 
@@ -566,6 +710,6 @@ impl crate::SqliteReader {
     ///
     /// Returns a persistence error if the gates cannot be read.
     pub fn admission_gates(&self) -> SqliteResult<Vec<AdmissionGate>> {
-        read_gates(&self.conn, None)
+        read_gates(&self.conn, GateTable::File, None)
     }
 }

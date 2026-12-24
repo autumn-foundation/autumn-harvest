@@ -47,6 +47,7 @@ pub(super) fn api_state(handle: HarvestSqlite, flags: &HarvestApiState) -> ApiSt
         fleet: Arc::new(OnceLock::new()),
         workers: Arc::new(OnceLock::new()),
         inbox: Arc::new(OnceLock::new()),
+        gates: Arc::new(OnceLock::new()),
         flags: flags.clone(),
     }
 }

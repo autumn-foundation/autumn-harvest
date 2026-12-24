@@ -922,6 +922,7 @@ fn api_router(
             fleet: handles.fleet,
             workers: handles.workers,
             inbox: handles.inbox,
+            gates: handles.gates,
             flags: api_state.clone(),
         },
         &stack,
@@ -1188,6 +1189,9 @@ struct Handles {
     workers: Arc<OnceLock<Arc<workers::Workers>>>,
     /// The inbox of the control database. The erase route reads it.
     inbox: Arc<OnceLock<Arc<inbox::Inbox>>>,
+    /// The gate store of a fleet on the control database. The gate routes
+    /// read it.
+    gates: Arc<OnceLock<Arc<autumn_harvest_sqlite::FleetGateStore>>>,
 }
 
 impl Handles {
@@ -1203,6 +1207,7 @@ impl Handles {
             fleet,
             workers: Arc::default(),
             inbox: Arc::default(),
+            gates: Arc::default(),
         };
         api_state.install_sqlite_run_tenants(RunTenants::new(
             Arc::clone(&handles.control),
@@ -1217,6 +1222,14 @@ impl Handles {
     fn keep_inbox(&self, inbox: Option<&Arc<inbox::Inbox>>) {
         if let Some(inbox) = inbox {
             let _ = self.inbox.set(Arc::clone(inbox));
+        }
+    }
+
+    /// Keep `gates`, the gate store of a fleet on the control database, for
+    /// the gate routes. One file or no control database has none.
+    fn keep_gates(&self, gates: Option<&Arc<autumn_harvest_sqlite::FleetGateStore>>) {
+        if let Some(gates) = gates {
+            let _ = self.gates.set(Arc::clone(gates));
         }
     }
 }
@@ -1303,11 +1316,101 @@ fn keep_tls_refresh(
         .tls_refresh = Some(tls_policy::start_refresh(Arc::clone(auth_store), fence));
 }
 
-/// The gate store of a fleet: the admission gates of the control file at
-/// `path`. Each tenant file and slot file reads it, as each Postgres shard
-/// reads the one gate store.
+/// The gate store of a fleet with no control database file: the admission
+/// gates of the control file at `path`. Each tenant file and slot file
+/// reads it, as each Postgres shard reads the one gate store.
 fn control_gates(path: &std::path::Path) -> Arc<dyn autumn_harvest_sqlite::GateStore> {
     Arc::new(autumn_harvest_sqlite::FileGateStore::new(path))
+}
+
+/// The gate store of a fleet on its control database, or `None` without a
+/// fleet or without a control database file.
+///
+/// Each host of a fleet drives the control file of its own volume. So the
+/// gates of a fleet of many hosts cannot live in a control file. The control
+/// database is shared, as the default shard of Postgres is. So the gates
+/// live there, and every host reads and writes the same rows.
+///
+/// # Errors
+///
+/// Returns the refusal of the open, such as a control database that cannot
+/// add the gate table.
+async fn fleet_gate_store(
+    state: &AppState,
+    files: &Files,
+) -> autumn_web::AutumnResult<Option<Arc<autumn_harvest_sqlite::FleetGateStore>>> {
+    if files.fleet().is_none() || state.pool().is_none() {
+        return Ok(None);
+    }
+    let config = state.config();
+    let Some(path) = config
+        .database
+        .primary_url
+        .as_deref()
+        .or(config.database.url.as_deref())
+        .and_then(sqlite_file_of)
+    else {
+        return Ok(None);
+    };
+    let store =
+        tokio::task::spawn_blocking(move || autumn_harvest_sqlite::FleetGateStore::open(&path))
+            .await
+            .map_err(|error| AutumnError::service_unavailable_msg(error.to_string()))?
+            .map_err(|error| {
+                AutumnError::service_unavailable_msg(format!(
+                    "cannot open the admission gate store on the control database: {error}"
+                ))
+            })?;
+    Ok(Some(Arc::new(store)))
+}
+
+/// The gate stores of a start: the store that each file reads beside its
+/// own gates, and the fleet store on the control database.
+///
+/// One file has neither store. A fleet with no control database file reads
+/// the gates of its control file. The gate routes keep the fleet store.
+///
+/// # Errors
+///
+/// Returns the refusal of the open of the fleet store.
+async fn gate_stores(
+    state: &AppState,
+    files: &Files,
+    handles: &Handles,
+    path: &std::path::Path,
+) -> autumn_web::AutumnResult<(
+    Option<Arc<dyn autumn_harvest_sqlite::GateStore>>,
+    Option<Arc<autumn_harvest_sqlite::FleetGateStore>>,
+)> {
+    let fleet_gates = fleet_gate_store(state, files).await?;
+    handles.keep_gates(fleet_gates.as_ref());
+    let gate_store = files.fleet().map(|_| {
+        fleet_gates.clone().map_or_else(
+            || control_gates(path),
+            |store| store as Arc<dyn autumn_harvest_sqlite::GateStore>,
+        )
+    });
+    Ok((gate_store, fleet_gates))
+}
+
+/// Open the token, audit and sampling stores of the control file, install
+/// them in `api_state`, and start the refresh of the TLS policy.
+///
+/// # Errors
+///
+/// Returns the refusal of the open of a store.
+async fn install_control_stores(
+    path: PathBuf,
+    audit: AuditStore,
+    slot: &Mutex<Slot>,
+    api_state: &HarvestApiState,
+) -> autumn_web::AutumnResult<Arc<autumn_harvest_sqlite::SqliteAuthStore>> {
+    let stores = open_control_stores(path, audit).await?;
+    let auth_store = Arc::new(stores.auth);
+    api_state.install_sqlite_auth_store(Arc::clone(&auth_store));
+    api_state.install_sqlite_sampling_store(Arc::new(stores.sampling));
+    keep_tls_refresh(slot, &auth_store, api_state);
+    Ok(auth_store)
 }
 
 async fn start(
@@ -1337,6 +1440,7 @@ async fn start(
         &queues,
     ));
     let files = choose_files(state, choice, &handles.slots).await?;
+    let (gate_store, fleet_gates) = gate_stores(state, &files, handles, &path).await?;
     let audit = parts.audit_store();
     // A front drives no file, so it gets no task market.
     let market_pool = state.pool().filter(|_| !front);
@@ -1367,7 +1471,8 @@ async fn start(
         history_archiver: parts.history_archiver,
         metrics: parts.metrics,
         payload_ref_scope: files.fleet().map(|f| FleetRefScope::shared(&path, f)),
-        gate_store: files.fleet().map(|_| control_gates(&path)),
+        gate_store,
+        fleet_gates,
         circuit_breakers: matches!(files, Files::Slots(..)).then(Arc::default),
         codec_rotation_batch_size: parts.worker_config.codec_rotation_batch_size,
         completion_triggers: parts.completion_triggers,
@@ -1386,11 +1491,7 @@ async fn start(
     } else {
         Some(open_control(path.clone(), Arc::clone(&registry), spread.clone()).await?)
     };
-    let stores = open_control_stores(path.clone(), audit).await?;
-    let auth_store = Arc::new(stores.auth);
-    api_state.install_sqlite_auth_store(Arc::clone(&auth_store));
-    api_state.install_sqlite_sampling_store(Arc::new(stores.sampling));
-    keep_tls_refresh(slot, &auth_store, api_state);
+    let auth_store = install_control_stores(path.clone(), audit, slot, api_state).await?;
     let boot = ControlBoot {
         state: state.clone(),
         slot: Arc::clone(slot),
@@ -1519,6 +1620,7 @@ impl WorkersBoot {
                 fleet: Arc::clone(&handles.fleet),
                 workers: Arc::clone(&handles.workers),
                 inbox: Arc::clone(&handles.inbox),
+                gates: Arc::clone(&handles.gates),
                 flags: api_state.clone(),
             },
             template,
@@ -1868,6 +1970,7 @@ async fn start_slots(
     }
     let harvest = HarvestFleet::new(fleet, registry, tick, replicas, wakes.clone(), placement);
     harvest.set_inbox(Arc::clone(&inbox));
+    harvest.reach_default_slot_schedules();
     harvest.install().await;
     harvest
         .open_schedule_slots()
@@ -2201,6 +2304,14 @@ async fn open_control(
         };
         // No router goes in: the control file mints its own ids.
         runtime.set_fleet_occupancy(spread.occupancy);
+        // The gates of a fleet live on the control database. Each gate of
+        // an older build moves there once, with its id.
+        if let Some(store) = &registry.fleet_gates {
+            runtime
+                .move_gates_to(store)
+                .map_err(|error| format!("cannot move the admission gates: {error}"))?;
+            runtime.set_gate_store(Some(Arc::clone(store) as _));
+        }
         if let Some(carried) = &spread.carried {
             boot_hook::reach(&path, boot_hook::BootStep::ControlLocked);
             slot_schedules::sync_control_schedules(&mut runtime, &registry, carried)?;

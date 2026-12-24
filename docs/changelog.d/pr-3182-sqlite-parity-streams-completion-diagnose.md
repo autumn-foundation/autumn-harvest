@@ -1531,9 +1531,7 @@ the gates of the last good read of the store.
 Tests: the `gate_parity` module of the slot suite,
 `a_front_gate_blocks_a_front_start_in_a_slot_file`,
 `a_control_gate_blocks_a_start_in_each_tenant_file`, and the gate store
-tests of the SQLite admission and completion trigger suites. With
-`[database.fleet.ownership]` each host keeps its own control file, so a
-gate binds the slot files of its own host only.
+tests of the SQLite admission and completion trigger suites.
 
 **The fairness weight writes use the shared fan-out.** The weight set and
 clear routes had their own loop over the files. They now run on
@@ -1700,6 +1698,34 @@ wrapped once. Tests:
 `a_reset_fork_of_a_legacy_row_encodes_input_and_memo` and
 `a_fork_of_a_legacy_row_encodes_input_and_memo`. The other twins guard the
 existing behaviour.
+
+**A gate binds the slot files of every host.** With
+`[database.fleet.ownership]` each host drives the control file of its own
+volume. A gate lived in that control file, so it bound the slot files of
+one host only, and each host listed its own gates. Postgres keeps one gate
+store on the default shard. A fleet app with a control database file now
+keeps its gates in `harvest_fleet_admission_gates` on the control
+database, which every host shares. `FleetGateStore` creates, lifts and
+lists them with the rules of a Harvest file. Each slot file, tenant file
+and control file reads it beside its own gates. So a gate binds the files
+of every host, each host lists one gate set with one id for each gate, and
+a host that is down reads the gate at its boot. A create or a lift that the
+control database refuses answers `503`, and no host applies it. A retry
+applies it once. A store that does not answer keeps the fail-closed modes
+of each producer. At its open, the control file moves the gates of an older
+build to the control database with their ids. A fleet with no control
+database file keeps its gates in the control file.
+
+**A trigger reads the schedule queue of a default slot of another host.**
+With ownership on, a completion trigger with no queue on another host than
+the owner of the default slot took `default`. It could not read the schedule
+of its target in that slot file. Postgres reads the default shard. The slot
+probe now sends that read through the control inbox to the owner, which
+answers from a reader of the file, with a bound of two seconds. An owner
+that does not answer is a lookup error, so the trigger takes `default`, as
+the Postgres lookup does. Tests: the `gates` module of
+`sqlite_plugin_fleet_takeover`, and the control database tests of the SQLite
+admission suite.
 
 The SQLite stack judges the decoded input and checkpoint of a pending
 activity with the caps of its activity, as the Postgres stack does. A

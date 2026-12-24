@@ -26,6 +26,8 @@
 //! Slot mode keeps each workflow schedule in the file of the default slot.
 //! So the probe also reads the schedule queue of a completion trigger
 //! target in that file. A Postgres trigger reads it on the default shard.
+//! With `[database.fleet.ownership]`, another host can own the default
+//! slot. The probe then asks that host through a [`RemoteScheduleQueue`].
 //!
 //! The check is a read, not a lock, as on Postgres. A run that starts in
 //! another file between the read and the commit is not seen.
@@ -108,6 +110,15 @@ pub trait FleetOccupancy: Send + Sync {
 /// Whether this host may read the file of a shard now.
 type Readable = Box<dyn Fn(ShardId) -> bool + Send + Sync>;
 
+/// Reads the schedule queue of a workflow type in the file of the default
+/// slot, on the host that owns that slot.
+///
+/// `Ok(None)` means no schedule row. `Err` means no answer, such as an owner
+/// that does not answer in time. The trigger then takes `default`, as the
+/// Postgres lookup does on an error. The read runs on the driver thread, so
+/// it must end within a bounded time.
+pub type RemoteScheduleQueue = Box<dyn Fn(&str) -> Result<Option<String>, String> + Send + Sync>;
+
 /// A [`FleetOccupancy`] that opens each other file read only.
 ///
 /// Each file is a `(shard, path)` pair. A missing file holds no run. A
@@ -119,6 +130,7 @@ pub struct SlotFileOccupancy {
     router: ShardRouter,
     files: Vec<(ShardId, PathBuf)>,
     readable: Readable,
+    remote: std::sync::OnceLock<RemoteScheduleQueue>,
 }
 
 impl std::fmt::Debug for SlotFileOccupancy {
@@ -142,7 +154,14 @@ impl SlotFileOccupancy {
             router,
             files,
             readable: Box::new(readable),
+            remote: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Set how this probe reads the schedule queue of the default slot
+    /// when another host owns it. A second call changes nothing.
+    pub fn set_remote_schedule_queue(&self, read: RemoteScheduleQueue) {
+        let _ = self.remote.set(read);
     }
 }
 
@@ -199,10 +218,18 @@ impl FleetOccupancy for SlotFileOccupancy {
     fn default_slot_schedule_queue(&self, workflow_name: &str) -> Option<String> {
         let default = self.router.default_shard();
         let (shard, path) = self.files.iter().find(|(shard, _)| *shard == default)?;
-        if !(self.readable)(*shard) || !path.exists() {
-            return None;
-        }
-        file_schedule_queue(path, workflow_name).unwrap_or_else(|error| {
+        let read = if (self.readable)(*shard) {
+            if !path.exists() {
+                return None;
+            }
+            file_schedule_queue(path, workflow_name).map_err(|error| error.to_string())
+        } else {
+            // Another host owns the default slot. Ask it, else the read
+            // has no answer.
+            let remote = self.remote.get()?;
+            remote(workflow_name)
+        };
+        read.unwrap_or_else(|error| {
             tracing::warn!(
                 %error,
                 workflow_name,
@@ -218,8 +245,22 @@ fn file_schedule_queue(
     path: &Path,
     workflow_name: &str,
 ) -> crate::error::SqliteResult<Option<String>> {
-    let reader = crate::visibility::SqliteReader::open(path)?;
-    crate::schedule::stored_queue(&reader.conn, workflow_name)
+    crate::visibility::SqliteReader::open(path)?.schedule_queue(workflow_name)
+}
+
+impl crate::visibility::SqliteReader {
+    /// The task queue of the schedule of `workflow_name`, or `None` with no
+    /// schedule row. The read touches no payload column.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error when the file cannot be read.
+    pub fn schedule_queue(
+        &self,
+        workflow_name: &str,
+    ) -> crate::error::SqliteResult<Option<String>> {
+        crate::schedule::stored_queue(&self.conn, workflow_name)
+    }
 }
 
 /// Whether the file at `path` holds a run of the key.

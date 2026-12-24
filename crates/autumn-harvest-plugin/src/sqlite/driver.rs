@@ -229,11 +229,16 @@ pub struct Registry {
     /// The Harvest files that share the payload store. A fleet app sets it,
     /// because each file of the fleet gets the same store.
     pub payload_ref_scope: Option<Arc<dyn autumn_harvest_sqlite::PayloadRefScope>>,
-    /// The admission gates of the control file. A fleet app sets it. Each
-    /// tenant or slot file reads it beside its own gates, as each Postgres
-    /// shard reads the one gate store. The control runtime reads its own
-    /// file, so it does not take this store.
+    /// The one gate store of a fleet app. Each tenant or slot file reads it
+    /// beside its own gates, as each Postgres shard reads the one gate
+    /// store. It is `fleet_gates` with a control database, else the gates
+    /// of the control file.
     pub gate_store: Option<Arc<dyn autumn_harvest_sqlite::GateStore>>,
+    /// The gates of a fleet app on its control database, which every host
+    /// shares. The control runtime reads them too, and moves the gates of
+    /// its own file to them at its open. `None` without a fleet or without
+    /// a control database file.
+    pub fleet_gates: Option<Arc<autumn_harvest_sqlite::FleetGateStore>>,
     /// The one circuit breaker registry of this process in slot mode. The
     /// control runtime and each slot runtime share it, as the shards of a
     /// Postgres worker process share one registry. So a force or a trip
@@ -300,6 +305,7 @@ impl Registry {
             history_archiver: None,
             payload_ref_scope: None,
             gate_store: None,
+            fleet_gates: None,
             circuit_breakers: None,
             codec_rotation_batch_size: autumn_harvest::codec_rotation::CODEC_ROTATION_DEFAULT_BATCH,
             metrics: Arc::new(autumn_harvest::telemetry::NoOpMetrics),

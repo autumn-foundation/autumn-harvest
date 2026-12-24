@@ -86,7 +86,9 @@ pub use admission::{
     ConcurrencyUsage, HeldBatch, HeldDebounce, MAX_THROTTLE_OVERRIDE_TTL, QuotaUsage,
     ThrottleBacklog, ThrottleBucket, ThrottleOverride,
 };
-pub use admission::{FileGateStore, GateStore, UNREAD_GATE_REASON};
+pub use admission::{
+    FLEET_GATES_DDL, FileGateStore, FleetGateStore, GateStore, UNREAD_GATE_REASON,
+};
 pub use admission::{admit_child, llm_budget};
 pub use batch_reset::{BATCH_RESET_MAX_COHORT, BatchResetReport, BatchResetRequest};
 pub use batch_start::{BatchStartReport, BatchStartRequest};

@@ -280,6 +280,7 @@ mod tests {
             fleet: Arc::new(OnceLock::new()),
             workers: Arc::new(OnceLock::new()),
             inbox: Arc::new(installed),
+            gates: Arc::new(OnceLock::new()),
             flags: HarvestApiState::new(),
         };
 

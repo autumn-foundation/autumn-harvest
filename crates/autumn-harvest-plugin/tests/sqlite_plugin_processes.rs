@@ -4767,7 +4767,7 @@ async fn a_front_gate_blocks_a_front_start_in_a_slot_file() {
             503,
             json!({ "error": "admission blocked", "gate_id": id, "reason": "hold" })
         ),
-        "the front start meets the gate of the control file"
+        "the front start meets the gate of the control route"
     );
     assert_eq!(
         workflow_ids_in(&slot_file(&client, ShardId::new(8192)), "conn_flow"),

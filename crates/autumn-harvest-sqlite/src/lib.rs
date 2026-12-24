@@ -1165,7 +1165,9 @@ pub use crate::external_task::{
     MAX_HANDOFF_LIMIT,
 };
 pub use crate::filter_expr::{FilterCmp, FilterColumn, FilterExpr, FilterValue};
-pub use crate::fleet_occupancy::{FleetOccupancy, ProbeScope, SlotFileOccupancy};
+pub use crate::fleet_occupancy::{
+    FleetOccupancy, ProbeScope, RemoteScheduleQueue, SlotFileOccupancy,
+};
 pub use crate::history_cache::DEFAULT_HISTORY_CACHE_BYTES;
 pub use crate::history_cap::HistoryCapReason;
 pub use crate::history_export::{
@@ -1203,15 +1205,15 @@ pub use crate::runtime::{
     AUTO_RESUME_ACTOR, ActivityBody, ActivitySpec, Admission, AdmittedUpdate,
     BATCH_RESET_MAX_COHORT, BatchAdmission, BatchResetReport, BatchResetRequest, BatchStartReport,
     BatchStartRequest, COMPLETION_DELIVERY_BATCH, ConcurrencyUsage, ContextActivityBody, ContextFn,
-    DebounceAdmission, DeliveryClaim, DeliveryReport, ExecutionOutcome, FileGateStore,
-    ForceFailActivityOutcome, GateStore, HeldBatch, HeldDebounce, LedgerActivityBody,
-    MAX_PAUSE_REASON_LEN, MAX_THROTTLE_OVERRIDE_TTL, PassReport, PausedWorkflowExecution,
-    PendingKind, PendingStart, ProgressSink, QuotaUsage, ResumedWorkflowExecution,
-    RetryActivityNowOutcome, RunCeilings, RunState, SignalDelivery, SignalWithStart,
-    SignalWithStartOutcome, SqliteRerunRequest, SqliteRuntime, StartOptions, StartOutcome,
-    ThrottleAdmission, ThrottleBacklog, ThrottleBucket, ThrottleOverride, TriggerTargetElsewhere,
-    UNREAD_GATE_REASON, UNSUPPORTED_FEATURE_ERROR_TYPE, UpdateWithStart, UpdateWithStartOutcome,
-    admission_producer_contract, deliver_write_ledger_claim,
+    DebounceAdmission, DeliveryClaim, DeliveryReport, ExecutionOutcome, FLEET_GATES_DDL,
+    FileGateStore, FleetGateStore, ForceFailActivityOutcome, GateStore, HeldBatch, HeldDebounce,
+    LedgerActivityBody, MAX_PAUSE_REASON_LEN, MAX_THROTTLE_OVERRIDE_TTL, PassReport,
+    PausedWorkflowExecution, PendingKind, PendingStart, ProgressSink, QuotaUsage,
+    ResumedWorkflowExecution, RetryActivityNowOutcome, RunCeilings, RunState, SignalDelivery,
+    SignalWithStart, SignalWithStartOutcome, SqliteRerunRequest, SqliteRuntime, StartOptions,
+    StartOutcome, ThrottleAdmission, ThrottleBacklog, ThrottleBucket, ThrottleOverride,
+    TriggerTargetElsewhere, UNREAD_GATE_REASON, UNSUPPORTED_FEATURE_ERROR_TYPE, UpdateWithStart,
+    UpdateWithStartOutcome, admission_producer_contract, deliver_write_ledger_claim,
 };
 pub use crate::schedule::{
     DecisionFilter, ScheduleDecision, ScheduleOverride, ScheduleSummary, ScheduleTrigger,

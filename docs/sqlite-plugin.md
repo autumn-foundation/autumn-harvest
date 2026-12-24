@@ -823,12 +823,12 @@ Each file is one shard, and each row names the shard of its file:
   A file that fails a write is a `503`, and a retry converges. A calendar
   made before this change is in the control file only. Create it again to
   copy it to each slot file, then replace its dates.
-- **The admission gates live in the control file.** Postgres keeps its
-  gates in one store on the default shard, and a start on each shard reads
-  that store. So a gate write goes to the control file only, and the list
-  shows each gate once. Each start producer of a slot file reads the gates
-  of the control file in its start transaction. A slot file matches a
-  `shard_id` gate with its slot. A control file that does not answer fails
+- **The admission gates live on the control database.** Postgres keeps
+  its gates in one store on the default shard, and a start on each shard
+  reads that store. So a gate write goes to the control database only, and
+  the list shows each gate once. Each start producer of a slot file reads
+  those gates in its start transaction. A slot file matches a `shard_id`
+  gate with its slot. A control database that does not answer fails
   closed, as on Postgres. See [Admission gates](#admission-gates).
 - **Some routes stay on one file.** The batch operations, the canary
   probes and the preflight checks read and write the file of the request.
@@ -919,10 +919,15 @@ goes through the control inbox, and the owner applies it. A redelivery of
 the message starts no second run. The HTTP start routes still answer `421`.
 
 The control Harvest file does not move with a slot. Each host drives the
-control file of its own volume (#2948). So an admission gate binds the
-slot files that the host of its control file drives. Postgres keeps one
-gate store for every shard. Create a gate on each host until the control
-file moves.
+control file of its own volume (#2948). So the admission gates of a fleet
+live on the control database, which every host shares, as Postgres keeps
+them on the default shard. A gate that one host creates binds the slot
+files of every host, and each host lists the same gates with the same ids.
+A host that is down reads the gates at its boot. A create or a lift that
+the control database refuses answers `503`, and no host applies it. A
+retry then applies it once. A host that cannot read the control database
+fails closed, as each producer does on Postgres. See
+[Admission gates](sqlite-backend.md#admission-gates).
 
 A fork or a rerun with a caller-chosen `workflow_id` reads every other slot
 file for a live run of that key, as Postgres reads every other shard. A slot
@@ -2378,16 +2383,23 @@ write the Postgres audit rows. The gates are rows of the Harvest file, so a
 gate binds each process on the file, and it survives a restart.
 
 Postgres keeps its gates in one store, and a start on each shard reads it.
-A fleet app keeps them in the control file. Each slot file and each tenant
-file reads the gates of the control file beside its own gates. So a gate of
-the control route binds a start that lands in any file, a front start too.
-A gate of a `/tenants/{key}/..` route stays in that tenant file, and binds
-that file only. A control file that does not answer fails closed, as on
+A fleet app keeps them in `harvest_fleet_admission_gates` on the control
+database, which each host and each process of the fleet shares. Each slot
+file, each tenant file and the control file reads those gates beside its
+own gates. So a gate of the control route binds a start that lands in any
+file of any host, a front start too. Each host lists the same gates with
+the same ids. At its open, the control file moves the gates of an older
+build to the control database, with their ids. A fleet app with no
+control database file keeps its gates in the control file. A gate of a
+`/tenants/{key}/..` route stays in that tenant file, and binds that file
+only. A create or a lift that the control database refuses answers `503`
+and writes a failed audit row for a create. No host applies it, and a
+retry applies it once. A store that does not answer fails closed, as on
 Postgres. A fresh start answers `503` with the nil gate id. A schedule
 fire waits for the next tick. A throttle fire, a completion trigger and its
 relay match the gates of their own file and of the last good read of the
-control file, and go on. A Postgres replica matches its cached gates the
-same way.
+store, and go on. A Postgres replica matches its cached gates the same
+way.
 
 - `GET /admin/gates` lists each gate that is not lifted, expired gates too.
   Its `producers` block holds the Postgres contract entry of each start
@@ -2405,8 +2417,11 @@ takes the queue of the schedule, and a rerun or a fork the queue of its
 source. A completion trigger takes the queue of the trigger, else the
 queue of the schedule of its target. In slot mode that schedule is in the
 default slot file, and a trigger of another slot file reads it there, as
-Postgres reads the default shard. With ownership on, a default slot of
-another host cannot be read, so such a trigger takes `default`. A DAG
+Postgres reads the default shard. With ownership on, the read of a default
+slot of another host goes through the control inbox, and that host answers
+from a reader of the file. An owner that does not answer within two
+seconds is a lookup error, so the trigger takes `default`, as on Postgres.
+A DAG
 schedule takes the declared queue of the DAG, an operator cadence
 included. A gate on `billing` refuses a start
 on `billing` and admits a start on `default`. Its shard is the slot of a
