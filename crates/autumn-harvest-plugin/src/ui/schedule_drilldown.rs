@@ -349,7 +349,30 @@ pub(super) async fn schedule_runs_ui(
     Query(params): Query<ScheduleRunsUiParams>,
 ) -> Result<Markup, AutumnError> {
     let (row, shard_id) = load_schedule_for_drilldown(&api_state, &id_str).await?;
+    let schedule_id = row.id;
+    schedule_runs_page(&row, shard_id, &params, |runs_params| {
+        crate::api::load_schedule_runs(&api_state, schedule_id, runs_params)
+    })
+    .await
+}
 
+/// The run history page of `row`. Both backends render it.
+///
+/// `load` reads one page of runs with the parsed query. The query parser,
+/// the limit fallback and the render are shared, so the page answers alike
+/// on each backend.
+pub async fn schedule_runs_page<F, Fut>(
+    row: &HarvestSchedule,
+    shard_id: ShardId,
+    params: &ScheduleRunsUiParams,
+    load: F,
+) -> Result<Markup, AutumnError>
+where
+    F: FnOnce(crate::schedule_runs::ScheduleRunsParams) -> Fut,
+    Fut: std::future::Future<
+            Output = Result<crate::schedule_runs::ScheduleRunsResponse, AutumnError>,
+        >,
+{
     // `limit` is parsed here, ahead of the endpoint's own parser below. A
     // non-numeric value then degrades to the default, instead of ever
     // reaching `from_query_pairs` as bad input. This matches how the list
@@ -399,9 +422,9 @@ pub(super) async fn schedule_runs_ui(
             .map(str::to_string),
     };
 
-    let response = crate::api::load_schedule_runs(&api_state, row.id, runs_params).await?;
+    let response = load(runs_params).await?;
     Ok(render_schedule_runs_page(
-        &row,
+        row,
         shard_id,
         &response,
         &view,

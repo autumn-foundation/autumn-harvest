@@ -71,13 +71,29 @@ async fn backfill(
     headers: HeaderMap,
     Json(request): Json<ScheduleBackfillRequest>,
 ) -> Result<Json<Value>, AutumnError> {
+    backfill_body(&state, id, &headers, request, ROUTE)
+        .await
+        .map(Json)
+}
+
+/// Run one backfill of the schedule `id`. Return the Postgres body.
+///
+/// The JSON route and the backfill form call it. `route` names the caller
+/// in the audit row, as on Postgres.
+pub(super) async fn backfill_body(
+    state: &ApiState,
+    id: String,
+    headers: &HeaderMap,
+    request: ScheduleBackfillRequest,
+    route: &str,
+) -> Result<Value, AutumnError> {
     let schedule = crate::api::parse_uuid(&id, "schedule id")?;
     if request.to < request.from {
         return Err(AutumnError::bad_request_msg(
             "backfill 'to' must be at or after 'from'",
         ));
     }
-    let (actor, source, _) = crate::api::audit_context(&headers, &state.flags);
+    let (actor, source, _) = crate::api::audit_context(headers, &state.flags);
     let handle = state.handle()?;
     let write = BackfillSchedule {
         schedule,
@@ -103,15 +119,15 @@ async fn backfill(
         operation: OP_SCHEDULE_BACKFILL,
         target_type: TARGET_SCHEDULE,
         target_id: Some(&target),
-        route: ROUTE,
+        route,
     };
     let audit_status = if complete {
         STATUS_SUCCEEDED
     } else {
         STATUS_FAILED
     };
-    audit_row(&state, &headers, &row, audit_status, summary, None).await;
-    Ok(Json(body))
+    audit_row(state, headers, &row, audit_status, summary, None).await;
+    Ok(body)
 }
 
 /// The Postgres response of `done`.

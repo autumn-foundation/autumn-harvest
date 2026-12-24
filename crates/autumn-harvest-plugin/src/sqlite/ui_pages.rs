@@ -11,6 +11,8 @@
 //!   signal.
 //! - `ui/dead-letters`: the dead-letter list and its summary view.
 //! - `ui/workers`: the worker fleet and the paused queue banner.
+//! - `ui/schedules/{id}/runs` and `ui/schedules/{id}/backfill`: the run
+//!   history and the backfill form of one schedule.
 //! - `ui/admin/gates`: the admission gates and their lift form.
 //! - `ui/assets/live.js`: the live refresh script of the Postgres pages.
 //!
@@ -23,6 +25,7 @@ mod actions;
 mod dags;
 mod dead_letters;
 mod gates;
+mod schedule_drilldowns;
 mod schedules;
 mod timeline;
 mod workers;
@@ -41,8 +44,9 @@ use crate::api::HarvestApiState;
 
 /// The routes of these pages, relative to the API mount.
 ///
-/// The admin gates follow the Postgres router: the DAG retry, the
-/// terminate form, the gate lift and the dead-letter list need an admin.
+/// The admin gates follow the Postgres router. The DAG retry, the
+/// terminate form and the gate lift need an admin. So do the schedule run
+/// history and the dead-letter list.
 pub(super) fn routes(flags: &HarvestApiState) -> Router<ApiState> {
     let admin = middleware::from_fn_with_state(flags.clone(), crate::api::require_harvest_admin);
     Router::new()
@@ -74,6 +78,14 @@ pub(super) fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         .route("/ui/workflows/{id}/pause", post(actions::pause))
         .route("/ui/workflows/{id}/resume", post(actions::resume))
         .route("/ui/workflows/{id}/signal", post(actions::signal))
+        .route(
+            "/ui/schedules/{id}/runs",
+            get(schedule_drilldowns::runs).route_layer(admin.clone()),
+        )
+        .route(
+            "/ui/schedules/{id}/backfill",
+            get(schedule_drilldowns::backfill_form).post(schedule_drilldowns::backfill),
+        )
         .route("/ui/workers", get(workers::list))
         .route("/ui/assets/live.js", get(crate::ui::live_script))
         .route("/ui/admin/gates", get(gates::list))

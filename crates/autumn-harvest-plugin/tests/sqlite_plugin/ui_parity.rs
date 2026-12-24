@@ -1323,3 +1323,237 @@ async fn ui_gate_lift_requires_admin() {
     let page = get(&client, "/ui/admin/gates").await;
     assert_eq!(page.status, 200, "{page:?}");
 }
+
+// ── Schedule run history and backfill ────────────────────────────────────────
+
+/// The audit route of the backfill form.
+const BACKFILL_UI_ROUTE: &str = "POST /ui/schedules/{id}/backfill";
+
+/// A daily window of three slots, as a form body.
+const THREE_DAYS: &str = "from=2026-01-01T00%3A00%3A00Z&to=2026-01-03T23%3A00%3A00Z";
+
+/// Create a daily schedule of `ui_payment` at 09:00. Return its id.
+async fn daily_schedule(client: &TestClient) -> String {
+    let created = post(
+        client,
+        "/admin/schedules/workflow",
+        &json!({
+            "workflow_name": "ui_payment",
+            "schedule_expr": "cron:0 9 * * *",
+            "jitter_secs": 0,
+            "input": 1,
+            "overlap_policy": "allow_all",
+        }),
+    )
+    .await;
+    assert_eq!(created.status, 201, "{created:?}");
+    created.json()["id"].as_str().unwrap().to_owned()
+}
+
+/// The runs of the schedule `id` with the `backfill` origin.
+async fn backfill_runs(client: &TestClient, id: &str) -> Vec<Value> {
+    let runs = get(
+        client,
+        &format!("/admin/schedules/{id}/runs?origin=backfill"),
+    )
+    .await;
+    assert_eq!(runs.status, 200, "{runs:?}");
+    runs.json()["runs"].as_array().cloned().expect("runs")
+}
+
+/// Twin of `ui_schedules_backfill_form_previews_then_dispatches`. The form
+/// runs a dry run first, then dispatches and lands on the run history.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_schedules_backfill_form_previews_then_dispatches() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let id = daily_schedule(&client).await;
+
+    let form = get(&client, &format!("/ui/schedules/{id}/backfill")).await;
+    assert_eq!(form.status, 200, "{form:?}");
+    for needle in [
+        "name=\"from\"",
+        "name=\"to\"",
+        "name=\"stage\" value=\"preview\"",
+    ] {
+        assert!(form.text.contains(needle), "{needle}: {form:?}");
+    }
+    assert_eq!(backfill_runs(&client, &id).await.len(), 0);
+
+    let path = format!("/ui/schedules/{id}/backfill");
+    let preview = post_form(&client, &path, &format!("{THREE_DAYS}&stage=preview")).await;
+    assert_eq!(preview.status, 200, "{preview:?}");
+    for needle in [
+        "Confirm backfill",
+        "Planned slots",
+        "name=\"stage\" value=\"commit\"",
+    ] {
+        assert!(preview.text.contains(needle), "{needle}: {preview:?}");
+    }
+    assert_eq!(backfill_runs(&client, &id).await.len(), 0);
+
+    let commit = post_form(&client, &path, &format!("{THREE_DAYS}&stage=commit")).await;
+    assert_eq!(commit.status, 303, "{commit:?}");
+    let location = commit.location.clone().unwrap_or_default();
+    assert!(
+        location.starts_with(&format!("../../schedules/{id}/runs?flash=")),
+        "{location}"
+    );
+    let runs = backfill_runs(&client, &id).await;
+    assert_eq!(runs.len(), 3, "{runs:?}");
+
+    let rows = audit_rows(&client, autumn_harvest::audit::OP_SCHEDULE_BACKFILL).await;
+    let ui_rows: Vec<&Value> = rows
+        .iter()
+        .filter(|row| row["route_or_command"] == BACKFILL_UI_ROUTE)
+        .collect();
+    assert_eq!(ui_rows.len(), 2, "{rows:?}");
+    for row in ui_rows {
+        assert_eq!(row["source"], "ui", "{row}");
+        assert_eq!(row["target_id"], id.as_str(), "{row}");
+    }
+
+    let exec = runs[0]["execution_id"].as_str().unwrap().to_owned();
+    wait_state(&client, &exec, "COMPLETED").await;
+    assert_replays(&client, &exec, __autumn_workflow_info_ui_payment()).await;
+}
+
+/// Twin of `ui_schedules_backfill_flash_renders_on_the_run_history`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_schedules_backfill_flash_renders_on_the_run_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let id = daily_schedule(&client).await;
+    let path = format!("/ui/schedules/{id}/backfill");
+    let commit = post_form(&client, &path, &format!("{THREE_DAYS}&stage=commit")).await;
+    assert_eq!(commit.status, 303, "{commit:?}");
+    let location = commit.location.unwrap_or_default();
+    let rest = location
+        .strip_prefix("../../")
+        .unwrap_or_else(|| panic!("unexpected redirect: {location}"));
+    let followed = get(&client, &format!("/ui/{rest}")).await;
+    assert_eq!(followed.status, 200, "{followed:?}");
+    assert!(
+        followed.text.contains("Backfill dispatched 3 of 3"),
+        "{followed:?}"
+    );
+    for nominal in ["2026-01-01 09:00:00 UTC", "2026-01-03 09:00:00 UTC"] {
+        assert!(followed.text.contains(nominal), "{nominal}: {followed:?}");
+    }
+}
+
+/// Twins of `ui_schedules_backfill_rejects_a_malformed_window` and
+/// `ui_schedules_backfill_validates_and_caps_max_count`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_schedules_backfill_rejects_a_malformed_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let id = daily_schedule(&client).await;
+    let path = format!("/ui/schedules/{id}/backfill");
+
+    let malformed = post_form(&client, &path, "from=yesterday&to=today&stage=preview").await;
+    assert_eq!(malformed.status, 200, "{malformed:?}");
+    assert!(
+        malformed.text.contains("Backfill not started"),
+        "{malformed:?}"
+    );
+    assert!(malformed.text.contains("RFC 3339"), "{malformed:?}");
+
+    let inverted = post_form(
+        &client,
+        &path,
+        "from=2026-08-02T00%3A00%3A00Z&to=2026-08-01T00%3A00%3A00Z&stage=preview",
+    )
+    .await;
+    assert_eq!(inverted.status, 200, "{inverted:?}");
+    assert!(inverted.text.contains("at or after"), "{inverted:?}");
+
+    let lots = post_form(&client, &path, &format!("{THREE_DAYS}&max_count=lots")).await;
+    assert_eq!(lots.status, 200, "{lots:?}");
+    assert!(lots.text.contains("invalid max count"), "{lots:?}");
+    assert!(lots.text.contains("value=\"lots\""), "{lots:?}");
+
+    let wide = post_form(
+        &client,
+        &path,
+        "from=1990-01-01T00%3A00%3A00Z&to=2030-01-01T00%3A00%3A00Z&max_count=100000000",
+    )
+    .await;
+    assert_eq!(wide.status, 200, "{wide:?}");
+    assert!(
+        wide.text.contains("Backfill not started") || wide.text.contains("Confirm backfill"),
+        "{wide:?}"
+    );
+    assert_eq!(backfill_runs(&client, &id).await.len(), 0);
+}
+
+/// Twin of `ui_schedules_backfill_without_a_stage_defaults_to_the_dry_run`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_schedules_backfill_without_a_stage_defaults_to_the_dry_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let id = daily_schedule(&client).await;
+    let path = format!("/ui/schedules/{id}/backfill");
+    let bare = post_form(&client, &path, THREE_DAYS).await;
+    assert_eq!(bare.status, 200, "{bare:?}");
+    assert!(bare.text.contains("Confirm backfill"), "{bare:?}");
+    assert_eq!(backfill_runs(&client, &id).await.len(), 0);
+}
+
+/// Twins of `ui_schedules_runs_invalid_limit_redisplays_form_instead_of_aborting_page`
+/// and `ui_schedules_runs_zero_limit_clamps_instead_of_aborting_page`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_schedules_runs_page_keeps_the_filters_on_a_bad_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let id = daily_schedule(&client).await;
+
+    let bad = get(
+        &client,
+        &format!("/ui/schedules/{id}/runs?limit=not-a-number&origin=scheduled"),
+    )
+    .await;
+    assert_eq!(bad.status, 200, "{bad:?}");
+    assert!(bad.text.contains("value=\"scheduled\" selected"), "{bad:?}");
+    assert!(bad.text.contains("role=\"alert\""), "{bad:?}");
+    assert!(bad.text.contains("not-a-number"), "{bad:?}");
+
+    let zero = get(&client, &format!("/ui/schedules/{id}/runs?limit=0")).await;
+    assert_eq!(zero.status, 200, "{zero:?}");
+    assert!(!zero.text.contains("role=\"alert\""), "{zero:?}");
+}
+
+/// An unknown schedule is a `404` and a malformed id a `400`, on both
+/// drill-downs.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_schedules_drilldowns_refuse_an_unknown_or_malformed_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let unknown = uuid::Uuid::new_v4();
+    for leaf in ["runs", "backfill"] {
+        let missing = get(&client, &format!("/ui/schedules/{unknown}/{leaf}")).await;
+        assert_eq!(missing.status, 404, "{leaf}: {missing:?}");
+        let malformed = get(&client, &format!("/ui/schedules/not-a-uuid/{leaf}")).await;
+        assert_eq!(malformed.status, 400, "{leaf}: {malformed:?}");
+    }
+    let posted = post_form(
+        &client,
+        &format!("/ui/schedules/{unknown}/backfill"),
+        THREE_DAYS,
+    )
+    .await;
+    assert_eq!(posted.status, 404, "{posted:?}");
+}
+
+/// Twin of `ui_schedules_drilldown_auth_matches_the_api_routes`. The run
+/// history needs an admin. The backfill form does not, as on Postgres.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_schedules_drilldown_auth_matches_the_api_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app_with(dir.path(), "test");
+    let id = uuid::Uuid::new_v4();
+    let runs = get(&client, &format!("/ui/schedules/{id}/runs")).await;
+    assert_eq!(runs.status, 401, "{runs:?}");
+    let backfill = get(&client, &format!("/ui/schedules/{id}/backfill")).await;
+    assert_eq!(backfill.status, 404, "{backfill:?}");
+}

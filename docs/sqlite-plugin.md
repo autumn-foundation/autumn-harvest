@@ -1424,7 +1424,7 @@ stores, so it can be a subset of the Postgres body.
 | `GET /executions/{exec_id}/events/stream` | admin only. `Last-Event-ID`. See [Execution event stream](#execution-event-stream) |
 | `GET /admin/history/exports` | `workflow_name`, `state`, `state_group`, `updated_after`, `updated_before`, `shard_id`, `limit`, `payload_policy`, `max_bytes`. See [Batch history export](#batch-history-export) |
 | `GET /admin/history/export-sample` | admin only. `workflow_name`, `states`, `per_workflow`, `order`, `shard_id`, `payload_policy`, `max_bytes`. See [Replay sample export](#replay-sample-export) |
-| `GET /ui/workflows`, `/ui/workflows/{id}`, `/ui/schedules`, `/ui/dags`, `/ui/dead-letters`, `/ui/workers`, `/ui/admin/gates` | [Vantage](#vantage) |
+| `GET /ui/workflows`, `/ui/workflows/{id}`, `/ui/schedules`, `/ui/schedules/{id}/runs`, `/ui/schedules/{id}/backfill`, `/ui/dags`, `/ui/dead-letters`, `/ui/workers`, `/ui/admin/gates` | [Vantage](#vantage) |
 | `GET`/`POST /admin/tokens`, `DELETE /admin/tokens/{id}` | the Postgres handlers. See [Auth](#auth-tokens-roles-and-audit) |
 | `GET /admin/audit` | the Postgres handler and filters |
 | `GET`, `PUT`, `DELETE /admin/tls/key-exchange-policy` | admin only. See [TLS key exchange policy](#tls-key-exchange-policy) |
@@ -2738,6 +2738,11 @@ it under `{path}/tenants/{key}/ui`:
   fleet banner, the status, stale, shard and build filters, and the paused
   queue banner. The banner reads the holds of every file. A slot of a slot
   owner whose lease lapsed shows as a shard that the page cannot read.
+- `ui/schedules/{id}/runs`: the run history of one schedule. It needs an
+  admin, as on Postgres.
+- `ui/schedules/{id}/backfill`: the backfill form of one schedule. It runs
+  a dry run first, then dispatches and goes to the run history. Each stage
+  writes the Postgres audit row with the source `ui`.
 - `ui/admin/gates`: the admission gates that are not lifted. The lift form
   needs an admin. It lifts the gate with the actor `ui`, writes the
   Postgres audit row and goes back to the list.
@@ -2750,8 +2755,8 @@ passes the same-origin check and the #1802 mutation gate, as on Postgres.
 `maud` escapes every stored value.
 
 These Postgres pages do not serve here yet, and answer `501`: the build
-routing page, the run history and backfill pages of a schedule, and the
-reset, update and agent answer forms of the run page.
+routing page, and the reset, update and agent answer forms of the run
+page.
 The shared navigation still links to the build routing page.
 
 ### Where the contract differs
