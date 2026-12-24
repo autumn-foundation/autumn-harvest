@@ -1373,3 +1373,17 @@ their refusal on the driver. The front kept only the status and the text,
 so a quota refusal lost its field errors, its code and its type. The wire
 form now keeps the field errors and the problem kind, and the front builds
 the same error. Test: `a_rendered_refusal_keeps_the_problem_body_of_the_driver`.
+
+**An external task token of a slot-file run settles in slot mode.** The
+token routes read the control file only. So `/complete`, `/fail` and
+`/heartbeat` answered `404` for a run in a slot file, on the driver and
+through a front. Postgres finds a token on the shard of its run. A
+workflow now mints the token of an external activity on the shard of its
+run, as an execution id carries it. A token route reads the slot that the
+token names, then the control file. A token of an older build then reads
+each other slot file. A front forwards the settle to the driver of that
+file. A single-file deployment reads its one file, so an older token
+still settles. Tests: the `external_token_parity` module of the slot
+suite, `a_front_settles_the_token_of_a_run_in_a_slot_file`,
+`a_refused_front_settle_keeps_its_run_on_the_inbox_row` and
+`a_refused_front_signal_with_start_keeps_its_run_on_the_inbox_row`.

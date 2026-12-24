@@ -17,6 +17,8 @@
 //!                       ──► a slot of the set ──► that slot file, if it exists
 //!                       ──► any other slot ──► 404
 //! /workflows/by-id/{name}/{id}/.. ──► the hash slot, then every file
+//! /activities/external/{token}/.. ──► the slot that the token names
+//!                       ──► then the control file, then every other slot
 //! any other route ──► the control file
 //! ```
 //!
@@ -32,7 +34,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use autumn_harvest::ExecutionId;
 use autumn_harvest::debounce::resolve_debounce_key;
 use autumn_harvest::info::WorkflowInfo;
 use autumn_harvest::shard::{ShardPlacement, ShardRouter};
@@ -40,6 +41,8 @@ use autumn_harvest::shard_rules::{
     ResolvedRun, StartPlacementInput, fleet_slot_shards, plan_start_shard, select_resolved_run,
 };
 use autumn_harvest::types::ShardId;
+use autumn_harvest::{ExecutionId, ExternalActivityToken};
+use autumn_harvest_sqlite::ExternalHandoffFilter;
 use autumn_web::AppState;
 use autumn_web::db::fleet::{DatabaseFleet, FleetError};
 use autumn_web::error::AutumnError;
@@ -297,6 +300,8 @@ pub enum SlotRoute {
     },
     /// A route of the schedule `id`.
     Schedule(uuid::Uuid),
+    /// A settle or a heartbeat of the external token of a run.
+    Token(ExternalActivityToken),
 }
 
 /// The route of a request to the core path `path`.
@@ -318,6 +323,14 @@ pub fn route_of(method: &axum::http::Method, path: &str) -> SlotRoute {
         ["workflows" | "executions", id, ..] | ["dags", _, "runs", id, ..] => id
             .parse::<ExecutionId>()
             .map_or(SlotRoute::Control, SlotRoute::Exec),
+        [
+            "activities",
+            "external",
+            token,
+            "complete" | "fail" | "heartbeat",
+        ] if method == axum::http::Method::POST => token
+            .parse::<ExternalActivityToken>()
+            .map_or(SlotRoute::Control, SlotRoute::Token),
         ["dags", name, "trigger"] if method == axum::http::Method::POST => {
             SlotRoute::DagStart(decode(name))
         }
@@ -449,6 +462,98 @@ pub async fn locate_schedule(
          read here: {}",
         uninspected.join("; ")
     )))
+}
+
+/// A file that a token route reads to find its token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenProbe {
+    /// The control file.
+    Control,
+    /// The file of a slot.
+    Slot(FleetDbKey),
+}
+
+/// The files that a token route reads for `token`, in order.
+///
+/// A workflow mints its token on the slot of its run. So the slot that the
+/// token names goes first, and a token of a slot run costs one read. The
+/// control file goes next: it holds the runs with an `UNENCODED` id. A
+/// token of an older build has random bits in place of a slot. So each
+/// other slot goes last, as each Postgres shard is read for a token.
+pub fn token_probes(slots: &[ShardId], token: ExternalActivityToken) -> Vec<TokenProbe> {
+    let named = key_of(slots, token.shard());
+    let mut probes = Vec::with_capacity(slots.len() + 1);
+    probes.extend(named.clone().map(TokenProbe::Slot));
+    probes.push(TokenProbe::Control);
+    probes.extend(
+        slots
+            .iter()
+            .filter_map(|slot| key_of(slots, *slot))
+            .filter(|key| named.as_ref() != Some(key))
+            .map(TokenProbe::Slot),
+    );
+    probes
+}
+
+/// Find the file that holds the external token `token`.
+///
+/// The files go in the order of [`token_probes`]. A slot with no file holds
+/// no token. A standby process has no `control`, so it reads the slot
+/// files only. `None` means that no file holds the token and that each
+/// file answered. The control file then serves the route, and its handler
+/// answers the `404`.
+///
+/// # Errors
+///
+/// Returns the `503` of a file that cannot be read, so the route never
+/// answers a false `404`.
+pub async fn locate_token(
+    fleet: &HarvestFleet,
+    control: Option<&HarvestSqlite>,
+    token: ExternalActivityToken,
+) -> Result<Option<HarvestSqlite>, AutumnError> {
+    let Some((_, slots)) = fleet.slot_placement() else {
+        return Ok(None);
+    };
+    let mut uninspected: Vec<String> = Vec::new();
+    for probe in token_probes(slots, token) {
+        let (name, opened) = match probe {
+            TokenProbe::Control => match control {
+                Some(control) => ("control".to_owned(), Ok(control.clone())),
+                None => continue,
+            },
+            TokenProbe::Slot(key) => (key.to_string(), fleet.open_existing(&key).await),
+        };
+        match opened {
+            Ok(handle) => match holds_token(&handle, token).await {
+                Ok(true) => return Ok(Some(handle)),
+                Ok(false) => {}
+                Err(error) => uninspected.push(format!("{name}: {error}")),
+            },
+            Err(HarvestSqliteError::Fleet(FleetError::NotFound { .. })) => {}
+            Err(error) => uninspected.push(format!("{name}: {error}")),
+        }
+    }
+    if uninspected.is_empty() {
+        return Ok(None);
+    }
+    Err(AutumnError::service_unavailable_msg(format!(
+        "cannot resolve external task token {token} without risking a false 404: these \
+         files cannot be read here: {}",
+        uninspected.join("; ")
+    )))
+}
+
+/// Whether the file of `handle` holds the external token `token`.
+async fn holds_token(
+    handle: &HarvestSqlite,
+    token: ExternalActivityToken,
+) -> Result<bool, HarvestSqliteError> {
+    let filter = ExternalHandoffFilter::new().token(token).limit(1);
+    let rows = handle
+        .read(move |reader| reader.list_external_handoffs(&filter))
+        .await?;
+    Ok(!rows.is_empty())
 }
 
 /// Whether the file of `handle` holds the schedule `id`.
@@ -977,5 +1082,57 @@ impl StartFiles {
             (Some(fleet), Ok(exec)) => exec_file(fleet, &self.control, exec).await,
             _ => Ok(self.control.clone()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The slot set of four slots.
+    fn four() -> Vec<ShardId> {
+        fleet_slot_shards(4).expect("a slot count")
+    }
+
+    fn slot_key(slot: ShardId) -> FleetDbKey {
+        FleetDbKey::slot(u16::try_from(slot.as_i32()).expect("a slot")).expect("a slot key")
+    }
+
+    #[test]
+    fn a_token_route_reads_the_named_slot_then_the_control_file_then_each_other_slot() {
+        let slots = four();
+        let token = ExternalActivityToken::new_for_shard(slots[2]);
+        let mut want = vec![TokenProbe::Slot(slot_key(slots[2])), TokenProbe::Control];
+        want.extend(
+            [slots[0], slots[1], slots[3]]
+                .into_iter()
+                .map(|slot| TokenProbe::Slot(slot_key(slot))),
+        );
+        assert_eq!(token_probes(&slots, token), want);
+    }
+
+    #[test]
+    fn a_token_off_the_slot_set_reads_the_control_file_first() {
+        let slots = four();
+        for shard in [ShardId::UNENCODED, ShardId::new(7)] {
+            let probes = token_probes(&slots, ExternalActivityToken::new_for_shard(shard));
+            assert_eq!(probes.first(), Some(&TokenProbe::Control), "{shard}");
+            assert_eq!(probes.len(), slots.len() + 1, "{shard}");
+        }
+    }
+
+    #[test]
+    fn each_token_route_maps_to_its_token() {
+        let token = ExternalActivityToken::new_for_shard(ShardId::new(8192));
+        let post = axum::http::Method::POST;
+        for verb in ["complete", "fail", "heartbeat"] {
+            let path = format!("/activities/external/{token}/{verb}");
+            assert_eq!(route_of(&post, &path), SlotRoute::Token(token), "{verb}");
+        }
+        let get = axum::http::Method::GET;
+        let path = format!("/activities/external/{token}/complete");
+        assert_eq!(route_of(&get, &path), SlotRoute::Control);
+        let path = "/activities/external/not-a-token/complete";
+        assert_eq!(route_of(&post, path), SlotRoute::Control);
     }
 }

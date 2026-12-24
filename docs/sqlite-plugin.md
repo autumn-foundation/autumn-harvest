@@ -475,6 +475,15 @@ directory `app.harvest-slots`.
   mints each exec id on it. An id with no shard names the control file. A
   route under `{api}/workflows/{exec_id}/..` reads that one file, with no
   scan. An id on a slot outside the set is `404`.
+- **Each external task token names its file.** A workflow mints the token
+  of an external activity on the shard of its run, as Postgres does. A
+  token route, `{api}/activities/external/{token}/complete`, `/fail` or
+  `/heartbeat`, reads the slot that the token names first, then the
+  control file. A token of an older build names no slot, so the route
+  then reads each other slot file, as Postgres reads each shard. A front
+  forwards the settle to the driver of the file of the token. When a
+  file cannot be read and no other file holds the token, the route
+  answers `503`, never a false `404`.
 - **A by-id lookup reads the hash slot first.** A live run there answers.
   Otherwise the lookup reads each slot file and the control file. A live
   run wins, and the newest run answers next. When it finds no live run and
