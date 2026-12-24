@@ -16,6 +16,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use autumn_harvest::batch::{BatchAction, BatchFilter, BatchSubmission};
@@ -23,6 +24,7 @@ use autumn_harvest::payload_codec::{
     CODEC_ENVELOPE_KEY, CODEC_ENVELOPE_KID_KEY, CodecError, PayloadCodec, PayloadCodecs,
     is_codec_envelope,
 };
+use autumn_harvest::policy::{JitterPolicy, RetryPolicy};
 use autumn_harvest::prelude::*;
 use autumn_harvest::schedule_patch::WorkflowSchedulePatch;
 use autumn_harvest_sqlite::{Admission, ExecutionId, RunState, SqliteRuntime, StartOptions};
@@ -168,6 +170,40 @@ async fn bc_parent(ctx: &WorkflowContext, _input: Value) -> Result<Value, String
         .map_err(|e| e.to_string())
 }
 
+/// A retry policy of `attempts` attempts with no wait and no jitter.
+const fn quick_retry(attempts: u32) -> RetryPolicy {
+    RetryPolicy {
+        max_attempts: attempts,
+        initial_interval: Duration::ZERO,
+        backoff_coefficient: 1.0,
+        max_interval: Duration::ZERO,
+        non_retryable_errors: Vec::new(),
+        jitter: JitterPolicy::None,
+    }
+}
+
+/// The bodies of `bc_guarded` that ran.
+static GUARDED_RUNS: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts each body that runs, then returns the `tier` header.
+#[workflow(retry = quick_retry(3))]
+async fn bc_guarded(ctx: &WorkflowContext, _input: Value) -> Result<Value, String> {
+    GUARDED_RUNS.fetch_add(1, Ordering::SeqCst);
+    Ok(json!(ctx.header("tier")))
+}
+
+/// The bodies of `bc_retried` that ran.
+static RETRIED_RUNS: AtomicUsize = AtomicUsize::new(0);
+
+/// Fails its first attempt. The retry returns the `tier` header.
+#[workflow(retry = quick_retry(2))]
+async fn bc_retried(ctx: &WorkflowContext, _input: Value) -> Result<Value, String> {
+    if RETRIED_RUNS.fetch_add(1, Ordering::SeqCst) == 0 {
+        return Err("first attempt fails".to_owned());
+    }
+    Ok(json!(ctx.header("tier")))
+}
+
 // ── Fixtures ─────────────────────────────────────────────────────────────────
 
 fn temp_db() -> (tempfile::TempDir, std::path::PathBuf) {
@@ -187,6 +223,8 @@ fn runtime(path: &std::path::Path, codecs: PayloadCodecs) -> SqliteRuntime {
         bc_waiter_info(),
         bc_activity_info(),
         bc_parent_info(),
+        bc_guarded_info(),
+        bc_retried_info(),
     ] {
         rt.register_workflow(&info);
     }
@@ -775,4 +813,182 @@ async fn an_erasure_clears_the_encoded_headers() {
         )
         .unwrap();
     assert_eq!(stored, None);
+}
+
+/// Mirrors `a_workflow_whose_headers_cannot_decode_fails_and_never_runs` and
+/// `a_workflow_retry_is_skipped_when_the_headers_cannot_decode`. A run whose
+/// headers name a codec that no registry holds fails. Its body never runs,
+/// and no retry starts.
+#[tokio::test]
+async fn a_run_whose_headers_cannot_decode_fails_and_never_runs() {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path, column_codecs());
+    let exec = rt
+        .start_workflow_with_options("bc_guarded", json!({}), options())
+        .unwrap()
+        .exec_id;
+    raw(&path)
+        .execute(
+            "UPDATE harvest_executions SET context_headers = ?1 WHERE exec_id = ?2",
+            [foreign_envelope(), exec.to_string()],
+        )
+        .unwrap();
+
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::Failed(_)), "{state:?}");
+    rt.run_until_idle().await.unwrap();
+    assert_eq!(
+        GUARDED_RUNS.load(Ordering::SeqCst),
+        0,
+        "the body never runs"
+    );
+    let stored = cell(
+        &path,
+        &format!("SELECT state FROM harvest_executions WHERE exec_id = '{exec}'"),
+    );
+    assert_eq!(stored, "FAILED");
+    let retries: i64 = raw(&path)
+        .query_row("SELECT COUNT(*) FROM harvest_executions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(retries, 1, "no retry starts without the headers");
+}
+
+/// Mirrors `a_workflow_retry_keeps_the_headers_one_layer_deep`.
+#[tokio::test]
+async fn a_workflow_retry_keeps_the_headers_one_layer_deep() {
+    let (_dir, path) = temp_db();
+    let codecs = column_codecs();
+    let mut rt = runtime(&path, codecs.clone());
+    let exec = rt
+        .start_workflow_with_options("bc_retried", json!({}), options())
+        .unwrap()
+        .exec_id;
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::Failed(_)), "{state:?}");
+    let retry: String = raw(&path)
+        .query_row(
+            "SELECT exec_id FROM harvest_executions WHERE exec_id <> ?1",
+            [exec.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let retry: ExecutionId = retry.parse().unwrap();
+    let cell = stored_headers(&path, retry);
+    assert_envelope(&cell, "reverse", "retry headers");
+    assert_eq!(
+        codecs.decode_payload(&cell).unwrap(),
+        json!(headers()),
+        "one layer"
+    );
+    assert_eq!(
+        completed(&mut rt, retry).await,
+        json!(format!("{PLAIN}tier"))
+    );
+}
+
+/// Mirrors `an_undecodable_batch_job_stays_pending_and_sends_no_signal`.
+#[tokio::test]
+async fn an_undecodable_batch_job_stays_pending_and_sends_no_signal() {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path, column_codecs());
+    let exec = rt.start_workflow("bc_waiter", json!({})).unwrap();
+    rt.run_until_blocked(exec).await.unwrap();
+    let id = rt.submit_batch_job(&signal_job()).unwrap();
+    raw(&path)
+        .execute(
+            "UPDATE harvest_batch_jobs SET signal_payload_json = ?1",
+            [foreign_envelope()],
+        )
+        .unwrap();
+
+    rt.run_until_idle().await.unwrap();
+    assert_eq!(rt.batch_job(id).unwrap().unwrap().status, "Pending");
+    let signals: i64 = raw(&path)
+        .query_row("SELECT COUNT(*) FROM harvest_signals", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(signals, 0, "no signal is sent");
+}
+
+/// Mirrors `a_cancel_batch_job_runs_without_the_key_for_its_unused_payload`.
+/// A cancel job that an older writer stored with a payload runs. The
+/// executor never reads that payload.
+#[tokio::test]
+async fn a_cancel_batch_job_runs_without_the_key_for_its_unused_payload() {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path, column_codecs());
+    let exec = rt.start_workflow("bc_waiter", json!({})).unwrap();
+    rt.run_until_blocked(exec).await.unwrap();
+    let id = rt
+        .submit_batch_job(&BatchSubmission {
+            action: BatchAction::Cancel,
+            signal_name: None,
+            signal_payload: None,
+            ..signal_job()
+        })
+        .unwrap();
+    raw(&path)
+        .execute(
+            "UPDATE harvest_batch_jobs SET signal_payload_json = ?1",
+            [foreign_envelope()],
+        )
+        .unwrap();
+
+    rt.run_until_idle().await.unwrap();
+    assert_eq!(rt.batch_job(id).unwrap().unwrap().status, "Completed");
+    let stored = cell(
+        &path,
+        &format!("SELECT state FROM harvest_executions WHERE exec_id = '{exec}'"),
+    );
+    assert_eq!(stored, "CANCELLED");
+}
+
+/// Mirrors `a_schedule_input_that_cannot_decode_never_starts_a_run`. A bad
+/// row never fails the pass. The slot stays due, and a restored key fires
+/// it.
+#[tokio::test]
+async fn a_schedule_input_that_cannot_decode_never_starts_a_run() {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path, column_codecs());
+    rt.upsert_schedule(&interval_schedule("bc_echo", secret("schedule")))
+        .unwrap();
+    let stored = (
+        cell(&path, "SELECT input_json FROM harvest_schedules"),
+        cell(&path, "SELECT effective_json FROM harvest_schedules"),
+    );
+    let mut effective: Value = serde_json::from_str(&stored.1).unwrap();
+    effective["input"] = serde_json::from_str(&foreign_envelope()).unwrap();
+    raw(&path)
+        .execute(
+            "UPDATE harvest_schedules SET input_json = ?1, effective_json = ?2",
+            [foreign_envelope(), effective.to_string()],
+        )
+        .unwrap();
+    let runs = |path: &std::path::Path| -> i64 {
+        raw(path)
+            .query_row("SELECT COUNT(*) FROM harvest_executions", [], |r| r.get(0))
+            .unwrap()
+    };
+
+    advance(&mut rt, 3_700_000);
+    rt.run_until_idle()
+        .await
+        .expect("a bad row never fails the pass");
+    assert_eq!(runs(&path), 0, "no run starts on ciphertext");
+    let now = jiff::Timestamp::now().as_millisecond() + 3_700_000;
+    let next: i64 = raw(&path)
+        .query_row("SELECT next_run_at FROM harvest_schedules", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(next <= now, "the slot stays due: {next} > {now}");
+
+    // Positive control: with the cells restored, the same slot fires.
+    raw(&path)
+        .execute(
+            "UPDATE harvest_schedules SET input_json = ?1, effective_json = ?2",
+            [stored.0, stored.1],
+        )
+        .unwrap();
+    rt.run_until_idle().await.unwrap();
+    assert_eq!(runs(&path), 1, "a restored key starts the run");
 }
