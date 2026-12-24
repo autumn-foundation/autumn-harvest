@@ -2090,6 +2090,41 @@ impl PayloadCodecs {
         value.map(|v| self.decode_column(v)).transpose()
     }
 
+    /// Whether a codec-column write stores ciphertext (issue #2043).
+    ///
+    /// Column encoding must be on. The codec of new writes must not be the
+    /// identity codec. With no keyed codec, the default codec encodes new
+    /// writes, so it counts.
+    #[must_use]
+    pub fn column_writes_encrypt(&self) -> bool {
+        self.column_encoding()
+            && self
+                .active_codec_id()
+                .unwrap_or_else(|| self.default_codec_id())
+                != "identity"
+    }
+
+    /// Whether the stored codec-column cell `stored` already holds `value`,
+    /// so that a write of `value` can keep the cell (issue #2043).
+    ///
+    /// Each encode takes a new nonce, so the check cannot compare bytes. It
+    /// decodes `stored` and compares the plaintext. A write that keeps the
+    /// cell needs no encode, so a converged write works while the encoder is
+    /// down.
+    ///
+    /// While writes encrypt, a cell in clear never matches. The write then
+    /// stores the value encoded.
+    ///
+    /// # Errors
+    ///
+    /// As [`PayloadCodecs::decode_column`], when `stored` does not decode.
+    pub fn stored_column_holds(&self, stored: &Value, value: &Value) -> HarvestResult<bool> {
+        if self.column_writes_encrypt() && !is_codec_envelope(stored) {
+            return Ok(false);
+        }
+        Ok(self.decode_column(stored)? == *value)
+    }
+
     /// [`PayloadCodecs::encode_column`] for a context header map
     /// (issue #2043). The whole map is one cell.
     ///

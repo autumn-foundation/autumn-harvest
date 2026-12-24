@@ -70,6 +70,10 @@ pub const ENCODE_COLUMN: &str = "harvest_encode_column";
 /// The SQL function that decodes one stored codec-column cell for a read.
 pub const DECODE_COLUMN: &str = "harvest_decode_column";
 
+/// The SQL function that tells whether a stored codec-column cell already
+/// holds a value. It returns `1` or `0`.
+pub const COLUMN_HOLDS: &str = "harvest_column_holds";
+
 /// The SQL function that encodes one event and offloads no field.
 pub const ENCODE_EVENT_INLINE: &str = "harvest_encode_event_inline";
 
@@ -137,7 +141,7 @@ pub fn install_with_store(
             })
             .transpose()
     })?;
-    let column_decoder = codecs;
+    let column_decoder = codecs.clone();
     conn.create_scalar_function(DECODE_COLUMN, 1, flags, move |ctx| {
         column_text(ctx)?
             .map(|text| {
@@ -146,6 +150,14 @@ pub fn install_with_store(
                     .map_err(user_error)
             })
             .transpose()
+    })?;
+    let column_matcher = codecs;
+    conn.create_scalar_function(COLUMN_HOLDS, 2, flags, move |ctx| {
+        let stored = json_argument(ctx, 0)?;
+        let value = json_argument(ctx, 1)?;
+        column_matcher
+            .stored_column_holds(&stored, &value)
+            .map_err(user_error)
     })?;
     Ok(())
 }
@@ -266,6 +278,12 @@ fn column_text<'a>(ctx: &'a Context<'_>) -> rusqlite::Result<Option<&'a str>> {
             format!("a codec column is {kind}, not text: {error}").into(),
         )
     })
+}
+
+/// The JSON text argument `index` of a column function, parsed.
+fn json_argument(ctx: &Context<'_>, index: usize) -> rusqlite::Result<serde_json::Value> {
+    let text: String = ctx.get(index)?;
+    serde_json::from_str(&text).map_err(|error| rusqlite::Error::UserFunctionError(error.into()))
 }
 
 /// A codec error as the `SQLite` error of a user function.
@@ -389,6 +407,38 @@ pub fn encode_value(
         .prepare_cached("SELECT harvest_encode_column(?1)")?
         .query_row([value.to_string()], |row| row.get(0))?;
     Ok(serde_json::from_str(&text)?)
+}
+
+/// Whether the stored codec-column cell `stored` already holds `value`, as
+/// the codec function of `conn` reads it.
+///
+/// The shared rule is `PayloadCodecs::stored_column_holds`, as on Postgres.
+/// A write that keeps a matching cell needs no encode.
+///
+/// The inner `Err` holds the error text of a cell that does not decode.
+///
+/// # Errors
+///
+/// Returns a persistence error that is not an error of the codec function.
+pub fn stored_cell_holds(
+    conn: &Connection,
+    stored: &serde_json::Value,
+    value: &serde_json::Value,
+) -> SqliteResult<Result<bool, String>> {
+    let holds = conn
+        .prepare_cached("SELECT harvest_column_holds(?1, ?2)")?
+        .query_row([stored.to_string(), value.to_string()], |row| row.get(0));
+    match holds {
+        Ok(holds) => Ok(Ok(holds)),
+        // The codec function reports its error as a plain `SQLITE_ERROR`.
+        // The statement is fixed, so no other plain error comes from it.
+        Err(rusqlite::Error::SqliteFailure(failure, message))
+            if failure.code == rusqlite::ErrorCode::Unknown =>
+        {
+            Ok(Err(message.unwrap_or_else(|| failure.to_string())))
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Decode one stored codec-column cell with the codec function of `conn`.

@@ -1555,3 +1555,19 @@ no change. Tests: `a_standby_decodes_an_encoded_override_input`,
 `a_remote_task_whose_headers_do_not_decode_fails_only_its_attempt`,
 `a_handoff_input_that_does_not_decode_keeps_the_dispatcher_list_whole` and
 `a_token_whose_input_does_not_decode_still_settles_in_slot_mode`.
+
+**A converged schedule upsert writes nothing on SQLite.** Postgres
+registration compares the decoded schedule input and skips a write that
+changes nothing. The SQLite upsert encoded the input on each call. So each
+registration rewrote the row, and an upsert failed while the encoder was
+down. The rule now lives in one place, `PayloadCodecs::stored_column_holds`.
+Postgres registration and the SQLite upsert both call it. A stored cell that
+holds its input keeps its bytes, and an unchanged row commits no write. A
+`PATCH` without an input keeps the stored envelope on both backends. The
+shared rule also counts a default codec that encrypts, so a row in clear
+becomes ciphertext at the next registration on Postgres too. Tests:
+`a_schedule_input_is_ciphertext_and_a_second_registration_writes_nothing`,
+`a_converged_schedule_registers_again_while_the_encoder_is_down`,
+`a_schedule_input_stored_in_clear_becomes_ciphertext_at_the_next_registration`,
+`a_schedule_patch_encodes_a_new_input_and_keeps_a_stored_one` and
+`stored_input_in_clear_reads_as_drift_under_an_encrypting_default_codec`.
