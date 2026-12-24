@@ -18,8 +18,8 @@
 //! - A requeued activity retry records `harvest.activity.retries`.
 //!
 //! This runtime records the same calls on the recorder of `set_metrics`.
-//! Each `queue` label is `default`, as for the other engine metrics of this
-//! runtime.
+//! Each run here starts on the queue `default`, so each `queue` label is
+//! `default`. The `queue_labels` suite covers a run on another queue.
 
 // The `#[workflow]` macro references its input param through expansion.
 #![allow(clippy::used_underscore_binding)]

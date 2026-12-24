@@ -27,7 +27,8 @@ use autumn_harvest::prelude::*;
 use autumn_harvest::telemetry::{MetricsRecorder, WorkflowStatus};
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest_sqlite::{
-    ActivitySpec, ExecutionFilter, ExecutionSummary, RunState, SqliteError, SqliteRuntime, Stored,
+    ActivitySpec, ExecutionFilter, ExecutionSummary, RunState, SqliteError, SqliteRuntime,
+    StartOptions, Stored,
 };
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
@@ -799,4 +800,26 @@ async fn the_list_filter_keeps_only_the_live_blocked_runs() {
     assert_eq!(clean.summary.nd_block_count, Stored::Value(0));
     let ended = rt.describe(stale).unwrap();
     assert_eq!(ended.summary.nd_block_count, Stored::Value(1));
+}
+
+/// A block counts on the queue of its run, as the Postgres worker labels it
+/// with the queue of its workflow task.
+#[tokio::test]
+async fn a_block_names_the_queue_of_its_run() {
+    let (_dir, path) = temp_db();
+    let spy = Arc::new(Spy::default());
+    let exec = {
+        let mut rt = v1(&path, &spy);
+        let exec = rt
+            .start_workflow_with_options(ND_WF, json!(0), StartOptions::new().queue("bulk"))
+            .unwrap()
+            .exec_id;
+        let state = rt.run_until_blocked_as_of(exec, t0()).await.unwrap();
+        assert!(matches!(state, RunState::WaitingTimer), "{state:?}");
+        exec
+    };
+    let mut rt = v2(&path, &spy);
+    expect_divergence(&mut rt, exec, at(3601)).await;
+
+    assert_eq!(spy.blocks(), vec![(ND_WF.to_string(), "bulk".to_string())]);
 }
