@@ -1387,3 +1387,16 @@ expired claims each tick. A `Starts` connector binding in the default
 `start_idempotency_parity` module of the SQLite plugin suite,
 `a_broker_coordinates_redelivery_on_another_process_starts_one_run` and
 `a_front_keyed_start_dedups_on_the_driver_process`.
+
+**Slot mode places a child on another slot file.** A `Distributed`,
+`Shard` or `ResidencyKey` child now resolves through the router of the
+parent file, as on a Postgres worker. Before, it failed with the `Config`
+refusal of a context with no router. A child of another slot gets one row
+of `harvest_cross_shard_children` in the parent file, and the parent
+transaction writes nothing else. The relay creates the child in the file
+of its slot, through its driver or the inbox. It pulls the terminal back,
+and moves a race-loser cancel and a parent-close cascade over the
+boundary. A runtime with no fleet fails the cycle closed and waits, as a
+Postgres worker with no pool for the target shard does. Tests: the
+`children` module of `sqlite_plugin_slots` and
+`a_child_of_another_slot_writes_only_its_row_to_the_parent_file`.

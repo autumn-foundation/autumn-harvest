@@ -689,6 +689,20 @@ by workflow id reports `ExternalCancelDelivered` only after a complete
 read of the files. [Requests between files](sqlite-backend.md#requests-between-files)
 has the rules.
 
+### Children in another slot file
+
+A `Distributed`, `Shard` or `ResidencyKey` child resolves through the
+router of its parent file, as on a Postgres worker. A child of another
+slot gets one row of `harvest_cross_shard_children` in the parent file, and
+the parent transaction writes nothing else. After each pass, a driver hands
+the due rows to the relay of the process. The relay creates the child in
+the file of its slot, through the driver of that file or through
+`harvest_fleet_inbox`. The owner of a slot with no file creates the file.
+The relay then pulls the terminal back, and moves a race-loser cancel and a
+parent-close cascade over the boundary. A slot that no host serves keeps
+the row pending, and the child never falls back to the parent file. See
+[Children in another slot file](sqlite-backend.md#children-in-another-slot-file).
+
 ### Schedules in slot mode
 
 Each slot file holds the code schedules that the Postgres shard rules give
@@ -2770,7 +2784,7 @@ fleet suite boots a tenant fleet. It covers each tenant's file and driver,
 the tenant routes, a close, a reopen and a delete.
 The slots suite, `sqlite_plugin_slots`, boots slot mode. It covers start
 placement on each start surface, exec-id and by-id routing, `421`, `503`,
-the layout row and a wake.
+the layout row, a wake and children placed on another slot file.
 The processes suite, `sqlite_plugin_processes`, runs two real processes on
 one slot fleet root. It covers the standby boot, one driver for each file,
 the crash takeover of a slot file and of the control file, and one
