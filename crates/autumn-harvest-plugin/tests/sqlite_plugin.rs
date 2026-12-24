@@ -166,6 +166,9 @@ mod replay_sample_parity;
 #[path = "sqlite_plugin/archived_history_parity.rs"]
 mod archived_history_parity;
 
+#[path = "sqlite_plugin/ui_parity.rs"]
+mod ui_parity;
+
 #[path = "sqlite_plugin/run_defaults_parity.rs"]
 mod run_defaults_parity;
 
