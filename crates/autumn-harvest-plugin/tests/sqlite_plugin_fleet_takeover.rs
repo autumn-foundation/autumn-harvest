@@ -146,6 +146,8 @@ struct Options<'a> {
     replica: bool,
     /// How far the clock of the host runs ahead of the wall clock.
     ahead: Duration,
+    /// The slot range that the host owns.
+    slots: &'a str,
 }
 
 impl<'a> Options<'a> {
@@ -154,7 +156,14 @@ impl<'a> Options<'a> {
             name,
             replica: true,
             ahead: Duration::ZERO,
+            slots: "0-16383",
         }
+    }
+
+    /// A host that owns the slot range `slots` only.
+    const fn owning(mut self, slots: &'a str) -> Self {
+        self.slots = slots;
+        self
     }
 
     /// A host whose clock sees the lease of a host on the wall clock as
@@ -228,8 +237,18 @@ fn plugin(control: &Path, replica: Option<TenantReplica>) -> HarvestPlugin {
     }
 }
 
-/// Boot a host that owns every slot, on the control database of `dir`.
+/// Boot a host on the control database of `dir`.
 fn boot(dir: &Path, options: &Options<'_>) -> Host {
+    boot_with(dir, options, |plugin| plugin)
+}
+
+/// Boot a host on the control database of `dir`. `extend` adds to its
+/// plugin.
+fn boot_with(
+    dir: &Path,
+    options: &Options<'_>,
+    extend: impl FnOnce(HarvestPlugin) -> HarvestPlugin,
+) -> Host {
     let name = options.name;
     let control_db = dir.join("control.db");
     let mut config = AutumnConfig::default();
@@ -239,7 +258,7 @@ fn boot(dir: &Path, options: &Options<'_>) -> Host {
             "mode": "slot",
             "root": dir.join(name).join("app-fleet").display().to_string(),
             "restore_missing": true,
-            "ownership": { "owner": name, "slots": ["0-16383"], "lease_secs": LEASE_SECS },
+            "ownership": { "owner": name, "slots": [options.slots], "lease_secs": LEASE_SECS },
         }))
         .expect("fleet config"),
     );
@@ -258,7 +277,7 @@ fn boot(dir: &Path, options: &Options<'_>) -> Host {
         .profile("dev")
         .with_clock(clock)
         .with_db(control_pool(&control_db))
-        .plugin(plugin(&control, replica))
+        .plugin(extend(plugin(&control, replica)))
         .build();
     Host { client }
 }
@@ -592,9 +611,8 @@ async fn ownership_without_a_harvest_replica_warns_at_boot() {
     let bare = boot(
         dir.path(),
         &Options {
-            name: "bare",
             replica: false,
-            ahead: Duration::ZERO,
+            ..Options::replicated("bare")
         },
     );
     let root = bare.harvest().database_fleet().root().to_path_buf();
@@ -615,4 +633,132 @@ async fn ownership_without_a_harvest_replica_warns_at_boot() {
         "a host with a replica does not warn"
     );
     shipped.close_all().await;
+}
+
+/// A connector start whose id hashes to a slot of another host.
+#[cfg(feature = "connectors")]
+mod connector {
+    use autumn_harvest_plugin::connector::{
+        IdempotencyMode, MappedMessage, MappingError, MessageCtx, MockSource, SourceBinding,
+    };
+    use autumn_harvest_plugin::sqlite::ExecutionFilter;
+    use autumn_harvest_sqlite::SqliteReader;
+
+    use super::*;
+
+    /// Completes with its input.
+    #[workflow]
+    async fn takeover_order(_ctx: &WorkflowContext, order: Value) -> Result<Value, String> {
+        Ok(order)
+    }
+
+    fn order_mapper(ctx: &MessageCtx) -> Result<MappedMessage, MappingError> {
+        let payload: Value = serde_json::from_slice(&ctx.raw_body)
+            .map_err(|e| MappingError::Deserialize(e.to_string()))?;
+        let order_id = payload["order_id"]
+            .as_str()
+            .ok_or_else(|| MappingError::Rejected("missing order_id".to_string()))?
+            .to_owned();
+        Ok(MappedMessage {
+            workflow_id: WorkflowId::new(order_id),
+            payload,
+        })
+    }
+
+    /// The runs of `takeover_order` in the file at `path`, read only.
+    fn orders_in(path: &Path) -> Vec<String> {
+        if !path.exists() {
+            return Vec::new();
+        }
+        SqliteReader::open(path)
+            .expect("reader")
+            .list_executions(&ExecutionFilter::new().workflow_name("takeover_order"))
+            .expect("list")
+            .executions
+            .iter()
+            .filter_map(|run| run.execution_id().map(|exec| exec.to_string()))
+            .collect()
+    }
+
+    /// Host `a` reads a broker message whose workflow id hashes to a slot
+    /// of host `b`. On Postgres any host starts a run on any shard. Here
+    /// `a` forwards the start through the inbox, and `b` applies it. A
+    /// redelivery of the message starts no second run, and no message goes
+    /// to the dead letters.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_connector_start_for_a_remote_slot_starts_one_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let (slot, key) = slot_key();
+        let source = Arc::new(MockSource::new("orders"));
+        let binding = SourceBinding::starts("orders", "orders", "takeover_order")
+            .map_raw(order_mapper)
+            .idempotency_mode(IdempotencyMode::BrokerCoordinates);
+        let extend = |plugin: HarvestPlugin| {
+            plugin
+                .workflows(workflows![takeover_order])
+                .connector(binding, Arc::clone(&source) as _)
+        };
+        let b = boot_with(
+            dir.path(),
+            &Options::replicated("host-b").owning("8192-16383"),
+            |plugin| plugin.workflows(workflows![takeover_order]),
+        );
+        let a = boot_with(
+            dir.path(),
+            &Options::replicated("host-a").owning("0-8191"),
+            extend,
+        );
+        assert_eq!(slot.as_i32(), 8192, "the slot of host b");
+
+        let router = router();
+        let id = (0..10_000)
+            .map(|n| format!("order-{n}"))
+            .find(|id| router.pick_for_new_workflow("takeover_order", id) == slot)
+            .expect("an id on the slot of b");
+        let body = json!({ "order_id": id }).to_string();
+        source.push_kafka(0, 1, body.as_bytes());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while source.acked().is_empty() {
+            assert!(
+                source.nacked_for_dead_letter().is_empty(),
+                "the message went to the dead letters"
+            );
+            assert!(Instant::now() < deadline, "the message is never acked");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // The broker delivers the same message again.
+        source.push_kafka(0, 1, body.as_bytes());
+        while source.acked().len() < 2 {
+            assert!(
+                source.nacked_for_dead_letter().is_empty(),
+                "the redelivery went to the dead letters"
+            );
+            assert!(Instant::now() < deadline, "the redelivery is never acked");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let runs = orders_in(&b.slot_file(&key));
+        assert_eq!(runs.len(), 1, "one run on the slot of b: {runs:?}");
+        assert!(
+            orders_in(&a.slot_file(&key)).is_empty(),
+            "a wrote no slot file of b"
+        );
+        let exec = &runs[0];
+        completed(&b.client, exec).await;
+        let harvest = b.harvest().open(&key).await.expect("open the slot on b");
+        let events = harvest
+            .history(exec.parse().expect("an execution id"))
+            .await
+            .expect("history");
+        let report = WorkflowReplayer::new()
+            .register(vec![takeover_order_info()])
+            .replay_from_events(events)
+            .await;
+        assert!(
+            matches!(report.status, ReplayStatus::ReplaySucceeded),
+            "{report}"
+        );
+        drop(harvest);
+        a.close_all().await;
+        b.close_all().await;
+    }
 }
