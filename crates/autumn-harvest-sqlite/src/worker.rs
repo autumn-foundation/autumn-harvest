@@ -182,7 +182,7 @@ pub async fn drain_ready(
         // breaker runs no body. An admitted task and a `FailFast` short
         // circuit record a start here. No other task does. See
         // [`breaker_admit`].
-        let ticket = match breaker_admit(conn, exec_id, &task, spec, owner, claim_now, sync)? {
+        let mut ticket = match breaker_admit(conn, exec_id, &task, spec, owner, claim_now, sync)? {
             BreakerAdmit::Run(ticket) => ticket,
             BreakerAdmit::Deferred | BreakerAdmit::Lost => continue,
             BreakerAdmit::Failed => {
@@ -198,6 +198,10 @@ pub async fn drain_ready(
         // it, so resolve it before the body runs.
         let max_attempts = resolved_max_attempts(&task, spec);
 
+        // A cell that does not decode ends the attempt before its body, as
+        // the Postgres `fail_attempt_before_handler` does. The breaker hears
+        // a cancel, not a failure. The downstream never got the call.
+        let before_body = decode_failure.is_some();
         let BodyRun {
             result,
             llm_calls,
@@ -205,7 +209,10 @@ pub async fn drain_ready(
             elapsed,
             silent,
         } = match decode_failure {
-            Some(failure) => BodyRun::refused(failure),
+            Some(failure) => {
+                ticket.cancel();
+                BodyRun::refused(failure)
+            }
             None => run_body(conn, exec_id, owner, &task, spec, claim_now, max_attempts).await?,
         };
         // A silent attempt times out with `Heartbeat`, as on Postgres. That
@@ -213,6 +220,7 @@ pub async fn drain_ready(
         // [`finalize_heartbeat_timeout`].
         if silent {
             ticket.finish(AttemptOutcome::RetryableFailure);
+            record_timed_out_attempt(owner, &task, elapsed, TimeoutType::Heartbeat);
             let finalize_now = failure_now();
             if finalize_heartbeat_timeout(conn, exec_id, &task, max_attempts, now, finalize_now)? {
                 produced = true;
@@ -222,7 +230,6 @@ pub async fn drain_ready(
             }
             continue;
         }
-        record_attempt(owner.metrics.as_ref(), &task.name, elapsed, &result);
 
         // Enforce the start-to-close timeout (#1069) when the scheduling command
         // set one (`start_to_close_override`, stored on the task row). A
@@ -267,6 +274,7 @@ pub async fn drain_ready(
         // `StartToClose`, as before.
         if let Some(timeout) = post_body_timeout(elapsed, &task, finalize_now) {
             ticket.finish(AttemptOutcome::RetryableFailure);
+            record_timed_out_attempt(owner, &task, elapsed, timeout.clone());
             finalize_activity_timeout(conn, exec_id, &task, timeout)?;
             produced = true;
             if settle_after_first_terminal {
@@ -275,6 +283,7 @@ pub async fn drain_ready(
             continue;
         }
 
+        record_attempt(owner, &task, elapsed, &result, before_body);
         ticket.finish(breaker_outcome(&task, &result));
         if finalize_body_result(
             conn,
@@ -478,24 +487,82 @@ pub async fn apply_remote(
 
 /// Record the duration and the outcome of one attempt that returned.
 ///
-/// The Postgres worker records both for each attempt whose handler
-/// returns, before it reads the result. An attempt that breaks its
-/// heartbeat timeout returns nothing, so it records neither.
+/// The shared [`emit_activity_attempt`] records them, as for each Postgres
+/// attempt. A failure also counts on `harvest.activity.failed`. Its
+/// `non_retryable` label follows the Postgres rule for the same path.
+/// A failure before the body follows the retry decision, as
+/// `fail_attempt_before_handler` does. A body failure keeps the flag of its
+/// payload, as `AttemptMetrics` does.
+///
+/// [`emit_activity_attempt`]: autumn_harvest::telemetry::emit_activity_attempt
 fn record_attempt(
-    metrics: &dyn autumn_harvest::telemetry::MetricsRecorder,
-    activity_name: &str,
+    owner: &RunOwner<'_>,
+    task: &ClaimedTask,
     elapsed: std::time::Duration,
     result: &Result<Value, String>,
+    before_body: bool,
+) {
+    let failure = result.as_ref().err().map(|error| {
+        let (error_type, typed, _) = autumn_harvest::failure::parse_error_payload(error);
+        let non_retryable = if before_body {
+            failure_is_non_retryable(task, error)
+        } else {
+            typed
+        };
+        (error_type, non_retryable)
+    });
+    emit_attempt(owner, &task.name, elapsed, failure.as_ref());
+}
+
+/// Record an attempt whose body ran past a timeout as a failed attempt.
+///
+/// The Postgres timeout enforcer records such an attempt with the error
+/// type of its timeout text. A worker that later reports the attempt
+/// records nothing.
+fn record_timed_out_attempt(
+    owner: &RunOwner<'_>,
+    task: &ClaimedTask,
+    elapsed: std::time::Duration,
+    timeout_type: TimeoutType,
+) {
+    let error = autumn_harvest::error::HarvestError::Timeout {
+        timeout_type,
+        task_name: task.name.clone(),
+    }
+    .to_string();
+    let (error_type, non_retryable, _) = autumn_harvest::failure::parse_error_payload(&error);
+    emit_attempt(
+        owner,
+        &task.name,
+        elapsed,
+        Some(&(error_type, non_retryable)),
+    );
+}
+
+/// Record one attempt of `activity_name` on the metrics of `owner`, with
+/// the build label of this worker.
+fn emit_attempt(
+    owner: &RunOwner<'_>,
+    activity_name: &str,
+    elapsed: std::time::Duration,
+    failure: Option<&(String, bool)>,
 ) {
     use autumn_harvest::telemetry::ActivityStatus;
-    let status = if result.is_ok() {
-        ActivityStatus::Completed
-    } else {
+    let status = if failure.is_some() {
         ActivityStatus::Failed
+    } else {
+        ActivityStatus::Completed
     };
-    let queue = crate::runtime::METRICS_QUEUE;
-    metrics.record_activity_completed(activity_name, queue, elapsed.as_secs_f64(), status);
-    metrics.record_activity_attempt(activity_name, queue, status);
+    let build = autumn_harvest::telemetry::build_id_label(owner.worker_build);
+    autumn_harvest::telemetry::emit_activity_attempt(
+        owner.metrics.as_ref(),
+        activity_name,
+        crate::runtime::METRICS_QUEUE,
+        build.as_ref(),
+        elapsed.as_secs_f64(),
+        status,
+        failure.map(|(error_type, non_retryable)| (error_type.as_str(), *non_retryable)),
+    );
 }
 
 /// How the commit of a claim reaches the disk.
@@ -598,8 +665,15 @@ fn session_gate(
         return Ok(session::Gate::Settled(true));
     }
     match spec {
-        None => session::run_reserved(conn, exec_id, task, owner.sessions, failure_now())
-            .map(session::Gate::Settled),
+        None => session::run_reserved(
+            conn,
+            exec_id,
+            task,
+            owner.sessions,
+            owner.codecs,
+            failure_now(),
+        )
+        .map(session::Gate::Settled),
         Some(_) if task.session_id.is_none() => Ok(session::Gate::Admit),
         Some(_) => session::admit_member(conn, exec_id, task, owner.sessions, failure_now()),
     }
@@ -1252,6 +1326,15 @@ impl BreakerTicket<'_> {
                 .on_result(&self.name, outcome, token, std::time::Instant::now());
         }
     }
+
+    /// Report that the call did not reach the downstream. A later
+    /// [`finish`](Self::finish) then reports nothing.
+    fn cancel(&mut self) {
+        if let Some(token) = self.token.take() {
+            self.breakers
+                .on_cancelled(&self.name, token, std::time::Instant::now());
+        }
+    }
 }
 
 impl Drop for BreakerTicket<'_> {
@@ -1384,8 +1467,19 @@ fn breaker_admit<'a>(
                     return Ok(BreakerAdmit::Lost);
                 }
                 append_start(&tx, exec_id, task, owner.sessions.worker_id)?;
-                finalize_within_tx(&tx, exec_id, task, 1, claim_now, claim_now, Err(error), &[])?;
+                finalize_within_tx(
+                    &tx,
+                    exec_id,
+                    task,
+                    1,
+                    claim_now,
+                    claim_now,
+                    Err(error.clone()),
+                    &[],
+                )?;
                 tx.commit()?;
+                // Postgres records this short circuit as a failed attempt.
+                record_attempt(owner, task, std::time::Duration::ZERO, &Err(error), true);
                 Ok(BreakerAdmit::Failed)
             }
         },
@@ -2368,12 +2462,10 @@ fn finalize_within_tx_with_writes(
     // A result over the offload threshold goes to the payload store, and
     // history keeps its reference. So the cap counts the reference and does
     // not apply, as on Postgres.
-    let cap = task
-        .dispatch
-        .max_result_bytes
-        .map_or(DEFAULT_MAX_ACTIVITY_RESULT_BYTES, |declared| {
-            declared.max(DEFAULT_MAX_ACTIVITY_RESULT_BYTES)
-        });
+    let cap = autumn_harvest::builder::raised_payload_cap(
+        task.dispatch.max_result_bytes,
+        DEFAULT_MAX_ACTIVITY_RESULT_BYTES,
+    );
     let result = match autumn_harvest::payload_depth::refuse_deep_result(&task.name, result) {
         Ok(output) if cap > 0 => {
             let observed = serde_json::to_string(&output).map_or(0, |s| s.len() as u64);

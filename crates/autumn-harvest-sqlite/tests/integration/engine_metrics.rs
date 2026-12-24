@@ -213,6 +213,7 @@ enum Call {
     CanarySuccess(String, u16),
     CanaryFailure(String, u16),
     CanaryRoundtrip(String, u16, f64),
+    Failed(String, String, bool),
 }
 
 /// Records each catalogue call.
@@ -242,6 +243,10 @@ impl Spy {
 
     fn activities(&self) -> Vec<Call> {
         self.select(|c| matches!(c, Call::Activity(..)))
+    }
+
+    fn failed(&self) -> Vec<Call> {
+        self.select(|c| matches!(c, Call::Failed(..)))
     }
 
     fn timers(&self) -> Vec<Call> {
@@ -304,6 +309,20 @@ impl MetricsRecorder for Spy {
             activity_name.to_owned(),
             queue.to_owned(),
             status,
+        ));
+    }
+
+    fn record_activity_failed(
+        &self,
+        activity_name: &str,
+        _workflow_type: &str,
+        error_type: &str,
+        non_retryable: bool,
+    ) {
+        self.push(Call::Failed(
+            activity_name.to_owned(),
+            error_type.to_owned(),
+            non_retryable,
         ));
     }
 
@@ -560,6 +579,30 @@ async fn a_failed_activity_and_run_record_failed() {
         )]
     );
     assert_replays(f.rt.load_history(exec).unwrap(), &em_failing_info()).await;
+}
+
+/// Each failed attempt also records `harvest.activity.failed`, as the
+/// Postgres `AttemptMetrics` does. The labels come from the failure payload.
+/// A plain error string is a retryable `Error`.
+#[tokio::test]
+async fn a_failed_attempt_records_the_failed_counter() {
+    let mut f = Fixture::new();
+    let exec = f.rt.start_workflow("em_failing", json!(3)).unwrap();
+    let done = f.rt.run_until_blocked_as_of(exec, f.now()).await.unwrap();
+    assert!(matches!(done, RunState::Failed(_)), "{done:?}");
+
+    let failed = f.spy.failed();
+    assert_eq!(
+        failed.len(),
+        f.spy.activities().len(),
+        "one record for each failed attempt"
+    );
+    assert!(
+        failed
+            .iter()
+            .all(|c| *c == Call::Failed("em_broken".into(), "Error".into(), false)),
+        "{failed:?}"
+    );
 }
 
 /// A schedule slot that starts a run records one schedule run, with the

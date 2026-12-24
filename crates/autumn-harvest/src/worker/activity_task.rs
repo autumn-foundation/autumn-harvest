@@ -101,15 +101,6 @@ async fn fail_attempt_before_handler(
     } = *attempt;
     let telemetry = registry.telemetry().clone();
     let build_label = crate::telemetry::build_id_label(build_id);
-    let build_label = build_label.as_ref();
-    telemetry.metrics.record_activity_completed_for_build(
-        activity_name,
-        &task.queue_name,
-        build_label,
-        0.0,
-        ActivityStatus::Failed,
-        Some(error_type),
-    );
     // The label follows the retry decision, as for a handler failure. It
     // honours the typed flag and the policy's `non_retryable_errors` list. A
     // policy that does not load leaves the typed flag.
@@ -120,14 +111,14 @@ async fn fail_attempt_before_handler(
             &payload,
             retry_policy.as_ref().ok().and_then(Option::as_ref),
         );
-    telemetry
-        .metrics
-        .record_activity_failed(activity_name, "", error_type, non_retryable);
-    telemetry.metrics.record_activity_attempt_for_build(
+    crate::telemetry::emit_activity_attempt(
+        telemetry.metrics.as_ref(),
         activity_name,
         &task.queue_name,
-        build_label,
+        build_label.as_ref(),
+        0.0,
         ActivityStatus::Failed,
+        Some((error_type, non_retryable)),
     );
     let finalized = match retry_policy {
         Ok(retry_policy) => {

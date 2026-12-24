@@ -1736,7 +1736,9 @@ task keeps its session id in clear, because the id is not payload.
 A stored value that does not decode never starts work on ciphertext:
 
 - An activity attempt fails with `PayloadDecodeFailed`. The retry policy
-  applies.
+  applies. The attempt counts on `harvest.activity.failed`, but not toward
+  a circuit breaker trip. On each backend, a session acquire input that
+  does not decode fails its run.
 - The debounce, throttle and outbox scanners move the row back and log a
   warning that holds no payload text. A throttle row past its deadline is
   still dropped. The throttle claim has no floor on the move, so a throttle
@@ -1772,8 +1774,9 @@ payload copies. The engine encodes them too.
 
 A value that does not decode never starts work without it:
 
-- A workflow run whose headers do not decode fails. An activity attempt fails
-  with `PayloadDecodeFailed`. A workflow retry is skipped.
+- A workflow run whose headers do not decode fails. It writes no dead
+  letter. An activity attempt fails with `PayloadDecodeFailed`. A workflow
+  retry is skipped.
 - A batch, debounce or throttle row moves back and stays. A cross-shard child
   stays pending. A due schedule stays due. A backfill slot counts as failed.
 - An export includes the headers only for a caller who may decode. The

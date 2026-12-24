@@ -1113,7 +1113,8 @@ const STACK_ROUTE: &str = "GET /workflows/{id}/stack";
 /// The task holds the stored input and checkpoint. With a decoder the
 /// checkpoint decodes in place, and the input decodes as a column, then
 /// meets the input cap. With none the input stays out, and the checkpoint
-/// is the stored value.
+/// is the stored value. Each cap is the cap of the activity, so a declared
+/// cap raises the global cap, as on Postgres.
 fn pending_activity(
     mut task: autumn_harvest_sqlite::PendingTask,
     now: Timestamp,
@@ -1131,17 +1132,12 @@ fn pending_activity(
     });
     let (input, input_truncated, input_bytes) =
         decoded_input.map_or((None, None, None), |decoded| {
-            let (payload, truncated, bytes) = api::project_heartbeat_details(
-                Some(decoded),
-                autumn_harvest::builder::DEFAULT_MAX_ACTIVITY_INPUT_BYTES,
-            );
+            let (payload, truncated, bytes) =
+                api::project_heartbeat_details(Some(decoded), catalog.input_cap(&task.name));
             (payload, Some(truncated), bytes)
         });
     let (heartbeat_details, heartbeat_details_truncated, heartbeat_details_bytes) =
-        api::project_heartbeat_details(
-            task.heartbeat_details,
-            autumn_harvest::builder::DEFAULT_MAX_ACTIVITY_RESULT_BYTES,
-        );
+        api::project_heartbeat_details(task.heartbeat_details, catalog.result_cap(&task.name));
     let attempt = i32::try_from(task.attempt).unwrap_or(i32::MAX);
     // A task that no claim resolved yet gets the cap that the claim will
     // give it.

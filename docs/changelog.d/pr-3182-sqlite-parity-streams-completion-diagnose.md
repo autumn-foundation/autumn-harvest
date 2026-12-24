@@ -1700,3 +1700,34 @@ wrapped once. Tests:
 `a_reset_fork_of_a_legacy_row_encodes_input_and_memo` and
 `a_fork_of_a_legacy_row_encodes_input_and_memo`. The other twins guard the
 existing behaviour.
+
+The SQLite stack judges the decoded input and checkpoint of a pending
+activity with the caps of its activity, as the Postgres stack does. A
+declared cap raised neither one before. Both backends now resolve a cap
+through `raised_payload_cap`. Test:
+`the_stack_judges_the_input_and_the_checkpoint_with_the_caps_of_the_activity`.
+
+A SQLite session acquire whose input does not decode failed the drive with
+a corrupt error. It now fails the run with
+`session-acquire task input is not a valid SessionId`, as on Postgres. Both
+backends read the input through `autumn_harvest::sessions::session_id_of_input`.
+Test: `an_acquire_input_that_does_not_decode_fails_the_run`.
+
+A run that fails because its cells do not decode writes no dead letter on
+Postgres. SQLite already did the same, and two twins now hold it:
+`a_run_whose_headers_cannot_decode_writes_no_dead_letter` and
+`a_workflow_whose_headers_cannot_decode_writes_no_dead_letter`.
+
+A decode failure on SQLite counted toward a circuit breaker trip. Postgres
+cancels the breaker call, because the body never reaches the downstream.
+SQLite now does the same. Twins: `a_decode_failure_does_not_trip_the_breaker`
+on each backend.
+
+SQLite recorded no `harvest.activity.failed`. Each attempt on both backends
+now records through `telemetry::emit_activity_attempt`. A decode failure
+sets `non_retryable` from the retry decision, and a body failure from its
+payload, as on Postgres. A breaker short circuit and a timed out attempt
+count too. The SQLite attempt metrics now carry the worker build label.
+Tests: `a_decode_failure_records_the_failed_counter_as_retryable`,
+`a_decode_failure_the_policy_skips_is_counted_as_non_retryable` and
+`a_failed_attempt_records_the_failed_counter`.
