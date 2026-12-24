@@ -1003,6 +1003,37 @@ async fn a_run_whose_headers_cannot_decode_fails_and_never_runs() {
     assert_eq!(retries, 1, "no retry starts without the headers");
 }
 
+/// Mirrors `a_workflow_whose_headers_cannot_decode_writes_no_dead_letter`.
+/// The Postgres worker fails such a run through
+/// `fail_task_and_execution`, which writes no dead letter. A redrive would
+/// meet the same cell, so this backend writes none either.
+#[tokio::test]
+async fn a_run_whose_headers_cannot_decode_writes_no_dead_letter() {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path, column_codecs());
+    let exec = rt
+        .start_workflow_with_options("bc_guarded", json!({}), options())
+        .unwrap()
+        .exec_id;
+    raw(&path)
+        .execute(
+            "UPDATE harvest_executions SET context_headers = ?1 WHERE exec_id = ?2",
+            [foreign_envelope(), exec.to_string()],
+        )
+        .unwrap();
+
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::Failed(_)), "{state:?}");
+    let dead_letters: i64 = raw(&path)
+        .query_row(
+            "SELECT COUNT(*) FROM harvest_dead_letters WHERE exec_id = ?1",
+            [exec.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(dead_letters, 0, "the failed run writes no dead letter");
+}
+
 /// Mirrors `a_workflow_retry_keeps_the_headers_one_layer_deep`.
 #[tokio::test]
 async fn a_workflow_retry_keeps_the_headers_one_layer_deep() {

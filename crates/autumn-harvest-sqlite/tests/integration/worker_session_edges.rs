@@ -476,3 +476,58 @@ async fn a_drop_release_leaves_a_local_activity_batch() {
     assert_eq!(session_of(&rt, &out).state, SessionState::Completed);
     assert_replays(rt.load_history(exec).unwrap(), "drops_then_runs_locally").await;
 }
+
+// Mirrors `an_input_that_does_not_decode_is_not_a_session_id`. Postgres
+// reads an acquire input that does not decode as an invalid session id. The
+// task and the run then fail with the same reason, and no attempt is
+// recorded.
+#[tokio::test]
+async fn an_acquire_input_that_does_not_decode_fails_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sessions.db");
+    let (mut rt, clock) = clocked(Some(&path));
+    rt.set_max_concurrent_sessions(0);
+    let exec = rt.start_workflow("waits_for_a_slot", json!(0)).unwrap();
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::WaitingTimer), "{state:?}");
+
+    let foreign = json!({
+        autumn_harvest::payload_codec::CODEC_ENVELOPE_KEY: { "codec_id": "gone", "data": "AAAA" }
+    });
+    let changed = rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE harvest_tasks SET input_json = ?1 WHERE exec_id = ?2 AND name = ?3",
+            [
+                foreign.to_string(),
+                exec.to_string(),
+                autumn_harvest::context::SESSION_ACQUIRE_ACTIVITY_NAME.to_owned(),
+            ],
+        )
+        .unwrap();
+    assert_eq!(changed, 1, "the acquire task holds the corrupt input");
+    rt.set_max_concurrent_sessions(1);
+    clock.fetch_add(60_000, Ordering::SeqCst);
+
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    let reason = "session-acquire task input is not a valid SessionId";
+    assert!(
+        matches!(&state, RunState::Failed(error) if error == reason),
+        "{state:?}"
+    );
+    assert!(failures(&rt, exec).is_empty(), "no attempt fails");
+    let last = rt.load_history(exec).unwrap().pop();
+    assert!(
+        matches!(&last, Some(WorkflowEvent::WorkflowFailed { error, .. }) if error == reason),
+        "{last:?}"
+    );
+    let open: i64 = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM harvest_tasks WHERE exec_id = ?1",
+            [exec.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(open, 0, "the acquire task is gone");
+}

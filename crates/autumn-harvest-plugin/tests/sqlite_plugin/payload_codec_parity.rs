@@ -802,3 +802,88 @@ async fn the_stack_decodes_the_input_and_the_checkpoint_for_an_admin() {
     assert_eq!(rows[0]["route_or_command"], "GET /workflows/{id}/stack");
     assert!(!rows[0].to_string().contains("plain-vendor"), "{rows:?}");
 }
+
+// ── Stack caps of one activity ──────────────────────────────────────────────
+
+/// The size of the input and the checkpoint of [`wide_step`]. It is over the
+/// global caps and under the declared caps.
+const WIDE_BYTES: usize = 3 * 1024 * 1024;
+
+/// Declares caps over the global caps. Its first attempt writes a wide
+/// checkpoint and fails. The retry waits a minute, so the task stays open.
+#[activity(
+    retry = RetryPolicy::fixed(3, Duration::from_secs(60)),
+    max_input_bytes = "4MiB",
+    max_result_bytes = "4MiB"
+)]
+async fn wide_step(ctx: &ActivityContext, input: Value) -> Result<Value, String> {
+    if ctx.attempt() == 1 {
+        ctx.heartbeat(json!("c".repeat(WIDE_BYTES)))
+            .await
+            .map_err(|e| e.to_string())?;
+        return Err("retry after a wide checkpoint".to_owned());
+    }
+    Ok(input)
+}
+
+/// Runs [`wide_step`] on an input of [`WIDE_BYTES`] bytes.
+#[workflow]
+async fn wide_flow(ctx: &WorkflowContext, _input: Value) -> Result<Value, String> {
+    ctx.execute_activity(&wide_step_info(), json!("i".repeat(WIDE_BYTES)))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Mirrors the Postgres stack projection, which judges each decoded input
+/// with `activity_input_cap` and each checkpoint with `activity_result_cap`.
+/// The registry test `activity_input_cap_resolves_per_activity_override`
+/// covers that rule. An activity that declares a cap over the global cap
+/// keeps its full input and checkpoint in the stack.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_stack_judges_the_input_and_the_checkpoint_with_the_caps_of_the_activity() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = harvest_file(dir.path());
+    let plugin = HarvestPlugin::new()
+        .workflows(workflows![wide_flow])
+        .activities(activities![wide_step])
+        .sqlite_path(&file)
+        .api("/harvest")
+        .decode_payloads_on_read();
+    let client = app(dir.path(), "dev", plugin);
+    let response = client
+        .post("/harvest/workflows/wide_flow/start")
+        .json(&json!({ "input": null }))
+        .send()
+        .await;
+    assert_eq!(response.status.as_u16(), 201);
+    let body: Value = serde_json::from_slice(&response.body).unwrap();
+    let exec = body["execution_id"].as_str().unwrap().to_owned();
+    let raw = rusqlite::Connection::open(&file).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let stored: Option<String> = raw
+            .query_row(
+                "SELECT heartbeat_details FROM harvest_tasks \
+                 WHERE exec_id = ?1 AND state = 'PENDING'",
+                [&exec],
+                |row| row.get(0),
+            )
+            .unwrap_or(None);
+        if stored.is_some() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for a checkpoint"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let stack = get(&client, &format!("/workflows/{exec}/stack")).await;
+    assert_eq!(stack.status, 200);
+    let activity = &stack.body["pending_activities"][0];
+    assert_eq!(activity["input_truncated"], false);
+    assert_eq!(activity["input"], json!("i".repeat(WIDE_BYTES)));
+    assert_eq!(activity["heartbeat_details_truncated"], false);
+    assert_eq!(activity["heartbeat_details"], json!("c".repeat(WIDE_BYTES)));
+}
