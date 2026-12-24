@@ -896,3 +896,77 @@ async fn an_unread_gate_store_keeps_a_schedule_slot_due() {
     rt.run_until_idle().await.unwrap();
     assert_eq!(run_count(&rt, "gated_plain"), 1, "the kept slot fires");
 }
+
+/// Add a gate row to the Harvest file at `path` that no read can decode. So
+/// the gate store of that file stops answering.
+fn break_gate_store(path: &std::path::Path) {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute(
+            "INSERT INTO harvest_admission_gates (id, scope_kind, reason, created_at, created_by) \
+             VALUES ('not-a-uuid', 'fleet', 'broken', 0, 'test')",
+            [],
+        )
+        .unwrap();
+}
+
+/// Mirrors `check_cached_honours_snapshot_under_fail_closed`. A gate store
+/// that stops answering keeps the gates of its last read. A throttle fire
+/// then matches those gates, as the Postgres scanner matches the cached
+/// gates of a fail-closed cache. The fire holds the row and counts the block.
+#[tokio::test]
+async fn an_unread_gate_store_holds_a_throttle_fire_with_its_last_gates() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("control.harvest.db");
+    let mut control = SqliteRuntime::open(&path).unwrap();
+    let (mut rt, clock) = fleet_file(&path);
+    let spy = Arc::new(BlockSpy::default());
+    rt.set_metrics(Arc::clone(&spy) as Arc<dyn MetricsRecorder>);
+    rt.admit_start("gated_paced", json!({"k": "a"}), keyed("t-1"))
+        .unwrap();
+    let held = rt
+        .admit_start("gated_paced", json!({"k": "a"}), keyed("t-2"))
+        .unwrap();
+    assert!(matches!(held, Admission::Throttled(_)), "{held:?}");
+    let halt = gate(&mut control, &GateScope::Fleet, "incident");
+    // The refusal reads the store, so the store keeps the gate.
+    assert_blocked(rt.start_workflow("gated_plain", json!(1)), &halt);
+
+    break_gate_store(&path);
+    assert_sentinel(rt.start_workflow("gated_plain", json!(2)));
+    clock.set(2_000);
+    rt.run_until_idle().await.unwrap();
+    assert_eq!(throttle_rows(&rt), 1, "the last read holds the row");
+    assert_eq!(run_count(&rt, "gated_paced"), 1);
+    // The two refused starts count first. The held fire counts the gate.
+    assert_eq!(
+        spy.blocked(),
+        vec![
+            ("fleet".to_string(), "incident".to_string()),
+            ("fleet".to_string(), UNREAD_GATE_REASON.to_string()),
+            ("fleet".to_string(), "incident".to_string()),
+        ]
+    );
+}
+
+/// A gate store that never answered has no last read. So a throttle fire
+/// matches the gates of its own file only. The Postgres scanner matches the
+/// empty snapshot of a cache that never loaded the same way.
+#[tokio::test]
+async fn a_gate_store_that_never_answered_lets_a_throttle_fire_go_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("control.harvest.db");
+    let (mut rt, clock) = runtime(&infos());
+    rt.admit_start("gated_paced", json!({"k": "a"}), keyed("t-1"))
+        .unwrap();
+    let held = rt
+        .admit_start("gated_paced", json!({"k": "a"}), keyed("t-2"))
+        .unwrap();
+    assert!(matches!(held, Admission::Throttled(_)), "{held:?}");
+    rt.set_gate_store(Some(Arc::new(FileGateStore::new(&path))));
+
+    clock.set(2_000);
+    rt.run_until_idle().await.unwrap();
+    assert_eq!(throttle_rows(&rt), 0, "the fire goes on");
+    assert_eq!(run_count(&rt, "gated_paced"), 2);
+}

@@ -2376,7 +2376,9 @@ A gate of a `/tenants/{key}/..` route stays in that tenant file, and binds
 that file only. A control file that does not answer fails closed, as on
 Postgres. A fresh start answers `503` with the nil gate id. A schedule
 fire waits for the next tick. A throttle fire, a completion trigger and its
-relay go on with the gates of their own file.
+relay match the gates of their own file and of the last good read of the
+control file, and go on. A Postgres replica matches its cached gates the
+same way.
 
 - `GET /admin/gates` lists each gate that is not lifted, expired gates too.
   Its `producers` block holds the Postgres contract entry of each start

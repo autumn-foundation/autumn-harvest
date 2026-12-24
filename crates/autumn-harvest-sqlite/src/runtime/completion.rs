@@ -444,7 +444,8 @@ fn gate_blocks(
         .get(target_name)
         .and_then(|policy| policy.admission().owner);
     // A trigger start continues admitted work. So a gate store that does
-    // not answer lets it pass, as the Postgres sentinel does.
+    // not answer gives the gates of its last good read, and the start
+    // matches them. The Postgres start matches its cached gates the same way.
     let gate = super::admission::gate::blocking_gate(
         conn,
         effects.gates,

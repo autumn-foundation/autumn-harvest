@@ -461,6 +461,46 @@ async fn a_gate_blocks_a_relayed_start() {
     assert_eq!(f.metrics.take_bypassed(), Vec::<String>::new());
 }
 
+/// A gate store that stops answering keeps the gates of its last read. So
+/// a gate of the control file still blocks a relayed start, as the cached
+/// gates of a fail-closed Postgres cache block the Postgres relay.
+#[tokio::test]
+async fn an_unread_gate_store_blocks_a_relayed_start_with_its_last_gates() {
+    let mut f = Fixture::new();
+    let control_path = f.path.with_file_name("control.db");
+    let mut control = SqliteRuntime::open(&control_path).unwrap();
+    control
+        .create_admission_gate(&GateScope::Fleet, "relay-incident", None, "ops", None)
+        .unwrap();
+    f.rt.set_gate_store(Some(Arc::new(autumn_harvest_sqlite::FileGateStore::new(
+        &control_path,
+    ))));
+    // The refusal reads the store, so the store keeps the gate.
+    assert!(f.rt.start_workflow("ct_other_target", json!({})).is_err());
+    assert_eq!(
+        f.metrics.take_blocked(),
+        vec![("fleet".to_string(), "relay-incident".to_string())]
+    );
+    let row = f.insert_outbox("ct_other_target", &json!({}), created(0));
+    f.insert_pending_fire(&row, "ct_other_target");
+
+    break_gate_store(&control_path);
+    f.pass().await;
+    assert!(!f.outbox_exists(&row.id));
+    assert!(f.run_of(&row.workflow_id).is_none(), "the last read blocks");
+    assert_eq!(
+        f.fire(row.trigger, row.source),
+        Some((
+            Some("admission_blocked".to_string()),
+            Some("ct_other_target".to_string())
+        ))
+    );
+    assert_eq!(
+        f.metrics.take_blocked(),
+        vec![("fleet".to_string(), "relay-incident".to_string())]
+    );
+}
+
 /// An oversized relayed input never fits. The relay drops the row and
 /// marks the fires row `payload_too_large`, as the Postgres relay does.
 #[tokio::test]
