@@ -74,6 +74,11 @@ pub const DECODE_COLUMN: &str = "harvest_decode_column";
 /// holds a value. It returns `1` or `0`.
 pub const COLUMN_HOLDS: &str = "harvest_column_holds";
 
+/// The SQL function that re-encodes one stored codec-column cell for a copy
+/// into a new row, under the shared rule of Postgres. A clear legacy cell is
+/// encoded, and an envelope is wrapped once.
+pub const RECODE_COLUMN: &str = "harvest_recode_column";
+
 /// The SQL function that encodes one event and offloads no field.
 pub const ENCODE_EVENT_INLINE: &str = "harvest_encode_event_inline";
 
@@ -147,6 +152,19 @@ pub fn install_with_store(
             .map(|text| {
                 decode_column(&column_decoder, text)
                     .map(|decoded| decoded.unwrap_or_else(|| text.to_owned()))
+                    .map_err(user_error)
+            })
+            .transpose()
+    })?;
+    let column_copier = codecs.clone();
+    conn.create_scalar_function(RECODE_COLUMN, 1, flags, move |ctx| {
+        column_text(ctx)?
+            .map(|text| {
+                let stored = serde_json::from_str(text)
+                    .map_err(|error| rusqlite::Error::UserFunctionError(error.into()))?;
+                column_copier
+                    .recode_column_for_copy(&stored)
+                    .map(|copy| copy.to_string())
                     .map_err(user_error)
             })
             .transpose()

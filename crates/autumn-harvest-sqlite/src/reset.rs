@@ -292,7 +292,8 @@ pub fn append_raw_events(
 /// completion-callback targets and the context headers come from the
 /// source, as on Postgres. The
 /// schedule does not, because a reset is an operator action, not a
-/// schedule fire.
+/// schedule fire. The fork is a new write, so the memo takes the shared copy
+/// rule of Postgres.
 ///
 /// # Errors
 ///
@@ -308,8 +309,8 @@ pub fn stamp_fork_row(
         "UPDATE harvest_executions SET \
            (memo, search_attrs, concurrency_key, quota_key, completion_callbacks, \
             context_headers) = \
-           (SELECT memo, search_attrs, concurrency_key, quota_key, completion_callbacks, \
-                   context_headers \
+           (SELECT harvest_recode_column(memo), search_attrs, concurrency_key, quota_key, \
+                   completion_callbacks, context_headers \
               FROM harvest_executions WHERE exec_id = ?1), \
            started_at = ?3, start_source = ?4, start_source_ref = ?1 \
          WHERE exec_id = ?2",

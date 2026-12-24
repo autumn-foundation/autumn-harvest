@@ -1190,6 +1190,10 @@ pub fn set_start_fields(
 /// concurrency and quota keys, the completion-callback targets and the
 /// context headers. A continue-as-new and a workflow
 /// retry are the same logical run, as on Postgres.
+///
+/// The successor is a new write, so the memo takes the shared copy rule of
+/// Postgres. A clear legacy memo is encoded, and an encoded memo is wrapped
+/// once.
 pub fn copy_inherited_fields(
     conn: &Connection,
     from: ExecutionId,
@@ -1199,8 +1203,9 @@ pub fn copy_inherited_fields(
         "UPDATE harvest_executions SET \
            (memo, search_attrs, schedule_name, concurrency_key, quota_key, \
             schedule_origin, scheduled_for, completion_callbacks, context_headers) = \
-           (SELECT memo, search_attrs, schedule_name, concurrency_key, quota_key, \
-                   schedule_origin, scheduled_for, completion_callbacks, context_headers \
+           (SELECT harvest_recode_column(memo), search_attrs, schedule_name, concurrency_key, \
+                   quota_key, schedule_origin, scheduled_for, completion_callbacks, \
+                   context_headers \
               FROM harvest_executions WHERE exec_id = ?1) \
          WHERE exec_id = ?2",
     )?
