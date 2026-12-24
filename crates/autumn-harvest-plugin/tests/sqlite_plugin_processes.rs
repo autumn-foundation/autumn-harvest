@@ -52,7 +52,7 @@ use autumn_harvest_plugin::HarvestPlugin;
 use autumn_harvest_plugin::sqlite::boot_hook::{BootStep, set_boot_hook};
 use autumn_harvest_plugin::sqlite::{
     ControlWatch, ExecutionFilter, FLEET_INBOX_SCHEMA_SQL, HarvestFleet, HarvestSqlite,
-    tenant_harvest_file,
+    HarvestTenant, tenant_harvest_file,
 };
 use autumn_harvest_sqlite::SqliteReader;
 use autumn_web::AppState;
@@ -90,6 +90,14 @@ const BUILD_VAR: &str = "HARVEST_PROCESSES_CHILD_BUILD";
 
 /// Set to bind the broker source [`orders_source`] to [`conn_flow`].
 const CONNECTOR_VAR: &str = "HARVEST_PROCESSES_CHILD_CONNECTOR";
+
+/// The capability labels of the child as `key=value` pairs, comma
+/// separated, if set.
+const LABELS_VAR: &str = "HARVEST_PROCESSES_CHILD_LABELS";
+
+/// A file whose presence holds the cost-deferrable activities of the
+/// child, if set.
+const COST_VAR: &str = "HARVEST_PROCESSES_CHILD_COST_FLAG";
 
 /// The config list of the child, as `[harvest.worker] queues` sets it.
 const WORKER_QUEUES_ENV: &str = "AUTUMN_HARVEST__WORKER__QUEUES";
@@ -484,6 +492,158 @@ fn hold_the_decision() {
     }
 }
 
+// ── Remote work with claim-time gates ───────────────────────────────────────
+
+/// Returns the epoch millisecond at which its body runs. One token a second.
+#[activity(queue = "remote", rate_limit_rps = 1.0, rate_limit_burst = 1.0)]
+async fn remote_paced(_ctx: &ActivityContext, _n: i64) -> Result<i64, String> {
+    Ok(jiff::Timestamp::now().as_millisecond())
+}
+
+/// Runs [`remote_paced`] once.
+#[workflow]
+async fn remote_paced_flow(ctx: &WorkflowContext, _input: Value) -> Result<i64, String> {
+    ctx.execute_activity(&remote_paced_info(), 0)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// A cost-deferrable step. Names the process that runs it.
+#[activity(queue = "remote")]
+async fn held_step(_ctx: &ActivityContext, _n: i64) -> Result<String, String> {
+    println!("PROBE:HELD_BODY");
+    Ok(format!("pid-{}", std::process::id()))
+}
+
+/// Runs [`held_step`] once.
+#[workflow]
+async fn held_flow(ctx: &WorkflowContext, _input: Value) -> Result<String, String> {
+    ctx.execute_activity(&held_step_info(), 0)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Needs a worker with the label `gpu = true`. Names the process that runs
+/// it.
+#[activity(queue = "remote", requires = "gpu = true")]
+async fn gpu_step(_ctx: &ActivityContext, _n: i64) -> Result<String, String> {
+    println!("PROBE:GPU_BODY");
+    Ok(format!("pid-{}", std::process::id()))
+}
+
+/// Runs [`gpu_step`] once.
+#[workflow]
+async fn gpu_flow(ctx: &WorkflowContext, _input: Value) -> Result<String, String> {
+    ctx.execute_activity(&gpu_step_info(), 0)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// A remote step with a breaker and a cooldown of one second. A forced
+/// breaker defers its task by five seconds.
+#[activity(queue = "remote", circuit_breaker = CircuitBreakerPolicy::new(
+    3,
+    Duration::from_secs(60),
+    Duration::from_secs(1)
+))]
+async fn remote_breaker_step(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    println!("PROBE:BREAKER_BODY");
+    Ok(n)
+}
+
+/// Runs [`remote_breaker_step`] once.
+#[workflow]
+async fn remote_breaker_flow(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_activity(&remote_breaker_step_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Always fails with a retryable error. Two failures open its breaker,
+/// which then fails each call fast.
+#[activity(
+    queue = "remote",
+    retry = RetryPolicy::fixed(10, Duration::from_millis(50)),
+    circuit_breaker = CircuitBreakerPolicy::new(
+        2,
+        Duration::from_secs(60),
+        Duration::from_secs(60)
+    )
+    .with_open_mode(autumn_harvest::policy::CircuitOpenMode::FailFast)
+)]
+async fn remote_flaky(_ctx: &ActivityContext, _n: i64) -> Result<i64, String> {
+    println!("PROBE:FLAKY_BODY");
+    Err("the downstream is down".to_owned())
+}
+
+/// Runs [`remote_flaky`] once.
+#[workflow]
+async fn remote_flaky_flow(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_activity(&remote_flaky_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// One remote LLM step: check the budget, then record a call of 11 tokens.
+#[activity(queue = "remote")]
+async fn remote_llm_step(ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    ctx.check_llm_budget().await?;
+    ctx.record_llm_call(autumn_harvest::llm_ledger::LlmCall::new("model", 5, 6))?;
+    Ok(n)
+}
+
+/// Runs `input.steps` remote LLM steps under a run budget of 20 tokens.
+/// Returns how many ran before a refusal.
+#[workflow(quota(key = "input.tenant", max_run_llm_tokens = 20))]
+async fn remote_run_budget(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    let steps = input["steps"].as_i64().unwrap_or(0);
+    for n in 0..steps {
+        match ctx
+            .execute_activity::<_, i64>(&remote_llm_step_info(), n)
+            .await
+        {
+            Ok(_) => {}
+            Err(e) if autumn_harvest::llm_budget::LlmBudgetExceeded::is_refusal(&e) => {
+                let refusal = autumn_harvest::llm_budget::LlmBudgetExceeded::from_error(&e)
+                    .ok_or("no refusal details")?;
+                return Ok(json!({ "ran": n, "resource": refusal.resource.as_str() }));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(json!({ "ran": steps }))
+}
+
+/// Records two LLM calls.
+#[activity(queue = "remote")]
+async fn remote_ledger_step(ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    ctx.record_llm_call(autumn_harvest::llm_ledger::LlmCall::new("ctx-model", 5, 6))?;
+    ctx.record_llm_call(autumn_harvest::llm_ledger::LlmCall::new("ctx-model", 7, 8))?;
+    Ok(n)
+}
+
+/// Runs [`remote_ledger_step`] once.
+#[workflow]
+async fn remote_ledger_flow(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_activity(&remote_ledger_step_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Names the slot file whose run it serves, or `control` with no slot.
+#[activity(queue = "remote")]
+async fn remote_whereami(_ctx: &ActivityContext, _n: i64) -> Result<String, String> {
+    Ok(HarvestTenant::current().map_or_else(|| "control".to_owned(), |key| key.name()))
+}
+
+/// Runs [`remote_whereami`] once.
+#[workflow]
+async fn remote_where_flow(ctx: &WorkflowContext, _input: Value) -> Result<String, String> {
+    ctx.execute_activity(&remote_whereami_info(), 0)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// The worker knobs of one process.
 #[derive(Default)]
 struct Knobs {
@@ -497,6 +657,10 @@ struct Knobs {
     build_id: Option<String>,
     /// Whether the process binds [`orders_source`] to [`conn_flow`].
     connector: bool,
+    /// The capability labels of the process.
+    labels: Vec<(String, String)>,
+    /// A file whose presence holds [`held_step`] on this process.
+    cost_flag: Option<PathBuf>,
 }
 
 impl Knobs {
@@ -512,6 +676,16 @@ impl Knobs {
             sessions: false,
             build_id: std::env::var(BUILD_VAR).ok(),
             connector: std::env::var_os(CONNECTOR_VAR).is_some(),
+            labels: std::env::var(LABELS_VAR)
+                .ok()
+                .map(|raw| {
+                    raw.split(',')
+                        .filter_map(|pair| pair.split_once('='))
+                        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            cost_flag: std::env::var_os(COST_VAR).map(PathBuf::from),
         }
     }
 }
@@ -543,7 +717,15 @@ fn plugin(dir: &Path, scheduled: bool, knobs: &Knobs) -> HarvestPlugin {
             paced_flow,
             built_flow,
             conn_flow,
-            front_breaker_flow
+            front_breaker_flow,
+            remote_paced_flow,
+            held_flow,
+            gpu_flow,
+            remote_breaker_flow,
+            remote_flaky_flow,
+            remote_run_budget,
+            remote_ledger_flow,
+            remote_where_flow
         ])
         .signals(vec![schema_go()])
         .activities(activities![
@@ -556,7 +738,15 @@ fn plugin(dir: &Path, scheduled: bool, knobs: &Knobs) -> HarvestPlugin {
             paced_step,
             capped_step,
             backoff_step,
-            built_step
+            built_step,
+            remote_paced,
+            held_step,
+            gpu_step,
+            remote_breaker_step,
+            remote_flaky,
+            remote_llm_step,
+            remote_ledger_step,
+            remote_whereami
         ])
         .dags(dags![proc_dag, fail_dag])
         .sqlite_path(control_file(dir))
@@ -580,10 +770,21 @@ fn plugin(dir: &Path, scheduled: bool, knobs: &Knobs) -> HarvestPlugin {
     if let Some(build_id) = &knobs.build_id {
         worker.build_id.clone_from(build_id);
     }
+    for (key, value) in &knobs.labels {
+        worker.labels.insert(key.clone(), value.clone());
+    }
+    if let Some(flag) = knobs.cost_flag.clone() {
+        worker = worker.with_cost_hold(autumn_harvest::cost_hold::CostHold::new(
+            move || flag.exists(),
+            ["held_step"],
+        ));
+    }
     let plugin = if knobs.beat_ms.is_some()
         || knobs.queues.is_some()
         || knobs.sessions
         || knobs.build_id.is_some()
+        || !knobs.labels.is_empty()
+        || knobs.cost_flag.is_some()
     {
         plugin.worker(worker)
     } else {
@@ -3131,6 +3332,8 @@ const fn watching() -> Knobs {
         sessions: false,
         build_id: None,
         connector: false,
+        labels: Vec::new(),
+        cost_flag: None,
     }
 }
 
@@ -3400,6 +3603,426 @@ async fn a_restarted_driver_deletes_its_settled_orphan_rows() {
         market_rows_of(dir.path(), "orphan-task") == Some(0)
     })
     .await;
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+// ── Claim-time gates of remote work ─────────────────────────────────────────
+
+/// Wait until the market holds a `PENDING` row of the activity `name`.
+async fn published(dir: &Path, name: &str) {
+    let control = dir.join("control.db");
+    eventually(Duration::from_secs(30), "a published market row", || {
+        let Ok(conn) = rusqlite::Connection::open(&control) else {
+            return false;
+        };
+        conn.query_row(
+            "SELECT COUNT(*) FROM harvest_fleet_tasks WHERE name = ?1 AND state = 'PENDING'",
+            [name],
+            |row| row.get::<_, i64>(0),
+        )
+        .is_ok_and(|count| count > 0)
+    })
+    .await;
+}
+
+/// The serving environment `serving("1000", "0")` with `extra` added.
+fn serving_with<'a>(extra: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+    let mut envs = serving("1000", "0").to_vec();
+    envs.extend_from_slice(extra);
+    envs
+}
+
+/// Start `workflow` on the slot `raw` with `input`, after this process
+/// drives each slot. So no sibling claims the run inline, and its remote
+/// task goes through the market.
+async fn start_driven(
+    client: &TestClient,
+    workflow: &str,
+    raw: usize,
+    prefix: &str,
+    input: Value,
+) -> (String, PathBuf) {
+    let slot = fleet_slot_shards(N).unwrap()[raw];
+    let exec = start_with(client, workflow, &id_on(workflow, slot, prefix), input).await;
+    (exec, slot_file(client, slot))
+}
+
+/// The run stays `RUNNING` for `quiet`, and the child prints no `marker`.
+async fn stays_waiting(file: &Path, exec: &str, sibling: &Sibling, marker: &str, quiet: Duration) {
+    tokio::time::sleep(quiet).await;
+    assert_eq!(
+        state_in(file, exec).as_deref(),
+        Some("RUNNING"),
+        "the remote task waits"
+    );
+    assert!(!sibling.printed(marker), "no body ran: {marker}");
+}
+
+/// Each remote task takes its rate token when it starts on a serving
+/// process, not when the market gets it. So the tasks that wait out an
+/// outage of each serving process start one token apart, never in one
+/// burst. Twin of `rate_limit_key_tests::ac6_dynamic_defer_not_fail` and
+/// `concurrency_and_rate_limit_contention_never_over_dispatches`.
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_rate_limited_tasks_never_burst_after_a_worker_outage() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    drive_every_slot(&client).await;
+    let slot = fleet_slot_shards(N).unwrap()[2];
+    let mut runs = Vec::new();
+    for prefix in ["rate-a", "rate-b", "rate-c"] {
+        let id = id_on("remote_paced_flow", slot, prefix);
+        runs.push(start_with(&client, "remote_paced_flow", &id, Value::Null).await);
+    }
+    let file = slot_file(&client, slot);
+    // No process serves `remote` for longer than the three tokens take.
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+
+    let _sibling = Sibling::spawn_with(dir.path(), "drive", &[], &serving("1000", "0"));
+    let mut starts = Vec::new();
+    for exec in &runs {
+        completes(&file, exec, Duration::from_secs(30)).await;
+        starts.push(output_in(&file, exec).as_i64().expect("a start time"));
+    }
+    starts.sort_unstable();
+    for pair in starts.windows(2) {
+        assert!(pair[1] - pair[0] >= 700, "the starts burst: {starts:?}");
+    }
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A serving process whose cost signal is high claims no remote task of a
+/// deferrable activity. The task runs there once the signal falls. Twin of
+/// `cost_hold_tests::a_high_signal_holds_a_deferrable_activity_until_it_falls`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cost_hold_on_the_serving_worker_holds_a_remote_deferrable_activity() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    drive_every_slot(&client).await;
+    let flag = dir.path().join("cost-high");
+    std::fs::write(&flag, b"").unwrap();
+    let flag_text = flag.display().to_string();
+    let sibling = Sibling::spawn_with(
+        dir.path(),
+        "drive",
+        &[],
+        &serving_with(&[(COST_VAR, &flag_text)]),
+    );
+    let (exec, file) = start_driven(&client, "held_flow", 1, "held", Value::Null).await;
+
+    stays_waiting(&file, &exec, &sibling, "PROBE:HELD_BODY", Duration::from_secs(4)).await;
+
+    std::fs::remove_file(&flag).unwrap();
+    completes(&file, &exec, Duration::from_secs(30)).await;
+    assert_eq!(output_in(&file, &exec), ran_on(sibling.child.id()));
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A remote task whose `requires` no serving process meets waits in the
+/// market. A capable process then claims it. Twin of
+/// `capability_miss_tests::activity_capability_miss_is_released_for_a_capable_peer`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_activity_with_requires_waits_for_a_capable_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    drive_every_slot(&client).await;
+    let plain = Sibling::spawn_with(dir.path(), "drive", &[], &serving("1000", "0"));
+    let (exec, file) = start_driven(&client, "gpu_flow", 3, "gpu", Value::Null).await;
+
+    stays_waiting(&file, &exec, &plain, "PROBE:GPU_BODY", Duration::from_secs(4)).await;
+
+    let capable = Sibling::spawn_with(
+        dir.path(),
+        "drive",
+        &[],
+        &serving_with(&[(LABELS_VAR, "gpu=true")]),
+    );
+    completes(&file, &exec, Duration::from_secs(30)).await;
+    assert_eq!(output_in(&file, &exec), ran_on(capable.child.id()));
+    assert!(!plain.printed("PROBE:GPU_BODY"));
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// Post `path` on the child until it answers `200`. A child answers `503`
+/// until its backend runs.
+fn sibling_call_until_ok(sibling: &mut Sibling, path: &str) -> (u16, Value) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let answer = sibling.call("POST", path, &Value::Null);
+        if answer.0 == 200 || Instant::now() > deadline {
+            assert_eq!(answer.0, 200, "{path}: {answer:?}");
+            return answer;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// A breaker that an operator forced open on the serving process stops
+/// each remote call of its activity. A close lets the call run. Twin of
+/// `circuit_breaker_wiring_tests::force_open_and_close_through_shared_registry`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forced_open_breaker_stops_remote_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    drive_every_slot(&client).await;
+    let mut sibling = Sibling::spawn_with(dir.path(), "drive", &[], &serving("1000", "0"));
+    let one = "/harvest/admin/circuits/remote_breaker_step";
+    let forced = sibling_call_until_ok(&mut sibling, &format!("{one}/force-open"));
+    assert_eq!(forced.1["forced_open"], true, "{forced:?}");
+    let (exec, file) = start_driven(&client, "remote_breaker_flow", 0, "forced", json!(7)).await;
+
+    stays_waiting(&file, &exec, &sibling, "PROBE:BREAKER_BODY", Duration::from_secs(4)).await;
+
+    let closed = sibling_call_until_ok(&mut sibling, &format!("{one}/force-close"));
+    assert_eq!(closed.1["forced_open"], false, "{closed:?}");
+    completes(&file, &exec, Duration::from_secs(30)).await;
+    assert_eq!(output_in(&file, &exec), json!(7));
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// The remote failures of an activity count on the breaker of the serving
+/// process. Two failures open it, and the next call fails fast with
+/// `CircuitOpen`. Twin of
+/// `circuit_breaker_wiring_tests::declared_breaker_trips_and_short_circuits`.
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_failures_open_the_breaker() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    drive_every_slot(&client).await;
+    let sibling = Sibling::spawn_with(dir.path(), "drive", &[], &serving("1000", "0"));
+    let (exec, file) = start_driven(&client, "remote_flaky_flow", 1, "flaky", json!(1)).await;
+
+    eventually(Duration::from_secs(30), "the run fails", || {
+        state_in(&file, &exec).as_deref() == Some("FAILED")
+    })
+    .await;
+    let history = history_in(&file, &exec);
+    let last = history
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            WorkflowEvent::ActivityFailed { error_type, .. } => Some(error_type.clone()),
+            _ => None,
+        })
+        .expect("a failure");
+    assert_eq!(
+        last, "CircuitOpen",
+        "the open breaker fails the call fast: {history:?}"
+    );
+    let bodies = sibling
+        .lines
+        .try_iter()
+        .filter(|line| line == "PROBE:FLAKY_BODY")
+        .count();
+    assert_eq!(bodies, 2, "two failures open the breaker");
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A queue pause placed after the market got a task holds the task. No
+/// serving process claims it until the resume. Twin of
+/// `queue_pause_tests::pause_holds_dispatch_and_resume_releases_it`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queue_pause_after_publication_holds_the_unclaimed_remote_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    drive_every_slot(&client).await;
+    let (exec, file) = start_driven(&client, "remote_flow", 2, "qpause", Value::Null).await;
+    published(dir.path(), "pid_step").await;
+    let paused = call(
+        &client,
+        &format!("/harvest/admin/queues/{REMOTE}/pause"),
+        &json!({ "reason": "maintenance" }),
+    )
+    .await;
+    assert_eq!(paused.0, 200, "{paused:?}");
+
+    let sibling = Sibling::spawn_with(dir.path(), "drive", &[], &serving("1000", "0"));
+    stays_waiting(&file, &exec, &sibling, "PROBE:BODY", Duration::from_secs(4)).await;
+
+    let resumed = call(
+        &client,
+        &format!("/harvest/admin/queues/{REMOTE}/resume"),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(resumed.0, 200, "{resumed:?}");
+    completes(&file, &exec, Duration::from_secs(30)).await;
+    assert_eq!(output_in(&file, &exec), ran_on(sibling.child.id()));
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// An activity pause placed after the market got a task holds the task.
+/// Twin of `activity_pause_tests::pause_holds_dispatch_and_resume_releases_it`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_activity_pause_after_publication_holds_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    drive_every_slot(&client).await;
+    let (exec, file) = start_driven(&client, "remote_flow", 3, "apause", Value::Null).await;
+    published(dir.path(), "pid_step").await;
+    let paused = call(
+        &client,
+        "/harvest/activities/pid_step/pause",
+        &json!({ "reason": "maintenance" }),
+    )
+    .await;
+    assert_eq!(paused.0, 200, "{paused:?}");
+
+    let sibling = Sibling::spawn_with(dir.path(), "drive", &[], &serving("1000", "0"));
+    stays_waiting(&file, &exec, &sibling, "PROBE:BODY", Duration::from_secs(4)).await;
+
+    let resumed = call(&client, "/harvest/activities/pid_step/resume", &json!({})).await;
+    assert_eq!(resumed.0, 200, "{resumed:?}");
+    completes(&file, &exec, Duration::from_secs(30)).await;
+    assert_eq!(output_in(&file, &exec), ran_on(sibling.child.id()));
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// Pin the runs of the `default` queue to the build `v1`.
+async fn pin_default_to_v1(client: &TestClient) {
+    let pinned = call(
+        client,
+        "/harvest/admin/build-routing/policies",
+        &json!({ "queue_name": "default", "build_id": "v1" }),
+    )
+    .await;
+    assert_eq!(pinned.0, 200, "{pinned:?}");
+}
+
+/// The knobs of a parent of the build `v1`.
+fn build_v1() -> Knobs {
+    Knobs {
+        build_id: Some("v1".to_owned()),
+        ..Knobs::default()
+    }
+}
+
+/// A compat pair that an operator adds after the market got a task lets
+/// the new build claim it. The claim reads the current pairs, not the
+/// pairs at the publish. Twin of
+/// `build_routing_tests::declared_compat_makes_new_build_eligible_for_old_tasks`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_compat_pair_added_after_publication_lets_the_new_build_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot_knobs(dir.path(), false, &build_v1());
+    pin_default_to_v1(&client).await;
+    drive_every_slot(&client).await;
+    let newer = Sibling::spawn_with(dir.path(), "drive", &[], &serving_with(&[(BUILD_VAR, "v2")]));
+    let (exec, file) = start_driven(&client, "remote_flow", 0, "compat-add", Value::Null).await;
+    published(dir.path(), "pid_step").await;
+    stays_waiting(&file, &exec, &newer, "PROBE:BODY", Duration::from_secs(3)).await;
+
+    let added = call(
+        &client,
+        "/harvest/admin/build-routing/compat",
+        &json!({ "build_id": "v2", "compatible_with": "v1" }),
+    )
+    .await;
+    assert!(added.0 < 300, "{added:?}");
+    completes(&file, &exec, Duration::from_secs(30)).await;
+    assert_eq!(output_in(&file, &exec), ran_on(newer.child.id()));
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A compat pair that an operator revokes after the market got a task
+/// stops the build of the pair. The old snapshot of the publish does not
+/// let it claim. Twin of
+/// `build_routing_tests::compat_set_can_remove_a_declaration`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoked_pair_stops_the_old_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot_knobs(dir.path(), false, &build_v1());
+    pin_default_to_v1(&client).await;
+    let added = call(
+        &client,
+        "/harvest/admin/build-routing/compat",
+        &json!({ "build_id": "v2", "compatible_with": "v1" }),
+    )
+    .await;
+    assert!(added.0 < 300, "{added:?}");
+    drive_every_slot(&client).await;
+    let (exec, file) = start_driven(&client, "remote_flow", 1, "compat-revoke", Value::Null).await;
+    published(dir.path(), "pid_step").await;
+    let revoked = send(
+        &client,
+        "DELETE",
+        "/harvest/admin/build-routing/compat/v2/v1",
+        &Value::Null,
+    )
+    .await;
+    assert!(revoked.0 < 300, "{revoked:?}");
+
+    let newer = Sibling::spawn_with(dir.path(), "drive", &[], &serving_with(&[(BUILD_VAR, "v2")]));
+    stays_waiting(&file, &exec, &newer, "PROBE:BODY", Duration::from_secs(4)).await;
+
+    let older = Sibling::spawn_with(dir.path(), "drive", &[], &serving_with(&[(BUILD_VAR, "v1")]));
+    completes(&file, &exec, Duration::from_secs(30)).await;
+    assert_eq!(output_in(&file, &exec), ran_on(older.child.id()));
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A remote LLM step reads the budget of its run. The spend of the earlier
+/// remote steps counts, so the third step is refused. Twin of
+/// `llm_budget_tests::a_run_budget_stops_further_llm_steps_once_exceeded`
+/// and `a_tenant_budget_stops_llm_steps_across_runs`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_llm_step_sees_the_run_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    drive_every_slot(&client).await;
+    let _sibling = Sibling::spawn_with(dir.path(), "drive", &[], &serving("1000", "0"));
+    let input = json!({ "tenant": "acme", "steps": 5 });
+    let (exec, file) = start_driven(&client, "remote_run_budget", 2, "budget", input).await;
+
+    completes(&file, &exec, Duration::from_secs(60)).await;
+    assert_eq!(
+        output_in(&file, &exec),
+        json!({ "ran": 2, "resource": "run_llm_tokens" })
+    );
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// The count of the LLM ledger rows of `exec` in the file at `path`.
+fn ledger_rows_in(path: &Path, exec: &str) -> i64 {
+    let conn = rusqlite::Connection::open(path).expect("the slot file");
+    conn.query_row(
+        "SELECT COUNT(*) FROM harvest_llm_ledger WHERE exec_id = ?1",
+        [exec],
+        |row| row.get(0),
+    )
+    .expect("the ledger count")
+}
+
+/// A remote step writes one ledger row per LLM call, with its completion.
+/// Twin of `llm_ledger_tests::the_worker_path_writes_one_row_per_call_outside_the_ciphertext`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_llm_step_writes_its_ledger_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    drive_every_slot(&client).await;
+    let _sibling = Sibling::spawn_with(dir.path(), "drive", &[], &serving("1000", "0"));
+    let (exec, file) = start_driven(&client, "remote_ledger_flow", 3, "ledger", json!(4)).await;
+
+    completes(&file, &exec, Duration::from_secs(30)).await;
+    assert_eq!(output_in(&file, &exec), json!(4));
+    assert_eq!(ledger_rows_in(&file, &exec), 2, "one row per call");
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A remote body runs in the fleet scope of the slot file of its run, as
+/// an inline body does. `HarvestTenant::current` names that slot. No
+/// Postgres twin: the fleet scope exists only on this backend.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_activity_sees_its_source_slot_tenant() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    drive_every_slot(&client).await;
+    let _sibling = Sibling::spawn_with(dir.path(), "drive", &[], &serving("1000", "0"));
+    let slot = fleet_slot_shards(N).unwrap()[2];
+    let (exec, file) = start_driven(&client, "remote_where_flow", 2, "where", Value::Null).await;
+
+    completes(&file, &exec, Duration::from_secs(30)).await;
+    assert_eq!(output_in(&file, &exec), json!(key_of(slot).name()));
     fleet_of(&client).database_fleet().close_all().await;
 }
 
@@ -5938,6 +6561,8 @@ async fn a_front_preflight_credits_the_queues_that_live_processes_serve() {
         sessions: false,
         build_id: None,
         connector: false,
+        labels: Vec::new(),
+        cost_flag: None,
     };
     let client = boot_knobs(dir.path(), false, &knobs);
     let mut front = Sibling::spawn(dir.path(), "front", &[]);
