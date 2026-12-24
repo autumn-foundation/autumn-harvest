@@ -21,6 +21,7 @@ mod batch_jobs;
 mod batch_reset;
 mod batch_start;
 mod buffered_codec_columns;
+mod buffered_codec_failures;
 mod cancel_terminate;
 mod cancellable_timers;
 mod chain_timeout;
