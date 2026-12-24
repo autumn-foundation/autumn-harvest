@@ -11,6 +11,7 @@ use super::wake_ingest::{fail_task_and_execution, fail_task_only};
 use crate::error::{HarvestError, HarvestResult};
 use crate::event::WorkflowEvent;
 use crate::models::TaskQueueItem;
+use crate::sessions::session_id_of_input;
 use crate::types::{ActivityExecId, ExecutionId};
 use crate::{queue, store};
 use diesel::{OptionalExtension, QueryDsl};
@@ -73,22 +74,6 @@ async fn record_session_acquire_schedule_to_start_timeout(
     crate::dispatch::settle_scope(result).await
 }
 
-/// The session id in a session task's input (issue #2043).
-///
-/// A new row keeps the id as it is. The decode only serves a row that holds a
-/// column form. An input that does not decode is not a valid session id.
-fn session_id_of_input(
-    input: &serde_json::Value,
-    codecs: &crate::payload_codec::PayloadCodecs,
-) -> Option<crate::types::SessionId> {
-    codecs
-        .decode_column(input)
-        .ok()?
-        .as_str()?
-        .parse::<crate::types::SessionId>()
-        .ok()
-}
-
 /// Handle the internal session-acquire activity (issue #606) -- see the
 /// interception in
 /// [`process_activity_task`](super::activity_task::process_activity_task).
@@ -144,7 +129,7 @@ pub(super) async fn handle_session_acquire(
     let activity_id = ActivityExecId::from_uuid(activity_uuid);
 
     let Some(session_id) = session_id_of_input(&task.input, codecs) else {
-        let error = "session-acquire task input is not a valid SessionId".to_string();
+        let error = crate::sessions::INVALID_ACQUIRE_INPUT.to_string();
         fail_task_and_execution(&mut conn, task, worker_id, &error, codecs).await?;
         return Err(HarvestError::Config(error));
     };
@@ -849,54 +834,4 @@ pub async fn handle_session_acquire_for_test(
     )
     .await
     .map(|_| ())
-}
-
-#[cfg(test)]
-mod session_input_tests {
-    use super::session_id_of_input;
-    use crate::aead_codec::{AeadCodec, DataKey};
-    use crate::payload_codec::PayloadCodecs;
-    use crate::types::SessionId;
-    use serde_json::json;
-
-    fn aead_codecs() -> PayloadCodecs {
-        let codecs = PayloadCodecs::default();
-        let key = DataKey::from_bytes(&[0x21; 32]).expect("key");
-        AeadCodec::new("k1", &key)
-            .expect("codec")
-            .register_with(&codecs)
-            .expect("register");
-        codecs.set_column_encoding(true);
-        codecs
-    }
-
-    #[test]
-    fn a_clear_session_id_reads_back() {
-        let id = SessionId::new();
-        let input = json!(id.as_uuid().to_string());
-        assert_eq!(session_id_of_input(&input, &aead_codecs()), Some(id));
-    }
-
-    #[test]
-    fn an_encoded_session_id_reads_back() {
-        let codecs = aead_codecs();
-        let id = SessionId::new();
-        let stored = codecs
-            .encode_column(&json!(id.as_uuid().to_string()))
-            .expect("encode");
-        assert_eq!(session_id_of_input(&stored, &codecs), Some(id));
-    }
-
-    #[test]
-    fn an_input_that_does_not_decode_is_not_a_session_id() {
-        let id = SessionId::new();
-        let stored = aead_codecs()
-            .encode_column(&json!(id.as_uuid().to_string()))
-            .expect("encode");
-        assert_eq!(
-            session_id_of_input(&stored, &PayloadCodecs::default()),
-            None
-        );
-        assert_eq!(session_id_of_input(&json!(7), &aead_codecs()), None);
-    }
 }

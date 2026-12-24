@@ -614,8 +614,7 @@ async fn failure_labels(workflow: &str, activity: &str) -> Vec<(String, bool)> {
     let exec = corrupt_task_input(&mut rt, &path, workflow, activity).await;
     let state = rt.run_until_blocked(exec).await.unwrap();
     assert!(matches!(state, RunState::Failed(_)), "{state:?}");
-    let recorded = labels.0.lock().unwrap().clone();
-    recorded
+    labels.0.lock().unwrap().clone()
 }
 
 /// Mirrors the metric assertion of

@@ -10,6 +10,20 @@ pub const DEFAULT_MAX_ACTIVITY_RESULT_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
 pub const DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES: u64 = 256 * 1024; // 256 KiB
 /// Default maximum workflow input payload size.
 pub const DEFAULT_MAX_WORKFLOW_INPUT_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
+
+/// The effective payload cap of one type: its declared cap raised against
+/// the global cap.
+///
+/// A declared cap raises the global cap and never lowers it. The worker,
+/// the decision context and the stack route of each backend use this rule.
+#[must_use]
+pub const fn raised_payload_cap(declared: Option<u64>, global: u64) -> u64 {
+    match declared {
+        Some(declared) if declared > global => declared,
+        _ => global,
+    }
+}
+
 /// Default maximum workflow start delay (365 days).
 pub const DEFAULT_MAX_WORKFLOW_START_DELAY: Duration = Duration::from_hours(8760);
 /// Default bounded-pause ceiling before auto-resume (24 hours, issue #383).
@@ -86,3 +100,16 @@ pub const MAX_CLAIM_SLOTS_PER_SHARD: u16 = 1024;
 /// worker that holds its cache. After the window, any eligible worker can
 /// claim it.
 pub const DEFAULT_STICKY_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(test)]
+mod tests {
+    use super::raised_payload_cap;
+
+    #[test]
+    fn a_declared_cap_raises_the_global_cap_and_never_lowers_it() {
+        assert_eq!(raised_payload_cap(None, 10), 10);
+        assert_eq!(raised_payload_cap(Some(40), 10), 40);
+        assert_eq!(raised_payload_cap(Some(4), 10), 10);
+        assert_eq!(raised_payload_cap(Some(10), 10), 10);
+    }
+}

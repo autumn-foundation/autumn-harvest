@@ -1466,7 +1466,9 @@ So a reopen of the file does not count the run again. A cancel in the
 retry backoff and a passed deadline can end a run before its first drive.
 That end clears the marker and records the start, so each terminal has its
 start. A canary run clears its marker and records no start. Each activity
-attempt records its duration and its attempt. Each new timer records
+attempt records its duration and its attempt, with the build label of the
+worker. Each failed attempt also records `harvest.activity.failed`, with
+its error type and its `non_retryable` label. Each new timer records
 `harvest.timer.started`. A schedule records each run that it creates, and
 each skip for a gate or a calendar. Each label `queue` is `default`. Set
 the recorder before the first drive, so that no start goes to the default
@@ -2406,7 +2408,28 @@ envelope, with a warning, so one row never fails the list. Its token still
 settles.
 `SqliteRuntime::stored_external_handoffs` keeps the stored cell for an
 operator read. The stack decodes the input and the checkpoint of each
-pending activity under the read-path gate, as on Postgres.
+pending activity under the read-path gate, as on Postgres. Each one then
+meets the cap of its activity, so a declared `max_input_bytes` or
+`max_result_bytes` raises the global cap. `raised_payload_cap` holds that
+rule for both backends.
+
+A decode failure counts as a failed attempt in the metrics, as on Postgres.
+`harvest.activity.failed` records it with `PayloadDecodeFailed`. Its
+`non_retryable` label follows the retry decision, so a policy that skips
+the error sets it. The worker records each attempt through the shared
+`emit_activity_attempt`. A short circuit of an open breaker and an attempt
+past its timeout record the failure counter too. The circuit breaker
+counts no decode failure, because the call never reached the downstream.
+
+A session acquire reads its input with the shared `session_id_of_input`.
+An input that does not decode, or that is not a session id, fails the run
+with `session-acquire task input is not a valid SessionId`, as on Postgres.
+The acquire records no attempt.
+
+A run that fails because its headers or another run cell do not decode
+writes no dead letter on either backend. The Postgres worker fails the task
+and the run, and only a poison pill, a history cap, a quarantine or a
+callback writes a dead letter there.
 
 The context headers of a run hold an envelope, as on Postgres. So do a
 schedule input, a schedule override input, a batch signal job payload and

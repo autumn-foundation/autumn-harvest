@@ -1742,6 +1742,9 @@ pub struct Catalog {
     pub dags: Vec<autumn_harvest::DagInfo>,
     /// The declared attempt cap of each `#[activity]`, by name.
     attempt_caps: HashMap<String, u32>,
+    /// The declared `(max_input_bytes, max_result_bytes)` of each
+    /// `#[activity]` that declares one, by name. The stack route reads them.
+    payload_caps: HashMap<String, (Option<u64>, Option<u64>)>,
     /// Each `#[activity]` by name: its default queue and whether it is
     /// local. The activity pause route refuses a local activity.
     pub activities: std::collections::BTreeMap<String, crate::api::ActivityCatalogEntry>,
@@ -1842,6 +1845,15 @@ impl Catalog {
                     (info.name.to_owned(), cap)
                 })
                 .collect(),
+            payload_caps: registry
+                .activities
+                .iter()
+                .filter(|info| info.max_input_bytes.is_some() || info.max_result_bytes.is_some())
+                .map(|info| {
+                    let caps = (info.max_input_bytes, info.max_result_bytes);
+                    (info.name.to_owned(), caps)
+                })
+                .collect(),
             activities: registry
                 .activities
                 .iter()
@@ -1911,6 +1923,24 @@ impl Catalog {
     pub fn max_attempts(&self, name: &str) -> i32 {
         let max = self.attempt_caps.get(name).copied().unwrap_or(1);
         i32::try_from(max).unwrap_or(i32::MAX)
+    }
+
+    /// The input cap of the activity `name`, as the Postgres stack resolves
+    /// it with `activity_input_cap`. A declared cap raises the global cap.
+    pub fn input_cap(&self, name: &str) -> u64 {
+        autumn_harvest::builder::raised_payload_cap(
+            self.payload_caps.get(name).and_then(|caps| caps.0),
+            autumn_harvest::builder::DEFAULT_MAX_ACTIVITY_INPUT_BYTES,
+        )
+    }
+
+    /// The result cap of the activity `name`, as the Postgres stack resolves
+    /// it with `activity_result_cap`. A checkpoint meets this cap.
+    pub fn result_cap(&self, name: &str) -> u64 {
+        autumn_harvest::builder::raised_payload_cap(
+            self.payload_caps.get(name).and_then(|caps| caps.1),
+            autumn_harvest::builder::DEFAULT_MAX_ACTIVITY_RESULT_BYTES,
+        )
     }
 
     /// The app state of a replay, or an empty one once the driver stopped.

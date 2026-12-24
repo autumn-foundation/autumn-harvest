@@ -1,6 +1,6 @@
 //! Emit helpers that skip synthetic canary runs.
 
-use super::label_values::WorkflowStatus;
+use super::label_values::{ActivityStatus, WorkflowStatus};
 use super::recorder::MetricsRecorder;
 
 /// Emit the once-per-terminal-outcome business counter `harvest.workflow.terminal`
@@ -134,4 +134,40 @@ pub fn emit_quota_supersede_credit_not_shed<M: MetricsRecorder + ?Sized>(
         return;
     }
     metrics.record_quota_supersede_credit_not_shed(workflow_name, gap);
+}
+
+/// Record the outcome metrics of one counted activity attempt (issues #528,
+/// #1814).
+///
+/// Each backend records each attempt through this function, so the two
+/// backends cannot drift. It records the duration and the attempt counter
+/// with `status`. A failed attempt passes its error type and its
+/// non-retryable flag in `failure`. The duration then carries the error type,
+/// and `harvest.activity.failed` records both. `build_id` is a value from
+/// [`build_id_label`](super::build_id_label).
+///
+/// The `workflow.type` label of the failure counter is empty. A lookup of
+/// the workflow type costs a read for each failure. The
+/// [`MetricsRecorder`] contract allows an empty value.
+pub fn emit_activity_attempt<M: MetricsRecorder + ?Sized>(
+    metrics: &M,
+    activity_name: &str,
+    queue: &str,
+    build_id: &str,
+    duration_secs: f64,
+    status: ActivityStatus,
+    failure: Option<(&str, bool)>,
+) {
+    metrics.record_activity_completed_for_build(
+        activity_name,
+        queue,
+        build_id,
+        duration_secs,
+        status,
+        failure.map(|(error_type, _)| error_type),
+    );
+    metrics.record_activity_attempt_for_build(activity_name, queue, build_id, status);
+    if let Some((error_type, non_retryable)) = failure {
+        metrics.record_activity_failed(activity_name, "", error_type, non_retryable);
+    }
 }

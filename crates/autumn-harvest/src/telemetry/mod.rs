@@ -49,6 +49,7 @@ pub use build_id::BuildIdLabelCap;
 pub use build_id::build_id_label;
 pub use config::TelemetryConfig;
 pub use config::TelemetryConfigBuilder;
+pub use emit::emit_activity_attempt;
 pub use emit::emit_concurrency_residual_over_limit;
 pub use emit::emit_concurrency_superseded;
 pub use emit::emit_quota_supersede_credit_not_shed;

@@ -826,10 +826,11 @@ async fn wide_step(ctx: &ActivityContext, input: Value) -> Result<Value, String>
     Ok(input)
 }
 
-/// Runs [`wide_step`] on an input of [`WIDE_BYTES`] bytes.
+/// Runs [`wide_step`] on [`WIDE_BYTES`] copies of the input text.
 #[workflow]
-async fn wide_flow(ctx: &WorkflowContext, _input: Value) -> Result<Value, String> {
-    ctx.execute_activity(&wide_step_info(), json!("i".repeat(WIDE_BYTES)))
+async fn wide_flow(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    let unit = input.as_str().unwrap_or_default().repeat(WIDE_BYTES);
+    ctx.execute_activity(&wide_step_info(), json!(unit))
         .await
         .map_err(|e| e.to_string())
 }
@@ -852,7 +853,7 @@ async fn the_stack_judges_the_input_and_the_checkpoint_with_the_caps_of_the_acti
     let client = app(dir.path(), "dev", plugin);
     let response = client
         .post("/harvest/workflows/wide_flow/start")
-        .json(&json!({ "input": null }))
+        .json(&json!({ "input": "i" }))
         .send()
         .await;
     assert_eq!(response.status.as_u16(), 201);

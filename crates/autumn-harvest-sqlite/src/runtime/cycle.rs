@@ -71,6 +71,9 @@ impl SqliteRuntime {
         now: i64,
         failure_now: &(dyn Fn() -> i64 + Send + Sync),
     ) -> SqliteResult<RunState> {
+        if let Err(SqliteError::InvalidSessionInput { reason, .. }) = &result {
+            return self.fail_for_session_input(exec, reason.clone(), now, failure_now());
+        }
         if let Err(SqliteError::Unsupported(message)) = &result
             && let Err(seal_error) = self.seal_unsupported(exec, message, now, failure_now())
         {
@@ -402,6 +405,27 @@ impl SqliteRuntime {
         let event = WorkflowEvent::workflow_failed(error.clone());
         self.seal_failed_with(exec, &event, &error, now, closed_at, DeadLetter::Write)?;
         Ok(RunState::Failed(error))
+    }
+
+    /// Fail `exec` because the input of its session acquire is not a session
+    /// id.
+    ///
+    /// The Postgres worker fails the task and the run with `reason`. It
+    /// writes no dead letter and starts no retry. This seal does the same.
+    /// The claim left the acquire task `RUNNING`, so the seal first returns
+    /// it to `PENDING`, and the seal then removes it.
+    fn fail_for_session_input(
+        &mut self,
+        exec: ExecutionId,
+        reason: String,
+        now: i64,
+        closed_at: i64,
+    ) -> SqliteResult<RunState> {
+        tracing::warn!(%exec, error = %reason, "a session acquire input is not a session id");
+        queue::reclaim_running_for_execution(&self.conn, exec)?;
+        let event = WorkflowEvent::workflow_failed(reason.clone());
+        self.seal_failed(exec, &event, &reason, now, closed_at)?;
+        Ok(RunState::Failed(reason))
     }
 
     /// Fail `exec` as a poison pill with `error`, and write its dead letter
