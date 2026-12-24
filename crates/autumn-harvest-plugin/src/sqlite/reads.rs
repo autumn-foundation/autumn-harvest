@@ -1087,11 +1087,38 @@ struct StackRows {
     children: Vec<ChildRun>,
 }
 
+/// The route template of the stack, for its decode audit row.
+const STACK_ROUTE: &str = "GET /workflows/{id}/stack";
+
+/// One pending activity of a stack, as the Postgres stack builds it.
+///
+/// The task holds the stored input and checkpoint. With a decoder the
+/// checkpoint decodes in place, and the input decodes as a column, then
+/// meets the input cap. With none the input stays out, and the checkpoint
+/// is the stored value.
 fn pending_activity(
-    task: autumn_harvest_sqlite::PendingTask,
+    mut task: autumn_harvest_sqlite::PendingTask,
     now: Timestamp,
     catalog: &super::handle::Catalog,
+    decoder: Option<&autumn_harvest::payload_codec::PayloadCodecs>,
+    outcome: &mut autumn_harvest::payload_codec::LossyDecodeOutcome,
 ) -> api::PendingActivity {
+    let decoded_input = decoder.map(|codecs| {
+        if let Some(checkpoint) = task.heartbeat_details.as_mut() {
+            *outcome = outcome.merged(codecs.decode_value_lossy(checkpoint));
+        }
+        let mut input = std::mem::take(&mut task.input);
+        *outcome = outcome.merged(codecs.decode_column_lossy(&mut input));
+        input
+    });
+    let (input, input_truncated, input_bytes) =
+        decoded_input.map_or((None, None, None), |decoded| {
+            let (payload, truncated, bytes) = api::project_heartbeat_details(
+                Some(decoded),
+                autumn_harvest::builder::DEFAULT_MAX_ACTIVITY_INPUT_BYTES,
+            );
+            (payload, Some(truncated), bytes)
+        });
     let (heartbeat_details, heartbeat_details_truncated, heartbeat_details_bytes) =
         api::project_heartbeat_details(
             task.heartbeat_details,
@@ -1124,10 +1151,10 @@ fn pending_activity(
         next_retry_at: (task.state == "PENDING" && task.run_at > now).then_some(task.run_at),
         task_status: task.state,
         claimed_by_worker_id: None,
-        input: None,
-        input_truncated: None,
-        input_omitted_for_budget: None,
-        input_bytes: None,
+        input,
+        input_truncated,
+        input_omitted_for_budget: input_truncated.map(|_| false),
+        input_bytes,
         last_heartbeat_at: None,
         heartbeat_details,
         heartbeat_details_truncated,
@@ -1145,6 +1172,8 @@ fn pending_activity(
 async fn stack_body(
     handle: &HarvestSqlite,
     exec: ExecutionId,
+    decoder: Option<&autumn_harvest::payload_codec::PayloadCodecs>,
+    outcome: &mut autumn_harvest::payload_codec::LossyDecodeOutcome,
 ) -> Result<Json<api::WorkflowStackResponse>, AutumnError> {
     let read = handle
         .read(move |reader| {
@@ -1186,12 +1215,20 @@ async fn stack_body(
         .work
         .tasks
         .into_iter()
-        .map(|task| pending_activity(task, now, handle.catalog()))
+        .map(|task| pending_activity(task, now, handle.catalog(), decoder, outcome))
         .collect();
     body.checkpoints_truncated_for_budget = api::apply_checkpoint_response_budget(
         &mut body.pending_activities,
         autumn_harvest::builder::DEFAULT_MAX_ACTIVITY_RESULT_BYTES,
     );
+    // The decoded inputs share one budget, as on Postgres. A read with no
+    // decoder surfaces no input, so the flag stays absent.
+    body.inputs_truncated_for_budget = decoder.map(|_| {
+        api::apply_input_response_budget(
+            &mut body.pending_activities,
+            autumn_harvest::builder::DEFAULT_MAX_ACTIVITY_INPUT_BYTES,
+        )
+    });
     let numbered: Vec<(i64, autumn_harvest::WorkflowEvent, Timestamp)> = read
         .history
         .iter()
@@ -1242,28 +1279,44 @@ async fn stack_body(
 }
 
 /// `GET /workflows/{id}/stack` (issue #486).
+///
+/// The stack decodes for an admin under the read-path gate, as on Postgres.
+/// It decodes the input and the checkpoint of each pending activity. Then
+/// it writes one audit row.
 pub(super) async fn stack(
     State(state): State<ApiState>,
     Path(IdParams { id }): Path<IdParams>,
+    headers: HeaderMap,
+    session: Option<axum::Extension<Session>>,
 ) -> Result<Json<api::WorkflowStackResponse>, AutumnError> {
     let exec = parse_exec(&id)?;
-    stack_body(&state.handle()?, exec).await
+    let decoder = super::decode::decoder(&state, session).await;
+    let mut outcome = autumn_harvest::payload_codec::LossyDecodeOutcome::default();
+    let body = stack_body(&state.handle()?, exec, decoder.as_ref(), &mut outcome).await?;
+    super::decode::audit_decoded(&state, &headers, exec, STACK_ROUTE, outcome).await;
+    Ok(body)
 }
 
 /// `GET /workflows/by-id/{workflow_name}/{workflow_id}/stack` (issue #805).
+///
+/// It decodes and audits as [`stack`] does, under the route template of
+/// the stack, as on Postgres.
 pub(super) async fn stack_by_id(
     State(state): State<ApiState>,
     Path(ByIdParams {
         workflow_name,
         workflow_id,
     }): Path<ByIdParams>,
+    headers: HeaderMap,
+    session: Option<axum::Extension<Session>>,
 ) -> Result<Response, AutumnError> {
     let handle = state.handle()?;
     let exec = resolve_key(&handle, &workflow_name, &workflow_id).await?;
-    Ok(super::api::by_id_response(
-        stack_body(&handle, exec).await,
-        exec,
-    ))
+    let decoder = super::decode::decoder(&state, session).await;
+    let mut outcome = autumn_harvest::payload_codec::LossyDecodeOutcome::default();
+    let body = stack_body(&handle, exec, decoder.as_ref(), &mut outcome).await;
+    super::decode::audit_decoded(&state, &headers, exec, STACK_ROUTE, outcome).await;
+    Ok(super::api::by_id_response(body, exec))
 }
 
 // ── History export ──────────────────────────────────────────────────────────

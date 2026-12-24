@@ -567,7 +567,7 @@ async fn handoff_rows(
         let filter = filter.clone();
         async move {
             let rows = handle
-                .read(move |reader| reader.list_external_handoffs(&filter))
+                .read(move |reader| reader.stored_external_handoffs(&filter))
                 .await?;
             Ok::<_, HarvestSqliteError>(
                 rows.into_iter()

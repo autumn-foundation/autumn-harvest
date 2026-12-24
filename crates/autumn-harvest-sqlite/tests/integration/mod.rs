@@ -6,6 +6,7 @@
 // and disk. It mirrors the core crate's `tests/integration/mod.rs` convention.
 
 mod activity_cap_override;
+mod activity_codec_columns;
 mod activity_context;
 mod activity_defaults;
 mod activity_info_features;
@@ -125,6 +126,7 @@ mod signal_timeout;
 mod signal_with_start;
 mod single_writer_lock;
 mod sla_breach;
+mod start_idempotency;
 mod start_provenance;
 mod statement_reuse;
 mod store_open_wal;

@@ -50,6 +50,9 @@ pub(crate) const SHARD: i32 = 0;
 pub(crate) struct CodecColumn {
     table: &'static str,
     column: &'static str,
+    /// The SQL predicate of the rows that hold the column form. A row
+    /// outside it keeps a plain value, which the sweep never reads.
+    rows: &'static str,
 }
 
 /// Each codec column of a file.
@@ -66,42 +69,77 @@ pub(crate) struct CodecColumn {
 /// A completion delivery keeps the column form of its envelope, as on
 /// Postgres. Its `CALLBACK` dead letter keeps one envelope layer of that
 /// envelope.
+///
+/// An activity task holds its input and its checkpoint in the column form,
+/// as the Postgres task row does. A successful attempt holds its output in
+/// that form, as the Postgres task row holds its result. A failed attempt
+/// keeps its error text in clear, so only the rows with `ok = 1` count. An
+/// external handoff holds the column form of its input.
 pub(crate) const CODEC_COLUMNS: &[CodecColumn] = &[
     CodecColumn {
         table: "harvest_executions",
         column: "input_json",
+        rows: "1",
     },
     CodecColumn {
         table: "harvest_executions",
         column: "output_json",
+        rows: "1",
     },
     CodecColumn {
         table: "harvest_executions",
         column: "memo",
+        rows: "1",
     },
     CodecColumn {
         table: "harvest_signals",
         column: "payload_json",
+        rows: "1",
     },
     CodecColumn {
         table: "harvest_execution_summaries",
         column: "result",
+        rows: "1",
     },
     CodecColumn {
         table: "harvest_entity_state",
         column: "snapshot",
+        rows: "1",
     },
     CodecColumn {
         table: "harvest_completion_trigger_outbox",
         column: "target_input",
+        rows: "1",
     },
     CodecColumn {
         table: "harvest_completion_deliveries",
         column: "payload",
+        rows: "1",
     },
     CodecColumn {
         table: "harvest_dead_letters",
         column: "input_json",
+        rows: "1",
+    },
+    CodecColumn {
+        table: "harvest_tasks",
+        column: "input_json",
+        rows: "1",
+    },
+    CodecColumn {
+        table: "harvest_tasks",
+        column: "heartbeat_details",
+        rows: "1",
+    },
+    CodecColumn {
+        table: "harvest_activity_attempts",
+        column: "detail",
+        rows: "ok = 1",
+    },
+    CodecColumn {
+        table: "harvest_external_tasks",
+        column: "input_json",
+        rows: "1",
     },
 ];
 
@@ -167,9 +205,10 @@ pub(crate) fn count_rows_by_key_id(conn: &Connection) -> SqliteResult<BTreeMap<S
             continue;
         }
         let sql = format!(
-            "SELECT {col} FROM {table} WHERE instr({col}, ?1) > 0",
+            "SELECT {col} FROM {table} WHERE {rows} AND instr({col}, ?1) > 0",
             col = column.column,
             table = column.table,
+            rows = column.rows,
         );
         let mut stmt = conn.prepare_cached(&sql)?;
         let mut cells = stmt.query([QUOTED_ENVELOPE_KEY])?;
@@ -450,9 +489,10 @@ fn sweep_columns(
         }
         let sql = format!(
             "SELECT rowid, {col} FROM {table} \
-             WHERE rowid > ?1 AND instr({col}, ?2) > 0 ORDER BY rowid LIMIT ?3",
+             WHERE rowid > ?1 AND {rows} AND instr({col}, ?2) > 0 ORDER BY rowid LIMIT ?3",
             col = column.column,
             table = column.table,
+            rows = column.rows,
         );
         loop {
             if examined >= budget {
@@ -537,9 +577,10 @@ fn sweep_cell(
         match reencrypt_column_value_under(codecs, active_key_id, value) {
             Ok(Some(candidate)) => {
                 let sql = format!(
-                    "UPDATE {table} SET {col} = ?1 WHERE rowid = ?2 AND {col} = ?3",
+                    "UPDATE {table} SET {col} = ?1 WHERE rowid = ?2 AND {col} = ?3 AND {rows}",
                     table = column.table,
                     col = column.column,
+                    rows = column.rows,
                 );
                 let swapped = conn.prepare_cached(&sql)?.execute(params![
                     candidate.to_string(),
@@ -581,9 +622,10 @@ fn column_cell_pending(
     active_key_id: &str,
 ) -> SqliteResult<bool> {
     let sql = format!(
-        "SELECT {col} FROM {table} WHERE rowid = ?1",
+        "SELECT {col} FROM {table} WHERE rowid = ?1 AND {rows}",
         col = column.column,
         table = column.table,
+        rows = column.rows,
     );
     let text: Option<String> = conn
         .prepare_cached(&sql)?

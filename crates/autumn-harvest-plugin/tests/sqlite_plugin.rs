@@ -202,6 +202,9 @@ mod queue_admin_parity;
 #[path = "sqlite_plugin/build_routing_parity.rs"]
 mod build_routing_parity;
 
+#[path = "sqlite_plugin/start_idempotency_parity.rs"]
+mod start_idempotency_parity;
+
 /// A value given to `HarvestPlugin::state`. The activity reads it back.
 #[derive(Debug)]
 struct Prefix(&'static str);
@@ -405,17 +408,6 @@ async fn an_unsupported_start_option_is_a_400_not_a_silent_drop() {
         .await;
     response.assert_status(400);
     response.assert_body_contains("start_at");
-
-    // Postgres dedupes a start on this header. This backend does not, so a
-    // retry must not silently start a second run.
-    let response = client
-        .post("/harvest/workflows/greet/start")
-        .header("Idempotency-Key", "k-1")
-        .json(&json!({ "input": "bee" }))
-        .send()
-        .await;
-    response.assert_status(400);
-    response.assert_body_contains("Idempotency-Key");
 
     let runs: Value = client.get("/harvest/workflows").send().await.json();
     assert_eq!(runs, json!([]), "a refused start writes nothing");

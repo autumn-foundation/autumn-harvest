@@ -69,6 +69,7 @@ pub(super) fn insert_fresh_execution(
     Ok(StartOutcome {
         exec_id: exec,
         created: true,
+        deduplicated: false,
     })
 }
 

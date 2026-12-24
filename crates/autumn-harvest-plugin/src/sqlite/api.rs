@@ -326,12 +326,30 @@ async fn verified_tenant_scope(
 /// id. The start handler then applies its own body limit.
 const SLOT_START_BODY_LIMIT: usize = 64 * 1024 * 1024;
 
-/// The fields of a start body that pick its slot: the workflow id, and the
-/// input that resolves the key of a deferred start.
+/// The fields of a start body that pick its slot. These are the workflow
+/// id, the idempotency key, and the input. The input resolves the key of a
+/// deferred start.
 #[derive(Deserialize)]
 struct SqliteSlotStartProbe {
     workflow_id: Option<String>,
+    idempotency_key: Option<String>,
     input: Option<Value>,
+}
+
+impl SqliteSlotStartProbe {
+    /// The idempotency key that routes the start. The `Idempotency-Key`
+    /// header wins over the body field, as in the start handler. A key that
+    /// the handler refuses routes nowhere, as its `400` writes nothing.
+    fn idempotency_key(&self, headers: &axum::http::HeaderMap) -> Option<String> {
+        let header = headers
+            .get(autumn_harvest::audit::HEADER_IDEMPOTENCY_KEY)
+            .and_then(|value| value.to_str().ok());
+        header
+            .or(self.idempotency_key.as_deref())
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(str::to_owned)
+    }
 }
 
 /// The body of `request`, read once, with the probe of its slot fields.
@@ -355,6 +373,7 @@ async fn probe_start(
     let probe =
         serde_json::from_slice::<SqliteSlotStartProbe>(&bytes).unwrap_or(SqliteSlotStartProbe {
             workflow_id: None,
+            idempotency_key: None,
             input: None,
         });
     Ok((
@@ -402,15 +421,15 @@ async fn slot_scope(
                 Ok(probed) => probed,
                 Err(response) => return *response,
             };
+            let key = probe.idempotency_key(request.headers());
             let input = probe.input.unwrap_or(Value::Null);
-            let handle = start_route_file(
-                fleet,
-                control.as_ref().ok(),
-                &workflow_name,
-                probe.workflow_id.as_deref(),
-                &input,
-            )
-            .await;
+            let route = super::slots::StartRoute {
+                workflow_id: probe.workflow_id.as_deref(),
+                idempotency_key: key.as_deref(),
+                input: Some(&input),
+            };
+            let handle =
+                start_route_file(fleet, control.as_ref().ok(), &workflow_name, route).await;
             (request, handle)
         }
         SlotRoute::WithStart(workflow_name) => {
@@ -497,14 +516,11 @@ async fn start_route_file(
     fleet: &HarvestFleet,
     control: Option<&HarvestSqlite>,
     workflow_name: &str,
-    workflow_id: Option<&str>,
-    input: &Value,
+    route: super::slots::StartRoute<'_>,
 ) -> Result<HarvestSqlite, AutumnError> {
     let opened = match control {
-        Some(control) => Some(
-            super::slots::start_file(fleet, control, workflow_name, workflow_id, Some(input)).await,
-        ),
-        None => super::slots::start_slot_file(fleet, workflow_name, workflow_id, Some(input)).await,
+        Some(control) => Some(super::slots::start_file(fleet, control, workflow_name, route).await),
+        None => super::slots::start_slot_file(fleet, workflow_name, route).await,
     };
     opened.map_or_else(|| Err(no_control()), |opened| opened.map_err(map_error))
 }
@@ -2005,7 +2021,6 @@ impl SqliteStartBody {
             ("batch_max_wait", self.batch_max_wait.is_some()),
             ("priority", self.priority.is_some()),
             ("fairness_key", self.fairness_key.is_some()),
-            ("idempotency_key", self.idempotency_key.is_some()),
             ("shard_id", self.shard_id.is_some()),
             ("residency_key", self.residency_key.is_some()),
         ])
@@ -2195,10 +2210,24 @@ pub(super) async fn start(
     }
     let request: SqliteStartBody = optional_body(&body)?;
     let handle = state.handle()?;
+    // The `Idempotency-Key` header wins over the body field. Both pass the
+    // Postgres checks, so an empty, long or reserved key is a `400` (issue
+    // #808). A key dedups the start on its file.
+    let idempotency_key = match crate::api::extract_start_idempotency_header_key(&headers) {
+        Err(response) => return Ok(response),
+        Ok(Some(key)) => Some(key),
+        Ok(None) => {
+            match crate::api::validate_start_idempotency_key(request.idempotency_key.clone(), false)
+            {
+                Err(response) => return Ok(response),
+                Ok(key) => key,
+            }
+        }
+    };
     let audit = WriteAudit {
         operation: autumn_harvest::audit::OP_WORKFLOW_START,
         route: START_ROUTE,
-        key: None,
+        key: idempotency_key.as_deref(),
     };
     if let Some((summary, error)) =
         plain_workflow_refusal(&handle, &workflow_name, PlainVerb::Start)
@@ -2216,12 +2245,6 @@ pub(super) async fn start(
         return Ok(response);
     }
     request.refuse_unsupported()?;
-    // Postgres dedupes a start on this header (issue #808). This backend
-    // does not, so a retried start would run twice. Refuse it instead.
-    refuse_unsupported(&[(
-        "the Idempotency-Key header",
-        headers.contains_key("idempotency-key"),
-    )])?;
     let session = session.map(|axum::Extension(session)| session);
     require_admin_for_policy(&state, request.reuse_policy.as_deref(), session).await?;
     let reuse_policy = match crate::api::parse_reuse_policy(request.reuse_policy.as_deref()) {
@@ -2263,13 +2286,15 @@ pub(super) async fn start(
     // The route records the `api` source, as the Postgres start route does.
     // A held start keeps it until its fire.
     options.start_source = Some(autumn_harvest::StartSource::Api);
+    let keyed = idempotency_key.is_some();
+    options.idempotency_key = idempotency_key.clone();
     let admitted = handle
         .admit_with_state(&workflow_name, input, options)
         .await;
     if let Some(row) = start_row(&workflow_name, &admitted) {
         audit.write(&state, &headers, &row).await;
     }
-    Ok(admitted_reply(&workflow_name, admitted))
+    Ok(admitted_reply(&workflow_name, admitted, keyed))
 }
 
 /// Start a run, or hold it, and answer the Postgres start response.
@@ -2283,17 +2308,20 @@ pub(super) async fn start_reply(
     input: Value,
     options: StartOptions,
 ) -> Response {
+    let keyed = options.idempotency_key.is_some();
     let admitted = handle.admit_with_state(workflow_name, input, options).await;
-    admitted_reply(workflow_name, admitted)
+    admitted_reply(workflow_name, admitted, keyed)
 }
 
 /// The Postgres start response of one admission.
 ///
 /// A start that a debounce, a batch or a throttle holds answers `202`, with
-/// the Postgres body.
+/// the Postgres body. A `keyed` start also sends `started_fresh` and
+/// `deduplicated`, as on Postgres.
 fn admitted_reply(
     workflow_name: &str,
     admitted: Result<super::driver::Admitted, HarvestSqliteError>,
+    keyed: bool,
 ) -> Response {
     let admitted = match admitted {
         Ok(admitted) => admitted,
@@ -2359,18 +2387,21 @@ fn admitted_reply(
                 || ("RUNNING".to_owned(), None),
                 |s| (s.state, s.workflow_id),
             );
-            // Postgres sends `started_fresh` only for an idempotency key or a
-            // `conflict_policy`. This backend refuses both, so the field is absent.
-            (
-                status,
-                Json(json!({
-                    "execution_id": outcome.exec_id.to_string(),
-                    "workflow_name": workflow_name,
-                    "workflow_id": workflow_id,
-                    "state": state,
-                })),
-            )
-                .into_response()
+            let mut body = json!({
+                "execution_id": outcome.exec_id.to_string(),
+                "workflow_name": workflow_name,
+                "workflow_id": workflow_id,
+                "state": state,
+            });
+            // Postgres sends `started_fresh` and `deduplicated` only for an
+            // idempotency key, or `started_fresh` for a `conflict_policy`.
+            // This backend refuses a `conflict_policy`, so only a key adds
+            // them. A keyed attach is `false` and `false`, as on Postgres.
+            if keyed {
+                body["started_fresh"] = json!(outcome.created);
+                body["deduplicated"] = json!(outcome.deduplicated);
+            }
+            (status, Json(body)).into_response()
         }
         (other, _) => {
             AutumnError::internal_server_error_msg(format!("unknown admission {other:?}"))

@@ -315,6 +315,7 @@ pub(super) fn start_in_tx(
     let existing = StartOutcome {
         exec_id: prior_exec,
         created: false,
+        deduplicated: false,
     };
     // Signal-with-start cannot usefully signal a terminal prior, so it
     // replaces it. A RUNNING prior with a pending cooperative cancel counts as

@@ -660,6 +660,7 @@ async fn sqlite_dispatch(
                 workflow,
                 Some(workflow_id),
                 payload.clone(),
+                None,
                 queue,
                 webhook_provenance(),
             )

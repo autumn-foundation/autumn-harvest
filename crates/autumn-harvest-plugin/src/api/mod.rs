@@ -310,7 +310,10 @@ pub(crate) use signal_with_start::signal_with_start_workflow;
 pub(crate) use start::start_workflow;
 pub(crate) use start_support::clamp_info_default_sla;
 #[cfg(feature = "sqlite")]
-pub(crate) use start_support::{reject_empty_workflow_id, reject_reserved_idempotency_key};
+pub(crate) use start_support::{
+    extract_start_idempotency_header_key, reject_empty_workflow_id,
+    reject_reserved_idempotency_key, validate_start_idempotency_key,
+};
 pub use state::{ActorExtractorFn, HarvestApiRuntime, HarvestApiState, HarvestRetentionRuntime};
 #[cfg(feature = "sqlite")]
 pub(crate) use timeline_logs::{
@@ -353,8 +356,8 @@ pub(crate) use workflow_bodies::{RerunWorkflowRequest, RerunWorkflowResponse};
 #[cfg(feature = "sqlite")]
 pub(crate) use workflow_detail::{
     BufferedSignal, LastFailure, PendingActivity, PendingChildWorkflow, PendingTimer,
-    WorkflowStackResponse, apply_checkpoint_response_budget, fold_pending_local_activities,
-    latest_failures_by_activity, project_heartbeat_details,
+    WorkflowStackResponse, apply_checkpoint_response_budget, apply_input_response_budget,
+    fold_pending_local_activities, latest_failures_by_activity, project_heartbeat_details,
 };
 pub(crate) use workflow_detail::{
     ExternalHandoffShardCoverage, checkpoint_budget_decisions, heartbeat_details_truncation,

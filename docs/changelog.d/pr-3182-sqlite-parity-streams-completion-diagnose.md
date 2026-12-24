@@ -1374,6 +1374,34 @@ so a quota refusal lost its field errors, its code and its type. The wire
 form now keeps the field errors and the problem kind, and the front builds
 the same error. Test: `a_rendered_refusal_keeps_the_problem_body_of_the_driver`.
 
+**The SQLite backend honours start idempotency keys.** Each Harvest file
+holds a `harvest_start_idempotency` table, and the claim commits with the
+start. The start route reads the `Idempotency-Key` header or the
+`idempotency_key` body field, with the Postgres checks and the
+`started_fresh` and `deduplicated` flags. In slot mode a keyed start with
+no workflow id goes to the file of its key. A front sends the key with the
+start, MCP task creates and triggers pass theirs, and the driver sweeps
+expired claims each tick. A `Starts` connector binding in the default
+`BrokerCoordinates` mode now builds on SQLite. Tests: the
+`start_idempotency` module of the SQLite integration suite, the
+`start_idempotency_parity` module of the SQLite plugin suite,
+`a_broker_coordinates_redelivery_on_another_process_starts_one_run` and
+`a_front_keyed_start_dedups_on_the_driver_process`.
+
+**SQLite encodes the activity task columns.** With column encoding on, an
+activity task holds its input and its checkpoint in the column form, as
+the Postgres task row does. The attempt log holds the output of each
+successful attempt in that form, and an external handoff holds its input
+in that form. The worker and the task market decode the input and the
+checkpoint after the claim. A cell that does not decode fails the attempt
+with `PayloadDecodeFailed`, and the body never runs. The stack decodes
+the input and the checkpoint of each pending activity under the read-path
+gate and writes its audit row, as on Postgres. The rotation sweep and the
+census cover the new columns, and an erasure still tombstones them. Tests:
+the `activity_codec_columns` module of the SQLite integration suite and
+the stack tests of the `payload_codec_parity` module of the SQLite plugin
+suite.
+
 **An external task token of a slot-file run settles in slot mode.** The
 token routes read the control file only. So `/complete`, `/fail` and
 `/heartbeat` answered `404` for a run in a slot file, on the driver and

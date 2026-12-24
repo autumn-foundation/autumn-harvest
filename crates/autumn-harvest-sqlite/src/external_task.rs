@@ -339,10 +339,13 @@ pub fn record(
 }
 
 /// A token is unique, so a second insert of the same token changes nothing.
+///
+/// The row stores the input in the column form of the codecs of the
+/// connection. Postgres keeps the input in the encoded event only.
 const INSERT_SQL: &str = "INSERT OR IGNORE INTO harvest_external_tasks \
      (token, exec_id, activity_id, name, queue, input_json, state, created_at, updated_at, \
       deadline_at) \
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'PENDING', ?7, ?7, ?8)";
+     VALUES (?1, ?2, ?3, ?4, ?5, harvest_encode_column(?6), 'PENDING', ?7, ?7, ?8)";
 
 /// The stored state of `token`, or `None` for an unknown token.
 pub fn find(conn: &Connection, token: ExternalActivityToken) -> SqliteResult<Option<Task>> {
@@ -498,9 +501,30 @@ pub fn cancel_pending(conn: &Connection, exec: ExecutionId) -> SqliteResult<()> 
 
 /// The handoffs that `filter` selects, by deadline, then by the newest
 /// update, then by token. This is the Postgres order.
+///
+/// Each input is decoded with the codecs of `conn`, so a dispatcher reads
+/// the plain value. A cell that does not decode fails the read.
 pub fn list(
     conn: &Connection,
     filter: &ExternalHandoffFilter,
+) -> SqliteResult<Vec<ExternalHandoff>> {
+    select(conn, filter, LIST_SQL)
+}
+
+/// The handoffs of [`list`], with each input as stored. An operator read
+/// uses it, so a cell that does not decode never fails the read.
+pub fn list_stored(
+    conn: &Connection,
+    filter: &ExternalHandoffFilter,
+) -> SqliteResult<Vec<ExternalHandoff>> {
+    select(conn, filter, LIST_STORED_SQL)
+}
+
+/// Run one of the list statements with the parameters of `filter`.
+fn select(
+    conn: &Connection,
+    filter: &ExternalHandoffFilter,
+    sql: &str,
 ) -> SqliteResult<Vec<ExternalHandoff>> {
     let limit = i64::from(filter.page_size());
     let states = if filter.states.is_empty() {
@@ -509,7 +533,7 @@ pub fn list(
         let names: Vec<&str> = filter.states.iter().map(|s| s.as_str()).collect();
         Some(serde_json::to_string(&names)?)
     };
-    let mut stmt = conn.prepare_cached(LIST_SQL)?;
+    let mut stmt = conn.prepare_cached(sql)?;
     let rows = stmt.query_map(
         params![
             states,
@@ -541,12 +565,16 @@ pub fn list(
     rows.map(|row| row?.decode()).collect()
 }
 
-/// A `NULL` parameter matches every row. `?1` is a JSON array of state
-/// names.
-const LIST_SQL: &str = "SELECT x.token, x.exec_id, e.workflow_id, e.workflow_name, \
-       x.activity_id, x.name, x.queue, x.input_json, x.state, x.created_at, x.updated_at, \
-       x.deadline_at \
-     FROM harvest_external_tasks x \
+/// The list statement, with `$input` as the input column expression. A
+/// `NULL` parameter matches every row. `?1` is a JSON array of state names.
+macro_rules! list_sql {
+    ($input:literal) => {
+        concat!(
+            "SELECT x.token, x.exec_id, e.workflow_id, e.workflow_name, \
+               x.activity_id, x.name, x.queue, ",
+            $input,
+            ", x.state, x.created_at, x.updated_at, x.deadline_at \
+             FROM harvest_external_tasks x \
      JOIN harvest_executions e ON e.exec_id = x.exec_id \
      WHERE (?1 IS NULL OR x.state IN (SELECT value FROM json_each(?1))) \
        AND (?2 IS NULL OR x.name = ?2) \
@@ -555,8 +583,17 @@ const LIST_SQL: &str = "SELECT x.token, x.exec_id, e.workflow_id, e.workflow_nam
        AND (?5 IS NULL OR e.workflow_name = ?5) \
        AND (?6 IS NULL OR x.deadline_at <= ?6) \
        AND (?7 IS NULL OR x.updated_at <= ?7) \
-     ORDER BY x.deadline_at ASC, x.updated_at DESC, x.token ASC \
-     LIMIT ?8";
+             ORDER BY x.deadline_at ASC, x.updated_at DESC, x.token ASC \
+             LIMIT ?8"
+        )
+    };
+}
+
+/// The dispatcher list. It decodes each input.
+const LIST_SQL: &str = list_sql!("harvest_decode_column(x.input_json)");
+
+/// The operator list. It keeps each input as stored.
+const LIST_STORED_SQL: &str = list_sql!("x.input_json");
 
 /// One stored row before the decode.
 struct RawHandoff {

@@ -380,7 +380,7 @@ pub fn apply_checkpoint_response_budget(activities: &mut [PendingActivity], budg
 /// still reported. Returns `true` when at least one input was withheld for budget. Only call when
 /// read-path decoding is active — with decoding off every `input` is `None` and the response field
 /// must stay absent.
-pub(super) fn apply_input_response_budget(activities: &mut [PendingActivity], budget: u64) -> bool {
+pub fn apply_input_response_budget(activities: &mut [PendingActivity], budget: u64) -> bool {
     // Only entries with an included input participate in the budget; absent or
     // individually-truncated entries (`input == None`) map to `None`.
     let sizes: Vec<Option<u64>> = activities

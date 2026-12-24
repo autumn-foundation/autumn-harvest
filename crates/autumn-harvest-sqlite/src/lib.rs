@@ -1109,6 +1109,7 @@ mod session;
 pub mod shard_identity;
 mod sla;
 mod stalled;
+mod start_idempotency;
 pub mod statement_trace;
 mod store;
 pub mod stream_chunks;

@@ -130,7 +130,10 @@ pub struct PendingTask {
     pub start_to_close: Option<jiff::SignedDuration>,
     /// The deadline over all attempts.
     pub schedule_to_close_at: Option<Timestamp>,
-    /// The latest heartbeat payload.
+    /// The activity input, as stored. With column encoding on it holds the
+    /// column form, as the Postgres task row does.
+    pub input: Value,
+    /// The latest heartbeat payload, as stored.
     pub heartbeat_details: Option<Value>,
     /// The error of the previous attempt.
     pub last_error: Option<String>,
@@ -444,7 +447,8 @@ pub fn pending_work(conn: &Connection, exec: ExecutionId) -> SqliteResult<Pendin
 fn pending_tasks(conn: &Connection, id: &str) -> SqliteResult<Vec<PendingTask>> {
     let mut tasks = conn.prepare_cached(
         "SELECT activity_id, name, queue, state, attempt, max_attempts, run_at, scheduled_at, \
-                start_to_close_ms, schedule_to_close_at, heartbeat_details, last_error \
+                start_to_close_ms, schedule_to_close_at, heartbeat_details, last_error, \
+                input_json \
          FROM harvest_tasks WHERE exec_id = ?1 AND state IN ('PENDING', 'RUNNING') \
          ORDER BY scheduled_at, seq",
     )?;
@@ -469,6 +473,7 @@ fn pending_tasks(conn: &Connection, id: &str) -> SqliteResult<Vec<PendingTask>> 
                     row.get::<_, Option<String>>(10)?,
                     row.get::<_, Option<String>>(11)?,
                 ),
+                row.get::<_, String>(12)?,
             ))
         })?
         .map(|row| {
@@ -476,6 +481,7 @@ fn pending_tasks(conn: &Connection, id: &str) -> SqliteResult<Vec<PendingTask>> 
                 (activity_id, name, queue, state),
                 (attempt, max_attempts, run_at, scheduled_at),
                 (start_to_close_ms, schedule_to_close_at, heartbeat, last_error),
+                input,
             ) = row?;
             Ok(PendingTask {
                 activity_id,
@@ -488,6 +494,7 @@ fn pending_tasks(conn: &Connection, id: &str) -> SqliteResult<Vec<PendingTask>> 
                 scheduled_at: millis(scheduled_at),
                 start_to_close: start_to_close_ms.map(jiff::SignedDuration::from_millis),
                 schedule_to_close_at: schedule_to_close_at.map(millis),
+                input: serde_json::from_str(&input)?,
                 heartbeat_details: heartbeat
                     .map(|text| serde_json::from_str(&text))
                     .transpose()?,

@@ -246,7 +246,7 @@ tables = ["harvest_executions"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
 
-["record_attempt"]
+["insert_attempt"]
 driver = "per_task"
 backend = ["sqlite"]
 kind = ["write"]

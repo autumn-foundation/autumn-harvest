@@ -464,8 +464,7 @@ impl SqliteOutbox {
             .start_file(
                 &self.inner.harvest,
                 &row.workflow_name,
-                Some(&row.workflow_id),
-                None,
+                super::slots::StartRoute::by_id(Some(&row.workflow_id)),
             )
             .await?;
         harvest
