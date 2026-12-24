@@ -201,15 +201,13 @@ pub(super) fn apply_schedule_activity(
         queue::set_result_writer(conn, &task_id)?;
     }
     // A reserved session activity has no registered spec, so it stores no
-    // dispatch snapshot. The bucket of a rate limit needs the declared rate,
-    // so only a registered activity adds it.
-    let rate = activities
-        .get(name.as_str())
-        .and_then(|spec| spec.dispatch.rate_limit.as_ref());
+    // dispatch snapshot. The bucket of a rate limit needs the declared rate.
+    // The frozen defaults carry it, from the registry of this runtime or of
+    // the deciding process. A late registration adds the bucket at the claim.
     stamp_dispatch(
         conn,
         frozen.as_ref().map(dispatch_of),
-        rate,
+        frozen.as_ref().and_then(|frozen| frozen.rate_limit),
         &task_id,
         *schedule_to_start_override,
         now,
@@ -288,6 +286,12 @@ pub(super) fn frozen_activity(
         concurrency_cap: dispatch.concurrency_cap,
         rate_limit_key: dispatch.rate_limit_key,
         required_capabilities: dispatch.required_capabilities,
+        rate_limit: spec
+            .dispatch
+            .rate_limit
+            .as_ref()
+            .map(dispatch::RateLimit::bucket),
+        max_result_bytes: dispatch.max_result_bytes,
     })
 }
 
@@ -300,20 +304,20 @@ fn dispatch_of(frozen: &FrozenActivity) -> TaskDispatch {
         concurrency_cap: frozen.concurrency_cap,
         rate_limit_key: frozen.rate_limit_key.clone(),
         required_capabilities: frozen.required_capabilities.clone(),
-        max_result_bytes: None,
+        max_result_bytes: frozen.max_result_bytes,
     }
 }
 
 /// Store the dispatch snapshot of a new task on its row.
 ///
 /// `dispatch` holds the frozen fields of the task, and `rate` the declared
-/// rate of its activity. The command override of the start budget wins
+/// rate and burst of its bucket. The command override of the start budget wins
 /// over the frozen one. The first schedule of a bucket key adds the
 /// bucket.
 fn stamp_dispatch(
     conn: &Connection,
     dispatch: Option<TaskDispatch>,
-    rate: Option<&dispatch::RateLimit>,
+    rate: Option<dispatch::BucketRate>,
     task_id: &str,
     schedule_to_start_override: Option<std::time::Duration>,
     now: i64,

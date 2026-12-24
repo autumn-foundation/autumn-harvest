@@ -561,9 +561,8 @@ pub async fn apply_remote(
     let Some((exec_id, mut task)) = start_remote(conn, result, failure_now())? else {
         return Ok(None);
     };
-    if let Some(spec) = activities.get(&task.name) {
-        task.dispatch.max_result_bytes = spec.dispatch.max_result_bytes;
-    }
+    let spec = activities.get(&task.name).map(|spec| &spec.dispatch);
+    task.dispatch = task.dispatch.with_result_cap_of(spec);
     // An open `FailFast` breaker fails the task at once, as inline.
     let max_attempts = if result.short_circuit {
         1
@@ -994,7 +993,7 @@ fn claim_in_tx<'a>(
             drop(tx);
             return Ok(Claimed::NeedsSync);
         }
-        task.dispatch.max_result_bytes = spec.dispatch.max_result_bytes;
+        task.dispatch = task.dispatch.with_result_cap_of(Some(&spec.dispatch));
         let gates = dispatch::Gates {
             labels: scan.labels,
             rate: spec.dispatch.rate_limit.as_ref(),
@@ -2118,7 +2117,7 @@ pub fn freeze_defaults_at_claim(
         )?;
     }
     if let (Some(key), Some(rate)) = (&task.dispatch.rate_limit_key, &spec.dispatch.rate_limit) {
-        crate::dispatch::ensure_bucket(conn, key, rate, task.scheduled_at)?;
+        crate::dispatch::ensure_bucket(conn, key, rate.bucket(), task.scheduled_at)?;
     }
     task.defaults_frozen = true;
     Ok(())

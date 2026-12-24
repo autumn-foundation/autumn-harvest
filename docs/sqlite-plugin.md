@@ -2000,7 +2000,9 @@ reads merge the files and name the diverged queues and pairs.
   local activity of the cycle and resolves the defaults of each new
   activity. The verdict carries the attempts and the frozen defaults. So
   the driver needs no registration of either, as the Postgres claimant of a
-  workflow task needs none.
+  workflow task needs none. The frozen defaults include the rate and burst
+  of a rate limit and the result cap. The driver adds the bucket with that
+  rate, and the task row keeps the cap across a restart.
 - The first deadline of the run, the run deadline or the chain deadline,
   bounds each remote local attempt, as it bounds an inline one. A recorded
   fork runs no remote local body that its record cannot serve. The decider
@@ -2027,8 +2029,9 @@ reads merge the files and name the diverged queues and pairs.
   task never leaves its file. A remote local activity stages no write
   ledger rows. A remote local body runs before the driver checks the
   history caps of its batch. A batch that reaches a cap still fails the
-  run, but the body has run. Only an activity that the driver registers adds its rate
-  limit bucket.
+  run, but the body has run. A verdict of an older decider carries no rate.
+  A driver that does not register the activity then adds no bucket, so each
+  remote start of it takes no token.
 - `POST /admin/build-routing/retire` counts the open runs and the pending
   activity tasks of the build in each file. The worker counts come from the
   registry. SQLite has no decision task rows, so a pending decision is not

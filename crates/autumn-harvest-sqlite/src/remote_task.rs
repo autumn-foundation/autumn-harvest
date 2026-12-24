@@ -483,7 +483,7 @@ pub(crate) fn fenced(
 
 /// Read a claim row and its run id.
 fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(ClaimRow, String)> {
-    Ok((read_claim_row(row)?, row.get(29)?))
+    Ok((read_claim_row(row)?, row.get(crate::queue::CLAIM_COLUMNS)?))
 }
 
 /// Parse a claim row and its run id.

@@ -192,7 +192,10 @@ pub struct WireCycle {
 /// The process that decides the cycle resolves them from its registry, as
 /// a Postgres worker resolves them from its own. A driver writes them as
 /// they are, so it needs no registration of the activity.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// A field that a later build adds takes `#[serde(default)]`. A verdict of
+/// an older process then still parses, with no value for that field.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FrozenActivity {
     /// The activity of the `ScheduleActivity` command.
     pub activity_id: ActivityExecId,
@@ -219,6 +222,14 @@ pub struct FrozenActivity {
     pub rate_limit_key: Option<String>,
     /// The `requires` expression.
     pub required_capabilities: Option<String>,
+    /// The declared rate and burst of the bucket of `rate_limit_key`. The
+    /// schedule adds the bucket with them, as a registered activity adds it.
+    #[serde(default)]
+    pub rate_limit: Option<crate::dispatch::BucketRate>,
+    /// The declared result cap. The task row stores it, and the finalize of
+    /// a driver that does not register the activity reads it.
+    #[serde(default)]
+    pub max_result_bytes: Option<u64>,
 }
 
 /// The attempts of one local activity that a serving process ran.

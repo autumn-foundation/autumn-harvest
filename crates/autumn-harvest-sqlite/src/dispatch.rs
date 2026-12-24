@@ -37,6 +37,7 @@ use autumn_harvest::eligibility::{matches_requirements, parse_requirements};
 use autumn_harvest::rate_pacing::BucketPacing;
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::SqliteResult;
@@ -73,6 +74,30 @@ pub struct RateLimit {
     pub rps: f64,
     /// The size of the bucket. It is `rps` when the activity declares none.
     pub burst: f64,
+}
+
+/// The refill rate and the size of one token bucket.
+///
+/// A schedule adds the bucket of a key with them. A remote verdict carries
+/// them, so a driver adds the bucket of an activity that only the deciding
+/// process registers.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BucketRate {
+    /// The refill rate, in tokens per second.
+    pub rps: f64,
+    /// The size of the bucket.
+    pub burst: f64,
+}
+
+impl RateLimit {
+    /// The refill rate and the size of the bucket of this limit.
+    #[must_use]
+    pub const fn bucket(&self) -> BucketRate {
+        BucketRate {
+            rps: self.rps,
+            burst: self.burst,
+        }
+    }
 }
 
 /// The source of a bucket key.
@@ -240,9 +265,10 @@ pub struct TaskDispatch {
     pub rate_limit_key: Option<String>,
     /// The `requires` string of the activity.
     pub required_capabilities: Option<String>,
-    /// The declared result cap. The row does not store it. The claim reads
-    /// it from the registered spec, as the Postgres worker reads its
-    /// registry when the result comes back.
+    /// The declared result cap. The schedule stores the cap that it
+    /// resolved. The finalize prefers the registered spec, as the Postgres
+    /// worker reads its registry when the result comes back. See
+    /// [`with_result_cap_of`](Self::with_result_cap_of).
     pub max_result_bytes: Option<u64>,
 }
 
@@ -315,6 +341,22 @@ impl TaskDispatch {
             && self.concurrency_key.is_none()
             && self.rate_limit_key.is_none()
             && self.required_capabilities.is_none()
+            && self.max_result_bytes.is_none()
+    }
+
+    /// These fields with the result cap that the finalize of the task
+    /// applies.
+    ///
+    /// A registered activity gives its declared cap, as the Postgres worker
+    /// reads its registry. Else the cap of the row applies. A remote verdict
+    /// froze it from the registry of the deciding process. So a driver that
+    /// does not register the activity keeps its cap, also after a reopen.
+    #[must_use]
+    pub fn with_result_cap_of(self, spec: Option<&DispatchSpec>) -> Self {
+        Self {
+            max_result_bytes: spec.map_or(self.max_result_bytes, |spec| spec.max_result_bytes),
+            ..self
+        }
     }
 
     /// The heartbeat timeout as a duration. A value under 1 ms is no
@@ -350,7 +392,7 @@ impl TaskDispatch {
 ///
 /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the
 /// write fails.
-pub fn ensure_bucket(conn: &Connection, key: &str, rate: &RateLimit, now: i64) -> SqliteResult<()> {
+pub fn ensure_bucket(conn: &Connection, key: &str, rate: BucketRate, now: i64) -> SqliteResult<()> {
     conn.prepare_cached(
         "INSERT INTO harvest_rate_limit_buckets \
          (bucket_key, tokens, refill_rate, burst, last_refilled_at, created_at, updated_at, \
@@ -498,7 +540,7 @@ pub fn take_token(
     let Some(bucket) = stored_bucket(conn, key)? else {
         return match rate {
             Some(declared) => {
-                ensure_bucket(conn, key, declared, now)?;
+                ensure_bucket(conn, key, declared.bucket(), now)?;
                 take_token(conn, key, None, now)
             }
             None => Ok(Token::Taken),
@@ -944,9 +986,9 @@ mod tests {
             rps: 1.0,
             burst: 3.0,
         };
-        ensure_bucket(&conn, "k", &rate, 0).unwrap();
+        ensure_bucket(&conn, "k", rate.bucket(), 0).unwrap();
         assert_eq!(take_token(&conn, "k", None, 0).unwrap(), Token::Taken);
-        ensure_bucket(&conn, "k", &rate, 0).unwrap();
+        ensure_bucket(&conn, "k", rate.bucket(), 0).unwrap();
         let tokens: f64 = conn
             .query_row("SELECT tokens FROM harvest_rate_limit_buckets", [], |r| {
                 r.get(0)

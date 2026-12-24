@@ -137,6 +137,38 @@ async fn far_flow(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
         .map_err(|e| e.to_string())
 }
 
+/// A rate-limited activity of the `far` queue that only the decider
+/// registers. Its bucket holds one token and refills one token in 4 s.
+#[activity(queue = "far", rate_limit_rps = 0.25, rate_limit_burst = 1.0)]
+async fn far_paced(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+/// Runs [`far_paced`] once.
+#[workflow]
+async fn far_paced_flow(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_activity::<_, i64>(&far_paced_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// An activity of the `far` queue that only the decider registers. It
+/// raises its result cap over the 2 MiB default.
+#[activity(queue = "far", max_result_bytes = "8MiB")]
+async fn far_big(_ctx: &ActivityContext, _n: i64) -> Result<String, String> {
+    Ok(String::new())
+}
+
+/// Runs [`far_big`] once and returns the length of its result.
+#[workflow]
+async fn far_big_flow(ctx: &WorkflowContext, n: i64) -> Result<usize, String> {
+    let text = ctx
+        .execute_activity::<_, String>(&far_big_info(), n)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(text.len())
+}
+
 /// Waits for `go` and returns its payload.
 #[workflow]
 async fn idle_flow(ctx: &WorkflowContext, _input: Value) -> Result<Value, String> {
@@ -172,6 +204,8 @@ fn register(rt: &mut SqliteRuntime) {
     rt.register_workflow(&nap_flow_info());
     rt.register_workflow(&local_then_go_flow_info());
     rt.register_workflow(&local_pause_flow_info());
+    rt.register_workflow(&far_paced_flow_info());
+    rt.register_workflow(&far_big_flow_info());
     rt.register_activity(&bump_info());
 }
 
@@ -192,6 +226,8 @@ fn decider() -> SqliteRuntime {
     rt.register_activity(&far_bump_info());
     rt.register_activity(&quad_signal_info());
     rt.register_activity(&quad_pause_info());
+    rt.register_activity(&far_paced_info());
+    rt.register_activity(&far_big_info());
     rt.set_worker_id("decider");
     rt
 }
@@ -865,4 +901,169 @@ async fn the_chain_deadline_bounds_a_remote_local_attempt() {
 #[tokio::test]
 async fn an_earlier_chain_deadline_bounds_a_remote_local_attempt() {
     assert_the_chain_deadline_bounds_the_remote_attempt(&chain_first_local_flow_info()).await;
+}
+
+/// The result of a remote attempt of `task` with `outcome`.
+fn remote_result(task: &autumn_harvest_sqlite::RemoteTask, outcome: Value) -> RemoteResult {
+    RemoteResult {
+        task_id: task.task_id.clone(),
+        attempt: task.attempt,
+        reclaims: task.reclaims,
+        worker_id: "decider".to_owned(),
+        outcome: Ok(outcome),
+        heartbeat: None,
+        elapsed_ms: 1,
+        silent: false,
+        llm_calls: Vec::new(),
+        short_circuit: false,
+        deferred_until: None,
+    }
+}
+
+// The driver does not register the rate-limited activity. The verdict
+// carries the rate and the burst that the decider declares. So the
+// schedule adds the bucket with them, and the admission of each remote
+// start takes a token from it. Twin of a Postgres worker that registers
+// the bucket of each activity that it registers.
+#[tokio::test]
+async fn a_rate_limit_only_the_decider_declares_bounds_the_remote_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r.db");
+    let mut rt = driver_on(SqliteRuntime::open(&path).unwrap());
+    let _clock = clock_on(&mut rt, 1_000_000);
+    let mut far = decider();
+    let first = start_far(&mut rt, "far_paced_flow", json!(1));
+    let second = start_far(&mut rt, "far_paced_flow", json!(2));
+    for exec in [first, second] {
+        let decision = published(&mut rt, exec).await;
+        let verdict = far.decide_remote(&decision).await;
+        assert!(rt.apply_remote_decision(verdict).await.unwrap());
+    }
+
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    let bucket: (f64, f64, f64) = raw
+        .query_row(
+            "SELECT refill_rate, burst, tokens FROM harvest_rate_limit_buckets \
+             WHERE bucket_key = 'far_paced'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("the schedule adds the bucket of the decider");
+    assert_eq!(
+        bucket,
+        (0.25, 1.0, 1.0),
+        "the rate and burst of the decider"
+    );
+
+    let tasks = rt.publish_remote_tasks(8).unwrap();
+    assert_eq!(tasks.len(), 2, "the publish takes no token: {tasks:?}");
+    assert!(
+        matches!(
+            rt.admit_remote_start(&tasks[0].key(), "").unwrap(),
+            autumn_harvest_sqlite::RemoteAdmit::Admitted(_)
+        ),
+        "the first start takes the one token"
+    );
+    assert_eq!(
+        rt.admit_remote_start(&tasks[1].key(), "").unwrap(),
+        autumn_harvest_sqlite::RemoteAdmit::Withdrawn,
+        "no token is left for the second start"
+    );
+}
+
+/// The text of the doc at `path`, from the root of the repository, with its
+/// whitespace collapsed.
+fn repo_doc(path: &str) -> String {
+    let full = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(path);
+    let doc = std::fs::read_to_string(&full)
+        .unwrap_or_else(|err| panic!("read {}: {err}", full.display()));
+    doc.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+// The verdict carries the rate of the decider, so the gap lists must not
+// say that only a registered activity adds its bucket. The real gap is a
+// verdict of an older decider, which carries no rate. Each SQLite page
+// states that gap.
+#[test]
+fn the_docs_state_the_rate_limit_gap_of_an_older_decider_only() {
+    for path in ["docs/sqlite-plugin.md", "docs/sqlite-backend.md"] {
+        let doc = repo_doc(path);
+        assert!(
+            !doc.contains("Only an activity that the driver registers adds its rate limit bucket"),
+            "{path} still says that only a registered activity adds its bucket"
+        );
+        for needle in [
+            "A verdict of an older decider carries no rate.",
+            "A driver that does not register the activity then adds no bucket, so each \
+             remote start of it takes no token.",
+        ] {
+            assert!(doc.contains(needle), "{path} does not say: {needle}");
+        }
+    }
+}
+
+// The driver does not register the activity, which raises its result cap
+// to 8 MiB. The verdict carries the cap, and the task row stores it. So a
+// 3 MiB result completes after a reopen of the driver. Twin of
+// `dispatch_payload_caps`, where the registered cap raises the default.
+#[tokio::test]
+async fn a_result_cap_only_the_decider_declares_survives_a_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("b.db");
+    let mut rt = driver_on(SqliteRuntime::open(&path).unwrap());
+    let mut far = decider();
+    let exec = start_far(&mut rt, "far_big_flow", json!(1));
+    let first = published(&mut rt, exec).await;
+    let verdict = far.decide_remote(&first).await;
+    assert!(rt.apply_remote_decision(verdict).await.unwrap());
+    drop(rt);
+
+    let mut rt = driver_on(SqliteRuntime::open(&path).unwrap());
+    let tasks = rt.publish_remote_tasks(8).unwrap();
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    assert!(matches!(
+        rt.admit_remote_start(&tasks[0].key(), "").unwrap(),
+        autumn_harvest_sqlite::RemoteAdmit::Admitted(_)
+    ));
+    let big = "x".repeat(3 * 1024 * 1024);
+    assert!(
+        rt.apply_remote_result(&remote_result(&tasks[0], json!(big)))
+            .await
+            .unwrap()
+    );
+
+    let state = decide_to_the_end(&mut rt, &mut far, exec).await;
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == &json!(3 * 1024 * 1024)),
+        "the declared cap of the decider admits the result: {state:?}"
+    );
+    let history = rt.load_history(exec).unwrap();
+    assert_replays("far_big_flow", far_big_flow_info().handler, history).await;
+}
+
+// A decider of an older build sends frozen defaults with no rate and no
+// result cap. Its verdict still parses, so a rolling upgrade settles it.
+#[tokio::test]
+async fn a_verdict_of_an_older_decider_still_parses() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = driver_on(SqliteRuntime::open(dir.path().join("o.db")).unwrap());
+    let mut far = decider();
+    let exec = start_far(&mut rt, "far_paced_flow", json!(1));
+    let decision = published(&mut rt, exec).await;
+    let verdict = far.decide_remote(&decision).await;
+    let frozen = &verdict.cycle.frozen[0];
+    assert!(frozen.rate_limit.is_some(), "{frozen:?}");
+
+    let mut old = serde_json::to_value(&verdict).unwrap();
+    for entry in old["cycle"]["frozen"].as_array_mut().unwrap() {
+        let entry = entry.as_object_mut().unwrap();
+        entry.remove("rate_limit");
+        entry.remove("max_result_bytes");
+    }
+    let old: RemoteVerdict = serde_json::from_value(old).unwrap();
+    assert_eq!(old.cycle.frozen[0].rate_limit, None);
+    assert_eq!(old.cycle.frozen[0].max_result_bytes, None);
+    assert!(rt.apply_remote_decision(old).await.unwrap());
 }
