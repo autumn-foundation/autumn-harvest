@@ -1,9 +1,9 @@
 //! The action forms of the run page: cancel, terminate, pause, resume and
 //! signal.
 //!
-//! Each form posts to `ui/workflows/{id}/<action>`, writes one audit row
-//! with the source `ui` and the Postgres route, and goes back to the run
-//! page with a flash. The flash texts and the outcome rules are the shared
+//! Each form posts to `ui/workflows/{id}/<action>`. It writes one audit
+//! row with the source `ui` and the Postgres route. Then it goes back to
+//! the run page with a flash. The flash texts and the outcome rules are the shared
 //! Postgres helpers.
 
 use autumn_harvest::ExecutionId;

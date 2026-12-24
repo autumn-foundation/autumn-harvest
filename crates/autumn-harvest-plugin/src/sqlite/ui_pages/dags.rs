@@ -2,8 +2,8 @@
 //!
 //! The pages read the DAG catalog of the Harvest, the schedule rows of each
 //! file and the runs of each DAG. They render with the Postgres functions.
-//! The retry flow runs through the retry code of the JSON route, with the
-//! route of the page and the source `ui` in its audit row.
+//! The retry flow runs through the retry code of the JSON route. Its audit
+//! row names the route of the page and the source `ui`.
 
 use autumn_harvest::audit::SOURCE_UI;
 use autumn_harvest::schedule_override::DagScheduleOverride;
