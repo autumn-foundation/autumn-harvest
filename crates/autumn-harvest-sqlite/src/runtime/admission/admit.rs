@@ -493,9 +493,10 @@ impl SqliteRuntime {
             });
         }
         let pending_count = batch.payloads.len();
+        let full = pending_count >= policy.max_size;
         // A flush that does not decode stays buffered, as on Postgres. The
         // fire pass then moves the row back.
-        let flush = if pending_count >= policy.max_size {
+        let flush = if full {
             open_batch_inputs(&tx, &batch)
                 .inspect_err(|error| {
                     tracing::warn!(
@@ -522,6 +523,13 @@ impl SqliteRuntime {
             Some(outcome.exec_id)
         } else {
             deferred::put_batch(&tx, workflow_name, &key, &batch, policy.max_size, now)?;
+            if full {
+                // A full batch that does not decode gets a short deadline, as
+                // on Postgres. So a restored key does not wait for max_wait.
+                let retry_at = now.saturating_add(UNDECODABLE_REFIRE_BACKOFF_MS);
+                deferred::pull_in_batch(&tx, workflow_name, &key, retry_at)?;
+                batch.fire_at = batch.fire_at.min(retry_at);
+            }
             None
         };
         tx.commit()?;

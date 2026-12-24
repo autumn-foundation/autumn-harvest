@@ -288,6 +288,23 @@ pub(super) fn put_batch(
     Ok(())
 }
 
+/// Move the fire of the open batch of `(workflow_name, key)` in to
+/// `latest`, and never out. A full batch that does not decode stays
+/// buffered, and this gives the fire pass a short deadline to try it again.
+pub(super) fn pull_in_batch(
+    conn: &Connection,
+    workflow_name: &str,
+    key: &str,
+    latest: i64,
+) -> SqliteResult<()> {
+    conn.prepare_cached(
+        "UPDATE harvest_event_batches SET fire_at = MIN(fire_at, ?3) \
+         WHERE workflow_name = ?1 AND batch_key = ?2",
+    )?
+    .execute(params![workflow_name, key, latest])?;
+    Ok(())
+}
+
 /// Delete the open batch of `(workflow_name, key)`.
 pub(super) fn delete_batch(conn: &Connection, workflow_name: &str, key: &str) -> SqliteResult<()> {
     conn.prepare_cached(
