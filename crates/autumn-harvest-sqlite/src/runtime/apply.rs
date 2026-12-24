@@ -18,7 +18,7 @@ use super::features::command_name;
 use super::fork::serve_recorded_activities;
 use super::schedule_activity::apply_schedule_activity;
 use super::start_tx::acquired_keys;
-use super::terminal::{CycleClock, apply_cancel_race_losers};
+use super::terminal::{CycleClock, RaceLosers, apply_cancel_race_losers};
 
 impl SqliteRuntime {
     /// Persist newly-requested side effects for one decision cycle.
@@ -75,6 +75,9 @@ impl SqliteRuntime {
         // The durations of the timers that this batch arms. The recorder
         // reads them after the commit, so a rolled-back cycle counts none.
         let mut armed_secs = Vec::new();
+        // The race losers that this batch cancels. The recorder reads them
+        // after the commit too.
+        let mut losers = RaceLosers::default();
         for cmd in commands {
             if dedicated && session::is_drop_release_command(cmd) {
                 continue;
@@ -257,9 +260,9 @@ impl SqliteRuntime {
                 } => {
                     let at = clock.decided_at;
                     let effects = super::completion::terminal_effects!(self);
-                    let fire = Fire::All(&effects);
-                    let losers = (activities.as_slice(), children.as_slice(), timers.as_slice());
-                    if apply_cancel_race_losers(&tx, exec, *reason, losers, at, fire)? {
+                    let cancelled = (activities.as_slice(), children.as_slice(), timers.as_slice());
+                    let at = (at, Fire::All(&effects));
+                    if apply_cancel_race_losers(&tx, exec, *reason, cancelled, at, &mut losers)? {
                         produced = true;
                     }
                 }
@@ -342,6 +345,7 @@ impl SqliteRuntime {
         }
         tx.commit()?;
         self.deliver_progress(exec, commands);
+        losers.record(self.metrics.as_ref());
         for secs in armed_secs {
             #[allow(clippy::cast_precision_loss)] // a timer of 2^53 seconds is not a real case
             self.metrics.record_timer_started(secs as f64);

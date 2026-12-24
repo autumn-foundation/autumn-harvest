@@ -134,7 +134,7 @@ impl SqliteRuntime {
             now: clock.decided_at,
             log_policy: self.log_policy,
         };
-        persist_terminal_pending_commands(&tx, &drain, exec, pending.iter().copied())?;
+        let losers = persist_terminal_pending_commands(&tx, &drain, exec, pending.iter().copied())?;
         let cascade = if failure.retry.is_some() {
             0
         } else {
@@ -167,6 +167,13 @@ impl SqliteRuntime {
         }
         tx.commit()?;
         self.deliver_progress(exec, pending.iter().copied());
+        losers.record(self.metrics.as_ref());
+        // A scheduled retry counts once, after its commit, as the Postgres
+        // terminal persist counts it.
+        if let Some(retry) = &failure.retry {
+            self.metrics
+                .record_workflow_retry(retry.workflow_name, super::engine_metrics::QUEUE);
+        }
         Ok(RunState::Failed(failure.message.clone()))
     }
 
@@ -586,7 +593,7 @@ impl SqliteRuntime {
             now,
             log_policy: self.log_policy,
         };
-        persist_terminal_pending_commands(
+        let losers = persist_terminal_pending_commands(
             &tx,
             &drain,
             exec,
@@ -658,6 +665,7 @@ impl SqliteRuntime {
         queue::move_undelivered_signals(&tx, exec, successor)?;
         tx.commit()?;
         self.deliver_progress(exec, pending);
+        losers.record(self.metrics.as_ref());
         Ok(RunState::ContinuedAsNew(successor))
     }
 }

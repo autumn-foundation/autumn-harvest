@@ -585,6 +585,45 @@ pub(in crate::runtime) fn check(
     })
 }
 
+/// How often a pass records `harvest.admission.gates_active`, in
+/// milliseconds of the runtime clock. The Postgres gate refresh runs once a
+/// second.
+const GAUGE_REFRESH_MS: i64 = 1_000;
+
+/// The count of the active gates that bind a new run of the file on `conn`.
+/// It counts the gates of the own file and those of the store of `source`.
+///
+/// # Errors
+///
+/// Returns the error of the own file or of the store.
+fn active_gate_count(conn: &Connection, source: GateSource<'_>) -> SqliteResult<i64> {
+    let now = Timestamp::now().as_microsecond();
+    let mut count = read_gates(conn, GateTable::File, Some(now))?.len();
+    if let Some(store) = source.store {
+        count += store.active_gates(now)?.len();
+    }
+    Ok(i64::try_from(count).unwrap_or(i64::MAX))
+}
+
+/// Record the count of the active gates of `table` on `conn` as
+/// `harvest.admission.gates_active`. A read that fails records nothing, as
+/// the Postgres routes record nothing when their reload fails.
+pub(super) fn record_table_count(
+    conn: &Connection,
+    table: GateTable,
+    metrics: &dyn MetricsRecorder,
+) {
+    let now = Timestamp::now().as_microsecond();
+    match read_gates(conn, table, Some(now)) {
+        Ok(gates) => {
+            metrics.record_admission_gates_active(i64::try_from(gates.len()).unwrap_or(i64::MAX));
+        }
+        Err(error) => {
+            tracing::warn!(%error, "harvest: could not count the active admission gates");
+        }
+    }
+}
+
 /// Count one `harvest.admission.blocked` for `gate`, with its scope kind and
 /// the shared reason label. A producer that answers a block with no error,
 /// such as the schedule tick, calls it after [`blocking_gate`].
@@ -625,10 +664,39 @@ impl SqliteRuntime {
         self.gate_store = store;
     }
 
+    /// Record `harvest.admission.gates_active` with the count of the active
+    /// gates that bind a new run of this file. A read that fails records
+    /// nothing, as a failed Postgres reload records nothing.
+    pub(in crate::runtime) fn record_gates_active(&self) {
+        match active_gate_count(&self.conn, gate_source!(self)) {
+            Ok(count) => self.metrics.record_admission_gates_active(count),
+            Err(error) => {
+                tracing::warn!(%error, "harvest: could not count the active admission gates");
+            }
+        }
+    }
+
+    /// Record `harvest.admission.gates_active` at most once a second of the
+    /// runtime clock. Each pass calls it, as the Postgres gate refresh
+    /// records the count once a second. A pass at `now_ms` within a second
+    /// of the last record records nothing.
+    pub(in crate::runtime) fn refresh_gates_active(&mut self, now_ms: i64) {
+        if self
+            .gates_gauge_at
+            .is_some_and(|at| now_ms.saturating_sub(at) < GAUGE_REFRESH_MS)
+        {
+            return;
+        }
+        self.gates_gauge_at = Some(now_ms);
+        self.record_gates_active();
+    }
+
     /// Create an admission gate, as the Postgres `create_gate` does.
     ///
     /// A gate blocks each new run that its scope matches until a lift or
     /// its expiry. A start that attaches to a live run is not blocked.
+    /// After the write it records `harvest.admission.gates_active`, as the
+    /// Postgres route does.
     ///
     /// # Errors
     ///
@@ -644,7 +712,7 @@ impl SqliteRuntime {
         actor: &str,
         expires_at: Option<Timestamp>,
     ) -> SqliteResult<AdmissionGate> {
-        create_gate(
+        let gate = create_gate(
             &mut self.conn,
             GateTable::File,
             scope,
@@ -652,19 +720,26 @@ impl SqliteRuntime {
             message,
             actor,
             expires_at,
-        )
+        )?;
+        self.record_gates_active();
+        Ok(gate)
     }
 
     /// Lift an admission gate, as the Postgres `lift_gate` does.
     ///
     /// Returns `false` for an unknown gate and for a gate that is already
-    /// lifted. So a repeat lift changes nothing.
+    /// lifted. So a repeat lift changes nothing. A lift that lifts a gate
+    /// records `harvest.admission.gates_active`, as the Postgres route does.
     ///
     /// # Errors
     ///
     /// Returns a persistence error if the lift cannot be written.
     pub fn lift_admission_gate(&mut self, id: uuid::Uuid, actor: &str) -> SqliteResult<bool> {
-        lift_gate(&self.conn, GateTable::File, id, actor)
+        let lifted = lift_gate(&self.conn, GateTable::File, id, actor)?;
+        if lifted {
+            self.record_gates_active();
+        }
+        Ok(lifted)
     }
 
     /// Move the gates of this file to the gate store on the control

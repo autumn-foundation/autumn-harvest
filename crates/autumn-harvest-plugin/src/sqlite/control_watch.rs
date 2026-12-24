@@ -21,7 +21,7 @@
 //! - An in-memory control database has no other process. It gets no
 //!   watcher, and its readers wake on their tick.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -81,24 +81,10 @@ impl ControlWatch {
     ///
     /// Returns a message when the read of the file or the watcher fails.
     pub(crate) async fn of_pool(pool: &Pool<RuntimeConnection>) -> Result<Option<Self>, String> {
-        #[derive(diesel::QueryableByName)]
-        struct Main {
-            #[diesel(sql_type = Text)]
-            file: String,
-        }
-        let mut conn = pool
-            .get()
-            .await
-            .map_err(|error| format!("control watch: no connection: {error}"))?;
-        let rows: Vec<Main> =
-            diesel_async::RunQueryDsl::load(diesel::sql_query(MAIN_FILE_SQL), &mut *conn)
-                .await
-                .map_err(|error| format!("control watch: {error}"))?;
-        drop(conn);
-        match rows.into_iter().next() {
-            Some(main) if !main.file.is_empty() => Self::open(Path::new(&main.file)).map(Some),
-            _ => Ok(None),
-        }
+        control_file(pool)
+            .await?
+            .map(|file| Self::open(&file))
+            .transpose()
     }
 
     /// A wake that fires at each commit after this call.
@@ -157,6 +143,39 @@ impl ControlWake {
     }
 }
 
+/// The file of the control database that `pool` opened, or `None` for an
+/// in-memory database.
+///
+/// SQLite names the file after it decodes the URL of the pool. So each
+/// spelling of one file gives one path: a percent escape, the `localhost`
+/// authority, a query or a fragment. A caller that parses the URL again
+/// can name another file.
+///
+/// # Errors
+///
+/// Returns a message when the pool gives no connection or the read fails.
+pub async fn control_file(pool: &Pool<RuntimeConnection>) -> Result<Option<PathBuf>, String> {
+    #[derive(diesel::QueryableByName)]
+    struct Main {
+        #[diesel(sql_type = Text)]
+        file: String,
+    }
+    let mut conn = pool
+        .get()
+        .await
+        .map_err(|error| format!("control database: no connection: {error}"))?;
+    let rows: Vec<Main> =
+        diesel_async::RunQueryDsl::load(diesel::sql_query(MAIN_FILE_SQL), &mut *conn)
+            .await
+            .map_err(|error| format!("control database: {error}"))?;
+    drop(conn);
+    Ok(rows
+        .into_iter()
+        .next()
+        .filter(|main| !main.file.is_empty())
+        .map(|main| PathBuf::from(main.file)))
+}
+
 /// The loop of the watcher thread. It reads the change counter each
 /// [`WATCH_POLL`] and sends one change for each new value. A failed read
 /// warns once and tries again at the next poll.
@@ -197,4 +216,49 @@ fn data_version(conn: &mut SqliteConnection) -> Result<i64, String> {
     diesel::RunQueryDsl::get_result::<Version>(diesel::sql_query(DATA_VERSION_SQL), conn)
         .map(|row| row.data_version)
         .map_err(|error| format!("control watch: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pool on the control database `url`.
+    fn pool(url: &str) -> Pool<RuntimeConnection> {
+        autumn_web::db::create_pool(&autumn_web::config::DatabaseConfig {
+            url: Some(url.to_owned()),
+            ..autumn_web::config::DatabaseConfig::default()
+        })
+        .expect("a control pool")
+        .expect("a url gives a pool")
+    }
+
+    /// The control file is the file that SQLite opens for the URL of the
+    /// pool, in each spelling that the pool accepts. A percent escape, the
+    /// `localhost` authority and a query name the same file.
+    #[tokio::test]
+    async fn the_control_file_is_the_file_of_the_pool_in_each_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("control.db");
+        let shown = dir.path().display();
+        for url in [
+            format!("sqlite://{}", file.display()),
+            format!("sqlite:{}", file.display()),
+            format!("file:{}", file.display()),
+            format!("file:{shown}/control%2Edb"),
+            format!("file://localhost{shown}/control.db?mode=rwc"),
+            format!("file://{shown}/control.db#part"),
+        ] {
+            let found = control_file(&pool(&url)).await.expect("a read");
+            assert_eq!(found.as_deref(), Some(file.as_path()), "{url}");
+        }
+    }
+
+    /// An in-memory control database has no file.
+    #[tokio::test]
+    async fn an_in_memory_control_database_has_no_control_file() {
+        for url in ["sqlite::memory:", "file:gates?mode=memory&cache=shared"] {
+            let found = control_file(&pool(url)).await.expect("a read");
+            assert_eq!(found, None, "{url}");
+        }
+    }
 }

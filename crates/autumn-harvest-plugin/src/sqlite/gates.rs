@@ -82,8 +82,8 @@ fn bad_request(message: &str) -> Response {
 
 /// The gate store of the fleet, for a request that names no file.
 ///
-/// One file has no such store, and an app with no control database file
-/// has none either. A request of one tenant file gets `None` too, because
+/// One file has no such store, and an app with an in-memory control
+/// database has none either. A request of one tenant file gets `None` too, because
 /// that file keeps its own gates.
 fn fleet_store(state: &ApiState) -> Option<Arc<FleetGateStore>> {
     if super::api::request_file().is_some() {

@@ -130,12 +130,16 @@ pub(super) struct TerminalDrain<'a> {
 /// compile until it has a terminal policy. An error drops the uncommitted
 /// terminal transaction of the caller. That rolls back each side effect of
 /// this cycle.
+///
+/// Returns the race losers that the drain cancelled. The caller records
+/// them after its commit.
 pub(super) fn persist_terminal_pending_commands<'c>(
     conn: &Connection,
     drain: &TerminalDrain<'_>,
     exec: ExecutionId,
     pending: impl IntoIterator<Item = &'c WorkflowCommand>,
-) -> SqliteResult<()> {
+) -> SqliteResult<RaceLosers> {
+    let mut losers = RaceLosers::default();
     // A drop release in the last cycle records nothing, as on Postgres. The
     // terminal write breaks the session instead.
     let pending: Vec<&WorkflowCommand> = pending
@@ -217,9 +221,9 @@ pub(super) fn persist_terminal_pending_commands<'c>(
                 children,
                 timers,
             } => {
-                let losers = (activities.as_slice(), children.as_slice(), timers.as_slice());
-                let fire = drain.registry.fire;
-                apply_cancel_race_losers(conn, exec, *reason, losers, drain.now, fire)?;
+                let cancelled = (activities.as_slice(), children.as_slice(), timers.as_slice());
+                let at = (drain.now, drain.registry.fire);
+                apply_cancel_race_losers(conn, exec, *reason, cancelled, at, &mut losers)?;
             }
             // Benign bookkeeping: appends no event, gates no control flow.
             // `PublishProgress` (issue #791) writes nothing. The caller gives
@@ -276,7 +280,7 @@ pub(super) fn persist_terminal_pending_commands<'c>(
     stream_chunks::append_commands(conn, exec, pending.iter().copied())?;
     // The terminal cycle's lines share the terminal transaction (issue #2468).
     workflow_log::append_commands(conn, exec, pending, drain.log_policy);
-    Ok(())
+    Ok(losers)
 }
 
 /// Record a child dispatch that a failing cycle dropped. A completing cycle
@@ -387,13 +391,16 @@ fn record_abandoned_activity(
 /// - `children`: cancel each still-`RUNNING` losing child (issue #2026). The
 ///   child ends `CANCELLED`, and this parent records `ChildWorkflowFailed` with
 ///   the text `child workflow cancelled: lost race to a sibling branch`.
+///
+/// Each loser that this call cancels goes into `losers`. The caller records
+/// their metrics after its commit, so a rolled-back cycle records none.
 pub(super) fn apply_cancel_race_losers(
     conn: &Connection,
     exec: ExecutionId,
     reason: LoserCancelReason,
     (activities, children, timers): (&[ActivityExecId], &[ExecutionId], &[TimerId]),
-    now: i64,
-    fire: super::completion::Fire<'_>,
+    (now, fire): (i64, super::completion::Fire<'_>),
+    losers: &mut RaceLosers,
 ) -> SqliteResult<bool> {
     let mut changed = false;
     // Cancel a losing child, as Postgres does (issue #2026). Its close then
@@ -403,6 +410,7 @@ pub(super) fn apply_cancel_race_losers(
     for child in children {
         match composition::state_of(conn, *child)? {
             Some(state) if crate::pause::is_live(&state) => {
+                losers.children.push(store::workflow_name_of(conn, *child)?);
                 composition::cancel_execution(conn, *child, reason.message(), now, fire)?;
                 changed = true;
             }
@@ -421,7 +429,9 @@ pub(super) fn apply_cancel_race_losers(
         }
     }
     for activity_id in activities {
-        if queue::cancel_activity_task(conn, exec, *activity_id, reason.message())? {
+        if let Some(name) = queue::cancel_activity_task(conn, exec, *activity_id, reason.message())?
+        {
+            losers.activities.push(name);
             store::append_event(
                 conn,
                 exec,
@@ -438,4 +448,36 @@ pub(super) fn apply_cancel_race_losers(
         }
     }
     Ok(changed)
+}
+
+/// The losers that the race-loser cancels of one write cancelled.
+///
+/// The writer records their metrics after its commit, with the shared
+/// [`emit_race_loser_metrics`](autumn_harvest::telemetry::emit_race_loser_metrics),
+/// as the Postgres worker does. A canary child records no terminal.
+#[derive(Debug, Default)]
+#[must_use]
+pub(super) struct RaceLosers {
+    /// The workflow name of each cancelled child.
+    children: Vec<String>,
+    /// The activity name of each cancelled activity.
+    activities: Vec<String>,
+}
+
+impl RaceLosers {
+    /// Record the metrics of each loser on `metrics`, with the `default`
+    /// queue of each run of this backend.
+    pub(super) fn record(&self, metrics: &dyn autumn_harvest::telemetry::MetricsRecorder) {
+        let queued = |names: &[String]| -> Vec<(String, String)> {
+            names
+                .iter()
+                .map(|name| (name.clone(), super::engine_metrics::QUEUE.to_owned()))
+                .collect()
+        };
+        autumn_harvest::telemetry::emit_race_loser_metrics(
+            metrics,
+            &queued(&self.children),
+            &queued(&self.activities),
+        );
+    }
 }

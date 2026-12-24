@@ -1321,39 +1321,47 @@ fn keep_tls_refresh(
         .tls_refresh = Some(tls_policy::start_refresh(Arc::clone(auth_store), fence));
 }
 
-/// The gate store of a fleet with no control database file: the admission
-/// gates of the control file at `path`. Each tenant file and slot file
-/// reads it, as each Postgres shard reads the one gate store.
+/// The gate store of a fleet with an in-memory control database: the
+/// admission gates of the control file at `path`. Each tenant file and
+/// slot file reads it, as each Postgres shard reads the one gate store.
 fn control_gates(path: &std::path::Path) -> Arc<dyn autumn_harvest_sqlite::GateStore> {
     Arc::new(autumn_harvest_sqlite::FileGateStore::new(path))
 }
 
 /// The gate store of a fleet on its control database, or `None` without a
-/// fleet or without a control database file.
+/// fleet or with an in-memory control database.
 ///
 /// Each host of a fleet drives the control file of its own volume. So the
 /// gates of a fleet of many hosts cannot live in a control file. The control
 /// database is shared, as the default shard of Postgres is. So the gates
-/// live there, and every host reads and writes the same rows.
+/// live there, and every host reads and writes the same rows. A create and
+/// a lift of the store record `harvest.admission.gates_active` on `metrics`.
+///
+/// The store opens the file that the pool of the app opened. SQLite names
+/// that file after it decodes the URL, so each spelling of one control
+/// database gives each host the same table.
+///
+/// An in-memory control database has no file, so its fleet keeps the gates
+/// in the control file. No other process can open that database. So its
+/// fleet has one process, and the control file is its one gate store. A
+/// fleet of many hosts needs `database.fleet`, which takes a file-backed
+/// SQLite control database only.
 ///
 /// # Errors
 ///
 /// Returns the refusal of the open, such as a control database that cannot
-/// add the gate table.
+/// add the gate table or that gives no connection.
 async fn fleet_gate_store(
     state: &AppState,
     files: &Files,
+    metrics: Arc<dyn MetricsRecorder>,
 ) -> autumn_web::AutumnResult<Option<Arc<autumn_harvest_sqlite::FleetGateStore>>> {
-    if files.fleet().is_none() || state.pool().is_none() {
+    let Some(pool) = state.pool().filter(|_| files.fleet().is_some()) else {
         return Ok(None);
-    }
-    let config = state.config();
-    let Some(path) = config
-        .database
-        .primary_url
-        .as_deref()
-        .or(config.database.url.as_deref())
-        .and_then(sqlite_file_of)
+    };
+    let Some(path) = control_watch::control_file(pool)
+        .await
+        .map_err(AutumnError::service_unavailable_msg)?
     else {
         return Ok(None);
     };
@@ -1366,14 +1374,15 @@ async fn fleet_gate_store(
                     "cannot open the admission gate store on the control database: {error}"
                 ))
             })?;
-    Ok(Some(Arc::new(store)))
+    Ok(Some(Arc::new(store.with_metrics(metrics))))
 }
 
 /// The gate stores of a start: the store that each file reads beside its
 /// own gates, and the fleet store on the control database.
 ///
-/// One file has neither store. A fleet with no control database file reads
-/// the gates of its control file. The gate routes keep the fleet store.
+/// One file has neither store. A fleet with an in-memory control database
+/// reads the gates of its control file. The gate routes keep the fleet
+/// store.
 ///
 /// # Errors
 ///
@@ -1382,12 +1391,12 @@ async fn gate_stores(
     state: &AppState,
     files: &Files,
     handles: &Handles,
-    path: &std::path::Path,
+    (path, metrics): (&std::path::Path, Arc<dyn MetricsRecorder>),
 ) -> autumn_web::AutumnResult<(
     Option<Arc<dyn autumn_harvest_sqlite::GateStore>>,
     Option<Arc<autumn_harvest_sqlite::FleetGateStore>>,
 )> {
-    let fleet_gates = fleet_gate_store(state, files).await?;
+    let fleet_gates = fleet_gate_store(state, files, metrics).await?;
     handles.keep_gates(fleet_gates.as_ref());
     let gate_store = files.fleet().map(|_| {
         fleet_gates.clone().map_or_else(
@@ -1445,7 +1454,9 @@ async fn start(
         &queues,
     ));
     let files = choose_files(state, choice, &handles.slots).await?;
-    let (gate_store, fleet_gates) = gate_stores(state, &files, handles, &path).await?;
+    let gate_metrics = Arc::clone(&parts.metrics);
+    let (gate_store, fleet_gates) =
+        gate_stores(state, &files, handles, (&path, gate_metrics)).await?;
     let audit = parts.audit_store();
     // A front drives no file, so it gets no task market.
     let market_pool = state.pool().filter(|_| !front);
@@ -3224,6 +3235,47 @@ mod tests {
         ) -> autumn_harvest::ArchiverFuture<'_> {
             Box::pin(async { Ok(()) })
         }
+    }
+
+    /// A fleet takes a file-backed SQLite control database only. The SQLite
+    /// plugin builds autumn-web with SQLite, so the control database of a
+    /// slot fleet is never Postgres. The fleet gate store then always has a
+    /// SQLite control file to hold its table.
+    #[test]
+    fn a_fleet_refuses_a_control_database_that_is_not_a_sqlite_file() {
+        let config = |url: &str| autumn_web::config::DatabaseConfig {
+            url: Some(url.to_owned()),
+            fleet: Some(
+                serde_json::from_value(serde_json::json!({
+                    "mode": "slot",
+                    "root": "/srv/harvest-fleet",
+                    "ownership": { "owner": "host-a" },
+                }))
+                .expect("fleet config"),
+            ),
+            ..autumn_web::config::DatabaseConfig::default()
+        };
+        for url in [
+            "postgres://harvest@db/control",
+            "sqlite::memory:",
+            "file:control?mode=memory&cache=shared",
+        ] {
+            assert!(config(url).validate().is_err(), "{url}");
+        }
+        for url in [
+            "sqlite:///srv/control.db",
+            "file:/srv/control%2Edb",
+            "file://localhost/srv/control.db?mode=rwc",
+        ] {
+            config(url)
+                .validate()
+                .unwrap_or_else(|error| panic!("{url}: {error}"));
+        }
+        let built = autumn_web::db::create_pool(&autumn_web::config::DatabaseConfig {
+            url: Some("postgres://harvest@db/control".to_owned()),
+            ..autumn_web::config::DatabaseConfig::default()
+        });
+        assert!(built.is_err(), "a SQLite build opens no Postgres pool");
     }
 
     /// The history archiver of the builder reaches the start parts, so the

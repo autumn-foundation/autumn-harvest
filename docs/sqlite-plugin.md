@@ -1827,7 +1827,16 @@ router serves the routes.
 backs the engine of each driver and `/actuator/prometheus`. The runtime
 records the starts, the run durations and terminal statuses, the activity
 attempts, the timers, the schedule runs and skips, the retention passes and
-the SLA breaches. A plugin with no scrape records on a no-op recorder.
+the SLA breaches. It also records the continue-as-new and workflow retry
+counters, and the metrics of each activity and child that loses a race, as
+on Postgres. A plugin with no scrape records on a no-op recorder.
+
+The engine recorder also gets `harvest.admission.gates_active`. A create
+and a lift on `/admin/gates` record it, as the Postgres routes do. The gate
+store on the control database records the count of its own table. A file
+records the count of its own gates and of the gate store. Each driver pass
+records it at most once a second, as the Postgres gate refresh does. The
+scrape recorder renders the gauge on neither backend.
 
 The engine records differ from Postgres in two ways:
 
@@ -2412,8 +2421,16 @@ cap of its own, so the gates of many hosts can pass the one cap. A dropped
 gate would admit the starts that an operator blocked. Over the cap, a
 create answers `429` until an operator lifts gates under the cap, and the
 open logs a warning with the count. Postgres has one store, so its gates
-never pass the cap. A fleet app with no
-control database file keeps its gates in the control file. A gate of a
+never pass the cap. The store opens the file that the pool of the app
+opened. SQLite names that file after it decodes the URL. So each spelling
+of one control database, such as a percent escape, the `localhost`
+authority or a query, gives each host the same table. A fleet app with an
+in-memory control database keeps its gates in the control file. No other
+process can open that database, so its fleet has one process and one gate
+store. A fleet of many hosts needs `database.fleet`, and autumn-web takes
+a file-backed SQLite control database only there. The SQLite plugin builds
+autumn-web for SQLite, which opens no Postgres control database. So a slot
+fleet has no Postgres control database to hold the gates. A gate of a
 `/tenants/{key}/..` route stays in that tenant file, and binds that file
 only. A create or a lift that the control database refuses answers `503`
 and writes a failed audit row for a create. No host applies it, and a

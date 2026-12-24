@@ -120,7 +120,8 @@ impl SqliteRuntime {
     /// Record the end of a run, when the cycle of an open run ends it.
     ///
     /// The cycle records `harvest.workflow.duration` and the terminal
-    /// counter once, with the wall time of the cycle. Postgres records the
+    /// counter once, with the wall time of the cycle. A continue-as-new
+    /// also records `harvest.workflow.continue_as_new`. Postgres records the
     /// duration of each cycle. This runtime drives a waiting run on each
     /// pass, so it records only the cycle that ends the run.
     ///
@@ -157,6 +158,11 @@ impl SqliteRuntime {
             end.elapsed.as_secs_f64(),
             status,
         );
+        // A continue-as-new also counts on its own counter, as the Postgres
+        // worker counts it beside the duration.
+        if matches!(status, WorkflowStatus::ContinuedAsNew) {
+            self.metrics.record_workflow_continue_as_new(workflow_name);
+        }
         emit_workflow_terminal(self.metrics.as_ref(), workflow_name, QUEUE, status);
     }
 }

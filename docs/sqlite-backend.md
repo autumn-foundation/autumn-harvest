@@ -588,8 +588,14 @@ keeps each one as lifted. The move keeps each gate, also past
 `MAX_ACTIVE_GATES`, because a dropped gate admits the starts it blocked.
 The gates of many hosts of an older build can pass the one cap. A create
 then answers `GateLimitReached` until an operator lifts gates under the
-cap, and the move logs a warning with the count. A fleet with no control database file gives each
-file the store of its control file. A store that does not answer fails
+cap, and the move logs a warning with the count. The plugin opens the
+store on the file that the pool of the app opened, as SQLite decoded its
+URL. So each spelling of one control database gives each host one table.
+A fleet with an in-memory control database gives each file the store of
+its control file. No other process can open that database, so its fleet
+has one process and one gate store. A fleet of many hosts needs a
+file-backed SQLite control database: autumn-web refuses `database.fleet`
+with any other kind, and a SQLite build opens no Postgres pool. A store that does not answer fails
 closed, as on Postgres:
 
 - A fresh start is refused with the sentinel gate: the nil gate id and the
@@ -626,6 +632,23 @@ Each refusal, skip, held drain pass and dropped start counts one
 `harvest.admission.blocked` on the recorder of `set_metrics`, as on
 Postgres. The labels are the scope kind of the gate and its reason, cut
 to 64 characters by `admission_gate::reason_label`.
+
+The gauge `harvest.admission.gates_active` has no labels, as on Postgres.
+It holds the count of the gates that are not lifted and not expired:
+
+- `create_admission_gate` records it after the write, and a lift that lifts
+  a gate records it too. The Postgres gate routes record it at these steps.
+  A refused create and a lift that lifts nothing record nothing.
+- The count is the gates of the own file and those of the gate store. So a
+  file that reads a control file counts the gates of the control file.
+- A `FleetGateStore` records the count of the control database after its
+  own create and lift, on the recorder of `with_metrics`. The plugin gives
+  it the engine recorder.
+- Each pass of `poll_once` records the count at most once a second of the
+  runtime clock. The Postgres gate refresh records it once a second. A
+  runtime that runs no pass records no refresh.
+- A read that fails records nothing, as a failed Postgres reload records
+  nothing.
 
 A continue-as-new, a retry and a child admit no new start, so no gate
 applies. `admission_producer_contract` lists the producers of this
@@ -1528,7 +1551,15 @@ start. A canary run clears its marker and records no start. Each activity
 attempt records its duration and its attempt, with the build label of the
 worker. Each failed attempt also records `harvest.activity.failed`, with
 its error type and its `non_retryable` label. Each new timer records
-`harvest.timer.started`. A schedule records each run that it creates, and
+`harvest.timer.started`. A continue-as-new also records
+`harvest.workflow.continue_as_new`, and a failed run that schedules a retry
+records `harvest.workflow.retries` once. Each activity and each child that
+loses a race records its metrics after the commit of the cancel, through the
+shared `telemetry::emit_race_loser_metrics`, as on Postgres. An activity
+records one failed attempt with no duration and the error type `Error`, and
+`harvest.activity.failed` counts it as non-retryable. A child records its
+`cancelled` terminal. A child in another slot file gets a cancel request on
+its row, and records no terminal here. A schedule records each run that it creates, and
 each skip for a gate or a calendar. Each label `queue` is `default`. Set
 the recorder before the first drive, so that no start goes to the default
 recorder.

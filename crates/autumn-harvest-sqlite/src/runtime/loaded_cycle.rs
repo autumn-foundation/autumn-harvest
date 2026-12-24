@@ -923,7 +923,7 @@ impl SqliteRuntime {
                     now: decided_at,
                     log_policy: self.log_policy,
                 };
-                persist_terminal_pending_commands(&tx, &drain, exec, &pending)?;
+                let losers = persist_terminal_pending_commands(&tx, &drain, exec, &pending)?;
                 let cascade = composition::cascade_event_count(&tx, exec)?;
                 if let Some(reason) = caps.reached_with(&tx, exec, cascade)? {
                     drop(tx);
@@ -945,6 +945,7 @@ impl SqliteRuntime {
                 )?;
                 tx.commit()?;
                 self.deliver_progress(exec, &pending);
+                losers.record(self.metrics.as_ref());
                 Ok(RunState::Completed(output))
             }
             // Engine-detected replay non-determinism is NON-TERMINAL (issue

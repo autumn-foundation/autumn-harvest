@@ -208,6 +208,86 @@ async fn a_create_that_cannot_reach_the_fleet_gate_store_fails_closed() {
     b.close_all().await;
 }
 
+/// The ids of the gates in `harvest_fleet_admission_gates` of the control
+/// database file of `dir`, the file that the pool of each host opens.
+fn control_rows(dir: &Path) -> Vec<String> {
+    let conn = rusqlite::Connection::open(dir.join("control.db")).unwrap();
+    conn.busy_timeout(Duration::from_secs(5)).unwrap();
+    let mut select = conn
+        .prepare("SELECT id FROM harvest_fleet_admission_gates ORDER BY created_at, id")
+        .unwrap();
+    let rows = select.query_map([], |row| row.get(0)).unwrap();
+    rows.collect::<Result<_, _>>().unwrap()
+}
+
+/// Host `a` spells the control database URL as `url`, and host `b` as
+/// `sqlite://<dir>/control.db`. Each gate of either host binds the other
+/// host, and both hosts list one gate set with one set of ids. Each gate is
+/// a row of the control database that the pools open.
+async fn gates_bind_across_spellings(dir: &Path, url: &str) {
+    let a = boot(
+        dir,
+        &Options::replicated("host-a").owning("0-8191").spelled(url),
+    );
+    let b = boot(dir, &Options::replicated("host-b").owning("8192-16383"));
+    let (slot, _) = slot_key();
+    let default_slot = fleet_slot_shards(SHARDS).expect("a slot count")[0];
+
+    let fleet = create_gate(
+        &b.client,
+        &json!({ "scope_kind": "workflow_name", "scope_value": "takeover_flow", "reason": "freeze" }),
+    )
+    .await;
+    assert_eq!(
+        listed(&a.client).await,
+        std::slice::from_ref(&fleet),
+        "host a"
+    );
+    let answer = try_start(&a.client, &id_on(default_slot, "on-a"), None).await;
+    assert_blocked(&answer, &fleet);
+
+    let queue = create_gate(
+        &a.client,
+        &json!({ "scope_kind": "queue", "scope_value": "gated", "reason": "drain" }),
+    )
+    .await;
+    let both = vec![fleet.clone(), queue.clone()];
+    assert_eq!(listed(&a.client).await, both, "host a");
+    assert_eq!(listed(&b.client).await, both, "host b");
+    assert_eq!(control_rows(dir), both, "the rows of the control database");
+
+    lift_gate(&a.client, &fleet).await;
+    let answer = try_start(&b.client, &id_on(slot, "on-gated"), Some("gated")).await;
+    assert_blocked(&answer, &queue);
+    let answer = try_start(&b.client, &id_on(slot, "freed"), None).await;
+    assert_eq!(answer.0, 201, "{}", answer.1);
+    a.close_all().await;
+    b.close_all().await;
+}
+
+/// A host whose control database URL percent-encodes the file name keeps
+/// its gates in the one control database. `%2E` is the dot of
+/// `control.db`, so the pool opens `control.db`, as SQLite decodes a URI.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_percent_encoded_control_url_shares_the_gates_of_the_fleet() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("file:{}/control%2Edb", dir.path().display());
+    gates_bind_across_spellings(dir.path(), &url).await;
+}
+
+/// A host whose control database URL names the `localhost` authority and a
+/// query keeps its gates in the one control database. SQLite opens
+/// `<dir>/control.db` for this URI.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_localhost_control_uri_shares_the_gates_of_the_fleet() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!(
+        "file://localhost{}/control.db?mode=rwc",
+        dir.path().display()
+    );
+    gates_bind_across_spellings(dir.path(), &url).await;
+}
+
 /// The trigger of the queue tests, and the plugin extension that adds it
 /// with the target and its code schedule on [`SCHEDULE_QUEUE`].
 fn trigger_fixture() -> (

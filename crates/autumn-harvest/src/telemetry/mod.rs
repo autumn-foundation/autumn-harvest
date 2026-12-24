@@ -53,6 +53,7 @@ pub use emit::emit_activity_attempt;
 pub use emit::emit_concurrency_residual_over_limit;
 pub use emit::emit_concurrency_superseded;
 pub use emit::emit_quota_supersede_credit_not_shed;
+pub use emit::emit_race_loser_metrics;
 pub use emit::emit_workflow_terminal;
 pub use emit::emit_workflow_terminal_for_build;
 pub use label_values::ActivityPauseAction;

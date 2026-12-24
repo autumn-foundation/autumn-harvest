@@ -224,7 +224,7 @@ impl SqliteRuntime {
                 now,
                 log_policy: self.log_policy,
             };
-            persist_terminal_pending_commands(&tx, &drain, exec, batch.pending)?;
+            let losers = persist_terminal_pending_commands(&tx, &drain, exec, batch.pending)?;
             // The seal writes one cascade event per detached child it closes.
             // Both checks count them, as the terminal arms do (issue #2026).
             let cascade = composition::cascade_event_count(&tx, exec)?;
@@ -241,6 +241,7 @@ impl SqliteRuntime {
                     )?;
                     tx.commit()?;
                     self.deliver_progress(exec, batch.pending);
+                    losers.record(self.metrics.as_ref());
                     return Ok(RunState::Cancelled(reason.to_string()));
                 }
             }
