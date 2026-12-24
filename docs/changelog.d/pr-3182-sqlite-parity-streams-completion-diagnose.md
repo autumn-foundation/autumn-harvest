@@ -1450,3 +1450,15 @@ calendars still write the control file only in slot mode. Tests: the
 `admin_write_parity` module of the slot suite,
 `a_front_type_default_change_reaches_every_slot_file` and
 `a_front_pacing_write_reaches_every_slot_file`.
+
+**The SQLite plugin ships the live workers of a key activation.**
+`CodecKeyFiles::activate_codec_key` takes a `LiveWorkers` source, and the
+plugin shipped none. An embedder had to read the worker registry and leave
+out each stopped or stale worker itself. The plugin now installs
+`RegistryLiveWorkers` as an app extension once its worker registry opens.
+It reads the registry on each pass of the activation. The new shared rule
+`codec_key_state::is_live_worker` keeps a row as the Postgres liveness
+query does: the status is not `Stopped`, and the heartbeat is at most twice
+the heartbeat interval old. Tests: `the_shipped_source_skips_a_stale_and_a_stopped_worker`
+and `activation_ignores_a_worker_whose_heartbeat_is_stale` in the
+`codec_key_parity` module of the slot suite.

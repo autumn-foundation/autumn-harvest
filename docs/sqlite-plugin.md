@@ -2043,8 +2043,24 @@ sweep batch, as the Postgres timeout scanner does. The row of each process
 in the worker registry advertises its codec capability, as a Postgres
 worker row does: the keyed envelope version and the key ids that its
 codecs hold. To activate or retire a key, pass each slot file, the control
-file and each tenant file to `CodecKeyFiles`, with the live workers of the
-`/workers` rows. See the codec key section of
+file and each tenant file to `CodecKeyFiles`. For the live worker check of
+an activation, pass the `RegistryLiveWorkers` extension of the app state.
+The plugin installs it once its worker registry opens:
+
+```rust,ignore
+let workers = state
+    .extension::<autumn_harvest_plugin::sqlite::RegistryLiveWorkers>()
+    .expect("the worker registry is open");
+files.activate_codec_key(&expected, &codecs, "k2", &*workers)?;
+```
+
+The source reads the registry on each pass of the activation. It keeps a
+row under the Postgres liveness rule, `codec_key_state::is_live_worker`:
+the status is not `Stopped`, and the heartbeat is at most twice the
+heartbeat interval old. The heartbeat time comes from the clock of the
+worker host, and the check reads it on the clock of the caller. So keep
+the host clocks in step. A worker whose clock runs behind by more than the
+window reads as stale and does not block. See the codec key section of
 [the SQLite backend guide](sqlite-backend.md).
 
 ### Update-with-start

@@ -2346,7 +2346,9 @@ mod db {
     ///
     /// "Live" mirrors [`crate::worker::worker_stale_secs`]'s convention: a
     /// heartbeat within `worker_stale_secs`, and a status other than
-    /// `Stopped`.
+    /// `Stopped`. The `WHERE` clause is the SQL form of
+    /// [`codec_key_state::is_live_worker`], which the SQLite plugin applies.
+    /// Change both together.
     #[allow(clippy::cast_precision_loss)] // a liveness window in seconds never approaches 2^53
     async fn live_workers(
         conn: &mut AsyncPgConnection,

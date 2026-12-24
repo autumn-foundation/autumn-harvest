@@ -1455,43 +1455,7 @@ impl WorkersBoot {
         let interval = config.worker_heartbeat_interval;
         api_state.set_worker_stale_threshold(interval.saturating_mul(2));
         api_state.set_worker_shutdown_timeout(config.shutdown_timeout);
-        // The worker routes check the lease of each slot and tenant file,
-        // so each fleet app reads the slot owner store.
-        let owners = if handles.fleet.get().is_some() {
-            autumn_web::fleet::ownership_store(state)
-        } else {
-            None
-        };
-        let registry = workers::Workers::open(
-            state.pool().cloned(),
-            self.control_path.clone(),
-            &self.registry.activities,
-            owners,
-            self.registry.worker_id.clone(),
-        )
-        .await
-        .map_err(|error| {
-            autumn_web::AutumnError::internal_server_error_msg(format!(
-                "the Harvest SQLite worker registry did not open: {error}"
-            ))
-        })?
-        .with_declared(self.declared_queues.clone());
-        // A driver serves the queues of its task market, or else the queues
-        // that its config names. With neither, it serves each queue.
-        let registry = if self.front {
-            registry
-        } else {
-            let market = self
-                .registry
-                .relay
-                .as_ref()
-                .and_then(|relay| relay.market());
-            registry.with_own(
-                market
-                    .map(|market| market.served().to_vec())
-                    .or_else(|| self.registry.served_queues.clone()),
-            )
-        };
+        let registry = self.open_registry(state, handles).await?;
         let registry = Arc::new(registry);
         let _ = handles.workers.set(Arc::clone(&registry));
         state.insert_extension(live_workers::RegistryLiveWorkers::new(
@@ -1557,6 +1521,54 @@ impl WorkersBoot {
             .unwrap_or_else(PoisonError::into_inner)
             .heartbeat = Some((stop, task));
         Ok(())
+    }
+}
+
+impl WorkersBoot {
+    /// Open the worker registry on the control database, with the queues
+    /// that this process serves.
+    async fn open_registry(
+        &self,
+        state: &AppState,
+        handles: &Handles,
+    ) -> autumn_web::AutumnResult<workers::Workers> {
+        // The worker routes check the lease of each slot and tenant file,
+        // so each fleet app reads the slot owner store.
+        let owners = if handles.fleet.get().is_some() {
+            autumn_web::fleet::ownership_store(state)
+        } else {
+            None
+        };
+        let registry = workers::Workers::open(
+            state.pool().cloned(),
+            self.control_path.clone(),
+            &self.registry.activities,
+            owners,
+            self.registry.worker_id.clone(),
+        )
+        .await
+        .map_err(|error| {
+            autumn_web::AutumnError::internal_server_error_msg(format!(
+                "the Harvest SQLite worker registry did not open: {error}"
+            ))
+        })?
+        .with_declared(self.declared_queues.clone());
+        // A driver serves the queues of its task market, or else the queues
+        // that its config names. With neither, it serves each queue.
+        Ok(if self.front {
+            registry
+        } else {
+            let market = self
+                .registry
+                .relay
+                .as_ref()
+                .and_then(|relay| relay.market());
+            registry.with_own(
+                market
+                    .map(|market| market.served().to_vec())
+                    .or_else(|| self.registry.served_queues.clone()),
+            )
+        })
     }
 }
 

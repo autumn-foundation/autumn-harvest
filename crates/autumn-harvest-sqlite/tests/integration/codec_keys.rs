@@ -918,8 +918,7 @@ async fn activation_is_refused_while_a_live_worker_lacks_the_target_key() {
 }
 
 /// A registry of worker rows with their heartbeat times. It names a row as
-/// live only while its heartbeat is inside `stale_after`, as the Postgres
-/// liveness query does.
+/// live with the shared rule of the Postgres liveness query.
 struct HeartbeatRegistry {
     rows: Vec<(WorkerCapability, Timestamp)>,
     now: Timestamp,
@@ -928,11 +927,13 @@ struct HeartbeatRegistry {
 
 impl LiveWorkers for HeartbeatRegistry {
     fn live_workers(&self, _file: &CodecKeyFile) -> Result<Vec<WorkerCapability>, String> {
-        let window = SignedDuration::try_from(self.stale_after).map_err(|e| e.to_string())?;
+        let window = i64::try_from(self.stale_after.as_secs()).map_err(|e| e.to_string())?;
         Ok(self
             .rows
             .iter()
-            .filter(|(_, beat)| self.now.duration_since(*beat) <= window)
+            .filter(|(_, beat)| {
+                autumn_harvest::codec_key_state::is_live_worker("Active", *beat, self.now, window)
+            })
             .map(|(worker, _)| worker.clone())
             .collect())
     }
@@ -942,7 +943,8 @@ impl LiveWorkers for HeartbeatRegistry {
 ///
 /// On `SQLite`, the `LiveWorkers` source applies the liveness window. The
 /// activation asks it on each pass, so a stale row that it leaves out never
-/// blocks. The same row with a fresh heartbeat blocks.
+/// blocks. The same row with a fresh heartbeat blocks. The plugin suite
+/// runs the same twin with the source that the plugin ships.
 #[tokio::test]
 async fn activation_ignores_a_worker_whose_heartbeat_is_stale() {
     let dir = tempfile::tempdir().unwrap();
