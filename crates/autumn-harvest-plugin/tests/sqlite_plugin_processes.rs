@@ -43,7 +43,7 @@ use std::time::{Duration, Instant};
 use autumn_harvest::info::WorkflowInfo;
 use autumn_harvest::policy::{RetryPolicy, Schedule, WorkflowSchedule};
 use autumn_harvest::prelude::*;
-use autumn_harvest::shard::ShardRouter;
+use autumn_harvest::shard::{ChildPlacement, ShardRouter};
 use autumn_harvest::shard_rules::fleet_slot_shards;
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest::types::ShardId;
@@ -459,6 +459,48 @@ async fn built_flow(ctx: &WorkflowContext, _input: Value) -> Result<String, Stri
         .map_err(|e| e.to_string())
 }
 
+/// Names the process that runs it, as a local activity.
+#[activity(local = true)]
+async fn local_pid(_ctx: &ActivityContext, _n: i64) -> Result<String, String> {
+    Ok(format!("pid-{}", std::process::id()))
+}
+
+/// Runs [`local_pid`], spreads two [`tier_flow`] children over the slots,
+/// then runs [`built_step`]. Each step reads a type registration or runs
+/// user code, so only a process of a compatible build may do it.
+#[workflow]
+async fn mixed_built_flow(ctx: &WorkflowContext, _input: Value) -> Result<String, String> {
+    let local = ctx
+        .execute_local_activity::<_, String>(&local_pid_info(), 0)
+        .await
+        .map_err(|e| e.to_string())?;
+    let children: Vec<(String, Value)> = (0..2)
+        .map(|_| ("tier_flow".to_owned(), Value::Null))
+        .collect();
+    let out = ctx
+        .spawn_child_workflow_fan_out_raw_placed(children, &ChildPlacement::Distributed)
+        .await
+        .map_err(|e| e.to_string())?;
+    let step = ctx
+        .execute_activity::<_, String>(&built_step_info(), 1)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(format!("{local}|{}|{step}", out.len()))
+}
+
+/// Spreads two [`tier_flow`] children over the slots and counts them.
+#[workflow]
+async fn placed_parent(ctx: &WorkflowContext, _input: Value) -> Result<usize, String> {
+    let children: Vec<(String, Value)> = (0..2)
+        .map(|_| ("tier_flow".to_owned(), Value::Null))
+        .collect();
+    let out = ctx
+        .spawn_child_workflow_fan_out_raw_placed(children, &ChildPlacement::Distributed)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(out.len())
+}
+
 /// Returns the queue of its run.
 #[workflow]
 async fn tier_flow(ctx: &WorkflowContext, _input: Value) -> Result<String, String> {
@@ -749,6 +791,8 @@ fn plugin(dir: &Path, scheduled: bool, knobs: &Knobs) -> HarvestPlugin {
             backoff_flow,
             paced_flow,
             built_flow,
+            mixed_built_flow,
+            placed_parent,
             conn_flow,
             front_breaker_flow,
             remote_paced_flow,
@@ -772,6 +816,7 @@ fn plugin(dir: &Path, scheduled: bool, knobs: &Knobs) -> HarvestPlugin {
             capped_step,
             backoff_step,
             built_step,
+            local_pid,
             remote_paced,
             held_step,
             gpu_step,
@@ -4403,10 +4448,12 @@ async fn a_front_by_id_signal_reaches_the_run_of_the_driver_process() {
 // ── Build routing ────────────────────────────────────────────────────────────
 
 /// The driver runs the build `old`. The `default` queue pins new runs to
-/// `new`, so the driver neither decides the run nor runs its task. Both
-/// wait in the market. A sibling of the build `new` then decides the run
-/// and runs its task, and the history replays. Twin of the build filter of
-/// the Postgres claim.
+/// `new`, so the driver neither decides the run nor runs its work. The
+/// decision waits in the market. A sibling of the build `new` then decides
+/// the run. It runs the local activity in its decision, places the
+/// children on the slots and runs the task, and the history replays. Twin
+/// of the build filter of the Postgres claim: the claimant of a workflow
+/// task runs its local activities inline.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_driver_of_an_incompatible_build_leaves_the_decision_to_a_compatible_worker() {
     let dir = tempfile::tempdir().unwrap();
@@ -4424,8 +4471,8 @@ async fn a_driver_of_an_incompatible_build_leaves_the_decision_to_a_compatible_w
     let slot = fleet_slot_shards(N).unwrap()[1];
     let exec = start_with(
         &client,
-        "built_flow",
-        &id_on("built_flow", slot, "build"),
+        "mixed_built_flow",
+        &id_on("mixed_built_flow", slot, "build"),
         Value::Null,
     )
     .await;
@@ -4444,12 +4491,45 @@ async fn a_driver_of_an_incompatible_build_leaves_the_decision_to_a_compatible_w
         &[],
         &[(QUEUES_VAR, "default,remote"), (BUILD_VAR, "new")],
     );
-    completes(&file, &exec, Duration::from_secs(30)).await;
+    completes(&file, &exec, Duration::from_secs(60)).await;
+    let pid = sibling.child.id();
     assert_eq!(
         output_in(&file, &exec),
-        json!(format!("2:pid-{}", sibling.child.id()))
+        json!(format!("pid-{pid}|2|2:pid-{pid}")),
+        "the sibling runs the local activity and the task"
     );
-    assert_replays(history_in(&file, &exec), built_flow_info()).await;
+    assert_replays(history_in(&file, &exec), mixed_built_flow_info()).await;
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A decision of a parent that spreads its children over the slots goes to
+/// the market. The decider of the sibling holds the router of the fleet, as
+/// each slot driver does, so it places the children, and the parent
+/// completes. Twin of the Postgres
+/// `cross_shard_children_tests::a_distributed_fan_out_places_children_on_other_shards`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_decision_with_distributed_child_placement_starts_the_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let slot = fleet_slot_shards(N).unwrap()[1];
+    let response = client
+        .post("/harvest/workflows/placed_parent/start")
+        .json(&json!({
+            "workflow_id": id_on("placed_parent", slot, "placed"),
+            "input": null,
+            "queue": REMOTE,
+        }))
+        .send()
+        .await;
+    assert_eq!(response.status.as_u16(), 201, "{:?}", response.body);
+    let body: Value = serde_json::from_slice(&response.body).expect("a body");
+    let exec = body["execution_id"].as_str().expect("an id").to_owned();
+    let file = slot_file(&client, slot);
+
+    let _sibling = Sibling::spawn_with(dir.path(), "drive", &[], &[(QUEUES_VAR, "default,remote")]);
+    completes(&file, &exec, Duration::from_secs(60)).await;
+    assert_eq!(output_in(&file, &exec), json!(2), "both children ran");
+    assert_replays(history_in(&file, &exec), placed_parent_info()).await;
     fleet_of(&client).database_fleet().close_all().await;
 }
 
