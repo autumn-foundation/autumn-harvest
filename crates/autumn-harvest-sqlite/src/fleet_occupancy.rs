@@ -25,7 +25,7 @@
 //!
 //! Slot mode keeps each workflow schedule in the file of the default slot.
 //! So the probe also reads the schedule queue of a completion trigger
-//! target in that file, as a Postgres trigger reads it on the default shard.
+//! target in that file. A Postgres trigger reads it on the default shard.
 //!
 //! The check is a read, not a lock, as on Postgres. A run that starts in
 //! another file between the read and the commit is not seen.
