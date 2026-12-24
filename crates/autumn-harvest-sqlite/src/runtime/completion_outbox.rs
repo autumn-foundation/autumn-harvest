@@ -87,7 +87,8 @@ fn relay_row(
         .get(name)
         .and_then(|policy| policy.admission().owner);
     // The relay starts admitted work that cannot retry. So a gate store that
-    // does not answer lets it pass, as the Postgres relay does.
+    // does not answer gives the gates of its last good read, and the relay
+    // matches them. The Postgres relay matches its cached gates the same way.
     let gate = super::admission::gate::blocking_gate(
         conn,
         effects.gates,

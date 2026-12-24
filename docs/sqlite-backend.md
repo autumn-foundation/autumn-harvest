@@ -558,8 +558,12 @@ control file. A store that does not answer fails closed, as on Postgres:
 - A schedule fire fails, so its slot stays due and no decision skips it.
   The Postgres tick skips itself the same way.
 - A throttle fire, a completion trigger start and its outbox relay match
-  the gates of the own file only, and go on. Each continues admitted work
-  that cannot retry, as the Postgres `GateMode::CheckCached` does.
+  the gates of the own file and the gates of the last good read of the
+  store, and go on. Each continues admitted work that cannot retry. The
+  Postgres `GateMode::CheckCached` matches the last cached gates the same
+  way. A store that never answered has no last read, so these producers
+  then match the gates of the own file only. A Postgres cache that never
+  loaded is empty the same way.
 
 A blocked start returns `SqliteError::AdmissionBlocked` and writes no run.
 Each producer follows the Postgres contract:

@@ -5,12 +5,12 @@
 //! `admission_gate_authoritative_tests.rs` and
 //! `concurrency_supersede_tests.rs` of the core crate.
 //!
-//! This backend has no gate cache. Each trigger start reads the gate rows
+//! Each trigger start reads the gate rows
 //! of the file, and of the gate store of a fleet, in its own transaction. A
 //! store that does not answer stands in for the fail-closed cache. The twins
 //! check the rules of those tests. A gate that is not active never blocks.
 //! A known active gate always blocks. A store that does not answer lets the
-//! start proceed.
+//! start proceed, unless a gate of its last good read matches.
 
 use autumn_harvest::admission_gate::GateScope;
 
@@ -313,6 +313,45 @@ async fn a_gate_of_the_control_file_blocks_the_target_start() {
 
     finish(&mut f, source).await;
     assert!(f.target(trigger, source).is_none());
+    assert_eq!(
+        f.metrics.take_blocked(),
+        vec![("fleet".to_string(), "control-incident".to_string())]
+    );
+    assert_eq!(fires_of(&f, source), vec![blocked_fire()]);
+}
+
+/// Mirrors `completion_trigger_fail_closed_with_cached_gate_blocks` for a
+/// file of a fleet. A gate store that stops answering keeps the gates of its
+/// last read. So a gate of the control file still blocks the target start,
+/// as the cached gates of a fail-closed Postgres cache do.
+#[tokio::test]
+async fn an_unread_gate_store_blocks_the_target_start_with_its_last_gates() {
+    let mut f = Fixture::new();
+    let trigger = f.trigger(
+        "ct_source",
+        "ct_target",
+        COMPLETED,
+        InputMapping::Passthrough,
+    );
+    let source = start_source(&mut f, json!({}));
+    let control_path = f.path.with_file_name("control.db");
+    let mut control = SqliteRuntime::open(&control_path).unwrap();
+    control
+        .create_admission_gate(&GateScope::Fleet, "control-incident", None, "ops", None)
+        .unwrap();
+    f.rt.set_gate_store(Some(Arc::new(autumn_harvest_sqlite::FileGateStore::new(
+        &control_path,
+    ))));
+    // The refusal reads the store, so the store keeps the gate.
+    assert!(f.rt.start_workflow("ct_other_target", json!({})).is_err());
+    assert_eq!(
+        f.metrics.take_blocked(),
+        vec![("fleet".to_string(), "control-incident".to_string())]
+    );
+
+    break_gate_store(&control_path);
+    finish(&mut f, source).await;
+    assert!(f.target(trigger, source).is_none(), "the last read blocks");
     assert_eq!(
         f.metrics.take_blocked(),
         vec![("fleet".to_string(), "control-incident".to_string())]

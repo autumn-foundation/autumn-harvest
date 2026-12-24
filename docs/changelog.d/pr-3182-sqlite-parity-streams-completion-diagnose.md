@@ -1526,7 +1526,8 @@ reads the gates of the control file through `FileGateStore`, beside its
 own gates. No gate is copied into a file. A slot file matches a `shard_id`
 gate with its slot. A store that does not answer fails closed as on
 Postgres: a fresh start is refused with the sentinel gate, a schedule fire
-stays due, and a throttle fire, a completion trigger and its relay go on.
+stays due, and a throttle fire, a completion trigger and its relay match
+the gates of the last good read of the store.
 Tests: the `gate_parity` module of the slot suite,
 `a_front_gate_blocks_a_front_start_in_a_slot_file`,
 `a_control_gate_blocks_a_start_in_each_tenant_file`, and the gate store
@@ -1573,3 +1574,17 @@ its shard. One slot file refuses a run-defaults recompute, and the report
 names it as an unavailable shard. One slot file that cannot open fails a
 calendar create with `503`. Tests: the `fanout_failure_parity` module of
 the slot suite.
+
+**A gate store that stops answering keeps its last gates.** A throttle
+fire, a completion trigger start and its outbox relay go on when the
+control file does not answer. They matched the gates of their own file
+only, so a fleet gate of the control file did not bind them. A Postgres
+replica matches the gates of its last good cache load in that case.
+`FileGateStore` now keeps the gates of its last good read, and
+`GateStore::last_gates` returns them. These producers match those gates
+when a read fails. A store that never answered has no last read, as a
+Postgres cache that never loaded is empty. Tests:
+`an_unread_gate_store_holds_a_throttle_fire_with_its_last_gates`,
+`a_gate_store_that_never_answered_lets_a_throttle_fire_go_on`,
+`an_unread_gate_store_blocks_the_target_start_with_its_last_gates` and
+`an_unread_gate_store_blocks_a_relayed_start_with_its_last_gates`.
