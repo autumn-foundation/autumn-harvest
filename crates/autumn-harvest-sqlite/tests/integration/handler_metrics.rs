@@ -83,7 +83,9 @@ async fn hm_pre_admitted(ctx: &WorkflowContext, _n: i64) -> Result<i64, String> 
     let _ = ctx
         .execute_admitted_update(pre_admitted_id(), "set_val", json!({ "v": 7 }))
         .await;
-    ctx.wait_for_signal("done").await.map_err(|e| e.to_string())?;
+    ctx.wait_for_signal("done")
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(1)
 }
 

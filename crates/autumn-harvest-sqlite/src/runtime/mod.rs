@@ -167,6 +167,10 @@ pub struct SqliteRuntime {
     /// Any non-panic outcome clears it, so only *consecutive* panics count
     /// against [`WORKFLOW_PANIC_MAX_ATTEMPTS`](outcome::WORKFLOW_PANIC_MAX_ATTEMPTS).
     workflow_panic_strikes: HashMap<ExecutionId, u32>,
+    /// The deliveries of the decision cycle that runs now. The drive
+    /// records their metrics once the cycle ends. See
+    /// [`engine_metrics::CycleWatch`].
+    cycle_watch: Option<engine_metrics::CycleWatch>,
     /// Wall-clock source for the public drivers (issue #1069).
     /// [`run_until_blocked`](Self::run_until_blocked) and
     /// [`poll_once`](Self::poll_once) read it **once per decision cycle**. A

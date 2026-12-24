@@ -2324,6 +2324,13 @@ impl SignalIngest {
         self.planned.len()
     }
 
+    /// Whether the plan delivers at least one signal.
+    pub fn has_signals(&self) -> bool {
+        self.planned
+            .iter()
+            .any(|(_, row)| matches!(row, IngestRow::Signal(_)))
+    }
+
     /// The planned events, in history order.
     pub fn events(&self) -> impl Iterator<Item = &WorkflowEvent> {
         self.planned.iter().map(|(event, _)| event)

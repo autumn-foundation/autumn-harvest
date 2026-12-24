@@ -1832,6 +1832,47 @@ pub fn find_admitted_update(
     .transpose()
 }
 
+/// The deliveries that the history of one run holds from one `seq` on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Deliveries {
+    /// The `SignalReceived` events.
+    pub signals: u64,
+    /// The `UpdateCompleted` and `UpdateFailed` events.
+    pub update_results: u64,
+}
+
+/// Count the deliveries in the stored history of `exec_id` from `from_seq`
+/// on.
+///
+/// A drive reads it once its cycle ends. The rows from the mark of the
+/// cycle on are the rows that the cycle committed. A cycle that rolled back
+/// left none. The statement reads only those rows, through the primary key.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub fn deliveries_since(
+    conn: &Connection,
+    exec_id: ExecutionId,
+    from_seq: i64,
+) -> SqliteResult<Deliveries> {
+    let (signals, update_results) = conn
+        .prepare_cached(DELIVERIES_SINCE_SQL)?
+        .query_row(params![exec_id.to_string(), from_seq], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })?;
+    Ok(Deliveries {
+        signals: u64::try_from(signals).unwrap_or(0),
+        update_results: u64::try_from(update_results).unwrap_or(0),
+    })
+}
+
+/// The statement of [`deliveries_since`].
+const DELIVERIES_SINCE_SQL: &str = "SELECT \
+     COALESCE(SUM(json_extract(event_json, '$.type') = 'SignalReceived'), 0), \
+     COALESCE(SUM(json_extract(event_json, '$.type') IN ('UpdateCompleted', 'UpdateFailed')), 0) \
+     FROM harvest_events WHERE exec_id = ?1 AND seq >= ?2";
+
 /// A staged signal awaiting delivery.
 pub struct PendingSignal {
     /// `harvest_signals.signal_seq`. Pass it to [`mark_signal_delivered`].

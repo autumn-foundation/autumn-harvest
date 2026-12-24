@@ -49,10 +49,16 @@ impl SqliteRuntime {
         now: i64,
         failure_now: &(dyn Fn() -> i64 + Send + Sync),
     ) -> SqliteResult<RunState> {
+        // A drive dropped mid-cycle can leave the watch of its cycle. That
+        // cycle committed nothing, so this drive starts with no watch.
+        self.cycle_watch = None;
         // The cycle future holds the workflow drive. On the heap, it adds only
         // a pointer to each caller frame in a debug build (issue #2752).
         let result = boxed(|| self.drive_one_cycle_inner(exec, now, failure_now)).await;
         let result = self.seal_after_error(exec, result, now, failure_now);
+        // A seal after an error can deliver the signals of the cycle, so
+        // the watch reads the history after the seal.
+        self.record_cycle_watch(&result, failure_now());
         // The cycle, or a seal after it, can seal other runs too, such as a
         // cancel target or a detached child (issue #2026). No drive reaches a
         // sealed run again, so forget their strikes after the last seal.

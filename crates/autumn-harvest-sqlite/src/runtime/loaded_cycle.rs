@@ -10,7 +10,9 @@ use autumn_harvest::payload_depth::{
     MAX_PAYLOAD_DEPTH, PAYLOAD_TOO_DEEP_ERROR_TYPE, nests_past_cap,
 };
 use autumn_harvest::resident::{Residency, ResumeDeclined};
-use autumn_harvest::telemetry::ResidentOutcome;
+use autumn_harvest::telemetry::{
+    ResidentOutcome, collect_update_result_metrics, update_result_command_source,
+};
 use autumn_harvest::{
     ExecutionId, QueryHandlerInfo, UpdateHandlerInfo, WorkflowCommand, WorkflowEvent,
     WorkflowOutcome,
@@ -357,6 +359,13 @@ impl SqliteRuntime {
         // The stored history before this cycle. The cap check reads the rows
         // after it, so it counts the stored, encoded ingest rows.
         let base = loaded.mark();
+        // The drive records what this cycle commits once the cycle ends.
+        self.watch_cycle(super::engine_metrics::CycleWatch::new(
+            exec,
+            &workflow_name,
+            base.next_seq,
+            &loaded.events,
+        ));
         // Issue #2021: a stored cancel request reaches the body through the
         // span meta. The history gets `WorkflowCancelled` only at the seal.
         // A body that ignores the request and keeps working could run forever,
@@ -377,6 +386,7 @@ impl SqliteRuntime {
         // applies the plan first, so a discarded cycle consumes no signal.
         // The plan stops at the room the history caps leave.
         let ingest = self.plan_ingest(exec, now, loaded.events.len(), base.bytes)?;
+        self.watch_signals(ingest.has_signals());
         loaded.events.extend(ingest.events().cloned());
         let input: Value = serde_json::from_str(&input_json)?;
         // The cycle row holds the persisted business `workflow_id`, read again
@@ -683,6 +693,13 @@ impl SqliteRuntime {
             history,
             caps: &caps,
         };
+        // The update results of the cycle, collected before any persist, as
+        // the Postgres worker collects them. The drive records them after
+        // their commit.
+        self.watch_update_results(collect_update_result_metrics(
+            history,
+            update_result_command_source(&outcome, &pending),
+        ));
         let commands = match self.settle_outcome(&refs, failure_now, outcome, pending)? {
             Settle::Done(state) => return Ok(state),
             Settle::Suspend(commands) => commands,

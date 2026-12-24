@@ -1567,6 +1567,38 @@ each skip for a gate or a calendar. Each label `queue` is `default`. Set
 the recorder before the first drive, so that no start goes to the default
 recorder.
 
+Each signal that a cycle delivers into a history records
+`harvest.signal.received{workflow, queue}` once, after the commit, as on
+Postgres. A cycle that rolls back records nothing. The next cycle delivers
+the signal again and records it then. An update records
+`harvest.update.admitted{workflow, queue}` after the commit of its
+admission. Its handler runs before that commit, so the same commit records
+`harvest.update.completed` or `harvest.update.failed`, and
+`harvest.update.duration`, through the shared rule of the Postgres worker.
+Postgres measures that duration from the admission to a result in a later
+cycle. Here both commit together, so the duration is zero. A body that runs
+an admitted update in its own cycle records the result after the commit of
+that cycle, as on Postgres. A validator refusal records
+`harvest.update.rejected{workflow, name}`. Postgres counts only a refusal of
+a declarative validator at its HTTP route. There an imperative validator
+runs after the admission, so its refusal counts as a failed update. Here
+each validator runs before the admission, so each refusal counts as
+rejected. Each query records `harvest.query.duration{query.name, status}`
+with the time of its handler, and a query that no handler serves records
+nothing, as on Postgres. The runtime records it for each call of `query`,
+so the HTTP route and a direct call count alike.
+
+A cycle that ends a run whose history holds an admitted update with no
+result records `harvest.workflow.unfinished_handlers{workflow, kind}` with
+the kind `update`, through the shared rule. An update here commits its
+result with its admission, so only a history that holds an admission
+without its result can end so. Postgres also checks a run that a cancel or
+a terminate outside a cycle, a timeout scan, a parent-close cascade or a
+replacing start closes. Here those closes check nothing. A cycle that the
+decision market runs for a remote worker records no
+`harvest.signal.received` and no update result metric here. The scrape
+recorder of the plugin renders none of these metrics on either backend.
+
 Each quota refusal records `harvest.quota.rejected{workflow, resource}`
 once, as on Postgres. A refused start, child, trigger start, outbox relay
 and held start each count when their quota check refuses the run. The

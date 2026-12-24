@@ -597,7 +597,8 @@ pub const METRIC_UPDATE_ADMITTED: &str = "harvest.update.admitted";
 /// admission (a pre-admission `422`) (issue #684).
 ///
 /// Emitted at the two durable validator-rejection sites (the `admit_update`
-/// and `update_with_start` HTTP handlers). Scope is deliberately limited to
+/// and `update_with_start` HTTP handlers). The `SQLite` runtime emits it when
+/// a validator refuses an update before admission. Scope is deliberately limited to
 /// **validator** rejections — non-`RUNNING`/paused admission-state conflicts
 /// are surfaced as caller errors, not counted here. Labeled by `workflow` and
 /// `name` (update name). `execution.id` is span-only per ADR-0001 §7.
@@ -635,7 +636,7 @@ pub const METRIC_UPDATE_FAILED: &str = "harvest.update.failed";
 /// The admit→terminal latency companion to the `harvest.update.*` lifecycle
 /// counters (issue #684). Emitted on the **same** post-commit best-effort path
 /// as [`METRIC_UPDATE_COMPLETED`]/[`METRIC_UPDATE_FAILED`], through the shared
-/// `collect_update_result_metrics`/`emit_update_result_metrics` worker helpers.
+/// `collect_update_result_metrics`/`emit_update_result_metrics` telemetry helpers.
 /// So it inherits their exactly-once-on-the-happy-path delivery semantics. A
 /// crash after the persist commit but before the post-commit emit drops the
 /// sample (at-most-once for that window, never a double-count).

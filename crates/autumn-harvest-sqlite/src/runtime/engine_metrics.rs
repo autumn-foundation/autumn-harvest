@@ -3,16 +3,20 @@
 //! The Postgres worker records each one at a durable step. These steps are
 //! the first dispatch of a run, the end of a run and each activity attempt.
 //! Each armed timer and each schedule slot that starts a run are steps too.
-//! This runtime records the same calls at the same steps, on the recorder
-//! of [`SqliteRuntime::set_metrics`]. One writer drains every queue, so each
+//! So are each delivered signal and each update result. This runtime
+//! records the same calls at the same steps, on the recorder of
+//! [`SqliteRuntime::set_metrics`]. One writer drains every queue, so each
 //! call names the `default` queue.
 
 use std::time::Duration;
 
-use autumn_harvest::ExecutionId;
 use autumn_harvest::canary::{is_canary_workflow, probe_queue};
-use autumn_harvest::telemetry::{WorkflowStatus, emit_workflow_terminal};
+use autumn_harvest::telemetry::{
+    UpdateResultMetric, WorkflowStatus, emit_update_result_metrics, emit_workflow_terminal,
+    report_unfinished_update_handlers,
+};
 use autumn_harvest::timeout_rules::TimeoutKind;
+use autumn_harvest::{ExecutionId, WorkflowEvent};
 
 use crate::error::SqliteResult;
 use crate::store;
@@ -164,6 +168,139 @@ impl SqliteRuntime {
             self.metrics.record_workflow_continue_as_new(workflow_name);
         }
         emit_workflow_terminal(self.metrics.as_ref(), workflow_name, QUEUE, status);
+    }
+}
+
+/// The deliveries of one decision cycle, which the drive records after the
+/// cycle ends.
+///
+/// The Postgres worker records `harvest.signal.received` for each signal
+/// that it delivers into a history. It records the update result metrics
+/// after the commit of the cycle that persists the results. Here the cycle
+/// can end in many transactions, and one can roll back. So the drive reads
+/// the rows that the cycle committed, once, through
+/// [`store::deliveries_since`]. A rolled-back cycle committed none, so it
+/// records nothing. The next cycle delivers the same signals and records
+/// them then.
+#[derive(Debug)]
+pub(super) struct CycleWatch {
+    exec: ExecutionId,
+    workflow_name: String,
+    /// The first `seq` that the cycle can append.
+    from_seq: i64,
+    /// Whether the signal plan of the cycle holds a signal.
+    signals: bool,
+    /// The update results of the cycle, from the shared rule.
+    updates: Vec<UpdateResultMetric>,
+    /// Whether the history before the cycle admits an update. Only such a
+    /// run can end with an unfinished update handler, because a cycle never
+    /// appends `UpdateAdmitted`.
+    admits_updates: bool,
+}
+
+impl CycleWatch {
+    /// The watch of a cycle of `exec` that appends from `from_seq` on.
+    pub(super) fn new(
+        exec: ExecutionId,
+        workflow_name: &str,
+        from_seq: i64,
+        history: &[WorkflowEvent],
+    ) -> Self {
+        Self {
+            exec,
+            workflow_name: workflow_name.to_owned(),
+            from_seq,
+            signals: false,
+            updates: Vec::new(),
+            admits_updates: history
+                .iter()
+                .any(|event| matches!(event, WorkflowEvent::UpdateAdmitted { .. })),
+        }
+    }
+}
+
+impl SqliteRuntime {
+    /// Watch the cycle of `exec`, which appends from `from_seq` on.
+    pub(super) fn watch_cycle(&mut self, watch: CycleWatch) {
+        self.cycle_watch = Some(watch);
+    }
+
+    /// Note whether the signal plan of the cycle that runs now holds a
+    /// signal.
+    pub(super) const fn watch_signals(&mut self, signals: bool) {
+        if let Some(watch) = self.cycle_watch.as_mut() {
+            watch.signals = signals;
+        }
+    }
+
+    /// Keep the update results of the cycle that runs now. The drive
+    /// records them once their commit is in the history.
+    pub(super) fn watch_update_results(&mut self, updates: Vec<UpdateResultMetric>) {
+        if let Some(watch) = self.cycle_watch.as_mut() {
+            watch.updates = updates;
+        }
+    }
+
+    /// Record the deliveries of the cycle that ended with `result`.
+    ///
+    /// Each `SignalReceived` that the cycle committed records
+    /// `harvest.signal.received` once. The update results record their
+    /// counters and their duration only if the cycle committed them. A run
+    /// that the cycle ended reports its unfinished update handlers, as the
+    /// Postgres close does.
+    ///
+    /// A failed read logs a warning and records nothing. A metric never
+    /// fails the drive.
+    pub(super) fn record_cycle_watch(&mut self, result: &SqliteResult<RunState>, now: i64) {
+        let Some(watch) = self.cycle_watch.take() else {
+            return;
+        };
+        if watch.signals || !watch.updates.is_empty() {
+            match store::deliveries_since(&self.conn, watch.exec, watch.from_seq) {
+                Ok(deliveries) => self.record_deliveries(&watch, deliveries, now),
+                Err(error) => {
+                    tracing::warn!(exec = %watch.exec, %error, "could not read the deliveries of a cycle");
+                }
+            }
+        }
+        let ended = result.as_ref().ok().and_then(terminal_status).is_some();
+        if ended && watch.admits_updates && !is_canary_workflow(&watch.workflow_name) {
+            match store::load_history(&self.conn, watch.exec) {
+                Ok(history) => {
+                    report_unfinished_update_handlers(
+                        Some(self.metrics.as_ref()),
+                        watch.exec,
+                        &watch.workflow_name,
+                        history,
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(exec = %watch.exec, %error, "could not read the history of a closed run");
+                }
+            }
+        }
+    }
+
+    /// Record the committed deliveries of one cycle.
+    fn record_deliveries(&self, watch: &CycleWatch, deliveries: store::Deliveries, now: i64) {
+        for _ in 0..deliveries.signals {
+            self.metrics
+                .record_signal_received(&watch.workflow_name, QUEUE);
+        }
+        // Only the cycle appends an update result, so a count below the
+        // watched results means that the cycle rolled them back.
+        let committed = u64::try_from(watch.updates.len()).unwrap_or(u64::MAX);
+        if !watch.updates.is_empty() && deliveries.update_results >= committed {
+            let at =
+                jiff::Timestamp::from_millisecond(now).unwrap_or_else(|_| jiff::Timestamp::now());
+            emit_update_result_metrics(
+                self.metrics.as_ref(),
+                &watch.workflow_name,
+                QUEUE,
+                &watch.updates,
+                at,
+            );
+        }
     }
 }
 

@@ -1910,3 +1910,26 @@ breakers of the serving process. Tests:
 `a_remote_activity_sees_its_source_slot_tenant`,
 `the_admission_takes_the_rate_token_and_the_publish_takes_none` and
 `a_claim_runs_no_body_before_its_admission`.
+
+**SQLite records the signal, update, query and unfinished-handler
+metrics.** The SQLite runtime recorded no `harvest.signal.received`, no
+`harvest.update.*` counter or duration, no `harvest.query.duration` and
+no `harvest.workflow.unfinished_handlers`. Postgres records each one. Now
+a drive records each signal that its cycle commits into a history. An
+update records its admission, its result and its duration after the
+commit of its admission. A validator refusal records
+`harvest.update.rejected`. A body that runs an admitted update records the
+result after the commit of its cycle. Each query records the time of its
+handler. A cycle that ends a run with an admitted update and no result
+records `harvest.workflow.unfinished_handlers`. The rules of the update
+results, the query status and the unfinished count moved to
+`autumn_harvest::telemetry`, and both backends call them. Tests:
+`each_delivered_signal_records_signal_received_once`,
+`an_update_records_admitted_and_its_result`,
+`a_rejected_update_records_rejected_only`,
+`an_update_with_start_records_admitted_once`,
+`an_update_with_start_attach_records_admitted_once`,
+`update_completed_metric_fires_on_the_suspend_path`,
+`a_query_records_query_completed`,
+`workflow_completed_with_unfinished_updates_emits_metric` and
+`a_run_with_resolved_updates_records_no_unfinished_handler`.

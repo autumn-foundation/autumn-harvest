@@ -18,6 +18,10 @@ impl SqliteRuntime {
     /// the handler that `ctx.register_query` registered. It writes nothing:
     /// no event, no row, no staged-signal delivery, no activity body.
     ///
+    /// The handler call records `harvest.query.duration` on the recorder of
+    /// [`set_metrics`](Self::set_metrics), as the Postgres route does. A name
+    /// that no handler serves records nothing.
+    ///
     /// - A running run answers with the state at its frontier: the first
     ///   command that the history does not record.
     /// - A terminal run answers with the state at its recorded end.
@@ -76,12 +80,14 @@ impl SqliteRuntime {
         );
         let name = name.to_string();
         let timeout = self.query_timeout;
+        // A clone of the recorder, so the future borrows nothing.
+        let metrics = std::sync::Arc::clone(&self.metrics);
         async move {
             let args = args?;
             let replay = loaded?;
             // On the heap, the run adds only a pointer to this future. A
             // caller then holds a small future in a debug build.
-            boxed(|| replay.run(name, args, timeout)).await
+            boxed(|| replay.run(name, args, timeout, metrics.as_ref())).await
         }
     }
 
