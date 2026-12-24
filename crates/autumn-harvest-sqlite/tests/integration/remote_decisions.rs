@@ -1009,3 +1009,28 @@ async fn a_result_cap_only_the_decider_declares_survives_a_reopen() {
     let history = rt.load_history(exec).unwrap();
     assert_replays("far_big_flow", far_big_flow_info().handler, history).await;
 }
+
+// A decider of an older build sends frozen defaults with no rate and no
+// result cap. Its verdict still parses, so a rolling upgrade settles it.
+#[tokio::test]
+async fn a_verdict_of_an_older_decider_still_parses() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = driver_on(SqliteRuntime::open(dir.path().join("o.db")).unwrap());
+    let mut far = decider();
+    let exec = start_far(&mut rt, "far_paced_flow", json!(1));
+    let decision = published(&mut rt, exec).await;
+    let verdict = far.decide_remote(&decision).await;
+    let frozen = &verdict.cycle.frozen[0];
+    assert!(frozen.rate_limit.is_some(), "{frozen:?}");
+
+    let mut old = serde_json::to_value(&verdict).unwrap();
+    for entry in old["cycle"]["frozen"].as_array_mut().unwrap() {
+        let entry = entry.as_object_mut().unwrap();
+        entry.remove("rate_limit");
+        entry.remove("max_result_bytes");
+    }
+    let old: RemoteVerdict = serde_json::from_value(old).unwrap();
+    assert_eq!(old.cycle.frozen[0].rate_limit, None);
+    assert_eq!(old.cycle.frozen[0].max_result_bytes, None);
+    assert!(rt.apply_remote_decision(old).await.unwrap());
+}

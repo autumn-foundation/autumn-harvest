@@ -2178,3 +2178,16 @@ gates itself, so it has no such race. Tests:
 `a_failed_unclaim_is_retried_until_the_claim_goes_back`,
 `a_failed_give_back_is_retried_until_the_claim_returns` and
 `a_failed_heartbeat_write_keeps_its_details`.
+
+**A SQLite activity that only the deciding process registers keeps its rate
+limit and its result cap.** The frozen defaults of a remote verdict carried
+the bucket key of a rate limit, but not its rate or burst. So the driver
+added no bucket, and each remote start ran with no limit. They also carried
+no result cap, so a finalize applied the 2 MiB default. Now the verdict
+carries both. The settle adds the bucket with the rate of the decider, and
+the task row stores the cap in the new `harvest_tasks.max_result_bytes`
+column. A driver that registers the activity still reads its own cap.
+Postgres has no gap here: each worker registers the bucket of each activity
+that it registers, and reads its own cap. Tests:
+`a_rate_limit_only_the_decider_declares_bounds_the_remote_starts` and
+`a_result_cap_only_the_decider_declares_survives_a_reopen`.

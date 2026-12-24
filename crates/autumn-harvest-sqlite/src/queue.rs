@@ -459,7 +459,8 @@ pub fn set_dispatch_fields(
     conn.prepare_cached(
         "UPDATE harvest_tasks SET heartbeat_timeout_ms = ?2, schedule_to_start_ms = ?3, \
          schedule_to_start_at = ?4, concurrency_key = ?5, concurrency_cap = ?6, \
-         rate_limit_key = ?7, required_capabilities = ?8 WHERE task_id = ?1",
+         rate_limit_key = ?7, required_capabilities = ?8, max_result_bytes = ?9 \
+         WHERE task_id = ?1",
     )?
     .execute(params![
         task_id,
@@ -470,6 +471,9 @@ pub fn set_dispatch_fields(
         dispatch.concurrency_cap.map(i64::from),
         dispatch.rate_limit_key,
         dispatch.required_capabilities,
+        dispatch
+            .max_result_bytes
+            .map(|cap| i64::try_from(cap).unwrap_or(i64::MAX)),
     ])?;
     Ok(())
 }
@@ -598,11 +602,15 @@ macro_rules! claim_columns_sql {
              heartbeat_timeout_ms, schedule_to_start_ms, concurrency_key, concurrency_cap, \
              rate_limit_key, required_capabilities, ",
             crate::dispatch_pause::held_task_sql!("harvest_tasks"),
-            ", start_credit_ms, close_credit_ms, result_writer"
+            ", start_credit_ms, close_credit_ms, result_writer, max_result_bytes"
         )
     };
 }
 pub(crate) use claim_columns_sql;
+
+/// The count of the columns of [`claim_columns_sql`]. A query that selects
+/// a column after them reads it at this index.
+pub const CLAIM_COLUMNS: usize = 30;
 
 /// The filter that keeps a claim to the runs that the worker build `?5`
 /// may run. It reads the build of the run `?1` once.
@@ -835,9 +843,10 @@ type DispatchColumns = (
     Option<i64>,
     Option<String>,
     Option<String>,
+    Option<i64>,
 );
 
-/// Read the dispatch columns of a claim row. They follow the other columns.
+/// Read the dispatch columns of a claim row. The result cap comes last.
 fn dispatch_columns(row: &rusqlite::Row<'_>) -> rusqlite::Result<DispatchColumns> {
     Ok((
         row.get(19)?,
@@ -846,6 +855,7 @@ fn dispatch_columns(row: &rusqlite::Row<'_>) -> rusqlite::Result<DispatchColumns
         row.get(22)?,
         row.get(23)?,
         row.get(24)?,
+        row.get(29)?,
     ))
 }
 
@@ -858,6 +868,7 @@ fn task_dispatch(columns: DispatchColumns) -> SqliteResult<TaskDispatch> {
         concurrency_cap,
         rate_limit_key,
         required_capabilities,
+        max_result_bytes,
     ) = columns;
     let concurrency_cap = concurrency_cap
         .map(|cap| u32::try_from(cap).map_err(|_| SqliteError::corrupt("concurrency_cap")))
@@ -869,7 +880,9 @@ fn task_dispatch(columns: DispatchColumns) -> SqliteResult<TaskDispatch> {
         concurrency_cap,
         rate_limit_key,
         required_capabilities,
-        max_result_bytes: None,
+        max_result_bytes: max_result_bytes
+            .map(|cap| u64::try_from(cap).map_err(|_| SqliteError::corrupt("max_result_bytes")))
+            .transpose()?,
     })
 }
 
@@ -1418,6 +1431,16 @@ mod tests {
         requeue_task_to_back,
     };
     use crate::schema;
+
+    // A query that selects a column after the claim columns reads it at
+    // `CLAIM_COLUMNS`. So the count must match the list.
+    #[test]
+    fn the_claim_column_count_matches_the_list() {
+        let conn = open();
+        let sql = concat!("SELECT ", claim_columns_sql!(), " FROM harvest_tasks");
+        let stmt = conn.prepare(sql).unwrap();
+        assert_eq!(stmt.column_count(), super::CLAIM_COLUMNS);
+    }
 
     // harvest_signals has no index beyond signal_seq, so this exec-scoped delete
     // would be a full table SCAN without idx_harvest_signals_exec_arrival.

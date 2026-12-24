@@ -1971,7 +1971,9 @@ reads merge the files and name the diverged queues and pairs.
   local activity of the cycle and resolves the defaults of each new
   activity. The verdict carries the attempts and the frozen defaults. So
   the driver needs no registration of either, as the Postgres claimant of a
-  workflow task needs none.
+  workflow task needs none. The frozen defaults include the rate and burst
+  of a rate limit and the result cap. The driver adds the bucket with that
+  rate, and the task row keeps the cap across a restart.
 - The first deadline of the run, the run deadline or the chain deadline,
   bounds each remote local attempt, as it bounds an inline one. A recorded
   fork runs no remote local body that its record cannot serve. The decider

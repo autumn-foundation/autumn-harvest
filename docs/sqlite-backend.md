@@ -1040,7 +1040,14 @@ the builds that may take them. With no market, the run waits.
 The serving process of a decision runs its user code.
 `SqliteRuntime::decide_remote` runs each local activity of the cycle. It
 resolves the defaults of each new activity from its own registry. The
-verdict carries the attempts and the frozen defaults. The first deadline of
+verdict carries the attempts and the frozen defaults. The frozen defaults
+hold each option that the driver reads for a task: the attempt cap, the
+retry policy, each budget, the queue, the concurrency key and cap, the
+`requires` expression, the rate limit key with its rate and burst, and the
+result cap. The settle adds the bucket of the rate limit with the rate of
+the decider. The task row stores the result cap, so a finalize after a
+reopen applies it. A driver that registers the activity reads its own result
+cap, as a Postgres worker reads its registry. The first deadline of
 the run bounds each remote local attempt, as it bounds an inline attempt.
 That is the run deadline or the chain deadline. A recorded fork runs no
 local body that its record cannot serve. The decider applies the refusal
