@@ -13,11 +13,13 @@
 //!   breaker records each deferral.
 //! - An offloaded payload field records `harvest.payload.offloaded`.
 //! - The dead-letter sampler records `harvest.dlq.entries` for each shard.
-//! - A cycle that ends a run records `harvest.workflow.history_size`.
+//! - A decision that ends a run records `harvest.workflow.history_size`. A
+//!   timeout seal and a cancel seal record none.
 //! - A requeued activity retry records `harvest.activity.retries`.
 //!
-//! This runtime records the same calls on the recorder of `set_metrics`,
-//! with the same labels.
+//! This runtime records the same calls on the recorder of `set_metrics`.
+//! Each `queue` label is `default`, as for the other engine metrics of this
+//! runtime.
 
 // The `#[workflow]` macro references its input param through expansion.
 #![allow(clippy::used_underscore_binding)]
@@ -207,6 +209,26 @@ async fn lm_tick(_ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
     Ok(n)
 }
 
+/// Waits for `go` and has a one-second execution timeout.
+#[workflow(execution_timeout = "1s")]
+async fn lm_bounded(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    Ok(n)
+}
+
+/// Waits for `go`, with no deadline.
+#[workflow]
+async fn lm_waiter(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    Ok(n)
+}
+
+/// Always fails. The run retries once, ten seconds later.
+#[workflow(retry = RetryPolicy::fixed(2, Duration::from_secs(10)))]
+async fn lm_retried(_ctx: &WorkflowContext, _n: i64) -> Result<i64, String> {
+    Err("broken".to_owned())
+}
+
 /// An activity that fails on each attempt. It has three attempts.
 #[activity(retry = RetryPolicy::fixed(3, Duration::ZERO))]
 async fn lm_flaky(_ctx: &ActivityContext, _n: i64) -> Result<i64, String> {
@@ -373,6 +395,9 @@ impl Fixture {
             lm_tick_info(),
             lm_echo_flow_info(),
             lm_retry_flow_info(),
+            lm_bounded_info(),
+            lm_waiter_info(),
+            lm_retried_info(),
         ] {
             rt.register_workflow(&info);
         }
@@ -763,6 +788,65 @@ async fn a_history_cap_failure_records_its_history_size() {
     assert_eq!(
         f.spy.select(|c| matches!(c, Call::HistorySize(..))),
         vec![Call::HistorySize("lm_tick".into(), events)]
+    );
+}
+
+/// A drive that finds a run past its deadline seals it outside a decision.
+/// The Postgres timeout scan seals such a run and records no history size,
+/// so this seal records none.
+#[tokio::test]
+async fn a_deadline_seal_records_no_history_size() {
+    let mut f = Fixture::new();
+    let exec = f.rt.start_workflow("lm_bounded", json!(1)).unwrap();
+    let parked = f.rt.run_until_blocked_as_of(exec, f.now()).await.unwrap();
+    assert!(matches!(parked, RunState::WaitingSignal(_)), "{parked:?}");
+    f.advance(2_000);
+    let done = f.rt.run_until_blocked_as_of(exec, f.now()).await.unwrap();
+    assert!(matches!(done, RunState::TimedOut(_)), "{done:?}");
+    assert_eq!(
+        f.spy.select(|c| matches!(c, Call::HistorySize(..))),
+        Vec::new(),
+        "a timeout seal is not a decision"
+    );
+}
+
+/// A cancel ends a retry inside its backoff with no decision. The Postgres
+/// cancel seals the run and records no history size, so this seal records
+/// none. The first run records its own size when its decision fails it.
+#[tokio::test]
+async fn a_cancel_in_the_retry_backoff_records_no_history_size() {
+    let mut f = Fixture::new();
+    let first = f.rt.start_workflow("lm_retried", json!(1)).unwrap();
+    let failed = f.rt.run_until_blocked_as_of(first, f.now()).await.unwrap();
+    assert!(matches!(failed, RunState::Failed(_)), "{failed:?}");
+    let first_len = f.rt.load_history(first).unwrap().len() as u64;
+    let second = f.rt.successor(first).unwrap().expect("a retry");
+    f.rt.cancel(second, "stop").unwrap();
+    let done = f.rt.run_until_blocked_as_of(second, f.now()).await.unwrap();
+    assert!(matches!(done, RunState::Cancelled(_)), "{done:?}");
+    assert_eq!(
+        f.spy.select(|c| matches!(c, Call::HistorySize(..))),
+        vec![Call::HistorySize("lm_retried".into(), first_len)],
+        "only the failed decision records a size"
+    );
+}
+
+/// A cancel of a waiting run ends it in a cycle. Postgres seals a cancel
+/// at its route, with no decision and no history size, so this seal
+/// records none.
+#[tokio::test]
+async fn a_cancel_seal_records_no_history_size() {
+    let mut f = Fixture::new();
+    let exec = f.rt.start_workflow("lm_waiter", json!(1)).unwrap();
+    let parked = f.rt.run_until_blocked_as_of(exec, f.now()).await.unwrap();
+    assert!(matches!(parked, RunState::WaitingSignal(_)), "{parked:?}");
+    f.rt.cancel(exec, "stop").unwrap();
+    let done = f.rt.run_until_blocked_as_of(exec, f.now()).await.unwrap();
+    assert!(matches!(done, RunState::Cancelled(_)), "{done:?}");
+    assert_eq!(
+        f.spy.select(|c| matches!(c, Call::HistorySize(..))),
+        Vec::new(),
+        "a cancel seal is not a decision"
     );
 }
 
