@@ -1993,8 +1993,12 @@ reads merge the files and name the diverged queues and pairs.
   decision of it until a signal, a due timer or a cancel arrives.
 - A run has one decision at a time. Input that arrives while it is out
   waits for its verdict. A verdict whose local activity ran settles with
-  its attempts, also after that input or a pause and resume. So the body
-  runs once, as a Postgres local activity runs once in its workflow task.
+  its attempts, also after that input or a pause and resume. It also
+  settles after an event of another writer: an update and its result, a
+  remote activity result, an operator activity failure, a child result or
+  an outbox outcome. So no foreign event runs the body twice. Postgres
+  re-drives a task when a foreign append takes the event id of a local
+  attempt, and the re-drive runs the body again. That is a Postgres gap.
 - A decision runs in the fleet scope of the file of its run. So a local
   activity of a remote cycle sees its tenant or slot through
   `HarvestTenant::current()`, as an inline one does.

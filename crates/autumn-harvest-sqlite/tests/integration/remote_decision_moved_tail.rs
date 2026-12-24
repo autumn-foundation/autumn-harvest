@@ -58,8 +58,9 @@ fn bodies(key: &str) -> u32 {
 /// that runs for `key`.
 #[activity(local = true)]
 async fn tally(_ctx: &ActivityContext, key: String) -> Result<String, String> {
-    let mut guard = BODIES.lock().unwrap();
-    *guard
+    *BODIES
+        .lock()
+        .unwrap()
         .get_or_insert_with(HashMap::new)
         .entry(key.clone())
         .or_default() += 1;
@@ -656,4 +657,34 @@ async fn an_outbox_outcome_while_a_local_decision_is_out_keeps_its_attempts() {
     )
     .await;
     assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+}
+
+/// The text of a repository doc, with its whitespace folded.
+fn repo_doc(path: &str) -> String {
+    let full = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(path);
+    let doc = std::fs::read_to_string(&full)
+        .unwrap_or_else(|err| panic!("read {}: {err}", full.display()));
+    doc.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+// A foreign event no longer discards a verdict that ran a local body. Each
+// SQLite page says so, and states the Postgres re-drive that runs a body
+// again.
+#[test]
+fn the_docs_state_that_a_foreign_event_keeps_the_attempts() {
+    for path in ["docs/sqlite-plugin.md", "docs/sqlite-backend.md"] {
+        let doc = repo_doc(path);
+        assert!(
+            !doc.contains("Only a tail that moved for another reason discards it."),
+            "{path} still says that a moved tail discards the verdict"
+        );
+        for needle in [
+            "So no foreign event runs",
+            "the re-drive runs the body again",
+        ] {
+            assert!(doc.contains(needle), "{path} does not say: {needle}");
+        }
+    }
 }
