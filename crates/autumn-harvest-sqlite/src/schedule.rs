@@ -218,6 +218,10 @@ pub struct Due {
 /// every open. An update with the same effective spec also keeps the next
 /// slot, so a reopen never moves a slot. A changed spec counts its next slot
 /// from `now`.
+///
+/// A stored input cell that already holds its input keeps its bytes, as on
+/// Postgres. So an upsert that changes nothing writes nothing, and it needs
+/// no encoder.
 pub fn upsert(conn: &Connection, schedule: &WorkflowSchedule, now: i64) -> SqliteResult<()> {
     check_supported(schedule)?;
     autumn_harvest::policy::validate_schedule(&schedule.schedule)
@@ -246,7 +250,8 @@ fn write_row(
     let spec = serde_json::to_string(&effective.schedule)?;
     let stored = conn
         .prepare_cached(
-            "SELECT schedule_json, next_run_at, runs_started, exhausted_at, buffered_runs_json \
+            "SELECT schedule_json, next_run_at, runs_started, exhausted_at, buffered_runs_json, \
+               input_json, code_json \
              FROM harvest_schedules WHERE workflow_name = ?1",
         )?
         .query_row([&effective.workflow_name], |row| {
@@ -256,6 +261,8 @@ fn write_row(
                 runs_started: row.get(2)?,
                 exhausted: row.get::<_, Option<i64>>(3)?.is_some(),
                 buffered: row.get(4)?,
+                input: row.get(5)?,
+                code: row.get(6)?,
             })
         })
         .optional()?;
@@ -270,8 +277,15 @@ fn write_row(
     };
     // The input takes the column form in each of the three cells, as the
     // Postgres `workflow_input` does. The effective cells share one
-    // envelope.
-    let input = crate::codec::encode_value(conn, &effective.input)?;
+    // envelope. A cell that already holds its input keeps its bytes, so a
+    // converged row needs no encode.
+    let name = effective.workflow_name.as_str();
+    let stored_input = stored.as_ref().and_then(PriorRow::input_cell);
+    let stored_code = stored.as_ref().and_then(PriorRow::code_input_cell);
+    let input = kept_or_encoded(conn, name, stored_input.as_ref(), &effective.input)?;
+    let code_input = kept_or_encoded(conn, name, stored_code.as_ref(), &code.input)?;
+    // The update writes only a changed row. So a second registration of the
+    // same schedule commits no write, as on Postgres.
     conn.prepare_cached(
         "INSERT INTO harvest_schedules (workflow_name, schedule_json, input_json, \
            overlap_policy, max_active_runs, paused, next_run_at, code_json, effective_json, \
@@ -282,19 +296,27 @@ fn write_row(
            overlap_policy = excluded.overlap_policy, \
            max_active_runs = excluded.max_active_runs, next_run_at = excluded.next_run_at, \
            code_json = excluded.code_json, effective_json = excluded.effective_json, \
-           due_at = excluded.due_at",
+           due_at = excluded.due_at \
+         WHERE schedule_json IS NOT excluded.schedule_json \
+            OR input_json IS NOT excluded.input_json \
+            OR overlap_policy IS NOT excluded.overlap_policy \
+            OR max_active_runs IS NOT excluded.max_active_runs \
+            OR next_run_at IS NOT excluded.next_run_at \
+            OR code_json IS NOT excluded.code_json \
+            OR effective_json IS NOT excluded.effective_json \
+            OR due_at IS NOT excluded.due_at",
     )?
     .execute(params![
-        effective.workflow_name,
+        name,
         spec,
         input.to_string(),
         effective.overlap_policy.as_str(),
         i64::from(effective.max_active_runs),
         effective.paused,
         next_run_at,
-        sealed_schedule(code, crate::codec::encode_value(conn, &code.input)?)?,
+        sealed_schedule(code, code_input)?,
         sealed_schedule(effective, input)?,
-        next_run_at.map(|slot| due_at(&effective.workflow_name, effective, slot)),
+        next_run_at.map(|slot| due_at(name, effective, slot)),
     ])?;
     if let Some(row) = &stored {
         let kept = kept_buffer(effective, row.spec == spec, &buffered_of(&row.buffered)?);
@@ -323,11 +345,38 @@ fn write_row(
     }
     if effective.consecutive_failure_limit.is_none_or(|n| n == 0) {
         conn.prepare_cached(
-            "UPDATE harvest_schedules SET auto_paused_at = NULL WHERE workflow_name = ?1",
+            "UPDATE harvest_schedules SET auto_paused_at = NULL \
+             WHERE workflow_name = ?1 AND auto_paused_at IS NOT NULL",
         )?
         .execute([&effective.workflow_name])?;
     }
     Ok(())
+}
+
+/// The cell to store for the input `value` of the schedule `name`.
+///
+/// The stored cell `stored` stays when it already holds `value`, under the
+/// shared rule of Postgres registration. Else `value` takes a new encode. A
+/// cell that does not decode reads as drift, so the write replaces it. The
+/// warning holds no payload text.
+fn kept_or_encoded(
+    conn: &Connection,
+    name: &str,
+    stored: Option<&Value>,
+    value: &Value,
+) -> SqliteResult<Value> {
+    if let Some(stored) = stored {
+        match crate::codec::stored_cell_holds(conn, stored, value)? {
+            Ok(true) => return Ok(stored.clone()),
+            Ok(false) => {}
+            Err(error) => tracing::warn!(
+                schedule = %name,
+                error = %error,
+                "schedule input could not be decoded; registration replaces it"
+            ),
+        }
+    }
+    crate::codec::encode_value(conn, value)
 }
 
 /// The columns of a stored row that an upsert reads before it writes.
@@ -337,6 +386,22 @@ struct PriorRow {
     runs_started: i64,
     exhausted: bool,
     buffered: String,
+    input: String,
+    code: Option<String>,
+}
+
+impl PriorRow {
+    /// The stored effective input cell. A cell that does not parse reads as
+    /// drift, so the write replaces it.
+    fn input_cell(&self) -> Option<Value> {
+        serde_json::from_str(&self.input).ok()
+    }
+
+    /// The stored code input cell. A row from before issue #2390 has none.
+    fn code_input_cell(&self) -> Option<Value> {
+        let mut code: Value = serde_json::from_str(self.code.as_deref()?).ok()?;
+        code.get_mut("input").map(Value::take)
+    }
 }
 
 /// The buffered fire times that an update keeps, as in the Postgres update.

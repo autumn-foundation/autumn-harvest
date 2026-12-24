@@ -3147,6 +3147,29 @@ fn stored_input_in_clear_matches_when_no_key_encrypts() {
     ));
 }
 
+#[test]
+fn stored_input_in_clear_reads_as_drift_under_an_encrypting_default_codec() {
+    // No key is registered, but the default codec encrypts each column write.
+    let mut codecs = crate::payload_codec::PayloadCodecs::default();
+    codecs.set_default(Arc::new(ReverseCodec));
+    codecs.set_column_encoding(true);
+    let configured = serde_json::json!({"env": "A"});
+    assert!(!stored_schedule_input_matches(
+        Some(&configured),
+        uuid::Uuid::nil(),
+        &configured,
+        &codecs
+    ));
+    let stored = codecs.encode_column(&configured).expect("encode");
+    assert!(crate::payload_codec::is_codec_envelope(&stored));
+    assert!(stored_schedule_input_matches(
+        Some(&stored),
+        uuid::Uuid::nil(),
+        &configured,
+        &codecs
+    ));
+}
+
 // ── Catchup slot arithmetic (issue #2333) ────────────────────────────────
 
 #[test]

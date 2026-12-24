@@ -534,17 +534,15 @@ pub(super) fn ensure_schedule_input_decodes(
 
 /// Whether the stored schedule input equals the configured one (issue #2043).
 ///
-/// Each encode makes a new nonce, so the probe cannot compare stored bytes. It
-/// decodes the stored cell and compares the plaintext.
+/// [`PayloadCodecs::stored_column_holds`](crate::payload_codec::PayloadCodecs::stored_column_holds)
+/// holds the rule, so the `SQLite` backend keeps the same one. It compares
+/// the plaintext, and a cell in clear reads as drift while writes encrypt.
+/// Registration then stores the input encoded. The sweep never does that.
 ///
 /// A cell that does not decode reads as drift. Registration then writes the
 /// configured input over it. That heals a row whose key is gone. It also
 /// replaces the stored input, so the function logs a warning with no payload
 /// text.
-///
-/// With column encoding on and a codec that encrypts, an input stored in clear
-/// reads as drift too. Registration then stores it encoded. The sweep never
-/// does that.
 pub(super) fn stored_schedule_input_matches(
     stored: Option<&serde_json::Value>,
     schedule_id: uuid::Uuid,
@@ -554,16 +552,8 @@ pub(super) fn stored_schedule_input_matches(
     let Some(stored) = stored else {
         return false;
     };
-    // The identity codec stores a value in clear, so it never drifts.
-    let encrypts = codecs.column_encoding()
-        && codecs
-            .active_codec_id()
-            .is_some_and(|codec_id| codec_id != "identity");
-    if encrypts && !crate::payload_codec::is_codec_envelope(stored) {
-        return false;
-    }
-    match codecs.decode_column(stored) {
-        Ok(value) => value == *configured,
+    match codecs.stored_column_holds(stored, configured) {
+        Ok(holds) => holds,
         Err(error) => {
             tracing::warn!(
                 schedule_id = %schedule_id,

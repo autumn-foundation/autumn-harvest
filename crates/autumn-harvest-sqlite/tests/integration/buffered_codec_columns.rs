@@ -704,6 +704,154 @@ async fn a_schedule_input_stays_clear_while_column_encoding_is_off() {
     assert_eq!(rt.list_schedules().unwrap()[0].input, secret("schedule"));
 }
 
+/// An AES-256-GCM key `cc-k1` with column encoding on. Each encode takes a
+/// new nonce, so a second encode of one value gives other bytes.
+fn aead_column_codecs() -> PayloadCodecs {
+    use autumn_harvest::aead_codec::{AeadCodec, DataKey};
+    let codecs = PayloadCodecs::default();
+    let key = DataKey::from_bytes(&[0x5a; 32]).unwrap();
+    AeadCodec::new("cc-k1", &key)
+        .unwrap()
+        .register_with(&codecs)
+        .unwrap();
+    codecs.set_column_encoding(true);
+    codecs
+}
+
+/// A codec whose encode always fails, as a key service that is down would.
+struct DownEncoder;
+
+impl PayloadCodec for DownEncoder {
+    fn codec_id(&self) -> &'static str {
+        "down-encoder"
+    }
+
+    fn encode(&self, _raw: &[u8]) -> Result<Vec<u8>, CodecError> {
+        Err(CodecError("the key service is down".to_owned()))
+    }
+
+    fn decode(&self, encoded: &[u8]) -> Result<Vec<u8>, CodecError> {
+        Ok(encoded.to_vec())
+    }
+}
+
+/// The key of [`aead_column_codecs`] still decodes. The active key cannot
+/// encode.
+fn encoder_down() -> PayloadCodecs {
+    let codecs = aead_column_codecs();
+    codecs.register_key("down", Arc::new(DownEncoder)).unwrap();
+    codecs.set_active_key("down").unwrap();
+    codecs
+}
+
+/// The three stored cells that hold the schedule input.
+fn schedule_input_cells(path: &std::path::Path) -> (String, String, String) {
+    raw(path)
+        .query_row(
+            "SELECT input_json, code_json, effective_json FROM harvest_schedules",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+}
+
+/// The data version of `conn`. It moves when another connection commits a
+/// write to the file.
+fn data_version(conn: &rusqlite::Connection) -> i64 {
+    conn.query_row("PRAGMA data_version", [], |r| r.get(0))
+        .unwrap()
+}
+
+/// Mirrors `a_schedule_input_is_ciphertext_and_a_second_registration_writes_nothing`.
+/// A converged row keeps its envelopes, and the second registration
+/// commits no write.
+#[tokio::test]
+async fn a_schedule_input_is_ciphertext_and_a_second_registration_writes_nothing() {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path, aead_column_codecs());
+    let ws = interval_schedule("bc_echo", secret("schedule"));
+    rt.upsert_schedule(&ws).unwrap();
+    let first = schedule_input_cells(&path);
+    assert_envelope(
+        &serde_json::from_str(&first.0).unwrap(),
+        "aes",
+        "input_json",
+    );
+
+    let watcher = raw(&path);
+    let version = data_version(&watcher);
+    rt.upsert_schedule(&ws).unwrap();
+    assert_eq!(
+        schedule_input_cells(&path),
+        first,
+        "a converged row keeps its envelopes"
+    );
+    assert_eq!(
+        data_version(&watcher),
+        version,
+        "a converged row is not written"
+    );
+}
+
+/// Mirrors `a_converged_schedule_registers_again_while_the_encoder_is_down`.
+#[tokio::test]
+async fn a_converged_schedule_registers_again_while_the_encoder_is_down() {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path, aead_column_codecs());
+    let ws = interval_schedule("bc_echo", secret("schedule"));
+    rt.upsert_schedule(&ws).unwrap();
+    let before = schedule_input_cells(&path);
+
+    // An idempotent request needs no write, so it needs no encode.
+    rt.set_payload_codecs(encoder_down()).unwrap();
+    let watcher = raw(&path);
+    let version = data_version(&watcher);
+    rt.upsert_schedule(&ws)
+        .expect("a converged schedule needs no encoder");
+    assert_eq!(schedule_input_cells(&path), before);
+    assert_eq!(data_version(&watcher), version, "nothing is written");
+
+    // A change still needs the encoder, so it fails instead of storing clear.
+    let changed = interval_schedule("bc_echo", secret("new-input"));
+    assert!(
+        rt.upsert_schedule(&changed).is_err(),
+        "a changed input is never stored in clear"
+    );
+    assert_eq!(
+        schedule_input_cells(&path),
+        before,
+        "the stored input is unchanged"
+    );
+}
+
+/// Mirrors `a_schedule_input_stored_in_clear_becomes_ciphertext_at_the_next_registration`.
+/// The default codec of the registry encrypts, with no keyed codec. A row
+/// in clear still reads as drift, so the registration stores it encoded.
+#[tokio::test]
+async fn a_schedule_input_stored_in_clear_becomes_ciphertext_at_the_next_registration() {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path, reverse_codecs());
+    let ws = interval_schedule("bc_echo", secret("schedule"));
+    rt.upsert_schedule(&ws).unwrap();
+    assert_eq!(
+        json_cell(&path, "SELECT input_json FROM harvest_schedules"),
+        secret("schedule"),
+        "the old row is clear"
+    );
+
+    rt.set_payload_codecs(column_codecs()).unwrap();
+    rt.upsert_schedule(&ws).unwrap();
+    for column in [
+        "input_json",
+        "json_extract(code_json, '$.input')",
+        "json_extract(effective_json, '$.input')",
+    ] {
+        let stored = json_cell(&path, &format!("SELECT {column} FROM harvest_schedules"));
+        assert_envelope(&stored, "reverse", column);
+        assert_eq!(rt.decode_column(&stored).unwrap(), secret("schedule"));
+    }
+}
+
 // ── Rotation ─────────────────────────────────────────────────────────────────
 
 /// With column encoding on, each new column is a codec column, as on

@@ -2418,6 +2418,14 @@ the stored input, as the Postgres operator read does. The tick, a manual
 trigger and a backfill decode it before a run starts. An override read
 decodes its input, as the Postgres override read does.
 
+An upsert compares each stored input cell with its new input by the
+decoded value, under the rule of Postgres registration. A cell that holds
+its input keeps its bytes. So a second registration writes nothing, and a
+converged schedule registers again while the encoder is down. A changed
+input still needs the encoder, so it fails and never stores clear text.
+While writes encrypt, a cell in clear reads as a change, so the next upsert
+stores it encoded. A `PATCH` without an input keeps the stored envelope.
+
 A held start that does not decode moves back by 30 seconds and starts no
 run, as on Postgres. A full batch that does not decode stays buffered. A
 signal batch job whose payload does not decode stays as it is. A schedule

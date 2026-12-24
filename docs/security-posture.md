@@ -1759,6 +1759,9 @@ payload copies. The engine encodes them too.
   headers. The relay decodes it before it creates the child.
 - A schedule input is one envelope. Registration and the schedule API encode
   it. The reconciler compares the decoded value, so a new nonce is not drift.
+  `PayloadCodecs::stored_column_holds` holds that rule, and the SQLite upsert
+  calls it too. While writes encrypt, under a keyed codec or a default codec,
+  a cell in clear reads as drift.
   The tick, a manual trigger and a backfill decode it before the start. The
   schedule API and the UI show the stored envelope.
 - The context headers of an execution and of an activity row are one envelope
