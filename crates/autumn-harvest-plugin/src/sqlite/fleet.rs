@@ -146,17 +146,26 @@ pub fn tenant_harvest_file(database: &Path) -> PathBuf {
     super::sibling_harvest_file(database)
 }
 
-/// The boot warning of a fleet whose slots have owners while its tenant
-/// Harvest files have no replica. `None` when the setup needs no warning.
-pub const fn ownership_warning(owned: bool, replicated: bool) -> Option<&'static str> {
-    if owned && !replicated {
+/// The boot warning of a fleet whose slots have owners while its Harvest
+/// files have no replica. `slots` names the slot files of slot mode, else
+/// the tenant files. `None` when the setup needs no warning. The boot
+/// refuses nothing.
+pub const fn ownership_warning(owned: bool, replicated: bool, slots: bool) -> Option<&'static str> {
+    if !owned || replicated {
+        return None;
+    }
+    if slots {
         return Some(
-            "fleet ownership is on, but the tenant Harvest files have no replica: a host that \
-             takes over a slot from another host starts from its own copy of each file, or from \
-             none",
+            "fleet ownership is on, but the slot Harvest files have no replica: a host that \
+             takes over a slot range from another host starts from its own copy of each slot \
+             file, or from none",
         );
     }
-    None
+    Some(
+        "fleet ownership is on, but the tenant Harvest files have no replica: a host that \
+         takes over a slot from another host starts from its own copy of each file, or from \
+         none",
+    )
 }
 
 /// One tenant in the registry. The number is the start generation.
@@ -387,6 +396,32 @@ impl HarvestFleet {
             front,
         )
         .for_tenant(key.clone()))
+    }
+
+    /// A front handle of the slot file that another host owns, for a start
+    /// surface with no client to redirect.
+    ///
+    /// An HTTP start route answers `421` for such a slot, so the client
+    /// retries on the owner. A broker connector, a webhook or an MCP tool
+    /// start has no such client. So its start goes through the inbox, and
+    /// the owner of the slot applies it. The owner restores the file before
+    /// it applies the op.
+    ///
+    /// # Errors
+    ///
+    /// Returns `refusal` for any refusal other than `NotOwner`, and the
+    /// refusal of [`Self::front_of`] otherwise.
+    pub(crate) fn forward_to_owner(
+        &self,
+        refusal: HarvestSqliteError,
+    ) -> Result<HarvestSqlite, HarvestSqliteError> {
+        let HarvestSqliteError::Fleet(FleetError::NotOwner { slot, .. }) = &refusal else {
+            return Err(refusal);
+        };
+        let Ok(key) = FleetDbKey::slot(*slot) else {
+            return Err(refusal);
+        };
+        self.front_of(&key, false)
     }
 
     /// `opened`, or a front handle when another process drives the file.
@@ -1496,11 +1531,17 @@ mod tests {
     /// Ownership with no replica warns, and changes nothing else.
     #[test]
     fn ownership_without_replicas_warns_at_boot() {
-        let warning = ownership_warning(true, false).expect("a warning");
-        assert!(warning.contains("replica"), "{warning}");
-        assert_eq!(ownership_warning(true, true), None);
-        assert_eq!(ownership_warning(false, false), None);
-        assert_eq!(ownership_warning(false, true), None);
+        for slots in [false, true] {
+            let warning = ownership_warning(true, false, slots).expect("a warning");
+            assert!(
+                warning.contains("Harvest files have no replica"),
+                "{warning}"
+            );
+            assert_eq!(warning.contains("slot Harvest files"), slots, "{warning}");
+            assert_eq!(ownership_warning(true, true, slots), None);
+            assert_eq!(ownership_warning(false, false, slots), None);
+            assert_eq!(ownership_warning(false, true, slots), None);
+        }
     }
 
     #[test]

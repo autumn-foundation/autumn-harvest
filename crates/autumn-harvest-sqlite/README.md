@@ -224,7 +224,9 @@ Every feature is meant to run on both backends. Each gap has an issue under
 epic #2019, and `docs/sqlite-backend.md` §12 lists them. Until its issue
 ships, a gap is rejected by name:
 
-- Distributed / multi-writer workers; crash recovery across hosts (#2948).
+- Distributed / multi-writer workers; the takeover of the control Harvest
+  file across hosts (#2948). A fleet host takes over the tenant and slot
+  files of a lapsed host from their replica.
 - Sharding (#2949). `HarvestPlugin` serves the management API of
   Postgres since issue #2941. Slot mode places runs and code schedules on
   slot files. An `all_writable_shards` schedule fires on each slot file.

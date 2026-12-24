@@ -1500,3 +1500,19 @@ each slot file keeps the declared limit until an operator posts the
 baseline again. The slot doc now says so, as it does for an older
 calendar. An older override expires with its TTL. Test:
 `the_slot_doc_tells_an_operator_to_post_an_older_baseline_again`.
+
+**A slot file moves to the host that takes its slot over.** In slot mode
+with `[database.fleet.ownership]`, a slot Harvest file had no replica. A
+host that took a lapsed range over started from its own copy of each
+file, or from none. The slot fleet now installs its replication from
+`HarvestPlugin::sqlite_tenant_replica` or from `[replication]`, under the
+root suffix `fleets/harvest`. Each slot file ships under the epoch of its
+slot. With `[database.fleet] restore_missing`, the new owner restores a
+missing file at its first open, and the wake sweep opens an owned slot
+with due work. A host that lost the range commits nothing and ships
+nothing. A broker connector, a webhook or an MCP tool start on a slot of
+another host goes through the control inbox, and the owner applies it.
+A takeover loses up to `rpo_secs` of acknowledged writes, and Postgres
+loses none. Without a replica the boot warns, and it refuses nothing.
+The control Harvest file does not move across hosts yet. Tests: the
+`sqlite_plugin_fleet_takeover` suite.

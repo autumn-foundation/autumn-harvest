@@ -183,7 +183,8 @@
 //! [`open`](SqliteRuntime::open) recovers it and re-runs the body, at-least-once.
 //! A runtime has no heartbeat-timeout / poison-pill reclaimer for a *live* peer.
 //! The plugin hands the files of a peer process that exits to a survivor on the
-//! same volume. Recovery across hosts is a gap (#2948).
+//! same volume. A fleet host takes over the tenant and slot files of a lapsed
+//! host from their replica. The control file stays on its volume.
 //!
 //! # Usage sketch
 //!
@@ -353,7 +354,7 @@
 //! This backend has no non-goals. Some features do not run here yet, and
 //! each has an issue:
 //!
-//! - multi-writer workers and crash recovery across hosts (#2948);
+//! - multi-writer workers and the takeover of the control file across hosts (#2948);
 //! - sharding (#2949). Slot mode places runs and code schedules on slot
 //!   files, and an `all_writable_shards` schedule fires on each one.
 //!
