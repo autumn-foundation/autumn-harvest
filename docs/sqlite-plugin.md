@@ -1822,7 +1822,16 @@ router serves the routes.
 backs the engine of each driver and `/actuator/prometheus`. The runtime
 records the starts, the run durations and terminal statuses, the activity
 attempts, the timers, the schedule runs and skips, the retention passes and
-the SLA breaches. A plugin with no scrape records on a no-op recorder.
+the SLA breaches. It also records the continue-as-new and workflow retry
+counters, and the metrics of each activity and child that loses a race, as
+on Postgres. A plugin with no scrape records on a no-op recorder.
+
+The engine recorder also gets `harvest.admission.gates_active`. A create
+and a lift on `/admin/gates` record it, as the Postgres routes do. The gate
+store on the control database records the count of its own table. A file
+records the count of its own gates and of the gate store. Each driver pass
+records it at most once a second, as the Postgres gate refresh does. The
+scrape recorder renders the gauge on neither backend.
 
 The engine records differ from Postgres in two ways:
 

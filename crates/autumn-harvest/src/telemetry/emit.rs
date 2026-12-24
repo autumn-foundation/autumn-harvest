@@ -171,3 +171,44 @@ pub fn emit_activity_attempt<M: MetricsRecorder + ?Sized>(
         metrics.record_activity_failed(activity_name, "", error_type, non_retryable);
     }
 }
+
+/// Record the metrics of the losers that one or more races cancelled
+/// (issues #1247, #1787).
+///
+/// Each backend calls this after the last fallible step of the write that
+/// cancels the losers. So a rolled-back write records nothing. Each pair is
+/// `(name, queue)`.
+///
+/// - Each cancelled child records its `cancelled` terminal through
+///   [`emit_workflow_terminal`], which skips a canary probe.
+/// - Each cancelled activity records one failed attempt with no duration
+///   and the error type `Error`. `harvest.activity.failed` counts it as
+///   non-retryable, because the loser never runs again.
+pub fn emit_race_loser_metrics<M: MetricsRecorder + ?Sized>(
+    metrics: &M,
+    children: &[(String, String)],
+    activities: &[(String, String)],
+) {
+    for (child_workflow_name, queue_name) in children {
+        emit_workflow_terminal(
+            metrics,
+            child_workflow_name,
+            queue_name,
+            WorkflowStatus::Cancelled,
+        );
+    }
+    for (activity_name, queue_name) in activities {
+        metrics.record_activity_completed_with_error_type(
+            activity_name,
+            queue_name,
+            0.0,
+            ActivityStatus::Failed,
+            Some(RACE_LOSER_ERROR_TYPE),
+        );
+        metrics.record_activity_failed(activity_name, "", RACE_LOSER_ERROR_TYPE, true);
+        metrics.record_activity_attempt(activity_name, queue_name, ActivityStatus::Failed);
+    }
+}
+
+/// The error type of the synthetic `ActivityFailed` of a race loser.
+const RACE_LOSER_ERROR_TYPE: &str = "Error";

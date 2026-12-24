@@ -38,7 +38,9 @@ use rusqlite::Connection;
 
 use crate::error::SqliteResult;
 
-use super::gate::{FileGateStore, GateStore, GateTable, create_gate, lift_gate, read_gates};
+use super::gate::{
+    FileGateStore, GateStore, GateTable, create_gate, lift_gate, read_gates, record_table_count,
+};
 
 /// The DDL of the gate table on the control database. Its columns are those
 /// of `harvest_admission_gates` in a Harvest file. Times hold epoch
@@ -114,7 +116,9 @@ impl FleetGateStore {
     }
 
     /// Create a gate for every file of the fleet, as the Postgres
-    /// `create_gate` does.
+    /// `create_gate` does. After the write it records
+    /// `harvest.admission.gates_active` on the recorder of
+    /// [`with_metrics`](Self::with_metrics), as the Postgres route does.
     ///
     /// # Errors
     ///
@@ -132,7 +136,7 @@ impl FleetGateStore {
         expires_at: Option<Timestamp>,
     ) -> SqliteResult<AdmissionGate> {
         let mut conn = writer(&self.path)?;
-        create_gate(
+        let gate = create_gate(
             &mut conn,
             GateTable::Fleet,
             scope,
@@ -140,18 +144,26 @@ impl FleetGateStore {
             message,
             actor,
             expires_at,
-        )
+        )?;
+        record_table_count(&conn, GateTable::Fleet, self.metrics.as_ref());
+        Ok(gate)
     }
 
     /// Lift the gate `id` for every file of the fleet. Returns `false` for
-    /// an unknown gate and for a gate that is already lifted.
+    /// an unknown gate and for a gate that is already lifted. A lift that
+    /// lifts a gate records `harvest.admission.gates_active`.
     ///
     /// # Errors
     ///
     /// Returns a persistence error when the control database refuses the
     /// write.
     pub fn lift_gate(&self, id: uuid::Uuid, actor: &str) -> SqliteResult<bool> {
-        lift_gate(&writer(&self.path)?, GateTable::Fleet, id, actor)
+        let conn = writer(&self.path)?;
+        let lifted = lift_gate(&conn, GateTable::Fleet, id, actor)?;
+        if lifted {
+            record_table_count(&conn, GateTable::Fleet, self.metrics.as_ref());
+        }
+        Ok(lifted)
     }
 
     /// The gates that are not lifted, oldest first. The list keeps an

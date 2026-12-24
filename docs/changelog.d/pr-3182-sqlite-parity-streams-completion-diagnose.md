@@ -1818,3 +1818,20 @@ old key. `HarvestPlugin` gets `payload_codec_key`,
 `a_checkpoint_that_fails_to_encode_is_retried_on_the_next_flush`,
 `an_override_input_that_cannot_decode_holds_back_its_own_schedule_only`
 and `the_outbox_leaves_a_signal_pending_while_the_codec_fails`.
+
+The SQLite runtime records the metrics of each race loser. An activity
+that loses a race records one failed attempt with the error type `Error`,
+and `harvest.activity.failed` counts it as non-retryable. A child that
+loses a race records its `cancelled` terminal. Both backends now record
+them through the shared `telemetry::emit_race_loser_metrics`, after the
+commit of the cancel. The SQLite runtime also records
+`harvest.workflow.continue_as_new` and `harvest.workflow.retries`. The
+gauge `harvest.admission.gates_active` now has a SQLite source. A create
+and a lift of a file or of `FleetGateStore` record it, and each pass
+refreshes it at most once a second. `FleetGateStore::with_metrics` sets its
+recorder, and the plugin gives it the engine recorder. Tests:
+`a_race_loser_activity_records_a_failed_attempt`,
+`a_race_loser_child_records_its_cancelled_terminal`,
+`a_continue_as_new_records_its_counter_once`,
+`a_scheduled_workflow_retry_records_its_counter_once` and the
+`gates_active` module.

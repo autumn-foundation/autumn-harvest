@@ -37,8 +37,8 @@ fn a_race_loser_child_with_no_row_is_skipped() {
         parent,
         autumn_harvest::context::LoserCancelReason::RaceLoser,
         (&[], &[ExecutionId::new()], &[]),
-        0,
-        crate::runtime::Fire::Off,
+        (0, crate::runtime::Fire::Off),
+        &mut crate::runtime::terminal::RaceLosers::default(),
     )
     .unwrap();
     assert!(!changed);

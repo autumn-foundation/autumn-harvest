@@ -1329,7 +1329,8 @@ fn control_gates(path: &std::path::Path) -> Arc<dyn autumn_harvest_sqlite::GateS
 /// Each host of a fleet drives the control file of its own volume. So the
 /// gates of a fleet of many hosts cannot live in a control file. The control
 /// database is shared, as the default shard of Postgres is. So the gates
-/// live there, and every host reads and writes the same rows.
+/// live there, and every host reads and writes the same rows. A create and
+/// a lift of the store record `harvest.admission.gates_active` on `metrics`.
 ///
 /// # Errors
 ///
@@ -1338,6 +1339,7 @@ fn control_gates(path: &std::path::Path) -> Arc<dyn autumn_harvest_sqlite::GateS
 async fn fleet_gate_store(
     state: &AppState,
     files: &Files,
+    metrics: Arc<dyn MetricsRecorder>,
 ) -> autumn_web::AutumnResult<Option<Arc<autumn_harvest_sqlite::FleetGateStore>>> {
     if files.fleet().is_none() || state.pool().is_none() {
         return Ok(None);
@@ -1361,7 +1363,7 @@ async fn fleet_gate_store(
                     "cannot open the admission gate store on the control database: {error}"
                 ))
             })?;
-    Ok(Some(Arc::new(store)))
+    Ok(Some(Arc::new(store.with_metrics(metrics))))
 }
 
 /// The gate stores of a start: the store that each file reads beside its
@@ -1377,12 +1379,12 @@ async fn gate_stores(
     state: &AppState,
     files: &Files,
     handles: &Handles,
-    path: &std::path::Path,
+    (path, metrics): (&std::path::Path, Arc<dyn MetricsRecorder>),
 ) -> autumn_web::AutumnResult<(
     Option<Arc<dyn autumn_harvest_sqlite::GateStore>>,
     Option<Arc<autumn_harvest_sqlite::FleetGateStore>>,
 )> {
-    let fleet_gates = fleet_gate_store(state, files).await?;
+    let fleet_gates = fleet_gate_store(state, files, metrics).await?;
     handles.keep_gates(fleet_gates.as_ref());
     let gate_store = files.fleet().map(|_| {
         fleet_gates.clone().map_or_else(
@@ -1440,7 +1442,9 @@ async fn start(
         &queues,
     ));
     let files = choose_files(state, choice, &handles.slots).await?;
-    let (gate_store, fleet_gates) = gate_stores(state, &files, handles, &path).await?;
+    let gate_metrics = Arc::clone(&parts.metrics);
+    let (gate_store, fleet_gates) =
+        gate_stores(state, &files, handles, (&path, gate_metrics)).await?;
     let audit = parts.audit_store();
     // A front drives no file, so it gets no task market.
     let market_pool = state.pool().filter(|_| !front);

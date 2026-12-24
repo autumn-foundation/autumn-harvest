@@ -322,6 +322,9 @@ impl SqliteRuntime {
             }
         }
         self.scan_sla_breaches((self.now_fn)().as_microsecond())?;
+        // The gate gauge refreshes at most once a second, as the Postgres
+        // gate refresh does. It is no progress.
+        self.refresh_gates_active((self.now_fn)().as_millisecond());
         Ok((progress, first_error))
     }
 
