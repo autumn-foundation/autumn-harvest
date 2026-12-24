@@ -20,6 +20,12 @@ use maud::html;
 
 // ── Admission gates UI (issue #377) ──────────────────────────────────────────
 
+/// The route of the lift form, as its audit row names it.
+pub const GATE_LIFT_UI_ROUTE: &str = "POST /ui/admin/gates/{id}/lift";
+
+/// The page of the lift form to go back to, relative to the lift URL.
+pub const GATE_LIST_FROM_LIFT: &str = "../../gates";
+
 pub(super) async fn list_gates_ui(
     Extension(api_state): Extension<HarvestApiState>,
 ) -> Result<Markup, AutumnError> {
@@ -57,7 +63,7 @@ pub(super) async fn lift_gate_ui(
             operation: OP_GATE_LIFT,
             target_type: TARGET_GATE,
             target_id: Some(id_str.as_str()),
-            route_or_command: "POST /ui/admin/gates/{id}/lift",
+            route_or_command: GATE_LIFT_UI_ROUTE,
             request_id: None,
             idempotency_key: None,
             status: STATUS_SUCCEEDED,
@@ -71,10 +77,12 @@ pub(super) async fn lift_gate_ui(
     // Correct relative target from /ui/admin/gates/{id}/lift back to the
     // gates list at /ui/admin/gates.  "../../admin/gates" would resolve to
     // /ui/admin/admin/gates (one "admin" too many).
-    axum::response::Redirect::to("../../gates").into_response()
+    axum::response::Redirect::to(GATE_LIST_FROM_LIFT).into_response()
 }
 
-fn render_gates_page(rows: &[autumn_harvest::models::AdmissionGateRow]) -> Markup {
+/// The gates page of the gates that are not lifted. Both backends render
+/// it.
+pub fn render_gates_page(rows: &[autumn_harvest::models::AdmissionGateRow]) -> Markup {
     let body = html! {
         h2 { "Admission Gates" }
         p.note {

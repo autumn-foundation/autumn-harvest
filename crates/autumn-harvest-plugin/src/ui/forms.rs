@@ -468,7 +468,7 @@ pub struct DeadLetterUiRow {
 // Per-shard query result (Ok = rows, Err = error message)
 // ---------------------------------------------------------------------------
 
-pub(super) type ShardWorkerResult = (ShardId, Result<Vec<WorkerRow>, String>);
+pub type ShardWorkerResult = (ShardId, Result<Vec<WorkerRow>, String>);
 
 pub type ShardDeadLetterResult = (ShardId, Result<Vec<DeadLetterUiRow>, String>);
 

@@ -1616,9 +1616,21 @@ becomes ciphertext at the next registration on Postgres too. Tests:
 `a_schedule_patch_encodes_a_new_input_and_keeps_a_stored_one` and
 `stored_input_in_clear_reads_as_drift_under_an_encrypting_default_codec`.
 
-**SQLite twins of the Postgres codec failure tests.** Each Postgres test in
-`codec_column_coverage_tests.rs` that covers a buffered start, a batch job,
-a schedule, a rerun or a copied run row now has a SQLite twin. Two twins
+**Vantage serves the workers page on SQLite.** `ui/workers` answered
+`501`. It now reads the worker registry of the control database and renders
+the Postgres page: the fleet banner, the filters, the stale flag and the
+paused queue banner. The banner reads the holds of each file. The Postgres
+handler and the SQLite handler call one shared page builder. The SQLite run
+list links to the workers page, as the Postgres navigation does. The gates
+page `ui/admin/gates` now serves too. Its lift form lifts a gate, writes the
+Postgres audit row and goes back to the list. `ui/assets/live.js` serves the
+live refresh script. Tests: the workers, gate and live script tests of the
+`ui_parity` suite of `sqlite_plugin`.
+
+**SQLite twins of the Postgres codec failure tests.** The Postgres tests in
+`codec_column_coverage_tests.rs` for the buffered starts, the batch jobs,
+the schedules, a rerun and the copied run rows now have SQLite twins. Two
+twins
 found defects, and both are fixed. A full batch whose flush does not decode
 kept its `max_wait` deadline on SQLite. Its fire now moves in to 30 seconds,
 as on Postgres. A successor, a retry, a reset and a fork copied a clear

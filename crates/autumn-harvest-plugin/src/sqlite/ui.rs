@@ -111,6 +111,7 @@ fn layout_based(title: &str, up: &str, body: &Markup, base: Option<&str>) -> Mar
                     nav {
                         a.active href={ (up) "workflows" } { "Workflows" }
                         a href={ (up) "dags" } { "DAGs" }
+                        a href={ (up) "workers" } { "Workers" }
                         a href={ (up) "schedules" } { "Schedules" }
                         a href={ (up) "dead-letters" } { "Dead Letters" }
                     }

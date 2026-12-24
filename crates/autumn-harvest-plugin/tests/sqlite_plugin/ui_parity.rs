@@ -942,7 +942,7 @@ async fn ui_dead_letters_summary_invalid_group_by_returns_400() {
 
 /// Twin of `vantage_and_dlq_mutations_reject_cross_site_post`. Each post
 /// carries neither `Origin` nor `Sec-Fetch-Site`, as a hostile form does.
-/// The gate and build-routing families are not served on this backend yet.
+/// The build-routing family is not served on this backend yet.
 #[tokio::test(flavor = "multi_thread")]
 async fn vantage_mutations_reject_cross_site_post() {
     let dir = tempfile::tempdir().unwrap();
@@ -951,6 +951,7 @@ async fn vantage_mutations_reject_cross_site_post() {
     let targets = [
         ("workflow", format!("/ui/workflows/{placeholder}/cancel")),
         ("dlq", "/dead-letters/replay".to_owned()),
+        ("gate", format!("/ui/admin/gates/{placeholder}/lift")),
         (
             "dag",
             format!("/ui/dags/ui_linear/runs/{placeholder}/retry"),
@@ -971,4 +972,354 @@ async fn vantage_mutations_reject_cross_site_post() {
             "{family} mutation ({path}) must reject a cross-site post"
         );
     }
+}
+
+// ── Workers ──────────────────────────────────────────────────────────────────
+
+/// The heartbeat interval of a workers app. The stale window is twice as
+/// long.
+const BEAT: Duration = Duration::from_millis(250);
+
+/// A `dev` app on `dir` with a control database, so a test can add rows of
+/// other processes to the worker registry.
+fn workers_app(dir: &Path) -> TestClient {
+    let control_db = dir.join("control.db");
+    let pool = autumn_web::db::create_pool(&autumn_web::config::DatabaseConfig {
+        url: Some(format!("sqlite://{}", control_db.display())),
+        ..autumn_web::config::DatabaseConfig::default()
+    })
+    .expect("control pool")
+    .expect("a url gives a pool");
+    let mut config = autumn_web::config::AutumnConfig::default();
+    config.database.url = Some(format!("sqlite://{}", control_db.display()));
+    TestApp::new()
+        .config(config)
+        .profile("dev")
+        .with_db(pool)
+        .plugin(
+            plugin()
+                .worker(autumn_harvest::builder::WorkerConfig {
+                    worker_heartbeat_interval: BEAT,
+                    ..autumn_harvest::builder::WorkerConfig::default()
+                })
+                .sqlite_path(dir.join("app.harvest.db")),
+        )
+        .build()
+}
+
+/// Add the registry row of another process. Its heartbeat is `age` old.
+fn seed_worker(dir: &Path, worker_id: &str, status: &str, age: Duration) {
+    let conn = rusqlite::Connection::open(dir.join("control.db")).expect("control database");
+    conn.busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
+    let at =
+        jiff::Timestamp::now().as_millisecond() - i64::try_from(age.as_millis()).expect("an age");
+    conn.execute(
+        "INSERT INTO harvest_fleet_workers \
+         (worker_id, started_at, last_heartbeat_at, queues, shard_assignments, \
+          max_concurrency, in_flight_count, host, version, status, build_id, labels, \
+          max_concurrent_sessions, in_use_sessions, owner, pid, beat) \
+         VALUES (?1, ?2, ?2, '[\"default\"]', '[0]', 4, 0, 'elsewhere', '0.0.0', ?3, \
+          '', '{}', 0, 0, 'elsewhere', 1, 1)",
+        rusqlite::params![worker_id, at, status],
+    )
+    .expect("seed a worker row");
+}
+
+/// Wait until the registry holds the row of this process.
+async fn own_worker(client: &TestClient) {
+    wait_for(client, "/workers", |body| {
+        body.as_array().is_some_and(|rows| !rows.is_empty())
+    })
+    .await;
+}
+
+/// Poll the page `path` until its text holds `needle`.
+async fn wait_page(client: &TestClient, path: &str, needle: &str) -> Page {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let read = get(client, path).await;
+        if read.status == 200 && read.text.contains(needle) {
+            return read;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {needle:?} on {path}: {read:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Twin of `ui_workers_nav_link_on_index_page`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_workers_nav_link_on_index_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let read = get(&client, "/ui/workflows").await;
+    assert_eq!(read.status, 200, "{read:?}");
+    assert!(read.text.contains("Workers"), "{read:?}");
+}
+
+/// Twin of `ui_workers_banner_healthy`. The row of this process is fresh
+/// and `Active`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_workers_banner_healthy() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = workers_app(dir.path());
+    own_worker(&client).await;
+    let read = get(&client, "/ui/workers").await;
+    assert_eq!(read.status, 200, "{read:?}");
+    assert!(read.text.contains("🔭 Vantage"), "{read:?}");
+    assert!(read.text.contains("Healthy"), "{read:?}");
+    assert!(!read.text.contains("<script"), "{read:?}");
+}
+
+/// Twin of `ui_workers_shows_worker_rows`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_workers_shows_worker_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = workers_app(dir.path());
+    own_worker(&client).await;
+    seed_worker(dir.path(), "worker-alpha", "Active", Duration::ZERO);
+    seed_worker(
+        dir.path(),
+        "worker-beta",
+        "Draining",
+        Duration::from_secs(3),
+    );
+    seed_worker(
+        dir.path(),
+        "worker-gamma",
+        "Stopped",
+        Duration::from_secs(5),
+    );
+    let read = wait_page(&client, "/ui/workers", "worker-g").await;
+    for needle in ["worker-a", "worker-b", "Active", "Draining", "Stopped"] {
+        assert!(read.text.contains(needle), "{needle} missing: {read:?}");
+    }
+    assert!(
+        read.text.contains("ago") || read.text.contains("just now"),
+        "{read:?}"
+    );
+}
+
+/// Twin of `ui_workers_stale_rows_flagged`. A row is stale only after one
+/// stale window on the clock of the reader, so the test polls.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_workers_stale_rows_flagged() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = workers_app(dir.path());
+    own_worker(&client).await;
+    seed_worker(dir.path(), "w-old", "Active", Duration::from_secs(120));
+    // The filter form and the style sheet also name `stale`, so the test
+    // waits for the fleet count and the row class.
+    let read = wait_page(&client, "/ui/workers", "| 1 stale").await;
+    assert!(read.text.contains("class=\"stale-row\""), "{read:?}");
+}
+
+/// Twin of `ui_workers_banner_degraded_stale`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_workers_banner_degraded_stale() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = workers_app(dir.path());
+    own_worker(&client).await;
+    seed_worker(dir.path(), "w-stale", "Active", Duration::from_secs(60));
+    wait_page(&client, "/ui/workers", "Degraded").await;
+}
+
+/// Twin of `ui_workers_filter_by_status_active`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_workers_filter_by_status_active() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = workers_app(dir.path());
+    own_worker(&client).await;
+    seed_worker(dir.path(), "w-act", "Active", Duration::ZERO);
+    seed_worker(dir.path(), "w-drain", "Draining", Duration::ZERO);
+    let read = wait_page(&client, "/ui/workers?status=Active", "w-act").await;
+    assert!(!read.text.contains("w-drain"), "{read:?}");
+}
+
+/// Twin of
+/// `ui_workers_unknown_status_value_redisplays_form_instead_of_aborting_page`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_workers_unknown_status_value_redisplays_form_instead_of_aborting_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = workers_app(dir.path());
+    let read = get(&client, "/ui/workers?status=zombie&build_id=abc123").await;
+    assert_eq!(read.status, 200, "{read:?}");
+    assert!(read.text.contains("name=\"status\""), "{read:?}");
+    assert!(read.text.contains("value=\"abc123\""), "{read:?}");
+    assert!(read.text.contains("role=\"alert\""), "{read:?}");
+    assert!(
+        read.text.contains("option value=\"zombie\" selected"),
+        "{read:?}"
+    );
+}
+
+/// The paused queue banner of the workers page reads the holds of each
+/// file, as the Postgres page reads each shard.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_workers_page_shows_a_paused_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = workers_app(dir.path());
+    let paused = post(
+        &client,
+        "/admin/queues/billing/pause",
+        &json!({ "reason": "incident 42" }),
+    )
+    .await;
+    assert_eq!(paused.status, 200, "{paused:?}");
+    let read = wait_page(&client, "/ui/workers", "Queue dispatch paused").await;
+    assert!(read.text.contains("billing"), "{read:?}");
+    assert!(read.text.contains("incident 42"), "{read:?}");
+}
+
+// ── The mutation gate ────────────────────────────────────────────────────────
+
+/// The Vantage form posts with no admin gate, as `security.rs` lists them.
+const VANTAGE_DATA_PLANE_POSTS: &[&str] = &[
+    "/ui/workflows/00000000-0000-4000-8000-000000000001/cancel",
+    "/ui/workflows/00000000-0000-4000-8000-000000000001/pause",
+    "/ui/workflows/00000000-0000-4000-8000-000000000001/resume",
+    "/ui/workflows/00000000-0000-4000-8000-000000000001/signal",
+    "/ui/workflows/00000000-0000-4000-8000-000000000001/reset",
+    "/ui/workflows/00000000-0000-4000-8000-000000000001/trigger-update",
+    "/ui/schedules/bulk-pause",
+    "/ui/schedules/bulk-resume",
+    "/ui/schedules/sched-1/pause",
+    "/ui/schedules/sched-1/resume",
+    "/ui/schedules/sched-1/delete",
+    "/ui/schedules/sched-1/trigger-now",
+    "/ui/schedules/sched-1/backfill",
+];
+
+/// Twin of `security::nemesis_vantage_mutations_fail_closed_and_pages_stay_open`.
+/// Outside `dev`, a form post with no credential is a `401`. The pages stay
+/// readable.
+#[tokio::test(flavor = "multi_thread")]
+async fn nemesis_vantage_mutations_fail_closed_and_pages_stay_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app_with(dir.path(), "test");
+    for uri in VANTAGE_DATA_PLANE_POSTS {
+        let posted = post(&client, uri, &json!({})).await;
+        assert_eq!(posted.status, 401, "POST {uri}: {posted:?}");
+    }
+    for uri in ["/ui/workflows", "/ui/workers"] {
+        let read = get(&client, uri).await;
+        assert_ne!(read.status, 401, "GET {uri}: {read:?}");
+        assert_eq!(read.status, 200, "GET {uri}: {read:?}");
+    }
+}
+
+// ── The live script and the admission gates ──────────────────────────────────
+
+/// Twin of `ui::tests::live_script_asset_is_served`.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_script_asset_is_served() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let response = client.get("/harvest/ui/assets/live.js").send().await;
+    assert_eq!(response.status.as_u16(), 200);
+    assert_eq!(
+        response.header("content-type"),
+        Some("text/javascript; charset=utf-8")
+    );
+    assert_eq!(response.header("x-content-type-options"), Some("nosniff"));
+    assert_ne!(response.body.len(), 0);
+}
+
+/// The audit route of the lift form.
+const GATE_LIFT_ROUTE: &str = "POST /ui/admin/gates/{id}/lift";
+
+/// Create a gate on `ui_payment` through the JSON route. Return its id.
+async fn create_gate(client: &TestClient, reason: &str) -> String {
+    let created = post(
+        client,
+        "/admin/gates",
+        &json!({
+            "scope_kind": "workflow_name",
+            "scope_value": "ui_payment",
+            "reason": reason,
+            "message": "back soon",
+        }),
+    )
+    .await;
+    assert_eq!(created.status, 201, "{created:?}");
+    created.json()["id"].as_str().unwrap().to_owned()
+}
+
+/// The gates page lists an active gate, and its lift form lifts it with
+/// the Postgres redirect and audit row.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_gates_page_lists_an_active_gate_and_lifts_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let empty = get(&client, "/ui/admin/gates").await;
+    assert_eq!(empty.status, 200, "{empty:?}");
+    assert!(
+        empty.text.contains("No active admission gates."),
+        "{empty:?}"
+    );
+
+    let id = create_gate(&client, "payments freeze").await;
+    let page = get(&client, "/ui/admin/gates").await;
+    assert_eq!(page.status, 200, "{page:?}");
+    for needle in [
+        "Admission Gates",
+        "payments freeze",
+        "back soon",
+        "workflow_name",
+        "ui_payment",
+        "ACTIVE",
+        &format!("gates/{id}/lift"),
+    ] {
+        assert!(page.text.contains(needle), "{needle}: {page:?}");
+    }
+
+    let lifted = post_form(&client, &format!("/ui/admin/gates/{id}/lift"), "").await;
+    assert_eq!(lifted.status, 303, "{lifted:?}");
+    assert_eq!(lifted.location.as_deref(), Some("../../gates"));
+    let gates = get(&client, "/admin/gates").await;
+    assert_eq!(gates.json()["gates"], json!([]), "{gates:?}");
+    let after = get(&client, "/ui/admin/gates").await;
+    assert!(
+        after.text.contains("No active admission gates."),
+        "{after:?}"
+    );
+
+    let rows = audit_rows(&client, autumn_harvest::audit::OP_GATE_LIFT).await;
+    let row = rows
+        .iter()
+        .find(|row| row["target_id"] == id.as_str())
+        .unwrap_or_else(|| panic!("no lift audit row: {rows:?}"));
+    assert_eq!(row["route_or_command"], GATE_LIFT_ROUTE);
+    assert_eq!(row["source"], "ui", "{row}");
+    assert_eq!(row["actor"], "ui", "{row}");
+    assert_eq!(row["status"], "succeeded", "{row}");
+}
+
+/// A lift of an unknown gate goes back to the list and writes no audit
+/// row, as on Postgres.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_gate_lift_of_an_unknown_gate_redirects_without_an_audit_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let unknown = uuid::Uuid::new_v4();
+    let lifted = post_form(&client, &format!("/ui/admin/gates/{unknown}/lift"), "").await;
+    assert_eq!(lifted.status, 303, "{lifted:?}");
+    assert_eq!(lifted.location.as_deref(), Some("../../gates"));
+    let rows = audit_rows(&client, autumn_harvest::audit::OP_GATE_LIFT).await;
+    assert!(rows.is_empty(), "{rows:?}");
+}
+
+/// The lift form needs an admin, as on Postgres. The page stays open.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_gate_lift_requires_admin() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app_with(dir.path(), "test");
+    let bogus = uuid::Uuid::new_v4();
+    let lifted = post_form(&client, &format!("/ui/admin/gates/{bogus}/lift"), "").await;
+    assert_eq!(lifted.status, 401, "{lifted:?}");
+    let page = get(&client, "/ui/admin/gates").await;
+    assert_eq!(page.status, 200, "{page:?}");
 }

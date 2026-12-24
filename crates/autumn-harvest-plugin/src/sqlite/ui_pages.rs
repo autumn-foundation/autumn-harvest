@@ -10,6 +10,9 @@
 //! - The action forms of the run page: cancel, terminate, pause, resume and
 //!   signal.
 //! - `ui/dead-letters`: the dead-letter list and its summary view.
+//! - `ui/workers`: the worker fleet and the paused queue banner.
+//! - `ui/admin/gates`: the admission gates and their lift form.
+//! - `ui/assets/live.js`: the live refresh script of the Postgres pages.
 //!
 //! Each page reads and writes through the SQLite handles. Each page renders
 //! with the Postgres render function, so the two backends show one page.
@@ -19,8 +22,10 @@
 mod actions;
 mod dags;
 mod dead_letters;
+mod gates;
 mod schedules;
 mod timeline;
+mod workers;
 
 use autumn_harvest::models::WorkflowExecution;
 use autumn_harvest_sqlite::{ExecutionDescription, ExecutionSummary, PauseState};
@@ -37,7 +42,7 @@ use crate::api::HarvestApiState;
 /// The routes of these pages, relative to the API mount.
 ///
 /// The admin gates follow the Postgres router: the DAG retry, the
-/// terminate form and the dead-letter list need an admin.
+/// terminate form, the gate lift and the dead-letter list need an admin.
 pub(super) fn routes(flags: &HarvestApiState) -> Router<ApiState> {
     let admin = middleware::from_fn_with_state(flags.clone(), crate::api::require_harvest_admin);
     Router::new()
@@ -69,6 +74,13 @@ pub(super) fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         .route("/ui/workflows/{id}/pause", post(actions::pause))
         .route("/ui/workflows/{id}/resume", post(actions::resume))
         .route("/ui/workflows/{id}/signal", post(actions::signal))
+        .route("/ui/workers", get(workers::list))
+        .route("/ui/assets/live.js", get(crate::ui::live_script))
+        .route("/ui/admin/gates", get(gates::list))
+        .route(
+            "/ui/admin/gates/{id}/lift",
+            post(gates::lift).route_layer(admin.clone()),
+        )
         .route(
             "/ui/dead-letters",
             get(dead_letters::list).route_layer(admin),
