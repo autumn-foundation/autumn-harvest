@@ -146,17 +146,26 @@ pub fn tenant_harvest_file(database: &Path) -> PathBuf {
     super::sibling_harvest_file(database)
 }
 
-/// The boot warning of a fleet whose slots have owners while its tenant
-/// Harvest files have no replica. `None` when the setup needs no warning.
-pub const fn ownership_warning(owned: bool, replicated: bool) -> Option<&'static str> {
-    if owned && !replicated {
+/// The boot warning of a fleet whose slots have owners while its Harvest
+/// files have no replica. `slots` names the slot files of slot mode, else
+/// the tenant files. `None` when the setup needs no warning. The boot
+/// refuses nothing.
+pub const fn ownership_warning(owned: bool, replicated: bool, slots: bool) -> Option<&'static str> {
+    if !owned || replicated {
+        return None;
+    }
+    if slots {
         return Some(
-            "fleet ownership is on, but the tenant Harvest files have no replica: a host that \
-             takes over a slot from another host starts from its own copy of each file, or from \
-             none",
+            "fleet ownership is on, but the slot Harvest files have no replica: a host that \
+             takes over a slot range from another host starts from its own copy of each slot \
+             file, or from none",
         );
     }
-    None
+    Some(
+        "fleet ownership is on, but the tenant Harvest files have no replica: a host that \
+         takes over a slot from another host starts from its own copy of each file, or from \
+         none",
+    )
 }
 
 /// One tenant in the registry. The number is the start generation.
@@ -1496,11 +1505,17 @@ mod tests {
     /// Ownership with no replica warns, and changes nothing else.
     #[test]
     fn ownership_without_replicas_warns_at_boot() {
-        let warning = ownership_warning(true, false).expect("a warning");
-        assert!(warning.contains("replica"), "{warning}");
-        assert_eq!(ownership_warning(true, true), None);
-        assert_eq!(ownership_warning(false, false), None);
-        assert_eq!(ownership_warning(false, true), None);
+        for slots in [false, true] {
+            let warning = ownership_warning(true, false, slots).expect("a warning");
+            assert!(
+                warning.contains("Harvest files have no replica"),
+                "{warning}"
+            );
+            assert_eq!(warning.contains("slot Harvest files"), slots, "{warning}");
+            assert_eq!(ownership_warning(true, true, slots), None);
+            assert_eq!(ownership_warning(false, false, slots), None);
+            assert_eq!(ownership_warning(false, true, slots), None);
+        }
     }
 
     #[test]

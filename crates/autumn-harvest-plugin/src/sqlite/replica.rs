@@ -43,9 +43,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use autumn_web::db::fleet::DatabaseFleet;
-use autumn_web::db::fleet_replication::replica_root;
+use autumn_web::db::fleet_replication::{FleetReplication, replica_root};
 use autumn_web::db::fleet_tombstones::restore_allowed;
-use autumn_web::fleet_layout::FleetDbKey;
+use autumn_web::fleet_layout::{FleetDbKey, FleetName, replica_base};
 use autumn_web::replication::restore::{self, RestoreError, RestorePlan};
 use autumn_web::replication::{
     ReplicaDestination, ReplicationSettings, ReplicationStatus, Replicator, segment,
@@ -55,6 +55,10 @@ use jiff::Timestamp;
 
 /// The engine name of the Harvest file under the prefix of its tenant.
 pub const REPLICA_ENGINE: &str = "harvest";
+
+/// The sync intervals without a ship after which the health of a fleet
+/// replication that the plugin builds turns down.
+const LAG_ALERT_SYNCS: u32 = 3;
 
 /// Most ticks that a close-time ship takes. One tick ships one segment.
 const FINAL_SHIP_MAX_TICKS: usize = 64;
@@ -148,6 +152,37 @@ impl TenantReplica {
     #[must_use]
     pub fn root_for(&self, key: &FleetDbKey) -> String {
         tenant_harvest_replica_root(&self.settings.root, key)
+    }
+
+    /// This replica under the replica base of the named fleet `name`. Core
+    /// ships a named fleet there, so its keys never meet the keys of the app
+    /// fleet.
+    pub(crate) fn for_fleet(&self, name: &FleetName) -> Self {
+        let mut settings = self.settings.clone();
+        settings.root = replica_base(&settings.root, Some(name));
+        Self {
+            destination: Arc::clone(&self.destination),
+            settings,
+        }
+    }
+
+    /// A fleet replication to this replica.
+    ///
+    /// The plugin builds the slot fleet, so app code cannot install its
+    /// replication. The plugin builds it from this replica. Its health turns
+    /// down after [`LAG_ALERT_SYNCS`] sync intervals without a ship.
+    pub(crate) fn fleet_replication(
+        &self,
+        restore_missing: bool,
+        clock: Arc<dyn ClockSource>,
+    ) -> FleetReplication {
+        FleetReplication::new(
+            Arc::clone(&self.destination),
+            self.settings.clone(),
+            self.settings.sync_interval.saturating_mul(LAG_ALERT_SYNCS),
+            restore_missing,
+            clock,
+        )
     }
 }
 

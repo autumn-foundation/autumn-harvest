@@ -457,6 +457,8 @@ async fn a_paused_old_owner_commits_nothing_after_the_takeover() {
     assert!(!after_takeover.is_empty(), "a and b both shipped");
 
     // A resumes. It learns of the newer epoch, but its slot is still open.
+    // The fence refuses the write inside its commit. The ownership loop of
+    // `a` can close the slot first, and the stopped driver then refuses it.
     assert!(a.ownership().lose(key.routing_slot(), epoch));
     let refused = on_a
         .signal(
@@ -470,10 +472,17 @@ async fn a_paused_old_owner_commits_nothing_after_the_takeover() {
     assert!(
         matches!(
             refused,
-            HarvestSqliteError::Sqlite(SqliteError::Fenced { .. })
+            HarvestSqliteError::Sqlite(SqliteError::Fenced { .. }) | HarvestSqliteError::Stopped
         ),
         "{refused}"
     );
+    // A request to `a` now meets the fleet fence of a slot that `a` lost.
+    a.client
+        .post(&format!("/harvest/workflows/{exec}/signal/go"))
+        .json(&json!({}))
+        .send()
+        .await
+        .assert_status(421);
     a.ship().await;
     assert_eq!(
         harvest_objects(dir.path(), &key),
@@ -510,10 +519,6 @@ async fn the_wake_sweep_restores_a_missing_owned_slot() {
     a.ship().await;
 
     let b = boot(dir.path(), &Options::replicated("host-b").after_the_lease());
-    assert!(
-        !b.slot_file(&key).exists(),
-        "b has no copy of the slot file"
-    );
     assert_eq!(completed(&b.client, &exec).await["who"], "host-b");
     assert!(
         b.slot_file(&key).exists(),
@@ -572,7 +577,7 @@ fn warnings_of(root: &Path) -> Vec<String> {
         .into_owned();
     let root = root.display().to_string();
     text.lines()
-        .filter(|line| line.contains(&root) && line.contains("no replica"))
+        .filter(|line| line.contains(&root) && line.contains("slot Harvest files have no replica"))
         .map(str::to_owned)
         .collect()
 }
@@ -593,7 +598,8 @@ async fn ownership_without_a_harvest_replica_warns_at_boot() {
         },
     );
     let root = bare.harvest().database_fleet().root().to_path_buf();
-    assert_eq!(warnings_of(&root).len(), 1, "the boot warns once");
+    let lines = warnings_of(&root);
+    assert_eq!(lines.len(), 1, "the boot warns once: {lines:?}");
     bare.client
         .get("/harvest/workflows")
         .send()

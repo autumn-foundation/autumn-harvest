@@ -2328,7 +2328,7 @@ jobs:
       # #2471). Each step uses the same features, so the lane builds the
       # crate once.
       - name: Clippy autumn-harvest-plugin (sqlite feature)
-        run: cargo clippy -p autumn-harvest-plugin --features sqlite,oidc,mcp,webhooks,connectors --lib --test sqlite_plugin --test sqlite_plugin_fleet --test sqlite_plugin_fleet_replica --test sqlite_plugin_fleet_wake --test sqlite_plugin_split --test sqlite_plugin_agent --test sqlite_plugin_slots --test sqlite_plugin_processes --test inbound_pq_tls -- -D warnings
+        run: cargo clippy -p autumn-harvest-plugin --features sqlite,oidc,mcp,webhooks,connectors --lib --test sqlite_plugin --test sqlite_plugin_fleet --test sqlite_plugin_fleet_replica --test sqlite_plugin_fleet_wake --test sqlite_plugin_fleet_takeover --test sqlite_plugin_split --test sqlite_plugin_agent --test sqlite_plugin_slots --test sqlite_plugin_processes --test inbound_pq_tls -- -D warnings
       # The test profile turns on `cfg(test)`, so this step checks the unit
       # tests of the SQLite modules. The step above checks the library only.
       - name: Clippy autumn-harvest-plugin (sqlite feature, unit tests)
@@ -2357,6 +2357,10 @@ jobs:
       # A closed tenant wakes for its next timer or schedule slot. No Docker.
       - name: SQLite plugin fleet wake suite
         run: cargo test -p autumn-harvest-plugin --features sqlite,oidc,mcp,webhooks,connectors --test sqlite_plugin_fleet_wake
+      # A slot file moves to the host that claims its slot range: the
+      # replica, the wake restore and the fence. No Docker.
+      - name: SQLite plugin fleet takeover suite
+        run: cargo test -p autumn-harvest-plugin --features sqlite,oidc,mcp,webhooks,connectors --test sqlite_plugin_fleet_takeover
       # One Harvest file per hash slot of a named slot fleet. No Docker.
       - name: SQLite plugin slots suite
         run: cargo test -p autumn-harvest-plugin --features sqlite,oidc,mcp,webhooks,connectors --test sqlite_plugin_slots

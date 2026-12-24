@@ -1659,7 +1659,8 @@ impl FilesBoot {
                 if let Some(handoff) = handoff {
                     handoff.wait().await?;
                 }
-                start_slots(state, slot, fleet, placement, registry, tick, inbox).await?
+                let files = (fleet, placement);
+                start_slots(state, slot, files, registry, tick, inbox, tenant_replica).await?
             }
         }))
     }
@@ -1796,21 +1797,25 @@ async fn check_layout(
 /// in `slot` for the shutdown hook.
 ///
 /// The slot fleet joins the slot ownership of the app first, so a slot of
-/// another host never opens here.
+/// another host never opens here. Its replication goes in before that, so
+/// each slot file opens with its shipper. See [`slot_replicas`].
 ///
 /// # Errors
 ///
-/// Returns the refusal of the ownership join, or the error of the wake
-/// table DDL.
+/// Returns the refusal of the ownership join or of the replication, or the
+/// error of the wake table DDL.
 async fn start_slots(
     state: &AppState,
     slot: &Mutex<Slot>,
-    fleet: autumn_web::db::fleet::DatabaseFleet,
-    placement: fleet::Placement,
+    (fleet, placement): (autumn_web::db::fleet::DatabaseFleet, fleet::Placement),
     registry: Arc<Registry>,
     tick: Duration,
     inbox: Option<Arc<inbox::Inbox>>,
+    replica: Option<TenantReplica>,
 ) -> autumn_web::AutumnResult<HarvestFleet> {
+    let replicas = slot_replicas(state, &fleet, replica)
+        .await
+        .map_err(AutumnError::service_unavailable_msg)?;
     let loops = slots::SlotLoops::start(state, &fleet)
         .await
         .map_err(AutumnError::service_unavailable_msg)?;
@@ -1825,13 +1830,15 @@ async fn start_slots(
             "harvest.sqlite.slots needs a control database: configure database.url",
         )
     })?;
-    if let Some(warning) = fleet::ownership_warning(fleet.ownership().is_some(), false) {
-        tracing::warn!("{warning}");
+    if let Some(warning) =
+        fleet::ownership_warning(fleet.ownership().is_some(), replicas.is_some(), true)
+    {
+        tracing::warn!(root = %fleet.root().display(), "{warning}");
     }
     if let Some(relay) = &registry.relay {
         relay.set_inbox(Arc::clone(&inbox));
     }
-    let harvest = HarvestFleet::new(fleet, registry, tick, None, wakes.clone(), placement);
+    let harvest = HarvestFleet::new(fleet, registry, tick, replicas, wakes.clone(), placement);
     harvest.set_inbox(Arc::clone(&inbox));
     harvest.install().await;
     harvest
@@ -1856,6 +1863,82 @@ async fn start_slots(
     slot.inbox_sweep = Some(inbox_sweep);
     drop(slot);
     Ok(harvest)
+}
+
+/// The shippers of the slot Harvest files, or `None` when nothing ships.
+///
+/// The slot fleet ships its own files too, under the replica base of the
+/// fleet `harvest`. A request open then restores a missing slot file, and
+/// the Harvest file beside it follows. `[database.fleet] restore_missing`
+/// turns that restore on, as it does for the app fleet.
+///
+/// App code cannot reach the slot fleet. So with
+/// `HarvestPlugin::sqlite_tenant_replica`, the plugin installs the fleet
+/// replication itself. Else `[replication]` gives it, as for the app fleet.
+///
+/// # Errors
+///
+/// Returns the refusal of the fleet replication, or the error of a
+/// replication thread start.
+async fn slot_replicas(
+    state: &AppState,
+    fleet: &autumn_web::db::fleet::DatabaseFleet,
+    explicit: Option<TenantReplica>,
+) -> Result<Option<Arc<replica::Replicas>>, String> {
+    let name = fleet
+        .name()
+        .cloned()
+        .ok_or("the slot fleet has no name, so its replica has no base")?;
+    let app = state.config().database.fleet;
+    let replica = if let Some(explicit) = explicit {
+        let replica = explicit.for_fleet(&name);
+        let restore_missing = app.as_ref().is_some_and(|config| config.restore_missing);
+        let mut replication =
+            replica.fleet_replication(restore_missing, autumn_web::db::DbState::clock(state));
+        if let Some(control) = state.pool() {
+            replication = replication.with_tombstones(Arc::new(
+                autumn_web::db::fleet_tombstones::FleetTombstones::new(
+                    control.clone(),
+                    autumn_web::db::DbState::clock(state),
+                )
+                .for_fleet(Some(name.clone())),
+            ));
+        }
+        let replication = Arc::new(replication);
+        fleet
+            .install_replication(Arc::clone(&replication))
+            .map_err(|_| "the slot fleet already replicates".to_owned())?;
+        replication
+            .spawn_loop()
+            .map_err(|error| format!("cannot start the slot fleet replication thread: {error}"))?;
+        replica
+    } else {
+        let config = slots::replication_config(fleet, app.as_ref())?;
+        match autumn_web::fleet::install_replication(state, fleet, &config) {
+            Ok(autumn_web::fleet::ReplicationInstall::Installed) => {}
+            Ok(_) => return Ok(None),
+            Err(error) => return Err(format!("cannot replicate the slot fleet: {error}")),
+        }
+        let Some(replica) = replica_from_config(state).await else {
+            tracing::warn!(
+                root = %fleet.root().display(),
+                "the slot fleet replicates, but its Harvest files do not ship: no \
+                 [replication] destination reaches the plugin"
+            );
+            return Ok(None);
+        };
+        replica.for_fleet(&name)
+    };
+    let replicas = Arc::new(replica::Replicas::new(
+        replica.clone(),
+        autumn_web::db::DbState::clock(state),
+        fleet.clone(),
+    ));
+    replicas
+        .spawn_loop()
+        .map_err(|error| format!("cannot start the slot Harvest replication thread: {error}"))?;
+    tracing::info!(root = %replica.root(), "slot Harvest files ship with their slot files");
+    Ok(Some(replicas))
 }
 
 /// The inbox on the control database, or `None` with no control database.
@@ -1971,8 +2054,8 @@ async fn start_tenants(
             .fleet
             .as_ref()
             .is_some_and(|config| config.ownership.is_some());
-    if let Some(warning) = fleet::ownership_warning(owned, replicas.is_some()) {
-        tracing::warn!("{warning}");
+    if let Some(warning) = fleet::ownership_warning(owned, replicas.is_some(), false) {
+        tracing::warn!(root = %fleet.root().display(), "{warning}");
     }
     let tenants = HarvestFleet::new(
         fleet,
@@ -2023,7 +2106,8 @@ fn tenant_fleet(
     }
     if replica_set {
         tracing::warn!(
-            "HarvestPlugin::sqlite_tenant_replica has no effect without sqlite_per_tenant"
+            "HarvestPlugin::sqlite_tenant_replica has no effect without sqlite_per_tenant \
+             or sqlite_slots"
         );
     }
     Ok(None)
