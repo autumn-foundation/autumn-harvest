@@ -1668,9 +1668,11 @@ records `harvest.activity.retries{activity, queue}`, and so does a
 heartbeat timeout that retries. A seal at the total deadline, a terminal
 failure and a lost claim record no retry.
 
-A cycle that ends a run records `harvest.workflow.history_size{workflow}`
-with the event count of the closed history, as on Postgres. A canary
-records none. Postgres adds one event for its decision boundary when the
+A cycle that completes, fails or continues a run records
+`harvest.workflow.history_size{workflow}` with the event count of the
+closed history, as a Postgres decision does. A canary records none. A seal
+at a passed deadline and a cancel seal record none. The Postgres timeout
+scan and cancel seal such a run outside a decision, and they record none. Postgres adds one event for its decision boundary when the
 history policy turns boundaries on. Both backends take that reserve from
 `WorkflowHistoryPolicy::decision_boundary_reserve`. This backend writes no
 boundary, and its policy keeps them off, so the reserve here is zero. Each

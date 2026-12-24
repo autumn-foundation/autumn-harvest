@@ -118,8 +118,17 @@ async fn insert_named_running(
 struct TimeoutSpy {
     chain: Mutex<Vec<(String, String)>>,
     run: Mutex<Vec<(String, String)>>,
+    history_size: Mutex<Vec<String>>,
 }
 impl TimeoutSpy {
+    fn history_size_count_for(&self, name: &str) -> usize {
+        self.history_size
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|n| *n == name)
+            .count()
+    }
     fn chain_count_for(&self, name: &str) -> usize {
         self.chain
             .lock()
@@ -149,6 +158,12 @@ impl MetricsRecorder for TimeoutSpy {
             .lock()
             .unwrap()
             .push((workflow_name.to_owned(), queue.to_owned()));
+    }
+    fn record_workflow_history_size(&self, workflow_name: &str, _event_count: u64) {
+        self.history_size
+            .lock()
+            .unwrap()
+            .push(workflow_name.to_owned());
     }
 }
 
@@ -373,6 +388,61 @@ async fn per_run_timeout_increments_run_counter_not_chain() {
         spy.chain_count_for(&wf_name),
         0,
         "chain counter must not fire for a per-run timeout"
+    );
+}
+
+// The scan seals a run outside a decision. Only a decision that ends a run
+// records `harvest.workflow.history_size`, so the scan records none. The
+// SQLite twin is `a_deadline_seal_records_no_history_size`.
+#[tokio::test]
+async fn a_timeout_scan_records_no_history_size() {
+    let (url, _c) = setup_test_database_url_or_env().await;
+    let mut conn = connect(&url).await;
+
+    let wf_name = format!("scan_size_{}", Uuid::new_v4().simple());
+    let exec_id = insert_named_running(&mut conn, &wf_name, "wf-1").await;
+    diesel::update(harvest_workflow_executions::table.find(exec_id.as_uuid()))
+        .set(
+            harvest_workflow_executions::deadline_at
+                .eq(Some(Timestamp::now() - SignedDuration::from_secs(1)).to_diesel()),
+        )
+        .execute(&mut conn)
+        .await
+        .expect("set past per-run deadline");
+
+    let spy = TimeoutSpy::default();
+    timeout::enforce_workflow_execution_timeouts(&mut conn, &spy)
+        .await
+        .expect("scan");
+    assert_eq!(load_state(&mut conn, exec_id).await, "TIMED_OUT");
+    assert_eq!(spy.run_count_for(&wf_name), 1, "the scan sealed this run");
+    assert_eq!(
+        spy.history_size_count_for(&wf_name),
+        0,
+        "a timeout seal is not a decision"
+    );
+}
+
+// A cancel seals a run at once, outside a decision, so it records no
+// history size. The SQLite twins are `a_cancel_seal_records_no_history_size`
+// and `a_cancel_in_the_retry_backoff_records_no_history_size`.
+#[tokio::test]
+async fn a_cancel_records_no_history_size() {
+    let (url, _c) = setup_test_database_url_or_env().await;
+    let mut conn = connect(&url).await;
+
+    let wf_name = format!("cancel_size_{}", Uuid::new_v4().simple());
+    let exec_id = insert_named_running(&mut conn, &wf_name, "wf-1").await;
+
+    let spy = TimeoutSpy::default();
+    autumn_harvest::execution::cancel_workflow_execution(&mut conn, exec_id, "stop", &spy)
+        .await
+        .expect("cancel");
+    assert_eq!(load_state(&mut conn, exec_id).await, "CANCELLED");
+    assert_eq!(
+        spy.history_size_count_for(&wf_name),
+        0,
+        "a cancel seal is not a decision"
     );
 }
 

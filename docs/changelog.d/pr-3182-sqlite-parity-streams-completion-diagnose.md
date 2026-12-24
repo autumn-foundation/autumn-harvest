@@ -2005,7 +2005,12 @@ transition or deferral, no `harvest.activity.retries`, no
 `harvest.workflow.history_size` and no `harvest.dlq.entries`. Its
 offloader also recorded `harvest.payload.offloaded` on its own recorder,
 not on the recorder of the runtime. Postgres records each one. Now the
-SQLite runtime records them at the same steps, with the same labels. The
+SQLite runtime records them at the same steps. Two records differ. Each
+`queue` label of the panic, retry and debounce fire counters is `default`
+on SQLite, as for its other engine metrics. Postgres names the queue of
+the task or the run there. SQLite counts `harvest.workflow.debounced` in
+`admit_start`, so a direct call counts too. Postgres counts it only at its
+HTTP start route. The
 panic, breaker and debounce rules moved to `autumn_harvest::telemetry`,
 and the boundary reserve moved to `WorkflowHistoryPolicy`. Both backends
 use them. The saga counters already matched, and their twins prove it.
@@ -2026,3 +2031,16 @@ breaker or retry metric. Tests:
 `a_history_cap_failure_records_its_history_size`,
 `each_requeued_retry_records_the_retry_counter` and
 `the_scrape_renders_the_dead_letter_depth`.
+
+**SQLite records the history size only for a decision.** SQLite recorded
+`harvest.workflow.history_size` for each cycle that ended a run. That
+included a seal at a passed deadline, a cancel of a retry in its backoff
+and a cancel seal. Postgres records the gauge only for a decision that
+ends a run and for a history cap failure. Its timeout scan and its cancel
+record none. Now SQLite records the gauge only for a completed, failed or
+continued run, as Postgres does. Tests:
+`a_deadline_seal_records_no_history_size`,
+`a_cancel_in_the_retry_backoff_records_no_history_size` and
+`a_cancel_seal_records_no_history_size` on SQLite, with the Postgres twins
+`a_timeout_scan_records_no_history_size` and
+`a_cancel_records_no_history_size`.

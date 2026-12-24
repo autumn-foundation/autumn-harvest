@@ -130,8 +130,11 @@ impl SqliteRuntime {
     /// duration of each cycle. This runtime drives a waiting run on each
     /// pass, so it records only the cycle that ends the run.
     ///
-    /// The cycle also records `harvest.workflow.history_size`, as the
-    /// Postgres worker does for each decision that ends a run.
+    /// A completed, failed or continued run also records
+    /// `harvest.workflow.history_size`, as the Postgres worker does for each
+    /// decision that ends a run. A timeout seal and a cancel seal record no
+    /// size. The Postgres timeout scan and cancel seal such a run outside a
+    /// decision, and they record none.
     ///
     /// A canary probe records only `harvest.canary.*`, as on Postgres. A
     /// completed probe records its success and its round trip. A failed
@@ -167,7 +170,9 @@ impl SqliteRuntime {
             end.elapsed.as_secs_f64(),
             status,
         );
-        self.record_history_size(exec, workflow_name);
+        if ends_in_a_decision(status) {
+            self.record_history_size(exec, workflow_name);
+        }
         // A continue-as-new also counts on its own counter, as the Postgres
         // worker counts it beside the duration.
         if matches!(status, WorkflowStatus::ContinuedAsNew) {
@@ -177,8 +182,19 @@ impl SqliteRuntime {
     }
 }
 
+/// Whether a Postgres decision can end a run with `status`.
+///
+/// A Postgres decision completes, fails or continues a run. The timeout
+/// scan, the cancel and the terminate seal a run outside a decision.
+const fn ends_in_a_decision(status: WorkflowStatus) -> bool {
+    matches!(
+        status,
+        WorkflowStatus::Completed | WorkflowStatus::Failed | WorkflowStatus::ContinuedAsNew
+    )
+}
+
 impl SqliteRuntime {
-    /// Record `harvest.workflow.history_size` for a run that a cycle ended.
+    /// Record `harvest.workflow.history_size` for a run that a decision ended.
     ///
     /// The size is the count of events in the closed history. The Postgres
     /// worker counts the events that its terminal batch reaches, so the two
