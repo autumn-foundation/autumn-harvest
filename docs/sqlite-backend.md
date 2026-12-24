@@ -539,8 +539,29 @@ A lift of an unknown or lifted gate returns `false` and changes nothing.
 
 The gates are rows of the Harvest file, so a gate survives a reopen. Each
 start producer reads the active gates in its start transaction. The match
-is the Postgres `check_admission`. A run on this backend has the queue
-`default`. Its shard is the slot of a slot file, else 0. An `owner` gate
+is the Postgres `check_admission`. A `queue` gate matches the task queue
+of the new run, as Postgres matches the resolved queue of each producer:
+
+- A start, a signal-with-start, an update-with-start and a held start
+  take the queue of the call, else `default`. A batch item takes
+  `default`. A DAG trigger takes the declared queue of the DAG, else
+  `default`.
+- A rerun and a fork take the queue of their source.
+- A schedule slot, a manual trigger and a backfill slot take the queue of
+  the schedule. The schedule row of a DAG takes the declared queue of the
+  DAG, else `default`, as the Postgres row does. An operator cadence on an
+  on-demand DAG keeps that queue. So a slot, a backfill slot and a trigger
+  of one DAG match the gates of one queue.
+- A completion trigger and its outbox relay take the queue of the trigger.
+  A trigger with no queue takes the queue of the schedule of its target
+  type, else `default`. The target run gets the same queue. The trigger
+  reads the schedule in its own file first. Slot mode keeps each workflow
+  schedule in the file of the default slot. So a miss in another file reads
+  that file through the fleet probe, as Postgres reads the default shard. A
+  default slot of another host cannot be read, so such a trigger takes
+  `default`.
+
+The shard is the slot of a slot file, else 0. An `owner` gate
 matches the `owner` of the workflow type, or of the DAG. The expiry uses
 the wall clock. The cap is `MAX_ACTIVE_GATES` active gates, and a blank
 reason is refused.
@@ -3865,11 +3886,10 @@ implementation does not ship. The silent gaps follow the list.
   outliers. A run takes no fairness key and no priority, so the claim
   reads no fairness weight and `PATCH /tasks/{id}` answers `501`. The
   eligibility routes answer `501` too.
-- Sharding and the last Vantage pages: #2949. The build routing page and
-  the reset, update and agent answer forms of the run page answer `501`.
-  The schedule, schedule run history, backfill, DAG, timeline,
-  dead-letter, workers and admission gate pages serve, with the cancel,
-  terminate, pause, resume and signal forms. The runtime stores,
+- Sharding: #2949. Each Vantage page serves. The schedule, schedule run
+  history, backfill, DAG, timeline, dead-letter, workers, admission gate
+  and build routing pages serve, with the cancel, terminate, pause,
+  resume, signal, reset, update and agent answer forms. The runtime stores,
   replays and redrives dead letters, and the plugin serves their routes.
   Slot mode places each start on a slot file, from each start surface. It
   routes an exec id and a by-id lookup to their file. A list, the count,
@@ -3887,8 +3907,6 @@ Postgres applies the jitter of a retry policy, and this backend waits the
 base delay. `GET /admin/preflight` runs
 a subset of the Postgres checks. These gaps have no child issue yet, so they
 cite the epic.
-
-The `queue_name` of a completion trigger is accepted and ignored (#2948).
 
 ### The parity guard (issue #2942)
 

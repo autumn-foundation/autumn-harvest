@@ -139,34 +139,34 @@ pub struct WorkflowSignalForm {
 
 /// The Vantage answer form of an agent wait (issue #2972).
 #[derive(Debug, Deserialize)]
-pub(super) struct WorkflowAnswerForm {
+pub struct WorkflowAnswerForm {
     /// The signal name of the wait, such as `tool_approval:0:0:c1`.
-    pub(super) signal_name: String,
+    pub signal_name: String,
     /// The answer as JSON text.
     #[serde(default)]
-    pub(super) payload: Option<String>,
+    pub payload: Option<String>,
     /// An optional caller key. The route stores it under `agent_answer:`.
     #[serde(default)]
-    pub(super) idempotency_key: Option<String>,
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
-pub(super) struct WorkflowResetForm {
+pub struct WorkflowResetForm {
     /// Raw submitted text, not `i64`. A malformed value must reach the
     /// handler as text. It then redisplays as a flash error, instead of
     /// aborting the request at the `Form` extractor. See
     /// `parse_reset_to_event_id`.
     #[serde(default)]
-    pub(super) reset_to_event_id: String,
+    pub reset_to_event_id: String,
     #[serde(default)]
-    pub(super) reason: Option<String>,
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
-pub(super) struct WorkflowTriggerUpdateForm {
-    pub(super) update_name: String,
+pub struct WorkflowTriggerUpdateForm {
+    pub update_name: String,
     #[serde(default)]
-    pub(super) payload: Option<String>,
+    pub payload: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -297,8 +297,9 @@ impl From<&BuildRoutingListParams> for BuildRoutingActionEcho {
     }
 }
 
+/// The "Set Build Policy" form.
 #[derive(Debug, Deserialize)]
-pub(super) struct BuildRoutingSetPolicyForm {
+pub struct BuildRoutingSetPolicyForm {
     pub(super) queue_name: String,
     pub(super) build_id: String,
     #[serde(default)]
@@ -359,15 +360,18 @@ pub(super) fn set_policy_failure_redirect(
     )
 }
 
+/// The declare form and the revoke form of a compat pair.
 #[derive(Debug, Deserialize)]
-pub(super) struct BuildRoutingCompatForm {
+pub struct BuildRoutingCompatForm {
     pub(super) build_id: String,
     pub(super) compatible_with: String,
 }
 
+/// The retire check form.
 #[derive(Debug, Deserialize)]
-pub(super) struct BuildRoutingRetireForm {
-    pub(super) build_id: String,
+pub struct BuildRoutingRetireForm {
+    /// The build to check.
+    pub build_id: String,
 }
 
 #[derive(Debug, Deserialize)]

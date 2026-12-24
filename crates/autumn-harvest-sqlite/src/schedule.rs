@@ -1890,6 +1890,34 @@ pub fn load_manual(conn: &Connection, workflow_name: &str) -> SqliteResult<Optio
     }))
 }
 
+/// The task queue of the schedule `workflow_name`, or `None` when the file
+/// holds no such row.
+///
+/// The read takes the effective value of the row and no payload column. So
+/// a read only connection with no codec can run it. A completion trigger
+/// reads it in its own file and in the file of the default slot.
+///
+/// # Errors
+///
+/// Returns a persistence error, or a corrupt row error for a value that
+/// does not parse.
+pub fn stored_queue(conn: &Connection, workflow_name: &str) -> SqliteResult<Option<String>> {
+    let row = conn
+        .prepare_cached(
+            "SELECT schedule_json, effective_json FROM harvest_schedules \
+             WHERE workflow_name = ?1",
+        )?
+        .query_row([workflow_name], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })
+        .optional()?;
+    row.map(|(spec, effective)| {
+        effective_of(workflow_name, effective.as_deref(), &parse_spec(&spec)?)
+            .map(|cfg| cfg.queue_name)
+    })
+    .transpose()
+}
+
 /// Count one more run of the schedule `workflow_name`, for a manual
 /// trigger.
 ///

@@ -53,6 +53,20 @@ async fn settlement_workflow(ctx: &WorkflowContext, _n: Value) -> Result<Value, 
     ctx.wait_for_signal("go").await.map_err(|e| e.to_string())
 }
 
+/// Waits for the answer of one tool approval, then returns it.
+#[workflow]
+async fn ui_approval_wait(ctx: &WorkflowContext, _n: Value) -> Result<Value, String> {
+    ctx.wait_for_signal("tool_approval:0:0:c1")
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// An update of `invoice_workflow`. It echoes its request.
+#[update(workflow = "invoice_workflow")]
+async fn bump(_ctx: &WorkflowContext, req: Value) -> Result<Value, String> {
+    Ok(req)
+}
+
 /// The attempts of `ui_charge_card`. Only the timeline test runs it.
 static CHARGE_ATTEMPTS: AtomicU32 = AtomicU32::new(0);
 
@@ -133,10 +147,12 @@ fn plugin() -> HarvestPlugin {
             ui_report,
             invoice_workflow,
             settlement_workflow,
-            ui_timed
+            ui_timed,
+            ui_approval_wait
         ])
         .dags(dags![ui_linear, nightly_etl, hourly_sync])
         .activities(activities![charge_card, ui_step_a, ui_step_b, ui_step_c])
+        .updates(updates![bump])
         .api("/harvest")
 }
 
@@ -942,7 +958,6 @@ async fn ui_dead_letters_summary_invalid_group_by_returns_400() {
 
 /// Twin of `vantage_and_dlq_mutations_reject_cross_site_post`. Each post
 /// carries neither `Origin` nor `Sec-Fetch-Site`, as a hostile form does.
-/// The build-routing family is not served on this backend yet.
 #[tokio::test(flavor = "multi_thread")]
 async fn vantage_mutations_reject_cross_site_post() {
     let dir = tempfile::tempdir().unwrap();
@@ -958,6 +973,7 @@ async fn vantage_mutations_reject_cross_site_post() {
         ),
         ("schedule", format!("/ui/schedules/{placeholder}/pause")),
         ("bulk", "/ui/schedules/bulk-pause".to_owned()),
+        ("build-routing", "/ui/build-routing/set-policy".to_owned()),
     ];
     for (family, path) in targets {
         let response = client
@@ -1556,4 +1572,466 @@ async fn ui_schedules_drilldown_auth_matches_the_api_routes() {
     assert_eq!(runs.status, 401, "{runs:?}");
     let backfill = get(&client, &format!("/ui/schedules/{id}/backfill")).await;
     assert_eq!(backfill.status, 404, "{backfill:?}");
+}
+
+// ── The reset, update and answer forms of the run page ───────────────────────
+
+/// The events of the run `exec`, from the JSON history route.
+async fn history_of(client: &TestClient, exec: &str) -> Vec<Value> {
+    let read = get(client, &format!("/workflows/{exec}/history")).await;
+    assert_eq!(read.status, 200, "{read:?}");
+    let body = read.json();
+    body["events"]
+        .as_array()
+        .or_else(|| body.as_array())
+        .cloned()
+        .unwrap_or_else(|| panic!("no events: {body}"))
+}
+
+/// The events of the run `exec` that name `name`.
+async fn naming(client: &TestClient, exec: &str, name: &str) -> usize {
+    history_of(client, exec)
+        .await
+        .iter()
+        .filter(|event| event.to_string().contains(name))
+        .count()
+}
+
+/// Send `go` to the run `exec`, wait for it to complete, then replay it.
+async fn finish_and_replay(client: &TestClient, exec: &str) {
+    let sent = post(client, &format!("/workflows/{exec}/signal/go"), &json!({})).await;
+    assert_eq!(sent.status, 202, "{sent:?}");
+    wait_state(client, exec, "COMPLETED").await;
+    assert_replays(client, exec, __autumn_workflow_info_invoice_workflow()).await;
+}
+
+/// The admin run page shows the reset, update and answer forms, as on
+/// Postgres.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_run_page_shows_the_reset_update_and_answer_forms() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let exec = start(&client, "invoice_workflow").await;
+    wait_state(&client, &exec, "RUNNING").await;
+    let html = get(&client, &format!("/ui/workflows/{exec}")).await;
+    assert_eq!(html.status, 200, "{html:?}");
+    for action in ["reset", "trigger-update", "agent-answers/approval"] {
+        assert!(
+            html.text.contains(&format!("action=\"{exec}/{action}\"")),
+            "{action}: {html:?}"
+        );
+    }
+    for kind in ["authorization", "demotion", "reconcile", "undo"] {
+        assert!(
+            html.text
+                .contains(&format!("formaction=\"{exec}/agent-answers/{kind}\"")),
+            "{kind}: {html:?}"
+        );
+    }
+}
+
+/// Twin of `detail_page_reset_action_redirects_with_flash`. The reset
+/// starts a new run, and its history replays.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_reset_form_resets_the_run_and_redirects_with_a_flash() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let exec = start(&client, "invoice_workflow").await;
+    wait_state(&client, &exec, "RUNNING").await;
+    let reset = post_form(
+        &client,
+        &format!("/ui/workflows/{exec}/reset"),
+        "reset_to_event_id=1&reason=rollback",
+    )
+    .await;
+    assert_eq!(reset.status, 303, "{reset:?}");
+    let location = reset.location.unwrap_or_default();
+    let prefix = format!("../../workflows/{exec}?flash=Reset%20complete");
+    assert!(location.starts_with(&prefix), "{location}");
+    let new_exec = location[location.len() - 36..].to_owned();
+    assert_ne!(new_exec, exec);
+    finish_and_replay(&client, &new_exec).await;
+
+    let rows = audit_rows(&client, autumn_harvest::audit::OP_WORKFLOW_RESET).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["source"], "ui", "{rows:?}");
+    assert_eq!(rows[0]["status"], "succeeded", "{rows:?}");
+    assert_eq!(rows[0]["route_or_command"], "POST /workflows/{id}/reset");
+    assert_eq!(rows[0]["target_id"], exec.as_str());
+}
+
+/// Twins of the two invalid event number tests of the Postgres reset form.
+/// A bad value renders the page with the typed values and writes a failed
+/// audit row.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_reset_form_with_an_invalid_event_number_renders_the_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let exec = start(&client, "invoice_workflow").await;
+    wait_state(&client, &exec, "RUNNING").await;
+    let page = post_form(
+        &client,
+        &format!("/ui/workflows/{exec}/reset"),
+        "reset_to_event_id=not-a-number&reason=rollback+after+incident",
+    )
+    .await;
+    assert_eq!(page.status, 200, "{page:?}");
+    for needle in [
+        "invalid event number",
+        "expected a whole number",
+        r#"name="reset_to_event_id" required placeholder="1" value="not-a-number""#,
+        "rollback after incident",
+        r#"<details style="display:inline-block" open"#,
+        r#"<base href="..">"#,
+    ] {
+        assert!(page.text.contains(needle), "{needle}: {page:?}");
+    }
+    let rows = audit_rows(&client, autumn_harvest::audit::OP_WORKFLOW_RESET).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["status"], "failed", "{rows:?}");
+    assert_eq!(rows[0]["source"], "ui", "{rows:?}");
+}
+
+/// The update form runs the update and goes back with a flash. A payload
+/// that is not JSON and an unknown update render the page with the typed
+/// values. Each post writes one `workflow.update` row with the source `ui`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_update_form_admits_an_update_and_renders_a_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let exec = start(&client, "invoice_workflow").await;
+    wait_state(&client, &exec, "RUNNING").await;
+    let path = format!("/ui/workflows/{exec}/trigger-update");
+
+    let admitted = post_form(&client, &path, "update_name=bump&payload=%7B%22n%22%3A1%7D").await;
+    assert_eq!(admitted.status, 303, "{admitted:?}");
+    assert_eq!(
+        admitted.location.as_deref(),
+        Some(format!("../../workflows/{exec}?flash=Update%20%27bump%27%20admitted").as_str())
+    );
+
+    let bad = post_form(&client, &path, "update_name=bump&payload=%7Bnot+json").await;
+    assert_eq!(bad.status, 200, "{bad:?}");
+    assert!(bad.text.contains("Invalid JSON payload"), "{bad:?}");
+    assert!(bad.text.contains("{not json"), "{bad:?}");
+
+    let unknown = post_form(&client, &path, "update_name=nope&payload=").await;
+    assert_eq!(unknown.status, 200, "{unknown:?}");
+    assert!(unknown.text.contains("nope"), "{unknown:?}");
+
+    let rows = audit_rows(&client, "workflow.update").await;
+    let statuses: Vec<&str> = rows
+        .iter()
+        .map(|row| row["status"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|status| **status == "succeeded")
+            .count(),
+        1,
+        "{rows:?}"
+    );
+    for row in &rows {
+        assert_eq!(row["source"], "ui", "{row}");
+        assert_eq!(
+            row["route_or_command"],
+            "POST /workflows/{id}/trigger-update"
+        );
+    }
+    finish_and_replay(&client, &exec).await;
+}
+
+/// Twin of `answer_form_answers_an_approval_for_an_admin_session`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_answer_form_answers_an_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let exec = start(&client, "ui_approval_wait").await;
+    wait_state(&client, &exec, "RUNNING").await;
+    let path = format!("/ui/workflows/{exec}/agent-answers/approval");
+
+    let mismatch = post_form(
+        &client,
+        &path,
+        "signal_name=tool_authorization%3A0%3A0%3A0%3Ac1&payload=%7B%22verdict%22%3A%22approve%22%7D",
+    )
+    .await;
+    assert_eq!(mismatch.status, 200, "{mismatch:?}");
+    assert!(
+        mismatch.text.contains("'authorization' kind"),
+        "{mismatch:?}"
+    );
+    assert!(
+        mismatch.text.contains(r#"<base href="../..">"#),
+        "{mismatch:?}"
+    );
+    assert!(
+        mismatch
+            .text
+            .contains(r#"value="tool_authorization:0:0:0:c1""#),
+        "{mismatch:?}"
+    );
+
+    let not_json = post_form(
+        &client,
+        &path,
+        "signal_name=tool_approval%3A0%3A0%3Ac1&payload=approve",
+    )
+    .await;
+    assert_eq!(not_json.status, 200, "{not_json:?}");
+    assert!(
+        not_json.text.contains("the answer is not JSON"),
+        "{not_json:?}"
+    );
+    assert_eq!(naming(&client, &exec, "tool_approval:0:0:c1").await, 0);
+
+    let body = "signal_name=tool_approval%3A0%3A0%3Ac1\
+         &payload=%7B%22verdict%22%3A%22approve%22%2C%22extra%22%3A1%7D&idempotency_key=k1";
+    let answered = post_form(&client, &path, body).await;
+    assert_eq!(answered.status, 303, "{answered:?}");
+    let location = answered.location.unwrap_or_default();
+    assert!(
+        location.starts_with(&format!("../../../workflows/{exec}?flash=Answer")),
+        "{location}"
+    );
+    wait_state(&client, &exec, "COMPLETED").await;
+    let run = get(&client, &format!("/workflows/{exec}")).await.json();
+    assert_eq!(
+        run["execution"]["output"],
+        json!({ "verdict": "approve" }),
+        "the decoded answer lands: {run}"
+    );
+    assert_eq!(naming(&client, &exec, "tool_approval:0:0:c1").await, 1);
+    assert_replays(&client, &exec, __autumn_workflow_info_ui_approval_wait()).await;
+
+    let rows = audit_rows(&client, autumn_harvest::audit::OP_WORKFLOW_AGENT_ANSWER).await;
+    assert_eq!(rows.len(), 3, "one row per request: {rows:?}");
+    for row in &rows {
+        assert_eq!(row["source"], "ui", "{row}");
+    }
+    let summaries: Vec<&str> = rows
+        .iter()
+        .filter_map(|row| row["error_summary"].as_str())
+        .collect();
+    assert!(summaries.contains(&"answer_kind_mismatch"), "{rows:?}");
+    assert!(summaries.contains(&"undecodable_answer"), "{rows:?}");
+    assert!(
+        rows.iter().any(|row| row["status"] == "succeeded"
+            && row["route_or_command"].as_str().is_some_and(
+                |route| route.ends_with("/agent-answers/approval/tool_approval:0:0:c1")
+            )),
+        "{rows:?}"
+    );
+}
+
+/// Twin of `answer_form_is_refused_for_a_non_admin_session`. Outside `dev`,
+/// an anonymous caller never sees the answer form, and its post is a `401`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_answer_form_is_refused_for_a_non_admin() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app_with(dir.path(), "test");
+    let bogus = uuid::Uuid::new_v4();
+    for kind in ["approval", "authorization"] {
+        let refused = post_form(
+            &client,
+            &format!("/ui/workflows/{bogus}/agent-answers/{kind}"),
+            "signal_name=tool_approval%3A0%3A0%3Ac1&payload=%7B%22verdict%22%3A%22approve%22%7D",
+        )
+        .await;
+        assert_eq!(refused.status, 401, "{kind}: {refused:?}");
+    }
+}
+
+// ── Build routing ────────────────────────────────────────────────────────────
+
+/// Twins of `build_routing_page_is_reachable_via_nav` and
+/// `build_routing_empty_state_shows_docs_link`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_build_routing_page_renders_the_empty_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let page = get(&client, "/ui/build-routing").await;
+    assert_eq!(page.status, 200, "{page:?}");
+    for needle in ["Build Routing", "workers", "schedules", "dead-letters"] {
+        assert!(page.text.contains(needle), "{needle}: {page:?}");
+    }
+    assert!(
+        page.text.contains("safe-deploy") || page.text.contains("No build routing configured"),
+        "{page:?}"
+    );
+    let flashed = get(
+        &client,
+        "/ui/build-routing?flash=Policy%20updated%20successfully",
+    )
+    .await;
+    assert!(
+        flashed.text.contains("Policy updated successfully"),
+        "{flashed:?}"
+    );
+}
+
+/// The build routing forms set a policy, declare and revoke a compat pair
+/// and check a retire, as on Postgres. Each write lands on the JSON routes
+/// and writes one audit row with the actor `ui` and the source `ui`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_build_routing_forms_write_the_routing_and_audit() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+
+    let set = post_form(
+        &client,
+        "/ui/build-routing/set-policy",
+        "queue_name=default&build_id=sha-v2&deployment_name=prod-v2",
+    )
+    .await;
+    assert_eq!(set.status, 303, "{set:?}");
+    assert_eq!(
+        set.location.as_deref(),
+        Some(
+            "../build-routing?flash=Build%20policy%20for%20queue%20%27default%27%20set%20to%20%27sha-v2%27"
+        )
+    );
+    let declared = post_form(
+        &client,
+        "/ui/build-routing/declare-compat",
+        "build_id=sha-v2&compatible_with=sha-v1",
+    )
+    .await;
+    assert_eq!(declared.status, 303, "{declared:?}");
+    assert!(
+        declared
+            .location
+            .as_deref()
+            .is_some_and(|to| to.starts_with("../build-routing?flash=Declared")),
+        "{declared:?}"
+    );
+
+    let page = get(&client, "/ui/build-routing").await;
+    assert_eq!(page.status, 200, "{page:?}");
+    for needle in [
+        "sha-v2",
+        "sha-v1",
+        "prod-v2",
+        "default",
+        "set-policy",
+        "declare-compat",
+        "Compatibility",
+        "Revoke",
+    ] {
+        assert!(page.text.contains(needle), "{needle}: {page:?}");
+    }
+    let routing = get(&client, "/admin/build-routing").await.json();
+    assert_eq!(routing["policies"][0]["build_id"], "sha-v2", "{routing}");
+
+    let revoked = post_form(
+        &client,
+        "/ui/build-routing/revoke-compat",
+        "build_id=sha-v2&compatible_with=sha-v1",
+    )
+    .await;
+    assert_eq!(revoked.status, 303, "{revoked:?}");
+    assert!(
+        revoked
+            .location
+            .as_deref()
+            .is_some_and(|to| to.contains("Revoked%20compatibility")),
+        "{revoked:?}"
+    );
+    let compat = get(&client, "/admin/build-routing/compat").await.json();
+    assert_eq!(compat["entries"], json!([]), "{compat}");
+
+    let retire = post_form(&client, "/ui/build-routing/retire", "build_id=sha-v1").await;
+    assert_eq!(retire.status, 303, "{retire:?}");
+    assert!(
+        retire
+            .location
+            .as_deref()
+            .is_some_and(|to| to.contains("safe%20to%20retire")),
+        "{retire:?}"
+    );
+
+    assert_one_ui_audit_row(
+        &client,
+        autumn_harvest::audit::OP_BUILD_POLICY_SET,
+        "POST /ui/build-routing/set-policy",
+    )
+    .await;
+    assert_one_ui_audit_row(
+        &client,
+        autumn_harvest::audit::OP_BUILD_COMPAT_DECLARE,
+        "POST /ui/build-routing/declare-compat",
+    )
+    .await;
+    assert_one_ui_audit_row(
+        &client,
+        autumn_harvest::audit::OP_BUILD_COMPAT_REVOKE,
+        "POST /ui/build-routing/revoke-compat",
+    )
+    .await;
+}
+
+/// A set policy form with an empty queue goes back to the page with the
+/// error and the entered values, as on Postgres.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_build_routing_set_policy_with_an_empty_queue_echoes_the_form() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let empty = post_form(
+        &client,
+        "/ui/build-routing/set-policy",
+        "queue_name=&build_id=sha-v3",
+    )
+    .await;
+    assert_eq!(empty.status, 303, "{empty:?}");
+    assert!(
+        empty
+            .location
+            .as_deref()
+            .is_some_and(|to| to.contains("must%20not%20be%20empty")),
+        "{empty:?}"
+    );
+
+    let to = empty.location.unwrap();
+    let to = to
+        .strip_prefix("../")
+        .expect("a redirect relative to the form");
+    let echoed = get(&client, &format!("/ui/{to}")).await;
+    assert_eq!(echoed.status, 200, "{echoed:?}");
+    assert!(echoed.text.contains("sha-v3"), "{echoed:?}");
+    assert!(echoed.text.contains("must not be empty"), "{echoed:?}");
+}
+
+/// Assert one succeeded audit row of `operation` on `route`, with the actor
+/// and the source `ui`.
+async fn assert_one_ui_audit_row(client: &TestClient, operation: &str, route: &str) {
+    let rows = audit_rows(client, operation).await;
+    let ui: Vec<&Value> = rows
+        .iter()
+        .filter(|row| row["route_or_command"] == route)
+        .collect();
+    assert_eq!(ui.len(), 1, "{operation}: {rows:?}");
+    assert_eq!(ui[0]["source"], "ui", "{operation}: {rows:?}");
+    assert_eq!(ui[0]["actor"], "ui", "{operation}: {rows:?}");
+    assert_eq!(ui[0]["status"], "succeeded", "{operation}: {rows:?}");
+}
+
+/// The build routing forms need an admin, as on Postgres. The page stays
+/// open.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_build_routing_forms_require_admin() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app_with(dir.path(), "test");
+    for (path, body) in [
+        ("set-policy", "queue_name=default&build_id=sha-v2"),
+        ("declare-compat", "build_id=sha-v2&compatible_with=sha-v1"),
+        ("revoke-compat", "build_id=sha-v2&compatible_with=sha-v1"),
+        ("retire", "build_id=sha-v1"),
+    ] {
+        let refused = post_form(&client, &format!("/ui/build-routing/{path}"), body).await;
+        assert_eq!(refused.status, 401, "{path}: {refused:?}");
+    }
+    let page = get(&client, "/ui/build-routing").await;
+    assert_eq!(page.status, 200, "{page:?}");
 }

@@ -2390,8 +2390,18 @@ same way.
 - `DELETE /admin/gates/{id}` answers `{"lifted": true}`. A lift of an
   unknown or lifted gate answers `{"lifted": false}` with no audit row.
 
-A run on this backend has the queue `default`, so a gate of another queue
-never matches. Its shard is the slot of a slot file, else 0. A blocked start, signal-with-start,
+A `queue` gate matches the task queue of the new run, as on Postgres. A
+start takes the `queue` of its body, else `default`. A schedule producer
+takes the queue of the schedule, and a rerun or a fork the queue of its
+source. A completion trigger takes the queue of the trigger, else the
+queue of the schedule of its target. In slot mode that schedule is in the
+default slot file, and a trigger of another slot file reads it there, as
+Postgres reads the default shard. With ownership on, a default slot of
+another host cannot be read, so such a trigger takes `default`. A DAG
+schedule takes the declared queue of the DAG, an operator cadence
+included. A gate on `billing` refuses a start
+on `billing` and admits a start on `default`. Its shard is the slot of a
+slot file, else 0. A blocked start, signal-with-start,
 update-with-start, rerun or fork answers the Postgres `503` body with
 `gate_id` and `reason`. A blocked schedule trigger or DAG trigger answers
 `503` with the gate text and adds a failed audit row. A backfill fails
@@ -2717,9 +2727,15 @@ it under `{path}/tenants/{key}/ui`:
   children, and its history in pages of 100 events. It links to the JSON
   routes and to the timeline. When an archiver is set, the `404` page of a
   missing run links an admin to its archive.
-- The action forms of the run page: cancel, terminate, pause, resume and
-  signal. Terminate needs an admin. Each form post goes back to the run
-  page with a flash, and audits with the source `ui`.
+- The action forms of the run page: cancel, terminate, pause, resume,
+  signal, reset, update and agent answer. Terminate and the answer form
+  need an admin, and only an admin sees the answer form. Each form post
+  goes back to the run page with a flash, and audits with the source `ui`.
+  A refused signal, reset, update or answer renders the page with the
+  typed values.
+- The update form runs the update in the request, as the update route of
+  this backend does. So the flash says that the update is admitted after
+  its handler ran. An update with no handler is refused on the page.
 - `ui/workflows/{id}/timeline`: the Gantt chart of the run.
 - `ui/workflows/{id}/archived-history`: the archived history of a run that
   retention removed, with its first 1,000 events. It is an admin page, and
@@ -2747,17 +2763,18 @@ it under `{path}/tenants/{key}/ui`:
   needs an admin. It lifts the gate with the actor `ui`, writes the
   Postgres audit row and goes back to the list.
 - `ui/assets/live.js`: the live refresh script of the Postgres pages.
+- `ui/build-routing`: the build policies, the reachability and the compat
+  pairs of every file, with the queues and the pairs that the files
+  disagree on. The set policy, declare, revoke and retire forms need an
+  admin. Each form writes every file through the writes of the JSON
+  routes, writes the Postgres audit row with the actor and the source `ui`,
+  and goes back to the page.
 
 The pages render with the Postgres render functions, so the two backends
 show the same markup. A list reads every file of a slot fleet, and a page
 of one run or one schedule reads the file that holds it. A form post
 passes the same-origin check and the #1802 mutation gate, as on Postgres.
 `maud` escapes every stored value.
-
-These Postgres pages do not serve here yet, and answer `501`: the build
-routing page, and the reset, update and agent answer forms of the run
-page.
-The shared navigation still links to the build routing page.
 
 ### Where the contract differs
 

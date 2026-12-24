@@ -7,7 +7,9 @@
 //! These tests mirror `completion_triggers_integration.rs` of the plugin
 //! crate, and the completion-trigger tests of `start_source_tests.rs`,
 //! `run_defaults_start_paths_tests.rs` and `fork_tests.rs` of the core
-//! crate. One file holds every run, so the cross-shard tests have no twin.
+//! crate. One file holds every run, so most cross-shard tests have no twin.
+//! [`Fixture::in_slot_fleet`] adds the file of a default slot for the
+//! schedule queue of a target.
 //! Each history here replays on the core `WorkflowReplayer`.
 //!
 //! [`admission`] holds the twins of the admission gate and the supersede
@@ -34,11 +36,14 @@ use autumn_harvest::prelude::*;
 use autumn_harvest::reset_plan::{ResetSignalReapplyPolicy, WorkflowResetRequest};
 use autumn_harvest::run_default_rules::RunDefaultChange;
 use autumn_harvest::run_defaults::RunDefaultPatch;
+use autumn_harvest::shard::ShardRouter;
 use autumn_harvest::telemetry::{MetricsRecorder, WorkflowStatus};
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+use autumn_harvest::types::ShardId;
 use autumn_harvest::{ParentClosePolicy, WorkflowIdReusePolicy, WorkflowInfo};
 use autumn_harvest_sqlite::{
-    ActivitySpec, ExecutionId, RunCeilings, RunState, SqliteRuntime, StartOptions, run_defaults,
+    ActivitySpec, ExecutionId, FleetOccupancy, RunCeilings, RunState, SlotFileOccupancy,
+    SqliteRuntime, StartOptions, run_defaults,
 };
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -48,6 +53,10 @@ use uuid::Uuid;
 const T0: i64 = 1_767_225_600_000;
 const MINUTE: Duration = Duration::from_secs(60);
 const HOUR: Duration = Duration::from_secs(3600);
+/// The default slot of the fleet of [`Fixture::in_slot_fleet`].
+const SLOT_ZERO: ShardId = ShardId::new(0);
+/// The slot of the fixture file in that fleet.
+const SLOT_ONE: ShardId = ShardId::new(8192);
 
 // ── Workflows ───────────────────────────────────────────────────────────────
 
@@ -352,6 +361,27 @@ impl Fixture {
         self.put(&trigger)
     }
 
+    /// Make the file of the fixture the file of [`SLOT_ONE`] in a fleet of
+    /// two slots. The file of the default slot holds `schedule`, as slot
+    /// mode keeps each workflow schedule there.
+    fn in_slot_fleet(&mut self, schedule: &WorkflowSchedule) {
+        let default_path = self.path.with_file_name("slot-zero.db");
+        let mut default = SqliteRuntime::open(&default_path).unwrap();
+        for info in infos() {
+            default.register_workflow(&info);
+        }
+        default.upsert_schedule(schedule).unwrap();
+        drop(default);
+        let slots = vec![SLOT_ZERO, SLOT_ONE];
+        let router = ShardRouter::new(slots.clone(), slots, SLOT_ZERO);
+        self.rt.claim_shard(SLOT_ONE, "slot-08192").unwrap();
+        self.rt.set_shard_router(Some(router.clone()));
+        let files = vec![(SLOT_ZERO, default_path), (SLOT_ONE, self.path.clone())];
+        let probe = SlotFileOccupancy::new(router, files, |_| true);
+        self.rt
+            .set_fleet_occupancy(Some(Arc::new(probe) as Arc<dyn FleetOccupancy>));
+    }
+
     fn put(&mut self, trigger: &CompletionTrigger) -> Uuid {
         self.rt.put_completion_trigger(trigger).unwrap();
         trigger.id
@@ -409,6 +439,17 @@ impl Fixture {
                 "SELECT state, cancel_reason FROM harvest_executions WHERE exec_id = ?1",
                 [exec.to_string()],
                 |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    /// The stored task queue of `exec`.
+    fn queue_of(&self, exec: ExecutionId) -> String {
+        self.raw()
+            .query_row(
+                "SELECT queue_name FROM harvest_executions WHERE exec_id = ?1",
+                [exec.to_string()],
+                |r| r.get(0),
             )
             .unwrap()
     }
@@ -712,8 +753,8 @@ async fn the_drive_loop_runs_the_source_and_then_the_target() {
     f.assert_replays(target.exec).await;
 }
 
-/// Mirrors `test_trigger_with_custom_queue`. This backend has one queue
-/// (issue #2948), so the target runs on it. The trigger keeps its queue.
+/// Mirrors `test_trigger_with_custom_queue`. The target runs on the queue
+/// of its trigger, as on Postgres. The trigger keeps its queue.
 #[tokio::test]
 async fn a_trigger_with_a_custom_queue_still_starts_its_target() {
     let mut f = Fixture::new();
@@ -722,7 +763,8 @@ async fn a_trigger_with_a_custom_queue_still_starts_its_target() {
     let id = f.put(&trigger);
     let (source, _) = f.run("ct_source", json!({})).await;
 
-    assert!(f.target(id, source).is_some(), "the target started");
+    let target = f.target(id, source).expect("the target started");
+    assert_eq!(f.queue_of(target.exec), "custom-queue");
     let stored = f.rt.completion_triggers().unwrap();
     assert_eq!(stored[0].queue_name.as_deref(), Some("custom-queue"));
 }

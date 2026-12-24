@@ -37,6 +37,12 @@ use crate::api::KNOWN_WORKFLOW_STATES;
 
 pub(crate) use archived_history::{archived_history_hint_card, render_archived_history_body};
 #[cfg(feature = "sqlite")]
+pub(crate) use build_routing::{
+    BUILD_COMPAT_DECLARE_UI_ROUTE, BUILD_COMPAT_REVOKE_UI_ROUTE, BUILD_POLICY_SET_UI_ROUTE,
+    BuildRoutingView, CompatRequest, SetPolicyRequest, build_routing_flash_redirect,
+    build_routing_page, retire_redirect, revoked_redirect,
+};
+#[cfg(feature = "sqlite")]
 pub(crate) use common::{
     format_timestamp, json_card, kv, layout, short_id, state_badge, url_encode,
 };
@@ -59,9 +65,11 @@ pub(crate) use dead_letters_render::{
 };
 #[cfg(feature = "sqlite")]
 pub(crate) use forms::{
-    DeadLetterListParams, DeadLetterUiFilters, DeadLetterUiRow, ShardDeadLetterResult,
-    ShardWorkerResult, WorkerListParams, WorkflowActionEcho, WorkflowCancelForm, WorkflowPauseForm,
-    WorkflowSignalForm, WorkflowTerminateForm,
+    BuildRoutingCompatForm, BuildRoutingListParams, BuildRoutingRetireForm,
+    BuildRoutingSetPolicyForm, DeadLetterListParams, DeadLetterUiFilters, DeadLetterUiRow,
+    ShardDeadLetterResult, ShardWorkerResult, WorkerListParams, WorkflowActionEcho,
+    WorkflowAnswerForm, WorkflowCancelForm, WorkflowPauseForm, WorkflowResetForm,
+    WorkflowSignalForm, WorkflowTerminateForm, WorkflowTriggerUpdateForm,
 };
 #[cfg(feature = "sqlite")]
 pub(crate) use gates::{GATE_LIFT_UI_ROUTE, GATE_LIST_FROM_LIFT, render_gates_page};
@@ -91,11 +99,12 @@ pub(crate) use timeline::render_timeline_body;
 pub(crate) use workers::{PausedQueueScan, merge_paused_queue_banner_rows, workers_page};
 #[cfg(feature = "sqlite")]
 pub(crate) use workflow_actions::{
-    action_outcome, cancel_flash_message, pause_flash_message, resume_flash_message,
-    terminate_flash_message, workflow_redirect,
+    ANSWER_UI_ROUTE, action_outcome, answer_form_forbidden, answer_form_payload,
+    answer_refusal_message, cancel_flash_message, parse_reset_to_event_id, pause_flash_message,
+    resume_flash_message, terminate_flash_message, workflow_redirect,
 };
 #[cfg(feature = "sqlite")]
-pub(crate) use workflow_detail_render::{OperatorForms, render_operator_actions};
+pub(crate) use workflow_detail_render::render_operator_actions;
 #[cfg(feature = "sqlite")]
 pub(crate) use workflow_list::live_script;
 

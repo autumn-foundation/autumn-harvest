@@ -478,15 +478,19 @@ impl Refusal<'_> {
     }
 }
 
-/// The payload of `kind` in its decoded form, or the `400` of a body that
-/// is not an answer of `kind`. A demotion clear, a reconcile answer and an
+/// The payload of `kind` in its decoded form, or the `400` of a payload
+/// that is not an answer of `kind`. `payload` holds the parse error of a
+/// payload that is not JSON. A demotion clear, a reconcile answer and an
 /// undo request record `actor`.
-fn decode_body(kind: AnswerKind, body: &Bytes, actor: &str) -> Result<Value, Box<Response>> {
-    let payload: Value = serde_json::from_slice(body).map_err(|error| {
-        let message = format!("the body is not JSON: {error}");
-        Box::new(bad_answer(kind, UNDECODABLE_ANSWER, &message))
-    })?;
-    decode_answer_payload(kind, payload, actor)
+fn decode_payload(
+    kind: AnswerKind,
+    payload: Result<Value, String>,
+    actor: &str,
+) -> Result<Value, Box<Response>> {
+    match payload {
+        Ok(payload) => decode_answer_payload(kind, payload, actor),
+        Err(message) => Err(Box::new(bad_answer(kind, UNDECODABLE_ANSWER, &message))),
+    }
 }
 
 /// Write the one audit row of a request that reached the delivery.
@@ -515,8 +519,7 @@ async fn audit_delivery(state: &ApiState, audit: &RefusalAudit<'_>, error: Optio
     }
 }
 
-/// Check, decode and deliver one answer. The checks and their order are
-/// those of the Postgres answer routes.
+/// Check, decode and deliver one answer of an answer route.
 async fn answer(state: &ApiState, request: Request) -> Response {
     let Request {
         kind,
@@ -526,11 +529,69 @@ async fn answer(state: &ApiState, request: Request) -> Response {
         headers,
         body,
     } = request;
-    let caller = Caller::of(&headers, state);
+    let key = raw_idempotency_key(&headers, raw_query.as_deref());
+    let payload =
+        serde_json::from_slice(&body).map_err(|error| format!("the body is not JSON: {error}"));
+    let checked = Checked {
+        kind,
+        target,
+        signal_name,
+        key,
+        payload,
+    };
+    answer_checked(state, &headers, checked).await
+}
+
+/// One answer of the answer form of the run page. The caller key and the
+/// payload are those of the form, as on Postgres.
+pub(super) async fn answer_from_form(
+    state: &ApiState,
+    headers: &HeaderMap,
+    form: FormAnswer,
+) -> Response {
+    let checked = Checked {
+        kind: form.kind,
+        target: Target::Execution(form.execution_id),
+        signal_name: form.signal_name,
+        key: Ok(form.caller_key),
+        payload: form.payload,
+    };
+    answer_checked(state, headers, checked).await
+}
+
+/// One answer of the answer form of the run page.
+pub(super) struct FormAnswer {
+    pub(super) kind: AnswerKind,
+    pub(super) execution_id: String,
+    pub(super) signal_name: String,
+    pub(super) caller_key: Option<String>,
+    /// The payload, or the parse error of a payload that is not JSON.
+    pub(super) payload: Result<Value, String>,
+}
+
+/// One answer, with its caller key and its payload read.
+struct Checked {
+    kind: AnswerKind,
+    target: Target,
+    signal_name: String,
+    key: Result<Option<String>, AutumnError>,
+    payload: Result<Value, String>,
+}
+
+/// Check, decode and deliver one answer. The checks and their order are
+/// those of the Postgres answer routes.
+async fn answer_checked(state: &ApiState, headers: &HeaderMap, checked: Checked) -> Response {
+    let Checked {
+        kind,
+        target,
+        signal_name,
+        key,
+        payload,
+    } = checked;
+    let caller = Caller::of(headers, state);
     let template = answer_route(kind, target.form());
     let route = audit_route(state, &audited_route(template, &signal_name));
     let target_id = target.audit_id();
-    let key = raw_idempotency_key(&headers, raw_query.as_deref());
     let key_text = key.as_ref().ok().cloned().flatten();
     let audit = RefusalAudit {
         idempotency_key: key_text.as_deref(),
@@ -549,7 +610,7 @@ async fn answer(state: &ApiState, request: Request) -> Response {
             return error.into_response();
         }
     };
-    let payload = match decode_body(kind, &body, &caller.actor) {
+    let payload = match decode_payload(kind, payload, &caller.actor) {
         Ok(payload) => payload,
         Err(response) => {
             audit_refusal(&state.flags, &audit, UNDECODABLE_ANSWER).await;

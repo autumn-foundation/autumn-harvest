@@ -84,6 +84,9 @@ pub struct TerminalEffects<'a> {
     pub callbacks: Option<&'a CallbackRuntimeConfig>,
     /// Where a target start reads its admission gates.
     pub gates: super::admission::gate::GateSource<'a>,
+    /// The probe over the files of a slot fleet. A target with no trigger
+    /// queue reads the schedule queue of the default slot through it.
+    pub fleet: Option<&'a dyn crate::fleet_occupancy::FleetOccupancy>,
 }
 
 /// Build the [`TerminalEffects`] of the runtime `$rt`.
@@ -104,6 +107,7 @@ macro_rules! terminal_effects {
             codecs: &$rt.payload_codecs,
             callbacks: $rt.callback_config.as_deref(),
             gates: $crate::runtime::admission::gate::gate_source!($rt),
+            fleet: $rt.fleet_occupancy.as_deref(),
         }
     };
 }
@@ -326,6 +330,44 @@ struct Target<'a> {
     input: Value,
 }
 
+/// The task queue of a target run of `target_name`, as the Postgres
+/// `resolve_target_queue` picks it.
+///
+/// The queue of the trigger comes first. Else the queue of the schedule of
+/// the target type applies, else `default`. The schedule is read in this
+/// file first. Slot mode keeps each workflow schedule in the file of the
+/// default slot. So a miss in another file reads that file next. Postgres
+/// reads the default shard the same way. A schedule that does not read gives
+/// `default`, as the Postgres lookup does. The gate check and the start use
+/// the same queue.
+pub(super) fn target_queue(
+    conn: &Connection,
+    effects: &TerminalEffects<'_>,
+    trigger_queue: Option<&str>,
+    target_name: &str,
+) -> String {
+    if let Some(queue) = trigger_queue {
+        return queue.to_string();
+    }
+    crate::schedule::stored_queue(conn, target_name)
+        .ok()
+        .flatten()
+        .or_else(|| default_slot_queue(effects, target_name))
+        .unwrap_or_else(|| store::DEFAULT_QUEUE.to_string())
+}
+
+/// The schedule queue of `target_name` in the file of the default slot.
+///
+/// A file with no fleet probe has no such file. The file of the default
+/// slot already read its own row, so it reads nothing here.
+fn default_slot_queue(effects: &TerminalEffects<'_>, target_name: &str) -> Option<String> {
+    let fleet = effects.fleet?;
+    if effects.mint.slot == Some(fleet.router().default_shard()) {
+        return None;
+    }
+    fleet.default_slot_schedule_queue(target_name)
+}
+
 /// The shard of a target run: the slot of the mint, or 0.
 fn target_shard(effects: &TerminalEffects<'_>) -> i32 {
     effects
@@ -367,6 +409,8 @@ pub(super) struct TargetStart<'a> {
     pub input: Value,
     /// The tenant of the source run.
     pub tenant: Option<&'a str>,
+    /// The task queue of the target run. See [`target_queue`].
+    pub queue: &'a str,
     /// The source run. The target records it as its start source.
     pub source: ExecutionId,
 }
@@ -388,8 +432,8 @@ pub(super) fn start_target_run(
 ) -> SqliteResult<super::StartOutcome> {
     let policy = effects.policies.get(target.name);
     let admission = policy.as_ref().map(WorkflowPolicy::admission);
-    let mut config = fresh_run_config(policy.as_ref(), effects.ceilings, now)?;
-    config.tenant = target.tenant.map(str::to_string);
+    let config = fresh_run_config(policy.as_ref(), effects.ceilings, now)?
+        .of_caller(target.tenant, Some(target.queue));
     in_savepoint(conn, || {
         let outcome = start_in_tx(
             conn,
@@ -403,6 +447,7 @@ pub(super) fn start_target_run(
                 started_at: now,
                 fields: RunFields {
                     tenant: target.tenant,
+                    queue: Some(target.queue),
                     ..RunFields::default()
                 },
                 input_check: None,
@@ -426,7 +471,8 @@ pub(super) fn start_target_run(
 }
 
 /// Drop a target start that an active gate matches, as the Postgres
-/// evaluation does before its fires insert.
+/// evaluation does before its fires insert. The gate matches the queue
+/// `queue` of the target run.
 ///
 /// The fires row of the pair records `admission_blocked`. Its insert counts
 /// the block. A pair that resolved before counts a dedupe. Returns `true`
@@ -436,7 +482,7 @@ fn gate_blocks(
     effects: &TerminalEffects<'_>,
     exec: ExecutionId,
     trigger: Uuid,
-    target_name: &str,
+    (target_name, queue): (&str, &str),
     now: i64,
 ) -> SqliteResult<bool> {
     let owner = effects
@@ -446,11 +492,15 @@ fn gate_blocks(
     // A trigger start continues admitted work. So a gate store that does
     // not answer gives the gates of its last good read, and the start
     // matches them. The Postgres start matches its cached gates the same way.
+    let run = super::admission::gate::NewRun {
+        workflow_name: target_name,
+        queue,
+        owner,
+    };
     let gate = super::admission::gate::blocking_gate(
         conn,
         effects.gates,
-        target_name,
-        owner,
+        run,
         super::admission::gate::OnUnread::Proceed,
     )?;
     let Some(gate) = gate else {
@@ -518,6 +568,7 @@ fn defer_to_outbox(
             priority: &priority,
             max_workflow_input_bytes: admission.input_cap(),
             tenant: source.tenant.as_deref(),
+            queue_name: target.trigger.queue_name.as_deref(),
         },
         now * 1000,
     )?;
@@ -532,10 +583,8 @@ fn defer_to_outbox(
     Ok(())
 }
 
-/// Insert the fires row of the pair, then start the target run.
-///
-/// This backend has one queue (issue #2948). So a target runs on it,
-/// whatever queue its trigger names.
+/// Insert the fires row of the pair, then start the target run on the
+/// queue of [`target_queue`].
 fn start_target(
     conn: &Connection,
     effects: &TerminalEffects<'_>,
@@ -546,7 +595,8 @@ fn start_target(
 ) -> SqliteResult<()> {
     let trigger = target.trigger;
     let target_name = trigger.target_workflow_name.as_str();
-    if gate_blocks(conn, effects, exec, trigger.id, target_name, now)? {
+    let queue = target_queue(conn, effects, trigger.queue_name.as_deref(), target_name);
+    if gate_blocks(conn, effects, exec, trigger.id, (target_name, &queue), now)? {
         return Ok(());
     }
     let inserted = stored::insert_fire(
@@ -574,6 +624,7 @@ fn start_target(
                 workflow_id: target.workflow_id,
                 input: target.input.clone(),
                 tenant: source.tenant.as_deref(),
+                queue: &queue,
                 source: exec,
             },
             now,

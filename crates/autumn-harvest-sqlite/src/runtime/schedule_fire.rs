@@ -346,8 +346,8 @@ impl SqliteRuntime {
         // A matching gate skips the slot before the tick, as on Postgres.
         // The skip records its decision, counts the block and moves the
         // schedule to its next slot after `now`.
-        let owner = admission.and_then(|p| p.owner);
-        if let Some(gate) = admission::gate::due_gate!(self, &tx, name, owner)? {
+        let (owner, queue) = (admission.and_then(|p| p.owner), &*due.cfg.queue_name);
+        if let Some(gate) = admission::gate::due_gate!(self, &tx, name, queue, owner)? {
             let detail = json!({ "gate_id": gate.id.to_string(), "reason": gate.reason.as_str() });
             decide(&tx, &due, "skipped", "admission_blocked", detail, now, now);
             let next = next_fire_after(&due.cfg.schedule, at(now));
@@ -496,7 +496,8 @@ impl SqliteRuntime {
         // drain does. Each held pass counts one `harvest.admission.blocked`,
         // as on Postgres.
         let owner = admission.and_then(|p| p.owner);
-        if let Some(gate) = admission::gate::due_gate!(self, &tx, name, owner)? {
+        let queue = due.cfg.queue_name.as_str();
+        if let Some(gate) = admission::gate::due_gate!(self, &tx, name, queue, owner)? {
             admission::gate::count_block(&*self.metrics, &gate);
             return Ok(Outcome::default());
         }

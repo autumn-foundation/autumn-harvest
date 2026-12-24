@@ -41,7 +41,7 @@ const RESUME_ROUTE: &str = "POST /workflows/{id}/resume";
 const SIGNAL_UI_ROUTE: &str = "POST /workflows/{id}/signal";
 
 /// Write the audit row of one workflow action, with the source `ui`.
-async fn audit(
+pub(super) async fn audit(
     state: &ApiState,
     headers: &HeaderMap,
     (operation, route): (&str, &str),

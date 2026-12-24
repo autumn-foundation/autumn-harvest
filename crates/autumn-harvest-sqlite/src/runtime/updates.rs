@@ -328,8 +328,9 @@ impl SqliteRuntime {
             return self.replay_admission(prior, update_id);
         }
         // The Postgres route checks the gate before its attach decision. So
-        // a matching gate refuses an attach to a live run too.
-        self.check_gate(workflow_name)?;
+        // a matching gate refuses an attach to a live run too. A new run
+        // takes the queue of the call.
+        self.check_gate(workflow_name, queue)?;
         // The Postgres route checks the input before the attach decision.
         self.check_input_schema(workflow_name, &input)?;
         // An overdue prior ends first, so the call replaces it.

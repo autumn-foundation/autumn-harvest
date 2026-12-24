@@ -140,12 +140,16 @@ impl SqliteRuntime {
         check_input_cap(&input, self.input_cap(dag_name))?;
         let now = (self.now_fn)().as_millisecond();
         self.ensure_dag_schedule(dag_name, now)?;
-        let config = self.start_config(dag_name, now)?;
+        // The run takes the declared queue of the DAG, else `default`, as the
+        // Postgres trigger does.
+        let queue = self.dags.get(dag_name).and_then(|info| info.default_queue);
+        let mut config = self.start_config(dag_name, now)?;
+        config.queue_name = queue.map(str::to_owned);
         let owner = self.gate_owner(dag_name);
         let tx = self.conn.transaction()?;
         // The gate binds before the pause and the run limit, as on Postgres.
         // The owner is the owner of the DAG.
-        super::admission::gate::check_in!(self, &tx, dag_name, owner)?;
+        super::admission::gate::check_in!(self, &tx, dag_name, config.queue(), owner)?;
         let scheduled = schedule::load_manual(&tx, dag_name)?;
         if let Some(manual) = &scheduled {
             if manual.paused {
@@ -179,6 +183,7 @@ impl SqliteRuntime {
             config: &config,
             started_at: now,
             fields: RunFields {
+                queue,
                 start_source: Some(StartSource::Schedule.as_str()),
                 start_source_ref: schedule_ref.as_deref(),
                 ..RunFields::default()
@@ -391,8 +396,14 @@ fn with_dag_fields(
 /// A trigger honors only two overlap policies. `AllowAll` skips the run
 /// limit, and each other policy applies it, as on Postgres. So the row
 /// stores `Skip` for each policy except `AllowAll`.
+///
+/// The row takes the declared queue of the DAG, else `default`, as the
+/// Postgres `lowered_schedule` does. An operator cadence keeps that queue.
+/// So a slot, a backfill slot and a trigger of the DAG face the gates of
+/// one queue.
 fn manual_row(dag: &DagInfo) -> WorkflowSchedule {
-    let mut row = WorkflowSchedule::new(dag.name, Schedule::Manual);
+    let mut row = WorkflowSchedule::new(dag.name, Schedule::Manual)
+        .with_queue_name(dag.default_queue.unwrap_or(store::DEFAULT_QUEUE));
     row.dag_name = Some(dag.name.to_string());
     row.max_active_runs = dag.max_active_runs;
     row.overlap_policy = match dag.overlap_policy {

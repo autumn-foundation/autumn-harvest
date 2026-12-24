@@ -7,14 +7,16 @@
 //! - `ui/dags`: the DAG list, the detail page with its run graph, and the
 //!   retry confirm and commit.
 //! - `ui/workflows/{id}/timeline`: the Gantt chart of one run.
-//! - The action forms of the run page: cancel, terminate, pause, resume and
-//!   signal.
+//! - The action forms of the run page: cancel, terminate, pause, resume,
+//!   signal, reset, update and agent answer.
 //! - `ui/dead-letters`: the dead-letter list and its summary view.
 //! - `ui/workers`: the worker fleet and the paused queue banner.
 //! - `ui/schedules/{id}/runs` and `ui/schedules/{id}/backfill`: the run
 //!   history and the backfill form of one schedule.
 //! - `ui/admin/gates`: the admission gates and their lift form.
 //! - `ui/assets/live.js`: the live refresh script of the Postgres pages.
+//! - `ui/build-routing`: the build policies, the reachability and the
+//!   compat pairs, with the set policy, declare, revoke and retire forms.
 //!
 //! Each page reads and writes through the SQLite handles. Each page renders
 //! with the Postgres render function, so the two backends show one page.
@@ -22,9 +24,11 @@
 //! A list reads each file of the fleet.
 
 mod actions;
+mod build_routing;
 mod dags;
 mod dead_letters;
 mod gates;
+mod run_forms;
 mod schedule_drilldowns;
 mod schedules;
 mod timeline;
@@ -45,8 +49,9 @@ use crate::api::HarvestApiState;
 /// The routes of these pages, relative to the API mount.
 ///
 /// The admin gates follow the Postgres router. The DAG retry, the
-/// terminate form and the gate lift need an admin. So do the schedule run
-/// history and the dead-letter list.
+/// terminate form and the gate lift need an admin. So do the answer form,
+/// the schedule run history and the dead-letter list. So do the four build
+/// routing forms.
 pub(super) fn routes(flags: &HarvestApiState) -> Router<ApiState> {
     let admin = middleware::from_fn_with_state(flags.clone(), crate::api::require_harvest_admin);
     Router::new()
@@ -71,6 +76,15 @@ pub(super) fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         )
         .route("/ui/workflows/{id}/timeline", get(timeline::page))
         .route("/ui/workflows/{id}/cancel", post(actions::cancel))
+        .route("/ui/workflows/{id}/reset", post(run_forms::reset))
+        .route(
+            "/ui/workflows/{id}/trigger-update",
+            post(run_forms::trigger_update),
+        )
+        .route(
+            "/ui/workflows/{id}/agent-answers/{kind}",
+            post(run_forms::answer).route_layer(admin.clone()),
+        )
         .route(
             "/ui/workflows/{id}/terminate",
             post(actions::terminate).route_layer(admin.clone()),
@@ -92,6 +106,23 @@ pub(super) fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         .route(
             "/ui/admin/gates/{id}/lift",
             post(gates::lift).route_layer(admin.clone()),
+        )
+        .route("/ui/build-routing", get(build_routing::page))
+        .route(
+            "/ui/build-routing/set-policy",
+            post(build_routing::set_policy).route_layer(admin.clone()),
+        )
+        .route(
+            "/ui/build-routing/declare-compat",
+            post(build_routing::declare_compat).route_layer(admin.clone()),
+        )
+        .route(
+            "/ui/build-routing/revoke-compat",
+            post(build_routing::revoke_compat).route_layer(admin.clone()),
+        )
+        .route(
+            "/ui/build-routing/retire",
+            post(build_routing::retire).route_layer(admin.clone()),
         )
         .route(
             "/ui/dead-letters",

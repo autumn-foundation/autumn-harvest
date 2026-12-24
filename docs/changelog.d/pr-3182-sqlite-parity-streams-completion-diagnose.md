@@ -1600,6 +1600,45 @@ Postgres cache that never loaded is empty. Tests:
 `an_unread_gate_store_blocks_the_target_start_with_its_last_gates` and
 `an_unread_gate_store_blocks_a_relayed_start_with_its_last_gates`.
 
+**SQLite: a queue gate matches the real task queue of each run.** The
+SQLite gate check passed the queue `default` for every new run. So a gate
+on `billing` never refused a start on `billing`, and a gate on `default`
+refused a start on every queue. Each producer now passes the queue of its
+run, as Postgres resolves it. A start, a signal-with-start, an
+update-with-start and a held start take the queue of the call. A rerun and
+a fork take the queue of the source. A schedule slot, a manual trigger and
+a backfill slot take the queue of the schedule. A DAG trigger takes the
+declared queue of the DAG. A completion trigger and its outbox relay take
+the queue of the trigger, else the queue of the schedule of the target
+type. A completion trigger target now runs on that queue too, and the
+outbox row keeps the queue of its trigger. The fail-closed modes of an
+unread gate store do not change. Tests:
+`a_queue_gate_matches_the_queue_of_the_start`,
+`each_producer_matches_the_queue_of_its_run`,
+`the_schedule_producers_match_the_queue_of_the_schedule`,
+`a_dag_trigger_matches_the_queue_of_the_dag`,
+`a_queue_gate_matches_the_queue_of_the_target`,
+`the_relay_blocks_on_a_gate_of_the_real_queue`,
+`a_deferred_start_keeps_the_queue_of_its_trigger`,
+`a_queue_gate_matches_the_queue_of_a_slot_file_start` and
+`a_front_queue_gate_matches_the_queue_of_a_front_start`.
+
+**SQLite: a DAG schedule and a slot-mode trigger read the right queue.**
+The SQLite schedule row of an on-demand DAG stored the queue `default`.
+The Postgres row takes the declared queue of the DAG. So after an operator
+cadence, a slot and a backfill slot of the DAG faced the gates of
+`default`, and a trigger of the same DAG faced the gates of its declared
+queue. The row now takes the declared queue, and the next trigger or
+override rewrites a stored row. In slot mode, a completion trigger with no
+queue read the schedule of its target in its own file only. Slot mode keeps
+each workflow schedule in the default slot file. So a trigger of another
+slot took `default`, passed a gate on the real queue and ran on `default`.
+The trigger and its outbox relay now read that file through the fleet
+probe, as Postgres reads the default shard. Tests:
+`an_operator_cadence_on_a_dag_keeps_the_queue_of_the_dag`,
+`a_slot_file_reads_the_schedule_queue_of_the_default_slot` and
+`the_relay_of_a_slot_file_reads_the_queue_of_the_default_slot`.
+
 **A converged schedule upsert writes nothing on SQLite.** Postgres
 registration compares the decoded schedule input and skips a write that
 changes nothing. The SQLite upsert encoded the input on each call. So each
@@ -1627,8 +1666,14 @@ Postgres audit row and goes back to the list. `ui/assets/live.js` serves the
 live refresh script. The run history and backfill pages of a schedule serve
 too, with the shared Postgres page builders. The backfill form runs the
 backfill of the JSON route and writes its audit rows with the source `ui`.
-Tests: the workers, gate, live script and schedule drill-down tests of the
-`ui_parity` suite of `sqlite_plugin`.
+The run page now serves the reset, update and agent answer forms. The answer
+form goes through the checks of the answer routes, and only an admin sees
+it. The build routing page serves too, with its set policy, declare,
+revoke and retire forms. Each form writes every file and the Postgres audit
+row with the source `ui`. The two backends share the page builder, the form
+parsers and the redirects. Tests: the workers, gate, live script, schedule
+drill-down, run form and build routing tests of the `ui_parity` suite of
+`sqlite_plugin`.
 
 **SQLite twins of the Postgres codec failure tests.** The Postgres tests in
 `codec_column_coverage_tests.rs` for the buffered starts, the batch jobs,

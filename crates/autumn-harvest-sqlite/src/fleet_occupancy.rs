@@ -23,6 +23,10 @@
 //! So it must be synchronous. It must not wait on an async handle of the
 //! app, because that handle can wait on this driver.
 //!
+//! Slot mode keeps each workflow schedule in the file of the default slot.
+//! So the probe also reads the schedule queue of a completion trigger
+//! target in that file, as a Postgres trigger reads it on the default shard.
+//!
 //! The check is a read, not a lock, as on Postgres. A run that starts in
 //! another file between the read and the commit is not seen.
 //!
@@ -85,6 +89,20 @@ pub trait FleetOccupancy: Send + Sync {
         workflow_name: &str,
         workflow_id: &str,
     ) -> CrossShardOccupancy;
+
+    /// The task queue of the schedule of `workflow_name` in the file of the
+    /// default slot.
+    ///
+    /// Slot mode keeps each workflow schedule in that file only. A Postgres
+    /// completion trigger reads the schedule queue of its target on the
+    /// default shard. So a trigger of another file reads it here.
+    ///
+    /// `None` means no such row, or a file that cannot be read. The trigger
+    /// then takes `default`, as the Postgres lookup does on an error. The
+    /// default implementation reads no file.
+    fn default_slot_schedule_queue(&self, _workflow_name: &str) -> Option<String> {
+        None
+    }
 }
 
 /// Whether this host may read the file of a shard now.
@@ -177,6 +195,31 @@ impl FleetOccupancy for SlotFileOccupancy {
             CrossShardOccupancy::Indeterminate { uninspected }
         }
     }
+
+    fn default_slot_schedule_queue(&self, workflow_name: &str) -> Option<String> {
+        let default = self.router.default_shard();
+        let (shard, path) = self.files.iter().find(|(shard, _)| *shard == default)?;
+        if !(self.readable)(*shard) || !path.exists() {
+            return None;
+        }
+        file_schedule_queue(path, workflow_name).unwrap_or_else(|error| {
+            tracing::warn!(
+                %error,
+                workflow_name,
+                "harvest: could not read the schedule queue of the default slot; the trigger takes default"
+            );
+            None
+        })
+    }
+}
+
+/// The task queue of the schedule `workflow_name` in the file at `path`.
+fn file_schedule_queue(
+    path: &Path,
+    workflow_name: &str,
+) -> crate::error::SqliteResult<Option<String>> {
+    let reader = crate::visibility::SqliteReader::open(path)?;
+    crate::schedule::stored_queue(&reader.conn, workflow_name)
 }
 
 /// Whether the file at `path` holds a run of the key.

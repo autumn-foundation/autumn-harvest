@@ -383,7 +383,7 @@ pub(super) fn render_workflow_detail_live(
                 }
             }
 
-            (render_operator_actions(&exec_id_str, &execution.state, logs.admin, action_echo, OperatorForms::ALL))
+            (render_operator_actions(&exec_id_str, &execution.state, logs.admin, action_echo))
 
             div.card {
                 h3 { "Metadata" }
@@ -1144,32 +1144,6 @@ fn render_blocked_on_panel(blocked_on: &BlockedOnData) -> Markup {
     }
 }
 
-/// The operator forms that a backend serves on the run page.
-///
-/// A backend renders a form only when it serves the route of that form.
-#[derive(Debug, Clone, Copy)]
-#[expect(clippy::struct_excessive_bools, reason = "one flag per form")]
-pub struct OperatorForms {
-    /// The signal form.
-    pub signal: bool,
-    /// The agent answer form. Only an admin sees it.
-    pub answers: bool,
-    /// The reset form.
-    pub reset: bool,
-    /// The update form.
-    pub update: bool,
-}
-
-impl OperatorForms {
-    /// Every form, as the Postgres page serves them.
-    pub(super) const ALL: Self = Self {
-        signal: true,
-        answers: true,
-        reset: true,
-        update: true,
-    };
-}
-
 /// The operator actions of one run: the action forms, the timeline link
 /// and the history export link.
 ///
@@ -1182,7 +1156,6 @@ pub fn render_operator_actions(
     state: &str,
     admin: bool,
     action_echo: &WorkflowActionEcho,
-    forms: OperatorForms,
 ) -> Markup {
     html! {
         // Use the exec_id in action URLs so they resolve whether the router
@@ -1213,33 +1186,31 @@ pub fn render_operator_actions(
                 button.danger type="submit" disabled[terminal]
                     title=[terminal.then_some("Workflow is terminal")] { "Terminate" }
             }
-            @if forms.signal {
-                details style="display:inline-block" open[action_echo.signal_error.is_some()] {
-                    summary style="cursor:pointer;color:#93c5fd;font-size:12px;display:inline-block;padding:6px 12px;border:1px solid #2563eb;border-radius:6px" { "Send signal" }
-                    form method="post" action={ (exec_id_str) "/signal" } style="margin-top:8px;background:#1e293b;border:1px solid #334155;border-radius:6px;padding:12px;display:flex;flex-direction:column;gap:8px;min-width:280px" {
-                        label style="font-size:12px;color:#94a3b8" {
-                            "Signal name"
-                            input type="text" name="signal_name" required placeholder="e.g. approve"
-                                value=(action_echo.signal_name.as_deref().unwrap_or(""))
-                                style="display:block;width:100%;margin-top:4px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:4px;padding:6px 8px;font-size:12px";
-                        }
-                        label style="font-size:12px;color:#94a3b8" {
-                            "Payload (JSON)"
-                            textarea name="payload" placeholder="{}" rows="3" style="display:block;width:100%;margin-top:4px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:4px;padding:6px 8px;font-family:ui-monospace,monospace;font-size:12px" {
-                                (action_echo.signal_payload.as_deref().unwrap_or(""))
-                            }
-                        }
-                        @if let Some(error) = action_echo.signal_error.as_deref() {
-                            span.field-error role="alert" { (error) }
-                        }
-                        button type="submit" style="background:#2563eb;color:#fff;border:0;border-radius:6px;padding:6px 12px;font-size:12px;cursor:pointer;align-self:flex-start" { "Send" }
+            details style="display:inline-block" open[action_echo.signal_error.is_some()] {
+                summary style="cursor:pointer;color:#93c5fd;font-size:12px;display:inline-block;padding:6px 12px;border:1px solid #2563eb;border-radius:6px" { "Send signal" }
+                form method="post" action={ (exec_id_str) "/signal" } style="margin-top:8px;background:#1e293b;border:1px solid #334155;border-radius:6px;padding:12px;display:flex;flex-direction:column;gap:8px;min-width:280px" {
+                    label style="font-size:12px;color:#94a3b8" {
+                        "Signal name"
+                        input type="text" name="signal_name" required placeholder="e.g. approve"
+                            value=(action_echo.signal_name.as_deref().unwrap_or(""))
+                            style="display:block;width:100%;margin-top:4px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:4px;padding:6px 8px;font-size:12px";
                     }
+                    label style="font-size:12px;color:#94a3b8" {
+                        "Payload (JSON)"
+                        textarea name="payload" placeholder="{}" rows="3" style="display:block;width:100%;margin-top:4px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:4px;padding:6px 8px;font-family:ui-monospace,monospace;font-size:12px" {
+                            (action_echo.signal_payload.as_deref().unwrap_or(""))
+                        }
+                    }
+                    @if let Some(error) = action_echo.signal_error.as_deref() {
+                        span.field-error role="alert" { (error) }
+                    }
+                    button type="submit" style="background:#2563eb;color:#fff;border:0;border-radius:6px;padding:6px 12px;font-size:12px;cursor:pointer;align-self:flex-start" { "Send" }
                 }
             }
             // Issue #2972: an agent wait takes its answer here, never on
             // the signal form. Only an admin sees the form, as the route
             // takes the admin gate. Each button posts to the route of its kind.
-            @if admin && forms.answers {
+            @if admin {
                 details style="display:inline-block" open[action_echo.answer_error.is_some()] {
                     summary style="cursor:pointer;color:#93c5fd;font-size:12px;display:inline-block;padding:6px 12px;border:1px solid #2563eb;border-radius:6px" { "Answer agent wait" }
                     form method="post" action={ (exec_id_str) "/agent-answers/approval" } style="margin-top:8px;background:#1e293b;border:1px solid #334155;border-radius:6px;padding:12px;display:flex;flex-direction:column;gap:8px;min-width:280px" {
@@ -1277,63 +1248,59 @@ pub fn render_operator_actions(
                     }
                 }
             }
-            @if forms.reset {
-                details style="display:inline-block" open[action_echo.reset_error.is_some()] {
-                    summary style="cursor:pointer;color:#93c5fd;font-size:12px;display:inline-block;padding:6px 12px;border:1px solid #2563eb;border-radius:6px" { "Reset to event N" }
-                    form method="post" action={ (exec_id_str) "/reset" } style="margin-top:8px;background:#1e293b;border:1px solid #334155;border-radius:6px;padding:12px;display:flex;flex-direction:column;gap:8px;min-width:280px" {
-                        label style="font-size:12px;color:#94a3b8" {
-                            "Event # (1-based, as shown in timeline)"
-                            // `type="text"` with `inputmode`/`pattern`, not
-                            // `type="number"` (issue #1687). A
-                            // browser's number-input value-sanitization
-                            // algorithm blanks a non-numeric value from the
-                            // visible control. This happens even though the raw
-                            // HTML attribute still carries it. On the exact
-                            // rejected-input case this field exists to
-                            // redisplay, `type="number"` would show an empty
-                            // box. The DOM attribute, and this file's own
-                            // tests, would say otherwise. `inputmode="numeric"`
-                            // still gives mobile browsers a numeric keypad.
-                            // `pattern` is a hint; the server-side parser
-                            // remains the authority, not a replacement for it.
-                            input type="text" inputmode="numeric" pattern="[0-9]*" name="reset_to_event_id" required placeholder="1"
-                                value=(action_echo.reset_event.as_deref().unwrap_or(""))
-                                style="display:block;width:100%;margin-top:4px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:4px;padding:6px 8px;font-size:12px";
-                        }
-                        label style="font-size:12px;color:#94a3b8" {
-                            "Reason"
-                            input type="text" name="reason" placeholder="rollback"
-                                value=(action_echo.reset_reason.as_deref().unwrap_or(""))
-                                style="display:block;width:100%;margin-top:4px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:4px;padding:6px 8px;font-size:12px";
-                        }
-                        @if let Some(error) = action_echo.reset_error.as_deref() {
-                            span.field-error role="alert" { (error) }
-                        }
-                        button type="submit" style="background:#92400e;color:#fff;border:0;border-radius:6px;padding:6px 12px;font-size:12px;cursor:pointer;align-self:flex-start" onclick="return confirm('Reset this workflow execution? This is destructive.')" { "Reset" }
+            details style="display:inline-block" open[action_echo.reset_error.is_some()] {
+                summary style="cursor:pointer;color:#93c5fd;font-size:12px;display:inline-block;padding:6px 12px;border:1px solid #2563eb;border-radius:6px" { "Reset to event N" }
+                form method="post" action={ (exec_id_str) "/reset" } style="margin-top:8px;background:#1e293b;border:1px solid #334155;border-radius:6px;padding:12px;display:flex;flex-direction:column;gap:8px;min-width:280px" {
+                    label style="font-size:12px;color:#94a3b8" {
+                        "Event # (1-based, as shown in timeline)"
+                        // `type="text"` with `inputmode`/`pattern`, not
+                        // `type="number"` (issue #1687). A
+                        // browser's number-input value-sanitization
+                        // algorithm blanks a non-numeric value from the
+                        // visible control. This happens even though the raw
+                        // HTML attribute still carries it. On the exact
+                        // rejected-input case this field exists to
+                        // redisplay, `type="number"` would show an empty
+                        // box. The DOM attribute, and this file's own
+                        // tests, would say otherwise. `inputmode="numeric"`
+                        // still gives mobile browsers a numeric keypad.
+                        // `pattern` is a hint; the server-side parser
+                        // remains the authority, not a replacement for it.
+                        input type="text" inputmode="numeric" pattern="[0-9]*" name="reset_to_event_id" required placeholder="1"
+                            value=(action_echo.reset_event.as_deref().unwrap_or(""))
+                            style="display:block;width:100%;margin-top:4px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:4px;padding:6px 8px;font-size:12px";
                     }
+                    label style="font-size:12px;color:#94a3b8" {
+                        "Reason"
+                        input type="text" name="reason" placeholder="rollback"
+                            value=(action_echo.reset_reason.as_deref().unwrap_or(""))
+                            style="display:block;width:100%;margin-top:4px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:4px;padding:6px 8px;font-size:12px";
+                    }
+                    @if let Some(error) = action_echo.reset_error.as_deref() {
+                        span.field-error role="alert" { (error) }
+                    }
+                    button type="submit" style="background:#92400e;color:#fff;border:0;border-radius:6px;padding:6px 12px;font-size:12px;cursor:pointer;align-self:flex-start" onclick="return confirm('Reset this workflow execution? This is destructive.')" { "Reset" }
                 }
             }
-            @if forms.update {
-                details style="display:inline-block" open[action_echo.update_error.is_some()] {
-                    summary style="cursor:pointer;color:#93c5fd;font-size:12px;display:inline-block;padding:6px 12px;border:1px solid #2563eb;border-radius:6px" { "Trigger update" }
-                    form method="post" action={ (exec_id_str) "/trigger-update" } style="margin-top:8px;background:#1e293b;border:1px solid #334155;border-radius:6px;padding:12px;display:flex;flex-direction:column;gap:8px;min-width:280px" {
-                        label style="font-size:12px;color:#94a3b8" {
-                            "Update name"
-                            input type="text" name="update_name" required placeholder="e.g. set_priority"
-                                value=(action_echo.update_name.as_deref().unwrap_or(""))
-                                style="display:block;width:100%;margin-top:4px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:4px;padding:6px 8px;font-size:12px";
-                        }
-                        label style="font-size:12px;color:#94a3b8" {
-                            "Payload (JSON)"
-                            textarea name="payload" placeholder="{}" rows="3" style="display:block;width:100%;margin-top:4px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:4px;padding:6px 8px;font-family:ui-monospace,monospace;font-size:12px" {
-                                (action_echo.update_payload.as_deref().unwrap_or(""))
-                            }
-                        }
-                        @if let Some(error) = action_echo.update_error.as_deref() {
-                            span.field-error role="alert" { (error) }
-                        }
-                        button type="submit" style="background:#2563eb;color:#fff;border:0;border-radius:6px;padding:6px 12px;font-size:12px;cursor:pointer;align-self:flex-start" { "Submit" }
+            details style="display:inline-block" open[action_echo.update_error.is_some()] {
+                summary style="cursor:pointer;color:#93c5fd;font-size:12px;display:inline-block;padding:6px 12px;border:1px solid #2563eb;border-radius:6px" { "Trigger update" }
+                form method="post" action={ (exec_id_str) "/trigger-update" } style="margin-top:8px;background:#1e293b;border:1px solid #334155;border-radius:6px;padding:12px;display:flex;flex-direction:column;gap:8px;min-width:280px" {
+                    label style="font-size:12px;color:#94a3b8" {
+                        "Update name"
+                        input type="text" name="update_name" required placeholder="e.g. set_priority"
+                            value=(action_echo.update_name.as_deref().unwrap_or(""))
+                            style="display:block;width:100%;margin-top:4px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:4px;padding:6px 8px;font-size:12px";
                     }
+                    label style="font-size:12px;color:#94a3b8" {
+                        "Payload (JSON)"
+                        textarea name="payload" placeholder="{}" rows="3" style="display:block;width:100%;margin-top:4px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:4px;padding:6px 8px;font-family:ui-monospace,monospace;font-size:12px" {
+                            (action_echo.update_payload.as_deref().unwrap_or(""))
+                        }
+                    }
+                    @if let Some(error) = action_echo.update_error.as_deref() {
+                        span.field-error role="alert" { (error) }
+                    }
+                    button type="submit" style="background:#2563eb;color:#fff;border:0;border-radius:6px;padding:6px 12px;font-size:12px;cursor:pointer;align-self:flex-start" { "Submit" }
                 }
             }
             // issue #960: link to the standalone execution timeline (Gantt) —
