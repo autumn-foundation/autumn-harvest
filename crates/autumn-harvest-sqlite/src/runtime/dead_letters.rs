@@ -469,6 +469,20 @@ impl SqliteReader {
         stored::list(&self.conn, limit, owner)
     }
 
+    /// The dead letters that `selection` matches, newest first, at most
+    /// `limit`. The Vantage dead-letter page reads them.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error, or a corrupt stored value.
+    pub fn list_selected_dead_letters(
+        &self,
+        selection: &DeadLetterSelection,
+        limit: i64,
+    ) -> SqliteResult<Vec<DeadLetter>> {
+        stored::list_selected(&self.conn, selection, limit)
+    }
+
     /// The number of dead letters in this file.
     ///
     /// # Errors

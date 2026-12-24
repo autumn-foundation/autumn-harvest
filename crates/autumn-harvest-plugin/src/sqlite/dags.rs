@@ -99,7 +99,10 @@ fn task_count(dag: &autumn_harvest::DagInfo) -> usize {
 }
 
 /// The registered DAG `name`, or a `404`.
-fn registered(handle: &HarvestSqlite, name: &str) -> Result<autumn_harvest::DagInfo, AutumnError> {
+pub(super) fn registered(
+    handle: &HarvestSqlite,
+    name: &str,
+) -> Result<autumn_harvest::DagInfo, AutumnError> {
     handle
         .catalog()
         .dags
@@ -168,15 +171,31 @@ async fn runs(
 ) -> Result<Json<Value>, AutumnError> {
     let handle = state.handle()?;
     registered(&handle, &dag_name)?;
-    let mut summaries = all_runs(&handle, &dag_name).await?;
+    let summaries = dag_run_summaries(&state, &handle, &dag_name).await?;
+    Ok(Json(Value::Array(
+        summaries.iter().map(summary_json).collect(),
+    )))
+}
+
+/// Every run of the DAG `dag_name`, newest first.
+///
+/// In slot mode the runs of a trigger are on the home slot of the DAG. The
+/// runs of a schedule fire are on the control file. So the list reads both
+/// files and merges them. A read never creates the home slot file.
+pub(super) async fn dag_run_summaries(
+    state: &ApiState,
+    handle: &HarvestSqlite,
+    dag_name: &str,
+) -> Result<Vec<autumn_harvest_sqlite::ExecutionSummary>, AutumnError> {
+    let mut summaries = all_runs(handle, dag_name).await?;
     let home = match state.fleet.get() {
-        Some(fleet) => super::slots::dag_home(fleet, &dag_name)
+        Some(fleet) => super::slots::dag_home(fleet, dag_name)
             .await
             .map_err(map_error)?,
         None => None,
     };
     if let Some(home) = home {
-        summaries.extend(all_runs(&home, &dag_name).await?);
+        summaries.extend(all_runs(&home, dag_name).await?);
         summaries.sort_by(|a, b| {
             let started = |summary: &autumn_harvest_sqlite::ExecutionSummary| {
                 summary.started_at.value().copied()
@@ -184,9 +203,7 @@ async fn runs(
             started(b).cmp(&started(a))
         });
     }
-    Ok(Json(Value::Array(
-        summaries.iter().map(summary_json).collect(),
-    )))
+    Ok(summaries)
 }
 
 /// Every run of the DAG `dag_name` in the file of `handle`, newest first.
@@ -237,21 +254,7 @@ async fn run_graph(
         Stored::Value(at) => Some(*at),
         _ => None,
     };
-    let events = timestamped_history(&handle, exec, started_at).await?;
-    // The compensator exclusion reads `ActivityScheduled.input`. So the graph
-    // reads the history with each reference read back and each envelope
-    // decoded, through the shared Postgres pass.
-    let codecs = state.flags.payload_codecs();
-    let offloader = handle.catalog().payload_offloader.clone();
-    let events = crate::api::decode_graph_history(
-        events,
-        exec,
-        &codecs,
-        offloader.as_deref(),
-        "dag run graph",
-    )
-    .await;
-    let nodes = crate::dag_graph::build_run_graph(&definition, &events, &state_text);
+    let nodes = run_nodes(&state, &handle, &definition, &description, "dag run graph").await?;
     let response = crate::dag_graph::DagRunGraphResponse {
         run_exec_id: exec.to_string(),
         dag_name,
@@ -261,6 +264,38 @@ async fn run_graph(
         nodes,
     };
     Ok((StatusCode::OK, Json(response)).into_response())
+}
+
+/// The nodes of the run graph of the run `description` of `definition`.
+///
+/// The compensator exclusion reads `ActivityScheduled.input`. So the graph
+/// reads the history with each reference read back and each envelope
+/// decoded, through the shared Postgres pass. `surface` names the caller in
+/// the log line of a failed decode.
+pub(super) async fn run_nodes(
+    state: &ApiState,
+    handle: &HarvestSqlite,
+    definition: &autumn_harvest::DagDefinition,
+    description: &autumn_harvest_sqlite::ExecutionDescription,
+    surface: &'static str,
+) -> Result<Vec<crate::dag_graph::DagRunNode>, AutumnError> {
+    let summary = &description.summary;
+    let exec = summary
+        .execution_id()
+        .ok_or_else(|| AutumnError::internal_server_error_msg("a stored run has no id"))?;
+    let state_text = summary.state.value().cloned().unwrap_or_default();
+    let started_at = summary.started_at.value().copied().unwrap_or_default();
+    let events = timestamped_history(handle, exec, started_at).await?;
+    let codecs = state.flags.payload_codecs();
+    let offloader = handle.catalog().payload_offloader.clone();
+    let events =
+        crate::api::decode_graph_history(events, exec, &codecs, offloader.as_deref(), surface)
+            .await;
+    Ok(crate::dag_graph::build_run_graph(
+        definition,
+        &events,
+        &state_text,
+    ))
 }
 
 /// The whole history of `exec`, each event with its append time.

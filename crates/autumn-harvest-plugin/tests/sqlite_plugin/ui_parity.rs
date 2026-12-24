@@ -85,6 +85,10 @@ async fn ui_step_a(_ctx: &ActivityContext) -> Result<Value, String> {
 /// Whether `ui_step_b` fails. Only the DAG tests read it.
 static STEP_B_FAILS: AtomicBool = AtomicBool::new(true);
 
+/// Held by each test that sets [`STEP_B_FAILS`]. The tests run in parallel,
+/// so a retry must not see the flag of another test.
+static STEP_B_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[activity]
 async fn ui_step_b(_ctx: &ActivityContext, n: Value) -> Result<Value, String> {
     if STEP_B_FAILS.load(Ordering::SeqCst) {
@@ -474,6 +478,7 @@ async fn ui_dag_detail_without_an_override_shows_no_marker() {
 async fn ui_dag_run_graph_renders_mixed_status_run() {
     let dir = tempfile::tempdir().unwrap();
     let client = app(dir.path());
+    let _flag = STEP_B_LOCK.lock().await;
     let exec = failed_linear_run(&client).await;
 
     let html = get(&client, &format!("/ui/dags/ui_linear?run={exec}")).await;
@@ -499,6 +504,7 @@ async fn ui_dag_run_graph_renders_mixed_status_run() {
 async fn ui_dag_retry_commit_starts_new_run_and_audits() {
     let dir = tempfile::tempdir().unwrap();
     let client = app(dir.path());
+    let _flag = STEP_B_LOCK.lock().await;
     let exec = failed_linear_run(&client).await;
     let path = format!("/ui/dags/ui_linear/runs/{exec}/retry");
 
@@ -694,11 +700,16 @@ async fn ui_action_forms_pause_resume_and_cancel_a_run() {
     assert_eq!(resumed.status, 303, "{resumed:?}");
     wait_state(&client, &exec, "RUNNING").await;
 
+    // A cancel on this backend is cooperative. The run can still be running
+    // when the answer goes, so the flash can name a deferred cancel.
     let cancelled = post_form(&client, &format!("/ui/workflows/{exec}/cancel"), "").await;
     assert_eq!(cancelled.status, 303, "{cancelled:?}");
-    assert_eq!(
-        cancelled.location.as_deref(),
-        Some(format!("../../workflows/{exec}?flash=Workflow%20cancelled").as_str())
+    let location = cancelled.location.expect("a Location header");
+    let done = format!("../../workflows/{exec}?flash=Workflow%20cancelled");
+    let deferred = format!("../../workflows/{exec}?flash=Cancel%20deferred");
+    assert!(
+        location == done || location.starts_with(&deferred),
+        "{location}"
     );
     wait_state(&client, &exec, "CANCELLED").await;
     let rows = audit_rows(&client, "workflow.cancel").await;
@@ -777,9 +788,7 @@ fn stored_count(dir: &Path, id: &str) -> i64 {
         .unwrap()
 }
 
-/// Twin of `ui_dead_letters_lists_filters_and_replays_single_entry`. The
-/// nav names no Workers link, because this backend does not serve that page
-/// yet.
+/// Twin of `ui_dead_letters_lists_filters_and_replays_single_entry`.
 #[tokio::test(flavor = "multi_thread")]
 async fn ui_dead_letters_lists_filters_and_replays_single_entry() {
     let dir = tempfile::tempdir().unwrap();

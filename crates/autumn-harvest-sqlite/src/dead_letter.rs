@@ -390,6 +390,35 @@ pub fn bulk_candidates(
     id_text_rows(conn, &sql, &p.args)
 }
 
+/// The rows that `selection` matches, newest first, at most `limit`.
+///
+/// The Vantage dead-letter page reads one page of rows with the filters of
+/// a bulk call, as the Postgres page does. A cause dimension is not a SQL
+/// term, so the page sets none.
+///
+/// # Errors
+///
+/// Returns a persistence error, or a corrupt stored value.
+pub fn list_selected(
+    conn: &Connection,
+    selection: &DeadLetterSelection,
+    limit: i64,
+) -> SqliteResult<Vec<DeadLetter>> {
+    let p = bulk_predicate(selection);
+    let sql = format!(
+        "SELECT {COLUMNS} FROM harvest_dead_letters WHERE {} \
+         ORDER BY failed_at DESC, id DESC LIMIT ?",
+        p.sql()
+    );
+    let mut args = p.args;
+    args.push(SqlValue::Integer(limit));
+    let rows = conn
+        .prepare(&sql)?
+        .query_map(params_from_iter(args.iter()), read_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 /// The `(id, queue_name)` of each row that matches `filter`, oldest first.
 /// A redrive reports its metric by queue.
 ///

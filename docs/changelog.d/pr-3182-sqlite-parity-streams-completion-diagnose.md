@@ -1504,3 +1504,14 @@ A takeover loses up to `rpo_secs` of acknowledged writes, and Postgres
 loses none. Without a replica the boot warns, and it refuses nothing.
 The control Harvest file does not move across hosts yet. Tests: the
 `sqlite_plugin_fleet_takeover` suite.
+
+**Vantage serves the schedule, DAG, timeline and dead-letter pages on
+SQLite.** The SQLite plugin served only the run list and the run page.
+It now serves the schedule list with its filters, bulk actions, pause,
+resume, delete, trigger-now and preview, the DAG list, detail and retry
+flow, the run timeline, and the dead-letter list and summary. The run page
+has the cancel, terminate, pause, resume and signal forms. Each page
+renders with the Postgres render function. A form post passes the
+same-origin check, the mutation gate and the admin gates of the Postgres
+router. Tests: the `ui_parity` suites of `sqlite_plugin` and
+`sqlite_plugin_slots`.

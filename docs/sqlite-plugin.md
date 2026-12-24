@@ -1405,7 +1405,7 @@ stores, so it can be a subset of the Postgres body.
 | `GET /executions/{exec_id}/events/stream` | admin only. `Last-Event-ID`. See [Execution event stream](#execution-event-stream) |
 | `GET /admin/history/exports` | `workflow_name`, `state`, `state_group`, `updated_after`, `updated_before`, `shard_id`, `limit`, `payload_policy`, `max_bytes`. See [Batch history export](#batch-history-export) |
 | `GET /admin/history/export-sample` | admin only. `workflow_name`, `states`, `per_workflow`, `order`, `shard_id`, `payload_policy`, `max_bytes`. See [Replay sample export](#replay-sample-export) |
-| `GET /ui/workflows`, `/ui/workflows/{id}` | [Vantage](#vantage) |
+| `GET /ui/workflows`, `/ui/workflows/{id}`, `/ui/schedules`, `/ui/dags`, `/ui/dead-letters` | [Vantage](#vantage) |
 | `GET`/`POST /admin/tokens`, `DELETE /admin/tokens/{id}` | the Postgres handlers. See [Auth](#auth-tokens-roles-and-audit) |
 | `GET /admin/audit` | the Postgres handler and filters |
 | `GET`, `PUT`, `DELETE /admin/tls/key-exchange-policy` | admin only. See [TLS key exchange policy](#tls-key-exchange-policy) |
@@ -2658,26 +2658,45 @@ webhook `503` releases its replay key, so the provider retries.
 
 ## Vantage
 
-`.api(path)` also serves Vantage under `{path}/ui`, read-only. A tenant
-route serves it under `{path}/tenants/{key}/ui`:
+`.api(path)` also serves Vantage under `{path}/ui`. A tenant route serves
+it under `{path}/tenants/{key}/ui`:
 
 - `ui/workflows`: the runs, newest first, with the state, workflow and
   workflow id prefix filters, and a next-page link. A bad filter shows
   inline and is not applied.
 - `ui/workflows/{id}`: the run, its input, output and error, its first 50
   children, and its history in pages of 100 events. It links to the JSON
-  routes. When an archiver is set, the `404` page of a missing run links an
-  admin to its archive.
+  routes and to the timeline. When an archiver is set, the `404` page of a
+  missing run links an admin to its archive.
+- The action forms of the run page: cancel, terminate, pause, resume and
+  signal. Terminate needs an admin. Each form post goes back to the run
+  page with a flash, and audits with the source `ui`.
+- `ui/workflows/{id}/timeline`: the Gantt chart of the run.
 - `ui/workflows/{id}/archived-history`: the archived history of a run that
   retention removed, with its first 1,000 events. It is an admin page, and
   it answers the statuses of the JSON route.
+- `ui/schedules`: the schedules of every file, with the target, kind,
+  paused, health and `shard_id` filters. The page has the bulk pause and
+  resume, and the pause, resume, delete, trigger-now and preview of one
+  schedule.
+- `ui/dags`: the registered DAGs and their schedules. `ui/dags/{dag_name}`
+  shows the recent runs, the run graph of the selected run and the
+  schedule override. The retry confirm and commit need an admin.
+- `ui/dead-letters`: the dead letters of every file, with their filters
+  and the last events of each run, and the summary view with `?summary=1`.
+  It is an admin page.
 
-The pages link only to SQLite pages. The Postgres pages for DAGs, workers,
-schedules and dead letters read the Postgres shape of those tables, so they
-stay off until #2949. The pages hold no form that writes. The dead-letter
-JSON routes serve here, so a script or a CLI can triage the dead letters.
-A form post to the bulk routes redirects to `ui/dead-letters`, as on
-Postgres, and that page is one of those that stay off.
+The pages render with the Postgres render functions, so the two backends
+show the same markup. A list reads every file of a slot fleet, and a page
+of one run or one schedule reads the file that holds it. A form post
+passes the same-origin check and the #1802 mutation gate, as on Postgres.
+`maud` escapes every stored value.
+
+These Postgres pages do not serve here yet, and answer `501`: the
+workers, build routing and admission gate pages, the run history and
+backfill pages of a schedule, and the reset, update and agent answer forms
+of the run page. The shared navigation still links to the workers and the
+build routing pages.
 
 ### Where the contract differs
 

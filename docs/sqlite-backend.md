@@ -3791,7 +3791,11 @@ implementation does not ship. The silent gaps follow the list.
   outliers. A run takes no fairness key and no priority, so the claim
   reads no fairness weight and `PATCH /tasks/{id}` answers `501`. The
   eligibility routes answer `501` too.
-- Sharding and the Vantage write pages: #2949. The runtime stores,
+- Sharding and the last Vantage pages: #2949. The workers, build routing
+  and admission gate pages, the schedule run and backfill pages, and the
+  reset, update and agent answer forms of the run page answer `501`.
+  The schedule, DAG, timeline and dead-letter pages serve, with the
+  cancel, terminate, pause, resume and signal forms. The runtime stores,
   replays and redrives dead letters, and the plugin serves their routes.
   Slot mode places each start on a slot file, from each start surface. It
   routes an exec id and a by-id lookup to their file. A list, the count,

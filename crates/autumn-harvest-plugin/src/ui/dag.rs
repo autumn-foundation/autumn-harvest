@@ -28,7 +28,9 @@ use crate::dag_graph::build_run_graph;
 use autumn_harvest::ShardRouter;
 use autumn_harvest::audit::SOURCE_UI;
 use autumn_harvest::error::database_error;
+use autumn_harvest::models::HarvestSchedule;
 use autumn_harvest::models::WorkflowExecution;
+use autumn_harvest::scheduler::RegisteredDag;
 use autumn_harvest::schema::harvest_workflow_executions;
 use autumn_harvest::types::ShardId;
 use autumn_web::error::AutumnError;
@@ -60,9 +62,9 @@ pub(super) struct DagUiSummary {
 }
 
 #[derive(Debug, Deserialize, Default)]
-pub(super) struct DagDetailParams {
+pub struct DagDetailParams {
     #[serde(default)]
-    run: Option<String>,
+    pub run: Option<String>,
     // `node`/`refresh` are `String`, not `usize`/`u64` — same fix as
     // `page`/`limit` on the Workflows, Workers, DLQ and Schedules pages
     // (#1540/#1560/#1588/#1619). A numeric-typed field fails axum's query
@@ -70,11 +72,11 @@ pub(super) struct DagDetailParams {
     // handler ever runs. That discards the selected run and every other
     // query param already on the URL.
     #[serde(default)]
-    node: Option<String>,
+    pub node: Option<String>,
     #[serde(default)]
-    refresh: Option<String>,
+    pub refresh: Option<String>,
     #[serde(default)]
-    flash: Option<String>,
+    pub flash: Option<String>,
 }
 
 pub(super) async fn list_dags_ui(
@@ -82,9 +84,20 @@ pub(super) async fn list_dags_ui(
 ) -> Result<Markup, AutumnError> {
     let runtime = api_state.runtime().map_err(map_error)?;
     let schedules = load_schedules_from_shards_ui(&api_state).await;
-    let mut dags: HashMap<String, DagUiSummary> = runtime
-        .dags()
-        .iter()
+    Ok(dag_list_page(runtime.dags().iter(), schedules))
+}
+
+/// The DAG list from the registered DAGs and the schedule rows of each
+/// shard.
+///
+/// A DAG with a schedule row shows the row. A schedule row of a DAG that is
+/// not registered shows too. Each backend reads its own rows, and the
+/// merge stays here.
+pub fn dag_list_page<'a>(
+    registered: impl Iterator<Item = (&'a String, &'a RegisteredDag)>,
+    schedules: Vec<(ShardId, Result<Vec<HarvestSchedule>, String>)>,
+) -> Markup {
+    let mut dags: HashMap<String, DagUiSummary> = registered
         .map(|(name, dag)| (name.clone(), dag_summary_from_registered(name, dag)))
         .collect();
     let mut shard_errors = Vec::new();
@@ -115,7 +128,7 @@ pub(super) async fn list_dags_ui(
     }
     let mut dags = dags.into_values().collect::<Vec<_>>();
     dags.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(render_dag_list(&dags, &shard_errors))
+    render_dag_list(&dags, &shard_errors)
 }
 
 pub(super) async fn dag_detail_ui(
@@ -207,9 +220,41 @@ pub(super) async fn dag_detail_ui(
         None
     };
 
+    let schedule = load_dag_schedule_state(&api_state, &runtime, &dag_name).await;
+    let page = DagDetailPage {
+        dag_name: &dag_name,
+        dag: &dag,
+        runs: &runs,
+        selected_run,
+        schedule: &schedule,
+    };
+    Ok(dag_detail_page(&page, &params, graph_data.as_ref()))
+}
+
+/// The read state of one DAG detail page.
+pub struct DagDetailPage<'a> {
+    pub dag_name: &'a str,
+    pub dag: &'a RegisteredDag,
+    /// The recent runs of the DAG, newest first.
+    pub runs: &'a [WorkflowExecution],
+    pub selected_run: Option<uuid::Uuid>,
+    pub schedule: &'a DagScheduleState,
+}
+
+/// The DAG detail page from its read state, its query and the run graph of
+/// the selected run.
+///
+/// `graph_data` holds the nodes and the state of the selected run of a
+/// unified DAG. Each backend reads them, and the page rules stay here.
+pub fn dag_detail_page(
+    page: &DagDetailPage<'_>,
+    params: &DagDetailParams,
+    graph_data: Option<&(Vec<DagRunNode>, String)>,
+) -> Markup {
+    let dag = page.dag;
     let view = if !dag.is_unified {
         DagGraphView::Classic
-    } else if let Some((nodes, run_state)) = graph_data.as_ref() {
+    } else if let Some((nodes, run_state)) = graph_data {
         DagGraphView::Run {
             nodes: nodes.as_slice(),
             run_state: run_state.as_str(),
@@ -230,25 +275,23 @@ pub(super) async fn dag_detail_ui(
         refresh = None;
     }
 
-    let schedule = load_dag_schedule_state(&api_state, &runtime, &dag_name).await;
-
-    Ok(render_dag_detail(
-        &dag_name,
-        &dag,
-        &runs,
-        selected_run,
+    render_dag_detail(
+        page.dag_name,
+        dag,
+        page.runs,
+        page.selected_run,
         node,
         refresh,
         params.flash.as_deref(),
         node_error.as_deref(),
         refresh_error.as_deref(),
         view,
-        &schedule,
-    ))
+        page.schedule,
+    )
 }
 
 /// The operator override state of one DAG schedule (issue #2388).
-pub(super) enum DagScheduleState {
+pub enum DagScheduleState {
     /// No override is stored, so every field takes its code value.
     Code,
     /// An override is stored.
@@ -282,7 +325,7 @@ async fn load_dag_schedule_state(
 /// DAG. The caller renders the 404 message (issue #957 AC7), never a silent
 /// substitution of a different run.
 #[derive(Debug)]
-pub(super) struct DagRunNotFound;
+pub struct DagRunNotFound;
 
 /// Resolve which DAG run to render from the `?run=` param state:
 /// - **omitted** (`run_param_present == false`) → default to `fallback_run`
@@ -291,7 +334,7 @@ pub(super) struct DagRunNotFound;
 /// - **present but unknown** (`run_param_present && requested_valid_run.is_none()`)
 ///   → `Err(DagRunNotFound)`, so an explicit unknown run id is never silently
 ///   swapped for a different run.
-pub(super) fn resolve_dag_run_selection(
+pub fn resolve_dag_run_selection(
     run_param_present: bool,
     requested_valid_run: Option<uuid::Uuid>,
     fallback_run: Option<uuid::Uuid>,
@@ -345,17 +388,17 @@ async fn dag_run_exists_for_dag(
 // ── Issue #957 — DAG retry flow (dry-run confirm → admin commit) ─────────────
 
 #[derive(Debug, Deserialize, Default)]
-pub(super) struct DagRetryConfirmParams {
+pub struct DagRetryConfirmParams {
     #[serde(default)]
-    from_node: Option<String>,
+    pub from_node: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
-pub(super) struct DagRetryCommitForm {
+pub struct DagRetryCommitForm {
     #[serde(default)]
-    from_node: String,
+    pub from_node: String,
     #[serde(default)]
-    reason: String,
+    pub reason: String,
 }
 
 /// The operator's submitted retry `reason` and a genuine commit failure.
@@ -517,7 +560,7 @@ pub(super) async fn dag_retry_commit_ui(
 /// (`/dags/{dag}/runs/{run}/retry`): `../../../{dag}?run={run}` (+ an optional
 /// pre-encoded flash). Single-sources the relative depth so the confirm
 /// back-link and the commit redirect can never drift.
-pub(super) fn dag_detail_relative_url(dag_name: &str, run: &str, flash: Option<&str>) -> String {
+pub fn dag_detail_relative_url(dag_name: &str, run: &str, flash: Option<&str>) -> String {
     let mut url = format!("../../../{}?run={}", url_encode(dag_name), url_encode(run));
     if let Some(flash) = flash {
         url.push_str("&flash=");
@@ -537,7 +580,7 @@ pub(super) fn dag_detail_relative_url(dag_name: &str, run: &str, flash: Option<&
 /// echoed back after a genuine commit failure (issue #1723). `commit_error`,
 /// when present, is that failure's message, shown inline next to the field
 /// rather than lost on a redirect.
-pub(super) fn render_dag_retry_confirm(
+pub fn render_dag_retry_confirm(
     dag_name: &str,
     run_exec_id: &str,
     from_node: &str,

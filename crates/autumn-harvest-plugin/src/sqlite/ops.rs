@@ -335,6 +335,22 @@ struct ReasonBody {
     reason: Option<String>,
 }
 
+/// Delete the API schedule `name`, whose id is `id`. A code schedule is a
+/// `400`, because the next boot would upsert it again, as on Postgres.
+pub(super) async fn delete_api_schedule(
+    handle: &HarvestSqlite,
+    id: &str,
+    name: String,
+) -> Result<(), AutumnError> {
+    if is_code_schedule(handle, &name) {
+        return Err(AutumnError::bad_request_msg(format!(
+            "schedule {id} is managed by the in-process workflow schedule catalog \
+             (HarvestPlugin::workflow_schedule); remove it from code, or pause it"
+        )));
+    }
+    settle(handle.forward(DeleteSchedule { name }).await)
+}
+
 /// `POST /admin/schedules/{id}/trigger`. Its `reason` is read by no one,
 /// as on Postgres, where only the audit trail keeps the route.
 #[derive(Debug, Default, Deserialize)]
@@ -962,14 +978,7 @@ async fn delete(
     let outcome = async {
         let handle = state.handle()?;
         let name = load_one(&handle, &id).await?.workflow_name;
-        // The next boot would upsert it again, as on Postgres, which refuses.
-        if is_code_schedule(&handle, &name) {
-            return Err(AutumnError::bad_request_msg(format!(
-                "schedule {id} is managed by the in-process workflow schedule catalog \
-                 (HarvestPlugin::workflow_schedule); remove it from code, or pause it"
-            )));
-        }
-        settle(handle.forward(DeleteSchedule { name }).await)
+        delete_api_schedule(&handle, &id, name).await
     }
     .await;
     let row = Audit {
@@ -1169,7 +1178,7 @@ type Settled<T> = Result<T, Rendered>;
 
 /// The answer of the schedule write `outcome`. A failed send is the error
 /// of the route.
-fn settle<T>(outcome: Result<Settled<T>, HarvestSqliteError>) -> Result<T, AutumnError> {
+pub(super) fn settle<T>(outcome: Result<Settled<T>, HarvestSqliteError>) -> Result<T, AutumnError> {
     outcome
         .map_err(schedule_error)?
         .map_err(Rendered::into_error)

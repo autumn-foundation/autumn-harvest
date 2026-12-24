@@ -1062,6 +1062,24 @@ impl SqliteReader {
         crate::admin_reads::schedule_overrides(&self.conn)
     }
 
+    /// The pause time, reason and actor of the run `exec`. The Vantage
+    /// timeline draws its pause band from them, as on Postgres.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::ExecutionNotFound`] for an unknown id, and
+    /// [`SqliteError::Sqlite`] if the query fails.
+    pub fn pause_state(&self, exec: ExecutionId) -> SqliteResult<crate::PauseState> {
+        let row = crate::pause::pause_row(&self.conn, exec)?;
+        Ok(crate::PauseState {
+            paused_at: row
+                .paused_at
+                .and_then(|at| Timestamp::from_microsecond(at).ok()),
+            reason: row.reason,
+            actor: row.actor,
+        })
+    }
+
     /// Each table of the current schema that the file lacks.
     /// A file that the runtime migrated lacks none.
     ///
