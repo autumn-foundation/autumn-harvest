@@ -1516,3 +1516,19 @@ A takeover loses up to `rpo_secs` of acknowledged writes, and Postgres
 loses none. Without a replica the boot warns, and it refuses nothing.
 The control Harvest file does not move across hosts yet. Tests: the
 `sqlite_plugin_fleet_takeover` suite.
+
+**One undecodable codec cell no longer stalls a whole read.** A slot
+standby read the schedule handoff with identity codecs only. An encoded
+override input then failed each read, and the slot files never opened.
+The standby now reads with the codecs of the app. The remote task publish
+decoded the headers of each run inside one transaction. One run whose
+headers did not decode rolled the whole pass back. That cell now fails
+the attempt of its own task with `PayloadDecodeFailed`, as on Postgres.
+The dispatcher list of the external handoffs failed on one input that did
+not decode. That input now keeps its stored envelope, with a warning. The
+slot token probe reads the stored handoff, so such a token settles. The
+Postgres paths decode per task and read no handoff input, so they needed
+no change. Tests: `a_standby_decodes_an_encoded_override_input`,
+`a_remote_task_whose_headers_do_not_decode_fails_only_its_attempt`,
+`a_handoff_input_that_does_not_decode_keeps_the_dispatcher_list_whole` and
+`a_token_whose_input_does_not_decode_still_settles_in_slot_mode`.

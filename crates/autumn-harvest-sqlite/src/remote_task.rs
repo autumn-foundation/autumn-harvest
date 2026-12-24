@@ -374,11 +374,15 @@ pub(crate) fn dead_letter(
     Ok(())
 }
 
-/// The business id, the type, the tenant and the context headers of a run.
-pub(crate) type RunFacts = (String, String, Option<String>, HashMap<String, String>);
+/// The business id, the type, the tenant and the stored context header cell
+/// of a run.
+pub(crate) type RunFacts = (String, String, Option<String>, Option<Value>);
 
 /// The run facts that a remote task carries: the business id, the type,
-/// the tenant and the context headers.
+/// the tenant and the context header cell as stored.
+///
+/// The cell stays in its column form. The publish decodes it for each task,
+/// so a cell that does not decode fails only the attempt of its own task.
 ///
 /// # Errors
 ///
@@ -395,7 +399,7 @@ pub(crate) fn run_facts(conn: &Connection, exec_id: ExecutionId) -> SqliteResult
         })
         .optional()?
         .ok_or(SqliteError::ExecutionNotFound(exec_id))?;
-    let headers = crate::store::context_headers(conn, exec_id)?.unwrap_or_default();
+    let headers = crate::store::stored_context_headers(conn, exec_id)?;
     Ok((workflow_id, workflow_type, tenant, headers))
 }
 

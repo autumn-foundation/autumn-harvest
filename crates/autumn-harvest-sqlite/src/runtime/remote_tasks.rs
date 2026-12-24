@@ -98,14 +98,33 @@ impl SqliteRuntime {
                     continue;
                 }
             }
-            remote_task::mark_remote(&tx, &task.task_id, now)?;
-            let (workflow_id, workflow_type, tenant, context_headers) =
+            let (workflow_id, workflow_type, tenant, stored_headers) =
                 remote_task::run_facts(&tx, exec)?;
             let max_attempts = task
                 .max_attempts
                 .or_else(|| spec.map(|spec| spec.max_attempts))
                 .unwrap_or(1)
                 .max(1);
+            // A header cell that does not decode fails only the attempt of
+            // this task, as the Postgres worker fails a claimed task. The
+            // other tasks of the pass still go.
+            let context_headers = match self
+                .payload_codecs
+                .decode_headers_opt(stored_headers.as_ref())
+            {
+                Ok(headers) => headers,
+                Err(error) => {
+                    let failed = worker::UndecodableTask {
+                        exec_id: exec,
+                        task: &task,
+                        max_attempts,
+                        worker_id: &self.worker_id,
+                    };
+                    failed.fail_within_tx(&tx, &error, now)?;
+                    continue;
+                }
+            };
+            remote_task::mark_remote(&tx, &task.task_id, now)?;
             published.push(RemoteTask {
                 task_id: task.task_id,
                 exec_id: exec,
