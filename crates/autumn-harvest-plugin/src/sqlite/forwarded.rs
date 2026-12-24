@@ -851,6 +851,7 @@ pub struct CreateCalendar {
 
 impl Forward for CreateCalendar {
     type Output = CalendarRow;
+    const CREATES_FILE: bool = true;
 
     async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
         let Self { name, description } = self;

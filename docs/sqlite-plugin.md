@@ -812,12 +812,19 @@ Each file is one shard, and each row names the shard of its file:
   that misses a file answers `503`. An override that misses a file answers
   `207` with `shard_errors`, or `503` when no file takes it. The audit row
   is then `failed`.
+- **Each calendar write reaches every file.** A slot schedule reads the
+  calendars of its own file. So a create, a date replace and a delete
+  write each slot file and the control file, as Postgres writes every
+  shard. A create opens a missing slot file. A replace reads each file
+  first, and a file without the calendar is a `404` that changes no file.
+  A file that fails a write is a `503`, and a retry converges. A calendar
+  made before this change is in the control file only. Create it again to
+  copy it to each slot file, then replace its dates.
 - **Some routes stay on one file.** The batch operations, the canary
   probes and the preflight checks read and write the file of the request.
-  Each names the shard of that file. The circuit forces, the admission
-  gates and the calendars write the control file only. In slot mode a run
-  in a slot file does not see them. Issue #2949 tracks the rest of the
-  fan-out.
+  Each names the shard of that file. The circuit forces and the admission
+  gates write the control file only. In slot mode a run in a slot file
+  does not see them. Issue #2949 tracks the rest of the fan-out.
 
 #### Shard health
 
@@ -2504,7 +2511,9 @@ HarvestPlugin::new()
   it (#2948). An API schedule gets the default jitter, as on Postgres.
 - **Calendars.** `/calendars` lists, creates, replaces and deletes named
   calendars, with the Postgres status codes. Each write needs harvest
-  admin. A built-in calendar cannot be deleted.
+  admin. A built-in calendar cannot be deleted. In slot mode each write
+  reaches every file, as each Postgres write reaches every shard. See
+  [Shard ids in slot mode](#shard-ids-in-slot-mode).
 - **Decisions.** `/admin/schedules/decisions` and
   `/admin/schedules/{id}/decisions` read the tick decision log, newest
   first, with the Postgres filters. Each row names shard `0`.

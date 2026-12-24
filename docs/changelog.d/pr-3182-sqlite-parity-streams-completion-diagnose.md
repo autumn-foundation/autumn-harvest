@@ -1461,8 +1461,22 @@ clear skips it. A file that fails is an unavailable shard of a
 type-defaults report. A baseline that misses a file answers `503`. An
 override that misses a file answers the Postgres `207` with
 `shard_errors`, or `503` when no file takes it. Both backends build that
-answer with one helper. The circuit forces, the admission gates and the
-calendars still write the control file only in slot mode. Tests: the
+answer with one helper. The circuit forces and the admission gates
+still write the control file only in slot mode. Tests: the
 `admin_write_parity` module of the slot suite,
 `a_front_type_default_change_reaches_every_slot_file` and
 `a_front_pacing_write_reaches_every_slot_file`.
+
+**Each calendar write reaches every slot file.** In slot mode a calendar
+create, a date replace and a delete wrote the control file only. A slot
+schedule reads the calendars of its own file, and an unknown calendar
+excludes nothing. So a slot schedule fired on its excluded dates. Each
+write now goes through the fan-out of the other admin writes, on the
+driver and through a front, as each Postgres calendar write reaches every
+shard. A create opens a missing slot file. A replace reads each file
+first and answers `404` before it writes when one file lacks the
+calendar. A file that fails a write answers `503`, and a retry converges.
+A create that misses a file answers `503` too. The Postgres create
+answered `201` when one shard took it and another failed, so a schedule
+on the failed shard excluded nothing. It now answers `503` too. Tests: `each_calendar_write_reaches_every_slot_file`
+and `a_front_calendar_write_reaches_every_slot_file`.

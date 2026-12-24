@@ -276,3 +276,109 @@ async fn each_pacing_override_reaches_every_slot_file() {
     .await;
     host.close_all().await;
 }
+
+/// The excluded dates of the calendar `name` in the file at `path`, in date
+/// order. `None` when the file holds no such calendar.
+fn calendar_dates(path: &Path, name: &str) -> Option<Vec<String>> {
+    use rusqlite::OptionalExtension as _;
+    assert!(path.exists(), "no Harvest file at {}", path.display());
+    let conn = open(path);
+    conn.query_row(
+        "SELECT 1 FROM harvest_calendars WHERE name = ?1",
+        rusqlite::params![name],
+        |_| Ok(()),
+    )
+    .optional()
+    .expect("a calendar read")?;
+    let mut statement = conn
+        .prepare(
+            "SELECT excluded_date FROM harvest_calendar_exclusions \
+             WHERE calendar_name = ?1 ORDER BY excluded_date",
+        )
+        .expect("prepare the date read");
+    let dates = statement
+        .query_map(rusqlite::params![name], |row| row.get(0))
+        .expect("the date read")
+        .collect::<Result<Vec<String>, _>>()
+        .expect("each date");
+    Some(dates)
+}
+
+/// A calendar create, a date replace and a delete reach every file. Each
+/// slot file holds a run first. Each Postgres calendar write reaches every
+/// shard. A slot file schedule reads
+/// the calendar of its own file, so a calendar of the control file alone
+/// excludes nothing there.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_calendar_write_reaches_every_slot_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    a_run_on_each_slot(&host).await;
+    let created = send(
+        &host.client,
+        "POST",
+        "/harvest/calendars",
+        &json!({ "name": "slot-days", "description": "holidays" }),
+    )
+    .await;
+    assert_eq!(created.0, 201, "{created:?}");
+    assert_eq!(created.1["name"], "slot-days", "{created:?}");
+    for file in every_file(&host) {
+        assert_eq!(
+            calendar_dates(&file, "slot-days"),
+            Some(Vec::new()),
+            "{}",
+            file.display()
+        );
+    }
+    let taken = send(
+        &host.client,
+        "POST",
+        "/harvest/calendars",
+        &json!({ "name": "slot-days" }),
+    )
+    .await;
+    assert_eq!(taken.0, 409, "{taken:?}");
+
+    let response = host
+        .client
+        .put("/harvest/calendars/slot-days")
+        .json(&json!({ "exclusion_dates": ["2027-01-01", "2027-12-25"] }))
+        .send()
+        .await;
+    assert_eq!(response.status.as_u16(), 204);
+    for file in every_file(&host) {
+        assert_eq!(
+            calendar_dates(&file, "slot-days"),
+            Some(vec!["2027-01-01".to_owned(), "2027-12-25".to_owned()]),
+            "{}",
+            file.display()
+        );
+    }
+
+    let deleted = send(
+        &host.client,
+        "DELETE",
+        "/harvest/calendars/slot-days",
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(deleted.0, 204, "{deleted:?}");
+    for file in every_file(&host) {
+        assert_eq!(
+            calendar_dates(&file, "slot-days"),
+            None,
+            "{}",
+            file.display()
+        );
+    }
+    let again = send(
+        &host.client,
+        "DELETE",
+        "/harvest/calendars/slot-days",
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(again.0, 404, "{again:?}");
+    host.close_all().await;
+}
