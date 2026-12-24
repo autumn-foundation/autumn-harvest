@@ -1949,3 +1949,135 @@ async fn bulk_replay_spreads_callback_dead_letters() {
         f.assert_replays(*exec).await;
     }
 }
+
+// ── Column encoding of the delivery ─────────────────────────────────────────
+
+/// The secret of the callback codec tests. A stored cell that holds it
+/// holds plaintext.
+const CALLBACK_SECRET: &str = "plain-refund";
+
+/// Byte-reversal "encryption" with column encoding on.
+fn reverse_column_codecs() -> PayloadCodecs {
+    #[derive(Debug)]
+    struct Reverse;
+
+    impl PayloadCodec for Reverse {
+        fn codec_id(&self) -> &'static str {
+            "reverse"
+        }
+
+        fn encode(&self, raw: &[u8]) -> Result<Vec<u8>, CodecError> {
+            Ok(raw.iter().rev().copied().collect())
+        }
+
+        fn decode(&self, encoded: &[u8]) -> Result<Vec<u8>, CodecError> {
+            Ok(encoded.iter().rev().copied().collect())
+        }
+    }
+
+    let mut codecs = PayloadCodecs::default();
+    codecs.set_default(Arc::new(Reverse));
+    codecs.set_column_encoding(true);
+    codecs
+}
+
+/// Assert that the stored cell `text` is one envelope with no plaintext.
+fn assert_ciphertext(text: &str, what: &str) {
+    assert!(!text.contains(CALLBACK_SECRET), "{what} holds plaintext");
+    let stored: Value = serde_json::from_str(text).unwrap();
+    assert!(
+        autumn_harvest::payload_codec::is_codec_envelope(&stored),
+        "{what} is not an envelope: {text}"
+    );
+}
+
+/// Assert that the posted `body` is the plaintext envelope of the run.
+fn assert_plaintext_body(body: &[u8]) {
+    let sent: Value = serde_json::from_slice(body).expect("the body is JSON");
+    assert!(
+        !autumn_harvest::payload_codec::is_codec_envelope(&sent)
+            && sent.to_string().contains(CALLBACK_SECRET),
+        "the receiver gets the plaintext body: {sent}"
+    );
+}
+
+/// Mirrors `a_callback_payload_is_ciphertext_and_the_post_body_is_plaintext`.
+/// The row holds ciphertext. The POST carries the plaintext, and the
+/// signature covers the bytes that went out.
+#[tokio::test]
+async fn a_callback_payload_is_ciphertext_and_the_post_body_is_plaintext() {
+    use autumn_harvest::completion_callback::{SIGNATURE_HEADER, sign};
+    let deliverer = Scripted::new(vec![DeliveryAttempt::success(200)]);
+    let mut f = Fixture::sending(deliverer.clone(), exact(3, Duration::from_millis(10)));
+    f.rt.set_payload_codecs(reverse_column_codecs()).unwrap();
+    let exec = f
+        .complete(json!({ "refund": CALLBACK_SECRET }), "hook")
+        .await;
+    let rows = f.deliveries(exec);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_ciphertext(&rows[0].payload, "completion_deliveries.payload");
+
+    assert_eq!(f.fire().await, 1, "one delivery was due");
+    assert_eq!(deliverer.call_count(), 1, "one POST");
+    let (_, body, headers) = deliverer.first();
+    assert_plaintext_body(&body);
+    let signature = headers
+        .iter()
+        .find(|(name, _)| *name == SIGNATURE_HEADER)
+        .map(|(_, value)| value.clone())
+        .expect("a signature header");
+    assert_eq!(
+        signature,
+        sign(&CallbackSecret::new(b"test-secret".to_vec()), &body),
+        "the signature covers the bytes that were sent"
+    );
+    f.assert_replays(exec).await;
+}
+
+/// Mirrors `a_callback_dead_letter_is_ciphertext_and_a_redrive_posts_plaintext`.
+/// The `CALLBACK` dead letter holds one envelope layer. A redrive posts
+/// the plaintext once.
+#[tokio::test]
+async fn a_callback_dead_letter_is_ciphertext_and_a_redrive_posts_plaintext() {
+    let deliverer = Scripted::new(vec![
+        DeliveryAttempt::success(500),
+        DeliveryAttempt::success(200),
+    ]);
+    let mut f = Fixture::sending(deliverer.clone(), exact(1, Duration::from_millis(10)));
+    let codecs = reverse_column_codecs();
+    f.rt.set_payload_codecs(codecs.clone()).unwrap();
+    let exec = f
+        .complete(json!({ "refund": CALLBACK_SECRET }), "hook")
+        .await;
+    assert_eq!(f.fire().await, 1);
+    assert_eq!(f.row(exec).0, "FAILED");
+
+    let letters = f.dead_letters(exec);
+    assert_eq!(letters.len(), 1, "{letters:?}");
+    assert_ciphertext(&letters[0].input, "dead_letters.input (CALLBACK)");
+    let decoded = codecs
+        .decode_column(&serde_json::from_str(&letters[0].input).unwrap())
+        .expect("decode once");
+    assert!(
+        !autumn_harvest::payload_codec::is_codec_envelope(&decoded)
+            && decoded.to_string().contains(CALLBACK_SECRET),
+        "the dead letter holds one envelope layer: {decoded}"
+    );
+
+    let delivery: uuid::Uuid = f.delivery_id(exec).parse().unwrap();
+    let posts_before = deliverer.call_count();
+    assert_eq!(
+        f.rt.redrive_completion_delivery(exec, delivery).unwrap(),
+        DeliveryRedriveOutcome::Redriven
+    );
+    assert_eq!(f.fire().await, 1);
+    assert_eq!(
+        deliverer.call_count(),
+        posts_before + 1,
+        "the redrive posts once"
+    );
+    let (_, body, _) = deliverer.calls.lock().unwrap().last().unwrap().clone();
+    assert_plaintext_body(&body);
+    assert_eq!(f.row(exec).0, "DELIVERED");
+    f.assert_replays(exec).await;
+}

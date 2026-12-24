@@ -84,11 +84,44 @@ impl SqliteRuntime {
         aggregate(&self.conn, params)
     }
 
+    /// Write the dead letter `entry`, as the Postgres
+    /// `dlq::dead_letter_with_codecs` does. Returns the id of the row.
+    ///
+    /// `entry.input` is the input as its source row stores it. The row keeps
+    /// one envelope layer under the shared `dead_letter_input` rule. An input
+    /// that does not decode is kept as it is.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::DeadLetterRefused`] for an entry with no run.
+    /// Each task of this backend belongs to a run. Returns the codec error
+    /// when the input cannot be encoded, or a persistence error.
+    pub fn dead_letter(
+        &mut self,
+        entry: &autumn_harvest::dlq_model::NewDeadLetterEntry,
+    ) -> SqliteResult<Uuid> {
+        let exec = entry
+            .workflow_exec_id
+            .map(ExecutionId::from_uuid)
+            .ok_or_else(|| {
+                SqliteError::DeadLetterRefused(
+                    "a dead letter on SQLite names its run: each task belongs to a run".to_owned(),
+                )
+            })?;
+        let input =
+            autumn_harvest::dlq_model::dead_letter_input(&self.payload_codecs, &entry.input)
+                .map_err(crate::codec::user_error)?;
+        let failed_at = (self.now_fn)().as_microsecond();
+        stored::write_entry(&self.conn, exec, entry, &input, failed_at)
+    }
+
     /// Replay the dead letter `id`, as the Postgres `replay_dead_letter`
     /// does. Returns the id of the run.
     ///
     /// The run must be `RUNNING`. The drive pass already drives it, so the
-    /// replay deletes the row and schedules nothing.
+    /// replay of a `workflow` row deletes the row and schedules nothing.
+    /// The replay of an `activity` row also puts its activity back on the
+    /// queue, as on Postgres, and returns the id of the new task.
     ///
     /// A `CALLBACK` dead letter redrives its completion delivery instead,
     /// and returns the delivery id.
@@ -128,9 +161,14 @@ impl SqliteRuntime {
                 state: run.state,
             });
         }
+        let requeued = if row.task_type.eq_ignore_ascii_case("activity") {
+            requeue_activity(&tx, &row, exec, &self.payload_codecs, now)?
+        } else {
+            None
+        };
         stored::delete(&tx, id)?;
         tx.commit()?;
-        Ok(exec.as_uuid())
+        Ok(requeued.unwrap_or_else(|| exec.as_uuid()))
     }
 
     /// Replay the dead letters `ids`, each in its own transaction, as the
@@ -666,4 +704,69 @@ fn dry_run_result(matched: usize, ids: &[Uuid]) -> BulkDlqResult {
         dry_run: true,
         failures: Vec::new(),
     }
+}
+
+/// Put the activity of the dead letter `row` back on the queue, as the
+/// Postgres replay does. Returns the id of the new task row.
+///
+/// The new task runs the one scheduled activity of the name that has no
+/// terminal event, under the shared `replayed_activity` rule. With no such
+/// activity, the task would have no work. The Postgres worker drops such a
+/// task at its claim, so this replay adds none and returns `None`.
+///
+/// The input is decoded once under the shared `open_dead_letter_input`
+/// rule. A decoded input takes the column form of the enqueue. An input
+/// that does not decode keeps its stored bytes. The task keeps the attempt
+/// cap of the dead letter, and the worker resolves the other defaults of
+/// the activity at its first claim.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::DeadLetterRefused`] when more than one activity
+/// of the name waits, the codec error of the enqueue, or a persistence
+/// error.
+fn requeue_activity(
+    tx: &rusqlite::Connection,
+    row: &DeadLetter,
+    exec: ExecutionId,
+    codecs: &autumn_harvest::payload_codec::PayloadCodecs,
+    now: Timestamp,
+) -> SqliteResult<Option<Uuid>> {
+    use autumn_harvest::dlq_model::{ReplayedActivity, open_dead_letter_input, replayed_activity};
+    let name = row.activity_name.as_deref().unwrap_or_default();
+    let history = store::load_history(tx, exec)?;
+    let activity_id = match replayed_activity(&history, name) {
+        ReplayedActivity::Pending(activity_id) => activity_id,
+        ReplayedActivity::Settled => return Ok(None),
+        ReplayedActivity::Ambiguous => {
+            return Err(SqliteError::DeadLetterRefused(format!(
+                "dead letter {} names activity '{name}', and more than one scheduled \
+                 activity of that name waits in its run",
+                row.id
+            )));
+        }
+    };
+    let (input, decoded) = open_dead_letter_input(codecs, row.input.clone());
+    let max_attempts = u32::try_from(row.attempts.max(1)).unwrap_or(1);
+    let task_id = crate::queue::enqueue_activity(
+        tx,
+        exec,
+        activity_id,
+        name,
+        &input,
+        &row.queue_name,
+        now.as_millisecond(),
+        Some(max_attempts),
+        None,
+        None,
+        None,
+        false,
+    )?;
+    if !decoded {
+        crate::queue::set_task_input_cell(tx, &task_id, &input)?;
+    }
+    task_id
+        .parse()
+        .map_err(|error| SqliteError::Corrupt(format!("task id {task_id:?}: {error}")))
+        .map(Some)
 }

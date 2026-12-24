@@ -797,3 +797,152 @@ async fn an_overlap_policy_disturbs_no_run_when_the_schedule_input_cannot_decode
         "the replacement run started"
     );
 }
+
+/// A codec that differs from [`ReverseCodec`] in its key material.
+#[derive(Debug)]
+struct XorCodec(u8);
+
+impl PayloadCodec for XorCodec {
+    fn codec_id(&self) -> &'static str {
+        "xor"
+    }
+
+    fn encode(&self, raw: &[u8]) -> Result<Vec<u8>, CodecError> {
+        Ok(raw.iter().map(|b| b ^ self.0).collect())
+    }
+
+    fn decode(&self, encoded: &[u8]) -> Result<Vec<u8>, CodecError> {
+        Ok(encoded.iter().map(|b| b ^ self.0).collect())
+    }
+}
+
+/// A registry that holds the key `k9` only, with column encoding on. An
+/// envelope of [`column_codecs`] does not decode under it.
+fn another_key() -> PayloadCodecs {
+    let codecs = PayloadCodecs::default();
+    codecs.register_key("k9", Arc::new(XorCodec(0x9a))).unwrap();
+    codecs.set_active_key("k9").unwrap();
+    codecs.set_column_encoding(true);
+    codecs
+}
+
+/// The stored cells of the schedule of `name`.
+fn schedule_cells(path: &std::path::Path, name: &str) -> (String, String, String) {
+    raw(path)
+        .query_row(
+            "SELECT schedule_json, input_json, effective_json FROM harvest_schedules \
+             WHERE workflow_name = ?1",
+            [name],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+}
+
+/// The stored override input of the schedule of `name`, if any.
+fn override_input_cell(path: &std::path::Path, name: &str) -> Option<Value> {
+    use rusqlite::OptionalExtension as _;
+    raw(path)
+        .query_row(
+            "SELECT json_extract(fields_json, '$.input') FROM harvest_schedule_overrides \
+             WHERE workflow_name = ?1",
+            [name],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .unwrap()
+        .flatten()
+        .map(|text| serde_json::from_str(&text).unwrap())
+}
+
+/// An interval schedule of `name` every `secs` seconds.
+fn every(name: &str, secs: u64) -> WorkflowSchedule {
+    let mut ws = WorkflowSchedule::new(name, Schedule::Interval(Duration::from_secs(secs)));
+    ws.input = secret("schedule");
+    ws
+}
+
+/// Mirrors `an_override_input_that_cannot_decode_holds_back_its_own_schedule_only`.
+/// An override input under a key that the process does not hold holds back
+/// its own schedule only. Every other schedule still converges. A patch that
+/// sets a new input replaces it, and a clear removes it.
+#[tokio::test]
+async fn an_override_input_that_cannot_decode_holds_back_its_own_schedule_only() {
+    use autumn_harvest::schedule_patch::WorkflowSchedulePatch;
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path, column_codecs());
+    rt.upsert_schedule(&every("bcf_echo", 3600)).unwrap();
+    rt.upsert_schedule(&every("bcf_waiter", 3600)).unwrap();
+    let first_override = WorkflowSchedulePatch {
+        input: Some(secret("override")),
+        ..WorkflowSchedulePatch::default()
+    };
+    rt.set_schedule_override("bcf_echo", &first_override, "ops", None)
+        .unwrap();
+    let before = schedule_cells(&path, "bcf_echo");
+
+    // The process holds another key only. A redeploy moves both cadences.
+    rt.set_payload_codecs(another_key()).unwrap();
+    rt.upsert_schedule(&every("bcf_echo", 60))
+        .expect("a bad override never fails the registration");
+    rt.upsert_schedule(&every("bcf_waiter", 60)).unwrap();
+    assert_eq!(
+        schedule_cells(&path, "bcf_echo"),
+        before,
+        "the schedule with the bad input keeps its row"
+    );
+    let peer = schedule_cells(&path, "bcf_waiter");
+    assert_eq!(
+        serde_json::from_str::<Schedule>(&peer.0).unwrap(),
+        Schedule::Interval(Duration::from_secs(60)),
+        "every other schedule still converges"
+    );
+
+    // A patch of another field needs the stored input, so it fails.
+    let other_field = WorkflowSchedulePatch {
+        max_runs: Some(Some(5)),
+        ..WorkflowSchedulePatch::default()
+    };
+    let error = rt
+        .set_schedule_override("bcf_echo", &other_field, "ops", None)
+        .expect_err("a patch that keeps an unreadable input fails");
+    assert!(
+        !error.to_string().contains(PLAIN),
+        "the error never holds the input: {error}"
+    );
+    assert_eq!(schedule_cells(&path, "bcf_echo"), before);
+
+    // A patch that sets a new input does not read the old one.
+    let fresh = WorkflowSchedulePatch {
+        input: Some(json!({ "ssn": "new" })),
+        ..WorkflowSchedulePatch::default()
+    };
+    rt.set_schedule_override("bcf_echo", &fresh, "ops", None)
+        .expect("a new input replaces an unreadable one");
+    let stored = override_input_cell(&path, "bcf_echo").expect("the new input is stored");
+    assert_eq!(
+        autumn_harvest::payload_codec::codec_envelope_key_id(&stored),
+        Some("k9")
+    );
+    rt.upsert_schedule(&every("bcf_echo", 60)).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Schedule>(&schedule_cells(&path, "bcf_echo").0).unwrap(),
+        Schedule::Interval(Duration::from_secs(60)),
+        "the schedule converges again once its input decodes"
+    );
+
+    // A clear never decodes the row, so a process with no key removes it.
+    rt.set_payload_codecs(rt_reader()).unwrap();
+    assert!(
+        rt.clear_schedule_override("bcf_echo")
+            .expect("a clear needs no key")
+    );
+    assert_eq!(override_input_cell(&path, "bcf_echo"), None);
+    assert!(rt.schedule_override("bcf_echo").unwrap().is_none());
+}
+
+/// A registry with no key and column encoding on.
+fn rt_reader() -> PayloadCodecs {
+    let codecs = reader_without_the_key();
+    codecs.set_column_encoding(true);
+    codecs
+}

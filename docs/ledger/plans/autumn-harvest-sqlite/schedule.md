@@ -108,7 +108,7 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 |---|---|---|
 | 1 | `SELECT workflow_name, schedule_json, paused, next_run_at, last_run_at, max_active_runs, input_jso...` | `harvest_schedules`: full scan of index `sqlite_autoindex_harvest_schedules_1` |
 
-## `load_code`
+## `load_stored_code`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: none.
 

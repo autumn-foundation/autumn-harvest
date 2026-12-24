@@ -126,6 +126,50 @@ impl HarvestPlugin {
         self
     }
 
+    /// Register the payload codec `codec` under `key_id`.
+    ///
+    /// It calls `HarvestBuilder::payload_codec_key`, so it works on both
+    /// backends. The first key that is registered is the active key until
+    /// [`active_payload_codec_key`](Self::active_payload_codec_key) names
+    /// another one.
+    ///
+    /// # Panics
+    ///
+    /// Panics on an invalid key id, as the builder does.
+    #[must_use]
+    pub fn payload_codec_key(
+        mut self,
+        key_id: &str,
+        codec: impl autumn_harvest::payload_codec::PayloadCodec + 'static,
+    ) -> Self {
+        self.builder = self.builder.payload_codec_key(key_id, codec);
+        self
+    }
+
+    /// Make the registered key `key_id` the key of each new encode.
+    ///
+    /// It calls `HarvestBuilder::active_payload_codec_key`, so it works on
+    /// both backends.
+    ///
+    /// # Panics
+    ///
+    /// Panics on a key id that is not registered, as the builder does.
+    #[must_use]
+    pub fn active_payload_codec_key(mut self, key_id: &str) -> Self {
+        self.builder = self.builder.active_payload_codec_key(key_id);
+        self
+    }
+
+    /// Encode the payload columns at rest, as well as the history.
+    ///
+    /// It calls `HarvestBuilder::encode_payload_columns`, so it works on
+    /// both backends.
+    #[must_use]
+    pub fn encode_payload_columns(mut self) -> Self {
+        self.builder = self.builder.encode_payload_columns();
+        self
+    }
+
     /// Add a workflow schedule in code (issue #2471).
     ///
     /// The scheduler upserts it at boot on both backends. An operator

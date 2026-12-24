@@ -690,6 +690,13 @@ control database erases the copies in its inbox in the same way.
 [The inbox of the control database](sqlite-backend.md#the-inbox-of-the-control-database)
 has the rules.
 
+A signal that the payload codec cannot encode stays pending, as on
+Postgres. The target file reports the failure, and the relay delivers the
+request on a later pass. A terminal target reports `target_terminal` first,
+so the relay never encodes a signal for it. A by-id target in another file
+keeps a codec failure pending too. No run moves between files, so the
+Postgres `MIGRATED` and `MIGRATING` states have no twin here.
+
 A request to a run that no file holds fails `target_unknown` after
 `unknown_target_grace_window`, five seconds by default. A fan-out by
 workflow id cannot read a slot of another host, so a request that needs it
@@ -2105,6 +2112,10 @@ the Postgres timeout scanner does. The batch takes
 off. Register the new key with the payload codecs of the builder and make
 it the active key. The sweep then moves each stored envelope onto it.
 
+`HarvestPlugin::payload_codec_key`, `active_payload_codec_key` and
+`encode_payload_columns` call the `HarvestBuilder` methods of the same
+names, so they work on both backends.
+
 `GET /admin/codec/rotation` keeps the Postgres body and needs harvest
 admin. It reports the rows under each key id and the sweep cursor of each
 file, by its shard. A failed read reports the shard as unavailable, never
@@ -2338,9 +2349,10 @@ control file:
   status and text across the inbox.
 
 A run here has no task row, and the drive pass drives each running run.
-So a replay deletes the row and enqueues nothing. The single replay
-answers the run id as `task_id`. A row whose run is gone is a `404`, as
-on Postgres.
+So a replay of a `workflow` row deletes the row and enqueues nothing. The
+single replay answers the run id as `task_id`. A replay of an `activity`
+row puts its activity back on the queue, as on Postgres, and answers the
+id of the new task. A row whose run is gone is a `404`, as on Postgres.
 
 A `CALLBACK` row redrives its completion delivery, as on Postgres. The
 single replay then answers the delivery id as `task_id`. A delivery that

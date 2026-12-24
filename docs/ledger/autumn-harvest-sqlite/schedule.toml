@@ -88,7 +88,7 @@ tables = ["harvest_schedules"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule.md"
 
-["load_code"]
+["load_stored_code"]
 driver = "per_request"
 backend = ["sqlite"]
 kind = ["read"]
@@ -227,5 +227,19 @@ plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule.md"
 driver = "per_tick"
 backend = ["sqlite"]
 kind = ["read"]
+tables = ["harvest_schedules"]
+measured = "unmeasured"
+
+["load_override_fields"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_schedule_overrides"]
+measured = "unmeasured"
+
+["write_code_only"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read", "write"]
 tables = ["harvest_schedules"]
 measured = "unmeasured"

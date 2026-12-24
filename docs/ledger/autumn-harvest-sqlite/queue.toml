@@ -292,3 +292,10 @@ backend = ["sqlite"]
 kind = ["write"]
 tables = ["harvest_tasks"]
 measured = "unmeasured"
+
+["set_task_input_cell"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_tasks"]
+measured = "unmeasured"

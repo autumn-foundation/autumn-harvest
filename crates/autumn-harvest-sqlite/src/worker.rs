@@ -1249,13 +1249,14 @@ async fn run_handler(
     let mut last_beat = std::time::Instant::now();
     let mut gap = false;
     let (beat, gapped) = (&mut last_beat, &mut gap);
+    let mut unsaved = None;
     // `move` takes the `&mut` sink itself. A shared capture needs the sink
     // to be `Sync`, so the drive future would not be `Send`.
     let result = std::future::poll_fn(move |cx| {
         let polled =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body.as_mut().poll(cx)));
         let wake = timeout.is_some().then_some(&mut *cx);
-        let sent = persist_heartbeats(sink, &task.task_id, &mut heartbeats, wake);
+        let sent = persist_heartbeats(sink, &mut unsaved, &task.task_id, &mut heartbeats, wake);
         if let Some(timeout) = timeout
             && !sent.is_empty()
         {
@@ -1640,6 +1641,11 @@ fn run_ledger_body(
 /// failed write logs a warning and keeps the attempt alive, as the Postgres
 /// flusher does.
 ///
+/// A failed write keeps its checkpoint in `unsaved`, and the next poll
+/// writes it again, as the Postgres flusher retries on its next flush. A
+/// codec that fails for a time thus never loses the last checkpoint. A
+/// newer heartbeat replaces the unsaved one.
+///
 /// A payload nested past the cap is dropped with a warning (issue #2216). The
 /// next claim reads the checkpoint back, and `serde_json` cannot read that
 /// payload. So the last good checkpoint stays. The dropped payload still
@@ -1655,6 +1661,7 @@ fn run_ledger_body(
 /// the time of the heartbeat.
 fn persist_heartbeats(
     sink: &mut HeartbeatSink<'_>,
+    unsaved: &mut Option<Value>,
     task_id: &str,
     heartbeats: &mut Heartbeats,
     wake: Option<&mut std::task::Context<'_>>,
@@ -1685,25 +1692,61 @@ fn persist_heartbeats(
             take(details);
         }
     }
-    if let Some(details) = latest {
-        sink(&details);
+    if let Some(details) = latest.or_else(|| unsaved.take())
+        && !sink.put(&details)
+    {
+        *unsaved = Some(details);
     }
     sent
 }
 
 /// Where the latest heartbeat of an attempt goes. An inline attempt writes
 /// it to its task row. A remote attempt hands it to its serving process.
-type HeartbeatSink<'a> = dyn FnMut(&Value) + Send + 'a;
+type HeartbeatSink<'a> = dyn PutHeartbeat + Send + 'a;
 
-/// The heartbeat sink of an inline attempt: the task row of `task_id`. A
-/// failed write logs a warning and keeps the attempt alive, as the Postgres
-/// flusher does.
-fn row_sink<'a>(conn: &'a mut Connection, task_id: &'a str) -> impl FnMut(&Value) + Send + 'a {
-    move |details| {
-        if let Err(err) = queue::record_heartbeat(conn, task_id, details) {
-            tracing::warn!(task_id, error = %err, "failed to persist an activity heartbeat");
+/// A store of the latest heartbeat of an attempt.
+trait PutHeartbeat {
+    /// Store `details`. `false` when the store failed, so the caller keeps
+    /// the checkpoint for a later try.
+    fn put(&mut self, details: &Value) -> bool;
+}
+
+/// A closure sink always takes its heartbeat. The remote attempt uses one.
+impl<F: FnMut(&Value)> PutHeartbeat for F {
+    fn put(&mut self, details: &Value) -> bool {
+        self(details);
+        true
+    }
+}
+
+/// The heartbeat sink of an inline attempt: the task row of `task_id`.
+struct RowSink<'a> {
+    conn: &'a mut Connection,
+    task_id: &'a str,
+}
+
+impl PutHeartbeat for RowSink<'_> {
+    /// A failed write logs a warning and keeps the attempt alive, as the
+    /// Postgres flusher does. It returns `false`, so the checkpoint waits
+    /// for the next poll.
+    fn put(&mut self, details: &Value) -> bool {
+        match queue::record_heartbeat(self.conn, self.task_id, details) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!(
+                    task_id = self.task_id,
+                    error = %err,
+                    "failed to persist an activity heartbeat"
+                );
+                false
+            }
         }
     }
+}
+
+/// The heartbeat sink of an inline attempt: the task row of `task_id`.
+const fn row_sink<'a>(conn: &'a mut Connection, task_id: &'a str) -> RowSink<'a> {
+    RowSink { conn, task_id }
 }
 
 /// True when a span with no heartbeat passes `timeout`.
