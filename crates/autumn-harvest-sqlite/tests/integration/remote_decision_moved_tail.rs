@@ -95,6 +95,24 @@ async fn update_tail_flow(ctx: &WorkflowContext, key: String) -> Result<String, 
     go_then_tally(ctx, key).await
 }
 
+/// Counts each `bump` update, waits for `go` and runs [`tally`]. A count
+/// above zero then sleeps one second, so the branch shows in the commands.
+#[workflow]
+async fn bump_tail_flow(ctx: &WorkflowContext, key: String) -> Result<Value, String> {
+    let bumps = Arc::new(AtomicI64::new(0));
+    let seen = Arc::clone(&bumps);
+    ctx.register_update_handler_no_validator("bump", move |_input: Value| {
+        let seen = Arc::clone(&seen);
+        async move { Ok(json!(seen.fetch_add(1, Ordering::SeqCst) + 1)) }
+    });
+    let ran = go_then_tally(ctx, key).await?;
+    let count = bumps.load(Ordering::SeqCst);
+    if count > 0 {
+        ctx.timer("bumped", 1).await.map_err(|e| e.to_string())?;
+    }
+    Ok(json!([ran, count]))
+}
+
 /// Waits for `go`, runs [`tally`], then waits for `more`.
 #[workflow]
 async fn signal_tail_flow(ctx: &WorkflowContext, key: String) -> Result<Value, String> {
@@ -181,6 +199,7 @@ async fn outbox_tail_flow(ctx: &WorkflowContext, input: Value) -> Result<Value, 
 
 fn register(rt: &mut SqliteRuntime) {
     rt.register_workflow(&update_tail_flow_info());
+    rt.register_workflow(&bump_tail_flow_info());
     rt.register_workflow(&signal_tail_flow_info());
     rt.register_workflow(&activity_tail_flow_info());
     rt.register_workflow(&timer_tail_flow_info());
@@ -364,6 +383,30 @@ async fn an_update_while_a_local_decision_is_out_keeps_its_attempts() {
     .await;
     assert!(
         matches!(state, RunState::Completed(ref v) if v == &json!("ran:update")),
+        "{state:?}"
+    );
+}
+
+// The handler of an update changes the state that the body reads after
+// `go`. The decision read no update, so its branch must hold on replay.
+#[tokio::test]
+async fn a_state_update_while_a_local_decision_is_out_replays_the_same_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = as_driver(SqliteRuntime::open(dir.path().join("b.db")).unwrap());
+    let mut far = decider();
+    let key = "bump";
+    let exec = start_far(&mut rt, "bump_tail_flow", json!(key));
+    park_on_go(&mut rt, &mut far, exec).await;
+    let verdict = decided_with_go(&mut rt, &mut far, exec, key).await;
+
+    assert_eq!(
+        rt.update(exec, "bump", json!(null)).await.unwrap(),
+        json!(1)
+    );
+    let state =
+        settle_once_and_replay(&mut rt, &mut far, exec, verdict, key, bump_tail_flow_info()).await;
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == &json!(["ran:bump", 0])),
         "{state:?}"
     );
 }
