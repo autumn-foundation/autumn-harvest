@@ -346,18 +346,11 @@ pub fn dead_letter(
     Ok(updated > 0)
 }
 
-/// `input` with one envelope layer of `codecs`, as the Postgres dead-letter
-/// writer stores it. A body that does not decode is already ciphertext, so
-/// it stays as it is. A dead letter must not fail on a missing key.
+/// `input` with one envelope layer of `codecs`, under the shared rule of
+/// both backends.
 fn one_layer(codecs: &PayloadCodecs, input: &Value) -> SqliteResult<Value> {
-    codecs.decode_column(input).map_or_else(
-        |_| Ok(input.clone()),
-        |plain| {
-            codecs
-                .encode_column(&plain)
-                .map_err(|e| crate::codec::user_error(e).into())
-        },
-    )
+    autumn_harvest::dlq_model::dead_letter_input(codecs, input)
+        .map_err(|e| crate::codec::user_error(e).into())
 }
 
 fn parse_id(text: &str) -> SqliteResult<Uuid> {

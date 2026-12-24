@@ -103,3 +103,10 @@ kind = ["read", "write"]
 tables = ["harvest_dead_letters", "harvest_executions"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/dead_letter.md"
+
+["write_entry"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_dead_letters", "harvest_executions"]
+measured = "unmeasured"

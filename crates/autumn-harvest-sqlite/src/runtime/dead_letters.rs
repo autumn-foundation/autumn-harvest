@@ -84,6 +84,37 @@ impl SqliteRuntime {
         aggregate(&self.conn, params)
     }
 
+    /// Write the dead letter `entry`, as the Postgres
+    /// `dlq::dead_letter_with_codecs` does. Returns the id of the row.
+    ///
+    /// `entry.input` is the input as its source row stores it. The row keeps
+    /// one envelope layer under the shared `dead_letter_input` rule. An input
+    /// that does not decode is kept as it is.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::DeadLetterRefused`] for an entry with no run.
+    /// Each task of this backend belongs to a run. Returns the codec error
+    /// when the input cannot be encoded, or a persistence error.
+    pub fn dead_letter(
+        &mut self,
+        entry: &autumn_harvest::dlq_model::NewDeadLetterEntry,
+    ) -> SqliteResult<Uuid> {
+        let exec = entry
+            .workflow_exec_id
+            .map(ExecutionId::from_uuid)
+            .ok_or_else(|| {
+                SqliteError::DeadLetterRefused(
+                    "a dead letter on SQLite names its run: each task belongs to a run".to_owned(),
+                )
+            })?;
+        let input =
+            autumn_harvest::dlq_model::dead_letter_input(&self.payload_codecs, &entry.input)
+                .map_err(crate::codec::user_error)?;
+        let failed_at = (self.now_fn)().as_microsecond();
+        stored::write_entry(&self.conn, exec, entry, &input, failed_at)
+    }
+
     /// Replay the dead letter `id`, as the Postgres `replay_dead_letter`
     /// does. Returns the id of the run.
     ///

@@ -940,3 +940,78 @@ async fn an_erasure_reaches_a_relayed_trigger_target() {
         "the relayed target keeps no PII: {input}"
     );
 }
+
+/// A registry with no key: an envelope of [`column_codecs`] does not
+/// decode under it.
+fn reader_without_the_key() -> PayloadCodecs {
+    let codecs = PayloadCodecs::default();
+    codecs.set_column_encoding(true);
+    codecs
+}
+
+/// The stored input cell of the run `exec`.
+fn input_cell(f: &Fixture, exec: ExecutionId) -> Value {
+    let text: String = f
+        .raw()
+        .query_row(
+            "SELECT input_json FROM harvest_executions WHERE exec_id = ?1",
+            [exec.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+/// Mirrors `an_outbox_target_input_is_read_as_plaintext_when_the_relay_starts_the_run`.
+/// The relay decodes the stored input once. The run stores it with one
+/// envelope layer, and the plaintext is the mapped input.
+#[tokio::test]
+async fn an_outbox_target_input_is_read_as_plaintext_when_the_relay_starts_the_run() {
+    let mut f = Fixture::new();
+    let codecs = column_codecs();
+    f.rt.set_payload_codecs(codecs.clone()).unwrap();
+    let plain = json!({ "ssn": "plain-ssn" });
+    let stored = codecs.encode_column(&plain).unwrap();
+    let row = f.insert_outbox("ct_other_target", &stored, created(0));
+
+    f.pass().await;
+    assert!(!f.outbox_exists(&row.id), "the relay consumes the row");
+    let target = f
+        .run_of(&row.workflow_id)
+        .expect("the relay starts the run");
+    let cell = input_cell(&f, target);
+    assert!(is_codec_envelope(&cell), "{cell}");
+    assert!(!cell.to_string().contains("plain-ssn"), "{cell}");
+    assert_eq!(
+        codecs.decode_column(&cell).unwrap(),
+        plain,
+        "one envelope layer over the plaintext"
+    );
+}
+
+/// Mirrors `an_undecodable_outbox_row_backs_off_and_never_starts_a_run`.
+/// A row that does not decode stays and backs off. No run starts on the
+/// ciphertext.
+#[tokio::test]
+async fn an_undecodable_outbox_row_backs_off_and_never_starts_a_run() {
+    let mut f = Fixture::new();
+    let stored = column_codecs()
+        .encode_column(&json!({ "ssn": "plain-ssn" }))
+        .unwrap();
+    f.rt.set_payload_codecs(reader_without_the_key()).unwrap();
+    let row = f.insert_outbox("ct_other_target", &stored, created(0));
+
+    f.pass().await;
+    assert!(f.outbox_exists(&row.id), "the row stays");
+    assert_eq!(
+        f.next_attempt_at(&row.id),
+        Some(T0 + BACKOFF_MS),
+        "the row backs off on the runtime clock"
+    );
+    assert_eq!(
+        f.run_of(&row.workflow_id),
+        None,
+        "the target must not start on ciphertext"
+    );
+    assert_eq!(f.runs_of("ct_other_target"), 0);
+}

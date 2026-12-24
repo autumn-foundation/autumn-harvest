@@ -10,6 +10,136 @@ use std::collections::HashMap;
 use jiff::Timestamp;
 use uuid::Uuid;
 
+/// Convenience struct for building a new dead-letter entry.
+///
+/// It owns its strings, so a backend builds it from runtime data. Both
+/// backends write it: the Postgres `dlq::dead_letter_with_codecs` and the
+/// `SQLite` `SqliteRuntime::dead_letter`.
+///
+/// `input` is the input as the source row stores it (issue #2043). That is
+/// the column form for a workflow task, an activity task and a callback
+/// delivery. The writer decodes it once and then encodes it, so the dead
+/// letter keeps one envelope layer.
+///
+/// ## Examples
+///
+/// ```rust
+/// use uuid::Uuid;
+/// use autumn_harvest::dlq_model::NewDeadLetterEntry;
+///
+/// let entry = NewDeadLetterEntry {
+///     original_task_id: Uuid::new_v4(),
+///     queue_name: "default".to_string(),
+///     task_type: "ACTIVITY".to_string(),
+///     workflow_exec_id: Some(Uuid::new_v4()),
+///     activity_name: Some("send_email".to_string()),
+///     input: serde_json::json!({"to": "user@example.com"}),
+///     error: "connection refused".to_string(),
+///     attempts: 3,
+///     owner: None,
+///     severity: None,
+/// };
+/// ```
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct NewDeadLetterEntry {
+    pub original_task_id: Uuid,
+    pub queue_name: String,
+    pub task_type: String,
+    pub workflow_exec_id: Option<Uuid>,
+    pub activity_name: Option<String>,
+    pub input: serde_json::Value,
+    pub error: String,
+    pub attempts: i32,
+    pub owner: Option<String>,
+    pub severity: Option<String>,
+}
+
+/// The input as a dead-letter row stores it (issue #1979, issue #2043).
+///
+/// Every caller passes the input as its source row stores it. That is the
+/// column form, for a workflow task, an activity task and a callback
+/// delivery. So the input is decoded once before it is encoded, which keeps
+/// the row to one envelope layer. An input this registry cannot decode is
+/// already ciphertext, so it is kept as it is. A quarantine must not fail on
+/// a missing key. Both backends store a dead letter with this rule.
+///
+/// # Errors
+///
+/// Returns the codec error when the plaintext cannot be encoded.
+pub fn dead_letter_input(
+    codecs: &crate::payload_codec::PayloadCodecs,
+    input: &serde_json::Value,
+) -> crate::error::HarvestResult<serde_json::Value> {
+    codecs
+        .decode_column(input)
+        .map_or_else(|_| Ok(input.clone()), |plain| codecs.encode_column(&plain))
+}
+
+/// The input of a replayed dead letter, opened for its new task row.
+///
+/// The flag is `true` when `stored` decodes. Then the value is the
+/// plaintext, and the enqueue encodes it again under the column switch. When
+/// it does not decode, for example in a process with no key, the value is
+/// the stored bytes. The new row then keeps them as they are. Both backends
+/// requeue with this rule.
+#[must_use]
+pub fn open_dead_letter_input(
+    codecs: &crate::payload_codec::PayloadCodecs,
+    stored: serde_json::Value,
+) -> (serde_json::Value, bool) {
+    codecs
+        .decode_column(&stored)
+        .map_or((stored, false), |input| (input, true))
+}
+
+/// The activity that a replayed activity dead letter runs again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayedActivity {
+    /// The one scheduled activity of the name with no terminal event.
+    Pending(crate::types::ActivityExecId),
+    /// No scheduled activity of the name waits. The replayed task has no
+    /// work, and the Postgres worker drops it at its claim.
+    Settled,
+    /// More than one scheduled activity of the name waits. The Postgres
+    /// worker refuses such a task as non-deterministic.
+    Ambiguous,
+}
+
+/// The activity of `history` that a replayed task of `activity_name` runs.
+///
+/// A dead letter names its activity, not its activity id. So a replayed
+/// task matches the one pending `ActivityScheduled` of the name, as the
+/// Postgres worker matches a task row with no activity id at its claim.
+#[must_use]
+pub fn replayed_activity(
+    history: &[crate::event::WorkflowEvent],
+    activity_name: &str,
+) -> ReplayedActivity {
+    use crate::event::WorkflowEvent;
+    let settled: std::collections::HashSet<_> = history
+        .iter()
+        .filter_map(|event| match event {
+            WorkflowEvent::ActivityCompleted { activity_id, .. }
+            | WorkflowEvent::ActivityFailed { activity_id, .. }
+            | WorkflowEvent::ActivityTimedOut { activity_id, .. }
+            | WorkflowEvent::ActivityCompletedExternally { activity_id, .. }
+            | WorkflowEvent::ActivityFailedExternally { activity_id, .. } => Some(*activity_id),
+            _ => None,
+        })
+        .collect();
+    let mut pending = history.iter().filter_map(|event| match event {
+        WorkflowEvent::ActivityScheduled {
+            activity_id, name, ..
+        } if name == activity_name && !settled.contains(activity_id) => Some(*activity_id),
+        _ => None,
+    });
+    match (pending.next(), pending.next()) {
+        (Some(id), None) => ReplayedActivity::Pending(id),
+        (None, _) => ReplayedActivity::Settled,
+        (Some(_), Some(_)) => ReplayedActivity::Ambiguous,
+    }
+}
+
 /// Default cap on the rows that one bulk operation acts on.
 pub const DEFAULT_BULK_LIMIT: u32 = 100;
 /// Maximum number of DLQ rows a single bulk operation can act on.
@@ -1184,4 +1314,65 @@ pub fn group_dead_letter_rows(
         }
     }
     groups
+}
+
+#[cfg(test)]
+mod replayed_activity_tests {
+    use super::{ReplayedActivity, replayed_activity};
+    use crate::event::WorkflowEvent;
+    use crate::types::ActivityExecId;
+
+    fn scheduled(activity_id: ActivityExecId, name: &str) -> WorkflowEvent {
+        WorkflowEvent::ActivityScheduled {
+            activity_id,
+            name: name.to_owned(),
+            input: serde_json::Value::Null,
+            queue: "default".to_owned(),
+        }
+    }
+
+    fn completed(activity_id: ActivityExecId) -> WorkflowEvent {
+        WorkflowEvent::ActivityCompleted {
+            activity_id,
+            output: serde_json::Value::Null,
+        }
+    }
+
+    #[test]
+    fn the_one_pending_activity_of_the_name_is_replayed() {
+        let (done, open) = (ActivityExecId::new(), ActivityExecId::new());
+        let history = [
+            scheduled(done, "send"),
+            completed(done),
+            scheduled(open, "send"),
+            scheduled(ActivityExecId::new(), "other"),
+        ];
+        assert_eq!(
+            replayed_activity(&history, "send"),
+            ReplayedActivity::Pending(open)
+        );
+    }
+
+    #[test]
+    fn a_settled_name_replays_nothing() {
+        let done = ActivityExecId::new();
+        let history = [scheduled(done, "send"), completed(done)];
+        assert_eq!(
+            replayed_activity(&history, "send"),
+            ReplayedActivity::Settled
+        );
+        assert_eq!(replayed_activity(&[], "send"), ReplayedActivity::Settled);
+    }
+
+    #[test]
+    fn two_pending_activities_of_the_name_are_ambiguous() {
+        let history = [
+            scheduled(ActivityExecId::new(), "send"),
+            scheduled(ActivityExecId::new(), "send"),
+        ];
+        assert_eq!(
+            replayed_activity(&history, "send"),
+            ReplayedActivity::Ambiguous
+        );
+    }
 }

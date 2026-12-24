@@ -46,6 +46,9 @@ mod codec_key_parity;
 #[path = "sqlite_plugin_slots/delivery.rs"]
 mod delivery;
 
+#[path = "sqlite_plugin_slots/relay_codec_parity.rs"]
+mod relay_codec_parity;
+
 #[path = "sqlite_plugin_slots/dlq_parity.rs"]
 mod dlq_parity;
 

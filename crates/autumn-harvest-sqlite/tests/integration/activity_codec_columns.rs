@@ -11,9 +11,10 @@
 #![allow(clippy::unused_async)]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use autumn_harvest::dlq_model::NewDeadLetterEntry;
 use autumn_harvest::erase::erasure_tombstone;
 use autumn_harvest::failure::ERROR_TYPE_PAYLOAD_DECODE_FAILED;
 use autumn_harvest::payload_codec::{
@@ -233,6 +234,93 @@ async fn cc_remote(ctx: &ActivityContext, input: Value) -> Result<Value, String>
     Ok(json!({ "input": input, "seen": seen }))
 }
 
+/// While set, each encode of [`Flaky`] fails and counts one failure.
+static FLAKY_FAILING: AtomicBool = AtomicBool::new(false);
+/// The encodes of [`Flaky`] that failed.
+static FLAKY_FAILURES: AtomicUsize = AtomicUsize::new(0);
+/// The file of the flaky checkpoint test, for the body to read.
+static FLAKY_FILE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+/// What the body saw: the cell while the codec failed, and the cell after.
+static FLAKY_SEEN: std::sync::Mutex<Vec<Option<String>>> = std::sync::Mutex::new(Vec::new());
+
+/// The reverse codec. While [`FLAKY_FAILING`] is set, each encode fails.
+#[derive(Debug)]
+struct Flaky;
+
+impl PayloadCodec for Flaky {
+    fn codec_id(&self) -> &'static str {
+        "flaky"
+    }
+
+    fn encode(&self, raw: &[u8]) -> Result<Vec<u8>, CodecError> {
+        if FLAKY_FAILING.load(Ordering::SeqCst) {
+            FLAKY_FAILURES.fetch_add(1, Ordering::SeqCst);
+            return Err(CodecError("the key service is down".to_owned()));
+        }
+        ReverseCodec.encode(raw)
+    }
+
+    fn decode(&self, encoded: &[u8]) -> Result<Vec<u8>, CodecError> {
+        ReverseCodec.decode(encoded)
+    }
+}
+
+/// The [`Flaky`] codec as the active key, with column encoding on.
+fn flaky_codecs() -> PayloadCodecs {
+    let codecs = PayloadCodecs::default();
+    codecs.register_key("flaky", Arc::new(Flaky)).unwrap();
+    codecs.set_active_key("flaky").unwrap();
+    codecs.set_column_encoding(true);
+    codecs
+}
+
+/// The stored checkpoint of `cc_flaky_checkpoint`, read on its own
+/// connection while the body runs.
+fn flaky_cell() -> Option<String> {
+    raw(FLAKY_FILE.get().expect("the test sets the file"))
+        .query_row(
+            "SELECT heartbeat_details FROM harvest_tasks WHERE name = 'cc_flaky_checkpoint'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// Sends one checkpoint while the codec fails, and sends no other. It
+/// records the stored cell while the codec fails. Then it heals the codec
+/// and waits until the cell holds the checkpoint.
+#[activity]
+async fn cc_flaky_checkpoint(ctx: &ActivityContext, input: Value) -> Result<Value, String> {
+    FLAKY_FAILING.store(true, Ordering::SeqCst);
+    ctx.heartbeat(checkpoint())
+        .await
+        .map_err(|e| e.to_string())?;
+    for _ in 0..400 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        if FLAKY_FAILURES.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+    }
+    FLAKY_SEEN.lock().unwrap().push(flaky_cell());
+    FLAKY_FAILING.store(false, Ordering::SeqCst);
+    for _ in 0..400 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let cell = flaky_cell();
+        if cell.is_some() {
+            FLAKY_SEEN.lock().unwrap().push(cell);
+            return Ok(json!({ "done": true, "input": input }));
+        }
+    }
+    Err("the checkpoint never reached the row".to_owned())
+}
+
+#[workflow]
+async fn cc_flaky_checkpoint_flow(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    ctx.execute_activity(&cc_flaky_checkpoint_info(), input)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 // ── Harness ──────────────────────────────────────────────────────────────────
 
 fn temp_db() -> (tempfile::TempDir, std::path::PathBuf) {
@@ -252,6 +340,7 @@ fn runtime(path: &std::path::Path, codecs: PayloadCodecs) -> SqliteRuntime {
         cc_guarded_cb_flow_info(),
         cc_bridge_info(),
         cc_remote_flow_info(),
+        cc_flaky_checkpoint_flow_info(),
     ] {
         rt.register_workflow(&info);
     }
@@ -262,6 +351,7 @@ fn runtime(path: &std::path::Path, codecs: PayloadCodecs) -> SqliteRuntime {
         cc_guarded_nr_info(),
         cc_guarded_cb_info(),
         cc_remote_info(),
+        cc_flaky_checkpoint_info(),
     ] {
         rt.register_activity(&info);
     }
@@ -1109,5 +1199,217 @@ async fn a_remote_verdict_carries_ciphertext_commands() {
             WorkflowEvent::ActivityScheduled { input: scheduled, .. } if *scheduled == input()
         )),
         "{history:?}"
+    );
+}
+
+// ── Activity dead letters ────────────────────────────────────────────────────
+
+/// The input of the dead letters of this section.
+fn dead_letter_input() -> Value {
+    json!({ "email": format!("{PLAIN}email") })
+}
+
+/// Hold `cc_resume`, drive a `cc_resume_flow` run until its activity waits,
+/// and return the run with the id of its task.
+async fn held_activity(rt: &mut SqliteRuntime, path: &std::path::Path) -> (ExecutionId, String) {
+    rt.pause_activity("cc_resume", "hold", "test").unwrap();
+    let exec = rt.start_workflow("cc_resume_flow", input()).unwrap();
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(!matches!(state, RunState::Completed(_)), "{state:?}");
+    let task: String = raw(path)
+        .query_row(
+            "SELECT task_id FROM harvest_tasks WHERE name = 'cc_resume'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    (exec, task)
+}
+
+/// An activity dead letter of `exec` for the task `task`, with `input`.
+fn activity_entry(exec: ExecutionId, task: &str, input: Value) -> NewDeadLetterEntry {
+    NewDeadLetterEntry {
+        original_task_id: task.parse().unwrap(),
+        queue_name: "default".to_owned(),
+        task_type: "activity".to_owned(),
+        workflow_exec_id: Some(exec.as_uuid()),
+        activity_name: Some("cc_resume".to_owned()),
+        input,
+        error: "boom".to_owned(),
+        attempts: 1,
+        owner: None,
+        severity: None,
+    }
+}
+
+/// Write the dead letter of `entry`, and take its task off the queue, as a
+/// quarantine fails the task row. Returns the id of the dead letter.
+fn dead_letter_the_task(
+    rt: &mut SqliteRuntime,
+    path: &std::path::Path,
+    entry: &NewDeadLetterEntry,
+) -> uuid::Uuid {
+    let id = rt.dead_letter(entry).unwrap();
+    raw(path)
+        .execute(
+            "DELETE FROM harvest_tasks WHERE task_id = ?1",
+            [entry.original_task_id.to_string()],
+        )
+        .unwrap();
+    id
+}
+
+/// The stored input of the task `task`.
+fn input_of_task(path: &std::path::Path, task: &str) -> String {
+    raw(path)
+        .query_row(
+            "SELECT input_json FROM harvest_tasks WHERE task_id = ?1",
+            [task],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// Mirrors `a_dead_letter_input_is_ciphertext_and_replay_requeues_plaintext`.
+/// The dead letter stores one envelope. A replay puts the activity back on
+/// its queue with the input in the column form, and the body reads the
+/// plaintext.
+#[tokio::test]
+async fn a_dead_letter_input_is_ciphertext_and_replay_requeues_plaintext() {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path, column_codecs());
+    let (exec, task) = held_activity(&mut rt, &path).await;
+    let entry = activity_entry(exec, &task, dead_letter_input());
+    let id = dead_letter_the_task(&mut rt, &path, &entry);
+
+    let stored: String = raw(&path)
+        .query_row(
+            "SELECT input_json FROM harvest_dead_letters WHERE id = ?1",
+            [id.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_envelope_cell(&stored, "reverse", "dead_letters.input");
+    let listed = rt.list_dead_letters(10, None).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].task_type, "activity");
+    assert_eq!(listed[0].activity_name.as_deref(), Some("cc_resume"));
+
+    rt.resume_activity("cc_resume").unwrap();
+    let requeued = rt.replay_dead_letter(id).unwrap().to_string();
+    assert_ne!(requeued, task, "the replay enqueues a new task");
+    let cell = input_of_task(&path, &requeued);
+    assert_envelope_cell(&cell, "reverse", "the requeued activity input");
+    assert_eq!(
+        rt.decode_column(&serde_json::from_str(&cell).unwrap())
+            .unwrap(),
+        dead_letter_input(),
+        "the requeued row decodes to the plaintext the worker runs on"
+    );
+    assert!(
+        rt.list_dead_letters(10, None).unwrap().is_empty(),
+        "the replay consumes the dead letter"
+    );
+    assert_eq!(
+        completed(&mut rt, exec).await,
+        json!({ "input": dead_letter_input(), "seen": null }),
+        "the body runs on the plaintext of the dead letter"
+    );
+    assert_replays(rt.load_history(exec).unwrap(), cc_resume_flow_info()).await;
+}
+
+/// Mirrors `an_envelope_shaped_activity_input_survives_a_dead_letter_round_trip`.
+/// An argument that only looks like an envelope is replayed as it was,
+/// never unwrapped.
+#[tokio::test]
+async fn an_envelope_shaped_activity_input_survives_a_dead_letter_round_trip() {
+    let (_dir, path) = temp_db();
+    let codecs = column_codecs();
+    let mut rt = runtime(&path, codecs.clone());
+    let (exec, task) = held_activity(&mut rt, &path).await;
+    let shaped = json!({
+        CODEC_ENVELOPE_KEY: 1,
+        "codec_id": "identity",
+        "data": "e30=",
+    });
+    // The task row stores the argument in the column form, and the dead
+    // letter takes that stored form.
+    let stored = codecs.encode_column(&shaped).unwrap();
+    let id = dead_letter_the_task(&mut rt, &path, &activity_entry(exec, &task, stored));
+
+    rt.resume_activity("cc_resume").unwrap();
+    let requeued = rt.replay_dead_letter(id).unwrap().to_string();
+    let cell = input_of_task(&path, &requeued);
+    assert_eq!(
+        rt.decode_column(&serde_json::from_str(&cell).unwrap())
+            .unwrap(),
+        shaped,
+        "the activity argument is replayed exactly as it was, never unwrapped"
+    );
+    assert_eq!(
+        completed(&mut rt, exec).await,
+        json!({ "input": shaped, "seen": null })
+    );
+}
+
+/// An activity dead letter of a run that is not `RUNNING` is refused, as on
+/// Postgres. The row stays.
+#[tokio::test]
+async fn an_activity_dead_letter_of_a_closed_run_is_refused() {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path, column_codecs());
+    let (exec, task) = held_activity(&mut rt, &path).await;
+    let id = dead_letter_the_task(&mut rt, &path, &activity_entry(exec, &task, input()));
+    rt.terminate(exec, "done").unwrap();
+
+    let error = rt.replay_dead_letter(id).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            autumn_harvest_sqlite::SqliteError::WorkflowNotRunning { .. }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(rt.list_dead_letters(10, None).unwrap().len(), 1);
+}
+
+/// Mirrors `a_checkpoint_that_fails_to_encode_is_retried_on_the_next_flush`.
+/// A checkpoint that does not encode is never stored in clear. The body
+/// sends no later heartbeat, so only a retry of the flush can store it.
+#[tokio::test]
+async fn a_checkpoint_that_fails_to_encode_is_retried_on_the_next_flush() {
+    let (_dir, path) = temp_db();
+    FLAKY_FILE.set(path.clone()).unwrap();
+    let mut rt = runtime(&path, flaky_codecs());
+    let exec = rt
+        .start_workflow("cc_flaky_checkpoint_flow", input())
+        .unwrap();
+    let state = rt.run_until_blocked(exec).await.unwrap();
+
+    assert!(
+        FLAKY_FAILURES.load(Ordering::SeqCst) > 0,
+        "the flush must try to encode the checkpoint"
+    );
+    let seen = FLAKY_SEEN.lock().unwrap().clone();
+    assert_eq!(
+        seen.first(),
+        Some(&None),
+        "a checkpoint that does not encode is not stored in clear: {seen:?}"
+    );
+    assert!(
+        matches!(state, RunState::Completed(_)),
+        "the flush retries the checkpoint once the codec works: {state:?}"
+    );
+    let stored = seen
+        .last()
+        .cloned()
+        .flatten()
+        .expect("the stored checkpoint");
+    assert_envelope_cell(&stored, "flaky", "task checkpoint");
+    assert_eq!(
+        rt.decode_column(&serde_json::from_str(&stored).unwrap())
+            .unwrap(),
+        checkpoint(),
+        "the retry stores the checkpoint that the activity sent"
     );
 }

@@ -387,6 +387,12 @@ fn reset_fork(rt: &mut SqliteRuntime, exec: ExecutionId) -> String {
     .to_string()
 }
 
+// The Postgres `a_reset_without_a_registry_copies_the_stored_bytes` has no
+// twin here. A Postgres reset can run with no handler registry, and then it
+// copies the stored bytes of the source. A `SQLite` runtime always holds its
+// registry and its codecs, so a reset here always decodes and encodes once.
+// The twins below pin that path.
+
 /// Mirrors `a_reset_fork_of_a_legacy_row_encodes_input_and_memo`.
 #[tokio::test]
 async fn a_reset_fork_of_a_legacy_row_encodes_input_and_memo() {

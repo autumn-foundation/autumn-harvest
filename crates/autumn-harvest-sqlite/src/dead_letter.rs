@@ -122,6 +122,50 @@ pub fn write_for_run(
     Ok(id)
 }
 
+/// Write the dead letter `entry` of the run `exec` at `failed_at` epoch
+/// microseconds, with `input` as the row stores it. Returns the id of the
+/// row.
+///
+/// The triage tags come from `entry`, as on Postgres. The type and the
+/// quota key come from the run, and stay `NULL` when the run is gone.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub fn write_entry(
+    conn: &Connection,
+    exec: ExecutionId,
+    entry: &autumn_harvest::dlq_model::NewDeadLetterEntry,
+    input: &Value,
+    failed_at: i64,
+) -> SqliteResult<Uuid> {
+    let id = Uuid::new_v4();
+    conn.prepare_cached(
+        "INSERT INTO harvest_dead_letters \
+           (id, original_task_id, queue_name, task_type, exec_id, activity_name, \
+            input_json, error, attempts, failed_at, owner, severity, workflow_name, \
+            quota_key) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, \
+                 (SELECT workflow_name FROM harvest_executions WHERE exec_id = ?5), \
+                 (SELECT quota_key FROM harvest_executions WHERE exec_id = ?5))",
+    )?
+    .execute(params![
+        id.to_string(),
+        entry.original_task_id.to_string(),
+        entry.queue_name,
+        entry.task_type,
+        exec.to_string(),
+        entry.activity_name,
+        input.to_string(),
+        entry.error,
+        entry.attempts,
+        failed_at,
+        entry.owner,
+        entry.severity,
+    ])?;
+    Ok(id)
+}
+
 /// Read a dead letter row in the order of [`COLUMNS`].
 fn read_row(row: &Row<'_>) -> rusqlite::Result<DeadLetter> {
     let uuid = |i: usize| -> rusqlite::Result<Uuid> {
