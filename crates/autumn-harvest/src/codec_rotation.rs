@@ -129,6 +129,22 @@ pub enum CellShape {
     Field(&'static str),
 }
 
+impl CellShape {
+    /// Each value of `cell` that can hold an envelope. A cell of another
+    /// JSON type gives none, as the Postgres value source gives none.
+    #[must_use]
+    pub fn values(self, cell: &Value) -> Vec<&Value> {
+        match self {
+            Self::Cell => vec![cell],
+            Self::Elements => cell
+                .as_array()
+                .map(|items| items.iter().collect())
+                .unwrap_or_default(),
+            Self::Field(key) => cell.get(key).into_iter().collect(),
+        }
+    }
+}
+
 impl CodecColumn {
     /// The table name.
     #[must_use]
@@ -481,7 +497,22 @@ pub fn reencrypt_column_cell_under(
     column: &CodecColumn,
     value: &Value,
 ) -> HarvestResult<Option<Value>> {
-    match column.shape {
+    reencrypt_shaped_cell_under(codecs, target_key_id, column.shape, value)
+}
+
+/// Re-encode one cell of the shape `shape` under `target_key_id`. Each
+/// backend sweep calls it, so the shape rules have one copy.
+///
+/// # Errors
+///
+/// As [`reencrypt_column_value_under`].
+pub fn reencrypt_shaped_cell_under(
+    codecs: &PayloadCodecs,
+    target_key_id: &str,
+    shape: CellShape,
+    value: &Value,
+) -> HarvestResult<Option<Value>> {
+    match shape {
         CellShape::Cell => reencrypt_column_value_under(codecs, target_key_id, value),
         CellShape::Elements => {
             if !codecs.has_keyed_codecs() {

@@ -238,7 +238,7 @@ pub fn list(conn: &Connection) -> SqliteResult<Vec<ScheduleHandoff>> {
         let (mut handoff, fields, (reason, updated_by), targets, handed_at) = row?;
         handoff.over = match fields {
             Some(fields) => Some(HandoffOverride {
-                fields: schedule::override_fields(&fields, "harvest_schedule_handoffs")?,
+                fields: schedule::override_fields(conn, &fields, "harvest_schedule_handoffs")?,
                 reason,
                 updated_by: updated_by.unwrap_or_default(),
             }),

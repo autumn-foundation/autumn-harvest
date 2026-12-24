@@ -2342,7 +2342,9 @@ codecs of the app.
 `PayloadCodecs::set_column_encoding` turns on column encoding, as the
 Postgres `encode_payload_columns` does. Then the input, the output and the
 memo of a run and each signal payload hold envelopes. The completion and
-outbox payloads encode under it too. The SQL functions
+outbox payloads encode under it too. So do the activity task rows, the
+context headers of a run, the schedule inputs, the buffered starts and a
+batch signal job payload, as the paragraphs below say. The SQL functions
 `harvest_encode_column` and `harvest_decode_column` call the shared
 `encode_column` and `decode_column`. So each write site encodes, and each
 engine read decodes, with the codecs of the runtime.
@@ -2371,12 +2373,37 @@ external handoffs decodes each input.
 operator read. The stack decodes the input and the checkpoint of each
 pending activity under the read-path gate, as on Postgres.
 
-The context headers of a run stay plain. So do a schedule input, a schedule
-override input, the debounce, throttle and batch buffers, and a batch signal
-job payload. Column encoding is not ported for these yet. An erasure replaces
-an envelope with the tombstone as a whole, so it needs no key. It clears
-the context headers of the run, as on Postgres. See
-[Gaps and follow-ups](#12-gaps-and-follow-ups).
+The context headers of a run hold an envelope, as on Postgres. So do a
+schedule input, a schedule override input, a batch signal job payload and
+the debounce, throttle and batch buffers. A batch holds one envelope per
+element. The start options of a buffered start hold one envelope under
+`memo` and one under `context_headers`. The other option keys stay in
+clear, so a read of the callbacks needs no key.
+
+A schedule row holds its input in `input_json`, in `code_json` and in
+`effective_json`. Each cell holds the envelope. The schedule list returns
+the stored input, as the Postgres operator read does. The tick, a manual
+trigger and a backfill decode it before a run starts. An override read
+decodes its input, as the Postgres override read does.
+
+A held start that does not decode moves back by 30 seconds and starts no
+run, as on Postgres. A full batch that does not decode stays buffered. A
+signal batch job whose payload does not decode stays as it is. A schedule
+input that does not decode only logs a warning, so the pass goes on. Its
+slot stays due, and a restored key fires it.
+
+A run whose stored input or headers do not decode fails, as on Postgres.
+Its body never runs without them, and the failure starts no retry.
+
+The history exports and the retention archive carry the stored header
+cell. The export decodes it under the read-path gate, as on Postgres, and
+leaves it out with no decode. An erasure replaces an envelope with the
+tombstone as a whole, so it needs no key. It clears the context headers of
+the run, as on Postgres.
+
+A remote task and a remote decision carry the decoded headers. So the
+control database of a task market holds them in clear while the row is
+open.
 
 ### Codec key rotation
 
@@ -2999,8 +3026,9 @@ let headers = HashMap::from([("tier".to_owned(), "gold".to_owned())]);
 let options = StartOptions::new().context_headers(headers);
 ```
 
-- `harvest_executions.context_headers` holds the map as plain JSON. An
-  older file gains the column on open, and its runs carry no headers.
+- `harvest_executions.context_headers` holds the map as plain JSON, or an
+  envelope with column encoding on. An older file gains the column on
+  open, and its runs carry no headers.
 - A child copies the headers of its parent. A retry, a continue-as-new, a
   reset, a fork and a rerun keep the headers of their source.
 - A debounce keeps the headers of its last admission, and a batch those of
@@ -3009,8 +3037,9 @@ let options = StartOptions::new().context_headers(headers);
   with the headers. The history exports, the replay sample and the
   retention archive carry them, so each replay sees what the run saw.
 - An erasure clears the column, as the Postgres row scrub does.
-- The headers stay plain with column encoding on, so the rotation sweep
-  has no header to rotate. Postgres encodes them. That gap is #2945.
+- With column encoding on, the column holds an envelope, as on Postgres.
+  The engine decodes it, and the rotation sweep moves it onto the active
+  key.
 
 ---
 
@@ -3732,8 +3761,6 @@ backends, and each gap below has an issue under epic #2019. Most gaps are
 rejected by name until their issue ships. So a partial, silently-wrong
 implementation does not ship. The silent gaps follow the list.
 
-- The codec column encoding of the context headers, the schedule inputs
-  and the start buffers: #2945.
 - The audit row of a webhook or connector start: #2947. The runtime keeps the run tenant, the management API binds
   it, and retention honours the tenant ages. The cost hold runs, and each
   workflow write route writes its Postgres audit rows. Each agent option

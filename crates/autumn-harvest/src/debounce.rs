@@ -659,11 +659,6 @@ async fn decode_due_rows(
     Ok(decodable)
 }
 
-/// The start option keys that hold payload (issue #2043). A buffered start
-/// stores each one in the column form. The rotation list names the same keys.
-#[cfg(feature = "db")]
-const PAYLOAD_START_OPTION_KEYS: [&str; 2] = ["context_headers", "memo"];
-
 /// Replace the plain payload keys of stored start options with the column form
 /// (issue #2043). The headers can carry a tenant and the memo can carry user
 /// data, so a buffered start keeps both as ciphertext until it fires.
@@ -674,16 +669,9 @@ const PAYLOAD_START_OPTION_KEYS: [&str; 2] = ["context_headers", "memo"];
 #[cfg(feature = "db")]
 pub(crate) fn encode_stored_start_options(
     codecs: &crate::payload_codec::PayloadCodecs,
-    mut options: serde_json::Value,
+    options: serde_json::Value,
 ) -> crate::error::HarvestResult<serde_json::Value> {
-    for key in PAYLOAD_START_OPTION_KEYS {
-        if let Some(cell) = options.get_mut(key)
-            && !cell.is_null()
-        {
-            *cell = codecs.encode_column(cell)?;
-        }
-    }
-    Ok(options)
+    crate::payload_codec::map_start_option_payloads(options, |cell| codecs.encode_column(cell))
 }
 
 /// Undo [`encode_stored_start_options`]. A cell in clear passes through
@@ -696,16 +684,9 @@ pub(crate) fn encode_stored_start_options(
 #[cfg(feature = "db")]
 pub(crate) fn decode_stored_start_options(
     codecs: &crate::payload_codec::PayloadCodecs,
-    mut options: serde_json::Value,
+    options: serde_json::Value,
 ) -> crate::error::HarvestResult<serde_json::Value> {
-    for key in PAYLOAD_START_OPTION_KEYS {
-        if let Some(cell) = options.get_mut(key)
-            && !cell.is_null()
-        {
-            *cell = codecs.decode_column(cell)?;
-        }
-    }
-    Ok(options)
+    crate::payload_codec::map_start_option_payloads(options, |cell| codecs.decode_column(cell))
 }
 
 /// Remove the payload keys from start options that a rolled-back write binds,
@@ -713,7 +694,7 @@ pub(crate) fn decode_stored_start_options(
 #[cfg(feature = "db")]
 pub(crate) fn without_payload_start_options(mut options: serde_json::Value) -> serde_json::Value {
     if let Some(map) = options.as_object_mut() {
-        for key in PAYLOAD_START_OPTION_KEYS {
+        for key in crate::payload_codec::START_OPTION_PAYLOAD_KEYS {
             map.remove(key);
         }
     }

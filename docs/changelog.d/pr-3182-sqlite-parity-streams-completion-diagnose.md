@@ -1429,6 +1429,23 @@ Postgres worker with no pool for the target shard does. Tests: the
 `children` module of `sqlite_plugin_slots` and
 `a_child_of_another_slot_writes_only_its_row_to_the_parent_file`.
 
+**SQLite encodes the buffered start, schedule, batch job and header
+columns.** With column encoding on, the context headers of a run, a
+schedule input, a schedule override input, a batch signal job payload and
+the debounce, throttle and batch buffers hold envelopes, as on Postgres. A
+batch holds one envelope per element, and start options hold one under
+`memo` and one under `context_headers`. The engine decodes each cell
+before a run starts or a signal goes out. A held start that does not
+decode moves back by 30 seconds and starts no run, as on Postgres. A run
+whose stored input or headers do not decode fails with no retry, and its
+body never runs. A schedule input that does not decode no longer fails the
+pass, and its slot stays due. The history exports decode the stored
+headers under the read-path gate. The rotation sweep and the census cover
+the new columns, and an erasure still clears the headers. Tests: the
+`buffered_codec_columns` module of the SQLite integration suite and
+`a_history_export_leaves_out_headers_that_it_cannot_decode` of the SQLite
+plugin suite.
+
 **A type-defaults change and each pacing write reach every slot file.**
 In slot mode the SLA recompute and the activity cap rewrite moved the
 rows of the control file only, and named each slot as an unavailable

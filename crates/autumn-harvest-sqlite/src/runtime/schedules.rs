@@ -286,6 +286,17 @@ impl SqliteRuntime {
         schedule::list(&self.conn)
     }
 
+    /// The plain value of the stored column cell `stored`, decoded by the
+    /// installed codecs. A listed schedule input keeps its stored form, so
+    /// an edit that writes it back decodes it first.
+    ///
+    /// # Errors
+    ///
+    /// Returns the codec error for a cell that does not decode.
+    pub fn decode_column(&self, stored: &serde_json::Value) -> SqliteResult<serde_json::Value> {
+        crate::codec::decode_value(&self.conn, stored)
+    }
+
     /// The decisions of the schedule tick, newest first, as the Postgres
     /// decision log holds them. `schedule_name` keeps one schedule, or one
     /// DAG for a `dag` decision. `None` keeps every decision.

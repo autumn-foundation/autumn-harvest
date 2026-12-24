@@ -849,7 +849,12 @@ fn edit_in_place(
     id: uuid::Uuid,
     request: &PatchBody,
 ) -> Result<(), AutumnError> {
-    let stored = stored_row(runtime, name, id)?;
+    let mut stored = stored_row(runtime, name, id)?;
+    // The row keeps the stored input form. The upsert encodes the input, so
+    // the merge takes the plain input.
+    stored.config.input = runtime
+        .decode_column(&stored.config.input)
+        .map_err(|error| schedule_error(error.into()))?;
     let patch = patch_of(request, &stored)?;
     check_calendar(
         runtime,

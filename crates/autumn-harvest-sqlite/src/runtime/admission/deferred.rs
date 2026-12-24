@@ -90,6 +90,46 @@ pub(super) fn merge_callbacks(held: Option<Value>, new: Option<Value>) -> Option
     }
 }
 
+/// The stored text of `options`. The memo and the headers take the column
+/// form, as the Postgres buffered starts store them.
+pub(super) fn seal_options(conn: &Connection, options: &StoredOptions) -> SqliteResult<String> {
+    crate::codec::encode_start_options(conn, serde_json::to_value(options)?)
+}
+
+/// The options that [`seal_options`] stored as `text`, decoded.
+pub(super) fn open_options(conn: &Connection, text: &str) -> SqliteResult<StoredOptions> {
+    Ok(serde_json::from_value(crate::codec::decode_start_options(
+        conn, text,
+    )?)?)
+}
+
+/// The callback targets of the stored options `text`. They hold no payload,
+/// so the read needs no key.
+pub(super) fn stored_callbacks(text: &str) -> SqliteResult<Option<Value>> {
+    let mut stored: Value = serde_json::from_str(text)?;
+    Ok(stored
+        .get_mut("completion_callbacks")
+        .map(Value::take)
+        .filter(|callbacks| !callbacks.is_null()))
+}
+
+/// The stored options `text` with the callback targets `callbacks`. Each
+/// other key keeps its stored form.
+pub(super) fn with_callbacks(text: &str, callbacks: Option<Value>) -> SqliteResult<String> {
+    let mut stored: Value = serde_json::from_str(text)?;
+    if let Some(map) = stored.as_object_mut() {
+        match callbacks {
+            Some(callbacks) => {
+                map.insert("completion_callbacks".to_owned(), callbacks);
+            }
+            None => {
+                map.remove("completion_callbacks");
+            }
+        }
+    }
+    Ok(stored.to_string())
+}
+
 /// The timestamp of `ms` epoch milliseconds, clamped to the `jiff` range.
 pub(super) fn millis(ms: i64) -> Timestamp {
     autumn_harvest::time::from_millisecond_clamped(ms)
@@ -122,18 +162,19 @@ pub(super) fn debounce(
             Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })
         .optional()?;
-    let input_json = serde_json::to_string(input)?;
+    // The row stores the input and the payload options in the column form,
+    // as on Postgres. The fire decodes them.
+    let input_json = crate::codec::encode_value(conn, input)?.to_string();
     let trailing = now.saturating_add(window_ms);
     let (workflow_id, fire_at, pending_count) = if let Some((id, max_fire_at, count, stored)) = held
     {
         // The last admission wins each option but the callback targets.
-        let stored: StoredOptions = serde_json::from_str(&stored)?;
         let mut options = options.clone();
         options.completion_callbacks = merge_callbacks(
-            stored.completion_callbacks,
+            stored_callbacks(&stored)?,
             options.completion_callbacks.take(),
         );
-        let options_json = serde_json::to_string(&options)?;
+        let options_json = seal_options(conn, &options)?;
         let fire_at = trailing.min(max_fire_at);
         let count = count.saturating_add(1);
         conn.prepare_cached(
@@ -152,7 +193,7 @@ pub(super) fn debounce(
         ])?;
         (id, fire_at, count)
     } else {
-        let options_json = serde_json::to_string(options)?;
+        let options_json = seal_options(conn, options)?;
         let max_fire_at = now.saturating_add(max_wait_ms);
         let fire_at = trailing.min(max_fire_at);
         conn.prepare_cached(
@@ -182,7 +223,8 @@ pub(super) fn debounce(
 }
 
 /// The open batch of `(workflow_name, key)`: its workflow id, payloads,
-/// options and fire time.
+/// options and fire time. The payloads and the options keep their stored
+/// form.
 pub(super) struct OpenBatch {
     pub(super) workflow_id: String,
     pub(super) payloads: Vec<Value>,

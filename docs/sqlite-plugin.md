@@ -1964,13 +1964,17 @@ task market decode them before the body runs.
 `HarvestSqlite::result` decodes the output with the codecs of the handle,
 as the Postgres `WorkflowHandle` does.
 
-The other codec columns are not ported yet
-([#2945](https://github.com/autumn-foundation/autumn-harvest/issues/2945)).
-These hold plain values with column encoding on: the context headers of a
-run, a schedule input and a schedule override input, the debounce, throttle
-and batch buffers and their start options, and the payload of a batch
-signal job. The rows of the task market hold the heartbeat and the result
-of a remote attempt in clear until the driver applies them.
+With column encoding on, the context headers of a run, a schedule input,
+a schedule override input, the debounce, throttle and batch buffers and
+their start options, and the payload of a batch signal job hold envelopes,
+as on Postgres. The engine decodes each one before a run starts or a
+signal goes out. The schedule reads return the stored input, as the
+Postgres schedule reads do. The history exports decode the stored headers
+under the read-path gate.
+
+The rows of the task market hold the heartbeat and the result of a remote
+attempt in clear until the driver applies them. They also hold the decoded
+context headers of a remote task or decision while the row is open.
 
 ### Payload store
 
