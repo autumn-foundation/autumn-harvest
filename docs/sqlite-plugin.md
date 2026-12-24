@@ -1058,7 +1058,9 @@ flowchart LR
   listener of the database. The hub reaches the readers in the driver's
   process only. Another process sees no chunk and no wake. A chunk with no reader drops, as a `NOTIFY` with no
   listener does. A channel goes when its last reader goes. The driver
-  closes every channel when it stops.
+  closes every channel when it stops. The
+  [change stream](#workflow-change-stream) of a fleet also polls the files
+  of another process.
 - **The wait has a ceiling.** Each wait ends after 5 seconds, or after the
   tick when the tick is longer. The sleep runs on the monotonic clock, so a
   jump of the wall clock delays a deadline by at most the ceiling. The next
@@ -1707,15 +1709,38 @@ status codes. Both backends run `run_change_stream` of `stream_core`. See
   changed.
 - A frame comes at most once each second. The changes during that gap
   join into the next frame.
-- A stopped driver closes the hub. Each open stream then ends with
-  `{"error":"listener_closed","retry":true}`, as on Postgres.
-- A tenant stream follows the file of its tenant, and holds the lease of
-  the tenant while it lives.
-- In slot mode, the route reads the control file, as each route with no
-  exec id does. A change on a slot file sends no frame there until the
-  slot fan-out of #2949.
-- The hub reaches the readers of its own process only. See
-  [How it runs](#how-it-runs).
+- A stopped driver of the control file closes its hub. Each open stream
+  then ends with `{"error":"listener_closed","retry":true}`, as on
+  Postgres.
+- A tenant route follows the file of its tenant, and holds the lease of
+  the tenant while it lives. So does a request of a verified tenant, as
+  its list reads that file only. The end of that file ends the stream.
+  A Postgres stream of a tenant hears every tenant, because a frame names
+  no run.
+- An unscoped request in a fleet follows every file, as a Postgres stream
+  listens to each shard. It follows the hub of the control file and of
+  each slot file or tenant file that this process drives. A file that a
+  driver of this process opens later joins the stream before the driver
+  takes a command.
+- A fleet file closes when it is idle. Its end leaves the stream open,
+  and its next open joins the stream again.
+- The stream polls each file on this volume that this process does not
+  drive, each 500 ms (`change_feed::CHANGE_POLL`). A poll reads the size
+  and the time of the file and of its WAL. Only a change of these reads
+  the events table. The read counts the runs that gained an event since
+  the last read. So a run in a file of a sibling process sends a frame
+  within 500 ms plus the one-second frame gap. A tenant file that a
+  sibling creates joins the poll within 5 s. The control file of a
+  sibling joins it too, so a standby process serves the stream.
+- A row change of another process, such as a triage change or a search
+  attribute upsert, appends no event. No poll counts it. The list shows it
+  at its next safety fetch. A Postgres stream hears it.
+- A slot of another host is not on this volume, so no poll reads it, and
+  its runs send no frame here. The list on this host reports that slot as
+  an unavailable shard, so it cannot show those runs either. A Postgres
+  stream hears every node.
+- A file that moves between this process and a sibling can count one
+  change twice. A frame is a hint to fetch the list again.
 
 ### Admin reads
 

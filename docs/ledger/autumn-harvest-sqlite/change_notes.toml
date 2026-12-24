@@ -20,3 +20,17 @@ backend = ["sqlite"]
 kind = ["ddl"]
 tables = ["harvest_change_notes"]
 measured = "unmeasured"
+
+["event_cursor"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_events"]
+measured = "unmeasured"
+
+["runs_changed_after"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_events"]
+measured = "unmeasured"

@@ -293,6 +293,9 @@ struct Shared {
     /// no new file. It serves each file that it does not drive through the
     /// inbox, as a front does. See [`super::workers`].
     draining: std::sync::atomic::AtomicBool,
+    /// The change streams of this process. Each file that a driver opens
+    /// joins each of them.
+    change_feeds: super::change_feed::FleetFeeds,
 }
 
 /// The per-tenant Harvests of a fleet app.
@@ -347,6 +350,7 @@ impl HarvestFleet {
                 front: std::sync::atomic::AtomicBool::new(false),
                 control_file: std::sync::OnceLock::new(),
                 draining: std::sync::atomic::AtomicBool::new(false),
+                change_feeds: super::change_feed::FleetFeeds::default(),
             }),
         }
     }
@@ -356,6 +360,60 @@ impl HarvestFleet {
     /// sets it before the first open.
     pub(crate) fn set_control_file(&self, control: PathBuf) {
         let _ = self.shared.control_file.set(control);
+    }
+
+    /// The control Harvest file, once the boot set it.
+    pub(crate) fn control_file(&self) -> Option<&Path> {
+        self.shared.control_file.get().map(PathBuf::as_path)
+    }
+
+    /// Join `files` to each file that a driver of this process opens. Each
+    /// file that runs now joins at once. Returns the id of the join.
+    pub(crate) fn join_changes(&self, files: &Arc<super::change_feed::FeedFiles>) -> u64 {
+        let id = self.shared.change_feeds.register(files);
+        files.reconcile(&self.running_files());
+        id
+    }
+
+    /// End the join `id` of [`join_changes`](Self::join_changes).
+    pub(crate) fn leave_changes(&self, id: u64) {
+        self.shared.change_feeds.forget(id);
+    }
+
+    /// Each file whose driver runs in this process now, with the start
+    /// generation of that driver.
+    pub(crate) fn running_files(&self) -> Vec<(FleetDbKey, u64, HarvestSqlite)> {
+        let tenants = self.shared.lock();
+        let running = tenants
+            .iter()
+            .filter_map(|(key, slot)| match slot {
+                Slot::Running(generation, handle) => {
+                    Some((key.clone(), *generation, handle.clone()))
+                }
+                Slot::Starting(_) => None,
+            })
+            .collect();
+        drop(tenants);
+        running
+    }
+
+    /// The Harvest file of each database that the change stream watches:
+    /// each slot of the set, or each tenant database on this volume. A
+    /// file can be missing.
+    pub(crate) async fn change_watch_files(&self) -> Vec<(FleetDbKey, PathBuf)> {
+        let keys = match &self.shared.placement {
+            Placement::Slot { slots, .. } => slots
+                .iter()
+                .filter_map(|slot| super::slots::key_of(slots, *slot))
+                .collect(),
+            Placement::Tenant => self.shared.fleet.list().await.unwrap_or_default(),
+        };
+        keys.into_iter()
+            .map(|key| {
+                let path = tenant_harvest_file(&self.shared.fleet.path_of(&key));
+                (key, path)
+            })
+            .collect()
     }
 
     /// Give the fleet the inbox of the control database. Each later open
@@ -1359,6 +1417,9 @@ impl Shared {
             .for_tenant(key.clone())
             .with_schedule_slot(schedule_slot)
             .fenced_by(fence);
+        // Each change stream follows the file before any command reaches
+        // it, and before the inbox drain below writes to it.
+        self.change_feeds.opened(&key, generation, &handle);
         self.spawn_pumps(db, &handle, &stop, export, callbacks);
         self.drain_inbox(&key, &handle);
         Ok(handle)

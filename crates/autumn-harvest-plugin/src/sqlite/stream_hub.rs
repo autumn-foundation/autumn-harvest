@@ -51,17 +51,37 @@ struct HubState {
     durable: HashMap<ExecutionId, watch::Sender<u64>>,
     /// The event wake count of each run, merged as the durable wakes are.
     events: HashMap<ExecutionId, watch::Sender<u64>>,
-    /// The signal of each change stream reader, by its subscription id.
-    changes: HashMap<u64, Arc<WorkflowChangeSignal>>,
+    /// Each change stream reader, by its subscription id.
+    changes: HashMap<u64, ChangeReader>,
     /// The id of the next change stream reader.
     next_change: u64,
 }
 
+/// What the end of the hub does to a change stream reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeEnd {
+    /// The end closes the signal, so the stream ends. A stream of one file
+    /// ends with its file, as a stream ends with a closed `LISTEN`.
+    Stream,
+    /// The end only detaches the reader. A fleet file closes when it is
+    /// idle, and the stream follows the other files of the fleet.
+    Detach,
+}
+
+/// One change stream reader of a hub.
+struct ChangeReader {
+    signal: Arc<WorkflowChangeSignal>,
+    end: ChangeEnd,
+}
+
 impl HubState {
-    /// Close the signal of each change stream reader, and forget them.
+    /// Close the signal of each change stream reader that ends with the
+    /// hub, and forget every reader.
     fn close_changes(&mut self) {
-        for (_, signal) in self.changes.drain() {
-            signal.close();
+        for (_, reader) in self.changes.drain() {
+            if reader.end == ChangeEnd::Stream {
+                reader.signal.close();
+            }
         }
     }
 }
@@ -176,14 +196,31 @@ impl StreamHub {
     ///
     /// A closed hub gives a closed signal, so the stream ends at once.
     pub(crate) fn subscribe_changes(self: &Arc<Self>) -> ChangeSubscription {
-        let signal = Arc::new(WorkflowChangeSignal::default());
+        self.subscribe_changes_into(Arc::new(WorkflowChangeSignal::default()), ChangeEnd::Stream)
+    }
+
+    /// Note the changes of every run of the file on `signal`, which the
+    /// readers of other files can share.
+    ///
+    /// The end of the hub closes `signal` for [`ChangeEnd::Stream`]. For
+    /// [`ChangeEnd::Detach`] it only stops the notes. A closed hub then
+    /// takes no reader.
+    pub(crate) fn subscribe_changes_into(
+        self: &Arc<Self>,
+        signal: Arc<WorkflowChangeSignal>,
+        end: ChangeEnd,
+    ) -> ChangeSubscription {
         let mut state = self.lock();
         let id = state.next_change;
         state.next_change = id.wrapping_add(1);
-        if state.closed {
+        if !state.closed {
+            let reader = ChangeReader {
+                signal: Arc::clone(&signal),
+                end,
+            };
+            state.changes.insert(id, reader);
+        } else if end == ChangeEnd::Stream {
             signal.close();
-        } else {
-            state.changes.insert(id, Arc::clone(&signal));
         }
         drop(state);
         ChangeSubscription {
@@ -210,8 +247,8 @@ impl StreamHub {
         if !state.changes.is_empty() {
             let runs = notes.iter().map(|note| note.exec).collect::<HashSet<_>>();
             let runs = u64::try_from(runs.len()).unwrap_or(u64::MAX);
-            for signal in state.changes.values() {
-                signal.note_changes(runs);
+            for reader in state.changes.values() {
+                reader.signal.note_changes(runs);
             }
         }
         drop(state);
@@ -417,6 +454,15 @@ impl ChangeSubscription {
     /// The signal that the producer of the change stream reads.
     pub(crate) fn signal(&self) -> Arc<WorkflowChangeSignal> {
         Arc::clone(&self.signal)
+    }
+
+    /// Whether the hub still notes changes for this subscription. A
+    /// dropped or a closed hub notes none.
+    pub(crate) fn is_live(&self) -> bool {
+        self.hub.upgrade().is_some_and(|hub| {
+            let state = hub.lock();
+            !state.closed && state.changes.contains_key(&self.id)
+        })
     }
 }
 

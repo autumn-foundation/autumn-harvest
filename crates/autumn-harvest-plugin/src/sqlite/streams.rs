@@ -14,6 +14,8 @@
 //! The hub sees the writes of its own process only. A run that another
 //! process drives sends no live chunk and no durable wake here. The
 //! keepalive tick still reads the stored chunks and the state of the run.
+//! The change stream of a fleet polls each file of another process. See
+//! [`super::change_feed`].
 
 use std::convert::Infallible;
 use std::future::Future;
@@ -38,6 +40,7 @@ use axum::{Extension, Router, middleware};
 use serde::Deserialize;
 
 use super::api::{ApiState, in_request_tenant, map_error, parse_exec};
+use super::change_feed::ChangeFeed;
 use super::ops::{Audit, audit_row};
 use super::stream_hub::{
     DurableSubscription, EventSubscription, ProgressRecv, ProgressSubscription,
@@ -495,17 +498,19 @@ async fn stream_events(
 
 /// `GET /workflows/changes/stream`: a live signal for list views.
 ///
-/// The stream follows the changes of the file of the request. It sends
-/// `event: changed` with the count of notifications since the last frame,
-/// at most once each second, as on Postgres. A frame holds no run id and
-/// no payload.
+/// It sends `event: changed` with the count of notifications since the
+/// last frame, at most once each second, as on Postgres. A frame holds no
+/// run id and no payload.
 ///
-/// The handler follows the hub before it answers, as Postgres opens its
-/// `LISTEN` connections first. A closed hub ends the stream with
-/// `event: stream-error`, as a closed Postgres listener does.
+/// A tenant route follows the file of its tenant. So does a request of a
+/// verified tenant, as its list reads that file only. An unscoped request
+/// in a fleet follows every file: see [`super::change_feed`]. An app with
+/// one Harvest file follows that file.
 ///
-/// In slot mode the route reads the control file, as each route with no
-/// exec id does.
+/// The handler follows each source before it answers, as Postgres opens
+/// its `LISTEN` connections first. A closed hub of the control file or of
+/// a scoped file ends the stream with `event: stream-error`, as a closed
+/// Postgres listener does.
 async fn stream_changes(
     State(state): State<ApiState>,
     session: Option<Extension<Session>>,
@@ -515,20 +520,23 @@ async fn stream_changes(
         return AutumnError::unauthorized_msg("authentication required").into_response();
     }
     // A tenant handle is task-local, so the request task takes it.
-    let handle = match state.handle() {
-        Ok(handle) => handle,
-        Err(error) => return error.into_response(),
+    let feed = match (super::api::request_file(), state.fleet.get()) {
+        (Some(handle), _) => ChangeFeed::of_file(handle),
+        (None, Some(fleet)) => ChangeFeed::of_fleet(state.handle.clone(), fleet.clone()).await,
+        (None, None) => match state.handle() {
+            Ok(handle) => ChangeFeed::of_file(handle),
+            Err(error) => return error.into_response(),
+        },
     };
-    let changes = handle.subscribe_changes();
-    let signal = changes.signal();
+    let signal = feed.signal();
     let keepalive = state.flags.sse_keepalive_interval();
     let (tx, rx) = futures::channel::mpsc::channel::<Result<Event, Infallible>>(
         WORKFLOW_CHANGES_CHANNEL_CAPACITY,
     );
     tokio::spawn(async move {
-        // The producer holds the handle, so a tenant file stays open while
-        // the stream lives. The subscription leaves the hub at the end.
-        let _held = (handle, changes);
+        // The producer holds the feed, so a tenant file stays open while
+        // the stream lives. Each source leaves at the end.
+        let _feed = feed;
         run_change_stream(signal, keepalive, tx).await;
     });
     sse_response(rx, keepalive)

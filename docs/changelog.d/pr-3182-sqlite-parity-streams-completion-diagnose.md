@@ -2196,3 +2196,23 @@ driver copies the row from the control file at its next open, before its
 driver runs. Tests:
 `a_retention_run_now_of_one_host_purges_a_run_of_another` and
 `a_front_route_trigger_reaches_a_tenant_file_that_a_driver_holds`.
+
+**The SQLite change stream hears every file of a fleet.** In slot mode
+and with a Harvest per tenant, an unscoped
+`GET /workflows/changes/stream` followed the control file only. A run on
+a slot file or a tenant file sent no `changed` frame, so the workflow list
+updated only at its safety fetch. A standby process answered `503`. Now
+the stream follows the hub of the control file and of each file that the
+process drives, and a file that opens later joins it. A fleet file that
+closes leaves the stream open. The stream polls each file on the volume
+that a sibling process drives, each 500 ms, and counts the runs that
+gained an event. A row change of another process and a slot of another
+host send no frame, and the docs state both gaps. A tenant route keeps the
+file of its tenant. Tests:
+`a_run_on_an_open_slot_file_sends_changed_on_the_unscoped_stream`,
+`a_slot_file_that_opens_after_the_subscription_sends_changed`,
+`a_closed_slot_file_keeps_the_stream_and_a_reopen_joins_it`,
+`the_unscoped_stream_hears_each_tenant_file_and_a_tenant_stream_its_own`,
+`the_change_stream_hears_a_slot_file_that_a_sibling_drives`,
+`a_standby_process_streams_the_changes_of_its_sibling` and
+`a_reader_counts_the_runs_with_events_after_its_cursor`.
