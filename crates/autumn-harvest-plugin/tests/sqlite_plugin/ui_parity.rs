@@ -972,3 +972,237 @@ async fn vantage_mutations_reject_cross_site_post() {
         );
     }
 }
+
+// ── Workers ──────────────────────────────────────────────────────────────────
+
+/// The heartbeat interval of a workers app. The stale window is twice as
+/// long.
+const BEAT: Duration = Duration::from_millis(250);
+
+/// A `dev` app on `dir` with a control database, so a test can add rows of
+/// other processes to the worker registry.
+fn workers_app(dir: &Path) -> TestClient {
+    let control_db = dir.join("control.db");
+    let pool = autumn_web::db::create_pool(&autumn_web::config::DatabaseConfig {
+        url: Some(format!("sqlite://{}", control_db.display())),
+        ..autumn_web::config::DatabaseConfig::default()
+    })
+    .expect("control pool")
+    .expect("a url gives a pool");
+    let mut config = autumn_web::config::AutumnConfig::default();
+    config.database.url = Some(format!("sqlite://{}", control_db.display()));
+    TestApp::new()
+        .config(config)
+        .profile("dev")
+        .with_db(pool)
+        .plugin(
+            plugin()
+                .worker(autumn_harvest::builder::WorkerConfig {
+                    worker_heartbeat_interval: BEAT,
+                    ..autumn_harvest::builder::WorkerConfig::default()
+                })
+                .sqlite_path(dir.join("app.harvest.db")),
+        )
+        .build()
+}
+
+/// Add the registry row of another process. Its heartbeat is `age` old.
+fn seed_worker(dir: &Path, worker_id: &str, status: &str, age: Duration) {
+    let conn = rusqlite::Connection::open(dir.join("control.db")).expect("control database");
+    conn.busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
+    let at =
+        jiff::Timestamp::now().as_millisecond() - i64::try_from(age.as_millis()).expect("an age");
+    conn.execute(
+        "INSERT INTO harvest_fleet_workers \
+         (worker_id, started_at, last_heartbeat_at, queues, shard_assignments, \
+          max_concurrency, in_flight_count, host, version, status, build_id, labels, \
+          max_concurrent_sessions, in_use_sessions, owner, pid, beat) \
+         VALUES (?1, ?2, ?2, '[\"default\"]', '[0]', 4, 0, 'elsewhere', '0.0.0', ?3, \
+          '', '{}', 0, 0, 'elsewhere', 1, 1)",
+        rusqlite::params![worker_id, at, status],
+    )
+    .expect("seed a worker row");
+}
+
+/// Wait until the registry holds the row of this process.
+async fn own_worker(client: &TestClient) {
+    wait_for(client, "/workers", |body| {
+        body.as_array().is_some_and(|rows| !rows.is_empty())
+    })
+    .await;
+}
+
+/// Poll the page `path` until its text holds `needle`.
+async fn wait_page(client: &TestClient, path: &str, needle: &str) -> Page {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let read = get(client, path).await;
+        if read.status == 200 && read.text.contains(needle) {
+            return read;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {needle:?} on {path}: {read:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Twin of `ui_workers_nav_link_on_index_page`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_workers_nav_link_on_index_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let read = get(&client, "/ui/workflows").await;
+    assert_eq!(read.status, 200, "{read:?}");
+    assert!(read.text.contains("Workers"), "{read:?}");
+}
+
+/// Twin of `ui_workers_banner_healthy`. The row of this process is fresh
+/// and `Active`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_workers_banner_healthy() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = workers_app(dir.path());
+    own_worker(&client).await;
+    let read = get(&client, "/ui/workers").await;
+    assert_eq!(read.status, 200, "{read:?}");
+    assert!(read.text.contains("🔭 Vantage"), "{read:?}");
+    assert!(read.text.contains("Healthy"), "{read:?}");
+    assert!(!read.text.contains("<script"), "{read:?}");
+}
+
+/// Twin of `ui_workers_shows_worker_rows`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_workers_shows_worker_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = workers_app(dir.path());
+    own_worker(&client).await;
+    seed_worker(dir.path(), "worker-alpha", "Active", Duration::ZERO);
+    seed_worker(
+        dir.path(),
+        "worker-beta",
+        "Draining",
+        Duration::from_secs(3),
+    );
+    seed_worker(
+        dir.path(),
+        "worker-gamma",
+        "Stopped",
+        Duration::from_secs(5),
+    );
+    let read = wait_page(&client, "/ui/workers", "worker-g").await;
+    for needle in ["worker-a", "worker-b", "Active", "Draining", "Stopped"] {
+        assert!(read.text.contains(needle), "{needle} missing: {read:?}");
+    }
+    assert!(
+        read.text.contains("ago") || read.text.contains("just now"),
+        "{read:?}"
+    );
+}
+
+/// Twin of `ui_workers_stale_rows_flagged`. A row is stale only after one
+/// stale window on the clock of the reader, so the test polls.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_workers_stale_rows_flagged() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = workers_app(dir.path());
+    own_worker(&client).await;
+    seed_worker(dir.path(), "w-old", "Active", Duration::from_secs(120));
+    wait_page(&client, "/ui/workers", "stale").await;
+}
+
+/// Twin of `ui_workers_banner_degraded_stale`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_workers_banner_degraded_stale() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = workers_app(dir.path());
+    own_worker(&client).await;
+    seed_worker(dir.path(), "w-stale", "Active", Duration::from_secs(60));
+    wait_page(&client, "/ui/workers", "Degraded").await;
+}
+
+/// Twin of `ui_workers_filter_by_status_active`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_workers_filter_by_status_active() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = workers_app(dir.path());
+    own_worker(&client).await;
+    seed_worker(dir.path(), "w-act", "Active", Duration::ZERO);
+    seed_worker(dir.path(), "w-drain", "Draining", Duration::ZERO);
+    let read = wait_page(&client, "/ui/workers?status=Active", "w-act").await;
+    assert!(!read.text.contains("w-drain"), "{read:?}");
+}
+
+/// Twin of
+/// `ui_workers_unknown_status_value_redisplays_form_instead_of_aborting_page`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_workers_unknown_status_value_redisplays_form_instead_of_aborting_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = workers_app(dir.path());
+    let read = get(&client, "/ui/workers?status=zombie&build_id=abc123").await;
+    assert_eq!(read.status, 200, "{read:?}");
+    assert!(read.text.contains("name=\"status\""), "{read:?}");
+    assert!(read.text.contains("value=\"abc123\""), "{read:?}");
+    assert!(read.text.contains("role=\"alert\""), "{read:?}");
+    assert!(
+        read.text.contains("option value=\"zombie\" selected"),
+        "{read:?}"
+    );
+}
+
+/// The paused queue banner of the workers page reads the holds of each
+/// file, as the Postgres page reads each shard.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_workers_page_shows_a_paused_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = workers_app(dir.path());
+    let paused = post(
+        &client,
+        "/admin/queues/billing/pause",
+        &json!({ "reason": "incident 42" }),
+    )
+    .await;
+    assert_eq!(paused.status, 200, "{paused:?}");
+    let read = wait_page(&client, "/ui/workers", "Queue dispatch paused").await;
+    assert!(read.text.contains("billing"), "{read:?}");
+    assert!(read.text.contains("incident 42"), "{read:?}");
+}
+
+// ── The mutation gate ────────────────────────────────────────────────────────
+
+/// The Vantage form posts with no admin gate, as `security.rs` lists them.
+const VANTAGE_DATA_PLANE_POSTS: &[&str] = &[
+    "/ui/workflows/00000000-0000-4000-8000-000000000001/cancel",
+    "/ui/workflows/00000000-0000-4000-8000-000000000001/pause",
+    "/ui/workflows/00000000-0000-4000-8000-000000000001/resume",
+    "/ui/workflows/00000000-0000-4000-8000-000000000001/signal",
+    "/ui/workflows/00000000-0000-4000-8000-000000000001/reset",
+    "/ui/workflows/00000000-0000-4000-8000-000000000001/trigger-update",
+    "/ui/schedules/bulk-pause",
+    "/ui/schedules/bulk-resume",
+    "/ui/schedules/sched-1/pause",
+    "/ui/schedules/sched-1/resume",
+    "/ui/schedules/sched-1/delete",
+    "/ui/schedules/sched-1/trigger-now",
+    "/ui/schedules/sched-1/backfill",
+];
+
+/// Twin of `security::nemesis_vantage_mutations_fail_closed_and_pages_stay_open`.
+/// Outside `dev`, a form post with no credential is a `401`. The pages stay
+/// readable.
+#[tokio::test(flavor = "multi_thread")]
+async fn nemesis_vantage_mutations_fail_closed_and_pages_stay_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app_with(dir.path(), "test");
+    for uri in VANTAGE_DATA_PLANE_POSTS {
+        let posted = post(&client, uri, &json!({})).await;
+        assert_eq!(posted.status, 401, "POST {uri}: {posted:?}");
+    }
+    for uri in ["/ui/workflows", "/ui/workers"] {
+        let read = get(&client, uri).await;
+        assert_ne!(read.status, 401, "GET {uri}: {read:?}");
+        assert_eq!(read.status, 200, "GET {uri}: {read:?}");
+    }
+}
