@@ -1356,8 +1356,12 @@ impl Forward for RetentionRunNow {
 
 #[cfg(test)]
 mod tests {
+    // The `#[workflow]` macro needs an `async fn`.
+    #![allow(clippy::unused_async)]
+
     use std::time::Duration;
 
+    use autumn_harvest::prelude::{WorkflowContext, workflow};
     use autumn_harvest_sqlite::schedule_id;
 
     use super::*;
@@ -1433,5 +1437,85 @@ mod tests {
         assert!(!force_of(Some("force=false")).unwrap());
         assert!(force_of(Some("force=yes")).is_err());
         assert!(force_of(Some("dry_run=true")).is_err());
+    }
+
+    /// The workflow of the patch case.
+    #[workflow]
+    async fn patched(_ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+        Ok(input)
+    }
+
+    /// An AES-256-GCM key with column encoding on. Each encode takes a new
+    /// nonce, so a second encode of one value gives other bytes.
+    fn aead_column_codecs() -> autumn_harvest::payload_codec::PayloadCodecs {
+        use autumn_harvest::aead_codec::{AeadCodec, DataKey};
+        let codecs = autumn_harvest::payload_codec::PayloadCodecs::default();
+        let key = DataKey::from_bytes(&[0x5a; 32]).expect("key");
+        AeadCodec::new("cc-k1", &key)
+            .expect("codec")
+            .register_with(&codecs)
+            .expect("register");
+        codecs.set_column_encoding(true);
+        codecs
+    }
+
+    /// The stored input of the schedule of `name`, in its column form.
+    fn stored_input(runtime: &autumn_harvest_sqlite::SqliteRuntime, name: &str) -> Value {
+        runtime
+            .list_schedules()
+            .expect("list")
+            .into_iter()
+            .find(|row| row.workflow_name == name)
+            .expect("the row")
+            .input
+    }
+
+    /// Mirrors `a_schedule_patch_encodes_a_new_input_and_keeps_a_stored_one`.
+    /// The `PATCH` of an API schedule edits the row in place.
+    #[test]
+    fn a_schedule_patch_encodes_a_new_input_and_keeps_a_stored_one() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut runtime = autumn_harvest_sqlite::SqliteRuntime::open(dir.path().join("harvest.db"))
+            .expect("open");
+        runtime
+            .set_payload_codecs(aead_column_codecs())
+            .expect("codecs");
+        runtime.register_workflow(&patched_info());
+        let schedule =
+            WorkflowSchedule::new("patched", Schedule::Interval(Duration::from_secs(3600)))
+                .with_input(json!({ "ssn": "cc-schedule-input-ssn-777" }));
+        runtime.upsert_schedule(&schedule).expect("register");
+        let id = schedule_id("patched");
+        let before = stored_input(&runtime, "patched");
+        assert!(
+            autumn_harvest::payload_codec::is_codec_envelope(&before),
+            "{before}"
+        );
+
+        // A patch without an input keeps the stored bytes.
+        let request: PatchBody =
+            serde_json::from_value(json!({ "max_active_runs": 3 })).expect("body");
+        edit_in_place(&mut runtime, "patched", id, &request).expect("patch without input");
+        assert_eq!(
+            stored_input(&runtime, "patched"),
+            before,
+            "the stored envelope is not re-encoded"
+        );
+
+        // A patch with an input stores a new envelope.
+        let new_secret = "cc-schedule-patched-ssn-888";
+        let request: PatchBody =
+            serde_json::from_value(json!({ "input": { "ssn": new_secret } })).expect("body");
+        edit_in_place(&mut runtime, "patched", id, &request).expect("patch with input");
+        let patched = stored_input(&runtime, "patched");
+        assert!(
+            autumn_harvest::payload_codec::is_codec_envelope(&patched),
+            "{patched}"
+        );
+        assert!(!patched.to_string().contains(new_secret), "{patched}");
+        assert_eq!(
+            runtime.decode_column(&patched).expect("decode one layer"),
+            json!({ "ssn": new_secret })
+        );
     }
 }
