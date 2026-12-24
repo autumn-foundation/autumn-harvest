@@ -1584,3 +1584,11 @@ renders with the Postgres render function. A form post passes the
 same-origin check, the mutation gate and the admin gates of the Postgres
 router. Tests: the `ui_parity` suites of `sqlite_plugin` and
 `sqlite_plugin_slots`.
+
+**Vantage serves the workers page on SQLite.** `ui/workers` answered
+`501`. It now reads the worker registry of the control database and renders
+the Postgres page: the fleet banner, the filters, the stale flag and the
+paused queue banner. The banner reads the holds of each file. The Postgres
+handler and the SQLite handler call one shared page builder. The SQLite run
+list links to the workers page, as the Postgres navigation does. Tests: the
+workers tests of the `ui_parity` suite of `sqlite_plugin`.

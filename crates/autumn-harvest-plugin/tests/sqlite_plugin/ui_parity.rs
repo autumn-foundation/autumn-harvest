@@ -1110,7 +1110,10 @@ async fn ui_workers_stale_rows_flagged() {
     let client = workers_app(dir.path());
     own_worker(&client).await;
     seed_worker(dir.path(), "w-old", "Active", Duration::from_secs(120));
-    wait_page(&client, "/ui/workers", "stale").await;
+    // The filter form and the style sheet also name `stale`, so the test
+    // waits for the fleet count and the row class.
+    let read = wait_page(&client, "/ui/workers", "| 1 stale").await;
+    assert!(read.text.contains("class=\"stale-row\""), "{read:?}");
 }
 
 /// Twin of `ui_workers_banner_degraded_stale`.

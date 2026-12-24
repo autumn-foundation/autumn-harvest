@@ -10,6 +10,7 @@
 //! - The action forms of the run page: cancel, terminate, pause, resume and
 //!   signal.
 //! - `ui/dead-letters`: the dead-letter list and its summary view.
+//! - `ui/workers`: the worker fleet and the paused queue banner.
 //!
 //! Each page reads and writes through the SQLite handles. Each page renders
 //! with the Postgres render function, so the two backends show one page.
@@ -21,6 +22,7 @@ mod dags;
 mod dead_letters;
 mod schedules;
 mod timeline;
+mod workers;
 
 use autumn_harvest::models::WorkflowExecution;
 use autumn_harvest_sqlite::{ExecutionDescription, ExecutionSummary, PauseState};
@@ -69,6 +71,7 @@ pub(super) fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         .route("/ui/workflows/{id}/pause", post(actions::pause))
         .route("/ui/workflows/{id}/resume", post(actions::resume))
         .route("/ui/workflows/{id}/signal", post(actions::signal))
+        .route("/ui/workers", get(workers::list))
         .route(
             "/ui/dead-letters",
             get(dead_letters::list).route_layer(admin),

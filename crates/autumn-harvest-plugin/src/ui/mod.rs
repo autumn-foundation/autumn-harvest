@@ -60,8 +60,8 @@ pub(crate) use dead_letters_render::{
 #[cfg(feature = "sqlite")]
 pub(crate) use forms::{
     DeadLetterListParams, DeadLetterUiFilters, DeadLetterUiRow, ShardDeadLetterResult,
-    WorkflowActionEcho, WorkflowCancelForm, WorkflowPauseForm, WorkflowSignalForm,
-    WorkflowTerminateForm,
+    ShardWorkerResult, WorkerListParams, WorkflowActionEcho, WorkflowCancelForm, WorkflowPauseForm,
+    WorkflowSignalForm, WorkflowTerminateForm,
 };
 pub use router::harvest_ui_router;
 #[cfg(feature = "sqlite")]
@@ -79,6 +79,8 @@ pub(crate) use schedules::{ScheduleBulkParams, ScheduleListParams};
 pub(crate) use style::STYLE;
 #[cfg(feature = "sqlite")]
 pub(crate) use timeline::render_timeline_body;
+#[cfg(feature = "sqlite")]
+pub(crate) use workers::{PausedQueueScan, merge_paused_queue_banner_rows, workers_page};
 #[cfg(feature = "sqlite")]
 pub(crate) use workflow_actions::{
     action_outcome, cancel_flash_message, pause_flash_message, resume_flash_message,
