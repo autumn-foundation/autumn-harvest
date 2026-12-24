@@ -493,7 +493,7 @@ fn detail_body(
         @if let Some(message) = actions.flash {
             div.flash role="status" tabindex="-1" autofocus { (message) }
         }
-        (crate::ui::render_operator_actions(&id, state, admin, actions.echo, SQLITE_FORMS))
+        (crate::ui::render_operator_actions(&id, state, admin, actions.echo))
         (summary_card(exec, detail))
         @if let Some(input) = detail.shown.field("input") {
             (json_card("Input", input))
@@ -516,14 +516,6 @@ fn detail_body(
         }
     }
 }
-
-/// The operator forms of the run page. The page serves each form.
-const SQLITE_FORMS: crate::ui::OperatorForms = crate::ui::OperatorForms {
-    signal: true,
-    answers: true,
-    reset: true,
-    update: true,
-};
 
 /// The action state of the run page: the flash of the last action and the
 /// values of a refused form post.
