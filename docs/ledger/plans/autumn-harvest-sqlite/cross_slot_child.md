@@ -74,6 +74,14 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 |---|---|---|
 | 1 | `UPDATE harvest_cross_shard_children SET status = 'STARTED', attempts = 0, last_error = NULL, last_at...` | `harvest_cross_shard_children`: Search on `sqlite_autoindex_harvest_cross_shard_children_1` |
 
+## `of_parent`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT child_exec_id, target_shard FROM harvest_cross_shard_children WHERE parent_exec_id = ?1 ORDE...` | `harvest_cross_shard_children`: Search on `idx_harvest_cross_shard_children_parent` |
+
 ## `record`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: none.

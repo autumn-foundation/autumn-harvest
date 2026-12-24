@@ -2717,6 +2717,11 @@ of the Postgres `cross_shard_child` module:
   relay pulls the terminal from the file of the child, so no wake is lost.
 - A failed step waits five seconds for each failure, up to thirty seconds,
   as on Postgres.
+- An erasure of the parent names each child that still has a row as a
+  failure, as a Postgres erasure with no pool for the target shard does.
+  The row and its spec stay. Postgres with a pool erases such a child on
+  its shard. Slot mode does not reach the file of the child yet, so erase
+  the child by its own id.
 
 A runtime with no fleet cannot relay. The cycle of a child of another slot
 then fails closed with `SqliteError::ShardUnavailable`, and the run waits

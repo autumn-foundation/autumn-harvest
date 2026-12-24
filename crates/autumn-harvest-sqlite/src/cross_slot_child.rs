@@ -262,6 +262,23 @@ pub(crate) fn has_parent(conn: &Connection, parent: ExecutionId) -> SqliteResult
         .query_row(params![parent.to_string()], |row| row.get(0))?)
 }
 
+/// The child id and the target slot of each row of `parent`, in child id
+/// order.
+pub(crate) fn of_parent(
+    conn: &Connection,
+    parent: ExecutionId,
+) -> SqliteResult<Vec<(String, i32)>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT child_exec_id, target_shard FROM harvest_cross_shard_children \
+             WHERE parent_exec_id = ?1 ORDER BY child_exec_id",
+        )?
+        .query_map(params![parent.to_string()], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
+        .collect::<Result<_, _>>()?)
+}
+
 /// One due row as the query reads it. It holds the child, the parent and the
 /// type. Then come the status, the cancel flag, the reason, the policy and
 /// the parent state.

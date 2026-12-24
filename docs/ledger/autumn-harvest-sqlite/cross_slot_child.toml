@@ -32,6 +32,14 @@ tables = ["harvest_cross_shard_children"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/cross_slot_child.md"
 
+["of_parent"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_cross_shard_children"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/cross_slot_child.md"
+
 ["due"]
 driver = "per_tick"
 backend = ["sqlite"]

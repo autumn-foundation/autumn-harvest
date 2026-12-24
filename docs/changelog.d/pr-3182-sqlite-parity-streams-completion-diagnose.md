@@ -1427,7 +1427,10 @@ and moves a race-loser cancel and a parent-close cascade over the
 boundary. A runtime with no fleet fails the cycle closed and waits, as a
 Postgres worker with no pool for the target shard does. Tests: the
 `children` module of `sqlite_plugin_slots` and
-`a_child_of_another_slot_writes_only_its_row_to_the_parent_file`.
+`a_child_of_another_slot_writes_only_its_row_to_the_parent_file`. An
+erasure of the parent names each child that still has a row as a failure,
+as a Postgres erasure with no pool does. Test:
+`an_erasure_names_a_child_in_another_slot_file_as_a_failure`.
 
 **SQLite encodes the buffered start, schedule, batch job and header
 columns.** With column encoding on, the context headers of a run, a
