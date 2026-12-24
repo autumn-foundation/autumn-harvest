@@ -1881,3 +1881,32 @@ an unsaved heartbeat checkpoint again each second, on the shared
 it. Tests: `a_spread_replay_holds_the_requeued_activity_until_its_slot`,
 `a_replay_requeues_an_undecodable_input_while_the_key_service_is_down` and
 `a_kept_checkpoint_is_retried_while_the_body_waits`.
+
+**Remote attempts keep the gates and the effects of an inline attempt.**
+The task market of a slot fleet ran remote work with fewer gates than
+the inline claim. The publish took the rate token, so spent tokens piled
+up and tasks burst when a worker came back. A pause, a cost hold, a
+`requires` expression or a compat change after the publish did not hold
+a task. A remote body ran with no circuit breaker, no LLM budget, no
+ledger rows and no tenant scope. Now the serving process checks its
+labels, its cost hold and its breakers at the claim. The file of the task
+admits each start in one transaction, against its pauses, its compat
+pairs, its deadlines and its rate limit. The admission takes the token,
+and a held task goes back with no attempt spent. The result carries the
+LLM calls of the body, and the body runs in the scope of its slot. Each
+sync refreshes the builds of a waiting row. The force routes reach the
+breakers of the serving process. Tests:
+`remote_rate_limited_tasks_never_burst_after_a_worker_outage`,
+`a_cost_hold_on_the_serving_worker_holds_a_remote_deferrable_activity`,
+`a_remote_activity_with_requires_waits_for_a_capable_worker`,
+`a_forced_open_breaker_stops_remote_calls`,
+`remote_failures_open_the_breaker`,
+`a_queue_pause_after_publication_holds_the_unclaimed_remote_task`,
+`an_activity_pause_after_publication_holds_it`,
+`a_compat_pair_added_after_publication_lets_the_new_build_claim`,
+`a_revoked_pair_stops_the_old_snapshot`,
+`a_remote_llm_step_sees_the_run_budget`,
+`a_remote_llm_step_writes_its_ledger_rows`,
+`a_remote_activity_sees_its_source_slot_tenant`,
+`the_admission_takes_the_rate_token_and_the_publish_takes_none` and
+`a_claim_runs_no_body_before_its_admission`.

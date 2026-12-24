@@ -143,17 +143,18 @@ impl SqliteRuntime {
     /// Returns a persistence error.
     pub fn remote_decisions_running(&mut self) -> SqliteResult<Vec<RemoteRunning>> {
         self.forget_closed_decisions()?;
-        Ok(self
-            .remote_decisions
-            .outstanding
-            .values()
-            .map(|outstanding| RemoteRunning {
+        let mut running = Vec::new();
+        for outstanding in self.remote_decisions.outstanding.values() {
+            let exec = outstanding.decision.exec_id;
+            running.push(RemoteRunning {
                 key: outstanding.decision.key(),
                 published_at: outstanding.decision.published_at,
                 schedule_to_start_at: None,
                 schedule_to_close_at: None,
-            })
-            .collect())
+                builds: crate::build_routing::allowed_builds_of_run(&self.conn, exec)?,
+            });
+        }
+        Ok(running)
     }
 
     /// Drop each waiting decision whose run is no longer live.

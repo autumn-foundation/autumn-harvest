@@ -527,7 +527,12 @@ directory `app.harvest-slots`.
   activity task and decision goes through the task market of the control
   database to a process that serves its queue. `[harvest.worker] queues`
   and the role pin narrow the declared queues, as on Postgres. An
-  undeclared queue stops the boot. See
+  undeclared queue stops the boot. A remote attempt keeps the gates of an
+  inline one. The serving process checks its labels, its cost hold and
+  its circuit breakers. The file of the task admits each start against
+  its pauses, its compat pairs and its rate limit. The body sees the LLM
+  budget of its run, writes its ledger rows and runs in the scope of its
+  slot. See
   [The task market](sqlite-backend.md#the-task-market-issue-2948).
 - **A process with `harvest.worker_enabled = false` is a front.** It drives
   no file and runs no task. It reads each file with a reader of its own,

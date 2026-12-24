@@ -102,9 +102,18 @@ pub struct ApiState {
     /// The gate store of a fleet on the control database. The startup hook
     /// fills it when the app has a fleet and a control database file.
     pub(crate) gates: Arc<OnceLock<Arc<autumn_harvest_sqlite::FleetGateStore>>>,
+    /// The circuit breakers of the serving loops of this process. The boot
+    /// fills it when the process serves the task market. A force reaches
+    /// them, so a remote call on this process sees the force.
+    pub(crate) serving_breakers: ServingBreakers,
     /// The flags that the #1802 mutation gate reads.
     pub flags: HarvestApiState,
 }
+
+/// The circuit breakers of the serving loops of a process, once its boot
+/// fills them.
+pub type ServingBreakers =
+    Arc<OnceLock<Arc<autumn_harvest::circuit_breaker::CircuitBreakerRegistry>>>;
 
 /// The one file that a tenant route or a slot route gives the request, or
 /// `None` when the request reads the control file.

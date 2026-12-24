@@ -3620,15 +3620,47 @@ a row of kind `decision`.
 ```text
 driver pass ──► publish: the task goes RUNNING as a remote task
             ──► upsert the market row: PENDING
-serving process ──► claim: RUNNING, claimant = its worker id
-                ──► run the body, heartbeat the row, post DONE
+serving process ──► claim: RUNNING, claimant = its worker id and build
+driver pass ──► admit the start in the file, or hold the task
+serving process ──► run the body, heartbeat the row, post DONE
 driver pass ──► apply the result, fenced by attempt and reclaims
 ```
 
-- **The publish runs the inline gates.** A task past its start or total
-  deadline times out at the publish. The concurrency cap and the rate
-  limit gate it. The publish marks the task `RUNNING` with its publish
-  time in `harvest_tasks.remote_at`. An open never reclaims such a task.
+- **The publish runs the readiness steps.** A task past its start or
+  total deadline times out at the publish. A full concurrency key leaves
+  it `PENDING`, and a published task counts on its key. The publish takes
+  no rate token. It marks the task `RUNNING` with its publish time in
+  `harvest_tasks.remote_at`. An open never reclaims such a task.
+- **The claim runs the gates of the serving process.** A row carries the
+  frozen `requires` expression of its task. A serving process claims a
+  row only when its labels meet it, and leaves each activity that its
+  cost hold holds. The rules are those of the inline claim. The claim
+  reads a page of rows in publish order, then takes the first fit by a
+  compare-and-swap.
+- **The file admits each start.** A claimed activity row runs no body
+  until the driver of its file admits the start, in one transaction of
+  the file. A pause of the queue, the activity or the run holds the task.
+  So do a build that the compat pairs of now do not allow, and an empty
+  rate bucket. A held task goes back to `PENDING` in its file, with its
+  attempt and its reclaims, and the market row goes. A task past a deadline times out. The
+  admission takes the rate token, and records the start time in
+  `harvest_tasks.remote_started_at`. A claim that no driver admits in the
+  grace goes back to `PENDING`. So a task that waits in the market spends
+  no token, and a gate that changes after the publish still applies.
+- **A remote attempt is an inline attempt.** The serving process asks its
+  circuit breakers before the body and reports the outcome to them. In
+  slot mode, each driver of the process shares the same breakers. An
+  open `Defer` breaker sends the task back with no attempt spent. An open
+  `FailFast` breaker fails it with `CircuitOpen`. Either short circuit
+  gives back the rate token. The body sees the LLM budget that the file
+  read at the admission. Its LLM calls go to the ledger of the run with
+  the completion. It runs in the scope of its file, so
+  `HarvestTenant::current()` names the slot. The force routes force the
+  breakers of the serving loops of the process that gets the request, and
+  the breakers of the driver of the file.
+- **A compat change applies to a waiting row.** Each sync writes the
+  builds that may claim a `PENDING` row now over the snapshot of its
+  publish.
 - **A saturated key starves no other task.** The publish reads its
   candidates page after page, after the last `seq` that it read, as the
   inline claim does. It stops when it marked a full batch or read each
@@ -3639,7 +3671,8 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   apply compares the attempt and the reclaim count in the file. So a late
   result of a returned claim changes nothing, and the new claim wins.
 - **A dead claimant loses its claim.** Each driving process sweeps the
-  claims. It reads the claimant of each claim in the worker registry, with
+  claims. A claim that waits for its admission ran no body, so the sweep
+  puts it back to `PENDING` with no crash strike. It reads the claimant of each claim in the worker registry, with
   the witness of the `/workers` routes. Under the poison-pill threshold, a
   claim of a dead claimant returns at once, with one crash strike. The
   driver puts its task back to `PENDING`, with one more reclaim and the

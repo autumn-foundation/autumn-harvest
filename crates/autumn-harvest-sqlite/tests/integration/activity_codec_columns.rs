@@ -995,7 +995,12 @@ async fn a_remote_task_ships_the_envelopes_and_the_body_reads_plaintext() {
 
     let handler = cc_remote_info().handler;
     let state = autumn_harvest::context::empty_shared_state();
-    let result = run_remote_task(task, &codecs, &handler, &state, "w-remote", &mut |_| {}).await;
+    let result = run_remote_task(
+        task,
+        &serve(&codecs, &handler, &state, "w-remote"),
+        &mut |_| {},
+    )
+    .await;
     assert_eq!(result.outcome.as_ref().unwrap(), &checkpoint_output());
     assert!(rt.apply_remote_result(&result).await.unwrap());
     assert_eq!(completed(&mut rt, exec).await, checkpoint_output());
@@ -1163,7 +1168,12 @@ async fn a_published_remote_task_holds_ciphertext_and_the_body_reads_plaintext()
 
     let handler = cc_remote_info().handler;
     let state = autumn_harvest::context::empty_shared_state();
-    let result = run_remote_task(&task, &codecs, &handler, &state, "w-remote", &mut |_| {}).await;
+    let result = run_remote_task(
+        &task,
+        &serve(&codecs, &handler, &state, "w-remote"),
+        &mut |_| {},
+    )
+    .await;
     let expected = json!({ "input": input(), "seen": Value::Null });
     assert_eq!(result.outcome.as_ref().unwrap(), &expected);
     assert!(rt.apply_remote_result(&result).await.unwrap());
@@ -1201,7 +1211,12 @@ async fn a_remote_heartbeat_and_result_are_ciphertext_on_the_wire() {
     let task = rt.publish_remote_tasks(10).unwrap().remove(0);
     let handler = cc_remote_info().handler;
     let state = autumn_harvest::context::empty_shared_state();
-    let plain = run_remote_task(&task, &codecs, &handler, &state, "w-remote", &mut |_| {}).await;
+    let plain = run_remote_task(
+        &task,
+        &serve(&codecs, &handler, &state, "w-remote"),
+        &mut |_| {},
+    )
+    .await;
     let sealed = remote_wire::seal_result(&codecs, plain);
     assert_sealed(&sealed, "the sealed result");
     assert!(rt.apply_remote_result(&sealed).await.unwrap());
@@ -1615,4 +1630,28 @@ async fn a_replay_requeues_an_undecodable_input_while_the_key_service_is_down() 
         rt.list_dead_letters(10, None).unwrap().is_empty(),
         "the replay consumes the dead letter"
     );
+}
+
+/// What a serving process runs `task` with, after a bare admission.
+fn serve<'a>(
+    codecs: &'a autumn_harvest::payload_codec::PayloadCodecs,
+    handler: &'a autumn_harvest_sqlite::ContextFn,
+    state: &'a autumn_harvest::context::SharedState,
+    worker: &'a str,
+) -> autumn_harvest_sqlite::RemoteServe<'a> {
+    static BREAKERS: std::sync::LazyLock<autumn_harvest::circuit_breaker::CircuitBreakerRegistry> =
+        std::sync::LazyLock::new(autumn_harvest::circuit_breaker::CircuitBreakerRegistry::empty);
+    static ADMISSION: autumn_harvest_sqlite::RemoteAdmission =
+        autumn_harvest_sqlite::RemoteAdmission {
+            started_at: 0,
+            llm_budget: None,
+        };
+    autumn_harvest_sqlite::RemoteServe {
+        codecs,
+        handler,
+        state,
+        worker_id: worker,
+        breakers: &BREAKERS,
+        admission: &ADMISSION,
+    }
 }

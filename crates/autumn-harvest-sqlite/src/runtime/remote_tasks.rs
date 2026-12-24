@@ -11,7 +11,9 @@ use autumn_harvest::failure::{self, IntoActivityErrorString as _};
 use crate::dispatch;
 use crate::error::SqliteResult;
 use crate::queue;
-use crate::remote_task::{self, RemoteKey, RemoteResult, RemoteRunning, RemoteTask};
+use crate::remote_task::{
+    self, RemoteAdmission, RemoteAdmit, RemoteKey, RemoteResult, RemoteRunning, RemoteTask,
+};
 use crate::remote_wire;
 use crate::{store, worker};
 
@@ -37,19 +39,27 @@ impl SqliteRuntime {
     /// Mark up to `limit` ready tasks of the unserved queues as remote, and
     /// return them, oldest first.
     ///
-    /// Each task passes the steps of an inline claim first. A task past its
-    /// start or total deadline times out here. The freeze resolves its
-    /// defaults. The concurrency cap and the rate limit gate it. The publish
-    /// then marks it `RUNNING` with its publish time. Session tasks never
-    /// leave this runtime. With no served list, nothing is published.
+    /// Each task passes the readiness steps of an inline claim first. A
+    /// task past its start or total deadline times out here. The freeze
+    /// resolves its defaults. A full concurrency key leaves it `PENDING`,
+    /// and a published task counts on its key. The publish then marks it
+    /// `RUNNING` with its publish time. Session
+    /// tasks never leave this runtime. With no served list, nothing is
+    /// published.
+    ///
+    /// The publish takes no rate token. Each gate whose state lives in this
+    /// file runs again when a serving process claims the task, in
+    /// [`admit_remote_start`](Self::admit_remote_start). So a task that
+    /// waits in the market spends no token, and a pause or a compat change
+    /// after the publish still applies.
     ///
     /// The publish reads its candidates page after page, `limit` rows a
     /// page, until it marked `limit` tasks or read each ready task. A task
     /// that a gate skips stays `PENDING`. So a full page of tasks of a
     /// saturated key never hides a later task of another key.
     ///
-    /// The `requires` labels of a task are not checked: no serving process
-    /// reports its labels yet.
+    /// The task carries its frozen `requires` expression. Each serving
+    /// process checks it against its own labels before its claim.
     ///
     /// # Errors
     ///
@@ -100,6 +110,107 @@ impl SqliteRuntime {
         }
         tx.commit()?;
         Ok(published)
+    }
+
+    /// Admit the start of the remote task of `key`, which a serving process
+    /// of the build `claimant_build` claimed.
+    ///
+    /// The serving process runs the body only after an admission. One
+    /// `BEGIN IMMEDIATE` transaction applies each gate whose state lives in
+    /// this file, with the rules of the inline claim:
+    ///
+    /// - A passed start or total deadline times the task out
+    ///   ([`worker::passed_bound`]).
+    /// - A pause of the queue, of the activity or of the run holds the
+    ///   task.
+    /// - The build of the claimant must be eligible for the run now, with
+    ///   the compat pairs that the file holds now.
+    /// - The rate limit takes its token here. With no token, the task waits
+    ///   for the next one.
+    ///
+    /// The concurrency cap needs no check here. The publish counts the task
+    /// on its key, so the market never holds more tasks of a key than its
+    /// cap.
+    ///
+    /// A held task goes back to `PENDING` and spends no attempt, so the next
+    /// publish hands it out again. An admitted task records its start time,
+    /// and the admission carries the LLM budget of the run. A second call
+    /// for the same claim admits it again with the same start time, so a
+    /// lost market write repeats nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub fn admit_remote_start(
+        &mut self,
+        key: &RemoteKey,
+        claimant_build: &str,
+    ) -> SqliteResult<RemoteAdmit> {
+        let now = (self.now_fn)().as_millisecond();
+        let tx = queue::begin_claim(&mut self.conn)?;
+        let Some((exec, task)) = remote_task::fenced(&tx, key)? else {
+            return Ok(RemoteAdmit::Settled);
+        };
+        let quota = {
+            let (_, workflow_type, _, _) = remote_task::run_facts(&tx, exec)?;
+            self.workflow_policies
+                .get(&workflow_type)
+                .and_then(|policy| policy.admission().quota)
+        };
+        if let Some(started_at) = remote_task::started_at(&tx, &task.task_id)? {
+            let llm_budget = crate::runtime::llm_budget(&tx, exec, quota.as_ref(), now)?;
+            tx.commit()?;
+            return Ok(RemoteAdmit::Admitted(RemoteAdmission {
+                started_at,
+                llm_budget: llm_budget.map(Into::into),
+            }));
+        }
+        if let Some(bound) = worker::passed_bound(&task, now) {
+            worker::finalize_timeout_within_tx(&tx, exec, &task, bound)?;
+            tx.commit()?;
+            self.history_cache.forget(exec);
+            return Ok(RemoteAdmit::Settled);
+        }
+        if remote_task::held(&tx, &task.task_id)?
+            || !remote_task::build_eligible(&tx, exec, claimant_build)?
+        {
+            remote_task::withdraw(&tx, &task.task_id)?;
+            tx.commit()?;
+            return Ok(RemoteAdmit::Withdrawn);
+        }
+        let spec = self.activities.get(&task.name);
+        // The serving process checked the labels of its claim. The publish
+        // counted the task on its concurrency key.
+        let mut rated = task.clone();
+        rated.dispatch.required_capabilities = None;
+        rated.dispatch.concurrency_key = None;
+        let gates = dispatch::Gates {
+            labels: &HashMap::new(),
+            rate: spec.and_then(|spec| spec.dispatch.rate_limit.as_ref()),
+            take_token: true,
+            cost_held: false,
+        };
+        match dispatch::gate(&tx, &rated, &gates, now)? {
+            dispatch::Verdict::Take => {}
+            dispatch::Verdict::Park | dispatch::Verdict::Skip => {
+                remote_task::withdraw(&tx, &task.task_id)?;
+                tx.commit()?;
+                return Ok(RemoteAdmit::Withdrawn);
+            }
+            dispatch::Verdict::Defer(run_at) => {
+                remote_task::withdraw(&tx, &task.task_id)?;
+                queue::postpone_task(&tx, &task.task_id, run_at)?;
+                tx.commit()?;
+                return Ok(RemoteAdmit::Withdrawn);
+            }
+        }
+        remote_task::mark_started(&tx, &task.task_id, now)?;
+        let llm_budget = crate::runtime::llm_budget(&tx, exec, quota.as_ref(), now)?;
+        tx.commit()?;
+        Ok(RemoteAdmit::Admitted(RemoteAdmission {
+            started_at: now,
+            llm_budget: llm_budget.map(Into::into),
+        }))
     }
 
     /// The remote tasks that are `RUNNING`, oldest first.
@@ -316,7 +427,7 @@ impl Publisher<'_> {
         let gates = dispatch::Gates {
             labels: &HashMap::new(),
             rate: spec.and_then(|spec| spec.dispatch.rate_limit.as_ref()),
-            take_token: true,
+            take_token: false,
             cost_held: false,
         };
         match dispatch::gate(tx, &unlabelled, &gates, now)? {
@@ -374,6 +485,7 @@ impl Publisher<'_> {
             context_headers: stored_headers,
             published_at: now,
             builds: crate::build_routing::allowed_builds_of_run(tx, exec)?,
+            required_capabilities: task.dispatch.required_capabilities,
         }))
     }
 }

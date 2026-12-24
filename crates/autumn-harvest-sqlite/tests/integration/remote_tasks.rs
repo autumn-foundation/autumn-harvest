@@ -19,8 +19,8 @@ use autumn_harvest::policy::RetryPolicy;
 use autumn_harvest::prelude::*;
 use autumn_harvest::{HarvestError, TimeoutType, WorkflowEvent};
 use autumn_harvest_sqlite::{
-    RemoteResult, RemoteRunning, RemoteTask, RunState, SqliteRuntime, remote_task_bound,
-    run_remote_task,
+    RemoteAdmit, RemoteResult, RemoteRunning, RemoteServe, RemoteTask, RunState, SqliteRuntime,
+    remote_task_bound, run_remote_task,
 };
 use serde_json::json;
 
@@ -97,6 +97,30 @@ async fn waiting_run(rt: &mut SqliteRuntime) -> ExecutionId {
     exec
 }
 
+/// What a serving process runs `task` with, after a bare admission.
+fn serve<'a>(
+    codecs: &'a autumn_harvest::payload_codec::PayloadCodecs,
+    handler: &'a autumn_harvest_sqlite::ContextFn,
+    state: &'a autumn_harvest::context::SharedState,
+    worker: &'a str,
+) -> autumn_harvest_sqlite::RemoteServe<'a> {
+    static BREAKERS: std::sync::LazyLock<autumn_harvest::circuit_breaker::CircuitBreakerRegistry> =
+        std::sync::LazyLock::new(autumn_harvest::circuit_breaker::CircuitBreakerRegistry::empty);
+    static ADMISSION: autumn_harvest_sqlite::RemoteAdmission =
+        autumn_harvest_sqlite::RemoteAdmission {
+            started_at: 0,
+            llm_budget: None,
+        };
+    autumn_harvest_sqlite::RemoteServe {
+        codecs,
+        handler,
+        state,
+        worker_id: worker,
+        breakers: &BREAKERS,
+        admission: &ADMISSION,
+    }
+}
+
 /// Run `task` as a remote worker named `worker` would.
 async fn run_remote(task: &RemoteTask, worker: &str) -> RemoteResult {
     let handler = match task.name.as_str() {
@@ -108,8 +132,8 @@ async fn run_remote(task: &RemoteTask, worker: &str) -> RemoteResult {
     let state = autumn_harvest::context::empty_shared_state();
     let mut beats = 0;
     let codecs = autumn_harvest::payload_codec::PayloadCodecs::default();
-    let result =
-        run_remote_task(task, &codecs, &handler, &state, worker, &mut |_| beats += 1).await;
+    let serve = serve(&codecs, &handler, &state, worker);
+    let result = run_remote_task(task, &serve, &mut |_| beats += 1).await;
     assert_eq!(
         beats > 0,
         result.heartbeat.is_some(),
@@ -639,4 +663,169 @@ async fn a_concurrency_blocked_head_does_not_starve_later_remote_tasks() {
     let tasks = rt.publish_remote_tasks(2).unwrap();
     let names: Vec<&str> = tasks.iter().map(|task| task.name.as_str()).collect();
     assert_eq!(names, ["bounded"]);
+}
+
+// ── The admission of a remote start ─────────────────────────────────────
+
+/// One call a second on the `remote` queue.
+#[activity(queue = "remote", rate_limit_rps = 1.0)]
+async fn paced(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+/// Records one LLM call on the `remote` queue.
+#[activity(queue = "remote")]
+async fn metered(ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    ctx.record_llm_call(autumn_harvest::llm_ledger::LlmCall::new("m", 5, 6))?;
+    Ok(n)
+}
+
+/// Runs [`paced`] or [`metered`], as `name` says.
+#[workflow]
+async fn admitted_flow(ctx: &WorkflowContext, name: String) -> Result<i64, String> {
+    let info = if name == "paced" {
+        paced_info()
+    } else {
+        metered_info()
+    };
+    ctx.execute_activity::<_, i64>(&info, 1)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// A runtime that serves only `default`, with [`admitted_flow`].
+fn admitting(dir: &tempfile::TempDir) -> (SqliteRuntime, std::path::PathBuf) {
+    let (mut rt, path) = served(dir);
+    rt.register_workflow(&admitted_flow_info());
+    rt.register_activity(&paced_info());
+    rt.register_activity(&metered_info());
+    (rt, path)
+}
+
+/// Start `admitted_flow` on `name`, and drive it until it waits.
+async fn admitted_run(rt: &mut SqliteRuntime, name: &str) -> ExecutionId {
+    let exec = rt.start_workflow("admitted_flow", json!(name)).unwrap();
+    rt.run_until_blocked(exec).await.unwrap();
+    exec
+}
+
+/// The publish takes no rate token. The admission of each start takes one,
+/// so a task that waits in the market never spends a token. A second start
+/// in the same second goes back to `PENDING`, with its attempt. Twin of
+/// `rate_limit_key_tests::ac3_static_rate_limit_still_buckets_under_static_key`.
+#[tokio::test]
+async fn the_admission_takes_the_rate_token_and_the_publish_takes_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, path) = admitting(&dir);
+    let first = admitted_run(&mut rt, "paced").await;
+    let second = admitted_run(&mut rt, "paced").await;
+
+    let tasks = rt.publish_remote_tasks(16).unwrap();
+    assert_eq!(tasks.len(), 2, "the publish takes no token: {tasks:?}");
+    let admitted = rt.admit_remote_start(&tasks[0].key(), "").unwrap();
+    let RemoteAdmit::Admitted(admission) = admitted else {
+        panic!("the first start takes the one token: {admitted:?}");
+    };
+    assert_eq!(
+        rt.admit_remote_start(&tasks[0].key(), "").unwrap(),
+        RemoteAdmit::Admitted(admission),
+        "a second admission of one claim repeats nothing"
+    );
+    assert_eq!(
+        rt.admit_remote_start(&tasks[1].key(), "").unwrap(),
+        RemoteAdmit::Withdrawn,
+        "no token is left"
+    );
+    let waiting = if tasks[1].exec_id == first {
+        first
+    } else {
+        second
+    };
+    assert_eq!(task_states(&path, waiting), ["PENDING"]);
+    assert_eq!(
+        rt.publish_remote_tasks(16).unwrap(),
+        [] as [RemoteTask; 0],
+        "the task waits for the next token"
+    );
+}
+
+/// A queue pause after the publish holds a claimed task. The task goes back
+/// to `PENDING` with its attempt and its reclaims, and the next publish
+/// after the resume hands it out again. Twin of
+/// `claim_recheck_pipeline_db_tests::a_queue_and_a_run_pause_release_the_row_once`.
+#[tokio::test]
+async fn a_queue_pause_after_the_publish_withdraws_the_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, path) = served(&dir);
+    let exec = waiting_run(&mut rt).await;
+    let task = rt.publish_remote_tasks(16).unwrap().remove(0);
+
+    rt.pause_queue("remote", "maintenance", "op").unwrap();
+    assert_eq!(
+        rt.admit_remote_start(&task.key(), "").unwrap(),
+        RemoteAdmit::Withdrawn
+    );
+    assert_eq!(task_states(&path, exec)[1], "PENDING");
+    assert_eq!(rt.publish_remote_tasks(16).unwrap(), [] as [RemoteTask; 0]);
+
+    rt.resume_queue("remote", "op").unwrap();
+    let again = rt.publish_remote_tasks(16).unwrap().remove(0);
+    assert_eq!(
+        (again.attempt, again.reclaims),
+        (task.attempt, task.reclaims)
+    );
+    let result = run_remote(&again, "worker-a").await;
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+}
+
+/// The LLM calls of a remote body reach the ledger of its run with the
+/// completion, as the calls of an inline body do. Twin of
+/// `llm_ledger_tests::the_worker_path_writes_one_row_per_call_outside_the_ciphertext`.
+#[tokio::test]
+async fn the_llm_calls_of_a_remote_attempt_reach_the_ledger() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, _path) = admitting(&dir);
+    let exec = admitted_run(&mut rt, "metered").await;
+    let task = rt.publish_remote_tasks(16).unwrap().remove(0);
+    let RemoteAdmit::Admitted(admission) = rt.admit_remote_start(&task.key(), "").unwrap() else {
+        panic!("no gate holds the start");
+    };
+
+    let handler = metered_info().handler;
+    let state = autumn_harvest::context::empty_shared_state();
+    let codecs = autumn_harvest::payload_codec::PayloadCodecs::default();
+    let serve = RemoteServe {
+        admission: &admission,
+        ..serve(&codecs, &handler, &state, "worker-a")
+    };
+    let result = run_remote_task(&task, &serve, &mut |_| {}).await;
+    assert_eq!(result.llm_calls.len(), 1, "{result:?}");
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+
+    let ledger = rt.llm_ledger(exec).unwrap();
+    assert_eq!(ledger.len(), 1, "{ledger:?}");
+    assert_eq!((ledger[0].model.as_str(), ledger[0].input_tokens), ("m", 5));
+}
+
+/// The `Defer` short circuit of an open breaker on the serving process
+/// spends no attempt. The task waits in its file, and the next publish
+/// hands out the same attempt. A Postgres `Defer` short circuit also keeps
+/// the attempt of its row.
+#[tokio::test]
+async fn a_deferred_remote_start_spends_no_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, path) = served(&dir);
+    let exec = waiting_run(&mut rt).await;
+    let task = rt.publish_remote_tasks(16).unwrap().remove(0);
+    let deferred = RemoteResult {
+        short_circuit: true,
+        deferred_until: Some(0),
+        ..run_remote(&task, "worker-a").await
+    };
+
+    assert!(rt.apply_remote_result(&deferred).await.unwrap());
+    assert_eq!(task_states(&path, exec)[1], "PENDING");
+    assert_eq!(starts_by(&rt.load_history(exec).unwrap(), "worker-a"), 0);
+    let again = rt.publish_remote_tasks(16).unwrap().remove(0);
+    assert_eq!(again.attempt, task.attempt, "no attempt went");
 }

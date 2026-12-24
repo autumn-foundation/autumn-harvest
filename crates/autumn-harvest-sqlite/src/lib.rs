@@ -1158,6 +1158,7 @@ pub use crate::bloat::{BloatQuery, BloatRun, sort_bloat_runs};
 pub use crate::calendar::{CalendarDetail, CalendarRow};
 pub use crate::dead_letter::{DeadLetter, DeadLetterSelection};
 pub use crate::diagnose::{DiagnoseFacts, DiagnoseRunRow, DiagnoseTaskRow};
+pub use crate::dispatch::{cost_holds, labels_meet};
 pub use crate::entity_state::EntityStateRow;
 pub use crate::error::{SqliteError, SqliteResult};
 pub use crate::external_task::{
@@ -1196,7 +1197,10 @@ pub use crate::payload_scope::{PayloadRefScope, PayloadScopeError, PayloadScopeF
 pub use crate::query::{DEFAULT_QUERY_TIMEOUT, ReplayInput};
 pub use crate::rate_limit_admin::{RateLimitBucketRow, RatePacing};
 pub use crate::remote_decision::{RemoteDecision, RemoteVerdict};
-pub use crate::remote_task::{RemoteKey, RemoteResult, RemoteRunning, RemoteTask};
+pub use crate::remote_task::{
+    RemoteAdmission, RemoteAdmit, RemoteKey, RemoteLlmBudget, RemoteLlmCall, RemoteResult,
+    RemoteRunning, RemoteTask,
+};
 pub use crate::retention::{PURGE_BATCH, PurgeCursor, PurgePolicy, PurgeReport};
 pub use crate::retention_archive::{
     ARCHIVE_BATCH, ArchiveBatch, purge_with_archiver, purge_with_archiver_as_of,
@@ -1237,7 +1241,7 @@ pub use crate::visibility::{
     DEFAULT_LIST_LIMIT, ExecutionDescription, ExecutionFilter, ExecutionPage, ExecutionSummary,
     ListCursor, ListOrder, MAX_FILTER_TERMS, MAX_LIST_LIMIT, SqliteReader, Stored,
 };
-pub use crate::worker::{remote_task_bound, run_remote_task};
+pub use crate::worker::{RemoteServe, remote_task_bound, run_remote_task};
 pub use crate::workflow_log::{
     LogFilter, LogLine, WORKFLOW_LOG_TRUNCATION_MESSAGE, WORKFLOW_LOG_TRUNCATION_SEQ,
 };

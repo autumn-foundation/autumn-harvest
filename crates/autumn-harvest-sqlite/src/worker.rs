@@ -324,34 +324,77 @@ pub async fn drain_ready(
     Ok(produced)
 }
 
-/// Run one remote attempt of `task` with `handler`, as a serving process.
+/// What a serving process runs one remote attempt with.
+pub struct RemoteServe<'a> {
+    /// The codecs of the serving process. They decode the stored input,
+    /// checkpoint and context headers of the task.
+    pub codecs: &'a autumn_harvest::payload_codec::PayloadCodecs,
+    /// The body of the activity.
+    pub handler: &'a ContextFn,
+    /// The app state that `ctx.state::<T>()` reads.
+    pub state: &'a SharedState,
+    /// The worker id of the serving process. The start names it.
+    pub worker_id: &'a str,
+    /// The circuit breakers of the serving process. The inline drain of the
+    /// process shares them.
+    pub breakers: &'a CircuitBreakerRegistry,
+    /// The start that the file of the run admitted.
+    pub admission: &'a crate::remote_task::RemoteAdmission,
+}
+
+/// Run one remote attempt of `task`, as a serving process, after the file
+/// of its run admitted the start.
 ///
-/// The task carries the stored column form of its input, its checkpoint
-/// and its context headers. `codecs` decodes them before the body runs, as
-/// an inline claim does. A cell that does not decode fails the attempt, and
-/// the body never runs. The result holds plain values. The serving process
-/// seals it with [`remote_wire::seal_result`](crate::remote_wire::seal_result)
-/// before the market gets it.
+/// The steps after the claim are those of an inline attempt:
 ///
-/// The context is the one of an inline attempt, with the run facts that the
-/// task carries. `beat` gets the latest heartbeat of each poll. The result
-/// holds the last heartbeat, the real runtime and whether the attempt broke
-/// its heartbeat timeout. The driver of the file applies it with
+/// 1. The breaker of the serving process admits the call, with the rule
+///    of the inline drain. An open `Defer` breaker returns a deferral that
+///    spends no attempt. An open `FailFast` breaker returns the
+///    `CircuitOpen` failure. Neither runs the body, and the rate token of
+///    the start goes back.
+/// 2. The codecs decode the stored input, checkpoint and context headers.
+///    A cell that does not decode fails the attempt, and the body never
+///    runs.
+/// 3. The body runs with the context of an inline attempt and the LLM
+///    budget of the admission. `beat` gets the latest heartbeat of each
+///    poll.
+/// 4. The breaker hears the outcome, as for an inline attempt.
+///
+/// The result holds plain values, the LLM calls of the body, the last
+/// heartbeat, the real runtime and whether the attempt broke its heartbeat
+/// timeout. The serving process seals it with
+/// [`remote_wire::seal_result`](crate::remote_wire::seal_result). The
+/// driver of the file applies it with
 /// [`SqliteRuntime::apply_remote_result`](crate::SqliteRuntime::apply_remote_result).
 ///
-/// The remote attempt has no circuit breaker, no capability labels, no LLM
-/// budget and no write ledger. A result past the depth cap fails here, as an
-/// inline result does.
+/// The remote attempt has no write ledger. A result past the depth cap
+/// fails here, as an inline result does.
 pub async fn run_remote_task(
     task: &crate::remote_task::RemoteTask,
-    codecs: &autumn_harvest::payload_codec::PayloadCodecs,
-    handler: &ContextFn,
-    state: &SharedState,
-    worker_id: &str,
+    serve: &RemoteServe<'_>,
     beat: &mut (dyn FnMut(&Value) + Send),
 ) -> crate::remote_task::RemoteResult {
-    let (claimed, decode_failure) = decode_claimed(codecs, task.to_claimed());
-    let headers = match crate::remote_wire::open_task_headers(codecs, task) {
+    use crate::remote_task::RemoteResult;
+    let claim_now = Timestamp::now().as_millisecond();
+    let stored = task.to_claimed();
+    let mut ticket = match breaker_gate(serve.breakers, &stored, claim_now) {
+        BreakerGate::Allow(ticket) => ticket,
+        BreakerGate::Defer { run_at, .. } => {
+            return RemoteResult {
+                short_circuit: true,
+                deferred_until: Some(run_at),
+                ..RemoteResult::without_body(task, serve.worker_id, Ok(Value::Null))
+            };
+        }
+        BreakerGate::Fail(error) => {
+            return RemoteResult {
+                short_circuit: true,
+                ..RemoteResult::without_body(task, serve.worker_id, Err(error))
+            };
+        }
+    };
+    let (claimed, decode_failure) = decode_claimed(serve.codecs, stored);
+    let headers = match crate::remote_wire::open_task_headers(serve.codecs, task) {
         Ok(headers) => Some(headers),
         Err(error) => {
             tracing::warn!(
@@ -363,20 +406,12 @@ pub async fn run_remote_task(
         }
     };
     let (Some(context_headers), None) = (headers, decode_failure.as_ref()) else {
+        // The downstream never got the call.
+        ticket.cancel();
         let failure = decode_failure.unwrap_or_else(payload_decode_failure);
-        return crate::remote_task::RemoteResult {
-            task_id: task.task_id.clone(),
-            attempt: task.attempt,
-            reclaims: task.reclaims,
-            worker_id: worker_id.to_owned(),
-            outcome: Err(failure),
-            heartbeat: None,
-            elapsed_ms: 0,
-            silent: false,
-        };
+        return RemoteResult::without_body(task, serve.worker_id, Err(failure));
     };
     let labels = HashMap::new();
-    let breakers = CircuitBreakerRegistry::empty();
     let metrics: std::sync::Arc<dyn autumn_harvest::telemetry::MetricsRecorder> =
         std::sync::Arc::new(autumn_harvest::telemetry::NoOpMetrics);
     let defaults = autumn_harvest::run_defaults::RunDefaultsCache::new();
@@ -385,15 +420,15 @@ pub async fn run_remote_task(
         workflow_type: &task.workflow_type,
         tenant: task.tenant.as_deref(),
         context_headers: &context_headers,
-        state,
-        codecs,
+        state: serve.state,
+        codecs: serve.codecs,
         sessions: session::SessionHost {
-            worker_id,
+            worker_id: serve.worker_id,
             max_sessions: 0,
         },
         quota: None,
         labels: &labels,
-        breakers: &breakers,
+        breakers: serve.breakers,
         write_ledger: None,
         cost_hold: None,
         result_store: None,
@@ -404,8 +439,13 @@ pub async fn run_remote_task(
         shard_label: 0,
         progress: None,
     };
-    let claim_now = Timestamp::now().as_millisecond();
-    let ctx = activity_context(task.exec_id, &owner, &claimed, claim_now, task.max_attempts);
+    let (ctx, heartbeats) =
+        activity_context(task.exec_id, &owner, &claimed, claim_now, task.max_attempts);
+    // The file read the spend at the start, as the inline claim reads it.
+    let ctx = match serve.admission.llm_budget {
+        Some(budget) => ctx.with_llm_budget(budget.into()),
+        None => ctx,
+    };
     let mut last = None;
     let started = std::time::Instant::now();
     let run = {
@@ -413,18 +453,26 @@ pub async fn run_remote_task(
             last = Some(details.clone());
             beat(details);
         };
-        run_handler(&mut sink, handler, ctx, &claimed).await
+        run_handler(&mut sink, serve.handler, (ctx, heartbeats), &claimed).await
     };
     let elapsed = started.elapsed();
-    crate::remote_task::RemoteResult {
-        task_id: task.task_id.clone(),
-        attempt: task.attempt,
-        reclaims: task.reclaims,
-        worker_id: worker_id.to_owned(),
-        outcome: autumn_harvest::payload_depth::refuse_deep_result(&task.name, run.result),
+    let outcome = autumn_harvest::payload_depth::refuse_deep_result(&task.name, run.result);
+    let timed_out = post_body_timeout(elapsed, &claimed, Timestamp::now().as_millisecond());
+    ticket.finish(if run.silent || timed_out.is_some() {
+        AttemptOutcome::RetryableFailure
+    } else {
+        breaker_outcome(&claimed, &outcome)
+    });
+    let llm_calls = crate::llm_ledger::fill_unset_latency(run.llm_calls, elapsed);
+    RemoteResult {
         heartbeat: last,
         elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
         silent: run.silent,
+        llm_calls: llm_calls
+            .iter()
+            .map(crate::remote_task::RemoteLlmCall::from)
+            .collect(),
+        ..RemoteResult::without_body(task, serve.worker_id, outcome)
     }
 }
 
@@ -445,11 +493,15 @@ pub fn remote_task_bound(task: &crate::remote_task::RemoteTask, now: i64) -> Opt
 fn start_remote(
     conn: &mut Connection,
     result: &crate::remote_task::RemoteResult,
+    now: i64,
 ) -> SqliteResult<Option<(ExecutionId, ClaimedTask)>> {
     let tx = conn.transaction()?;
     let Some((exec_id, task)) = crate::remote_task::fenced(&tx, &result.key())? else {
         return Ok(None);
     };
+    if result.short_circuit {
+        refund_remote_token(&tx, &task, now)?;
+    }
     append_start(&tx, exec_id, &task, &result.worker_id)?;
     if let Some(details) = &result.heartbeat {
         queue::record_heartbeat(&tx, &task.task_id, details)?;
@@ -478,13 +530,21 @@ pub async fn apply_remote(
     result: &crate::remote_task::RemoteResult,
     failure_now: &(dyn Fn() -> i64 + Send + Sync),
 ) -> SqliteResult<Option<ExecutionId>> {
-    let Some((exec_id, mut task)) = start_remote(conn, result)? else {
+    if let Some(until) = result.deferred_until {
+        return defer_remote(conn, result, until, failure_now());
+    }
+    let Some((exec_id, mut task)) = start_remote(conn, result, failure_now())? else {
         return Ok(None);
     };
     if let Some(spec) = activities.get(&task.name) {
         task.dispatch.max_result_bytes = spec.dispatch.max_result_bytes;
     }
-    let max_attempts = task.max_attempts.unwrap_or(1).max(1);
+    // An open `FailFast` breaker fails the task at once, as inline.
+    let max_attempts = if result.short_circuit {
+        1
+    } else {
+        task.max_attempts.unwrap_or(1).max(1)
+    };
     let now = failure_now();
     if result.silent {
         finalize_heartbeat_timeout(conn, exec_id, &task, max_attempts, now, now)?;
@@ -495,6 +555,7 @@ pub async fn apply_remote(
         finalize_activity_timeout(conn, exec_id, &task, timeout)?;
         return Ok(Some(exec_id));
     }
+    let llm_calls: Vec<LlmCall> = result.llm_calls.iter().map(LlmCall::from).collect();
     finalize_body_result(
         conn,
         exec_id,
@@ -503,10 +564,52 @@ pub async fn apply_remote(
         max_attempts,
         (now, now, elapsed, failure_now),
         result.outcome.clone(),
-        &[],
+        &llm_calls,
         None,
     )
     .await?;
+    Ok(Some(exec_id))
+}
+
+/// Give back the rate token that the admission of the remote `task` took.
+/// A task that no admission started took none.
+fn refund_remote_token(conn: &Connection, task: &ClaimedTask, now: i64) -> SqliteResult<()> {
+    if let Some(key) = &task.dispatch.rate_limit_key
+        && crate::remote_task::started_at(conn, &task.task_id)?.is_some()
+    {
+        dispatch::refund_token(conn, key, now)?;
+    }
+    Ok(())
+}
+
+/// Apply the `Defer` short circuit of a remote attempt. The task waits in
+/// its file until `until` and spends no attempt, as an inline short
+/// circuit waits. The wait never passes the total deadline, and the start
+/// budget starts again. The rate token of the start goes back. Returns the
+/// run when the claim was current.
+fn defer_remote(
+    conn: &mut Connection,
+    result: &crate::remote_task::RemoteResult,
+    until: i64,
+    now: i64,
+) -> SqliteResult<Option<ExecutionId>> {
+    let tx = conn.transaction()?;
+    let Some((exec_id, task)) = crate::remote_task::fenced(&tx, &result.key())? else {
+        return Ok(None);
+    };
+    refund_remote_token(&tx, &task, now)?;
+    let run_at = task
+        .schedule_to_close_at
+        .filter(|at| *at > 0)
+        .map_or(until, |at| until.min(at));
+    crate::remote_task::withdraw(&tx, &task.task_id)?;
+    queue::defer_task_to_new_start(
+        &tx,
+        &task.task_id,
+        run_at,
+        task.dispatch.restarted_start(run_at),
+    )?;
+    tx.commit()?;
     Ok(Some(exec_id))
 }
 
@@ -848,7 +951,7 @@ fn claim_in_tx<'a>(
             labels: scan.labels,
             rate: spec.dispatch.rate_limit.as_ref(),
             take_token: !scan.breakers.has_policy(&task.name),
-            cost_held: scan.held.is_some_and(|hold| hold.is_deferrable(&task.name)),
+            cost_held: dispatch::cost_holds(scan.held, &task.name),
         };
         match dispatch::gate(&tx, &task, &gates, scan.claim_now)? {
             dispatch::Verdict::Take => {
@@ -1449,47 +1552,20 @@ fn breaker_admit<'a>(
     sync: ClaimSync,
 ) -> SqliteResult<BreakerAdmit<'a>> {
     let breakers = owner.breakers;
-    let untracked = BreakerTicket {
-        breakers,
-        name: String::new(),
-        token: None,
-    };
-    let Some(policy) = breakers.policy(&task.name) else {
-        // The claim took the rate token of this task.
-        if !record_start(
-            conn,
-            exec_id,
-            task,
-            owner.sessions.worker_id,
-            sync,
-            claim_now,
-        )? {
-            return Ok(BreakerAdmit::Lost);
-        }
-        return Ok(BreakerAdmit::Run(untracked));
-    };
-    match breakers.on_dispatch(&task.name, std::time::Instant::now()) {
-        DispatchDecision::Allow { token } => {
-            let ticket = BreakerTicket {
-                breakers,
-                name: task.name.clone(),
-                token: Some(token),
-            };
-            if let Some(key) = &task.dispatch.rate_limit_key {
-                let rate = spec.dispatch.rate_limit.as_ref();
-                if let dispatch::Token::NextAt(at) =
-                    dispatch::take_token(conn, key, rate, claim_now)?
-                {
-                    // Dropping the ticket tells the breaker that the call did
-                    // not start.
-                    drop(ticket);
-                    queue::postpone_task(
-                        conn,
-                        &task.task_id,
-                        dispatch::capped_by_deadlines(task, at),
-                    )?;
-                    return Ok(BreakerAdmit::Deferred);
-                }
+    let tracked = breakers.has_policy(&task.name);
+    match breaker_gate(breakers, task, claim_now) {
+        BreakerGate::Allow(ticket) => {
+            // The claim took the rate token of an untracked task.
+            if tracked
+                && let Some(key) = &task.dispatch.rate_limit_key
+                && let dispatch::Token::NextAt(at) =
+                    dispatch::take_token(conn, key, spec.dispatch.rate_limit.as_ref(), claim_now)?
+            {
+                // Dropping the ticket tells the breaker that the call did
+                // not start.
+                drop(ticket);
+                queue::postpone_task(conn, &task.task_id, dispatch::capped_by_deadlines(task, at))?;
+                return Ok(BreakerAdmit::Deferred);
             }
             // An error or a lost claim here drops the ticket, so the breaker
             // hears that the call did not start.
@@ -1505,6 +1581,75 @@ fn breaker_admit<'a>(
             }
             Ok(BreakerAdmit::Run(ticket))
         }
+        BreakerGate::Defer { run_at, start_at } => {
+            queue::defer_task_to_new_start(conn, &task.task_id, run_at, start_at)?;
+            Ok(BreakerAdmit::Deferred)
+        }
+        BreakerGate::Fail(error) => {
+            // Postgres records a start before the `CircuitOpen` failure,
+            // although no body runs. Both commit in one transaction here.
+            // A lost claim writes nothing.
+            let tx = conn.transaction()?;
+            if !queue::claim_is_current(&tx, &task.task_id, task.attempt)? {
+                return Ok(BreakerAdmit::Lost);
+            }
+            append_start(&tx, exec_id, task, owner.sessions.worker_id)?;
+            finalize_within_tx(
+                &tx,
+                exec_id,
+                task,
+                1,
+                claim_now,
+                claim_now,
+                Err(error.clone()),
+                &[],
+            )?;
+            tx.commit()?;
+            // Postgres records this short circuit as a failed attempt.
+            record_attempt(owner, task, std::time::Duration::ZERO, &Err(error), true);
+            Ok(BreakerAdmit::Failed)
+        }
+    }
+}
+
+/// What the breaker of an activity says about one dispatch.
+enum BreakerGate<'a> {
+    /// The call runs. Report its outcome on the ticket.
+    Allow(BreakerTicket<'a>),
+    /// A `Defer` breaker is open. The task waits until `run_at`, with the
+    /// new start deadline `start_at`, and spends no attempt.
+    Defer { run_at: i64, start_at: Option<i64> },
+    /// A `FailFast` breaker is open. The task fails with this
+    /// non-retryable `CircuitOpen` failure.
+    Fail(String),
+}
+
+/// Ask the breaker of `task` in `breakers` for one dispatch at `claim_now`.
+///
+/// The inline drain and a serving process of the task market share this
+/// rule. An activity with no breaker always runs. An open `Defer` breaker
+/// moves the task by [`dispatch::circuit_defer`], never past its total
+/// deadline. Its start budget starts again, as on Postgres. An open
+/// `FailFast` breaker fails the task with the `CircuitOpen` failure of the
+/// core.
+fn breaker_gate<'a>(
+    breakers: &'a CircuitBreakerRegistry,
+    task: &ClaimedTask,
+    claim_now: i64,
+) -> BreakerGate<'a> {
+    let Some(policy) = breakers.policy(&task.name) else {
+        return BreakerGate::Allow(BreakerTicket {
+            breakers,
+            name: String::new(),
+            token: None,
+        });
+    };
+    match breakers.on_dispatch(&task.name, std::time::Instant::now()) {
+        DispatchDecision::Allow { token } => BreakerGate::Allow(BreakerTicket {
+            breakers,
+            name: task.name.clone(),
+            token: Some(token),
+        }),
         DispatchDecision::ShortCircuit {
             opened_at,
             retry_after,
@@ -1517,40 +1662,21 @@ fn breaker_admit<'a>(
                     .schedule_to_close_at
                     .filter(|at| *at > 0)
                     .map_or(run_at, |at| run_at.min(at));
-                let start_at = task.dispatch.restarted_start(run_at);
-                queue::defer_task_to_new_start(conn, &task.task_id, run_at, start_at)?;
-                Ok(BreakerAdmit::Deferred)
+                BreakerGate::Defer {
+                    run_at,
+                    start_at: task.dispatch.restarted_start(run_at),
+                }
             }
             autumn_harvest::policy::CircuitOpenMode::FailFast => {
                 use autumn_harvest::failure::IntoActivityErrorString as _;
-                let error = autumn_harvest::failure::ActivityFailure::circuit_open(
-                    &task.name,
-                    opened_at,
-                    retry_after,
+                BreakerGate::Fail(
+                    autumn_harvest::failure::ActivityFailure::circuit_open(
+                        &task.name,
+                        opened_at,
+                        retry_after,
+                    )
+                    .into_error_payload(),
                 )
-                .into_error_payload();
-                // Postgres records a start before the `CircuitOpen` failure,
-                // although no body runs. Both commit in one transaction here.
-                // A lost claim writes nothing.
-                let tx = conn.transaction()?;
-                if !queue::claim_is_current(&tx, &task.task_id, task.attempt)? {
-                    return Ok(BreakerAdmit::Lost);
-                }
-                append_start(&tx, exec_id, task, owner.sessions.worker_id)?;
-                finalize_within_tx(
-                    &tx,
-                    exec_id,
-                    task,
-                    1,
-                    claim_now,
-                    claim_now,
-                    Err(error.clone()),
-                    &[],
-                )?;
-                tx.commit()?;
-                // Postgres records this short circuit as a failed attempt.
-                record_attempt(owner, task, std::time::Duration::ZERO, &Err(error), true);
-                Ok(BreakerAdmit::Failed)
             }
         },
     }

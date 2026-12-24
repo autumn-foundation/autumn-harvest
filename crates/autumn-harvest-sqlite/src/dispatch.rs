@@ -550,7 +550,36 @@ pub fn millis(ms: i64) -> Timestamp {
     })
 }
 
+/// Whether a worker with `labels` meets the `requires` expression `raw` of
+/// a task. A task with no expression fits each worker.
+///
+/// The inline claim and the claim of a serving process share this rule.
+/// Registration refuses a string that does not parse. So a parse error
+/// comes from a damaged row, and no worker can serve it.
+#[must_use]
+pub fn labels_meet<S: std::hash::BuildHasher>(
+    raw: Option<&str>,
+    labels: &HashMap<String, String, S>,
+) -> bool {
+    raw.is_none_or(|raw| {
+        parse_requirements(raw).is_ok_and(|reqs| matches_requirements(&reqs, labels))
+    })
+}
+
+/// Whether the cost hold `hold` of a worker holds the activity `name` now.
+/// A held activity stays in its queue, and another worker can take it.
+///
+/// The inline claim and the claim of a serving process share this rule.
+#[must_use]
+pub fn cost_holds(hold: Option<&autumn_harvest::cost_hold::CostHold>, name: &str) -> bool {
+    hold.is_some_and(|hold| hold.is_deferrable(name) && hold.holds())
+}
+
 /// The count of `RUNNING` rows of the concurrency key, across all runs.
+///
+/// A remote task counts from its publish. So the market never holds more
+/// tasks of a key than its cap, and the admission of a start needs no
+/// second count.
 ///
 /// # Errors
 ///
@@ -600,13 +629,8 @@ pub fn gate<S: std::hash::BuildHasher>(
         return Ok(Verdict::Take);
     }
     let dispatch = &task.dispatch;
-    if let Some(raw) = &dispatch.required_capabilities {
-        // Registration refuses a string that does not parse. So a parse
-        // error here comes from a damaged row, and no worker can serve it.
-        let met = parse_requirements(raw).is_ok_and(|reqs| matches_requirements(&reqs, labels));
-        if !met {
-            return Ok(Verdict::Park);
-        }
+    if !labels_meet(dispatch.required_capabilities.as_deref(), labels) {
+        return Ok(Verdict::Park);
     }
     if gates.cost_held {
         return Ok(Verdict::Skip);
