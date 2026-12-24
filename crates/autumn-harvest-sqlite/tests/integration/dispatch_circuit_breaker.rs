@@ -491,3 +491,72 @@ async fn a_forced_open_breaker_holds_dispatch() {
     )
     .await;
 }
+
+/// Two runtimes that share one registry hold one force. The second file
+/// opens after the force and still defers the task. A Postgres worker
+/// process shares one registry over each shard that it polls.
+#[tokio::test]
+async fn runtimes_that_share_breakers_hold_one_force() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = std::sync::OnceLock::new();
+    let first_path = dir.path().join("first.db");
+    let mut first = SqliteRuntime::open(&first_path).unwrap();
+    first.register_activity(&charge_info());
+    assert!(
+        first.share_circuit_breakers(&shared),
+        "the first one seeds it"
+    );
+    first
+        .force_circuit("charge", true)
+        .expect("a declared breaker");
+
+    let second_path = dir.path().join("second.db");
+    let mut second = SqliteRuntime::open(&second_path).unwrap();
+    TestClock::install(&mut second, T0);
+    second.register_workflow(&charge_wf_info());
+    let failing = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(AtomicU32::new(0));
+    second.register_activity_with_body(&charge_info(), switchable(&failing, &calls));
+    assert!(second.share_circuit_breakers(&shared), "the same policies");
+    assert!(Arc::ptr_eq(
+        &first.circuit_breakers(),
+        &second.circuit_breakers()
+    ));
+    let exec = second.start_workflow("charge_wf", json!(4)).unwrap();
+    assert_waiting(
+        &second.run_until_blocked(exec).await.unwrap(),
+        "the force of the first runtime defers the task",
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "the body did not run");
+    assert_eq!(task_states(&second_path, exec), ["PENDING"]);
+
+    let closed = second
+        .force_circuit("charge", false)
+        .expect("a declared breaker");
+    assert!(!closed.forced_open);
+    let seen = first
+        .circuit_breakers()
+        .snapshot("charge", std::time::Instant::now())
+        .unwrap();
+    assert!(!seen.forced_open, "the first runtime sees the close");
+}
+
+/// A runtime with other breaker policies keeps its own registry. One
+/// registry cannot hold two policies for one activity.
+#[tokio::test]
+async fn a_runtime_with_other_policies_keeps_its_own_breakers() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = std::sync::OnceLock::new();
+    let mut first = SqliteRuntime::open(dir.path().join("first.db")).unwrap();
+    first.register_activity(&charge_info());
+    assert!(first.share_circuit_breakers(&shared));
+
+    let mut other = SqliteRuntime::open(dir.path().join("other.db")).unwrap();
+    other.register_activity(&charge_fast_info());
+    assert!(!other.share_circuit_breakers(&shared), "other policies");
+    assert!(!Arc::ptr_eq(
+        &first.circuit_breakers(),
+        &other.circuit_breakers()
+    ));
+    assert!(other.circuit_breakers().has_policy("charge_fast"));
+}

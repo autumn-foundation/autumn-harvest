@@ -3083,7 +3083,7 @@ fn deferred_in(path: &Path, exec: &str) -> bool {
 /// A force from a front reaches the driver process. That process shares
 /// one breaker registry over each file that it drives, as a Postgres worker
 /// process shares one over its shards. So the force holds the activity of
-/// a run in a slot file, the read of the front reports it, and a force
+/// a run in a slot file, and the read of the front reports it. A force
 /// close from the front frees the run.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_front_force_holds_an_activity_in_a_slot_file_of_the_driver_process() {

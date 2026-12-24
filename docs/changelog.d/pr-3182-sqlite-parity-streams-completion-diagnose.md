@@ -1461,8 +1461,7 @@ clear skips it. A file that fails is an unavailable shard of a
 type-defaults report. A baseline that misses a file answers `503`. An
 override that misses a file answers the Postgres `207` with
 `shard_errors`, or `503` when no file takes it. Both backends build that
-answer with one helper. The circuit forces still write the control
-file only in slot mode. Tests: the
+answer with one helper. Tests: the
 `admin_write_parity` module of the slot suite,
 `a_front_type_default_change_reaches_every_slot_file` and
 `a_front_pacing_write_reaches_every_slot_file`.
@@ -1539,3 +1538,22 @@ gate binds the slot files of its own host only.
 clear routes had their own loop over the files. They now run on
 `write_every_file`, as the other admin writes do. The answers do not
 change. Test: `a_weight_write_that_misses_a_slot_file_is_partial`.
+
+**One process keeps one set of circuit breakers in slot mode.** Each
+SQLite runtime built its own breaker registry. So a force through the
+admin route held the control file only, and a trip in one slot file did
+not show on the read route. A Postgres worker process keeps one registry
+for all of its shards. The control file and each slot file of one process
+now share one registry through `SqliteRuntime::share_circuit_breakers`. A
+slot file that opens later takes it too. A force and a trip stay in the
+memory of one process, as on Postgres. Tests: the `circuit_parity` module
+of the slot suite,
+`a_front_force_holds_an_activity_in_a_slot_file_of_the_driver_process`
+and the shared registry tests of the SQLite circuit breaker suite.
+
+**The slot fan-out writes have failure-path tests.** One slot file
+refuses a pacing override, and the answer is the Postgres `207` that names
+its shard. One slot file refuses a run-defaults recompute, and the report
+names it as an unavailable shard. One slot file that cannot open fails a
+calendar create with `503`. Tests: the `fanout_failure_parity` module of
+the slot suite.

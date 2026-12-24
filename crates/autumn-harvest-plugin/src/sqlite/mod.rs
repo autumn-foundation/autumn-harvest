@@ -1367,6 +1367,7 @@ async fn start(
         metrics: parts.metrics,
         payload_ref_scope: files.fleet().map(|f| FleetRefScope::shared(&path, f)),
         gate_store: files.fleet().map(|_| control_gates(&path)),
+        circuit_breakers: matches!(files, Files::Slots(..)).then(Arc::default),
         codec_rotation_batch_size: parts.worker_config.codec_rotation_batch_size,
         completion_triggers: parts.completion_triggers,
         completion_callbacks: parts.completion_callbacks,
