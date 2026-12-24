@@ -421,7 +421,14 @@ measured = "unmeasured"
 ["take_start_pending"]
 driver = "per_task"
 backend = ["sqlite"]
-kind = ["write"]
+kind = ["read", "write"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+
+["name_and_queue_of"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
 tables = ["harvest_executions"]
 measured = "unmeasured"
 

@@ -86,6 +86,7 @@ mod policy_guard;
 mod portable_activity;
 mod portable_fixture;
 mod publish_progress;
+mod queue_labels;
 mod queue_pause;
 mod queues;
 mod race_activities;

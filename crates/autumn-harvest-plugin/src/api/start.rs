@@ -1305,11 +1305,13 @@ pub async fn start_workflow(
             // Gate already enforced before the connection was acquired (above), so
             // pass gate_active = false here: the upsert always proceeds. `Ok(None)`
             // (the gate-rollback signal) is therefore unreachable on this path.
-            match autumn_harvest::debounce::admit_debounced_start_with_codecs(
+            // The engine counts `harvest.workflow.debounced` after the commit.
+            match autumn_harvest::debounce::admit_debounced_start_recorded(
                 &mut debounce_conn,
                 admit_params,
                 false,
                 runtime.registry.payload_codecs(),
+                runtime.registry.telemetry().metrics.as_ref(),
             )
             .await
             {
@@ -1323,11 +1325,6 @@ pub async fn start_workflow(
                     .into_response();
                 }
                 Ok(Some(outcome)) => {
-                    runtime
-                        .registry
-                        .telemetry()
-                        .metrics
-                        .record_workflow_debounced(&workflow_name);
                     // Audit the accepted admission so debounced starts are not
                     // invisible in harvest_audit_log (parity with the normal path).
                     // Use the stored (first-request) workflow_id — the stable id the

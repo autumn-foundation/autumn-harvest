@@ -33,7 +33,6 @@ use crate::pause::{self as stored, PAUSED_STATE};
 use crate::store;
 
 use super::SqliteRuntime;
-use super::engine_metrics::QUEUE;
 
 /// The longest pause reason, in characters. It is the Postgres limit.
 pub const MAX_PAUSE_REASON_LEN: usize = 500;
@@ -194,7 +193,12 @@ impl SqliteRuntime {
         tx.commit()?;
         // The next cycle after the resume replays from the store.
         self.history_cache.forget(exec);
-        emit_workflow_paused(self.metrics.as_ref(), true, &row.workflow_name, QUEUE);
+        emit_workflow_paused(
+            self.metrics.as_ref(),
+            true,
+            &row.workflow_name,
+            &row.queue_name,
+        );
         Ok(PausedWorkflowExecution {
             exec_id: exec,
             state: PAUSED_STATE.to_string(),
@@ -275,7 +279,7 @@ impl SqliteRuntime {
             self.metrics.as_ref(),
             true,
             &row.workflow_name,
-            QUEUE,
+            &row.queue_name,
             pause_duration_secs,
         );
         Ok(ResumedWorkflowExecution {

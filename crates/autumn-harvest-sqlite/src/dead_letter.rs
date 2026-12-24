@@ -84,7 +84,8 @@ const COLUMNS: &str = "id, original_task_id, queue_name, task_type, exec_id, act
 ///
 /// The row copies the stored input, the triage tags, the type and the
 /// quota key of the run. Quota accounting then never reads the run row,
-/// which retention can remove first on Postgres.
+/// which retention can remove first on Postgres. The row also copies the
+/// queue of the run, as Postgres stores the queue of the workflow task.
 ///
 /// # Errors
 ///
@@ -103,15 +104,14 @@ pub fn write_for_run(
                (id, original_task_id, queue_name, task_type, exec_id, activity_name, \
                 input_json, error, attempts, failed_at, owner, severity, workflow_name, \
                 quota_key) \
-             SELECT ?2, ?3, ?4, ?5, exec_id, NULL, input_json, ?6, 1, ?7, owner, severity, \
-                    workflow_name, quota_key \
+             SELECT ?2, ?3, queue_name, ?4, exec_id, NULL, input_json, ?5, 1, ?6, owner, \
+                    severity, workflow_name, quota_key \
                FROM harvest_executions WHERE exec_id = ?1",
         )?
         .execute(params![
             exec.to_string(),
             id.to_string(),
             Uuid::new_v4().to_string(),
-            crate::runtime::METRICS_QUEUE,
             WORKFLOW_TASK_TYPE,
             error,
             failed_at,

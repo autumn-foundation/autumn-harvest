@@ -513,7 +513,8 @@ fn started(name: &str) -> Call {
 }
 
 /// One run with an activity and a timer records each catalogue call once,
-/// with the `default` queue that each run of this backend has.
+/// with the `default` queue of the run. The `queue_labels` suite covers a
+/// run on another queue.
 #[tokio::test]
 async fn one_run_records_each_catalogue_call_once() {
     let mut f = Fixture::new();
@@ -1418,5 +1419,194 @@ async fn a_scheduled_workflow_retry_records_its_counter_once() {
         retries(),
         vec![Call::Retry("em_retried".into(), "default".into())],
         "the last attempt schedules no retry"
+    );
+}
+
+/// The calls of the close of a run that no decision ends.
+///
+/// The Postgres timeout scan, cancel route and terminate route record the
+/// terminal counter and no duration. A decision ends no such run, so the
+/// worker records no `harvest.workflow.duration` for it.
+fn seal_calls(spy: &Spy) -> (Vec<Call>, Vec<Call>) {
+    (spy.durations(), spy.terminals())
+}
+
+/// A run first driven after its deadline ends at the gate of its cycle. The
+/// close records the timeout counter and the terminal, and no duration.
+#[tokio::test]
+async fn a_gate_deadline_seal_records_no_duration() {
+    let mut f = Fixture::new();
+    let exec = f.rt.start_workflow("em_bounded", json!(1)).unwrap();
+    f.advance(2_000);
+    let done = f.rt.run_until_blocked_as_of(exec, f.now()).await.unwrap();
+    assert!(matches!(done, RunState::TimedOut(_)), "{done:?}");
+
+    let (durations, terminals) = seal_calls(&f.spy);
+    assert_eq!(
+        durations,
+        Vec::<Call>::new(),
+        "the seal records no duration"
+    );
+    assert_eq!(
+        terminals,
+        [Call::Terminal(
+            "em_bounded".into(),
+            "default".into(),
+            WorkflowStatus::TimedOut
+        )]
+    );
+    assert_eq!(f.spy.timeouts().len(), 1);
+}
+
+/// A cancel ends a retry in its backoff at the gate of its cycle. The close
+/// records the `cancelled` terminal and no duration. The first attempt
+/// keeps the duration of its failed decision.
+#[tokio::test]
+async fn a_cancel_in_the_retry_backoff_records_no_duration() {
+    let mut f = Fixture::new();
+    let first = f.rt.start_workflow("em_retried", json!(1)).unwrap();
+    let failed = f.rt.run_until_blocked_as_of(first, f.now()).await.unwrap();
+    assert!(matches!(failed, RunState::Failed(_)), "{failed:?}");
+    let second = f.rt.successor(first).unwrap().expect("a retry");
+    f.rt.cancel(second, "stop").unwrap();
+    let done = f.rt.run_until_blocked_as_of(second, f.now()).await.unwrap();
+    assert!(matches!(done, RunState::Cancelled(_)), "{done:?}");
+
+    let (durations, terminals) = seal_calls(&f.spy);
+    assert_eq!(
+        durations,
+        [Call::Duration(
+            "em_retried".into(),
+            "default".into(),
+            WorkflowStatus::Failed
+        )],
+        "only the failed decision records a duration"
+    );
+    assert_eq!(
+        terminals,
+        [
+            Call::Terminal(
+                "em_retried".into(),
+                "default".into(),
+                WorkflowStatus::Failed
+            ),
+            Call::Terminal(
+                "em_retried".into(),
+                "default".into(),
+                WorkflowStatus::Cancelled
+            ),
+        ]
+    );
+}
+
+/// A cancel of a waiting run seals it in its next cycle. The close records
+/// the `cancelled` terminal once and no duration.
+#[tokio::test]
+async fn an_in_cycle_cancel_seal_records_no_duration() {
+    let mut f = Fixture::new();
+    let exec = f.rt.start_workflow("em_waiter", json!(1)).unwrap();
+    let parked = f.rt.run_until_blocked_as_of(exec, f.now()).await.unwrap();
+    assert!(matches!(parked, RunState::WaitingSignal(_)), "{parked:?}");
+    f.rt.cancel(exec, "stop").unwrap();
+    let done = f.rt.run_until_blocked_as_of(exec, f.now()).await.unwrap();
+    assert!(matches!(done, RunState::Cancelled(_)), "{done:?}");
+
+    let (durations, terminals) = seal_calls(&f.spy);
+    assert_eq!(
+        durations,
+        Vec::<Call>::new(),
+        "the seal records no duration"
+    );
+    assert_eq!(
+        terminals,
+        [Call::Terminal(
+            "em_waiter".into(),
+            "default".into(),
+            WorkflowStatus::Cancelled
+        )]
+    );
+}
+
+/// A terminate records the `terminated` terminal once, as the Postgres
+/// terminate route does. A later drive records nothing again.
+#[tokio::test]
+async fn a_terminate_records_its_terminal_once() {
+    let mut f = Fixture::new();
+    let exec = f.rt.start_workflow("em_waiter", json!(1)).unwrap();
+    let parked = f.rt.run_until_blocked_as_of(exec, f.now()).await.unwrap();
+    assert!(matches!(parked, RunState::WaitingSignal(_)), "{parked:?}");
+    f.rt.terminate(exec, "stop").unwrap();
+    let done = f.rt.run_until_blocked_as_of(exec, f.now()).await.unwrap();
+    assert!(matches!(done, RunState::Terminated(_)), "{done:?}");
+
+    let (durations, terminals) = seal_calls(&f.spy);
+    assert_eq!(
+        durations,
+        Vec::<Call>::new(),
+        "the seal records no duration"
+    );
+    assert_eq!(
+        terminals,
+        [Call::Terminal(
+            "em_waiter".into(),
+            "default".into(),
+            WorkflowStatus::Terminated
+        )]
+    );
+}
+
+/// A terminate of a run that no cycle drove records its start once, then
+/// its terminal once. A later drive records neither again.
+#[tokio::test]
+async fn a_terminate_before_the_first_drive_records_its_start_once() {
+    let mut f = Fixture::new();
+    let exec = f.rt.start_workflow("em_waiter", json!(1)).unwrap();
+    f.rt.terminate(exec, "stop").unwrap();
+    let done = f.rt.run_until_blocked_as_of(exec, f.now()).await.unwrap();
+    assert!(matches!(done, RunState::Terminated(_)), "{done:?}");
+
+    assert_eq!(f.spy.started(), [started("em_waiter")]);
+    let (durations, terminals) = seal_calls(&f.spy);
+    assert_eq!(
+        durations,
+        Vec::<Call>::new(),
+        "the seal records no duration"
+    );
+    assert_eq!(
+        terminals,
+        [Call::Terminal(
+            "em_waiter".into(),
+            "default".into(),
+            WorkflowStatus::Terminated
+        )]
+    );
+}
+
+/// A cancel of a paused run seals it at once. The close records the
+/// `cancelled` terminal once, as the Postgres cancel route does.
+#[tokio::test]
+async fn a_cancel_of_a_paused_run_records_its_terminal_once() {
+    let mut f = Fixture::new();
+    let exec = f.rt.start_workflow("em_waiter", json!(1)).unwrap();
+    let parked = f.rt.run_until_blocked_as_of(exec, f.now()).await.unwrap();
+    assert!(matches!(parked, RunState::WaitingSignal(_)), "{parked:?}");
+    f.rt.pause_workflow(exec, None, "ops").unwrap();
+    f.rt.cancel(exec, "stop").unwrap();
+    let done = f.rt.run_until_blocked_as_of(exec, f.now()).await.unwrap();
+    assert!(matches!(done, RunState::Cancelled(_)), "{done:?}");
+
+    let (durations, terminals) = seal_calls(&f.spy);
+    assert_eq!(
+        durations,
+        Vec::<Call>::new(),
+        "the seal records no duration"
+    );
+    assert_eq!(
+        terminals,
+        [Call::Terminal(
+            "em_waiter".into(),
+            "default".into(),
+            WorkflowStatus::Cancelled
+        )]
     );
 }

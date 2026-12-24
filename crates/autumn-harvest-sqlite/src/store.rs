@@ -459,24 +459,25 @@ pub fn copy_context_headers(
     Ok(())
 }
 
-/// Clear the start marker of `exec_id`. Returns `true` when this call
-/// cleared it.
+/// Clear the start marker of `exec_id`. Returns the queue of the run when
+/// this call cleared the marker.
 ///
 /// Only one call clears the marker of a run, so the start metric of the run
-/// is recorded once. A run of an older file has no marker and returns
-/// `false`.
+/// is recorded once. The metric names the queue of the run, so the write
+/// returns it. A run of an older file has no marker and returns `None`.
 ///
 /// # Errors
 ///
 /// Returns [`SqliteError::Sqlite`] if the update fails.
-pub fn take_start_pending(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<bool> {
-    let changed = conn
+pub fn take_start_pending(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<Option<String>> {
+    Ok(conn
         .prepare_cached(
             "UPDATE harvest_executions SET start_pending = 0 \
-             WHERE exec_id = ?1 AND start_pending = 1",
+             WHERE exec_id = ?1 AND start_pending = 1 \
+             RETURNING queue_name",
         )?
-        .execute(params![exec_id.to_string()])?;
-    Ok(changed == 1)
+        .query_row(params![exec_id.to_string()], |r| r.get(0))
+        .optional()?)
 }
 
 /// The history length that a stored `cancel_from_seq` names.
@@ -819,6 +820,25 @@ pub fn workflow_name_of(conn: &Connection, exec_id: ExecutionId) -> SqliteResult
     Ok(conn
         .prepare_cached("SELECT workflow_name FROM harvest_executions WHERE exec_id = ?1")?
         .query_row(params![exec_id.to_string()], |row| row.get(0))?)
+}
+
+/// The workflow type and the queue of `exec_id`. A workflow metric names
+/// both, as on Postgres.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::Sqlite`] if the read fails, or for an unknown id.
+pub fn name_and_queue_of(
+    conn: &Connection,
+    exec_id: ExecutionId,
+) -> SqliteResult<(String, String)> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT workflow_name, queue_name FROM harvest_executions WHERE exec_id = ?1",
+        )?
+        .query_row(params![exec_id.to_string()], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?)
 }
 
 /// The run-scoped business `workflow_id` recorded at start (issue #698).

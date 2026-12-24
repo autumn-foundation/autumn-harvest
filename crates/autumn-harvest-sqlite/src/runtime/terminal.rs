@@ -410,7 +410,9 @@ pub(super) fn apply_cancel_race_losers(
     for child in children {
         match composition::state_of(conn, *child)? {
             Some(state) if crate::pause::is_live(&state) => {
-                losers.children.push(store::workflow_name_of(conn, *child)?);
+                losers
+                    .children
+                    .push(store::name_and_queue_of(conn, *child)?);
                 composition::cancel_execution(conn, *child, reason.message(), now, fire)?;
                 changed = true;
             }
@@ -429,9 +431,10 @@ pub(super) fn apply_cancel_race_losers(
         }
     }
     for activity_id in activities {
-        if let Some(name) = queue::cancel_activity_task(conn, exec, *activity_id, reason.message())?
+        if let Some(loser) =
+            queue::cancel_activity_task(conn, exec, *activity_id, reason.message())?
         {
-            losers.activities.push(name);
+            losers.activities.push(loser);
             store::append_event(
                 conn,
                 exec,
@@ -454,30 +457,25 @@ pub(super) fn apply_cancel_race_losers(
 ///
 /// The writer records their metrics after its commit, with the shared
 /// [`emit_race_loser_metrics`](autumn_harvest::telemetry::emit_race_loser_metrics),
-/// as the Postgres worker does. A canary child records no terminal.
+/// as the Postgres worker does. A canary child records no terminal. Each
+/// loser names its own queue: a child the queue of its run, and an activity
+/// the queue of its task.
 #[derive(Debug, Default)]
 #[must_use]
 pub(super) struct RaceLosers {
-    /// The workflow name of each cancelled child.
-    children: Vec<String>,
-    /// The activity name of each cancelled activity.
-    activities: Vec<String>,
+    /// The workflow name and the queue of each cancelled child.
+    children: Vec<(String, String)>,
+    /// The activity name and the queue of each cancelled activity.
+    activities: Vec<(String, String)>,
 }
 
 impl RaceLosers {
-    /// Record the metrics of each loser on `metrics`, with the `default`
-    /// queue of each run of this backend.
+    /// Record the metrics of each loser on `metrics`.
     pub(super) fn record(&self, metrics: &dyn autumn_harvest::telemetry::MetricsRecorder) {
-        let queued = |names: &[String]| -> Vec<(String, String)> {
-            names
-                .iter()
-                .map(|name| (name.clone(), super::engine_metrics::QUEUE.to_owned()))
-                .collect()
-        };
         autumn_harvest::telemetry::emit_race_loser_metrics(
             metrics,
-            &queued(&self.children),
-            &queued(&self.activities),
+            &self.children,
+            &self.activities,
         );
     }
 }

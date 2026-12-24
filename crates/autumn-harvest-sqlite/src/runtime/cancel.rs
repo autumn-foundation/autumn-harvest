@@ -1,6 +1,7 @@
 //! Cancel, terminate and the overdue seal.
 
 use autumn_harvest::ExecutionId;
+use autumn_harvest::telemetry::WorkflowStatus;
 
 use crate::error::SqliteResult;
 use crate::history_cap::CapCheck;
@@ -82,6 +83,8 @@ impl SqliteRuntime {
         if store::execution_state(&self.conn, exec)? == PAUSED_STATE {
             let now = (self.now_fn)().as_millisecond();
             self.seal_cancelled(exec, &reason, None, now)?;
+            // No cycle ends this run, so the call records its terminal.
+            self.record_call_seal(exec, WorkflowStatus::Cancelled);
             return self.forget_sealed_strikes();
         }
         store::request_cancel(&self.conn, exec, &reason)
@@ -117,6 +120,8 @@ impl SqliteRuntime {
             Fire::All(&effects),
         )?;
         tx.commit()?;
+        // No cycle ends this run, so the call records its terminal.
+        self.record_call_seal(exec, WorkflowStatus::Terminated);
         // A decision of the run waits no more. Each descendant that the
         // cascade sealed drops its decision at the next market pass.
         self.forget_remote_decision(exec);
@@ -149,14 +154,15 @@ impl SqliteRuntime {
         if autumn_harvest::erase::is_terminal_state(&state) || state == PAUSED_STATE {
             return Ok(());
         }
-        if let Some(fired) = store::run_config(&self.conn, exec)?.fired_timeout(now) {
+        let config = store::run_config(&self.conn, exec)?;
+        if let Some(fired) = config.fired_timeout(now) {
             // No cycle ends this run, so this seal records its start and its
             // terminal. A later drive reads the stored outcome and records
             // nothing.
             let workflow_name = store::workflow_name_of(&self.conn, exec)?;
             self.record_first_cycle(exec, &workflow_name, true)?;
             self.seal_timed_out(exec, fired, now)?;
-            self.record_sealed_terminal(&workflow_name);
+            self.record_sealed_terminal(&workflow_name, config.queue());
         }
         Ok(())
     }

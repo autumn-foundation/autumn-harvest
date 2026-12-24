@@ -76,7 +76,7 @@ impl SqliteRuntime {
                 attempt,
                 previous_failure,
                 left,
-                failure_now(),
+                (failure_now(), config.queue()),
             )
             .await;
             if let Some(first) = deadline.filter(|(at, _)| failure_now() >= *at) {
@@ -314,7 +314,8 @@ pub(super) async fn record_local_attempts(
             attempt,
             previous_failure,
             left,
-            now(),
+            // A remote decision knows no queue of its run here.
+            (now(), super::METRICS_QUEUE),
         )
         .await;
         if deadline_at.is_some_and(|at| now() >= at) {
