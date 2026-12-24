@@ -230,6 +230,38 @@ async fn a_rate_limit_baseline_reaches_every_slot_file() {
     host.close_all().await;
 }
 
+/// The bullet of `docs/sqlite-plugin.md` that starts with `title`, with
+/// its whitespace collapsed. It ends at the next bullet.
+fn slot_doc_bullet(title: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/sqlite-plugin.md");
+    let doc = std::fs::read_to_string(&path).expect("docs/sqlite-plugin.md");
+    let doc = doc.split_whitespace().collect::<Vec<_>>().join(" ");
+    let start = doc
+        .find(title)
+        .unwrap_or_else(|| panic!("no bullet {title}"));
+    let rest = &doc[start + title.len()..];
+    let end = rest.find(" - **").unwrap_or(rest.len());
+    rest[..end].to_owned()
+}
+
+/// A baseline set before the fan-out is in the control file only. A
+/// baseline has no TTL, so the doc tells an operator to post it again, as
+/// it does for an older calendar.
+#[test]
+fn the_slot_doc_tells_an_operator_to_post_an_older_baseline_again() {
+    let bullet =
+        slot_doc_bullet("**A rate-limit baseline and each pacing override reach every file.**");
+    for needle in [
+        "A baseline set before this change is in the control file only.",
+        "Post it again to copy it to each slot file.",
+    ] {
+        assert!(
+            bullet.contains(needle),
+            "the baseline bullet must say: {needle}"
+        );
+    }
+}
+
 /// Set, then clear, the pacing override at `path`. After each call, the
 /// bucket of each file holds the override, then no override.
 async fn assert_override_reaches_every_file(host: &Host, path: &str, body: &Value, table: &str) {

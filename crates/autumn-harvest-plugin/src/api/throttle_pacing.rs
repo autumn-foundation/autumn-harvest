@@ -383,8 +383,8 @@ pub(super) async fn finish_pacing_override_write(
     persisted_baseline: Option<(f64, f64)>,
 ) -> axum::response::Response {
     // Attempt the audit write *before* deciding the response, even on total shard failure. A fully
-    // failed administrative override attempt must still leave an audit trail. So the early `503`
-    // below waits until this write is attempted and can never bypass it.
+    // failed administrative override attempt must still leave an audit trail. So the `503` of
+    // `pacing_override_reply` below comes only after this write, and can never bypass it.
     let status = if shard_errors.is_empty() {
         STATUS_SUCCEEDED
     } else {
@@ -429,8 +429,8 @@ pub(super) async fn finish_pacing_override_write(
     // back to the declared baseline in two cases. A clear finds no row when the bucket never
     // existed on any reachable shard. That is the documented idempotent clear of an unset bucket.
     // The registry declaration is exactly correct there. A set falls back only in the pathological
-    // case where every reachable shard's write raced past the `any_success` check above without
-    // returning a row. A write that no shard took has no response, so it answers `503`.
+    // case where each shard that took the write returned no row. The `any_success` test below
+    // decides the answer. A write that no shard took builds no response, so it answers `503`.
     let response = (any_success || shard_errors.is_empty()).then(|| {
         let (baseline_refill_rate, baseline_burst) =
             persisted_baseline.unwrap_or((declared_refill_rate, declared_burst));
