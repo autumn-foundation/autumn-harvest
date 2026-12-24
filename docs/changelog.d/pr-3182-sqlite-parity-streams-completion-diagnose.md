@@ -1855,3 +1855,17 @@ recorder, and the plugin gives it the engine recorder. Tests:
 `a_continue_as_new_records_its_counter_once`,
 `a_scheduled_workflow_retry_records_its_counter_once` and the
 `gates_active` module.
+
+The gate store of a SQLite fleet now opens the control database file that
+the pool of the app opened, as SQLite decoded its URL. Before, the plugin
+parsed the URL again. A percent escape such as `control%2Edb` then gave
+one host a gate table of its own, so a gate bound that host only. The
+`localhost` authority failed the boot. An in-memory control database keeps
+its gates in the control file, because no other process can open it. A
+fleet of many hosts needs `database.fleet`, which takes a file-backed SQLite
+control database only. A SQLite build opens no Postgres control database.
+Tests: `a_percent_encoded_control_url_shares_the_gates_of_the_fleet`,
+`a_localhost_control_uri_shares_the_gates_of_the_fleet`,
+`the_control_file_is_the_file_of_the_pool_in_each_spelling`,
+`an_in_memory_control_database_has_no_control_file` and
+`a_fleet_refuses_a_control_database_that_is_not_a_sqlite_file`.

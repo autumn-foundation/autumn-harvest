@@ -588,8 +588,14 @@ keeps each one as lifted. The move keeps each gate, also past
 `MAX_ACTIVE_GATES`, because a dropped gate admits the starts it blocked.
 The gates of many hosts of an older build can pass the one cap. A create
 then answers `GateLimitReached` until an operator lifts gates under the
-cap, and the move logs a warning with the count. A fleet with no control database file gives each
-file the store of its control file. A store that does not answer fails
+cap, and the move logs a warning with the count. The plugin opens the
+store on the file that the pool of the app opened, as SQLite decoded its
+URL. So each spelling of one control database gives each host one table.
+A fleet with an in-memory control database gives each file the store of
+its control file. No other process can open that database, so its fleet
+has one process and one gate store. A fleet of many hosts needs a
+file-backed SQLite control database: autumn-web refuses `database.fleet`
+with any other kind, and a SQLite build opens no Postgres pool. A store that does not answer fails
 closed, as on Postgres:
 
 - A fresh start is refused with the sentinel gate: the nil gate id and the

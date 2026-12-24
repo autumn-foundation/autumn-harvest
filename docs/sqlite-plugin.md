@@ -2416,8 +2416,16 @@ cap of its own, so the gates of many hosts can pass the one cap. A dropped
 gate would admit the starts that an operator blocked. Over the cap, a
 create answers `429` until an operator lifts gates under the cap, and the
 open logs a warning with the count. Postgres has one store, so its gates
-never pass the cap. A fleet app with no
-control database file keeps its gates in the control file. A gate of a
+never pass the cap. The store opens the file that the pool of the app
+opened. SQLite names that file after it decodes the URL. So each spelling
+of one control database, such as a percent escape, the `localhost`
+authority or a query, gives each host the same table. A fleet app with an
+in-memory control database keeps its gates in the control file. No other
+process can open that database, so its fleet has one process and one gate
+store. A fleet of many hosts needs `database.fleet`, and autumn-web takes
+a file-backed SQLite control database only there. The SQLite plugin builds
+autumn-web for SQLite, which opens no Postgres control database. So a slot
+fleet has no Postgres control database to hold the gates. A gate of a
 `/tenants/{key}/..` route stays in that tenant file, and binds that file
 only. A create or a lift that the control database refuses answers `503`
 and writes a failed audit row for a create. No host applies it, and a

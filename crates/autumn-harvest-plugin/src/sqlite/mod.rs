@@ -1316,15 +1316,15 @@ fn keep_tls_refresh(
         .tls_refresh = Some(tls_policy::start_refresh(Arc::clone(auth_store), fence));
 }
 
-/// The gate store of a fleet with no control database file: the admission
-/// gates of the control file at `path`. Each tenant file and slot file
-/// reads it, as each Postgres shard reads the one gate store.
+/// The gate store of a fleet with an in-memory control database: the
+/// admission gates of the control file at `path`. Each tenant file and
+/// slot file reads it, as each Postgres shard reads the one gate store.
 fn control_gates(path: &std::path::Path) -> Arc<dyn autumn_harvest_sqlite::GateStore> {
     Arc::new(autumn_harvest_sqlite::FileGateStore::new(path))
 }
 
 /// The gate store of a fleet on its control database, or `None` without a
-/// fleet or without a control database file.
+/// fleet or with an in-memory control database.
 ///
 /// Each host of a fleet drives the control file of its own volume. So the
 /// gates of a fleet of many hosts cannot live in a control file. The control
@@ -1332,25 +1332,31 @@ fn control_gates(path: &std::path::Path) -> Arc<dyn autumn_harvest_sqlite::GateS
 /// live there, and every host reads and writes the same rows. A create and
 /// a lift of the store record `harvest.admission.gates_active` on `metrics`.
 ///
+/// The store opens the file that the pool of the app opened. SQLite names
+/// that file after it decodes the URL, so each spelling of one control
+/// database gives each host the same table.
+///
+/// An in-memory control database has no file, so its fleet keeps the gates
+/// in the control file. No other process can open that database. So its
+/// fleet has one process, and the control file is its one gate store. A
+/// fleet of many hosts needs `database.fleet`, which takes a file-backed
+/// SQLite control database only.
+///
 /// # Errors
 ///
 /// Returns the refusal of the open, such as a control database that cannot
-/// add the gate table.
+/// add the gate table or that gives no connection.
 async fn fleet_gate_store(
     state: &AppState,
     files: &Files,
     metrics: Arc<dyn MetricsRecorder>,
 ) -> autumn_web::AutumnResult<Option<Arc<autumn_harvest_sqlite::FleetGateStore>>> {
-    if files.fleet().is_none() || state.pool().is_none() {
+    let Some(pool) = state.pool().filter(|_| files.fleet().is_some()) else {
         return Ok(None);
-    }
-    let config = state.config();
-    let Some(path) = config
-        .database
-        .primary_url
-        .as_deref()
-        .or(config.database.url.as_deref())
-        .and_then(sqlite_file_of)
+    };
+    let Some(path) = control_watch::control_file(pool)
+        .await
+        .map_err(AutumnError::service_unavailable_msg)?
     else {
         return Ok(None);
     };
@@ -1369,8 +1375,9 @@ async fn fleet_gate_store(
 /// The gate stores of a start: the store that each file reads beside its
 /// own gates, and the fleet store on the control database.
 ///
-/// One file has neither store. A fleet with no control database file reads
-/// the gates of its control file. The gate routes keep the fleet store.
+/// One file has neither store. A fleet with an in-memory control database
+/// reads the gates of its control file. The gate routes keep the fleet
+/// store.
 ///
 /// # Errors
 ///

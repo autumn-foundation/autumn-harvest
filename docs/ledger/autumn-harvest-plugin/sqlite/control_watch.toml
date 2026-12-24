@@ -1,8 +1,9 @@
 # Ledger profiles for `crates/autumn-harvest-plugin/src/sqlite/control_watch.rs`. See `docs/ledger/README.md`.
 # Each query is diesel on the SQLite control database. The scan reads diesel
 # as Postgres, so `backend` lists both. Both read a pragma and no table.
+# `control_file` serves the watcher and the fleet gate store at boot.
 
-["ControlWatch::of_pool"]
+["control_file"]
 driver = "setup"
 backend = ["postgres", "sqlite"]
 kind = ["read"]

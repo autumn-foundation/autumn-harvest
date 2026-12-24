@@ -21,7 +21,7 @@
 //! - An in-memory control database has no other process. It gets no
 //!   watcher, and its readers wake on their tick.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -81,24 +81,10 @@ impl ControlWatch {
     ///
     /// Returns a message when the read of the file or the watcher fails.
     pub(crate) async fn of_pool(pool: &Pool<RuntimeConnection>) -> Result<Option<Self>, String> {
-        #[derive(diesel::QueryableByName)]
-        struct Main {
-            #[diesel(sql_type = Text)]
-            file: String,
-        }
-        let mut conn = pool
-            .get()
-            .await
-            .map_err(|error| format!("control watch: no connection: {error}"))?;
-        let rows: Vec<Main> =
-            diesel_async::RunQueryDsl::load(diesel::sql_query(MAIN_FILE_SQL), &mut *conn)
-                .await
-                .map_err(|error| format!("control watch: {error}"))?;
-        drop(conn);
-        match rows.into_iter().next() {
-            Some(main) if !main.file.is_empty() => Self::open(Path::new(&main.file)).map(Some),
-            _ => Ok(None),
-        }
+        control_file(pool)
+            .await?
+            .map(|file| Self::open(&file))
+            .transpose()
     }
 
     /// A wake that fires at each commit after this call.
@@ -155,6 +141,39 @@ impl ControlWake {
         self.changes = None;
         false
     }
+}
+
+/// The file of the control database that `pool` opened, or `None` for an
+/// in-memory database.
+///
+/// SQLite names the file after it decodes the URL of the pool. So each
+/// spelling of one file gives one path: a percent escape, the `localhost`
+/// authority, a query or a fragment. A caller that parses the URL again
+/// can name another file.
+///
+/// # Errors
+///
+/// Returns a message when the pool gives no connection or the read fails.
+pub async fn control_file(pool: &Pool<RuntimeConnection>) -> Result<Option<PathBuf>, String> {
+    #[derive(diesel::QueryableByName)]
+    struct Main {
+        #[diesel(sql_type = Text)]
+        file: String,
+    }
+    let mut conn = pool
+        .get()
+        .await
+        .map_err(|error| format!("control database: no connection: {error}"))?;
+    let rows: Vec<Main> =
+        diesel_async::RunQueryDsl::load(diesel::sql_query(MAIN_FILE_SQL), &mut *conn)
+            .await
+            .map_err(|error| format!("control database: {error}"))?;
+    drop(conn);
+    Ok(rows
+        .into_iter()
+        .next()
+        .filter(|main| !main.file.is_empty())
+        .map(|main| PathBuf::from(main.file)))
 }
 
 /// The loop of the watcher thread. It reads the change counter each
