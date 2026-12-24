@@ -1799,3 +1799,22 @@ until an operator lifts gates under the cap. Tests:
 `a_remote_read_with_an_answer_is_asked_at_each_trigger`,
 `a_trigger_on_a_current_thread_runtime_reads_the_schedule_queue_of_another_host`
 and `a_move_over_the_cap_keeps_each_gate_and_refuses_a_create`.
+
+**SQLite codec twins and the activity dead letter.** Each Postgres test in
+`codec_column_coverage_tests.rs` now has a SQLite twin, apart from
+`a_reset_without_a_registry_copies_the_stored_bytes`: a SQLite runtime
+always holds its registry. The twins found four defects, now fixed to
+match Postgres. A replay of an `activity` dead letter deleted the row and
+put nothing back on the queue. It now requeues the pending activity of the
+name, through the new shared `dlq_model` rules that Postgres uses too.
+`SqliteRuntime::dead_letter` writes a dead letter of any task type. A
+heartbeat checkpoint that failed to encode was lost. The next poll now
+writes it again. A schedule override input that did not decode failed
+each upsert, so it could fail the open of the app. It now holds back its
+own schedule only. A patch that sets a new input and a clear now need no
+old key. `HarvestPlugin` gets `payload_codec_key`,
+`active_payload_codec_key` and `encode_payload_columns`. Tests:
+`a_dead_letter_input_is_ciphertext_and_replay_requeues_plaintext`,
+`a_checkpoint_that_fails_to_encode_is_retried_on_the_next_flush`,
+`an_override_input_that_cannot_decode_holds_back_its_own_schedule_only`
+and `the_outbox_leaves_a_signal_pending_while_the_codec_fails`.

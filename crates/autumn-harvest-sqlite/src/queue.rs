@@ -332,6 +332,17 @@ pub fn enqueue_activity(
     Ok(task_id)
 }
 
+/// Store `cell` as the input of the task `task_id`, as it is.
+///
+/// A dead letter replay calls it for an input that its codecs cannot
+/// decode. That input is already in the column form, so a second envelope
+/// must not wrap it.
+pub fn set_task_input_cell(conn: &Connection, task_id: &str, cell: &Value) -> SqliteResult<()> {
+    conn.prepare_cached("UPDATE harvest_tasks SET input_json = ?2 WHERE task_id = ?1")?
+        .execute(params![task_id, serde_json::to_string(cell)?])?;
+    Ok(())
+}
+
 /// Store the session fields of a task that [`enqueue_activity`] just added.
 ///
 /// Only a session task calls it, so an ordinary enqueue stays one statement.

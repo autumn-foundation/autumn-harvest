@@ -1376,12 +1376,20 @@ of a Postgres dead letter: `task_type` is `workflow`, the queue is
 `DeadLetterReason`. The row copies the input, the triage tags, the
 workflow type and the quota key of the run.
 
+`SqliteRuntime::dead_letter(entry)` writes a dead letter of any task type,
+as the Postgres `dlq::dead_letter_with_codecs` does. It takes the shared
+`dlq_model::NewDeadLetterEntry`. The input is the stored form of its source
+row, and the row keeps one envelope layer under the shared
+`dlq_model::dead_letter_input` rule. An input that does not decode is kept
+as it is. Each task here belongs to a run, so an entry with no run is
+`DeadLetterRefused`.
+
 | Method | What it does |
 | --- | --- |
 | `list_dead_letters(limit, owner)` | The newest rows first. `owner` filters by the triage owner. |
 | `dead_letter_count()` | The number of stored rows. |
 | `aggregate_dead_letters(params)` | The rows grouped by a dimension, with the shared grouping of the Postgres route. |
-| `replay_dead_letter(id)` | Consumes the row of a `RUNNING` run. A run in any other state returns `WorkflowNotRunning`, as on Postgres. |
+| `replay_dead_letter(id)` | Consumes the row of a `RUNNING` run. A run in any other state returns `WorkflowNotRunning`, as on Postgres. An `activity` row also puts its activity back on the queue, and returns the id of the new task. |
 | `replay_dead_letter_batch(ids, spread_secs)` | Replays each row in its own transaction. A missing row is skipped. |
 | `bulk_replay_dead_letters(filter)` | Replays each matching row, and reports each refused row in `failures`. |
 | `discard_dead_letters_batch(ids)` and `bulk_discard_dead_letters(filter)` | Delete rows. A missing id is skipped. A dry run of a bulk filter deletes nothing. |
@@ -1399,6 +1407,17 @@ clears. A row of a `RUNNING` or `PAUSED` run is a skip, and the row goes. A
 run in another state is refused, and so is a run with an erased input. A
 spread redrive holds each run until its slot, through the start time of the
 run. The redriven history replays on the core `WorkflowReplayer`.
+
+The replay of an `activity` row follows the Postgres replay. The new task
+runs the one scheduled activity of the name with no terminal event. The
+shared `dlq_model::replayed_activity` rule finds it, as the Postgres worker
+matches a task with no activity id at its claim. With no such activity, the
+task would have no work, so the replay adds none. The Postgres claim drops
+such a task. More than one such activity is `DeadLetterRefused`, because
+the Postgres worker refuses that task. The task keeps the attempt cap of
+the row, and takes its queue. The input is decoded once under the shared
+`dlq_model::open_dead_letter_input` rule. A decoded input takes the column
+form of the enqueue, and an input that does not decode keeps its bytes.
 
 A `CALLBACK` dead letter belongs to a completion delivery, not to a run.
 A replay or a redrive of one calls `redrive_completion_delivery` and never
@@ -2435,6 +2454,10 @@ stored-result reference stays as it is, because it holds no payload. An
 external handoff holds the column form of its input. Postgres keeps that
 input only in the encoded event.
 
+A checkpoint that the codec cannot encode is never stored in clear. The
+attempt keeps it, and the next poll of the body writes it again, as the
+Postgres flusher retries on its next flush. A newer heartbeat replaces it.
+
 The worker decodes the input and the checkpoint after its claim, so the
 body gets the plain values. A cell that does not decode fails the attempt
 with `PayloadDecodeFailed`, and the body never runs. The retry policy then
@@ -2491,6 +2514,15 @@ converged schedule registers again while the encoder is down. A changed
 input still needs the encoder, so it fails and never stores clear text.
 While writes encrypt, a cell in clear reads as a change, so the next upsert
 stores it encoded. A `PATCH` without an input keeps the stored envelope.
+
+An override input that the codecs of the process cannot decode holds back
+its own schedule only, as on Postgres. Its upsert keeps the effective row
+and returns `Ok`, so every other schedule of the file still converges. The
+upsert still stores the new code value in `code_json`, as the code registry
+of a Postgres process holds it. A `PATCH` that keeps the stored input
+fails with the Postgres text, which never holds the payload. A `PATCH` that
+sets a new input does not read the old one. A clear needs no key. When the
+code input does not decode either, the next upsert converges the row.
 
 A held start that does not decode moves back by 30 seconds and starts no
 run, as on Postgres. A full batch that does not decode stays buffered, and

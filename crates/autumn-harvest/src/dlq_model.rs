@@ -108,8 +108,9 @@ pub enum ReplayedActivity {
 /// The activity of `history` that a replayed task of `activity_name` runs.
 ///
 /// A dead letter names its activity, not its activity id. So a replayed
-/// task matches the one pending `ActivityScheduled` of the name, as the
-/// Postgres worker matches a task row with no activity id at its claim.
+/// task matches the one pending `ActivityScheduled` of the name. The
+/// Postgres worker matches a task row with no activity id in this way at
+/// its claim.
 #[must_use]
 pub fn replayed_activity(
     history: &[crate::event::WorkflowEvent],

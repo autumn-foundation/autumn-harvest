@@ -222,13 +222,30 @@ pub struct Due {
 /// A stored input cell that already holds its input keeps its bytes, as on
 /// Postgres. So an upsert that changes nothing writes nothing, and it needs
 /// no encoder.
+///
+/// An override input that the codecs of `conn` cannot decode holds back
+/// this schedule only, as on Postgres. The upsert then writes nothing and
+/// returns `Ok`, so a loop over the schedules of an app goes on.
 pub fn upsert(conn: &Connection, schedule: &WorkflowSchedule, now: i64) -> SqliteResult<()> {
     check_supported(schedule)?;
     autumn_harvest::policy::validate_schedule(&schedule.schedule)
         .map_err(SqliteError::InvalidSchedule)?;
     let tx = conn.unchecked_transaction()?;
-    let effective = match load_override(&tx, &schedule.workflow_name)? {
-        Some(stored) => effective_under(schedule, &stored.fields)?,
+    let effective = match load_override_fields(&tx, &schedule.workflow_name)? {
+        Some(Readable::Fields(fields)) => effective_under(schedule, &fields)?,
+        Some(Readable::UnreadableInput { .. }) => {
+            // Postgres holds back this schedule only, so the other schedules
+            // of the file still converge. The effective row keeps its last
+            // value. The code value still moves, as the code registry of a
+            // Postgres process does, so a later patch reads the new one.
+            tracing::warn!(
+                schedule = %schedule.workflow_name,
+                "the schedule override input does not decode; the schedule keeps its row"
+            );
+            write_code_only(&tx, schedule)?;
+            tx.commit()?;
+            return Ok(());
+        }
         None => schedule.clone(),
     };
     write_row(&tx, &effective, schedule, now)?;
@@ -353,6 +370,30 @@ fn write_row(
     Ok(())
 }
 
+/// Store the code value `code` of a row whose effective value is held back.
+/// The effective columns keep their bytes. With no row, nothing changes.
+fn write_code_only(conn: &Connection, code: &WorkflowSchedule) -> SqliteResult<()> {
+    let name = code.workflow_name.as_str();
+    let stored: Option<Option<String>> = conn
+        .prepare_cached("SELECT code_json FROM harvest_schedules WHERE workflow_name = ?1")?
+        .query_row([name], |row| row.get(0))
+        .optional()?;
+    let Some(stored) = stored else {
+        return Ok(());
+    };
+    let prior = PriorRow {
+        code: stored,
+        ..PriorRow::default()
+    };
+    let code_input = kept_or_encoded(conn, name, prior.code_input_cell().as_ref(), &code.input)?;
+    conn.prepare_cached(
+        "UPDATE harvest_schedules SET code_json = ?2 \
+         WHERE workflow_name = ?1 AND code_json IS NOT ?2",
+    )?
+    .execute(params![name, sealed_schedule(code, code_input)?])?;
+    Ok(())
+}
+
 /// The cell to store for the input `value` of the schedule `name`.
 ///
 /// The stored cell `stored` stays when it already holds `value`, under the
@@ -380,6 +421,7 @@ fn kept_or_encoded(
 }
 
 /// The columns of a stored row that an upsert reads before it writes.
+#[derive(Default)]
 struct PriorRow {
     spec: String,
     next_run_at: Option<i64>,
@@ -694,6 +736,54 @@ pub fn load_override(
     }))
 }
 
+/// The stored override fields of a schedule, read for a write.
+enum Readable {
+    /// The fields, with the decoded input.
+    Fields(WorkflowSchedulePatch),
+    /// The fields without the input. The codecs of the connection cannot
+    /// decode the stored input.
+    UnreadableInput {
+        /// Every field but the input.
+        fields: WorkflowSchedulePatch,
+    },
+}
+
+/// The override fields of `workflow_name`, if a row is stored. An input
+/// that does not decode gives [`Readable::UnreadableInput`], not an error.
+fn load_override_fields(conn: &Connection, workflow_name: &str) -> SqliteResult<Option<Readable>> {
+    let json: Option<String> = conn
+        .prepare_cached(
+            "SELECT fields_json FROM harvest_schedule_overrides WHERE workflow_name = ?1",
+        )?
+        .query_row([workflow_name], |row| row.get(0))
+        .optional()?;
+    let Some(json) = json else {
+        return Ok(None);
+    };
+    let mut fields = serde_json::from_str::<OverrideFieldsJson>(&json)
+        .map(OverrideFieldsJson::into_fields)
+        .map_err(|_| SqliteError::corrupt("harvest_schedule_overrides.fields_json"))?;
+    let Some(input) = fields.input.take() else {
+        return Ok(Some(Readable::Fields(fields)));
+    };
+    Ok(Some(match crate::codec::try_decode_value(conn, &input)? {
+        Ok(plain) => {
+            fields.input = Some(plain);
+            Readable::Fields(fields)
+        }
+        Err(_) => Readable::UnreadableInput { fields },
+    }))
+}
+
+/// The refusal of a write that keeps an override input that does not
+/// decode. The text is the Postgres text. It never holds the payload.
+fn unreadable_override_input(workflow_name: &str) -> SqliteError {
+    SqliteError::InvalidSchedule(format!(
+        "schedule override for workflow schedule '{workflow_name}' holds a workflow_input that \
+         the registered payload codecs cannot decode; clear it through PATCH /schedules/{{id}}"
+    ))
+}
+
 /// The override fields that the column `column` stores as `json`. The input
 /// is decoded by the codec function of `conn`, as the Postgres override
 /// read decodes `workflow_input`.
@@ -791,10 +881,17 @@ fn replace_override_in(
     now: i64,
 ) -> SqliteResult<WorkflowSchedule> {
     let code = load_code(tx, workflow_name)?;
-    let stored = load_override(tx, workflow_name)?
-        .map(|stored| stored.fields)
-        .unwrap_or_default();
+    let (stored, unreadable) = match load_override_fields(tx, workflow_name)? {
+        Some(Readable::Fields(fields)) => (fields, false),
+        Some(Readable::UnreadableInput { fields }) => (fields, true),
+        None => (WorkflowSchedulePatch::default(), false),
+    };
     let merged = edit(stored);
+    // A patch that sets a new input does not need the old one. Any other
+    // patch keeps the stored input, so it fails as on Postgres.
+    if unreadable && merged.input.is_none() {
+        return Err(unreadable_override_input(workflow_name));
+    }
     refuse_unsupported_override(&merged)?;
     // Postgres checks the merged value, then stores and applies its stored
     // form. Only the jitter differs between the two.
@@ -832,13 +929,26 @@ fn replace_override_in(
 
 /// Delete the override of `workflow_name` at `now` (issue #2390), so the
 /// schedule takes its code value again. Returns whether an override existed.
+///
+/// The clear needs no key. When the codecs of `conn` cannot decode the
+/// stored code input, the row keeps its value until the next upsert.
 pub fn clear_override(conn: &Connection, workflow_name: &str, now: i64) -> SqliteResult<bool> {
     let tx = conn.unchecked_transaction()?;
-    let code = load_code(&tx, workflow_name)?;
+    let mut code = load_stored_code(&tx, workflow_name)?;
     let removed = tx
         .prepare_cached("DELETE FROM harvest_schedule_overrides WHERE workflow_name = ?1")?
         .execute([workflow_name])?;
-    write_row(&tx, &code, &code, now)?;
+    // A clear never needs a key, as on Postgres. A code input that does not
+    // decode leaves the row to the next registration, which converges it.
+    if let Ok(plain) = crate::codec::try_decode_value(&tx, &code.input)? {
+        code.input = plain;
+        write_row(&tx, &code, &code, now)?;
+    } else {
+        tracing::warn!(
+            schedule = %workflow_name,
+            "the schedule code input does not decode; the next registration converges the row"
+        );
+    }
     tx.commit()?;
     Ok(removed > 0)
 }
@@ -874,6 +984,11 @@ pub fn stored_code(conn: &Connection, workflow_name: &str) -> SqliteResult<Store
 
 /// The code value of a stored schedule.
 fn load_code(conn: &Connection, workflow_name: &str) -> SqliteResult<WorkflowSchedule> {
+    opened(conn, load_stored_code(conn, workflow_name)?)
+}
+
+/// The stored code value of a schedule, with its input in the column form.
+fn load_stored_code(conn: &Connection, workflow_name: &str) -> SqliteResult<WorkflowSchedule> {
     let code: Option<Option<String>> = conn
         .prepare_cached("SELECT code_json FROM harvest_schedules WHERE workflow_name = ?1")?
         .query_row([workflow_name], |row| row.get(0))
@@ -884,11 +999,8 @@ fn load_code(conn: &Connection, workflow_name: &str) -> SqliteResult<WorkflowSch
         Some(None) => Err(SqliteError::InvalidSchedule(format!(
             "schedule '{workflow_name}' has no stored code value; upsert it again first"
         ))),
-        Some(Some(json)) => opened(
-            conn,
-            serde_json::from_str(&json)
-                .map_err(|_| SqliteError::corrupt("harvest_schedules.code_json"))?,
-        ),
+        Some(Some(json)) => serde_json::from_str(&json)
+            .map_err(|_| SqliteError::corrupt("harvest_schedules.code_json")),
     }
 }
 
