@@ -771,6 +771,7 @@ pub async fn build_diagnosis_report(
                 worker_id,
                 // Postgres parks no row. A capability miss releases the claim instead.
                 parked: false,
+                remote: false,
             },
         )
         .collect();

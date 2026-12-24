@@ -14,6 +14,7 @@ use rusqlite::{Connection, params};
 use serde_json::Value;
 
 use crate::error::{SqliteError, SqliteResult};
+use crate::remote_task::RemoteKey;
 
 /// Which runs a count reads. All set filters combine with AND.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -47,7 +48,9 @@ pub struct QueueTaskCounts {
     pub queue: String,
     /// The `PENDING` tasks that are due now.
     pub backlog: i64,
-    /// The `RUNNING` tasks.
+    /// The `RUNNING` tasks that the driver of the file runs. A task that
+    /// the task market holds is left out. Its market row says who holds it.
+    /// See [`RemoteTaskRow`].
     pub in_flight: i64,
     /// The `PENDING` tasks that are due later.
     pub scheduled: i64,
@@ -66,6 +69,28 @@ pub struct QueueDemand {
     pub sample_task_ids: Vec<String>,
     /// The run ids of the same tasks.
     pub sample_exec_ids: Vec<String>,
+}
+
+/// One activity task that the driver of the file handed to the task market
+/// of a slot fleet.
+///
+/// The file keeps such a task `RUNNING`. Only its market row says whether a
+/// process holds it, so a read route maps it through that row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteTaskRow {
+    /// The fence of the task in its market row.
+    pub key: RemoteKey,
+    /// The run of the task.
+    pub exec_id: String,
+    /// The activity name.
+    pub name: String,
+    /// The queue of the task.
+    pub queue: String,
+    /// When the task became due.
+    pub run_at: Timestamp,
+    /// Whether a claim may start the task now. Its close deadline has not
+    /// passed, no operator hold covers it, and its run is not `PAUSED`.
+    pub claimable: bool,
 }
 
 /// The most sample ids that one [`QueueDemand`] names. It is the Postgres
@@ -137,6 +162,9 @@ pub struct PendingTask {
     pub heartbeat_details: Option<Value>,
     /// The error of the previous attempt.
     pub last_error: Option<String>,
+    /// The fence of a task that the task market holds. See
+    /// [`RemoteTaskRow`].
+    pub remote: Option<RemoteKey>,
 }
 
 /// One durable timer that has not fired.
@@ -222,7 +250,7 @@ pub fn count(conn: &Connection, filter: &CountFilter) -> SqliteResult<Vec<Execut
 /// `idx_harvest_tasks_live_queue`, so the planner walks that index.
 const QUEUE_TASK_COUNTS_SQL: &str = "SELECT queue, \
             sum(state = 'PENDING' AND run_at <= ?1), \
-            sum(state = 'RUNNING'), \
+            sum(state = 'RUNNING' AND remote_at IS NULL), \
             sum(state = 'PENDING' AND run_at > ?1) \
      FROM harvest_tasks \
      WHERE state IN ('PENDING', 'RUNNING') \
@@ -232,7 +260,8 @@ const QUEUE_TASK_COUNTS_SQL: &str = "SELECT queue, \
 ///
 /// The statement is the Postgres one over `harvest_tasks`. Each count needs
 /// a `PENDING` or `RUNNING` row, so the `WHERE` clause changes no count. A
-/// queue with no such task has no row.
+/// queue with no such task has no row. A remote task counts nowhere here.
+/// The caller counts it by its market row.
 pub fn queue_task_counts(conn: &Connection, now: Timestamp) -> SqliteResult<Vec<QueueTaskCounts>> {
     let mut statement = conn.prepare_cached(QUEUE_TASK_COUNTS_SQL)?;
     let rows = statement.query_map(params![now.as_millisecond()], |row| {
@@ -318,13 +347,50 @@ pub fn pending_queue_demand(
     Ok(demand)
 }
 
-/// The ids of the `RUNNING` activity tasks, in id order, at most `limit`.
+/// The statement of [`remote_tasks`]. `?1` is the current epoch
+/// millisecond. The partial index `idx_harvest_tasks_remote_running` holds
+/// the rows. The `claimable` column is the gate of [`CLAIMABLE_PENDING_SQL`].
+const REMOTE_TASKS_SQL: &str = concat!(
+    "SELECT t.task_id, t.attempt, t.reclaims, t.exec_id, t.name, t.queue, t.run_at, \
+            (t.schedule_to_close_at IS NULL OR t.schedule_to_close_at > ?1) \
+            AND NOT ",
+    crate::dispatch_pause::held_task_sql!("t"),
+    " AND NOT EXISTS (SELECT 1 FROM harvest_executions e \
+            WHERE e.exec_id = t.exec_id AND e.state = 'PAUSED') \
+     FROM harvest_tasks t WHERE t.state = 'RUNNING' AND t.remote_at IS NOT NULL \
+     ORDER BY t.seq"
+);
+
+/// See [`SqliteReader::remote_tasks`](crate::SqliteReader::remote_tasks).
+pub fn remote_tasks(conn: &Connection, now: Timestamp) -> SqliteResult<Vec<RemoteTaskRow>> {
+    let mut statement = conn.prepare_cached(REMOTE_TASKS_SQL)?;
+    let rows = statement.query_map(params![now.as_millisecond()], |row| {
+        Ok(RemoteTaskRow {
+            key: RemoteKey {
+                task_id: row.get(0)?,
+                attempt: u32::try_from(row.get::<_, i64>(1)?).unwrap_or(u32::MAX),
+                reclaims: u32::try_from(row.get::<_, i64>(2)?).unwrap_or(u32::MAX),
+            },
+            exec_id: row.get(3)?,
+            name: row.get(4)?,
+            queue: row.get(5)?,
+            run_at: millis(row.get(6)?),
+            claimable: row.get(7)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// The ids of the `RUNNING` activity tasks that the driver of the file
+/// runs, in id order, at most `limit`.
 ///
 /// The worker detail route names them as `active_task_ids`, as Postgres
-/// names the claimed rows of a worker.
+/// names the claimed rows of a worker. A remote task is not a task of the
+/// driver. Its claimant holds it.
 pub fn running_task_ids(conn: &Connection, limit: u32) -> SqliteResult<Vec<String>> {
     let mut statement = conn.prepare_cached(
-        "SELECT task_id FROM harvest_tasks WHERE state = 'RUNNING' ORDER BY task_id LIMIT ?1",
+        "SELECT task_id FROM harvest_tasks WHERE state = 'RUNNING' AND remote_at IS NULL \
+         ORDER BY task_id LIMIT ?1",
     )?;
     let rows = statement.query_map(params![limit], |row| row.get(0))?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -448,7 +514,7 @@ fn pending_tasks(conn: &Connection, id: &str) -> SqliteResult<Vec<PendingTask>> 
     let mut tasks = conn.prepare_cached(
         "SELECT activity_id, name, queue, state, attempt, max_attempts, run_at, scheduled_at, \
                 start_to_close_ms, schedule_to_close_at, heartbeat_details, last_error, \
-                input_json \
+                input_json, task_id, attempt, reclaims, remote_at \
          FROM harvest_tasks WHERE exec_id = ?1 AND state IN ('PENDING', 'RUNNING') \
          ORDER BY scheduled_at, seq",
     )?;
@@ -474,6 +540,7 @@ fn pending_tasks(conn: &Connection, id: &str) -> SqliteResult<Vec<PendingTask>> 
                     row.get::<_, Option<String>>(11)?,
                 ),
                 row.get::<_, String>(12)?,
+                remote_key(row, 13)?,
             ))
         })?
         .map(|row| {
@@ -482,6 +549,7 @@ fn pending_tasks(conn: &Connection, id: &str) -> SqliteResult<Vec<PendingTask>> 
                 (attempt, max_attempts, run_at, scheduled_at),
                 (start_to_close_ms, schedule_to_close_at, heartbeat, last_error),
                 input,
+                remote,
             ) = row?;
             Ok(PendingTask {
                 activity_id,
@@ -499,9 +567,25 @@ fn pending_tasks(conn: &Connection, id: &str) -> SqliteResult<Vec<PendingTask>> 
                     .map(|text| serde_json::from_str(&text))
                     .transpose()?,
                 last_error,
+                remote,
             })
         })
         .collect()
+}
+
+/// The market fence of a task row. The columns `task_id`, `attempt`,
+/// `reclaims` and `remote_at` start at `first`, in that order. `None` for a
+/// task that the driver of the file runs.
+pub fn remote_key(row: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<Option<RemoteKey>> {
+    let remote_at: Option<i64> = row.get(first + 3)?;
+    if remote_at.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(RemoteKey {
+        task_id: row.get(first)?,
+        attempt: u32::try_from(row.get::<_, i64>(first + 1)?).unwrap_or(u32::MAX),
+        reclaims: u32::try_from(row.get::<_, i64>(first + 2)?).unwrap_or(u32::MAX),
+    }))
 }
 
 /// The unfired timers of the run `id`, in arm order. The deadline of an
@@ -558,7 +642,10 @@ mod tests {
     use jiff::Timestamp;
     use rusqlite::Connection;
 
-    use super::{COUNT_SQL, QUEUE_TASK_COUNTS_SQL, QueueTaskCounts, queue_task_counts};
+    use super::{
+        COUNT_SQL, QUEUE_TASK_COUNTS_SQL, QueueTaskCounts, REMOTE_TASKS_SQL, queue_task_counts,
+        remote_tasks, running_task_ids,
+    };
     use crate::schema::SCHEMA;
 
     /// Add one task of `queue` in `state`, due at `run_at`.
@@ -612,6 +699,65 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// A task that the task market holds counts nowhere in the counts of
+    /// the file. Its market row says who holds it. The read of the remote
+    /// tasks names it, and the worker detail does not name it as a task of
+    /// the driver.
+    #[test]
+    fn a_remote_task_counts_only_through_its_market_row() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        crate::schema::migrate(&conn).unwrap();
+        let now = Timestamp::from_millisecond(10_000).unwrap();
+        task(&conn, "local", "a", "RUNNING", 0);
+        task(&conn, "away", "a", "RUNNING", 0);
+        conn.execute(
+            "UPDATE harvest_tasks SET remote_at = 5 WHERE task_id = 'away'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            queue_task_counts(&conn, now).unwrap(),
+            [QueueTaskCounts {
+                queue: "a".into(),
+                backlog: 0,
+                in_flight: 1,
+                scheduled: 0,
+            }]
+        );
+        let remote = remote_tasks(&conn, now).unwrap();
+        assert_eq!(remote.len(), 1, "{remote:?}");
+        assert_eq!(remote[0].key.task_id, "away");
+        assert_eq!(remote[0].queue, "a");
+        assert!(remote[0].claimable, "no hold covers it");
+        conn.execute(
+            "INSERT INTO harvest_queue_pauses (queue_name, reason, paused_by, paused_at) \
+             VALUES ('a', 'test', 'test', 0)",
+            [],
+        )
+        .unwrap();
+        assert!(!remote_tasks(&conn, now).unwrap()[0].claimable, "held");
+        assert_eq!(running_task_ids(&conn, 10).unwrap(), ["local"]);
+    }
+
+    /// The read of the remote tasks seeks their partial index.
+    #[test]
+    fn the_remote_read_seeks_its_partial_index() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        crate::schema::migrate(&conn).unwrap();
+        let mut statement = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {REMOTE_TASKS_SQL}"))
+            .unwrap();
+        let plan: Vec<String> = statement
+            .query_map([0], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let plan = plan.join("\n");
+        assert!(plan.contains("idx_harvest_tasks_remote_running"), "{plan}");
     }
 
     /// The count walks the index of the live tasks. A scan of the table

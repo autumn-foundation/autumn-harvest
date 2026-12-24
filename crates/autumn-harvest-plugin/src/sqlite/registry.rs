@@ -2,7 +2,7 @@
 //!
 //! Each process of an app writes one row of `harvest_fleet_workers`. The
 //! row has the columns of the Postgres `harvest_workers` table, so the
-//! `/workers` routes answer with the Postgres types. Five columns are new:
+//! `/workers` routes answer with the Postgres types. Six columns are new:
 //!
 //! - `owner` names the slot owner of the host, or the host name.
 //! - `pid` is the id of the process on its host.
@@ -12,6 +12,11 @@
 //! - `scheduler` is `1` when the process fires schedules. A process with
 //!   `harvest.scheduler_enabled = false` writes `0`. An older build writes
 //!   no value, so its row keeps the default `1` and reports as before.
+//! - `handlers` names the activity and workflow types that the process
+//!   registers, as JSON. The task market hands a process only a task of a
+//!   type that it registers. So a read route asks it whether a live process
+//!   can run a remote task. An older build writes no value, so its row
+//!   counts for each type.
 //!
 //! A reader compares `beat` on its own monotonic clock. So a wall clock step
 //! on the writer or the reader never makes a live worker stale. See
@@ -27,7 +32,7 @@ use autumn_web::db::RuntimeConnection;
 
 /// DDL of the registry table on the control database.
 ///
-/// The table has 21 columns. It keeps the Diesel width rule, although no
+/// The table has 22 columns. It keeps the Diesel width rule, although no
 /// `table!` reads it.
 pub const SCHEMA_SQL: &str = "\
 CREATE TABLE IF NOT EXISTS harvest_fleet_workers (
@@ -52,7 +57,8 @@ CREATE TABLE IF NOT EXISTS harvest_fleet_workers (
     pid                     BIGINT  NOT NULL,
     beat                    BIGINT  NOT NULL DEFAULT 0,
     driven_files            TEXT    NOT NULL DEFAULT '[]',
-    scheduler               INTEGER NOT NULL DEFAULT 1
+    scheduler               INTEGER NOT NULL DEFAULT 1,
+    handlers                TEXT
 );";
 
 /// Whether the table has the `driven_files` column. A table from an older
@@ -73,13 +79,22 @@ const HAS_SCHEDULER_SQL: &str = "SELECT COUNT(*) AS n \
 const ADD_SCHEDULER_SQL: &str =
     "ALTER TABLE harvest_fleet_workers ADD COLUMN scheduler INTEGER NOT NULL DEFAULT 1";
 
+/// Whether the registry table has the `handlers` column. A table of an
+/// older build lacks it.
+const HAS_HANDLERS_SQL: &str = "SELECT COUNT(*) AS n \
+     FROM pragma_table_info('harvest_fleet_workers') WHERE name = 'handlers'";
+
+/// Add the `handlers` column to a table of an older build.
+const ADD_HANDLERS_SQL: &str = "ALTER TABLE harvest_fleet_workers ADD COLUMN handlers TEXT";
+
 /// Write the row of a process. A new row starts `Active`. A heartbeat of a
 /// stored row keeps its status and its drain deadline.
 const BEAT_SQL: &str = "INSERT INTO harvest_fleet_workers \
      (worker_id, started_at, last_heartbeat_at, queues, shard_assignments, max_concurrency, \
       in_flight_count, host, version, build_id, deployment_name, labels, \
-      max_concurrent_sessions, in_use_sessions, owner, pid, beat, driven_files, scheduler) \
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?) \
+      max_concurrent_sessions, in_use_sessions, owner, pid, beat, driven_files, scheduler, \
+      handlers) \
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?) \
      ON CONFLICT (worker_id) DO UPDATE SET \
       last_heartbeat_at = excluded.last_heartbeat_at, \
       queues = excluded.queues, \
@@ -90,15 +105,16 @@ const BEAT_SQL: &str = "INSERT INTO harvest_fleet_workers \
       labels = excluded.labels, \
       in_use_sessions = excluded.in_use_sessions, \
       scheduler = excluded.scheduler, \
+      handlers = excluded.handlers, \
       beat = harvest_fleet_workers.beat + 1";
 
 /// The columns that a route reads. `pid` is for an operator who reads the
 /// table, so no route reads it. The shard health report reads `owner` and
-/// `scheduler`.
+/// `scheduler`. The queue and diagnose reads read `handlers`.
 const COLUMNS: &str = "worker_id, started_at, last_heartbeat_at, queues, shard_assignments, \
      max_concurrency, in_flight_count, host, version, status, drain_deadline_at, build_id, \
      deployment_name, labels, max_concurrent_sessions, in_use_sessions, owner, beat, driven_files, \
-     scheduler";
+     scheduler, handlers";
 
 /// Mark a row `Draining` with a deadline. A `Stopped` row stays.
 const DRAIN_SQL: &str = "UPDATE harvest_fleet_workers \
@@ -162,6 +178,10 @@ pub struct Stored {
     /// `1` when the process fires schedules, `0` when it does not.
     #[diesel(sql_type = Integer)]
     pub scheduler: i32,
+    /// The JSON of the handler types of the process. `None` from an older
+    /// build.
+    #[diesel(sql_type = Nullable<Text>)]
+    pub handlers: Option<String>,
 }
 
 impl Stored {
@@ -195,6 +215,8 @@ pub struct Beat {
     pub driven_files: String,
     /// Whether the process fires schedules.
     pub scheduler: bool,
+    /// The JSON of the activity and workflow types of the process.
+    pub handlers: Option<String>,
 }
 
 /// The registry table on one control database.
@@ -223,8 +245,16 @@ impl WorkerRegistry {
         if !has_scheduler_column(&mut conn).await? {
             add_missing_scheduler_column(&mut conn).await?;
         }
+        if !has_handlers_column(&mut conn).await? {
+            add_missing_handlers_column(&mut conn).await?;
+        }
         drop(conn);
         Ok(Self { pool })
+    }
+
+    /// The pool of the control database. The task market shares it.
+    pub(super) const fn pool(&self) -> &Pool<RuntimeConnection> {
+        &self.pool
     }
 
     /// A connection of the pool.
@@ -265,6 +295,7 @@ impl WorkerRegistry {
             .bind::<BigInt, _>(beat.pid)
             .bind::<Text, _>(beat.driven_files.clone())
             .bind::<Integer, _>(i32::from(beat.scheduler))
+            .bind::<Nullable<Text>, _>(beat.handlers.clone())
             .execute(&mut conn)
             .await
             .map_err(|error| format!("worker heartbeat: {error}"))?;
@@ -420,6 +451,33 @@ async fn add_missing_scheduler_column(conn: &mut RuntimeConnection) -> Result<()
     }
 }
 
+/// Whether the registry table has the `handlers` column.
+async fn has_handlers_column(conn: &mut RuntimeConnection) -> Result<bool, String> {
+    #[derive(diesel::QueryableByName)]
+    struct Count {
+        #[diesel(sql_type = BigInt)]
+        n: i64,
+    }
+    let found: Vec<Count> = diesel::sql_query(HAS_HANDLERS_SQL)
+        .load(conn)
+        .await
+        .map_err(|error| format!("worker registry: {error}"))?;
+    Ok(found.first().is_some_and(|count| count.n > 0))
+}
+
+/// Add the `handlers` column that a check found missing. A failed add is a
+/// success when another process added the column first.
+async fn add_missing_handlers_column(conn: &mut RuntimeConnection) -> Result<(), String> {
+    let Err(error) = conn.batch_execute(ADD_HANDLERS_SQL).await else {
+        return Ok(());
+    };
+    if has_handlers_column(conn).await? {
+        Ok(())
+    } else {
+        Err(format!("worker registry: {error}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -481,6 +539,7 @@ INSERT INTO harvest_fleet_workers
             pid: 1,
             driven_files: driven_files.to_owned(),
             scheduler,
+            handlers: None,
         }
     }
 
@@ -559,5 +618,40 @@ INSERT INTO harvest_fleet_workers
             .unwrap()
             .expect("the row");
         assert!(on.fires_schedules(), "a beat writes the switch each time");
+    }
+
+    /// A beat writes the handler types of the process. A row of an older
+    /// build reads as a row with no handler set, and the add of the column
+    /// tolerates a racing open.
+    #[tokio::test]
+    async fn the_handlers_column_add_tolerates_a_racing_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = control(dir.path());
+        let mut conn = pool.get().await.expect("a connection");
+        conn.batch_execute(OLDER_SCHEMA_SQL)
+            .await
+            .expect("the older table");
+        assert!(!has_handlers_column(&mut conn).await.unwrap());
+        add_missing_handlers_column(&mut conn)
+            .await
+            .expect("the first add");
+        add_missing_handlers_column(&mut conn)
+            .await
+            .expect("an add that finds the column in place succeeds");
+        drop(conn);
+
+        let registry = WorkerRegistry::open(pool).await.expect("the registry");
+        let older = registry.row("older").await.unwrap().expect("the row");
+        assert_eq!(older.handlers, None);
+        let handlers = r#"{"activities":["a"],"workflows":["w"]}"#;
+        let stored = registry
+            .beat(&Beat {
+                handlers: Some(handlers.to_owned()),
+                ..beat("new", "[]", true)
+            })
+            .await
+            .unwrap()
+            .expect("the row");
+        assert_eq!(stored.handlers.as_deref(), Some(handlers));
     }
 }

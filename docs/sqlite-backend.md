@@ -3799,6 +3799,16 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   returns an activity claim. At the poison-pill threshold the driver fails
   the run as a poison pill, with a dead letter, as the Postgres reclaimer
   does.
+- **A read route reads the market row of remote work.** A remote task is
+  `RUNNING` in its file, but only its market row says who holds it.
+  `SqliteReader::queue_task_counts` and `running_task_ids` leave it out,
+  and `SqliteReader::remote_tasks` names it. The plugin maps it through
+  its market row. A row that is `PENDING`, `RETURNED`, claimed but not
+  admitted, or missing waits. A waiting task is backlog and pending
+  demand, as a Postgres `PENDING` row is. An admitted task is in flight,
+  and the registry row of its claimant says whether the claimant lives.
+  See [Queue admin routes](sqlite-plugin.md#queue-admin-routes) and
+  [Stall diagnosis](sqlite-plugin.md#stall-diagnosis).
 
 A process with no control database, a front, a single-file deployment and a
 per-tenant deployment have no market. With no `[harvest.worker] queues`

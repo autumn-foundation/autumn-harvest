@@ -35,6 +35,7 @@ use axum::{Json, Router};
 use jiff::{SignedDuration, Timestamp};
 
 use super::api::ApiState;
+use super::market::claim_state;
 use crate::api::HarvestApiState;
 use crate::shard_fanout::ShardObservation;
 use crate::status_summary::{
@@ -80,23 +81,29 @@ async fn bundles(
     let mut observations = super::fanout::observe(state, |_shard, handle| {
         let stalled = stalled.clone();
         async move {
-            handle
+            let key = claim_state::key_of(&handle);
+            let (mut bundle, claimable, remote) = handle
                 .read(move |reader| {
-                    Ok(ShardBundle {
+                    let bundle = ShardBundle {
                         dlq_total: reader.dead_letter_count()?,
                         dlq_newest_age_secs: reader
                             .dead_letter_newest_age_secs(now)?
                             .map(|age| age.max(0)),
-                        by_queue: reader
-                            .claimable_pending_by_queue(now)?
-                            .into_iter()
-                            .collect(),
                         stalled_count: reader.count_stalled(&stalled, cap)?,
                         ..ShardBundle::default()
-                    })
+                    };
+                    let claimable = reader.claimable_pending_by_queue(now)?;
+                    Ok((bundle, claimable, reader.remote_tasks(now)?))
                 })
                 .await
-                .map(|bundle| vec![bundle])
+                .map_err(|error| error.to_string())?;
+            // A remote task that waits in the task market is claimable
+            // demand, as its Postgres row is.
+            bundle.by_queue = claim_state::claimable_with_remote(state, &key, claimable, remote)
+                .await?
+                .into_iter()
+                .collect();
+            Ok::<_, String>(vec![bundle])
         }
     })
     .await;

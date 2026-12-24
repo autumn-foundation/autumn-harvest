@@ -78,7 +78,10 @@ async fn published(dir: &Path, name: &str) {
         if rows.is_some_and(|rows| rows > 0) {
             return;
         }
-        assert!(Instant::now() < deadline, "a published market row of {name}");
+        assert!(
+            Instant::now() < deadline,
+            "a published market row of {name}"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
@@ -134,6 +137,10 @@ async fn a_queue_served_only_by_another_owner_is_covered_for_every_slot() {
     assert_eq!(items.len(), 1, "{uncovered}");
     assert_eq!(items[0]["queue_name"], OWNER_B_QUEUE, "{uncovered}");
     assert_eq!(items[0]["pending_count"], 1, "{uncovered}");
-    assert_eq!(items[0]["sample_execution_ids"], json!([exec]), "{uncovered}");
+    assert_eq!(
+        items[0]["sample_execution_ids"],
+        json!([exec]),
+        "{uncovered}"
+    );
     host.close_all().await;
 }

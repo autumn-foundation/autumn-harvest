@@ -1615,6 +1615,17 @@ status codes. Both backends give the verdict with `finish` of
   registered requirements. Its first claim freezes them, as on Postgres.
 - A run has no workflow task row. A run that a drive has work for reports a
   `PENDING` workflow task, so it is not `no_pending_work`.
+- In a slot fleet, a task or a decision that waits in the task market is
+  `PENDING`. Its worker is a live registry row that lists its queue,
+  registers its type and has the labels that it requires. With no such row
+  the report is `activity_no_worker` or `workflow_no_worker`, with the
+  queue of the work. A held task or decision is `RUNNING`. Its claimant is
+  the worker that holds the market row. A dead claimant makes the task an
+  orphan, as on Postgres. Each registry row records the activity and
+  workflow types of its process. A row of an older build counts for each
+  type.
+- `GET /workflows/{id}/stack` reports the status and the claimant of a
+  remote task from its market row too.
 - A rate limit wait moves the row to the refill time. A real run then reports
   `activity_deferred` with `rate_limit_exhausted`. A due row on a drained
   bucket reports `activity_rate_limited`, as on Postgres.
@@ -1871,6 +1882,16 @@ cannot drift on a field.
   covers a file when its process drives the file, or may drive it. A
   paused queue goes to `excluded_paused_queues`, and a declared queue with
   no live poller goes to `unpolled_declared_queues`.
+- In slot mode, each live registry row covers each slot. Its process
+  claims a task of a queue that it serves from the task market of each
+  slot, whichever owner drives the slot.
+- A task that a driver hands to the task market stays `RUNNING` in its
+  file. Each queue read counts it by its market row. A task that waits in
+  the market is pending demand and backlog. A task that a process holds
+  is in flight, and counts once. `GET /admin/metrics` counts the remote
+  tasks of its file the same way. The queue depth of
+  `GET /admin/shards/health` and of `GET /admin/status` adds each remote
+  task that waits and that a claim may start.
 - A driver with no task market and a queue list from the code claims each
   queue, also a queue that the code does not declare. Its registry
   row names the declared queues and the queue of each activity. A queue of

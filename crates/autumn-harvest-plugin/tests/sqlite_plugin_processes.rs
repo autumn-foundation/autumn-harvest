@@ -6782,8 +6782,9 @@ async fn an_unclaimed_remote_task_is_backlog_in_scaling_and_a_claimed_one_counts
     assert_eq!(unclaimed["backlog"], 1, "{unclaimed}");
     assert_eq!(unclaimed["in_flight"], 0, "{unclaimed}");
 
-    let sibling = Sibling::spawn_with(dir.path(), "drive", &[], &serving("200", "600000"));
-    sibling.wait_for("PROBE:BODY", Duration::from_secs(30));
+    // The sibling claims the published task while it boots, so its body
+    // can start before the ready line. The poll waits for the claim.
+    let _sibling = Sibling::spawn_with(dir.path(), "drive", &[], &serving("1000", "600000"));
     let claimed = scaling_until(&client, REMOTE, |signal| {
         signal["in_flight"] == 1 && signal["active_workers"] == 1
     })

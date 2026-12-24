@@ -119,6 +119,7 @@ pub(super) async fn report(state: &ApiState, candidate_shard: Option<i32>) -> Sh
             ),
             Ok(handle) => {
                 let read = Read {
+                    state,
                     shard_id,
                     roles,
                     candidate,
@@ -218,6 +219,7 @@ impl FileRead {
 
 /// The read of one shard of the report.
 struct Read<'a> {
+    state: &'a ApiState,
     shard_id: i32,
     roles: Vec<ShardRole>,
     candidate: bool,
@@ -241,16 +243,34 @@ impl Read<'_> {
         };
         let read = handle
             .read(move |reader| {
-                Ok(FileRead {
-                    missing_tables: reader.missing_schema_tables().map_err(text),
-                    claimable: reader.claimable_pending_by_queue(now).map_err(text),
-                    schedules: reader.list_schedules().map_err(text),
-                    dead_letters: reader.dead_letter_count().map_err(text),
-                })
+                let remote = reader.remote_tasks(now).map_err(text);
+                Ok((
+                    FileRead {
+                        missing_tables: reader.missing_schema_tables().map_err(text),
+                        claimable: reader.claimable_pending_by_queue(now).map_err(text),
+                        schedules: reader.list_schedules().map_err(text),
+                        dead_letters: reader.dead_letter_count().map_err(text),
+                    },
+                    remote,
+                ))
             })
             .await;
         match read {
-            Ok(read) => self.observed(read, Some(handle.catalog())),
+            Ok((mut read, remote)) => {
+                // A remote task that waits in the task market is queue
+                // depth, as its Postgres row is.
+                let key = super::market::claim_state::key_of(&handle);
+                read.claimable = match (read.claimable, remote) {
+                    (Ok(claimable), Ok(remote)) => {
+                        super::market::claim_state::claimable_with_remote(
+                            self.state, &key, claimable, remote,
+                        )
+                        .await
+                    }
+                    (Err(error), _) | (_, Err(error)) => Err(error),
+                };
+                self.observed(read, Some(handle.catalog()))
+            }
             Err(error) => unavailable_row(
                 self.shard_id,
                 self.roles,

@@ -1953,3 +1953,22 @@ results, the query status and the unfinished count moved to
 `a_query_records_query_completed`,
 `workflow_completed_with_unfinished_updates_emits_metric` and
 `a_run_with_resolved_updates_records_no_unfinished_handler`.
+
+**SQLite: the queue reads and the diagnosis read the task market.** A
+task that a driver hands to the task market of a slot fleet stays
+`RUNNING` in its file, but no process may hold it yet. The scaling
+signal, `GET /admin/metrics`, the queue coverage report, the stall
+diagnosis and the stack now read its market row. A task that waits is
+backlog and pending demand. A held task is in flight, and counts once.
+The shard health report and the status summary count a waiting remote
+task as queue depth. A queue that a process of another slot owner serves
+is covered on each slot. The diagnosis names a remote task with no serving worker
+`activity_no_worker`, and a remote task of a dead claimant an orphan. A
+decision that waits in the market with no decider is `workflow_no_worker`.
+Each worker registry row records the activity and workflow types of its
+process. Tests: `an_unclaimed_remote_task_is_backlog_in_scaling_and_a_claimed_one_counts_once`,
+`an_unclaimed_remote_task_is_pending_demand_in_coverage`,
+`a_queue_served_only_by_another_owner_is_covered_for_every_slot`,
+`an_unclaimed_remote_activity_with_no_serving_worker_diagnoses_no_worker`,
+`a_remote_activity_of_a_dead_claimant_diagnoses_orphaned` and
+`a_remote_decided_run_with_no_decider_diagnoses_workflow_no_worker`.

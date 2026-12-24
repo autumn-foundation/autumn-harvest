@@ -49,6 +49,7 @@ use serde::Deserialize;
 
 use super::HarvestSqlite;
 use super::api::{ApiState, map_error, parse_exec, resolve_key};
+use super::market::claim_state::{ClaimState, ClaimStates, Pollers};
 use crate::api;
 use crate::history_bundle::{
     self, CandidateHistory, ExportCandidate, HistoryBundleSource, SampleCandidate, VANISHED_REASON,
@@ -1065,6 +1066,8 @@ pub(super) async fn diagnose(
             other => map_error(other),
         })?;
     let catalog = handle.catalog();
+    let (claims, pollers) = market_view(&state, exec).await?;
+    let key = super::market::claim_state::key_of(&handle);
     let liveness = super::diagnose::SqliteLiveness {
         driver_runs: driver.runs,
         worker_id: driver.worker_id,
@@ -1075,9 +1078,21 @@ pub(super) async fn diagnose(
             .workflows
             .iter()
             .any(|info| info.name == facts.run.workflow_name),
+        market: super::diagnose::MarketLiveness::of(
+            &claims,
+            pollers,
+            facts.run.workflow_name.clone(),
+        ),
     };
-    let mut snapshot =
-        super::diagnose::snapshot(exec, facts, report_started_at, now, &catalog.requirements);
+    let market = super::diagnose::Market { key: &key, claims };
+    let mut snapshot = super::diagnose::snapshot_in_market(
+        exec,
+        facts,
+        report_started_at,
+        now,
+        &catalog.requirements,
+        &market,
+    );
     snapshot.breakers = driver.breakers;
     let replay_handle = handle.clone();
     let replay = move || async move { awaitables_report(&replay_handle, exec).await };
@@ -1093,6 +1108,26 @@ pub(super) async fn diagnose(
     .await;
     super::decode::audit_decoded(&state, &headers, exec, DIAGNOSE_ROUTE, outcome).await;
     Ok(Json(report))
+}
+
+/// The market rows of the run `exec` and the live processes of the worker
+/// registry. With no registry, the market holds no work of the run.
+async fn market_view(
+    state: &ApiState,
+    exec: ExecutionId,
+) -> Result<(ClaimStates, Pollers), AutumnError> {
+    let Some(workers) = state.workers.get() else {
+        return Ok(Default::default());
+    };
+    let threshold = state.flags.worker_stale_threshold();
+    let claims = ClaimStates::of_run(workers, &exec.to_string(), threshold)
+        .await
+        .map_err(AutumnError::internal_server_error_msg)?;
+    let rows = workers
+        .health_rows(state)
+        .await
+        .map_err(AutumnError::internal_server_error_msg)?;
+    Ok((claims, Pollers::of(&rows)))
 }
 
 // ── Stack ───────────────────────────────────────────────────────────────────
@@ -1114,9 +1149,12 @@ const STACK_ROUTE: &str = "GET /workflows/{id}/stack";
 /// checkpoint decodes in place, and the input decodes as a column, then
 /// meets the input cap. With none the input stays out, and the checkpoint
 /// is the stored value. Each cap is the cap of the activity, so a declared
-/// cap raises the global cap, as on Postgres.
+/// cap raises the global cap, as on Postgres. `market` is the claim state of
+/// a remote task. It gives the status and the claimant, as a Postgres row
+/// does.
 fn pending_activity(
     mut task: autumn_harvest_sqlite::PendingTask,
+    market: Option<super::market::claim_state::ClaimState>,
     now: Timestamp,
     catalog: &super::handle::Catalog,
     decoder: Option<&autumn_harvest::payload_codec::PayloadCodecs>,
@@ -1153,6 +1191,12 @@ fn pending_activity(
         failed_at: None,
         details: None,
     });
+    let (task_status, claimed_by_worker_id) = match market {
+        None => (task.state, None),
+        Some(ClaimState::Waiting) => ("PENDING".to_owned(), None),
+        Some(ClaimState::Held { claimant, .. }) => ("RUNNING".to_owned(), Some(claimant)),
+        Some(ClaimState::Posted) => ("RUNNING".to_owned(), None),
+    };
     api::PendingActivity {
         activity_exec_id: task.activity_id,
         activity_name: task.name,
@@ -1162,9 +1206,9 @@ fn pending_activity(
         scheduled_at: task.run_at,
         attempt,
         max_attempts,
-        next_retry_at: (task.state == "PENDING" && task.run_at > now).then_some(task.run_at),
-        task_status: task.state,
-        claimed_by_worker_id: None,
+        next_retry_at: (task_status == "PENDING" && task.run_at > now).then_some(task.run_at),
+        task_status,
+        claimed_by_worker_id,
         input,
         input_truncated,
         input_omitted_for_budget: input_truncated.map(|_| false),
@@ -1183,7 +1227,37 @@ fn pending_activity(
     }
 }
 
+/// The pending activities of a stack. A remote task maps through its market
+/// row, so a task that waits in the task market reads as `PENDING`.
+async fn pending_activities(
+    state: &ApiState,
+    handle: &HarvestSqlite,
+    exec: ExecutionId,
+    tasks: Vec<autumn_harvest_sqlite::PendingTask>,
+    decoder: Option<&autumn_harvest::payload_codec::PayloadCodecs>,
+    outcome: &mut autumn_harvest::payload_codec::LossyDecodeOutcome,
+) -> Result<Vec<api::PendingActivity>, AutumnError> {
+    let now = Timestamp::now();
+    let claims = if tasks.iter().any(|task| task.remote.is_some()) {
+        market_view(state, exec).await?.0
+    } else {
+        ClaimStates::default()
+    };
+    let key = super::market::claim_state::key_of(handle);
+    Ok(tasks
+        .into_iter()
+        .map(|task| {
+            let market = task
+                .remote
+                .as_ref()
+                .map(|remote| claims.of_task(&key, remote));
+            pending_activity(task, market, now, handle.catalog(), decoder, outcome)
+        })
+        .collect())
+}
+
 async fn stack_body(
+    state: &ApiState,
     handle: &HarvestSqlite,
     exec: ExecutionId,
     decoder: Option<&autumn_harvest::payload_codec::PayloadCodecs>,
@@ -1224,13 +1298,8 @@ async fn stack_body(
     if is_terminal {
         return Ok(Json(body));
     }
-    let now = Timestamp::now();
-    body.pending_activities = read
-        .work
-        .tasks
-        .into_iter()
-        .map(|task| pending_activity(task, now, handle.catalog(), decoder, outcome))
-        .collect();
+    body.pending_activities =
+        pending_activities(state, handle, exec, read.work.tasks, decoder, outcome).await?;
     body.checkpoints_truncated_for_budget = api::apply_checkpoint_response_budget(
         &mut body.pending_activities,
         autumn_harvest::builder::DEFAULT_MAX_ACTIVITY_RESULT_BYTES,
@@ -1306,7 +1375,14 @@ pub(super) async fn stack(
     let exec = parse_exec(&id)?;
     let decoder = super::decode::decoder(&state, session).await;
     let mut outcome = autumn_harvest::payload_codec::LossyDecodeOutcome::default();
-    let body = stack_body(&state.handle()?, exec, decoder.as_ref(), &mut outcome).await?;
+    let body = stack_body(
+        &state,
+        &state.handle()?,
+        exec,
+        decoder.as_ref(),
+        &mut outcome,
+    )
+    .await?;
     super::decode::audit_decoded(&state, &headers, exec, STACK_ROUTE, outcome).await;
     Ok(body)
 }
@@ -1328,7 +1404,7 @@ pub(super) async fn stack_by_id(
     let exec = resolve_key(&handle, &workflow_name, &workflow_id).await?;
     let decoder = super::decode::decoder(&state, session).await;
     let mut outcome = autumn_harvest::payload_codec::LossyDecodeOutcome::default();
-    let body = stack_body(&handle, exec, decoder.as_ref(), &mut outcome).await;
+    let body = stack_body(&state, &handle, exec, decoder.as_ref(), &mut outcome).await;
     super::decode::audit_decoded(&state, &headers, exec, STACK_ROUTE, outcome).await;
     Ok(super::api::by_id_response(body, exec))
 }

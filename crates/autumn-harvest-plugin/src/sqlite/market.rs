@@ -2097,6 +2097,8 @@ impl Serving {
     }
 }
 
+pub(super) mod claim_state;
+
 #[cfg(test)]
 mod serving_tests;
 
