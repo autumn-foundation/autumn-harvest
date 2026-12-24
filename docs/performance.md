@@ -3225,7 +3225,8 @@ standalone note rather than part of the claim-path attribution table above:
 * [`docs/performance-agent-request-measure.md`](performance-agent-request-measure.md)
   — the size check of each agent request. Each tool round encoded the whole
   transcript two times to count its bytes: 55.43% of an `agent_loop` replay at
-  N=100.
+  N=100. The run now keeps the size of each message: -69.00% `Ir` at N=100 and
+  -78.34% at N=400.
 * [`docs/performance-durable-agent-replay.md`](performance-durable-agent-replay.md)
   — the replay of a durable `agent` run, one op per user message (issue
   #2263), measured with a fixed hash seed. Past the 200-message window an op

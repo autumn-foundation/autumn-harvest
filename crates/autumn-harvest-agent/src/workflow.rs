@@ -107,6 +107,7 @@ use crate::types::{
     AgentReport, AgentStop, AgentTask, MAX_PARALLEL_CHILDREN, ModelTurn, ModelTurnRequest,
     RunIdSource, ToolCallRequest, ToolOutcome, without_system,
 };
+use crate::window::{Window, request_len};
 use crate::workspace::WorkspaceMount;
 use autumn_harvest::durable_promise::PromiseSettlement;
 use autumn_harvest::entity::{ENTITY_OP_SIGNAL, EntityMessage};
@@ -229,7 +230,7 @@ pub const WORKFLOW_NAME: &str = "agent_loop";
 )]
 pub(crate) struct Progress {
     pub(crate) run_id: String,
-    pub(crate) messages: Vec<ChatMessage>,
+    pub(crate) messages: Window,
     /// Tokens of the whole run, earlier segments and delegations included.
     pub(crate) usage: TokenUsage,
     /// The priced cost of the same calls, in millionths of a US dollar.
@@ -360,7 +361,7 @@ impl Progress {
     pub(crate) fn new(run_id: String, messages: Vec<ChatMessage>) -> Self {
         Self {
             run_id,
-            messages,
+            messages: messages.into(),
             usage: TokenUsage::default(),
             cost_usd_micros: 0,
             steps: 0,
@@ -947,7 +948,7 @@ async fn drive_tree(
         progress.chain = progress.chain.saturating_add(1);
         progress.step_base = progress.step_base.saturating_add(progress.steps);
         progress.steps = 0;
-        progress.messages = report.messages;
+        progress.messages = report.messages.into();
         progress.last_text.clear();
         progress.answer = None;
         input = followup::WAKE_MESSAGE;
@@ -1091,11 +1092,11 @@ async fn open_segment(
 ) -> Result<BTreeSet<String>, String> {
     gate_unattended(ctx, progress, task.unattended);
     let (system, labels) = system_prompt(ctx, task).await?;
-    let mut messages = Vec::with_capacity(progress.messages.len() + 2);
+    let mut messages = Window::with_capacity(progress.messages.len() + 2);
     if let Some(system) = system {
         messages.push(ChatMessage::text(ChatRole::System, system));
     }
-    messages.append(&mut progress.messages);
+    messages.append(std::mem::take(&mut progress.messages));
     if task.context_reset.is_some() && input == followup::WAKE_MESSAGE {
         progress.reset.woken_by = booking(&messages);
     }
@@ -1438,7 +1439,7 @@ fn reset_on_full_round(
         return false;
     };
     // The round pushed its assistant turn, then its tool message.
-    let [.., call, answers] = progress.messages.as_slice() else {
+    let [.., call, answers] = &*progress.messages else {
         return false;
     };
     progress.reset.kept = Some([call.clone(), answers.clone()]);
@@ -1475,20 +1476,35 @@ fn sized_request(
     extra_tools: &[ToolDefinition],
     input: &str,
 ) -> (ModelTurnRequest, u64) {
-    let request = next_request(run, progress, tree, extra_tools, progress.messages.clone());
-    let len = json_len(&request);
+    let (request, len) = measured_request(run, progress, tree, extra_tools);
     if run.task.context_reset.is_none() {
         return (request, len);
     }
     match plan_reset(run, progress, tree, extra_tools, input, len) {
         Some(window) => {
-            progress.messages = window;
-            let request = next_request(run, progress, tree, extra_tools, progress.messages.clone());
-            let len = json_len(&request);
-            (request, len)
+            progress.messages = window.into();
+            measured_request(run, progress, tree, extra_tools)
         }
         None => (request, len),
     }
+}
+
+/// The next request over the window, and its size.
+///
+/// The window holds the size of its messages. So this encodes the other
+/// fields of the request only, and the size equals [`json_len`] of the
+/// request. A recorded run near the cap then replays the same stop.
+fn measured_request(
+    run: Run<'_>,
+    progress: &Progress,
+    tree: &Tree,
+    extra_tools: &[ToolDefinition],
+) -> (ModelTurnRequest, u64) {
+    let mut request = next_request(run, progress, tree, extra_tools, Vec::new());
+    let len = request_len(json_len(&request), progress.messages.json_len());
+    request.messages = progress.messages.to_vec();
+    debug_assert_eq!(len, json_len(&request), "the size of the whole request");
+    (request, len)
 }
 
 /// Plan the context reset before one request of `len` bytes (issue
@@ -1535,7 +1551,7 @@ fn plan_reset(
             return None;
         }
     }
-    let mut noticed = progress.messages.clone();
+    let mut noticed = progress.messages.to_vec();
     noticed.push(ChatMessage::text(
         ChatRole::User,
         context_reset::RESET_NOTICE,
@@ -2045,14 +2061,19 @@ fn round_budget(
             content: placeholder.clone(),
         })
         .collect();
-    let mut messages = progress.messages.clone();
-    messages.push(ChatMessage {
+    let answers = ChatMessage {
         role: ChatRole::Tool,
         content: answers,
-    });
-    let mut request = next_request(run, progress, tree, &run.extra_tools(), messages);
+    };
+    // The window holds the size of its messages, so this encodes the answers
+    // and the other fields of the request only.
+    let mut request = next_request(run, progress, tree, &run.extra_tools(), Vec::new());
     (request.flow_labels, request.flow_released) = flow_after(tree, turn);
-    RoundBudget::new(cap, json_len(&request), json_len(&placeholder))
+    let floor = request_len(
+        json_len(&request),
+        progress.messages.json_len_with(&answers),
+    );
+    RoundBudget::new(cap, floor, json_len(&placeholder))
 }
 
 /// The flow state after every call of `turn` that can run.
@@ -8811,7 +8832,7 @@ mod tests {
             &progress,
             &bare_tree(),
             &run.extra_tools(),
-            progress.messages.clone(),
+            progress.messages.to_vec(),
         );
         let len = json_len(&request);
         (task, progress, len)
@@ -8831,6 +8852,41 @@ mod tests {
             "audit",
             len,
         )
+    }
+
+    #[test]
+    fn a_round_budget_starts_at_the_size_of_the_whole_next_request() {
+        let (task, mut progress, _) = reset_fixture();
+        progress.messages.push(ChatMessage::text(
+            ChatRole::User,
+            "a \"quoted\"\n\u{1} text \u{e9}",
+        ));
+        let run = Run {
+            task: &task,
+            agent: None,
+            live: false,
+        };
+        let tree = bare_tree();
+        let turn = ModelTurn::reply(Vec::new(), StopReason::EndTurn, TokenUsage::default());
+        for calls in 0..3 {
+            let calls: Vec<ToolCall> = (0..calls)
+                .map(|id| ToolCall {
+                    id: format!("c{id}"),
+                    name: "search".into(),
+                    arguments: serde_json::json!({}),
+                })
+                .collect();
+            let mut messages = progress.messages.to_vec();
+            messages.push(tool(
+                calls
+                    .iter()
+                    .map(|call| result(&call.id, &placeholder()))
+                    .collect(),
+            ));
+            let whole = next_request(run, &progress, &tree, &run.extra_tools(), messages);
+            let budget = round_budget(run, &progress, &tree, &turn, &calls);
+            assert_eq!(budget.projected(), json_len(&whole));
+        }
     }
 
     #[test]
@@ -9065,9 +9121,9 @@ mod tests {
         );
         assert_eq!(window[2].content, vec![followup_call("f1")]);
         // A second reset of the op still keeps the booking.
-        progress.messages = window;
+        progress.messages = window.into();
         let again = reset_window(&durable, &progress, followup::WAKE_MESSAGE);
-        assert_eq!(again, progress.messages);
+        assert_eq!(again[..], progress.messages[..]);
     }
 
     #[test]

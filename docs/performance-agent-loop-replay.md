@@ -262,6 +262,10 @@ loop guard 1.71%.
 
 ### Ideas, not implemented
 
+Idea 1 shipped, with the part of idea 2 that covers `round_budget`. See
+[the request measure page](performance-agent-request-measure.md). The numbers
+on this page are from before that change.
+
 1. **Count the request bytes without a serialization.** Keep the serialized
    size of each message when it joins the transcript. The request size is
    then the fixed fields plus the sum, with one comma per message. The bound

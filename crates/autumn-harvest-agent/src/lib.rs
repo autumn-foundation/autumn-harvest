@@ -160,6 +160,7 @@ pub mod sweep_tool;
 pub mod tool;
 pub mod transcript;
 pub mod types;
+mod window;
 pub mod workflow;
 pub mod workspace;
 
