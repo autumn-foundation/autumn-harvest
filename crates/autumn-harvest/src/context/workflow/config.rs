@@ -292,10 +292,19 @@ impl WorkflowContext {
 
     /// Serialized bytes of the history loaded for this task.
     ///
-    /// It reads only the loaded events, so the result is the same on each
-    /// call within one task (issue #1975).
+    /// It reads only the loaded events. The result is the same on each call
+    /// within one task (issue #1975), unless
+    /// [`Self::loaded_history_bytes_can_shrink`].
     pub(crate) fn loaded_history_bytes(&self) -> u64 {
         self.match_history(crate::replay::HistoryMatcher::loaded_bytes)
+    }
+
+    /// Whether a later [`Self::loaded_history_bytes`] of the same events can
+    /// be smaller. See [`HistoryMatcher::loaded_bytes_can_shrink`].
+    ///
+    /// [`HistoryMatcher::loaded_bytes_can_shrink`]: crate::replay::HistoryMatcher::loaded_bytes_can_shrink
+    pub(crate) fn loaded_history_bytes_can_shrink(&self) -> bool {
+        self.match_history(|matcher| matcher.loaded_bytes_can_shrink())
     }
 
     /// The largest same-type continue-as-new input this run can write.

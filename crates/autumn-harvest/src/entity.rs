@@ -730,9 +730,17 @@ struct RunCounters {
     ops: u64,
     /// Serialized bytes of those messages and of this run's snapshots.
     op_bytes: u64,
-    /// The loaded history size, as `(event count, bytes)`. A new task loads
-    /// more events, so a new count means a new measure.
-    loaded: Option<(u64, u64)>,
+    /// The loaded history size.
+    loaded: Option<LoadedHistory>,
+}
+
+/// The size of the history that a task loaded. A new task loads more events,
+/// so a new event count means a new measure.
+#[derive(Clone, Copy)]
+struct LoadedHistory {
+    events: u64,
+    /// The serialized bytes. `None` until a live decision needs them.
+    bytes: Option<u64>,
 }
 
 /// The borrowed write form of an [`EntitySnapshot`].
@@ -1014,22 +1022,25 @@ fn checkpoint_due(
     let by_engine = ctx.continue_as_new_hint();
     let events = ctx.history_event_count();
     let by_events = events.saturating_add(run.ops) > policy.continue_as_new_threshold();
-    let by_bytes = match policy.byte_hard_cap() {
-        Some(cap) => {
-            let loaded = match run.loaded {
-                Some((count, bytes)) if count == events => bytes,
-                _ => {
-                    let bytes = ctx.loaded_history_bytes();
-                    run.loaded = Some((events, bytes));
-                    bytes
-                }
-            };
-            over_byte_budget(loaded, run.op_bytes, cap)
-        }
-        None => false,
-    };
-    let live = by_engine || by_events || by_bytes;
-    ctx.side_effect(ENTITY_CHECKPOINT_SIDE_EFFECT, || live)
+    let cap = policy.byte_hard_cap();
+    if cap.is_some() && run.loaded.is_none_or(|loaded| loaded.events != events) {
+        let bytes = ctx
+            .loaded_history_bytes_can_shrink()
+            .then(|| ctx.loaded_history_bytes());
+        run.loaded = Some(LoadedHistory { events, bytes });
+    }
+    ctx.side_effect(ENTITY_CHECKPOINT_SIDE_EFFECT, || {
+        // Only a live decision runs this closure. The byte count serializes
+        // the loaded history, so a replay must not pay for it.
+        by_engine
+            || by_events
+            || cap.zip(run.loaded.as_mut()).is_some_and(|(cap, loaded)| {
+                let bytes = *loaded
+                    .bytes
+                    .get_or_insert_with(|| ctx.loaded_history_bytes());
+                over_byte_budget(bytes, run.op_bytes, cap)
+            })
+    })
 }
 
 /// Whether the history bytes reach half of `cap`.
@@ -1645,6 +1656,41 @@ mod tests {
             matches!(report.status, ReplayStatus::ReplaySucceeded),
             "{report}"
         );
+    }
+
+    /// Replays `events` as a lent history. Returns the event count of the
+    /// byte count that the matcher kept, or `None` when nothing counted.
+    fn counted_events(events: Vec<WorkflowEvent>) -> Option<usize> {
+        let len = events.len();
+        let ctx = WorkflowContext::for_replay(ExecutionId::new(), events);
+        ctx.lend_history_counted(None);
+        let drive = crate::executor::drive_query_replay(
+            &ctx,
+            counter,
+            json!({}),
+            std::time::Duration::from_secs(5),
+        );
+        assert!(
+            matches!(drive, crate::executor::QueryReplayOutcome::Suspended),
+            "{drive:?}"
+        );
+        assert_eq!(ctx.reclaim_history().map(|events| events.len()), Some(len));
+        ctx.released_prefix_bytes(len).map(|prefix| prefix.events)
+    }
+
+    /// The byte count serializes the whole history. A replay reads the
+    /// recorded decision, so it must not count. A live op must.
+    #[tokio::test]
+    async fn only_a_live_checkpoint_decision_counts_the_history_bytes() {
+        let outcome = env_with(&[op(1), op(2)]).run(counter, json!({})).await;
+        let mut events = outcome.events().to_vec();
+        let decisions = checkpoint_side_effects(&events);
+        assert_eq!(decisions, vec![json!(false), json!(false)]);
+        assert_eq!(counted_events(events.clone()), None, "every op is recorded");
+
+        events.push(signal(op(3)));
+        let len = events.len();
+        assert_eq!(counted_events(events), Some(len), "the last op is live");
     }
 
     /// A replay with a larger loaded history keeps the recorded decisions.

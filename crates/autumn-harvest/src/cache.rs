@@ -133,7 +133,7 @@ impl EventBytes {
 }
 
 /// The JSON length of `event`. A counting writer allocates nothing.
-fn json_len(event: &WorkflowEvent) -> u64 {
+pub(crate) fn json_len(event: &WorkflowEvent) -> u64 {
     struct Count(u64);
     impl std::io::Write for Count {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {

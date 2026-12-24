@@ -149,4 +149,6 @@ Inclusive shares of the cart N=800 replay after the change:
   `dying_next` self cost, 4.14% of the replay. That map is not measured
   here yet.
 - `loaded_history_bytes`: 25.66% (idea 3, count the loaded bytes at load).
+  A replay no longer pays it. See
+  [the replayed checkpoint decision](performance-entity-replayed-checkpoint.md).
 - `commit_op`: 27.87%, now mostly the borrowed decode of the snapshot.

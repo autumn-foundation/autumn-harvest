@@ -294,6 +294,9 @@ measurement.
 3. **Count the loaded bytes at load.** The store reads each event row, so it
    can keep the byte sizes. The bound is 224,120,393 `Ir`, 8.98% of the
    cart replay and 28.59% of the counter replay.
+   Done in part: a replay now skips the count, and a live decision still
+   pays it once. See
+   [the replayed checkpoint decision](performance-entity-replayed-checkpoint.md).
 4. **Decode from the recorded value without a clone.** `EntitySnapshot<S>` can
    deserialize from `&Value`. The bound is the clone, 289,965,996 `Ir`
    (11.62%). The decode would then copy each string, so the real saving is
