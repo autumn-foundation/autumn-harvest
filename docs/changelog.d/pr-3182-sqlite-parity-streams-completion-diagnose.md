@@ -1423,8 +1423,12 @@ the debounce, throttle and batch buffers hold envelopes, as on Postgres. A
 batch holds one envelope per element, and start options hold one under
 `memo` and one under `context_headers`. The engine decodes each cell
 before a run starts or a signal goes out. A held start that does not
-decode moves back by 30 seconds and starts no run, as on Postgres. The
-history exports decode the stored headers under the read-path gate. The
-rotation sweep and the census cover the new columns, and an erasure still
-clears the headers. Tests: the `buffered_codec_columns` module of the
-SQLite integration suite.
+decode moves back by 30 seconds and starts no run, as on Postgres. A run
+whose stored input or headers do not decode fails with no retry, and its
+body never runs. A schedule input that does not decode no longer fails the
+pass, and its slot stays due. The history exports decode the stored
+headers under the read-path gate. The rotation sweep and the census cover
+the new columns, and an erasure still clears the headers. Tests: the
+`buffered_codec_columns` module of the SQLite integration suite and
+`a_history_export_leaves_out_headers_that_it_cannot_decode` of the SQLite
+plugin suite.

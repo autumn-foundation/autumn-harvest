@@ -1349,6 +1349,24 @@ fn load_row(
     }))
 }
 
+/// The stored input cell of the schedule `workflow_name`, as the file holds
+/// it. A codec envelope stays an envelope. `None` for an unknown schedule.
+///
+/// # Errors
+///
+/// Returns a corrupt-row error for a cell that is not JSON.
+pub fn stored_input(conn: &Connection, workflow_name: &str) -> SqliteResult<Option<Value>> {
+    let text: Option<String> = conn
+        .prepare_cached("SELECT input_json FROM harvest_schedules WHERE workflow_name = ?1")?
+        .query_row([workflow_name], |row| row.get(0))
+        .optional()?;
+    text.map(|text| {
+        serde_json::from_str(&text)
+            .map_err(|_| SqliteError::corrupt("harvest_schedules.input_json"))
+    })
+    .transpose()
+}
+
 /// The schedule `workflow_name`, if it is still due at `now`. The caller
 /// reads it inside the fire transaction, so the slot cannot fire twice.
 pub fn load_due(conn: &Connection, workflow_name: &str, now: i64) -> SqliteResult<Option<Due>> {

@@ -2342,7 +2342,9 @@ codecs of the app.
 `PayloadCodecs::set_column_encoding` turns on column encoding, as the
 Postgres `encode_payload_columns` does. Then the input, the output and the
 memo of a run and each signal payload hold envelopes. The completion and
-outbox payloads encode under it too. The SQL functions
+outbox payloads encode under it too. So do the activity task rows, the
+context headers of a run, the schedule inputs, the buffered starts and a
+batch signal job payload, as the paragraphs below say. The SQL functions
 `harvest_encode_column` and `harvest_decode_column` call the shared
 `encode_column` and `decode_column`. So each write site encodes, and each
 engine read decodes, with the codecs of the runtime.
@@ -2387,7 +2389,11 @@ decodes its input, as the Postgres override read does.
 A held start that does not decode moves back by 30 seconds and starts no
 run, as on Postgres. A full batch that does not decode stays buffered. A
 signal batch job whose payload does not decode stays as it is. A schedule
-input that does not decode fails its tick, and the slot stays due.
+input that does not decode only logs a warning, so the pass goes on. Its
+slot stays due, and a restored key fires it.
+
+A run whose stored input or headers do not decode fails, as on Postgres.
+Its body never runs without them, and the failure starts no retry.
 
 The history exports and the retention archive carry the stored header
 cell. The export decodes it under the read-path gate, as on Postgres, and
