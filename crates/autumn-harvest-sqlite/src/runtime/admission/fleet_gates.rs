@@ -30,7 +30,7 @@
 
 use std::path::{Path, PathBuf};
 
-use autumn_harvest::admission_gate::{AdmissionGate, GateScope};
+use autumn_harvest::admission_gate::{AdmissionGate, GateScope, MAX_ACTIVE_GATES};
 use jiff::Timestamp;
 use rusqlite::Connection;
 
@@ -149,6 +149,13 @@ impl FleetGateStore {
     /// Add each of `gates` with its id, in one transaction. A gate with an
     /// id that the table holds stays as it is.
     ///
+    /// The move keeps each gate, also past [`MAX_ACTIVE_GATES`]. Each host
+    /// of an older build had a cap of its own. So the gates of many hosts
+    /// can pass the cap of the one store. A gate that the move drops would
+    /// admit the starts that an operator blocked. So the move keeps the
+    /// block, and a create answers `GateLimitReached` until an operator
+    /// lifts gates under the cap. A warning names the count.
+    ///
     /// # Errors
     ///
     /// Returns a persistence error when the control database refuses the
@@ -162,7 +169,20 @@ impl FleetGateStore {
         for gate in gates {
             super::gate::insert_gate(&tx, GateTable::Fleet, gate)?;
         }
+        let active = read_gates(
+            &tx,
+            GateTable::Fleet,
+            Some(Timestamp::now().as_microsecond()),
+        )?
+        .len();
         tx.commit()?;
+        if active > MAX_ACTIVE_GATES {
+            tracing::warn!(
+                active,
+                limit = MAX_ACTIVE_GATES,
+                "harvest: the moved admission gates pass the cap; a create answers GateLimitReached until gates are lifted"
+            );
+        }
         Ok(())
     }
 }

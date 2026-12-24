@@ -560,8 +560,13 @@ of the new run, as Postgres matches the resolved queue of each producer:
   that file through the fleet probe, as Postgres reads the default shard.
   With ownership on, the probe reads a default slot of another host through
   `SlotFileOccupancy::set_remote_schedule_queue`. The plugin sends that read
-  through the control inbox, with a bound of two seconds. A read with no
-  answer is a lookup error, so the trigger takes `default`, as on Postgres.
+  through the control inbox, with a bound of two seconds, on each Tokio
+  runtime flavor. A read with no answer is a lookup error, so the trigger
+  takes `default`, as on Postgres. The read blocks the driver inside its
+  terminal transaction. So after a read with no answer, the probe asks no
+  other host for `REMOTE_BACKOFF`, ten seconds, and each trigger in that
+  window takes `default` at once. Postgres reads the default shard at each
+  trigger, with no such window. `with_remote_backoff` sets the window.
 
 The shard is the slot of a slot file, else 0. An `owner` gate
 matches the `owner` of the workflow type, or of the DAG. The expiry uses
@@ -579,7 +584,11 @@ database file gives that store to each slot file, each tenant file and the
 control file. Each host of a fleet shares the control database, so a gate
 binds the files of every host, and each host lists one gate set. The
 control file moves its own gates there at its open, with their ids, then
-keeps each one as lifted. A fleet with no control database file gives each
+keeps each one as lifted. The move keeps each gate, also past
+`MAX_ACTIVE_GATES`, because a dropped gate admits the starts it blocked.
+The gates of many hosts of an older build can pass the one cap. A create
+then answers `GateLimitReached` until an operator lifts gates under the
+cap, and the move logs a warning with the count. A fleet with no control database file gives each
 file the store of its control file. A store that does not answer fails
 closed, as on Postgres:
 

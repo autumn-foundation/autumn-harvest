@@ -59,6 +59,42 @@ const START_WAIT: Duration = Duration::from_secs(10);
 /// default slot file. The wait blocks the driver thread.
 const REMOTE_READ: Duration = Duration::from_secs(2);
 
+/// Run `read` to its end on this synchronous thread.
+///
+/// On a worker thread of a multi-thread runtime, the runtime first moves
+/// its other tasks to other threads, and the read runs here. Elsewhere,
+/// such as on a current-thread runtime, this thread drives the other tasks
+/// of the app. So the read runs on a scoped thread with a runtime of its
+/// own, and this thread waits for it.
+///
+/// # Errors
+///
+/// Returns a message when the scoped runtime cannot start or its thread
+/// panics.
+fn block_on_bounded<F>(read: F) -> Result<F::Output, String>
+where
+    F: std::future::Future + Send,
+    F::Output: Send,
+{
+    if let Ok(tokio) = tokio::runtime::Handle::try_current()
+        && tokio.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+    {
+        return Ok(tokio::task::block_in_place(|| tokio.block_on(read)));
+    }
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map(|own| own.block_on(read))
+                    .map_err(|error| format!("a runtime for a read of another host: {error}"))
+            })
+            .join()
+            .map_err(|_| "the read of another host panicked".to_owned())?
+    })
+}
+
 /// The files that a delete removes with a Harvest file: the SQLite
 /// sidecars and the replica records.
 ///
@@ -468,28 +504,28 @@ impl HarvestFleet {
     /// answers from a reader of the file, never from its driver. So two
     /// hosts that read each other do not wait on each other.
     ///
+    /// A worker thread of a multi-thread runtime runs the read itself. On a
+    /// current-thread runtime, the driver holds the only thread of the app.
+    /// So the read runs on a thread of its own, with a runtime of its own.
+    /// Each runtime flavor then reads the same schedule.
+    ///
     /// # Errors
     ///
-    /// Returns a message when the owner does not answer in time, or when
-    /// the runtime cannot block this thread.
+    /// Returns a message when the owner does not answer in time.
     fn remote_schedule_queue(
         &self,
         key: &FleetDbKey,
         workflow_name: &str,
     ) -> Result<Option<String>, String> {
-        let tokio = tokio::runtime::Handle::try_current().map_err(|error| error.to_string())?;
-        if tokio.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
-            return Err("a read of another host needs the multi-thread runtime".to_owned());
-        }
         let file = self
             .front_of(key, false)
             .map_err(|error| error.to_string())?;
         let read = super::forwarded::ScheduleQueue {
             workflow_name: workflow_name.to_owned(),
         };
-        tokio::task::block_in_place(|| {
-            tokio.block_on(tokio::time::timeout(REMOTE_READ, file.forward(read)))
-        })
+        block_on_bounded(
+            async move { tokio::time::timeout(REMOTE_READ, file.forward(read)).await },
+        )?
         .map_err(|_| format!("the owner of {key} did not answer in time"))?
         .map_err(|error| error.to_string())
     }
@@ -1189,8 +1225,10 @@ impl Shared {
         // claim names the key too.
         let slot = ShardId::new(i32::from(key.routing_slot()));
         runtime.claim_shard(slot, &key.name())?;
-        // The gates live in the control file, as Postgres keeps them in one
-        // store. So each start of this file reads them there too.
+        // Postgres keeps the gates in one store, so each file reads the one
+        // gate store of the fleet. With a control database file, that store
+        // is the control database, which every host shares. Else it is the
+        // control file of this host.
         runtime.set_gate_store(registry.gate_store.clone());
         let schedule_slot = self.place_on_slot(&mut runtime, &registry, slot)?;
         let export = tenant_export(&mut runtime, &registry, &key);

@@ -2380,7 +2380,13 @@ file, each tenant file and the control file reads those gates beside its
 own gates. So a gate of the control route binds a start that lands in any
 file of any host, a front start too. Each host lists the same gates with
 the same ids. At its open, the control file moves the gates of an older
-build to the control database, with their ids. A fleet app with no
+build to the control database, with their ids. The move keeps each gate,
+also past the cap of `MAX_ACTIVE_GATES`. Each host of an older build had a
+cap of its own, so the gates of many hosts can pass the one cap. A dropped
+gate would admit the starts that an operator blocked. Over the cap, a
+create answers `429` until an operator lifts gates under the cap, and the
+open logs a warning with the count. Postgres has one store, so its gates
+never pass the cap. A fleet app with no
 control database file keeps its gates in the control file. A gate of a
 `/tenants/{key}/..` route stays in that tenant file, and binds that file
 only. A create or a lift that the control database refuses answers `503`
@@ -2410,8 +2416,15 @@ queue of the schedule of its target. In slot mode that schedule is in the
 default slot file, and a trigger of another slot file reads it there, as
 Postgres reads the default shard. With ownership on, the read of a default
 slot of another host goes through the control inbox, and that host answers
-from a reader of the file. An owner that does not answer within two
-seconds is a lookup error, so the trigger takes `default`, as on Postgres.
+from a reader of the file. The read works on each Tokio runtime flavor.
+On a current-thread runtime it runs on a thread of its own. An owner that
+does not answer within two seconds is a lookup error, so the trigger takes
+`default`, as on Postgres. The read blocks the slot driver inside its
+terminal transaction. So after a read with no answer, the probe asks the
+owner again only after ten seconds, `REMOTE_BACKOFF`. Each trigger in that
+window takes `default` at once. Postgres reads the default shard at each
+trigger, so a trigger of that window takes the schedule queue there once
+the default shard answers again.
 A DAG
 schedule takes the declared queue of the DAG, an operator cadence
 included. A gate on `billing` refuses a start

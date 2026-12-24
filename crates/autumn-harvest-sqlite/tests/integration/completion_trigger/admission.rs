@@ -579,3 +579,64 @@ async fn a_slot_file_reads_the_schedule_queue_of_the_default_slot() {
     f.assert_replays(open).await;
     f.assert_replays(source).await;
 }
+
+/// A probe whose default slot another host owns, with `remote` as the
+/// read of that host. It counts each call of `remote`.
+fn remote_probe(
+    backoff: Duration,
+    remote: impl Fn() -> Result<Option<String>, String> + Send + Sync + 'static,
+) -> (SlotFileOccupancy, Arc<std::sync::atomic::AtomicUsize>) {
+    let dir = std::env::temp_dir();
+    let slots = vec![SLOT_ZERO, SLOT_ONE];
+    let router = ShardRouter::new(slots.clone(), slots, SLOT_ZERO);
+    let files = vec![
+        (SLOT_ZERO, dir.join("not-read-zero.db")),
+        (SLOT_ONE, dir.join("not-read-one.db")),
+    ];
+    let probe = SlotFileOccupancy::new(router, files, |shard| shard != SLOT_ZERO)
+        .with_remote_backoff(backoff);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    probe.set_remote_schedule_queue(Box::new(move |_| {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        remote()
+    }));
+    (probe, calls)
+}
+
+/// An owner of the default slot that does not answer costs one bounded
+/// wait on the driver thread, not one wait for each trigger. Each trigger
+/// in the backoff window takes `default` at once, the answer of the failed
+/// read. After the window the probe asks the owner again.
+#[tokio::test]
+async fn a_remote_read_with_no_answer_is_not_repeated_in_its_backoff() {
+    let (probe, calls) = remote_probe(Duration::from_millis(300), || {
+        Err("the owner did not answer in time".to_owned())
+    });
+    let calls_now = || calls.load(std::sync::atomic::Ordering::SeqCst);
+
+    for _ in 0..5 {
+        assert_eq!(probe.default_slot_schedule_queue("ct_other_target"), None);
+    }
+    assert_eq!(calls_now(), 1, "one read in the backoff window");
+
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(probe.default_slot_schedule_queue("ct_other_target"), None);
+    assert_eq!(calls_now(), 2, "a read after the window");
+}
+
+/// An owner that answers is asked at each trigger. So a trigger reads the
+/// schedule as it is now, as a Postgres trigger reads the default shard.
+#[tokio::test]
+async fn a_remote_read_with_an_answer_is_asked_at_each_trigger() {
+    let (probe, calls) = remote_probe(Duration::from_secs(3600), || Ok(Some("billing".to_owned())));
+    for _ in 0..3 {
+        assert_eq!(
+            probe
+                .default_slot_schedule_queue("ct_other_target")
+                .as_deref(),
+            Some("billing")
+        );
+    }
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+}

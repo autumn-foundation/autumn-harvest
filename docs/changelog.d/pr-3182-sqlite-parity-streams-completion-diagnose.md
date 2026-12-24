@@ -1699,34 +1699,6 @@ wrapped once. Tests:
 `a_fork_of_a_legacy_row_encodes_input_and_memo`. The other twins guard the
 existing behaviour.
 
-**A gate binds the slot files of every host.** With
-`[database.fleet.ownership]` each host drives the control file of its own
-volume. A gate lived in that control file, so it bound the slot files of
-one host only, and each host listed its own gates. Postgres keeps one gate
-store on the default shard. A fleet app with a control database file now
-keeps its gates in `harvest_fleet_admission_gates` on the control
-database, which every host shares. `FleetGateStore` creates, lifts and
-lists them with the rules of a Harvest file. Each slot file, tenant file
-and control file reads it beside its own gates. So a gate binds the files
-of every host, each host lists one gate set with one id for each gate, and
-a host that is down reads the gate at its boot. A create or a lift that the
-control database refuses answers `503`, and no host applies it. A retry
-applies it once. A store that does not answer keeps the fail-closed modes
-of each producer. At its open, the control file moves the gates of an older
-build to the control database with their ids. A fleet with no control
-database file keeps its gates in the control file.
-
-**A trigger reads the schedule queue of a default slot of another host.**
-With ownership on, a completion trigger with no queue on another host than
-the owner of the default slot took `default`. It could not read the schedule
-of its target in that slot file. Postgres reads the default shard. The slot
-probe now sends that read through the control inbox to the owner, which
-answers from a reader of the file, with a bound of two seconds. An owner
-that does not answer is a lookup error, so the trigger takes `default`, as
-the Postgres lookup does. Tests: the `gates` module of
-`sqlite_plugin_fleet_takeover`, and the control database tests of the SQLite
-admission suite.
-
 The SQLite stack judges the decoded input and checkpoint of a pending
 activity with the caps of its activity, as the Postgres stack does. A
 declared cap raised neither one before. Both backends now resolve a cap
@@ -1757,3 +1729,45 @@ count too. The SQLite attempt metrics now carry the worker build label.
 Tests: `a_decode_failure_records_the_failed_counter_as_retryable`,
 `a_decode_failure_the_policy_skips_is_counted_as_non_retryable` and
 `a_failed_attempt_records_the_failed_counter`.
+
+**A gate binds the slot files of every host.** With
+`[database.fleet.ownership]` each host drives the control file of its own
+volume. A gate lived in that control file, so it bound the slot files of
+one host only, and each host listed its own gates. Postgres keeps one gate
+store on the default shard. A fleet app with a control database file now
+keeps its gates in `harvest_fleet_admission_gates` on the control
+database, which every host shares. `FleetGateStore` creates, lifts and
+lists them with the rules of a Harvest file. Each slot file, tenant file
+and control file reads it beside its own gates. So a gate binds the files
+of every host, each host lists one gate set with one id for each gate, and
+a host that is down reads the gate at its boot. A create or a lift that the
+control database refuses answers `503`, and no host applies it. A retry
+applies it once. A store that does not answer keeps the fail-closed modes
+of each producer. At its open, the control file moves the gates of an older
+build to the control database with their ids. A fleet with no control
+database file keeps its gates in the control file.
+
+**A trigger reads the schedule queue of a default slot of another host.**
+With ownership on, a completion trigger with no queue on another host than
+the owner of the default slot took `default`. It could not read the schedule
+of its target in that slot file. Postgres reads the default shard. The slot
+probe now sends that read through the control inbox to the owner, which
+answers from a reader of the file, with a bound of two seconds. An owner
+that does not answer is a lookup error, so the trigger takes `default`, as
+the Postgres lookup does. Tests: the `gates` module of
+`sqlite_plugin_fleet_takeover`, and the control database tests of the SQLite
+admission suite.
+
+A trigger on a current-thread runtime took `default` for each read of a
+default slot of another host. The read needed the multi-thread runtime.
+It now runs on a thread of its own there, so each runtime flavor reads the
+schedule queue. A read with no answer blocked the slot driver for two
+seconds at each trigger. The probe now asks no other host for ten seconds
+after such a read, and each trigger in that window takes `default` at
+once. The move of the gates of many hosts can pass `MAX_ACTIVE_GATES`. It
+keeps each gate, logs a warning with the count, and a create answers `429`
+until an operator lifts gates under the cap. Tests:
+`a_remote_read_with_no_answer_is_not_repeated_in_its_backoff`,
+`a_remote_read_with_an_answer_is_asked_at_each_trigger`,
+`a_trigger_on_a_current_thread_runtime_reads_the_schedule_queue_of_another_host`
+and `a_move_over_the_cap_keeps_each_gate_and_refuses_a_create`.
