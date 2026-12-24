@@ -214,6 +214,10 @@ impl SqliteRuntime {
         // another queue to the workers that poll it. A run of a build that
         // this worker may not run goes there too.
         if self.decides_elsewhere(&row.config)? {
+            // A verdict that waited for the resume settles first.
+            if let Some(state) = self.settle_held_decision(exec, failure_now).await? {
+                return Ok(state);
+            }
             return self.publish_remote_cycle(exec, now, row);
         }
 

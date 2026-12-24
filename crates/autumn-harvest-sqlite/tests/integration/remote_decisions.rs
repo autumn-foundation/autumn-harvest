@@ -83,6 +83,46 @@ async fn local_flow(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
         .map_err(|e| e.to_string())
 }
 
+/// The count of the bodies of [`quad_signal`] that ran.
+static QUADS_SIGNAL: AtomicU32 = AtomicU32::new(0);
+
+/// A local activity that only the decider registers. Its own counter keeps
+/// the parallel tests apart.
+#[activity(local = true)]
+async fn quad_signal(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    QUADS_SIGNAL.fetch_add(1, Ordering::SeqCst);
+    Ok(n * 4)
+}
+
+/// Runs [`quad_signal`], then waits for `go`. Returns both results.
+#[workflow]
+async fn local_then_go_flow(ctx: &WorkflowContext, n: i64) -> Result<Value, String> {
+    let quad: i64 = ctx
+        .execute_local_activity(&quad_signal_info(), n)
+        .await
+        .map_err(|e| e.to_string())?;
+    let go: Value = ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    Ok(json!([quad, go]))
+}
+
+/// The count of the bodies of [`quad_pause`] that ran.
+static QUADS_PAUSE: AtomicU32 = AtomicU32::new(0);
+
+/// A local activity that only the decider registers, with its own counter.
+#[activity(local = true)]
+async fn quad_pause(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    QUADS_PAUSE.fetch_add(1, Ordering::SeqCst);
+    Ok(n * 4)
+}
+
+/// Runs [`quad_pause`] as a local activity.
+#[workflow]
+async fn local_pause_flow(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_local_activity(&quad_pause_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// An activity of the `far` queue that only the decider registers.
 #[activity(queue = "far", retry = RetryPolicy::fixed(4, Duration::ZERO), start_to_close = "7s")]
 async fn far_bump(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
@@ -130,6 +170,8 @@ fn register(rt: &mut SqliteRuntime) {
     rt.register_workflow(&far_flow_info());
     rt.register_workflow(&idle_flow_info());
     rt.register_workflow(&nap_flow_info());
+    rt.register_workflow(&local_then_go_flow_info());
+    rt.register_workflow(&local_pause_flow_info());
     rt.register_activity(&bump_info());
 }
 
@@ -148,6 +190,8 @@ fn decider() -> SqliteRuntime {
     register(&mut rt);
     rt.register_activity(&triple_info());
     rt.register_activity(&far_bump_info());
+    rt.register_activity(&quad_signal_info());
+    rt.register_activity(&quad_pause_info());
     rt.set_worker_id("decider");
     rt
 }
@@ -536,4 +580,92 @@ async fn a_timer_scheduled_after_a_queue_wait_fires_at_its_full_duration() {
         matches!(state, RunState::Completed(ref v) if v == &json!("woke")),
         "{state:?}"
     );
+}
+
+// A signal reaches the driver while a decision that runs a local activity
+// is out. The driver publishes no second decision, so no second process
+// runs the body at the same time. The verdict settles with the attempts,
+// and the signal waits for the next decision. A Postgres worker also holds
+// one workflow task per run, and a signal that arrives during it goes to
+// the next task.
+#[tokio::test]
+async fn a_signal_while_a_local_decision_is_out_neither_supersedes_it_nor_runs_the_body_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ls.db");
+    let mut rt = driver_on(SqliteRuntime::open(&path).unwrap());
+    let mut far = decider();
+    let exec = start_far(&mut rt, "local_then_go_flow", json!(2));
+    let before = QUADS_SIGNAL.load(Ordering::SeqCst);
+
+    let out = published(&mut rt, exec).await;
+    rt.send_signal(exec, "go", json!(1)).unwrap();
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::WaitingDelivery), "{state:?}");
+    assert!(
+        rt.take_remote_decisions().is_empty(),
+        "an outstanding decision is never superseded"
+    );
+    assert_eq!(rt.remote_decisions_running().unwrap().len(), 1);
+    let verdict = far.decide_remote(&out).await;
+    assert!(
+        rt.apply_remote_decision(verdict).await.unwrap(),
+        "the attempts of the local activity settle"
+    );
+
+    let state = decide_to_the_end(&mut rt, &mut far, exec).await;
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == &json!([8, 1])),
+        "{state:?}"
+    );
+    assert_eq!(
+        QUADS_SIGNAL.load(Ordering::SeqCst),
+        before + 1,
+        "one body ran"
+    );
+    let history = rt.load_history(exec).unwrap();
+    assert_replays(
+        "local_then_go_flow",
+        local_then_go_flow_info().handler,
+        history,
+    )
+    .await;
+}
+
+// An operator pauses the run while a decision that runs a local activity
+// is out. The verdict waits for the resume, then settles with its
+// attempts. The body runs once. A Postgres worker keeps the local activity
+// of a paused task too, and replay skips the pause events.
+#[tokio::test]
+async fn a_pause_while_a_local_decision_is_out_keeps_its_attempts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lp.db");
+    let mut rt = driver_on(SqliteRuntime::open(&path).unwrap());
+    let mut far = decider();
+    let exec = start_far(&mut rt, "local_pause_flow", json!(2));
+    let before = QUADS_PAUSE.load(Ordering::SeqCst);
+
+    let out = published(&mut rt, exec).await;
+    let verdict = far.decide_remote(&out).await;
+    rt.pause_workflow(exec, None, "oncall").unwrap();
+    let paused = stored(&path, exec);
+    assert!(
+        !rt.apply_remote_decision(verdict).await.unwrap(),
+        "a paused run settles nothing"
+    );
+    assert_eq!(stored(&path, exec), paused, "no event lands in the pause");
+    assert_eq!(run_state(&path, exec), "PAUSED");
+    rt.resume_workflow(exec, "oncall").unwrap();
+
+    let state = decide_to_the_end(&mut rt, &mut far, exec).await;
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == &json!(8)),
+        "{state:?}"
+    );
+    assert_eq!(
+        QUADS_PAUSE.load(Ordering::SeqCst),
+        before + 1,
+        "one body ran"
+    );
+    let history = rt.load_history(exec).unwrap();
+    assert_replays("local_pause_flow", local_pause_flow_info().handler, history).await;
 }

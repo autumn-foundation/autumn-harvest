@@ -2058,6 +2058,31 @@ output column and the `WorkflowFailed` event, so it needed no fix. Tests:
 `terminal_event_skips_trailing_cascade_events`, and the Postgres guard
 `an_awaited_cross_shard_child_with_a_live_detached_grandchild_delivers_its_output`.
 
+**SQLite: a remote claim, decision and local activity keep the inline
+rules.** Three defects of the task market are fixed:
+
+- A serving process read only the first 32 `PENDING` rows of its queues.
+  When none of them met its labels or its cost hold, it claimed nothing,
+  and a later row that fit waited forever. The claim now reads page after
+  page, after the last row that it read. The inline claim and the
+  Postgres claim filter in their queries, with the same effect.
+- A signal, a due timer or a cancel that arrived while a decision was out
+  replaced the decision. A second process could then run the same local
+  activity at the same time, and the first verdict was discarded with its
+  attempts. Now a run has one decision at a time. A verdict whose local
+  activity ran settles with its attempts, also after that input or a
+  pause and resume. Later input goes to the next decision, as on
+  Postgres.
+- A remote decision ran outside the fleet scope of its file. A local
+  activity of a remote cycle saw no `HarvestTenant::current()`. The
+  decision now runs in the scope of its file, as a remote activity does.
+
+Tests: `a_claim_reads_past_a_full_page_of_rows_that_its_labels_miss`,
+`a_signal_while_a_local_decision_is_out_neither_supersedes_it_nor_runs_the_body_again`,
+`a_pause_while_a_local_decision_is_out_keeps_its_attempts` and
+`a_remote_decided_local_activity_sees_its_source_slot_tenant`. The fleet
+scope exists only on SQLite, so the last test has no Postgres twin.
+
 **A SQLite completion trigger reaches every file.** In slot mode,
 `POST /admin/completion-triggers` wrote the control file only. A run fires
 the triggers of its own file, so a run in a slot file never fired the new

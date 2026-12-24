@@ -530,7 +530,8 @@ directory `app.harvest-slots`.
   and the role pin narrow the declared queues, as on Postgres. An
   undeclared queue stops the boot. A remote attempt keeps the gates of an
   inline one. The serving process checks its labels, its cost hold and
-  its circuit breakers. The file of the task admits each start against
+  its circuit breakers. Its claim reads past each row that these gates
+  refuse, so a held row never hides a later row that fits. The file of the task admits each start against
   its pauses, its compat pairs and its rate limit. The body sees the LLM
   budget of its run, writes its ledger rows and runs in the scope of its
   slot. See
@@ -1979,6 +1980,13 @@ reads merge the files and name the diverged queues and pairs.
   commit anchors at `NOW()`.
 - A verdict that appends nothing parks the run. The driver publishes no new
   decision of it until a signal, a due timer or a cancel arrives.
+- A run has one decision at a time. Input that arrives while it is out
+  waits for its verdict. A verdict whose local activity ran settles with
+  its attempts, also after that input or a pause and resume. So the body
+  runs once, as a Postgres local activity runs once in its workflow task.
+- A decision runs in the fleet scope of the file of its run. So a local
+  activity of a remote cycle sees its tenant or slot through
+  `HarvestTenant::current()`, as an inline one does.
 - Gaps: a child start of a remote cycle still reads the registry of the
   driver. A driver that does not register the child type fails the cycle.
   A session of a run that the driver may not run waits, because a session

@@ -3780,7 +3780,10 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   row only when its labels meet it, and leaves each activity that its
   cost hold holds. The rules are those of the inline claim. The claim
   reads a page of rows in publish order, then takes the first fit by a
-  compare-and-swap.
+  compare-and-swap. A page with no fit moves the claim to the next page,
+  after the publish time, file and task id of its last row. So rows that
+  this process cannot take never hide a later row that it can take. The
+  inline claim filters in its query, with the same effect.
 - **The file admits each start.** A claimed activity row runs no body
   until the driver of its file admits the start, in one transaction of
   the file. A pause of the queue, the activity or the run holds the task.
@@ -3799,7 +3802,9 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   gives back the rate token. The body sees the LLM budget that the file
   read at the admission. Its LLM calls go to the ledger of the run with
   the completion. It runs in the scope of its file, so
-  `HarvestTenant::current()` names the slot. The force routes force the
+  `HarvestTenant::current()` names the slot. A decision runs in the scope
+  of the file of its run too, so a local activity of a remote cycle sees
+  its slot, as an inline local activity does. The force routes force the
   breakers of the serving loops of the process that gets the request, and
   the breakers of the driver of the file.
 - **A compat change applies to a waiting row.** Each sync writes the
@@ -3895,6 +3900,19 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   Otherwise the batch changes nothing, and the next drive publishes a
   fresh decision. The write fence of the slot guards each commit of the
   apply, as it guards a local cycle.
+- **A run has one decision at a time.** The driver never replaces a
+  published decision. A signal, a due timer or a cancel that arrives
+  meanwhile waits for the verdict. Its claimant can run a local activity,
+  so a second decision could run that body twice. A Postgres run also has
+  one workflow task at a time.
+- **A verdict with local attempts keeps them.** Its body ran, so the
+  apply does not discard it for input that arrived later. The driver
+  appends the planned events that the decision read, then the batch. New
+  signals, a due timer and a cancel request wait for the next decision. A
+  verdict for a paused run waits for the resume, and replay skips the
+  pause events. Only a tail that moved for another reason discards it. A
+  Postgres task that ran a local activity also commits, and later input
+  goes to the next task.
 - **A decision of a dead claimant returns.** The sweep returns it as it
   returns an activity claim. At the poison-pill threshold the driver fails
   the run as a poison pill, with a dead letter, as the Postgres reclaimer

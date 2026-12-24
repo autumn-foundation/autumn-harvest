@@ -2382,6 +2382,22 @@ impl SignalIngest {
         Ok(())
     }
 
+    /// Keep the first `len` planned events. The rest stay staged.
+    ///
+    /// # Errors
+    ///
+    /// Returns a serialization error.
+    pub fn truncate(&mut self, len: usize) -> SqliteResult<()> {
+        self.planned.truncate(len);
+        let mut bytes = 0_u64;
+        for (event, _) in &self.planned {
+            let size = serde_json::to_string(event)?.len() as u64;
+            bytes = bytes.saturating_add(size);
+        }
+        self.bytes = bytes;
+        Ok(())
+    }
+
     /// The number of planned events.
     ///
     /// The cap check of a cycle counts the stored bytes of this many rows

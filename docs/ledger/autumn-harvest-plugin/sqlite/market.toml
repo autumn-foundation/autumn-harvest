@@ -2,7 +2,14 @@
 # Each query is diesel on the SQLite control database. The scan reads diesel
 # as Postgres, so `backend` lists both.
 
-["Market::claim_row"]
+["Market::claim_page"]
+driver = "per_tick"
+backend = ["postgres", "sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["Market::take_candidate"]
 driver = "per_tick"
 backend = ["postgres", "sqlite"]
 kind = ["read", "write"]
