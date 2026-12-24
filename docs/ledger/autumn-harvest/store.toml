@@ -166,19 +166,12 @@ tables = ["harvest_events"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest/store.md"
 
-["load_history_since"]
-driver = "per_task"
-backend = ["postgres"]
-kind = ["read"]
-tables = ["harvest_events"]
-measured = "unmeasured"
-
 ["load_history_since_inflated"]
 driver = "per_task"
 backend = ["postgres"]
 kind = ["read"]
 tables = ["harvest_events"]
-measured = "unmeasured"
+measured = "docs/performance-claim-demand.md"
 plan = "docs/ledger/plans/autumn-harvest/store.md"
 
 ["load_history_undecoded"]

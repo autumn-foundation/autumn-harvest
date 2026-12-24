@@ -463,7 +463,8 @@ impl Worker {
                     shard,
                     Some(&mut *lean),
                 )
-                .await;
+                .await
+                .rows;
             if claimed == 0 {
                 idle = true;
                 break;

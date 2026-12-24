@@ -1910,36 +1910,21 @@ pub async fn load_history_since(
     exec_id: ExecutionId,
     from_event_id: i32,
 ) -> HarvestResult<EventHistory> {
-    use crate::models::HarvestEvent;
-
-    let rows: Vec<HarvestEvent> = harvest_events::table
-        .filter(harvest_events::workflow_exec_id.eq(exec_id.as_uuid()))
-        .filter(harvest_events::event_id.ge(from_event_id))
-        .order(harvest_events::event_id.asc())
-        .load(conn)
-        .await
-        .map_err(crate::error::database_error)?;
-
-    let next_event_id = rows
-        .last()
-        .map_or(from_event_id, |r| r.event_id.saturating_add(1));
-
-    let events = rows
-        .into_iter()
-        .map(|row| (*DEFAULT_PAYLOAD_CODECS).decode_event(row.event_data))
-        .collect::<Result<Vec<WorkflowEvent>, _>>()?;
-
-    Ok(EventHistory {
-        exec_id,
-        events,
-        next_event_id,
-    })
+    load_history_since_inflated(conn, exec_id, from_event_id, &DEFAULT_PAYLOAD_CODECS, None).await
 }
 
 /// Delta-load companion to [`load_history_inflated`] (issue #524): load events
 /// with `event_id >= from_event_id`, inflating offloaded payloads before decode.
 ///
-/// When `offloader` is `None` this delegates verbatim to [`load_history_since`].
+/// With no `offloader`, no payload is inflated.
+///
+/// The query has an upper bound that keeps every row. It is there for the
+/// planner. A generic plan of one lower bound assumes that a third of the
+/// history matches. A resident decision reads one or two new events, so the
+/// generic plan then looks worse than a plan with the bind values. Postgres
+/// thus planned the statement again on every call. A range with two bounds
+/// has a small default estimate, and Postgres keeps the generic plan. See
+/// `docs/performance-claim-demand.md`.
 ///
 /// # Errors
 ///
@@ -1958,6 +1943,7 @@ pub async fn load_history_since_inflated(
     let rows: Vec<HarvestEvent> = harvest_events::table
         .filter(harvest_events::workflow_exec_id.eq(exec_id.as_uuid()))
         .filter(harvest_events::event_id.ge(from_event_id))
+        .filter(harvest_events::event_id.le(i32::MAX))
         .order(harvest_events::event_id.asc())
         .load(conn)
         .await

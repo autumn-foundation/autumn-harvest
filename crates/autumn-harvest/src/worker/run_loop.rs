@@ -675,7 +675,8 @@ impl Worker {
     /// `tokio::select!` on all per-shard listeners before the next full scan.
     /// A shard without a listener falls back to a `poll_interval` sleep.
     ///
-    /// A successful Postgres claim wakes one follower through `more_work`.
+    /// A Postgres claim that a peer can add to wakes one follower through
+    /// `more_work`.
     /// See [`Self::run_claim_followers`].
     async fn run_poll_loop_multi(
         &self,
@@ -733,7 +734,7 @@ impl Worker {
                     )
                     .await
                 } else {
-                    let claimed = self
+                    let polled = self
                         .poll_once(
                             &shard_targets[idx].1,
                             shard_acquire_bound(true, self.config.poll_interval),
@@ -741,10 +742,10 @@ impl Worker {
                             Some(&mut lean[idx]),
                         )
                         .await;
-                    if claimed > 0 {
+                    if polled.wakes_peer {
                         more_work.notify_one();
                     }
-                    claimed
+                    polled.rows
                 };
                 if dispatched > 0 {
                     any_claimed = true;

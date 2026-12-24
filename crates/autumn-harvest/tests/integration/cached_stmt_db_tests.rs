@@ -12,7 +12,8 @@
 //! - a load of `WorkflowExecution` by primary key is cached,
 //! - a lookup of `WorkflowExecution` by key is not, because its generic plan
 //!   cannot use the partial index of the active key,
-//! - the hot engine statements of the claim path are cached, and
+//! - the hot engine statements of the claim path are cached,
+//! - the read of new events keeps its generic plan, and
 //! - a cached statement with named columns survives an added column.
 
 use autumn_harvest::cached_stmt::CachePreparedDsl as _;
@@ -351,4 +352,54 @@ async fn a_failed_claim_begin_batch_leaves_no_open_transaction() {
             .await
             .expect("commit the claim transaction");
     }
+}
+
+#[derive(diesel::QueryableByName)]
+struct PlanCounts {
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    generic_plans: i64,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    custom_plans: i64,
+}
+
+/// A resident decision reads the events after its last one. That tail is
+/// short, so a plan with the bind values looks cheap. A generic plan of one
+/// lower bound assumes a third of the history. Postgres then plans the
+/// statement again on every call. The upper bound keeps the generic plan.
+#[tokio::test]
+async fn the_read_of_new_events_is_not_planned_on_every_call() {
+    let mut db = connect().await;
+    let conn = &mut db.conn;
+    conn.batch_execute(
+        "SET session_replication_role = replica;
+         INSERT INTO harvest_events (workflow_exec_id, event_id, event_type, event_data)
+         SELECT md5(w::text)::uuid, e, 'ActivityStarted',
+                '{\"type\": \"ActivityStarted\"}'::jsonb
+           FROM generate_series(1, 2000) w, generate_series(0, 10) e;
+         SET session_replication_role = origin;
+         ANALYZE harvest_events;",
+    )
+    .await
+    .expect("seed the history rows");
+
+    let exec = autumn_harvest::types::ExecutionId::new();
+    for _ in 0..20 {
+        let tail = autumn_harvest::store::load_history_since(conn, exec, 10)
+            .await
+            .expect("read the new events");
+        assert!(tail.events.is_empty());
+        assert_eq!(tail.next_event_id, 10);
+    }
+    let plans: PlanCounts = diesel::sql_query(
+        "SELECT generic_plans, custom_plans FROM pg_prepared_statements
+          WHERE statement LIKE 'SELECT \"harvest_events\"%\"event_id\" >=%'",
+    )
+    .get_result(conn)
+    .await
+    .expect("one prepared statement reads the new events");
+    assert_eq!(
+        (plans.custom_plans, plans.generic_plans),
+        (5, 15),
+        "Postgres plans the first five calls, then keeps the generic plan"
+    );
 }

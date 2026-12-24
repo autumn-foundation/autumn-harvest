@@ -105,7 +105,9 @@ pub struct Worker {
     pub(super) decider_capacity: Arc<tokio::sync::Notify>,
     /// Wakes the leader's idle wait when a workflow task of this worker ends
     /// (issue #2418). Its commit is visible, so the wake does not settle.
-    /// It also cuts a running settle short. See [`Worker::settle`].
+    /// It also cuts a running settle short. See [`Worker::settle`]. A
+    /// follower that stops with rows left uses it too. See
+    /// [`Worker::hand_over_to_leader`].
     pub(super) decision_done: Arc<tokio::sync::Notify>,
     /// The end of a settle that `decision_done` cut short (issue #2418).
     /// The leader owes one poll at that instant.

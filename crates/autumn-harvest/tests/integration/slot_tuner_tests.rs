@@ -431,8 +431,9 @@ async fn an_idle_tuned_worker_with_batch_claims_shows_no_slot_in_use() {
     let registry = build_registry(telemetry);
     let pool = build_pool(&db_url);
 
-    // Ten workflow permits, four activity permits and two claim loops give
-    // each poll a batch of two rows. It holds two permits of each kind.
+    // Ten workflow permits and four activity permits give each poll a batch
+    // of two rows. A tuned worker leaves one permit of each kind free, and
+    // three usable permits round down to two.
     let mut cfg = runtime_config("slot-tuner-batch-worker", Some(SlotTunerConfig::new(2, 40)));
     cfg.claim_batch_max = std::num::NonZeroU8::new(4);
     cfg.poll_interval = Duration::from_millis(5);

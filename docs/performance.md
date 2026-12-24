@@ -76,7 +76,13 @@ saturated-activity gate.
   of 10,153 claim statements, and the `throughput` cell gains 1.17 times.
   See [the lean claim tier](performance-claim-lean-tier.md) and
   [Lean claim](operations/claim-lean.md).
-* **A claim loop takes its share of the free slots in one statement**
+* **One claim takes every free slot, up to eight, and a second claim loop
+  runs on demand.** Two loops used to split one batch into two statements. A
+  short read of new events also keeps its cached plan now. A default
+  worker gains 1.14 times at 1 ms of round trip and 1.07 times on loopback.
+  A worker with 64 workflow slots does not change. See
+  [claim demand](performance-claim-demand.md).
+* **A claim loop takes several free slots in one statement**
   (`claim_batch_max`, on by default, cap 8). A batch claim sends no lean
   form. Against the lean single claim, a cap of 4 gives 1.07 to 1.09 times
   the throughput of the `throughput` cell at 4, 32 and 64 workflows in
@@ -1947,10 +1953,15 @@ fits one claim in flight at a time. A worker now runs up to
 ### Mechanism
 
 - The poll loop is the **leader**. It keeps the listener, the timer and the
-  capacity wake. After a successful Postgres claim it wakes one follower.
-- A **follower** claims until a claim returns nothing. It wakes one more
-  follower after each success. It has no timer and no listener, so an idle
-  worker polls at the single-loop rate.
+  capacity wake. After a Postgres claim that wants a peer it wakes one
+  follower.
+- A **follower** claims until a claim wants no peer. It wakes one more
+  follower after each other claim. It has no timer and no listener, so an
+  idle worker polls at the single-loop rate.
+- With one row per claim, each claim that finds a row wants a peer. That is
+  the rule that this section measures. A batch claim wants one only while
+  half a batch of slots is free. See
+  [claim demand](performance-claim-demand.md).
 - Each loop takes its own permits before it claims, so the loops never
   claim past the local slots.
 - The claim statement does not change. Two loops can take rows slightly out

@@ -514,7 +514,7 @@ impl Worker {
         };
         // The caller holds the lean state, as a claim loop does. So a
         // simulated claim sends the form that a claim of `run` sends.
-        let claimed = self.poll_once(pool, None, shard, lean).await > 0;
+        let claimed = self.poll_once(pool, None, shard, lean).await.rows > 0;
         // A closed tracker waits for every body that it holds. It then
         // reopens, so the next poll can spawn again.
         self.dispatched.tracker.close();

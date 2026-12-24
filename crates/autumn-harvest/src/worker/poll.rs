@@ -112,6 +112,24 @@ pub(super) enum PollRole {
     Follower,
 }
 
+/// The result of one Postgres poll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Polled {
+    /// The rows that the poll claimed and dispatched.
+    pub(super) rows: u32,
+    /// Whether one more claim loop can add a useful claim now. See
+    /// [`claim_wakes_peer`](super::activity_gates::claim_wakes_peer).
+    pub(super) wakes_peer: bool,
+}
+
+impl Polled {
+    /// A poll that dispatched nothing.
+    pub(super) const NOTHING: Self = Self {
+        rows: 0,
+        wakes_peer: false,
+    };
+}
+
 /// Whether a follower claims on one target through Postgres.
 ///
 /// The follower claims only where the leader polls Postgres. An unverified

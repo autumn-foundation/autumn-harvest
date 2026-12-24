@@ -7,7 +7,7 @@ use super::abandoned_dispatch::{
     records_abandoned_dispatches, terminal_pre_outcome_events_from_commands,
 };
 use super::activity_enqueue::suspension_needs_savepoint;
-use super::activity_gates::{batch_claim_kind, claim_batch_share};
+use super::activity_gates::{batch_claim_kind, claim_batch_size, claim_wakes_peer};
 use super::activity_run::{
     CIRCUIT_DEFER_MAX, CIRCUIT_DEFER_MIN, CIRCUIT_DEFER_UNSCHEDULED, circuit_defer_delay,
     execute_activity_future_with_cancellation,
@@ -120,9 +120,9 @@ use super::owner_wakes::{OWNER_HINTS_MAX, OwnerHints};
 use super::persist_timing::claim_kind;
 use super::poll::{
     CapacityPermit, LoopLean, OWNER_SCAN_SAFETY_MIN, OWNER_TAKE_BACKOFF_MAX, PollAdmission,
-    PollPermits, ReferenceOutcome, claim_loops_fill_pool, decider_gate, dispatch_kind_admitted,
-    dispatch_kind_within_share, follower_polls_postgres, keep_lean_skip, next_reconcile_cursor,
-    poll_admission, reference_outcome,
+    PollPermits, Polled, ReferenceOutcome, claim_loops_fill_pool, decider_gate,
+    dispatch_kind_admitted, dispatch_kind_within_share, follower_polls_postgres, keep_lean_skip,
+    next_reconcile_cursor, poll_admission, reference_outcome,
 };
 use super::pool_gauges::{
     POLLERS_BY_RECORDER, POOL_GAUGES, PollerGuard, PoolGaugeChange, pool_gauge_update,
@@ -4223,7 +4223,7 @@ async fn a_single_shard_claim_is_bounded_and_counted() {
     )
     .await
     .expect("a claim must not hang past the pool bound");
-    assert_eq!(claimed, 0);
+    assert_eq!(claimed.rows, 0);
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "{:?}",
@@ -4275,7 +4275,7 @@ async fn a_claim_on_a_pool_without_timeouts_uses_the_default_bound() {
     )
     .await
     .expect("a claim must not wait without limit");
-    assert_eq!(claimed, 0);
+    assert_eq!(claimed.rows, 0);
     assert!(started.elapsed() >= crate::pool::DEFAULT_ACQUIRE_TIMEOUT);
     assert_eq!(*sink.0.lock().expect("lock"), vec!["claim".to_owned()]);
 }
@@ -15123,18 +15123,60 @@ async fn returned_batch_permits_wake_only_current_waiters() {
     );
 }
 
+/// A claim takes the smaller free count of the kinds that it may claim.
 #[test]
-fn a_batch_takes_its_share_of_the_admitted_kinds() {
-    assert_eq!(claim_batch_share(8, 16, 2, 8), 4, "the smaller share");
-    assert_eq!(claim_batch_share(0, 16, 2, 8), 8, "a kind with no permit");
-    assert_eq!(claim_batch_share(0, 16, 2, 4), 4, "capped at the max");
-    assert_eq!(claim_batch_share(5, 15, 2, 8), 3, "a share rounds up");
-    assert_eq!(claim_batch_share(1, 16, 2, 8), 1);
-    assert_eq!(claim_batch_share(0, 0, 2, 8), 1);
-    assert_eq!(
-        claim_batch_share(9, 9, 0, 8),
-        8,
-        "no loop count reads as one"
+fn a_batch_claim_takes_every_free_permit_up_to_its_cap() {
+    assert_eq!(claim_batch_size(8, 16, 8), 8, "the smaller count");
+    assert_eq!(claim_batch_size(5, 15, 8), 5);
+    assert_eq!(claim_batch_size(0, 16, 8), 8, "a kind with no permit");
+    assert_eq!(claim_batch_size(3, 0, 8), 3, "a kind with no permit");
+    assert_eq!(claim_batch_size(0, 16, 4), 4, "capped at the max");
+    assert_eq!(claim_batch_size(1, 16, 8), 1);
+    assert_eq!(claim_batch_size(0, 0, 8), 1);
+    assert_eq!(claim_batch_size(9, 9, 0), 1, "a cap of zero reads as one");
+}
+
+/// A second claim loop wakes only when it can add a useful claim.
+#[test]
+fn a_claim_wakes_a_peer_only_with_half_a_batch_of_free_permits() {
+    // One row per claim: each success wakes a loop, as before batches.
+    for cap in [0, 1] {
+        assert!(claim_wakes_peer(1, 0, cap));
+        assert!(!claim_wakes_peer(0, 50, cap), "an empty claim");
+    }
+    assert!(claim_wakes_peer(8, 4, 8));
+    assert!(!claim_wakes_peer(8, 3, 8), "too few permits");
+    // A short batch does not show that the queue is empty.
+    assert!(claim_wakes_peer(1, 50, 8));
+    assert!(!claim_wakes_peer(1, 3, 8), "too few permits");
+    assert!(!claim_wakes_peer(0, 50, 8), "an empty batch");
+    // The floor follows the cap.
+    assert!(claim_wakes_peer(4, 2, 4));
+    assert!(claim_wakes_peer(2, 1, 2));
+    assert!(!claim_wakes_peer(2, 0, 2));
+}
+
+/// A follower that stops with rows left makes the leader poll once more. The
+/// leader can sit in an idle wait that a released permit does not end.
+#[tokio::test]
+async fn a_follower_that_stops_for_permits_hands_over_to_the_leader() {
+    let worker = Worker::new(
+        default_runtime_config(),
+        std::sync::Arc::new(HandlerRegistry::new(vec![], vec![])),
+    )
+    .expect("worker builds");
+    let leader_polls =
+        || futures::FutureExt::now_or_never(worker.decision_done.notified()).is_some();
+    let polled = |rows, wakes_peer| Polled { rows, wakes_peer };
+
+    worker.hand_over_to_leader(polled(2, false));
+    assert!(leader_polls(), "few permits left: the leader takes over");
+    worker.hand_over_to_leader(polled(8, true));
+    assert!(!leader_polls(), "the follower claims on");
+    worker.hand_over_to_leader(Polled::NOTHING);
+    assert!(
+        !leader_polls(),
+        "an empty claim leaves nothing to take over"
     );
 }
 
@@ -15253,20 +15295,31 @@ fn a_worker_batches_only_with_the_knob_and_no_one_row_feature() {
     let on = |cfg: &mut WorkerRuntimeConfig| cfg.claim_batch_max = std::num::NonZeroU8::new(8);
     assert_eq!(
         build(on).claim_batch_rows(false),
-        4,
-        "half of ten workflow permits is 5, and a batch of 5 rows claims 4"
+        8,
+        "ten free workflow permits, capped at the largest batch"
     );
-    // A loop holds no permit that its batch cannot use. A share of 3
-    // claims a batch of 2, so the loop takes 2.
+    // A loop holds no permit that its batch cannot use. Six free permits
+    // claim a batch of 4, so the loop takes 4.
     let six = |cfg: &mut WorkerRuntimeConfig| {
         cfg.max_concurrent_workflows = 6;
         cfg.claim_batch_max = std::num::NonZeroU8::new(8);
     };
-    assert_eq!(build(six).claim_batch_rows(false), 2, "half of six");
+    assert_eq!(build(six).claim_batch_rows(false), 4, "six rounds down");
+    // The slot tuner needs a free permit to shrink an idle pool.
+    let four_tuned = |cfg: &mut WorkerRuntimeConfig| {
+        cfg.max_concurrent_workflows = 4;
+        cfg.claim_batch_max = std::num::NonZeroU8::new(8);
+        cfg.slot_tuner = Some(crate::slot_tuner::SlotTunerConfig::new(2, 4));
+    };
+    assert_eq!(
+        build(four_tuned).claim_batch_rows(false),
+        2,
+        "a tuned worker leaves one permit free, and three round down"
+    );
     assert_eq!(
         build(on).claim_batch_rows(true),
         8,
-        "half of twenty, capped"
+        "twenty free activity permits, capped"
     );
     let wide = |cfg: &mut WorkerRuntimeConfig| {
         cfg.max_concurrent_activities = 500;
@@ -15296,8 +15349,7 @@ fn a_worker_batches_only_with_the_knob_and_no_one_row_feature() {
 
 /// A worker from `WorkerConfig::default()` claims in batches. The
 /// conversion to the runtime config carries the default cap. With the
-/// default 20 and 50 permits and two claim loops, each loop asks for the
-/// cap. `with_claim_batch_max(1)` gives one row per claim.
+/// default 20 and 50 permits, a claim asks for the cap. `with_claim_batch_max(1)` gives one row per claim.
 #[test]
 fn a_worker_from_the_default_config_claims_in_batches() {
     // `Worker::new` reads the global dispatch slots. A test that installs a
@@ -15325,12 +15377,12 @@ fn a_worker_from_the_default_config_claims_in_batches() {
     assert_eq!(
         worker.claim_batch_rows(false),
         8,
-        "a share of ten workflow permits, capped at the default"
+        "twenty workflow permits, capped at the default"
     );
     assert_eq!(
         worker.claim_batch_rows(true),
         8,
-        "a share of twenty-five activity permits, capped at the default"
+        "fifty activity permits, capped at the default"
     );
 
     let (shape, worker) = build(WorkerConfig::default().with_claim_batch_max(4));

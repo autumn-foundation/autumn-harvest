@@ -52,7 +52,7 @@ Walks through recorded `WorkflowEvent`s during replay:
 - Receives shutdown signal or polls task queue
 - Claims tasks via `SELECT ... FOR UPDATE SKIP LOCKED`
 - Runs up to `max_concurrent_claims` claims at once (default 2): a leader
-  poll loop plus followers that claim only while claims return work
+  poll loop plus followers that claim only while a claim can add rows
 - Optional `claim_slots_per_shard` caps the claims that run at once on one
   shard, across the fleet. A claim that gets no slot tries its next shard.
   See `docs/operations/claim-slots.md`

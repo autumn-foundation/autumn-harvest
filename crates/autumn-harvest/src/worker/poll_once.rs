@@ -1,6 +1,6 @@
 //! One poll pass, batch claims and the dispatch of one task.
 
-use super::activity_gates::{batch_claim_kind, claim_batch_share};
+use super::activity_gates::{batch_claim_kind, claim_batch_size, claim_wakes_peer};
 use super::attempt_support::{SITE_CLAIM, begin_quarantine_strikes, settle_quarantine_strikes};
 use super::capability_miss::capability_miss_fleet_stale_secs;
 #[cfg(feature = "db")]
@@ -12,8 +12,8 @@ use super::dispatch_loop::{DispatchReservation, LiveClaim, UnstartedClaim};
 use super::escalation::CapabilityMissPolicy;
 use super::local_activity::effective_workflow_task_timeout;
 use super::poll::{
-    AckGatedChannel, CapacityPermit, LoopLean, PollAdmission, PollPermits, PollRole, decider_gate,
-    keep_lean_skip,
+    AckGatedChannel, CapacityPermit, LoopLean, PollAdmission, PollPermits, PollRole, Polled,
+    decider_gate, keep_lean_skip,
 };
 use super::quarantine::{
     quarantine_workflow_task_timeout_owned, workflow_task_timeout_metric_names,
@@ -34,9 +34,10 @@ impl Worker {
     /// Execute a single poll iteration.
     ///
     /// Claims one task of a kind with a free permit, or a batch, and
-    /// dispatches it. Returns the number of dispatched tasks: `0` when no
-    /// permit is free, no task is claimable, or the claim fails. The caller
-    /// then waits (issue #1787).
+    /// dispatches it. Returns the number of dispatched tasks, and whether one
+    /// more claim loop can help. The number is `0` when no permit is free, no
+    /// task is claimable, or the claim fails. The caller then waits (issue
+    /// #1787).
     ///
     /// `acquire_bound` caps the pool acquisition. `None` on the single-shard
     /// path uses the pool's own bound (issue #1788). `Some(poll_interval)`
@@ -54,7 +55,7 @@ impl Worker {
         acquire_bound: Option<Duration>,
         shard: Option<crate::types::ShardId>,
         lean: Option<&mut LoopLean>,
-    ) -> u32 {
+    ) -> Polled {
         self.poll_once_as(PollRole::Leader, pool, acquire_bound, shard, lean)
             .await
     }
@@ -83,7 +84,7 @@ impl Worker {
         acquire_bound: Option<Duration>,
         shard: Option<crate::types::ShardId>,
         lean: Option<&mut LoopLean>,
-    ) -> u32 {
+    ) -> Polled {
         let mut lean = self.poll_lean(lean);
         // Claim only against a free local permit (issue #1787). See
         // [`poll_admission`]. The read honors dispatch-channel reservations.
@@ -95,10 +96,11 @@ impl Worker {
         // workflow permit.
         let owned = self.owned_claim(shard);
         let decider_runs = owned.is_some() && self.decider_runs_on(shard);
-        let batch_rows = if owned.is_none() || decider_runs {
-            self.claim_batch_rows(decider_runs)
+        let batches = owned.is_none() || decider_runs;
+        let (batch_cap, batch_rows) = if batches {
+            (self.claim_batch_cap(), self.claim_batch_rows(decider_runs))
         } else {
-            1
+            (1, 1)
         };
         let mut permits = PollPermits::acquire_up_to(
             if decider_runs {
@@ -118,7 +120,7 @@ impl Worker {
             admission
         });
         let kind = match admission {
-            PollAdmission::Saturated => return 0,
+            PollAdmission::Saturated => return Polled::NOTHING,
             PollAdmission::Any => None,
             PollAdmission::Only(kind) => Some(kind),
         };
@@ -133,7 +135,7 @@ impl Worker {
                         .record_db_pool_acquire_timeout(SITE_CLAIM);
                 }
                 tracing::error!(error = %e, "failed to get connection from pool");
-                return 0;
+                return Polled::NOTHING;
             }
         };
 
@@ -209,7 +211,7 @@ impl Worker {
                 // Every queue shares the slots of the shard. So a miss on one
                 // queue ends the poll, and the loop tries its next target.
                 let Some(claimed) = self.slotted(shard, claimed) else {
-                    return 0;
+                    return Polled::NOTHING;
                 };
                 self.record_claim(shard, claim_started, &claimed);
                 match claimed {
@@ -222,7 +224,9 @@ impl Worker {
                         );
                         let permit = permits.take(&task.task_type);
                         self.dispatch_task(task, pool, shard, None, permit, None);
-                        return 1;
+                        // Queue weights claim one row, so a success always
+                        // wakes a peer.
+                        return self.polled(1, decider_runs, batch_cap);
                     }
                     Ok(None) => {
                         // Nothing in this queue; try the next in the permutation.
@@ -241,7 +245,7 @@ impl Worker {
             if role == PollRole::Leader {
                 self.emit_throttle_metrics(&mut conn).await;
             }
-            return 0;
+            return Polled::NOTHING;
         }
 
         if let Some(batch) = queue::ClaimBatch::at_most(permits.rows()) {
@@ -253,6 +257,8 @@ impl Worker {
                     shard,
                     kind,
                     batch,
+                    batch_cap,
+                    decider_runs,
                     &mut permits,
                     circuit_breaker_activities,
                     &exclusions,
@@ -292,7 +298,7 @@ impl Worker {
         // A slot miss returns `0` with no throttle check. The caller then
         // tries its next claim target.
         let Some(claimed) = self.slotted(shard, claimed) else {
-            return 0;
+            return Polled::NOTHING;
         };
         self.record_claim(shard, claim_started, &claimed);
         match claimed {
@@ -310,33 +316,54 @@ impl Worker {
                 // #1787) and the short permit wait after the claim.
                 let permit = permits.take(&task.task_type);
                 self.dispatch_task(task, pool, shard, None, permit, None);
-                1
+                // The permit of the other kind goes back first, so the wake
+                // rule sees it as free.
+                permits.release();
+                self.polled(1, decider_runs, batch_cap)
             }
             Ok(None) => {
                 if role == PollRole::Leader {
                     self.emit_throttle_metrics(&mut conn).await;
                 }
-                0
+                Polled::NOTHING
             }
             Err(e) => {
                 tracing::error!(error = %e, "failed to claim task");
-                0
+                Polled::NOTHING
             }
         }
     }
 
-    /// The permits per kind that one claim may hold. It is the share of the
-    /// free permits, capped at the configured [`claim_batch_max`]. It
-    /// then rounds down to a batch size of 2, 4 or 8. It is `1` when a claim
-    /// must take one row.
+    /// The result of a poll that claimed `claimed` rows.
     ///
-    /// Each claim loop takes its share, so one loop does not hold the
-    /// permits of a peer loop across its claim. A batch claims 2, 4 or 8
-    /// rows, so a share of 5 claims 4. The loop then takes 4 permits, not 5.
-    /// A permit that no row can use stays free for the peer loop.
+    /// Call it after the claim gave back the permits that it did not use. See
+    /// [`claim_wakes_peer`].
+    fn polled(&self, claimed: usize, activities_only: bool, cap: usize) -> Polled {
+        let (workflow, activity) = self.free_claim_permits(activities_only);
+        Polled {
+            rows: u32::try_from(claimed).unwrap_or(u32::MAX),
+            wakes_peer: claim_wakes_peer(claimed, workflow.max(activity), cap),
+        }
+    }
+
+    /// The free permits of each kind that a claim may use: workflow, then
+    /// activity.
+    fn free_claim_permits(&self, activities_only: bool) -> (usize, usize) {
+        let workflow = if activities_only {
+            0
+        } else {
+            Self::free_permits(&self.workflow_semaphore, &self.dispatch_reserved_workflow)
+        };
+        let activity =
+            Self::free_permits(&self.activity_semaphore, &self.dispatch_reserved_activity);
+        (workflow, activity)
+    }
+
+    /// The most rows of one claim of this worker: 8 at most, or `1` when each
+    /// claim must take one row. The configured cap is [`claim_batch_max`].
     ///
     /// [`claim_batch_max`]: super::config::WorkerRuntimeConfig::claim_batch_max
-    pub(super) fn claim_batch_rows(&self, activities_only: bool) -> usize {
+    fn claim_batch_cap(&self) -> usize {
         let Some(max) = self.config.claim_batch_max else {
             return 1;
         };
@@ -350,20 +377,27 @@ impl Worker {
         if one_row {
             return 1;
         }
-        let workflow = if activities_only {
-            0
-        } else {
-            Self::free_permits(&self.workflow_semaphore, &self.dispatch_reserved_workflow)
-        };
-        let activity =
-            Self::free_permits(&self.activity_semaphore, &self.dispatch_reserved_activity);
-        let share = claim_batch_share(
-            workflow,
-            activity,
-            self.config.max_concurrent_claims,
-            usize::from(max.get()).min(queue::ClaimBatch::Eight.rows()),
-        );
-        queue::ClaimBatch::at_most(share).map_or(1, queue::ClaimBatch::rows)
+        queue::ClaimBatch::at_most(usize::from(max.get())).map_or(1, queue::ClaimBatch::rows)
+    }
+
+    /// The permits per kind that one claim may hold. It is the free permits
+    /// of the scarcer kind, capped at [`Self::claim_batch_cap`]. It then
+    /// rounds down to a batch size of 2, 4 or 8. It is `1` when a claim must
+    /// take one row.
+    ///
+    /// A batch claims 2, 4 or 8 rows, so 5 free permits claim 4. The loop
+    /// then takes 4 permits, not 5. A permit that no row can use stays free.
+    ///
+    /// With a slot tuner, the claim leaves one permit of each kind free. The
+    /// tuner shrinks a pool with a free permit. When a poll holds them all,
+    /// the shrink queues for one. The slot gauges then read that permit as a
+    /// slot in use until the next tick.
+    pub(super) fn claim_batch_rows(&self, activities_only: bool) -> usize {
+        let (workflow, activity) = self.free_claim_permits(activities_only);
+        let tuned = self.config.slot_tuner.is_some();
+        let usable = |free: usize| if tuned && free > 1 { free - 1 } else { free };
+        let rows = claim_batch_size(usable(workflow), usable(activity), self.claim_batch_cap());
+        queue::ClaimBatch::at_most(rows).map_or(1, queue::ClaimBatch::rows)
     }
 
     /// One batch claim of [`Self::poll_once_as`]. Each claimed row takes one
@@ -377,10 +411,12 @@ impl Worker {
         shard: Option<crate::types::ShardId>,
         kind: Option<queue::TaskType>,
         batch: queue::ClaimBatch,
+        batch_cap: usize,
+        activities_only: bool,
         permits: &mut PollPermits,
         circuit_breaker_activities: &[String],
         exclusions: &[String],
-    ) -> u32 {
+    ) -> Polled {
         let slots = self.claim_slots();
         let claim_started = std::time::Instant::now();
         let claimed = self
@@ -404,7 +440,7 @@ impl Worker {
             Ok(queue::SlottedBatch::NoSlot) => {
                 self.record_claim_slot_miss(shard);
                 self.return_batch_permits(permits);
-                return 0;
+                return Polled::NOTHING;
             }
             Ok(queue::SlottedBatch::Claimed(tasks)) => {
                 batch_claim_kind(tasks.iter().map(|task| task.task_type.as_str()))
@@ -415,7 +451,7 @@ impl Worker {
         self.record_claim_kind(shard, claim_started, claim_kind);
         match claimed {
             Ok(queue::SlottedBatch::Claimed(tasks)) => {
-                let dispatched = u32::try_from(tasks.len()).unwrap_or(u32::MAX);
+                let claimed = tasks.len();
                 for task in tasks {
                     tracing::debug!(
                         task_id = %task.id,
@@ -427,19 +463,19 @@ impl Worker {
                     self.dispatch_task(task, pool, shard, None, permit, None);
                 }
                 self.return_batch_permits(permits);
-                dispatched
+                self.polled(claimed, activities_only, batch_cap)
             }
             Ok(queue::SlottedBatch::Empty | queue::SlottedBatch::NoSlot) => {
                 self.return_batch_permits(permits);
                 if role == PollRole::Leader {
                     self.emit_throttle_metrics(conn).await;
                 }
-                0
+                Polled::NOTHING
             }
             Err(e) => {
                 self.return_batch_permits(permits);
                 tracing::error!(error = %e, "failed to claim tasks");
-                0
+                Polled::NOTHING
             }
         }
     }

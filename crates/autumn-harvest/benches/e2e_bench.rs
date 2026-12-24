@@ -339,12 +339,15 @@ fn print_environment(capacity_ran: bool) {
     );
     println!("| Profile | `bench` (release) |");
     println!("| Harness | `crates/autumn-harvest/tests/integration/e2e_bench_support.rs` |");
+    let (workflow_slots, activity_slots) = e2e_bench_support::worker_slots(
+        std::env::var(e2e_bench_support::WORKER_SLOTS_ENV_VAR)
+            .ok()
+            .as_deref(),
+    );
     println!(
-        "| Workers | {} per shard in the matrix cells, {} concurrent workflows, {} concurrent \
-         activities |",
+        "| Workers | {} per shard in the matrix cells, {workflow_slots} concurrent workflows, \
+         {activity_slots} concurrent activities |",
         e2e_bench_support::WORKERS_PER_SHARD,
-        e2e_bench_support::MAX_CONCURRENT_WORKFLOWS,
-        e2e_bench_support::MAX_CONCURRENT_ACTIVITIES,
     );
     println!(
         "| Claim | {} claim loop(s) per worker, {} row(s) per claim statement (`{}`) |",
