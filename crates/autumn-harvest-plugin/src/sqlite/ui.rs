@@ -477,7 +477,14 @@ fn events_table(
     }
 }
 
-fn detail_body(exec: ExecutionId, detail: &Detail, actions: &RunActions<'_>) -> Markup {
+/// The body of the run page. `admin` says whether the caller sees the
+/// admin forms, as on Postgres.
+fn detail_body(
+    exec: ExecutionId,
+    detail: &Detail,
+    actions: &RunActions<'_>,
+    admin: bool,
+) -> Markup {
     let id = exec.to_string();
     let state = text(&detail.description.summary.state);
     html! {
@@ -486,7 +493,7 @@ fn detail_body(exec: ExecutionId, detail: &Detail, actions: &RunActions<'_>) -> 
         @if let Some(message) = actions.flash {
             div.flash role="status" tabindex="-1" autofocus { (message) }
         }
-        (crate::ui::render_operator_actions(&id, state, false, actions.echo, SQLITE_FORMS))
+        (crate::ui::render_operator_actions(&id, state, admin, actions.echo, SQLITE_FORMS))
         (summary_card(exec, detail))
         @if let Some(input) = detail.shown.field("input") {
             (json_card("Input", input))
@@ -510,13 +517,12 @@ fn detail_body(exec: ExecutionId, detail: &Detail, actions: &RunActions<'_>) -> 
     }
 }
 
-/// The operator forms of the run page. The page serves each form but the
-/// agent answer, the reset and the update forms.
+/// The operator forms of the run page. The page serves each form.
 const SQLITE_FORMS: crate::ui::OperatorForms = crate::ui::OperatorForms {
     signal: true,
-    answers: false,
-    reset: false,
-    update: false,
+    answers: true,
+    reset: true,
+    update: true,
 };
 
 /// The action state of the run page: the flash of the last action and the
@@ -628,6 +634,8 @@ pub(super) async fn render_run(
 ) -> Result<Markup, HarvestSqliteError> {
     let exec = shown.exec;
     let mut detail = read_detail(handle, exec, shown.after).await?;
+    let caller = session.as_ref().map(|Extension(session)| session.clone());
+    let admin = crate::api::has_harvest_admin_access(&state.flags, caller).await;
     if let Some(codecs) = super::decode::decoder(state, session).await {
         let outcome = detail.shown.decode(&codecs);
         super::decode::audit_decoded_from(
@@ -643,7 +651,7 @@ pub(super) async fn render_run(
     Ok(layout_based(
         &format!("{} · Vantage", short_id(&exec.to_string())),
         shown.up,
-        &detail_body(exec, &detail, actions),
+        &detail_body(exec, &detail, actions, admin),
         shown.base,
     ))
 }

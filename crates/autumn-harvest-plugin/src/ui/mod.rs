@@ -60,8 +60,9 @@ pub(crate) use dead_letters_render::{
 #[cfg(feature = "sqlite")]
 pub(crate) use forms::{
     DeadLetterListParams, DeadLetterUiFilters, DeadLetterUiRow, ShardDeadLetterResult,
-    ShardWorkerResult, WorkerListParams, WorkflowActionEcho, WorkflowCancelForm, WorkflowPauseForm,
-    WorkflowSignalForm, WorkflowTerminateForm,
+    ShardWorkerResult, WorkerListParams, WorkflowActionEcho, WorkflowAnswerForm,
+    WorkflowCancelForm, WorkflowPauseForm, WorkflowResetForm, WorkflowSignalForm,
+    WorkflowTerminateForm, WorkflowTriggerUpdateForm,
 };
 #[cfg(feature = "sqlite")]
 pub(crate) use gates::{GATE_LIFT_UI_ROUTE, GATE_LIST_FROM_LIFT, render_gates_page};
@@ -91,8 +92,9 @@ pub(crate) use timeline::render_timeline_body;
 pub(crate) use workers::{PausedQueueScan, merge_paused_queue_banner_rows, workers_page};
 #[cfg(feature = "sqlite")]
 pub(crate) use workflow_actions::{
-    action_outcome, cancel_flash_message, pause_flash_message, resume_flash_message,
-    terminate_flash_message, workflow_redirect,
+    ANSWER_UI_ROUTE, action_outcome, answer_form_forbidden, answer_form_payload,
+    answer_refusal_message, cancel_flash_message, parse_reset_to_event_id, pause_flash_message,
+    resume_flash_message, terminate_flash_message, workflow_redirect,
 };
 #[cfg(feature = "sqlite")]
 pub(crate) use workflow_detail_render::{OperatorForms, render_operator_actions};

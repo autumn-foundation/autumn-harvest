@@ -148,6 +148,23 @@ async fn reset_workflow(
     }
 }
 
+/// Reset `exec` for the reset form of the run page. Return the new run, or
+/// the refusal as its audit summary and its JSON answer.
+pub(super) async fn reset_from_form(
+    handle: &HarvestSqlite,
+    exec: ExecutionId,
+    request: WorkflowResetRequest,
+) -> Result<ExecutionId, Box<(String, Response)>> {
+    let write = ResetRun::reset(exec, request, ResetForm::Workflow);
+    match settle(handle, write, ResetForm::Workflow).await? {
+        ResetAnswer::Reset(result) => Ok(result.new_exec_id),
+        ResetAnswer::Plan(_) => Err(Box::new((
+            "the reset returned a plan".to_owned(),
+            StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        ))),
+    }
+}
+
 const fn reset_row(target: &str) -> Audit<'_> {
     Audit {
         operation: OP_WORKFLOW_RESET,

@@ -2717,9 +2717,15 @@ it under `{path}/tenants/{key}/ui`:
   children, and its history in pages of 100 events. It links to the JSON
   routes and to the timeline. When an archiver is set, the `404` page of a
   missing run links an admin to its archive.
-- The action forms of the run page: cancel, terminate, pause, resume and
-  signal. Terminate needs an admin. Each form post goes back to the run
-  page with a flash, and audits with the source `ui`.
+- The action forms of the run page: cancel, terminate, pause, resume,
+  signal, reset, update and agent answer. Terminate and the answer form
+  need an admin, and only an admin sees the answer form. Each form post
+  goes back to the run page with a flash, and audits with the source `ui`.
+  A refused signal, reset, update or answer renders the page with the
+  typed values.
+- The update form runs the update in the request, as the update route of
+  this backend does. So the flash says that the update is admitted after
+  its handler ran. An update with no handler is refused on the page.
 - `ui/workflows/{id}/timeline`: the Gantt chart of the run.
 - `ui/workflows/{id}/archived-history`: the archived history of a run that
   retention removed, with its first 1,000 events. It is an admin page, and
@@ -2754,10 +2760,8 @@ of one run or one schedule reads the file that holds it. A form post
 passes the same-origin check and the #1802 mutation gate, as on Postgres.
 `maud` escapes every stored value.
 
-These Postgres pages do not serve here yet, and answer `501`: the build
-routing page, and the reset, update and agent answer forms of the run
-page.
-The shared navigation still links to the build routing page.
+The build routing page of Postgres does not serve here yet, and answers
+`501`. The shared navigation still links to it.
 
 ### Where the contract differs
 

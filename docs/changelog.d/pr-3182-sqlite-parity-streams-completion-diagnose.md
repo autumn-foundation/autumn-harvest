@@ -1627,5 +1627,7 @@ Postgres audit row and goes back to the list. `ui/assets/live.js` serves the
 live refresh script. The run history and backfill pages of a schedule serve
 too, with the shared Postgres page builders. The backfill form runs the
 backfill of the JSON route and writes its audit rows with the source `ui`.
-Tests: the workers, gate, live script and schedule drill-down tests of the
-`ui_parity` suite of `sqlite_plugin`.
+The run page now serves the reset, update and agent answer forms. The answer
+form goes through the checks of the answer routes, and only an admin sees
+it. Tests: the workers, gate, live script, schedule drill-down and run form
+tests of the `ui_parity` suite of `sqlite_plugin`.

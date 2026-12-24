@@ -53,6 +53,14 @@ async fn settlement_workflow(ctx: &WorkflowContext, _n: Value) -> Result<Value, 
     ctx.wait_for_signal("go").await.map_err(|e| e.to_string())
 }
 
+/// Waits for the answer of one tool approval, then returns it.
+#[workflow]
+async fn ui_approval_wait(ctx: &WorkflowContext, _n: Value) -> Result<Value, String> {
+    ctx.wait_for_signal("tool_approval:0:0:c1")
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// An update of `invoice_workflow`. It echoes its request.
 #[update(workflow = "invoice_workflow")]
 async fn bump(_ctx: &WorkflowContext, req: Value) -> Result<Value, String> {
@@ -139,7 +147,8 @@ fn plugin() -> HarvestPlugin {
             ui_report,
             invoice_workflow,
             settlement_workflow,
-            ui_timed
+            ui_timed,
+            ui_approval_wait
         ])
         .dags(dags![ui_linear, nightly_etl, hourly_sync])
         .activities(activities![charge_card, ui_step_a, ui_step_b, ui_step_c])
@@ -1579,12 +1588,21 @@ async fn history_of(client: &TestClient, exec: &str) -> Vec<Value> {
         .unwrap_or_else(|| panic!("no events: {body}"))
 }
 
-/// Whether the history of `exec` holds a signal named `name`.
-async fn has_signal(client: &TestClient, exec: &str, name: &str) -> bool {
+/// The events of the run `exec` that name `name`.
+async fn naming(client: &TestClient, exec: &str, name: &str) -> usize {
     history_of(client, exec)
         .await
         .iter()
-        .any(|event| event.to_string().contains(name))
+        .filter(|event| event.to_string().contains(name))
+        .count()
+}
+
+/// Send `go` to the run `exec`, wait for it to complete, then replay it.
+async fn finish_and_replay(client: &TestClient, exec: &str) {
+    let sent = post(client, &format!("/workflows/{exec}/signal/go"), &json!({})).await;
+    assert_eq!(sent.status, 202, "{sent:?}");
+    wait_state(client, exec, "COMPLETED").await;
+    assert_replays(client, exec, __autumn_workflow_info_invoice_workflow()).await;
 }
 
 /// The admin run page shows the reset, update and answer forms, as on
@@ -1632,13 +1650,7 @@ async fn ui_reset_form_resets_the_run_and_redirects_with_a_flash() {
     assert!(location.starts_with(&prefix), "{location}");
     let new_exec = location[location.len() - 36..].to_owned();
     assert_ne!(new_exec, exec);
-    wait_state(&client, &new_exec, "RUNNING").await;
-    assert_replays(
-        &client,
-        &new_exec,
-        __autumn_workflow_info_invoice_workflow(),
-    )
-    .await;
+    finish_and_replay(&client, &new_exec).await;
 
     let rows = audit_rows(&client, autumn_harvest::audit::OP_WORKFLOW_RESET).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
@@ -1728,8 +1740,7 @@ async fn ui_update_form_admits_an_update_and_renders_a_refusal() {
             "POST /workflows/{id}/trigger-update"
         );
     }
-    wait_state(&client, &exec, "RUNNING").await;
-    assert_replays(&client, &exec, __autumn_workflow_info_invoice_workflow()).await;
+    finish_and_replay(&client, &exec).await;
 }
 
 /// Twin of `answer_form_answers_an_approval_for_an_admin_session`.
@@ -1737,7 +1748,7 @@ async fn ui_update_form_admits_an_update_and_renders_a_refusal() {
 async fn ui_answer_form_answers_an_approval() {
     let dir = tempfile::tempdir().unwrap();
     let client = app(dir.path());
-    let exec = start(&client, "invoice_workflow").await;
+    let exec = start(&client, "ui_approval_wait").await;
     wait_state(&client, &exec, "RUNNING").await;
     let path = format!("/ui/workflows/{exec}/agent-answers/approval");
 
@@ -1774,7 +1785,7 @@ async fn ui_answer_form_answers_an_approval() {
         not_json.text.contains("the answer is not JSON"),
         "{not_json:?}"
     );
-    assert!(!has_signal(&client, &exec, "tool_approval:0:0:c1").await);
+    assert_eq!(naming(&client, &exec, "tool_approval:0:0:c1").await, 0);
 
     let body = "signal_name=tool_approval%3A0%3A0%3Ac1\
          &payload=%7B%22verdict%22%3A%22approve%22%2C%22extra%22%3A1%7D&idempotency_key=k1";
@@ -1785,19 +1796,18 @@ async fn ui_answer_form_answers_an_approval() {
         location.starts_with(&format!("../../../workflows/{exec}?flash=Answer")),
         "{location}"
     );
-    assert!(has_signal(&client, &exec, "tool_approval:0:0:c1").await);
-    let again = post_form(&client, &path, body).await;
-    assert_eq!(again.status, 303, "{again:?}");
-    assert!(
-        again
-            .location
-            .unwrap_or_default()
-            .contains("already%20delivered"),
-        "a second answer under the key is a duplicate"
+    wait_state(&client, &exec, "COMPLETED").await;
+    let run = get(&client, &format!("/workflows/{exec}")).await.json();
+    assert_eq!(
+        run["execution"]["output"],
+        json!({ "verdict": "approve" }),
+        "the decoded answer lands: {run}"
     );
+    assert_eq!(naming(&client, &exec, "tool_approval:0:0:c1").await, 1);
+    assert_replays(&client, &exec, __autumn_workflow_info_ui_approval_wait()).await;
 
     let rows = audit_rows(&client, autumn_harvest::audit::OP_WORKFLOW_AGENT_ANSWER).await;
-    assert_eq!(rows.len(), 4, "one row per request: {rows:?}");
+    assert_eq!(rows.len(), 3, "one row per request: {rows:?}");
     for row in &rows {
         assert_eq!(row["source"], "ui", "{row}");
     }

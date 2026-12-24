@@ -439,11 +439,11 @@ pub(super) async fn signal_workflow_ui(
 
 /// The route of the Vantage answer form, for the payload-decode audit of a
 /// re-rendered page.
-const ANSWER_UI_ROUTE: &str = "POST /ui/workflows/{id}/agent-answers/{kind}";
+pub const ANSWER_UI_ROUTE: &str = "POST /ui/workflows/{id}/agent-answers/{kind}";
 
 /// The payload of the answer form, or the message of a payload that is not
 /// JSON. An empty payload is an error, because each answer type needs a field.
-fn answer_form_payload(raw: &str) -> Result<serde_json::Value, String> {
+pub fn answer_form_payload(raw: &str) -> Result<serde_json::Value, String> {
     if raw.is_empty() {
         return Err("the answer is empty: give it as a JSON object".to_owned());
     }
@@ -452,7 +452,7 @@ fn answer_form_payload(raw: &str) -> Result<serde_json::Value, String> {
 
 /// The message of a refused answer: the `error` text of the answer route,
 /// or the `detail` text of a problem body.
-fn answer_refusal_message(status: axum::http::StatusCode, body: &serde_json::Value) -> String {
+pub fn answer_refusal_message(status: axum::http::StatusCode, body: &serde_json::Value) -> String {
     ["error", "detail"]
         .into_iter()
         .find_map(|field| body.get(field).and_then(serde_json::Value::as_str))
@@ -564,7 +564,7 @@ pub(super) async fn answer_workflow_ui(
 }
 
 /// The `403` for a caller without the admin grant on the answer form.
-fn answer_form_forbidden() -> axum::response::Response {
+pub fn answer_form_forbidden() -> axum::response::Response {
     (
         axum::http::StatusCode::FORBIDDEN,
         axum::Json(serde_json::json!({
@@ -595,7 +595,7 @@ fn answer_form_forbidden() -> axum::response::Response {
 /// Range and existence validation — does this event id exist on this
 /// execution — stays downstream in `validate_reset_point`. This function
 /// rejects only text that is not a whole number.
-pub(super) fn parse_reset_to_event_id(raw: &str) -> Result<i64, String> {
+pub fn parse_reset_to_event_id(raw: &str) -> Result<i64, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("event number is required".to_string());
