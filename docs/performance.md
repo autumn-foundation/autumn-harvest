@@ -3222,6 +3222,10 @@ standalone note rather than part of the claim-path attribution table above:
   agent loop (issue #1973). The replay is quadratic in the tool rounds. Each
   round serializes the whole request twice and clones the transcript twice.
   The two serializations are 55.5% of the replay at N=100. Baseline only.
+* [`docs/performance-agent-request-measure.md`](performance-agent-request-measure.md)
+  — the size check of each agent request. Each tool round encoded the whole
+  transcript two times to count its bytes: 55.43% of an `agent_loop` replay at
+  N=100.
 * [`docs/performance-durable-agent-replay.md`](performance-durable-agent-replay.md)
   — the replay of a durable `agent` run, one op per user message (issue
   #2263), measured with a fixed hash seed. Past the 200-message window an op
