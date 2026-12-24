@@ -1040,7 +1040,14 @@ the builds that may take them. With no market, the run waits.
 The serving process of a decision runs its user code.
 `SqliteRuntime::decide_remote` runs each local activity of the cycle. It
 resolves the defaults of each new activity from its own registry. The
-verdict carries the attempts and the frozen defaults.
+verdict carries the attempts and the frozen defaults. The first deadline of
+the run bounds each remote local attempt, as it bounds an inline attempt.
+That is the run deadline or the chain deadline. A recorded fork runs no
+local body that its record cannot serve. The decider applies the refusal
+rule of the settle to the history of the decision, before the body runs.
+Gap: the decider runs a local body before the driver checks the history
+caps of its batch. A batch that reaches a cap still fails the run, but the
+body has run. An inline cycle checks the caps first.
 `apply_remote_decision` appends them, so the driver needs no registration
 of either. The settle reads the clock of the driver, so a timer of the
 verdict counts from the settle. A suspended verdict that appends nothing

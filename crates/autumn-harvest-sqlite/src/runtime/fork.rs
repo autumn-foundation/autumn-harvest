@@ -554,7 +554,22 @@ pub(super) fn recorded_fork_refusal(
     outcome: &WorkflowOutcome,
     pending: &[WorkflowCommand],
 ) -> Option<String> {
-    if !matches!(fork_marker(history), Some((_, ForkEffects::Recorded))) {
+    let effects = fork_marker(history).map(|(_, effects)| effects);
+    fork_effects_refusal(effects, outcome, pending)
+}
+
+/// The refusal of [`recorded_fork_refusal`] for a run whose last fork
+/// marker has `effects`. `None` stands for a run with no marker.
+///
+/// The deciding process of a remote cycle reads the marker before the
+/// executor takes the history. It then refuses the same cycles before a
+/// local body runs.
+pub(super) fn fork_effects_refusal(
+    effects: Option<ForkEffects>,
+    outcome: &WorkflowOutcome,
+    pending: &[WorkflowCommand],
+) -> Option<String> {
+    if effects != Some(ForkEffects::Recorded) {
         return None;
     }
     recorded_outcome_refusal(outcome, pending).map(|command| {

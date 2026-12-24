@@ -283,9 +283,10 @@ enum AttemptEnd {
 ///
 /// The attempts follow the rules of an inline drive: they start after the
 /// failures that history records, and a backoff ends them. `deadline_at`
-/// is the run deadline of the decision. An attempt never starts past it,
-/// and an attempt that ends past it records nothing. The driver then ends
-/// the run `TIMED_OUT`. The serving process holds no write ledger of the
+/// is the first deadline of the decision: the run deadline or the chain
+/// deadline, as an inline attempt reads it. An attempt never starts past
+/// it, and an attempt that ends past it records nothing. The driver then
+/// ends the run `TIMED_OUT`. The serving process holds no write ledger of the
 /// file, so an attempt stages no write.
 pub(super) async fn record_local_attempts(
     exec: ExecutionId,

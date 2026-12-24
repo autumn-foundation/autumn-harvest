@@ -86,8 +86,15 @@ pub struct RemoteDecision {
     pub now: i64,
     /// The run timeout in milliseconds, if any.
     pub execution_timeout_ms: Option<i64>,
-    /// The run deadline in epoch milliseconds, if any.
+    /// The run deadline in epoch milliseconds, if any. The context of the
+    /// cycle reports it.
     pub deadline_at: Option<i64>,
+    /// The first deadline of the run in epoch milliseconds, if any. That is
+    /// the run deadline or the chain deadline. It bounds each local attempt
+    /// of the decision, as it bounds an inline attempt. A publish from an
+    /// older process has none, see [`Self::attempt_deadline`].
+    #[serde(default)]
+    pub first_deadline_at: Option<i64>,
     /// The sealed cell of the ambient context headers of the run. `None`
     /// for a run with no headers.
     #[serde(default)]
@@ -111,6 +118,19 @@ impl RemoteDecision {
             "{DECISION_PREFIX}{exec}:{tail_seq}:{}",
             uuid::Uuid::new_v4()
         )
+    }
+
+    /// The deadline that bounds each local attempt of this decision, in
+    /// epoch milliseconds.
+    ///
+    /// It is the first deadline of the run. A publish from an older process
+    /// carries only the run deadline, so that deadline bounds the attempts.
+    #[must_use]
+    pub const fn attempt_deadline(&self) -> Option<i64> {
+        match self.first_deadline_at {
+            Some(at) => Some(at),
+            None => self.deadline_at,
+        }
     }
 
     /// Whether `task_id` names a decision.

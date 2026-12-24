@@ -669,3 +669,200 @@ async fn a_pause_while_a_local_decision_is_out_keeps_its_attempts() {
     let history = rt.load_history(exec).unwrap();
     assert_replays("local_pause_flow", local_pause_flow_info().handler, history).await;
 }
+
+/// The count of the bodies of [`fork_probe`] that ran.
+static FORK_PROBES: AtomicU32 = AtomicU32::new(0);
+
+/// A local activity that only the decider registers, with its own counter.
+#[activity(local = true)]
+async fn fork_probe(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    FORK_PROBES.fetch_add(1, Ordering::SeqCst);
+    Ok(n)
+}
+
+/// Runs [`fork_probe`] only when the input asks for it.
+#[workflow]
+async fn fork_probe_flow(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    if input["local"] == json!(true) {
+        let _: i64 = ctx
+            .execute_local_activity(&fork_probe_info(), 1)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(json!("done"))
+}
+
+/// A local activity that never returns. Its own budget is the 60-second cap.
+#[activity(local = true)]
+async fn hung_locally(_ctx: &ActivityContext, _n: i64) -> Result<i64, String> {
+    std::future::pending::<()>().await;
+    Ok(0)
+}
+
+/// Awaits a hung local activity under a one-second chain cap and no run
+/// timeout.
+#[workflow(chain_execution_timeout = "1s")]
+async fn chain_hung_local_flow(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_local_activity(&hung_locally_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Awaits a hung local activity. The chain cap ends before the run timeout.
+#[workflow(execution_timeout = "1h", chain_execution_timeout = "1s")]
+async fn chain_first_local_flow(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_local_activity(&hung_locally_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// The stored error of `exec`, read on a raw connection.
+fn run_error(path: &Path, exec: ExecutionId) -> Option<String> {
+    let raw = rusqlite::Connection::open(path).unwrap();
+    raw.query_row(
+        "SELECT error FROM harvest_executions WHERE exec_id = ?1",
+        [exec.to_string()],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+// A recorded fork that takes a new local-activity branch fails before the
+// body runs, also when another process decides it. The decider applies the
+// refusal to the history of the decision. Twin of
+// `recorded_fork_fails_before_a_local_activity`.
+#[tokio::test]
+async fn a_remote_recorded_fork_fails_before_its_local_activity_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rf.db");
+    let mut rt = driver_on(SqliteRuntime::open(&path).unwrap());
+    rt.register_workflow(&fork_probe_flow_info());
+    let mut far = decider();
+    far.register_workflow(&fork_probe_flow_info());
+    far.register_activity(&fork_probe_info());
+    let source = rt
+        .start_workflow("fork_probe_flow", json!({ "local": false }))
+        .unwrap();
+    let state = rt.run_until_blocked(source).await.unwrap();
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+
+    // The fork runs on `far`, so the driver publishes its decision.
+    let request = autumn_harvest::fork_plan::WorkflowForkRequest {
+        reason: "what-if".to_owned(),
+        operator_id: "tester".to_owned(),
+        effects: autumn_harvest::event::ForkEffects::Recorded,
+        input: Some(json!({ "local": true })),
+        ..autumn_harvest::fork_plan::WorkflowForkRequest::default()
+    };
+    let forked = rt.fork(source, request).unwrap().new_exec_id;
+    rt.set_served_queues(Some(vec!["elsewhere".to_owned()]));
+    let before = FORK_PROBES.load(Ordering::SeqCst);
+    let state = rt.run_until_blocked(forked).await.unwrap();
+    assert!(matches!(state, RunState::WaitingDelivery), "{state:?}");
+    let mut decisions = rt.take_remote_decisions();
+    assert_eq!(decisions.len(), 1, "{decisions:?}");
+    let verdict = far.decide_remote(&decisions.remove(0)).await;
+    assert_eq!(
+        FORK_PROBES.load(Ordering::SeqCst),
+        before,
+        "the decider never runs the body"
+    );
+    assert!(
+        verdict
+            .cycle
+            .local
+            .as_ref()
+            .is_none_or(|local| local.attempts.is_empty()),
+        "the verdict records no attempt: {:?}",
+        verdict.cycle.local
+    );
+    rt.apply_remote_decision(verdict).await.unwrap();
+
+    let state = rt.run_until_blocked(forked).await.unwrap();
+    assert!(matches!(state, RunState::Failed(_)), "{state:?}");
+    assert_eq!(FORK_PROBES.load(Ordering::SeqCst), before);
+    assert_eq!(
+        run_error(&path, forked).as_deref(),
+        Some(
+            "invalid configuration: recorded fork refused RunLocalActivity: recorded mode \
+             cannot serve it, so fork with effects = live to run it"
+        )
+    );
+    let history = rt.load_history(forked).unwrap();
+    assert!(
+        !history.iter().any(|event| matches!(
+            event,
+            WorkflowEvent::LocalActivityScheduled { .. }
+                | WorkflowEvent::LocalActivityCompleted { .. }
+                | WorkflowEvent::LocalActivityFailed { .. }
+        )),
+        "{history:?}"
+    );
+    assert_replays("fork_probe_flow", fork_probe_flow_info().handler, history).await;
+}
+
+/// Drive `info` on `far` on the real clock. The chain deadline is the
+/// first deadline of the run. Assert that it bounds the local attempt on
+/// the decider. Assert that the driver ends the run as a chain timeout.
+///
+/// The test bound is shorter than the run timeout and the local cap. So a
+/// decider that ignores the chain deadline fails here and does not hang.
+async fn assert_the_chain_deadline_bounds_the_remote_attempt(info: &WorkflowInfo) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ch.db");
+    let mut rt = driver_on(SqliteRuntime::open(&path).unwrap());
+    rt.register_workflow(info);
+    let mut far = decider();
+    far.register_workflow(info);
+    far.register_activity(&hung_locally_info());
+    let exec = start_far(&mut rt, info.name, json!(1));
+
+    let decision = published(&mut rt, exec).await;
+    let verdict = tokio::time::timeout(Duration::from_secs(10), far.decide_remote(&decision))
+        .await
+        .expect("the chain deadline must end the remote attempt");
+    assert!(
+        verdict
+            .cycle
+            .local
+            .as_ref()
+            .is_some_and(|local| local.attempts.is_empty()),
+        "a late attempt records no result: {:?}",
+        verdict.cycle.local
+    );
+    rt.apply_remote_decision(verdict).await.unwrap();
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    let expected = autumn_harvest::HarvestError::Timeout {
+        timeout_type: autumn_harvest::TimeoutType::WorkflowChain,
+        task_name: info.name.to_owned(),
+    }
+    .to_string();
+    assert!(
+        matches!(state, RunState::TimedOut(ref error) if error == &expected),
+        "expected the timeout {expected:?}, got {state:?}"
+    );
+    let history = rt.load_history(exec).unwrap();
+    assert!(
+        !history.iter().any(|event| matches!(
+            event,
+            WorkflowEvent::LocalActivityFailed { .. }
+                | WorkflowEvent::LocalActivityCompleted { .. }
+        )),
+        "a late attempt records no result:\n{history:?}"
+    );
+    assert_replays(info.name, info.handler, history).await;
+}
+
+// The chain deadline bounds a remote local attempt of a run with no run
+// timeout. Twin of `the_chain_deadline_bounds_a_local_activity_attempt`.
+#[tokio::test]
+async fn the_chain_deadline_bounds_a_remote_local_attempt() {
+    assert_the_chain_deadline_bounds_the_remote_attempt(&chain_hung_local_flow_info()).await;
+}
+
+// An earlier chain deadline bounds a remote local attempt, not the later
+// run deadline. Twin of `an_earlier_chain_deadline_bounds_a_local_attempt`.
+#[tokio::test]
+async fn an_earlier_chain_deadline_bounds_a_remote_local_attempt() {
+    assert_the_chain_deadline_bounds_the_remote_attempt(&chain_first_local_flow_info()).await;
+}

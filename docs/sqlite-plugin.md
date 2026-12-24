@@ -1972,6 +1972,11 @@ reads merge the files and name the diverged queues and pairs.
   activity. The verdict carries the attempts and the frozen defaults. So
   the driver needs no registration of either, as the Postgres claimant of a
   workflow task needs none.
+- The first deadline of the run, the run deadline or the chain deadline,
+  bounds each remote local attempt, as it bounds an inline one. A recorded
+  fork runs no remote local body that its record cannot serve. The decider
+  refuses the cycle with the rule of the settle, so the run fails before
+  any side effect, as on Postgres.
 - In slot mode, the decider of each process takes the router and the
   occupancy probe of the fleet, as each slot driver does. So a child of a
   remote cycle gets its slot.
@@ -1991,7 +1996,9 @@ reads merge the files and name the diverged queues and pairs.
   driver. A driver that does not register the child type fails the cycle.
   A session of a run that the driver may not run waits, because a session
   task never leaves its file. A remote local activity stages no write
-  ledger rows. Only an activity that the driver registers adds its rate
+  ledger rows. A remote local body runs before the driver checks the
+  history caps of its batch. A batch that reaches a cap still fails the
+  run, but the body has run. Only an activity that the driver registers adds its rate
   limit bucket.
 - `POST /admin/build-routing/retire` counts the open runs and the pending
   activity tasks of the build in each file. The worker counts come from the
