@@ -190,6 +190,11 @@ impl Workers {
         })
     }
 
+    /// The registry table on the control database.
+    pub(super) const fn registry(&self) -> &WorkerRegistry {
+        &self.registry
+    }
+
     /// The registry with the queues that the code declares.
     #[must_use]
     pub(super) fn with_declared(mut self, declared: Vec<String>) -> Self {

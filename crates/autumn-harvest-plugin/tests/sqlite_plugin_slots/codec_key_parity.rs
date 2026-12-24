@@ -4,7 +4,9 @@
 //! each shard. A Postgres retirement needs each shard to agree. Slot mode
 //! keeps these rules over its files: each slot file and the control file
 //! count as a shard. The worker registry of the app gives the live workers,
-//! and each beat advertises the codec capability of its process.
+//! and each beat advertises the codec capability of its process. The plugin
+//! ships [`RegistryLiveWorkers`] over that registry, with the liveness
+//! window of Postgres.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -12,7 +14,11 @@ use std::sync::Arc;
 use autumn_harvest::codec_key_state::WorkerCapability;
 use autumn_harvest::codec_rotation::FleetWriteFence;
 use autumn_harvest::error::HarvestError;
-use autumn_harvest::payload_codec::{CodecError, PayloadCodec, PayloadCodecs};
+use autumn_harvest::payload_codec::{
+    CODEC_ENVELOPE_CAPABILITY_LABEL, CODEC_REGISTERED_KEY_IDS_LABEL, CodecError, PayloadCodec,
+    PayloadCodecs,
+};
+use autumn_harvest_plugin::sqlite::RegistryLiveWorkers;
 use autumn_harvest_sqlite::codec_keys::{
     CodecKeyFile, CodecKeyFiles, LiveWorkers, NoWorkerRegistry,
 };
@@ -200,5 +206,139 @@ async fn every_slot_file_and_the_control_file_must_agree() {
             "{file:?}"
         );
     }
+    host.close_all().await;
+}
+
+/// The live worker source that the plugin installs once its registry opens.
+fn shipped(host: &Host) -> RegistryLiveWorkers {
+    (*host
+        .client
+        .state()
+        .extension::<RegistryLiveWorkers>()
+        .expect("the plugin installs its live worker source"))
+    .clone()
+}
+
+/// Write the registry row of `worker_id` on the app database at `db`, with
+/// a heartbeat at `heartbeat_ms` and `labels`.
+fn put_worker(db: &Path, worker_id: &str, heartbeat_ms: i64, labels: &Value) {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .execute(
+            "INSERT INTO harvest_fleet_workers \
+               (worker_id, started_at, last_heartbeat_at, host, owner, pid, labels) \
+             VALUES (?1, ?2, ?2, 'test-host', 'test-host', 1, ?3) \
+             ON CONFLICT (worker_id) DO UPDATE SET \
+               last_heartbeat_at = excluded.last_heartbeat_at, labels = excluded.labels",
+            rusqlite::params![worker_id, heartbeat_ms, labels.to_string()],
+        )
+        .unwrap();
+}
+
+/// Mark the registry row of `worker_id` `Stopped`. A heartbeat keeps the
+/// status of a stored row, so the row stays `Stopped`.
+fn stop_worker(db: &Path, worker_id: &str) {
+    let changed = rusqlite::Connection::open(db)
+        .unwrap()
+        .execute(
+            "UPDATE harvest_fleet_workers SET status = 'Stopped' WHERE worker_id = ?1",
+            [worker_id],
+        )
+        .unwrap();
+    assert_eq!(changed, 1, "no row for {worker_id}");
+}
+
+/// The labels of a worker that reads the keyed envelope and holds `keys`.
+fn keyed_labels(keys: &[&str]) -> Value {
+    json!({
+        CODEC_ENVELOPE_CAPABILITY_LABEL: 2,
+        CODEC_REGISTERED_KEY_IDS_LABEL: keys,
+    })
+}
+
+/// The epoch milliseconds of now.
+fn now_ms() -> i64 {
+    jiff::Timestamp::now().as_millisecond()
+}
+
+/// The shipped source applies the Postgres liveness rule. A worker whose
+/// heartbeat is older than the window does not block, and a `Stopped`
+/// worker does not block. A fresh worker without the key blocks on each
+/// file, until it holds the key.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_shipped_source_skips_a_stale_and_a_stopped_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    let known = every_file(&host).await;
+    let files = CodecKeyFiles::new(known.clone());
+    let own = registry(&host).await.0.remove(0).worker_id;
+    let source = shipped(&host);
+    assert_eq!(source.worker_stale_secs(), 10, "twice the 5 s heartbeat");
+    let db = dir.path().join("control.db");
+    let window_ms = source.worker_stale_secs() * 1000;
+    put_worker(
+        &db,
+        "worker-stale",
+        now_ms() - window_ms - 60_000,
+        &keyed_labels(&[]),
+    );
+    stop_worker(&db, &own);
+    let codecs = two_key_registry();
+
+    put_worker(&db, "worker-fresh", now_ms(), &keyed_labels(&[]));
+    let err = files
+        .activate_codec_key(&known, &codecs, "k2", &source)
+        .expect_err("a fresh worker without k2 blocks");
+    match err {
+        HarvestError::CodecKeyActivationBlocked { blockers, .. } => {
+            let workers: BTreeSet<Option<&str>> =
+                blockers.iter().map(|b| b.worker_id.as_deref()).collect();
+            assert_eq!(
+                workers,
+                BTreeSet::from([Some("worker-fresh")]),
+                "{blockers:?}"
+            );
+            let shards: BTreeSet<i32> = blockers.iter().map(|b| b.shard_id).collect();
+            let expected: BTreeSet<i32> = known.iter().map(|f| f.shard_id).collect();
+            assert_eq!(shards, expected);
+        }
+        other => panic!("expected CodecKeyActivationBlocked, got {other:?}"),
+    }
+    assert_eq!(codecs.active_key_id(), "k1");
+
+    put_worker(&db, "worker-fresh", now_ms(), &keyed_labels(&["k1", "k2"]));
+    files
+        .activate_codec_key(&known, &codecs, "k2", &source)
+        .expect("only a stale and a stopped worker lack k2");
+    assert_eq!(codecs.active_key_id(), "k2");
+    for file in &known {
+        assert_eq!(
+            key_state(&file.path, "k2").as_deref(),
+            Some("active"),
+            "{file:?}"
+        );
+    }
+    host.close_all().await;
+}
+
+/// Mirrors `activation_ignores_a_worker_whose_heartbeat_is_stale`, with the
+/// source that the plugin ships. The Postgres test has no row for its own
+/// process, so the row of the app reads `Stopped` here.
+#[tokio::test(flavor = "multi_thread")]
+async fn activation_ignores_a_worker_whose_heartbeat_is_stale() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    let known = every_file(&host).await;
+    let files = CodecKeyFiles::new(known.clone());
+    let own = registry(&host).await.0.remove(0).worker_id;
+    let db = dir.path().join("control.db");
+    stop_worker(&db, &own);
+    put_worker(&db, "worker-dead", now_ms() - 999_000, &json!({}));
+
+    let codecs = two_key_registry();
+    files
+        .activate_codec_key(&known, &codecs, "k2", &shipped(&host))
+        .expect("a stale worker must not block activation");
+    assert_eq!(codecs.active_key_id(), "k2");
     host.close_all().await;
 }

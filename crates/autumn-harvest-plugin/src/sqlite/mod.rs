@@ -66,6 +66,7 @@ mod inbox;
 mod layout;
 mod ledger;
 mod list_filter;
+mod live_workers;
 mod market;
 #[cfg(feature = "mcp")]
 pub(crate) mod mcp;
@@ -121,6 +122,7 @@ pub use fleet::{HarvestFleet, HarvestTenant, tenant_harvest_file};
 pub use handle::{HarvestSqlite, HarvestSqliteError};
 pub use inbox::SCHEMA_SQL as FLEET_INBOX_SCHEMA_SQL;
 pub use layout::SCHEMA_SQL as FLEET_LAYOUT_SCHEMA_SQL;
+pub use live_workers::RegistryLiveWorkers;
 pub use outbox::{SCHEMA_SQL as OUTBOX_SCHEMA_SQL, enqueue_workflow_start_outbox};
 pub(crate) use outbox::{SqliteOutbox, warn_if_stranded};
 pub use replica::{REPLICA_ENGINE, TenantReplica, tenant_harvest_replica_root};
@@ -1492,6 +1494,10 @@ impl WorkersBoot {
         };
         let registry = Arc::new(registry);
         let _ = handles.workers.set(Arc::clone(&registry));
+        state.insert_extension(live_workers::RegistryLiveWorkers::new(
+            registry.registry().clone(),
+            autumn_harvest::shard_rules::worker_stale_secs(interval),
+        ));
         if self.front {
             return Ok(());
         }
