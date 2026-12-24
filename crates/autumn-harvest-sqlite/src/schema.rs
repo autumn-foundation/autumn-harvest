@@ -1716,6 +1716,36 @@ CREATE TABLE IF NOT EXISTS harvest_inbox_reapplied (
     epoch INTEGER NOT NULL
 );
 
+-- The children that a parent of this file placed on another slot file, the
+-- twin of the Postgres table of issue #956. The parent cycle writes one row
+-- with its `ChildWorkflowStarted` or `ChildWorkflowSpawnedDetached` event,
+-- and writes nothing to the target file. The relay of the plugin creates
+-- the child in its own file, pulls its terminal back, and moves a cancel
+-- and a parent-close cascade over the boundary. Each id is the text of a
+-- UUID. `child_spec` holds the resolved run config as a codec column.
+-- `created_at` and `last_attempt_at` hold epoch milliseconds. The table is
+-- new, so `CREATE TABLE IF NOT EXISTS` adds it to an older file.
+CREATE TABLE IF NOT EXISTS harvest_cross_shard_children (
+    child_exec_id       TEXT    PRIMARY KEY,
+    parent_exec_id      TEXT    NOT NULL,
+    target_shard        INTEGER NOT NULL,
+    status              TEXT    NOT NULL DEFAULT 'PENDING_START'
+        CHECK (status IN ('PENDING_START', 'STARTED')),
+    cancel_requested    INTEGER NOT NULL DEFAULT 0,
+    parent_close_policy TEXT,
+    workflow_name       TEXT    NOT NULL,
+    child_spec          TEXT    NOT NULL,
+    created_at          INTEGER NOT NULL,
+    attempts            INTEGER NOT NULL DEFAULT 0,
+    last_error          TEXT,
+    last_attempt_at     INTEGER,
+    cancel_reason       TEXT
+);
+
+-- A race-loser cancel and an erasure find the rows of one parent.
+CREATE INDEX IF NOT EXISTS idx_harvest_cross_shard_children_parent
+    ON harvest_cross_shard_children (parent_exec_id);
+
 -- The start idempotency claims, the twin of the Postgres table of issue
 -- #808. One row holds the run of one (workflow_name, idempotency_key). A
 -- second start of the key within the window returns that run. The row has

@@ -1465,7 +1465,7 @@ pub fn retry_of(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<Option<
     })
 }
 
-fn last_event(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<Option<WorkflowEvent>> {
+pub fn last_event(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<Option<WorkflowEvent>> {
     let last: Option<String> = conn
         .prepare_cached(
             "SELECT harvest_decode_event(event_json) FROM harvest_events \

@@ -17,9 +17,11 @@ use serde_json::Value;
 
 use super::{Fire, SqliteRuntime};
 use crate::composition;
+use crate::cross_slot_child;
 use crate::error::SqliteResult;
 use crate::outbox::{
-    self, AwaitAnswer, CancelAnswer, ExternalRequest, InboxOp, InboxOutcome, SignalAnswer,
+    self, AwaitAnswer, CancelAnswer, ChildAnswer, ExternalRequest, InboxOp, InboxOutcome,
+    SignalAnswer,
 };
 use crate::store;
 
@@ -212,7 +214,7 @@ impl SqliteRuntime {
         let now = (self.now_fn)().as_millisecond();
         let tx = self.conn.transaction()?;
         let effects = super::completion::terminal_effects!(self);
-        let outcome = op_in(&tx, op, now, Fire::All(&effects))?;
+        let outcome = op_in(&tx, op, now, &effects)?;
         tx.commit()?;
         Ok(outcome)
     }
@@ -259,7 +261,7 @@ impl SqliteRuntime {
             outbox::forget_applied(&tx, &[id.to_owned()])?;
         }
         let effects = super::completion::terminal_effects!(self);
-        let outcome = op_in(&tx, op, now, Fire::All(&effects))?;
+        let outcome = op_in(&tx, op, now, &effects)?;
         let source = source_of(&tx, op, &outcome)?;
         if outcome.is_final() {
             outbox::record_applied(&tx, id, &outcome, source, now)?;
@@ -387,8 +389,9 @@ impl SqliteRuntime {
     }
 }
 
-/// The run whose data `outcome`, the outcome of `op`, holds. Only a final
-/// await outcome holds data, of the last run of the chain of its target.
+/// The run whose data `outcome`, the outcome of `op`, holds. A final await
+/// outcome holds data of the last run of the chain of its target. A settled
+/// child holds the output or the error of the child.
 fn source_of(
     tx: &rusqlite::Transaction<'_>,
     op: &InboxOp,
@@ -398,6 +401,7 @@ fn source_of(
         (InboxOp::Await { target, .. }, InboxOutcome::Await(AwaitAnswer::Outcome(_))) => Ok(Some(
             composition::await_source(tx, *target)?.unwrap_or(*target),
         )),
+        (_, InboxOutcome::Child(ChildAnswer::Settled { .. })) => Ok(Some(op.target())),
         _ => Ok(None),
     }
 }
@@ -407,8 +411,9 @@ fn op_in(
     tx: &rusqlite::Transaction<'_>,
     op: &InboxOp,
     now: i64,
-    fire: Fire<'_>,
+    effects: &super::completion::TerminalEffects<'_>,
 ) -> SqliteResult<InboxOutcome> {
+    let fire = Fire::All(effects);
     Ok(match op {
         InboxOp::Signal {
             target,
@@ -430,5 +435,34 @@ fn op_in(
         InboxOp::Await { await_id, target } => {
             InboxOutcome::Await(composition::await_answer(tx, *await_id, *target)?)
         }
+        InboxOp::StartChild {
+            target,
+            parent,
+            workflow_name,
+            parent_close_policy,
+            spec,
+            cancel_reason,
+        } => InboxOutcome::Child(cross_slot_child::start_on_target(
+            tx,
+            effects,
+            &cross_slot_child::ChildStart {
+                child: *target,
+                parent: *parent,
+                workflow_name,
+                parent_close_policy: *parent_close_policy,
+                spec,
+                cancel_reason: cancel_reason.as_deref(),
+            },
+            now,
+        )?),
+        InboxOp::ObserveChild { target } => {
+            InboxOutcome::Child(cross_slot_child::observe(tx, *target)?)
+        }
+        InboxOp::CancelChild { target, reason } => InboxOutcome::Child(
+            cross_slot_child::cancel_on_target(tx, *target, reason, now, fire)?,
+        ),
+        InboxOp::CascadeChild { target, policy } => InboxOutcome::Child(
+            cross_slot_child::cascade_on_target(tx, *target, *policy, now, fire)?,
+        ),
     })
 }

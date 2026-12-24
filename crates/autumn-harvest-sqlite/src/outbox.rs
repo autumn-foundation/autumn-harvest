@@ -16,7 +16,9 @@
 //! candidate set, not an authority. Each resolve checks the row again in
 //! its own transaction.
 
-use autumn_harvest::types::{ExternalAwaitId, ExternalCancelId, ExternalSignalId, ExternalTarget};
+use autumn_harvest::types::{
+    ExternalAwaitId, ExternalCancelId, ExternalSignalId, ExternalTarget, ParentClosePolicy,
+};
 use autumn_harvest::{ExecutionId, WorkflowEvent};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -426,6 +428,45 @@ pub enum InboxOp {
         /// The run to read.
         target: ExecutionId,
     },
+    /// The start of a child whose parent lives in another file. The child
+    /// id dedups it. The file of the child need not exist yet: the owner
+    /// creates it.
+    StartChild {
+        /// The child run to create.
+        target: ExecutionId,
+        /// The parent run, in another file.
+        parent: ExecutionId,
+        /// The workflow type of the child.
+        workflow_name: String,
+        /// `None` for an awaited child, the policy of a detached one.
+        #[serde(default)]
+        parent_close_policy: Option<ParentClosePolicy>,
+        /// The run config that the parent resolved.
+        spec: Box<crate::cross_slot_child::CrossSlotChildSpec>,
+        /// The reason of a cancel that came before the start.
+        #[serde(default)]
+        cancel_reason: Option<String>,
+    },
+    /// A read of a child whose parent lives in another file. The answer
+    /// of a live child is not final.
+    ObserveChild {
+        /// The child run to read.
+        target: ExecutionId,
+    },
+    /// A parent-side cancel of a child in this file.
+    CancelChild {
+        /// The child run to cancel.
+        target: ExecutionId,
+        /// The cancel reason.
+        reason: String,
+    },
+    /// The parent-close cascade of a detached child in this file.
+    CascadeChild {
+        /// The detached child run.
+        target: ExecutionId,
+        /// The parent-close policy of the child.
+        policy: ParentClosePolicy,
+    },
 }
 
 impl InboxOp {
@@ -436,30 +477,49 @@ impl InboxOp {
             Self::Signal { .. } => InboxOutcome::Signal(SignalAnswer::NotFound),
             Self::Cancel { .. } => InboxOutcome::Cancel(CancelAnswer::NotFound),
             Self::Await { .. } => InboxOutcome::Await(AwaitAnswer::NotFound),
+            Self::StartChild { .. }
+            | Self::ObserveChild { .. }
+            | Self::CancelChild { .. }
+            | Self::CascadeChild { .. } => InboxOutcome::Child(ChildAnswer::NotFound),
         }
+    }
+
+    /// Whether the op creates the file of its target when the file does
+    /// not exist. Only a child start does.
+    #[must_use]
+    pub const fn creates_file(&self) -> bool {
+        matches!(self, Self::StartChild { .. })
     }
 
     /// The run that the op names.
     #[must_use]
     pub const fn target(&self) -> ExecutionId {
         match self {
-            Self::Signal { target, .. } | Self::Cancel { target } | Self::Await { target, .. } => {
-                *target
-            }
+            Self::Signal { target, .. }
+            | Self::Cancel { target }
+            | Self::Await { target, .. }
+            | Self::StartChild { target, .. }
+            | Self::ObserveChild { target }
+            | Self::CancelChild { target, .. }
+            | Self::CascadeChild { target, .. } => *target,
         }
     }
 
     /// Tombstone each payload field that the JSON form `op` of an op holds.
     /// Returns how many fields changed.
     ///
-    /// Only a signal holds a payload. The tag, the target, the signal name
-    /// and the dedup key stay, so the op still parses. A re-apply after a
+    /// A signal holds its payload. A child start holds the input and the
+    /// context headers of the child in its spec. The tag, the target, the
+    /// names and the keys stay, so the op still parses. A re-apply after a
     /// takeover then delivers the tombstone.
     pub fn erase_json(op: &mut Value) -> usize {
-        if op.get("op").and_then(Value::as_str) != Some("signal") {
-            return 0;
+        match op.get("op").and_then(Value::as_str) {
+            Some("signal") => tombstone_fields(op, &["payload"]),
+            Some("start_child") => op.get_mut("spec").map_or(0, |spec| {
+                tombstone_fields(spec, &["input", "context_headers"])
+            }),
+            _ => 0,
         }
-        tombstone_fields(op, &["payload"])
     }
 }
 
@@ -538,6 +598,32 @@ pub enum InboxOutcome {
     /// The answer to a write of a front process. The plugin writes and reads
     /// the value. This crate stores it in the applied set as it is.
     Front(Value),
+    /// The answer to an op on a child whose parent lives in another file.
+    Child(ChildAnswer),
+}
+
+/// What the file of a child answers to an op of its parent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ChildAnswer {
+    /// The file holds the child: this start created it, or an earlier one
+    /// did.
+    Started,
+    /// The admission of the type refused the start now. The file holds no
+    /// child, and a later start tries again. Not final.
+    Deferred(String),
+    /// The child is still live. Not final.
+    Live,
+    /// The child is terminal.
+    Settled {
+        /// The terminal state of the child.
+        state: String,
+        /// The event that its parent records.
+        event: WorkflowEvent,
+    },
+    /// This file holds no child with the id.
+    NotFound,
 }
 
 impl InboxOutcome {
@@ -545,7 +631,11 @@ impl InboxOutcome {
     /// inbox row stays pending, and the next sweep reads the run again.
     #[must_use]
     pub const fn is_final(&self) -> bool {
-        !matches!(self, Self::Await(AwaitAnswer::Pending))
+        !matches!(
+            self,
+            Self::Await(AwaitAnswer::Pending)
+                | Self::Child(ChildAnswer::Live | ChildAnswer::Deferred(_))
+        )
     }
 
     /// Whether the outcome is a miss: the file held no run with the id. A
@@ -558,6 +648,7 @@ impl InboxOutcome {
             Self::Signal(SignalAnswer::NotFound)
                 | Self::Cancel(CancelAnswer::NotFound)
                 | Self::Await(AwaitAnswer::NotFound)
+                | Self::Child(ChildAnswer::NotFound)
         )
     }
 
@@ -578,6 +669,9 @@ impl InboxOutcome {
         match outcome.get("answer").and_then(Value::as_str) {
             Some("await") => outcome
                 .pointer_mut("/value/outcome")
+                .map_or(0, autumn_harvest::erase::tombstone_payload_fields),
+            Some("child") => outcome
+                .pointer_mut("/value/settled/event")
                 .map_or(0, autumn_harvest::erase::tombstone_payload_fields),
             Some("front") => {
                 let Some(value) = outcome.get_mut("value") else {

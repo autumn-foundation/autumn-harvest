@@ -524,7 +524,7 @@ impl SqliteRuntime {
         // The same shard and router as the drive, so a child spawn replays
         // the same id and the same refusal.
         .with_current_shard_id(Some(self.id_mint().context_shard_id()))
-        .with_placement_router(None);
+        .with_placement_router(self.shard_router.clone());
         for info in declarative {
             ctx.register_declarative_update_handler(info);
         }

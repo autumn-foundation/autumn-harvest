@@ -189,6 +189,15 @@ fn cross_slot_rows(path: &Path) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Whether the file at `path` holds the run `exec`. A file that its first
+/// open still creates holds none.
+fn holds(path: &Path, exec: ExecutionId) -> bool {
+    path.exists()
+        && SqliteReader::open(path)
+            .and_then(|reader| reader.describe(exec))
+            .is_ok()
+}
+
 /// The history of `exec` replays, read through the file of its slot.
 async fn replays(host: &Host, exec: &str, workflow: WorkflowInfo) {
     let id: ExecutionId = exec.parse().expect("an execution id");
@@ -285,7 +294,9 @@ async fn a_crash_between_child_terminal_and_parent_notify_loses_no_wake() {
             .await
             .first()
             .copied()
-            && runs_in(&host.slot_file(slot(AWAY)), "xchild_waits").contains(&child.to_string())
+            && holds(&host.slot_file(slot(AWAY)), child)
+            && cross_slot_rows(&host.slot_file(slot(HOME)))
+                == vec![(child.to_string(), "STARTED".to_owned())]
         {
             break child;
         }
@@ -341,7 +352,7 @@ async fn a_crash_between_child_terminal_and_parent_notify_loses_no_wake() {
         count_of(&host.client, &parent, "ChildWorkflowCompleted").await,
         1
     );
-    assert!(cross_slot_rows(&parent_file).is_empty());
+    assert_eq!(cross_slot_rows(&parent_file), Vec::new());
     replays(&host, &parent, xpinned_parent_info()).await;
     replays(&host, &child.to_string(), xchild_waits_info()).await;
     host.close_all().await;
@@ -380,20 +391,17 @@ async fn cancel_and_parent_close_cascade_cross_the_boundary() {
     replays(&host, &racer, xracing_parent_info()).await;
     replays(&host, &loser.to_string(), xchild_forever_info()).await;
 
-    let detacher_id = id_on(2, "xdetached_parent", slot(HOME), "cascade");
-    let detacher = start(&host.client, "xdetached_parent", &detacher_id, json!(AWAY)).await;
-    assert_eq!(
-        completed(&host.client, &detacher).await,
-        json!("parent done")
-    );
-    let detached = started_children(&host.client, &detacher).await[0];
-    assert_eq!(detached.shard(), slot(AWAY));
+    let cascade_id = id_on(2, "xdetached_parent", slot(HOME), "cascade");
+    let closer = start(&host.client, "xdetached_parent", &cascade_id, json!(AWAY)).await;
+    assert_eq!(completed(&host.client, &closer).await, json!("parent done"));
+    let orphan = started_children(&host.client, &closer).await[0];
+    assert_eq!(orphan.shard(), slot(AWAY));
     // The child cancel and the parent record are two writes in two files.
     // So the test waits for both together.
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        let child_state = state_of(&host.client, &detached.to_string()).await;
-        let cascades = count_of(&host.client, &detacher, "ChildWorkflowCascadeApplied").await;
+        let child_state = state_of(&host.client, &orphan.to_string()).await;
+        let cascades = count_of(&host.client, &closer, "ChildWorkflowCascadeApplied").await;
         if child_state == "CANCELLED" && cascades == 1 {
             break;
         }
@@ -403,16 +411,16 @@ async fn cancel_and_parent_close_cascade_cross_the_boundary() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let cascade = events_of(&host.client, &detacher)
+    let cascade = events_of(&host.client, &closer)
         .await
         .into_iter()
         .find(|event| event["type"] == "ChildWorkflowCascadeApplied")
         .expect("the cascade event");
     assert_eq!(cascade["data"]["action"], "request_cancel");
-    assert_eq!(cascade["data"]["child_id"], detached.to_string());
-    assert!(cross_slot_rows(&host.slot_file(slot(HOME))).is_empty());
-    replays(&host, &detacher, xdetached_parent_info()).await;
-    replays(&host, &detached.to_string(), xchild_forever_info()).await;
+    assert_eq!(cascade["data"]["child_id"], orphan.to_string());
+    assert_eq!(cross_slot_rows(&host.slot_file(slot(HOME))), Vec::new());
+    replays(&host, &closer, xdetached_parent_info()).await;
+    replays(&host, &orphan.to_string(), xchild_forever_info()).await;
     host.close_all().await;
 }
 
@@ -480,7 +488,10 @@ async fn an_unreachable_slot_never_falls_back_to_the_parent_slot() {
         completed(&a.client, &parent).await,
         json!({ "waited": AWAY })
     );
-    assert!(runs_in(&a.slot_file(slot(HOME)), "xchild_waits").is_empty());
+    assert_eq!(
+        runs_in(&a.slot_file(slot(HOME)), "xchild_waits"),
+        Vec::<String>::new()
+    );
     replays(&a, &parent, xpinned_parent_info()).await;
     replays(&b, &child.to_string(), xchild_waits_info()).await;
     a.close_all().await;

@@ -66,6 +66,9 @@ pub(crate) struct CodecColumn {
 /// A completion delivery keeps the column form of its envelope, as on
 /// Postgres. Its `CALLBACK` dead letter keeps one envelope layer of that
 /// envelope.
+///
+/// The spec of a child in another slot file holds its input, as the
+/// Postgres `child_spec` cell does.
 pub(crate) const CODEC_COLUMNS: &[CodecColumn] = &[
     CodecColumn {
         table: "harvest_executions",
@@ -102,6 +105,10 @@ pub(crate) const CODEC_COLUMNS: &[CodecColumn] = &[
     CodecColumn {
         table: "harvest_dead_letters",
         column: "input_json",
+    },
+    CodecColumn {
+        table: "harvest_cross_shard_children",
+        column: "child_spec",
     },
 ];
 

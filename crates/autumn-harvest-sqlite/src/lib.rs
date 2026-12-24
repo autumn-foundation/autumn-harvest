@@ -1060,6 +1060,7 @@ pub mod codec_rotation;
 mod completion_callback;
 pub mod completion_trigger;
 mod composition;
+pub mod cross_slot_child;
 mod dead_letter;
 mod diagnose;
 mod dispatch;
@@ -1170,8 +1171,9 @@ pub use crate::operator::{
     QUEUE_DEMAND_SAMPLE_CAP, QueueDemand, QueueTaskCounts, TimedEvent,
 };
 pub use crate::outbox::{
-    AwaitAnswer, CancelAnswer, ExternalRequest, ExternalRequestKind, InboxOp, InboxOutcome,
-    SignalAnswer, grace_expired, tombstone_fields, tombstone_listed, tombstone_pointer,
+    AwaitAnswer, CancelAnswer, ChildAnswer, ExternalRequest, ExternalRequestKind, InboxOp,
+    InboxOutcome, SignalAnswer, grace_expired, tombstone_fields, tombstone_listed,
+    tombstone_pointer,
 };
 pub use crate::overlay_log::SqliteConnector;
 #[doc(hidden)]

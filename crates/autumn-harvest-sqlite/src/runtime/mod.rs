@@ -19,6 +19,7 @@ mod codec_rotation;
 mod commands;
 mod completion;
 mod completion_outbox;
+mod cross_slot_children;
 mod cycle;
 mod dags;
 mod dead_letters;
@@ -89,6 +90,7 @@ pub use admission::{admit_child, llm_budget};
 pub use batch_reset::{BATCH_RESET_MAX_COHORT, BatchResetReport, BatchResetRequest};
 pub use batch_start::{BatchStartReport, BatchStartRequest};
 pub use callback_delivery::{COMPLETION_DELIVERY_BATCH, DeliveryClaim, DeliveryReport};
+pub use completion::TerminalEffects;
 pub use completion::{Fire, fire_closed};
 pub use engine_metrics::QUEUE as METRICS_QUEUE;
 pub use erase::TriggerTargetElsewhere;
@@ -103,6 +105,7 @@ pub use pause::{
 };
 pub use progress::ProgressSink;
 pub use rerun::SqliteRerunRequest;
+pub use spec::chain_deadline_at;
 pub use spec::child_run_config;
 pub use spec::{
     ActivityBody, ActivityRunner, ActivitySpec, ContextActivityBody, ContextFn, LedgerActivityBody,
@@ -270,6 +273,9 @@ pub struct SqliteRuntime {
     /// [`next_external_requests`](Self::next_external_requests) read. It
     /// lives in memory. A new open starts at the oldest row.
     relay_cursor: std::cell::Cell<Option<crate::outbox::PendingRow>>,
+    /// The last child id of the last page of cross-slot children that the
+    /// relay read. The next page starts after it.
+    cross_slot_cursor: std::cell::RefCell<Option<String>>,
     /// The slot identity of the file. The open reads it, and
     /// [`claim_shard`](Self::claim_shard) sets it. `None` mints `UNENCODED`
     /// ids. See [`shard_identity`](crate::shard_identity).
