@@ -148,6 +148,9 @@ struct Options<'a> {
     ahead: Duration,
     /// The slot range that the host owns.
     slots: &'a str,
+    /// The spelling of the control database URL in the config of the host,
+    /// or `None` for `sqlite://<dir>/control.db`.
+    url: Option<&'a str>,
 }
 
 impl<'a> Options<'a> {
@@ -157,7 +160,15 @@ impl<'a> Options<'a> {
             replica: true,
             ahead: Duration::ZERO,
             slots: "0-16383",
+            url: None,
         }
+    }
+
+    /// A host whose config spells the control database URL as `url`. The
+    /// pool of the host still opens `<dir>/control.db`.
+    const fn spelled(mut self, url: &'a str) -> Self {
+        self.url = Some(url);
+        self
     }
 
     /// A host that owns the slot range `slots` only.
@@ -252,7 +263,10 @@ fn boot_with(
     let name = options.name;
     let control_db = dir.join("control.db");
     let mut config = AutumnConfig::default();
-    config.database.url = Some(format!("sqlite://{}", control_db.display()));
+    config.database.url = Some(options.url.map_or_else(
+        || format!("sqlite://{}", control_db.display()),
+        str::to_owned,
+    ));
     config.database.fleet = Some(
         serde_json::from_value(json!({
             "mode": "slot",

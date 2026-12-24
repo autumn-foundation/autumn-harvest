@@ -198,3 +198,48 @@ fn data_version(conn: &mut SqliteConnection) -> Result<i64, String> {
         .map(|row| row.data_version)
         .map_err(|error| format!("control watch: {error}"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pool on the control database `url`.
+    fn pool(url: &str) -> Pool<RuntimeConnection> {
+        autumn_web::db::create_pool(&autumn_web::config::DatabaseConfig {
+            url: Some(url.to_owned()),
+            ..autumn_web::config::DatabaseConfig::default()
+        })
+        .expect("a control pool")
+        .expect("a url gives a pool")
+    }
+
+    /// The control file is the file that SQLite opens for the URL of the
+    /// pool, in each spelling that the pool accepts. A percent escape, the
+    /// `localhost` authority and a query name the same file.
+    #[tokio::test]
+    async fn the_control_file_is_the_file_of_the_pool_in_each_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("control.db");
+        let shown = dir.path().display();
+        for url in [
+            format!("sqlite://{}", file.display()),
+            format!("sqlite:{}", file.display()),
+            format!("file:{}", file.display()),
+            format!("file:{shown}/control%2Edb"),
+            format!("file://localhost{shown}/control.db?mode=rwc"),
+            format!("file://{shown}/control.db#part"),
+        ] {
+            let found = control_file(&pool(&url)).await.expect("a read");
+            assert_eq!(found.as_deref(), Some(file.as_path()), "{url}");
+        }
+    }
+
+    /// An in-memory control database has no file.
+    #[tokio::test]
+    async fn an_in_memory_control_database_has_no_control_file() {
+        for url in ["sqlite::memory:", "file:gates?mode=memory&cache=shared"] {
+            let found = control_file(&pool(url)).await.expect("a read");
+            assert_eq!(found, None, "{url}");
+        }
+    }
+}

@@ -3196,6 +3196,47 @@ mod tests {
         }
     }
 
+    /// A fleet takes a file-backed SQLite control database only. The SQLite
+    /// plugin builds autumn-web with SQLite, so the control database of a
+    /// slot fleet is never Postgres. The fleet gate store then always has a
+    /// SQLite control file to hold its table.
+    #[test]
+    fn a_fleet_refuses_a_control_database_that_is_not_a_sqlite_file() {
+        let config = |url: &str| autumn_web::config::DatabaseConfig {
+            url: Some(url.to_owned()),
+            fleet: Some(
+                serde_json::from_value(serde_json::json!({
+                    "mode": "slot",
+                    "root": "/srv/harvest-fleet",
+                    "ownership": { "owner": "host-a" },
+                }))
+                .expect("fleet config"),
+            ),
+            ..autumn_web::config::DatabaseConfig::default()
+        };
+        for url in [
+            "postgres://harvest@db/control",
+            "sqlite::memory:",
+            "file:control?mode=memory&cache=shared",
+        ] {
+            assert!(config(url).validate().is_err(), "{url}");
+        }
+        for url in [
+            "sqlite:///srv/control.db",
+            "file:/srv/control%2Edb",
+            "file://localhost/srv/control.db?mode=rwc",
+        ] {
+            config(url)
+                .validate()
+                .unwrap_or_else(|error| panic!("{url}: {error}"));
+        }
+        let built = autumn_web::db::create_pool(&autumn_web::config::DatabaseConfig {
+            url: Some("postgres://harvest@db/control".to_owned()),
+            ..autumn_web::config::DatabaseConfig::default()
+        });
+        assert!(built.is_err(), "a SQLite build opens no Postgres pool");
+    }
+
     /// The history archiver of the builder reaches the start parts, so the
     /// retention of each file ships to it.
     #[test]
