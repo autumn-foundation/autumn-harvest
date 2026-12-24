@@ -44,9 +44,9 @@ use crate::api::HarvestApiState;
 
 /// The routes of these pages, relative to the API mount.
 ///
-/// The admin gates follow the Postgres router: the DAG retry, the
-/// terminate form, the gate lift, the schedule run history and the
-/// dead-letter list need an admin.
+/// The admin gates follow the Postgres router. The DAG retry, the
+/// terminate form and the gate lift need an admin. So do the schedule run
+/// history and the dead-letter list.
 pub(super) fn routes(flags: &HarvestApiState) -> Router<ApiState> {
     let admin = middleware::from_fn_with_state(flags.clone(), crate::api::require_harvest_admin);
     Router::new()
