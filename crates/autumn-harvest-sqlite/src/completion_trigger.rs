@@ -186,14 +186,126 @@ pub fn upsert(
     trigger: &CompletionTrigger,
     now_us: i64,
 ) -> SqliteResult<CompletionTriggerView> {
+    replace(conn, trigger, now_us).map(|(stored, _)| stored)
+}
+
+/// As [`upsert`], and also return the row that the write replaced.
+///
+/// A fan-out over many files keeps the replaced row of each file. A later
+/// file that fails then gets each earlier file back with [`restore`], as
+/// the Postgres route restores each shard.
+///
+/// # Errors
+///
+/// As [`upsert`].
+pub fn replace(
+    conn: &mut Connection,
+    trigger: &CompletionTrigger,
+    now_us: i64,
+) -> SqliteResult<(CompletionTriggerView, Option<CompletionTriggerView>)> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if load(&tx, trigger.id)?.is_some_and(|row| row.is_static) {
+    let prior = load(&tx, trigger.id)?;
+    if prior.as_ref().is_some_and(|row| row.is_static) {
         return Err(SqliteError::StaticCompletionTrigger(trigger.id));
     }
     write(&tx, trigger, false, now_us)?;
     let stored = load(&tx, trigger.id)?.ok_or_else(|| SqliteError::corrupt("trigger row"))?;
     tx.commit()?;
-    Ok(stored)
+    Ok((stored, prior))
+}
+
+/// The write of a whole stored row. Each column comes from the row, the
+/// times and the static flag included.
+const PUT_ROW: &str = "INSERT INTO harvest_completion_triggers (id, source_workflow_name, \
+       terminal_states, target_workflow_name, input_mapping, queue_name, is_static, \
+       created_at_us, updated_at_us, condition) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+     ON CONFLICT (id) DO UPDATE SET source_workflow_name = excluded.source_workflow_name, \
+       terminal_states = excluded.terminal_states, \
+       target_workflow_name = excluded.target_workflow_name, \
+       input_mapping = excluded.input_mapping, queue_name = excluded.queue_name, \
+       is_static = excluded.is_static, created_at_us = excluded.created_at_us, \
+       updated_at_us = excluded.updated_at_us, condition = excluded.condition";
+
+/// As [`PUT_ROW`], but an update reaches only a route row that is older
+/// than the new row. A static row and a newer row stay.
+const PUT_NEWER_ROW: &str = "INSERT INTO harvest_completion_triggers (id, source_workflow_name, \
+       terminal_states, target_workflow_name, input_mapping, queue_name, is_static, \
+       created_at_us, updated_at_us, condition) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+     ON CONFLICT (id) DO UPDATE SET source_workflow_name = excluded.source_workflow_name, \
+       terminal_states = excluded.terminal_states, \
+       target_workflow_name = excluded.target_workflow_name, \
+       input_mapping = excluded.input_mapping, queue_name = excluded.queue_name, \
+       is_static = excluded.is_static, created_at_us = excluded.created_at_us, \
+       updated_at_us = excluded.updated_at_us, condition = excluded.condition \
+     WHERE harvest_completion_triggers.is_static = 0 \
+       AND harvest_completion_triggers.updated_at_us < excluded.updated_at_us";
+
+/// Write the stored row `view` with the statement `sql`, either
+/// [`PUT_ROW`] or [`PUT_NEWER_ROW`]. Returns whether a row changed.
+fn put_row(conn: &Connection, sql: &str, view: &CompletionTriggerView) -> SqliteResult<bool> {
+    let condition = view
+        .condition
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+    let changed = conn.prepare_cached(sql)?.execute(params![
+        view.id.to_string(),
+        view.source_workflow_name,
+        serde_json::to_string(&view.terminal_states)?,
+        view.target_workflow_name,
+        serde_json::to_string(&view.input_mapping)?,
+        view.queue_name,
+        i64::from(view.is_static),
+        view.created_at.as_microsecond(),
+        view.updated_at.as_microsecond(),
+        condition,
+    ])?;
+    Ok(changed > 0)
+}
+
+/// Put back the trigger `id` as `prior` held it, after a fan-out that
+/// failed on a later file. `None` deletes the route row that the fan-out
+/// added. A static row stays.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub fn restore(
+    conn: &Connection,
+    id: Uuid,
+    prior: Option<&CompletionTriggerView>,
+) -> SqliteResult<()> {
+    if let Some(row) = prior {
+        return put_row(conn, PUT_ROW, row).map(drop);
+    }
+    conn.prepare_cached("DELETE FROM harvest_completion_triggers WHERE id = ?1 AND is_static = 0")?
+        .execute([id.to_string()])?;
+    Ok(())
+}
+
+/// Copy the route triggers `rows` of another file into this file, in one
+/// transaction, and return how many rows changed.
+///
+/// A slot file or a tenant file calls it at its open with the rows of the
+/// control file. So a file that a create did not reach still holds each
+/// route trigger, as each Postgres shard holds it. A row that this file
+/// lacks is added. A route row with an older `updated_at_us` takes the
+/// newer row. A static row and a newer row stay. A static row of `rows` is
+/// skipped, because each open syncs the static rows from code.
+///
+/// # Errors
+///
+/// Returns a persistence error. The seed then changed nothing.
+pub fn seed(conn: &mut Connection, rows: &[CompletionTriggerView]) -> SqliteResult<usize> {
+    let tx = conn.transaction()?;
+    let mut changed = 0;
+    for row in rows.iter().filter(|row| !row.is_static) {
+        changed += usize::from(put_row(&tx, PUT_NEWER_ROW, row)?);
+    }
+    tx.commit()?;
+    Ok(changed)
 }
 
 /// Make `triggers` the static rows of this file, in one transaction.
@@ -676,7 +788,12 @@ pub(crate) fn stamp_outbox_backoff(conn: &Connection, id: &str, at_ms: i64) -> S
 mod tests {
     use rusqlite::Connection;
 
-    use super::{DELETE_FIRE, EXPIRED_FIRES, purge_expired_fires};
+    use autumn_harvest::completion_trigger::CompletionTrigger;
+
+    use super::{
+        DELETE_FIRE, EXPIRED_FIRES, list, load, purge_expired_fires, replace, restore, seed,
+        sync_static, upsert,
+    };
     use crate::schema;
 
     fn open() -> Connection {
@@ -793,6 +910,76 @@ mod tests {
             purge_expired_fires(&mut conn, 0, 2).unwrap(),
             0,
             "no fire is older"
+        );
+    }
+
+    // A seed adds a missing route row and takes a newer one. It keeps a
+    // newer row, a static row and the static rows of the source.
+    #[test]
+    fn a_seed_adds_and_updates_only_older_route_rows() {
+        let mut source = open();
+        let mut file = open();
+        let added = CompletionTrigger::new("src", "copy");
+        let newer = CompletionTrigger::new("src", "newer");
+        let kept = CompletionTrigger::new("src", "kept");
+        let fixed = CompletionTrigger::new("src", "fixed");
+        sync_static(&mut source, std::slice::from_ref(&fixed), 5).unwrap();
+        sync_static(&mut file, std::slice::from_ref(&fixed), 5).unwrap();
+        for trigger in [&added, &newer, &kept] {
+            upsert(&mut source, trigger, 20).unwrap();
+        }
+        let mut older_newer = newer.clone();
+        older_newer.target_workflow_name = "stale".to_owned();
+        upsert(&mut file, &older_newer, 10).unwrap();
+        let mut newer_kept = kept.clone();
+        newer_kept.target_workflow_name = "local".to_owned();
+        upsert(&mut file, &newer_kept, 30).unwrap();
+        let mut static_fixed = fixed.clone();
+        static_fixed.target_workflow_name = "moved".to_owned();
+        upsert(&mut source, &static_fixed, 40).unwrap_err();
+
+        let rows = list(&source).unwrap();
+        assert_eq!(seed(&mut file, &rows).unwrap(), 2);
+        let target = |id| load(&file, id).unwrap().unwrap().target_workflow_name;
+        assert_eq!(target(added.id), "copy");
+        assert_eq!(target(newer.id), "newer");
+        assert_eq!(target(kept.id), "local");
+        assert_eq!(target(fixed.id), "fixed");
+        assert_eq!(
+            seed(&mut file, &rows).unwrap(),
+            0,
+            "a second seed changes nothing"
+        );
+    }
+
+    // A restore puts back the replaced row, times included, and a restore
+    // with no prior row deletes the route row. A static row stays.
+    #[test]
+    fn a_restore_puts_back_the_replaced_row() {
+        let mut conn = open();
+        let trigger = CompletionTrigger::new("src", "copy");
+        upsert(&mut conn, &trigger, 10).unwrap();
+        let mut changed = trigger.clone();
+        changed.target_workflow_name = "other".to_owned();
+        let (stored, prior) = replace(&mut conn, &changed, 20).unwrap();
+        assert_eq!(stored.target_workflow_name, "other");
+        let prior = prior.expect("the replaced row");
+        restore(&conn, trigger.id, Some(&prior)).unwrap();
+        assert_eq!(load(&conn, trigger.id).unwrap(), Some(prior));
+
+        let fresh = CompletionTrigger::new("src", "fresh");
+        let (_, none) = replace(&mut conn, &fresh, 30).unwrap();
+        assert_eq!(none, None);
+        restore(&conn, fresh.id, None).unwrap();
+        assert_eq!(load(&conn, fresh.id).unwrap(), None);
+
+        let fixed = CompletionTrigger::new("src", "fixed");
+        sync_static(&mut conn, std::slice::from_ref(&fixed), 5).unwrap();
+        restore(&conn, fixed.id, None).unwrap();
+        assert!(
+            load(&conn, fixed.id)
+                .unwrap()
+                .is_some_and(|row| row.is_static)
         );
     }
 }

@@ -1454,9 +1454,8 @@ async fn start(
         &queues,
     ));
     let files = choose_files(state, choice, &handles.slots).await?;
-    let gate_metrics = Arc::clone(&parts.metrics);
     let (gate_store, fleet_gates) =
-        gate_stores(state, &files, handles, (&path, gate_metrics)).await?;
+        gate_stores(state, &files, handles, (&path, Arc::clone(&parts.metrics))).await?;
     let audit = parts.audit_store();
     // A front drives no file, so it gets no task market.
     let market_pool = state.pool().filter(|_| !front);
@@ -1513,7 +1512,7 @@ async fn start(
         slot: Arc::clone(slot),
         handles: handles.clone(),
         api_state: api_state.clone(),
-        path,
+        path: path.clone(),
         catalog: Arc::new(handle::Catalog::of(&registry)),
         registry: Arc::clone(&registry),
         tick,
@@ -1531,6 +1530,7 @@ async fn start(
         inbox,
         front,
         handoff,
+        control: path,
     };
     if let Some(spread) = boot.start(state, slot, files, tenant_replica).await? {
         let _ = handles.fleet.set(spread);
@@ -1835,6 +1835,9 @@ struct FilesBoot {
     front: bool,
     /// The wait for the schedule handoff, on a standby in slot mode.
     handoff: Option<HandoffGate>,
+    /// The control Harvest file. Each slot file and each tenant file copies
+    /// its route completion triggers at the open.
+    control: PathBuf,
 }
 
 impl FilesBoot {
@@ -1852,6 +1855,7 @@ impl FilesBoot {
             inbox,
             front,
             handoff,
+            control,
         } = self;
         Ok(Some(match files {
             Files::Single => return Ok(None),
@@ -1860,13 +1864,14 @@ impl FilesBoot {
                 front_fleet(state, fleet, registry, tick, inbox, Some(placement))
             }
             Files::Tenant(fleet) => {
-                start_tenants(state, slot, fleet, registry, tick, tenant_replica, inbox).await?
+                let files = (fleet, control);
+                start_tenants(state, slot, files, registry, tick, tenant_replica, inbox).await?
             }
             Files::Slots(fleet, placement) => {
                 if let Some(handoff) = handoff {
                     handoff.wait().await?;
                 }
-                let files = (fleet, placement);
+                let files = (fleet, placement, control);
                 start_slots(state, slot, files, registry, tick, inbox, tenant_replica).await?
             }
         }))
@@ -2014,7 +2019,11 @@ async fn check_layout(
 async fn start_slots(
     state: &AppState,
     slot: &Mutex<Slot>,
-    (fleet, placement): (autumn_web::db::fleet::DatabaseFleet, fleet::Placement),
+    (fleet, placement, control): (
+        autumn_web::db::fleet::DatabaseFleet,
+        fleet::Placement,
+        PathBuf,
+    ),
     registry: Arc<Registry>,
     tick: Duration,
     inbox: Option<Arc<inbox::Inbox>>,
@@ -2046,6 +2055,7 @@ async fn start_slots(
         relay.set_inbox(Arc::clone(&inbox));
     }
     let harvest = HarvestFleet::new(fleet, registry, tick, replicas, wakes.clone(), placement);
+    harvest.set_control_file(control);
     harvest.set_inbox(Arc::clone(&inbox));
     harvest.reach_default_slot_schedules();
     harvest.install().await;
@@ -2243,7 +2253,7 @@ async fn tenant_wakes(
 async fn start_tenants(
     state: &AppState,
     slot: &Mutex<Slot>,
-    fleet: autumn_web::db::fleet::DatabaseFleet,
+    (fleet, control): (autumn_web::db::fleet::DatabaseFleet, PathBuf),
     registry: Arc<Registry>,
     tick: Duration,
     tenant_replica: Option<TenantReplica>,
@@ -2273,6 +2283,7 @@ async fn start_tenants(
         wakes.clone(),
         fleet::Placement::Tenant,
     );
+    tenants.set_control_file(control);
     // A front process sends its writes of a tenant file through the inbox.
     if let Some(inbox) = &inbox {
         tenants.set_inbox(Arc::clone(inbox));

@@ -3245,7 +3245,12 @@ Postgres cross-shard tests have no twin. One writer holds the file, so
 two relay tests have no twin either. No row targets a shard with no pool,
 and no peer claims a row while its backoff is stamped. The SQLite plugin
 serves `GET` and `POST /admin/completion-triggers` with the Postgres
-status codes and body. See
+status codes and body. With a Harvest per tenant or in slot mode, a run
+fires the triggers of its own file. So a create writes every file, as
+Postgres writes every shard, and each file copies the route triggers of
+the control file at its open. See
+[Completion triggers](sqlite-plugin.md#completion-triggers) for the rules
+and the multi-host gap, and
 [§12](#12-gaps-and-follow-ups) for the queue gap.
 
 ### Completion callbacks

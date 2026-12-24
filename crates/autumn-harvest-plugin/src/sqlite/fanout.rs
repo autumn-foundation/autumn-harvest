@@ -21,7 +21,9 @@
 //! rate-limit baseline, creates a missing slot file. So a run that lands on
 //! that slot later sees it. A write that moves stored rows, such as a
 //! type-defaults job, opens no missing slot file, which holds no row. A
-//! slot that a write cannot open is a failed shard.
+//! write that leaves a setting reaches a slot of another host through the
+//! inbox, and the owner of the slot applies it. A slot that a write cannot
+//! open is a failed shard.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Display;
@@ -135,7 +137,13 @@ async fn open(state: &ApiState, shard: i32, create: bool) -> Option<Open> {
     }
     let key = slot_key(fleet, shard)?;
     if create {
-        return Some(Open::File(fleet.open(&key).await.map(Some), None));
+        // The owner of a slot of another host applies the write through
+        // the inbox, as it applies a start that the slot route forwards.
+        let opened = match fleet.open(&key).await {
+            Err(refusal) => fleet.forward_to_owner(refusal),
+            opened => opened,
+        };
+        return Some(Open::File(opened.map(Some), None));
     }
     Some(match fleet.open_existing_served(&key).await {
         Ok(Some((handle, opened))) => Open::File(Ok(Some(handle)), opened.then_some(key)),

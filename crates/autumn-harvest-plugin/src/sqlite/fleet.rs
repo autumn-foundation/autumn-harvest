@@ -286,6 +286,9 @@ struct Shared {
     /// Whether this process is a front: `harvest.worker_enabled = false`.
     /// A front drives no file, so it serves each one through the inbox.
     front: std::sync::atomic::AtomicBool,
+    /// The control Harvest file. Each file that this fleet opens copies the
+    /// route completion triggers of that file at its open.
+    control_file: std::sync::OnceLock<PathBuf>,
     /// Whether an operator drains this process. A drained process opens
     /// no new file. It serves each file that it does not drive through the
     /// inbox, as a front does. See [`super::workers`].
@@ -342,9 +345,17 @@ impl HarvestFleet {
                 siblings: Mutex::new(HashMap::new()),
                 inbox: std::sync::OnceLock::new(),
                 front: std::sync::atomic::AtomicBool::new(false),
+                control_file: std::sync::OnceLock::new(),
                 draining: std::sync::atomic::AtomicBool::new(false),
             }),
         }
+    }
+
+    /// Give the fleet the control Harvest file. Each later open of a file
+    /// copies the route completion triggers of the control file. The boot
+    /// sets it before the first open.
+    pub(crate) fn set_control_file(&self, control: PathBuf) {
+        let _ = self.shared.control_file.set(control);
     }
 
     /// Give the fleet the inbox of the control database. Each later open
@@ -435,7 +446,22 @@ impl HarvestFleet {
             Arc::new(retention),
             front,
         )
+        .with_schedule_slot(self.schedule_slot_of(key))
         .for_tenant(key.clone()))
+    }
+
+    /// The slot that the schedule ids of the slot file `key` name, as the
+    /// driver of that file names them. The default slot, a tenant file and
+    /// a tenant placement name none. So a front answers the schedule id of
+    /// the driver.
+    fn schedule_slot_of(&self, key: &FleetDbKey) -> Option<ShardId> {
+        let (Placement::Slot { router, .. }, FleetDbKey::Slot(slot)) =
+            (&self.shared.placement, key)
+        else {
+            return None;
+        };
+        let slot = ShardId::new(i32::from(*slot));
+        (slot != router.default_shard()).then_some(slot)
     }
 
     /// A front handle of the slot file that another host owns, for a start
@@ -1252,6 +1278,12 @@ impl Shared {
         // is the control database, which every host shares. Else it is the
         // control file of this host.
         runtime.set_gate_store(registry.gate_store.clone());
+        // A Postgres shard holds each route trigger. A file that a create
+        // did not reach copies them from the control file before its driver
+        // runs.
+        let control = self.control_file.get().map(PathBuf::as_path);
+        super::completion_triggers::seed_from_control(&mut runtime, control)
+            .map_err(HarvestSqliteError::Tenant)?;
         let schedule_slot = self.place_on_slot(&mut runtime, &registry, slot)?;
         let export = tenant_export(&mut runtime, &registry, &key);
         // Each tenant file has its own retention status (issue #2471). The
