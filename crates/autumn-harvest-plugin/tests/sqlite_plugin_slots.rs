@@ -84,6 +84,9 @@ mod circuit_parity;
 #[path = "sqlite_plugin_slots/fanout_failure_parity.rs"]
 mod fanout_failure_parity;
 
+#[path = "sqlite_plugin_slots/queue_market_parity.rs"]
+mod queue_market_parity;
+
 #[path = "support/wire_contract.rs"]
 mod wire_contract;
 
