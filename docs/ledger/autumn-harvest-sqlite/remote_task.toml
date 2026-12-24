@@ -18,14 +18,14 @@ measured = "unmeasured"
 driver = "per_task"
 backend = ["sqlite"]
 kind = ["read"]
-tables = ["harvest_tasks"]
+tables = ["harvest_executions", "harvest_tasks"]
 measured = "unmeasured"
 
 ["give_back"]
 driver = "per_task"
 backend = ["sqlite"]
-kind = ["write"]
-tables = ["harvest_tasks"]
+kind = ["read", "write"]
+tables = ["harvest_executions", "harvest_tasks"]
 measured = "unmeasured"
 
 ["has_running"]
@@ -53,5 +53,12 @@ measured = "unmeasured"
 driver = "per_tick"
 backend = ["sqlite"]
 kind = ["read"]
+tables = ["harvest_executions", "harvest_tasks"]
+measured = "unmeasured"
+
+["close_running"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
 tables = ["harvest_tasks"]
 measured = "unmeasured"

@@ -2016,9 +2016,18 @@ signal goes out. The schedule reads return the stored input, as the
 Postgres schedule reads do. The history exports decode the stored headers
 under the read-path gate.
 
-The rows of the task market hold the heartbeat and the result of a remote
-attempt in clear until the driver applies them. They also hold the decoded
-context headers of a remote task or decision while the row is open.
+The rows of the task market hold the same envelopes as the file of the
+run. The driver seals the input, the history and the context headers of a
+remote task or decision. The serving process seals the heartbeat, the
+result and each command payload, and it opens a payload in memory only.
+A close of a run fails its remote work. The erase route deletes the market
+rows of each erased run, and a driver sync deletes each row that no live
+work names. The rotation sweep does not reach a market row. So do not
+retire a key while the market holds a row sealed under it. A row that does
+not open fails its attempt, and the next publish seals the work again.
+The inbox of the control database is not sealed yet. Its rows hold the
+payload of a cross-file signal, the body of a front op and the outcome of
+an awaited run in clear while they live. An erasure tombstones them.
 
 ### Payload store
 

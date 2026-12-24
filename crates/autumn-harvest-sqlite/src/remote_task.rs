@@ -21,8 +21,6 @@
 //! A session task never goes to the market. Its session lives on the worker
 //! of this runtime, as a Postgres session member is pinned to its worker.
 
-use std::collections::HashMap;
-
 use autumn_harvest::{ActivityExecId, ExecutionId};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -82,8 +80,10 @@ pub struct RemoteTask {
     pub workflow_type: String,
     /// The verified tenant of the run, if any.
     pub tenant: Option<String>,
-    /// The ambient context headers of the run.
-    pub context_headers: HashMap<String, String>,
+    /// The stored cell of the ambient context headers of the run, as the
+    /// file holds it. The serving process decodes it before the body runs.
+    #[serde(default)]
+    pub context_headers: Option<Value>,
     /// When the publish marked the task, in epoch milliseconds.
     pub published_at: i64,
     /// The worker builds that may run the task: the build of its run and
@@ -138,6 +138,9 @@ impl RemoteTask {
 }
 
 /// The outcome of one remote attempt.
+///
+/// On the market, the outcome and the heartbeat are sealed, as
+/// [`remote_wire`](crate::remote_wire) describes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteResult {
     /// The id of the task row.
@@ -205,14 +208,22 @@ const CANDIDATES_SQL: &str = concat!(
     ")) ORDER BY seq LIMIT ?3"
 );
 
-/// The task row of a remote claim, read by its fence.
+/// The task row of a remote claim, read by its fence. The run must be
+/// live. A closed or erased run takes no late result and no late
+/// heartbeat. A Postgres claim of a terminated run fails its fence too.
 const FENCED_SQL: &str = concat!(
     "SELECT ",
     crate::queue::claim_columns_sql!(),
     ", exec_id FROM harvest_tasks \
      WHERE task_id = ?1 AND state = 'RUNNING' AND remote_at IS NOT NULL \
-     AND attempt = ?2 AND reclaims = ?3"
+     AND attempt = ?2 AND reclaims = ?3 \
+     AND EXISTS (SELECT 1 FROM harvest_executions e \
+                 WHERE e.exec_id = harvest_tasks.exec_id \
+                 AND e.state IN ('RUNNING', 'PAUSED'))"
 );
+
+/// The error text of a remote task whose run closed while it ran.
+pub(crate) const CLOSED_RUN_ERROR: &str = "the run closed while its remote attempt ran";
 
 /// Read the ready tasks of the unserved queues, with their runs. A task of
 /// a run that the worker build `build` may not run is a candidate too.
@@ -277,7 +288,9 @@ pub(crate) fn mark_remote(conn: &Connection, task_id: &str, now: i64) -> SqliteR
     Ok(())
 }
 
-/// The remote tasks that are `RUNNING`, with their publish times.
+/// The remote tasks of live runs that are `RUNNING`, with their publish
+/// times. A task of a closed run is not listed, so the market sync deletes
+/// its row.
 ///
 /// # Errors
 ///
@@ -285,7 +298,11 @@ pub(crate) fn mark_remote(conn: &Connection, task_id: &str, now: i64) -> SqliteR
 pub(crate) fn running(conn: &Connection) -> SqliteResult<Vec<RemoteRunning>> {
     let mut stmt = conn.prepare_cached(
         "SELECT task_id, attempt, reclaims, remote_at FROM harvest_tasks \
-         WHERE state = 'RUNNING' AND remote_at IS NOT NULL ORDER BY seq",
+         WHERE state = 'RUNNING' AND remote_at IS NOT NULL \
+         AND EXISTS (SELECT 1 FROM harvest_executions e \
+                     WHERE e.exec_id = harvest_tasks.exec_id \
+                     AND e.state IN ('RUNNING', 'PAUSED')) \
+         ORDER BY seq",
     )?;
     let rows = stmt.query_map([], |row| {
         Ok((
@@ -324,8 +341,30 @@ pub(crate) fn has_running(conn: &Connection, exec_id: ExecutionId) -> SqliteResu
         .query_row(params![exec_id.to_string()], |row| row.get(0))?)
 }
 
+/// Fail each remote task of `exec_id` that is `RUNNING`, inside the
+/// transaction of a close. Returns the count of tasks that it failed.
+///
+/// Each close of a run calls it, as each Postgres close calls
+/// `fail_open_tasks_for_execution`. The task leaves the market, so the
+/// next sync deletes its row. The checkpoint goes too, so no late write
+/// restores a payload.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub(crate) fn close_running(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<usize> {
+    Ok(conn
+        .prepare_cached(
+            "UPDATE harvest_tasks SET state = 'FAILED', last_error = ?2, \
+             heartbeat_details = NULL, remote_at = NULL \
+             WHERE exec_id = ?1 AND state = 'RUNNING' AND remote_at IS NOT NULL",
+        )?
+        .execute(params![exec_id.to_string(), CLOSED_RUN_ERROR])?)
+}
+
 /// Put the remote task of `key` back to `PENDING` with one more reclaim.
-/// Returns `false` when the claim is no longer current.
+/// Returns `false` when the claim is no longer current, or the run is no
+/// longer live.
 ///
 /// # Errors
 ///
@@ -336,7 +375,10 @@ pub(crate) fn give_back(conn: &Connection, key: &RemoteKey) -> SqliteResult<bool
             "UPDATE harvest_tasks SET state = 'PENDING', reclaims = reclaims + 1, \
              remote_at = NULL \
              WHERE task_id = ?1 AND state = 'RUNNING' AND remote_at IS NOT NULL \
-             AND attempt = ?2 AND reclaims = ?3",
+             AND attempt = ?2 AND reclaims = ?3 \
+             AND EXISTS (SELECT 1 FROM harvest_executions e \
+                         WHERE e.exec_id = harvest_tasks.exec_id \
+                         AND e.state IN ('RUNNING', 'PAUSED'))",
         )?
         .execute(params![key.task_id, key.attempt, key.reclaims])?;
     Ok(changed > 0)
@@ -381,8 +423,9 @@ pub(crate) type RunFacts = (String, String, Option<String>, Option<Value>);
 /// The run facts that a remote task carries: the business id, the type,
 /// the tenant and the context header cell as stored.
 ///
-/// The cell stays in its column form. The publish decodes it for each task,
-/// so a cell that does not decode fails only the attempt of its own task.
+/// The cell stays in its column form, and the task carries it so. The
+/// publish checks that it decodes for each task, so a cell that does not
+/// decode fails only the attempt of its own task.
 ///
 /// # Errors
 ///

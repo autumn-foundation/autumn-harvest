@@ -950,6 +950,17 @@ impl Inbox {
         Ok(rows.into_iter().map(|row| row.target_key).collect())
     }
 
+    /// Delete the task market rows of the runs `runs` on the control
+    /// database, and return the count. A row holds the sealed payloads of
+    /// its run, so an erasure deletes it with the inbox outcomes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the control database.
+    pub async fn erase_market_rows(&self, runs: &[String]) -> Result<usize, String> {
+        super::market::forget_runs(&self.pool, runs).await
+    }
+
     /// Tombstone each payload copy of a run of `runs`. A copy is in the op
     /// or the outcome of a row of the run, in either state. Returns how
     /// many rows changed.

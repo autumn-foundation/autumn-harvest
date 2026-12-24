@@ -1731,3 +1731,31 @@ count too. The SQLite attempt metrics now carry the worker build label.
 Tests: `a_decode_failure_records_the_failed_counter_as_retryable`,
 `a_decode_failure_the_policy_skips_is_counted_as_non_retryable` and
 `a_failed_attempt_records_the_failed_counter`.
+
+The rows of the SQLite task market held the heartbeat, the result, the
+input, the history and the context headers of remote work in clear. They
+now hold the same envelopes as the file of the run. The new module
+`autumn_harvest_sqlite::remote_wire` seals and opens each wire type. Only a
+serving process opens a payload, in memory. Do not retire a codec key while
+the market holds a row sealed under it. Tests:
+`a_published_remote_task_holds_ciphertext_and_the_body_reads_plaintext`,
+`a_remote_heartbeat_and_result_are_ciphertext_on_the_wire`,
+`a_published_decision_holds_ciphertext_input_history_and_headers`,
+`a_remote_verdict_carries_ciphertext_commands` and
+`the_market_row_of_an_encrypted_run_holds_no_plaintext`.
+
+A close of a SQLite run left its remote tasks `RUNNING`. A late result or
+heartbeat then wrote to a closed or erased run, and a market decision of a
+closed run stayed. Each close now fails the remote tasks of its run in the
+same transaction, as Postgres fails the open tasks of a closed run. The
+fence of a remote result, heartbeat and return also requires a live run. A
+decision of a closed or erased run waits no more. The market table gains an
+`exec_id` column. The erase route deletes the market rows of each erased
+run, and a driver syncs at its first pass, so an orphan row goes. Tests:
+`a_remote_result_after_terminate_changes_nothing`,
+`a_remote_heartbeat_after_terminate_changes_nothing`,
+`a_remote_result_after_erase_restores_no_payload`,
+`a_closed_run_forgets_its_outstanding_decision`,
+`erasing_a_run_deletes_its_market_rows`,
+`a_restarted_driver_deletes_its_settled_orphan_rows` and the Postgres twin
+`a_late_activity_completion_after_terminate_changes_nothing`.

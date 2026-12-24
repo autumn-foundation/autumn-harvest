@@ -17,10 +17,12 @@ use super::start_tx::FreshRun;
 use super::support::duration_to_millis_ceil;
 
 /// Delete the pending tasks, unfired timers and staged signals of a sealed
-/// `exec`, inside the caller's transaction. No drive uses them again, and
+/// `exec`, inside the caller's transaction. Fail its running remote tasks,
+/// so a late result of the market changes nothing. No drive uses them again, and
 /// retention removes them only with the whole run (issue #2031). A keyed
 /// signal stays, so a retry of its key still dedupes (issue #2028).
 pub(super) fn delete_open_rows(conn: &Connection, exec: ExecutionId) -> SqliteResult<()> {
+    crate::remote_task::close_running(conn, exec)?;
     queue::delete_pending_tasks_for_execution(conn, exec)?;
     queue::delete_unfired_timers_for_execution(conn, exec)?;
     queue::delete_undelivered_signals_for_execution(conn, exec)?;

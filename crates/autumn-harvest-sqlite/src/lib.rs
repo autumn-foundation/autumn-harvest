@@ -1104,6 +1104,7 @@ mod rate_limit_admin;
 mod refusal;
 pub mod remote_decision;
 pub mod remote_task;
+pub mod remote_wire;
 mod rerun;
 mod reset;
 mod retention;

@@ -326,9 +326,12 @@ pub async fn drain_ready(
 
 /// Run one remote attempt of `task` with `handler`, as a serving process.
 ///
-/// The task carries the stored column form of its input and checkpoint.
-/// `codecs` decodes them before the body runs, as an inline claim does. A
-/// cell that does not decode fails the attempt, and the body never runs.
+/// The task carries the stored column form of its input, its checkpoint
+/// and its context headers. `codecs` decodes them before the body runs, as
+/// an inline claim does. A cell that does not decode fails the attempt, and
+/// the body never runs. The result holds plain values. The serving process
+/// seals it with [`remote_wire::seal_result`](crate::remote_wire::seal_result)
+/// before the market gets it.
 ///
 /// The context is the one of an inline attempt, with the run facts that the
 /// task carries. `beat` gets the latest heartbeat of each poll. The result
@@ -348,7 +351,19 @@ pub async fn run_remote_task(
     beat: &mut (dyn FnMut(&Value) + Send),
 ) -> crate::remote_task::RemoteResult {
     let (claimed, decode_failure) = decode_claimed(codecs, task.to_claimed());
-    if let Some(failure) = decode_failure {
+    let headers = match crate::remote_wire::open_task_headers(codecs, task) {
+        Ok(headers) => Some(headers),
+        Err(error) => {
+            tracing::warn!(
+                task_id = %task.task_id,
+                error_kind = autumn_harvest::codec_rotation::sweep_error_kind(&error),
+                "the context headers of a remote task could not be decoded"
+            );
+            None
+        }
+    };
+    let (Some(context_headers), None) = (headers, decode_failure.as_ref()) else {
+        let failure = decode_failure.unwrap_or_else(payload_decode_failure);
         return crate::remote_task::RemoteResult {
             task_id: task.task_id.clone(),
             attempt: task.attempt,
@@ -359,7 +374,7 @@ pub async fn run_remote_task(
             elapsed_ms: 0,
             silent: false,
         };
-    }
+    };
     let labels = HashMap::new();
     let breakers = CircuitBreakerRegistry::empty();
     let metrics: std::sync::Arc<dyn autumn_harvest::telemetry::MetricsRecorder> =
@@ -369,7 +384,7 @@ pub async fn run_remote_task(
         workflow_id: &task.workflow_id,
         workflow_type: &task.workflow_type,
         tenant: task.tenant.as_deref(),
-        context_headers: &task.context_headers,
+        context_headers: &context_headers,
         state,
         codecs,
         sessions: session::SessionHost {
@@ -960,20 +975,25 @@ fn decode_claimed(
             None,
         ),
         Err(error) => {
-            use autumn_harvest::failure::IntoActivityErrorString as _;
             tracing::warn!(
                 task_id = %task.task_id,
                 error_kind = autumn_harvest::codec_rotation::sweep_error_kind(&error),
                 "activity payload could not be decoded"
             );
-            let failure = autumn_harvest::failure::ActivityFailure::retryable(
-                autumn_harvest::failure::ERROR_TYPE_PAYLOAD_DECODE_FAILED,
-                "the stored activity input or checkpoint could not be decoded",
-            )
-            .into_error_payload();
-            (task, Some(failure))
+            (task, Some(payload_decode_failure()))
         }
     }
+}
+
+/// The retryable failure of an attempt whose stored payload does not
+/// decode, before any body runs.
+fn payload_decode_failure() -> String {
+    use autumn_harvest::failure::IntoActivityErrorString as _;
+    autumn_harvest::failure::ActivityFailure::retryable(
+        autumn_harvest::failure::ERROR_TYPE_PAYLOAD_DECODE_FAILED,
+        "the stored activity input or checkpoint could not be decoded",
+    )
+    .into_error_payload()
 }
 
 /// A claimed task whose stored payload does not decode, before any body
