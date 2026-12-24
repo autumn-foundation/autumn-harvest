@@ -1096,9 +1096,9 @@ pub fn record_heartbeat(conn: &Connection, task_id: &str, details: &Value) -> Sq
 }
 
 /// Cancel a still-open (`PENDING`/`RUNNING`) activity task of run `exec_id` by
-/// its `activity_id`, flipping it to `CANCELLED`. Returns the activity name of
-/// the cancelled row, or `None` when no row was cancelled. The race-loser
-/// metrics read that name, as the Postgres cancel returns it.
+/// its `activity_id`, flipping it to `CANCELLED`. Returns the activity name and
+/// the queue of the cancelled row, or `None` when no row was cancelled. The
+/// race-loser metrics read both, as the Postgres cancel returns them.
 ///
 /// The loser-cancellation primitive for a losing activity branch of a resolved
 /// `ctx.race()` (issue #600). It mirrors the Postgres `queue::cancel_activity_task`.
@@ -1118,7 +1118,7 @@ pub fn cancel_activity_task(
     exec_id: ExecutionId,
     activity_id: ActivityExecId,
     reason: &str,
-) -> SqliteResult<Option<String>> {
+) -> SqliteResult<Option<(String, String)>> {
     Ok(conn
         .prepare_cached(CANCEL_ACTIVITY_TASK_SQL)?
         .query_row(
@@ -1128,7 +1128,7 @@ pub fn cancel_activity_task(
                 autumn_harvest::fork_plan::FORK_HOLD_ERROR,
                 reason
             ],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?)
 }
@@ -1140,7 +1140,7 @@ const CANCEL_ACTIVITY_TASK_SQL: &str = "UPDATE harvest_tasks SET state = 'CANCEL
        last_error = ?4 \
      WHERE exec_id = ?1 AND activity_id = ?2 \
        AND (state IN ('PENDING', 'RUNNING') OR (state = 'CANCELLED' AND last_error = ?3)) \
-     RETURNING name";
+     RETURNING name, queue";
 
 /// Cancel the open task of an activity that the fork record settles, and
 /// store `mark` as its error. Returns `true` iff a row was cancelled.
@@ -1769,10 +1769,8 @@ mod tests {
         }
 
         assert_eq!(
-            cancel_activity_task(&conn, exec, activity, "lost")
-                .unwrap()
-                .as_deref(),
-            Some("a")
+            cancel_activity_task(&conn, exec, activity, "lost").unwrap(),
+            Some(("a".to_owned(), "default".to_owned()))
         );
         assert_eq!(
             super::task_state(&conn, "open").unwrap().as_deref(),

@@ -10,6 +10,6 @@ measured = "unmeasured"
 ["record"]
 driver = "per_task"
 backend = ["sqlite"]
-kind = ["write"]
-tables = ["harvest_superseded_runs"]
+kind = ["read", "write"]
+tables = ["harvest_executions", "harvest_superseded_runs"]
 measured = "unmeasured"

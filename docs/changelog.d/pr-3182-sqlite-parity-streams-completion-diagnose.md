@@ -2005,12 +2005,9 @@ transition or deferral, no `harvest.activity.retries`, no
 `harvest.workflow.history_size` and no `harvest.dlq.entries`. Its
 offloader also recorded `harvest.payload.offloaded` on its own recorder,
 not on the recorder of the runtime. Postgres records each one. Now the
-SQLite runtime records them at the same steps. Two records differ. Each
-`queue` label of the panic, retry and debounce fire counters is `default`
-on SQLite, as for its other engine metrics. Postgres names the queue of
-the task or the run there. SQLite counts `harvest.workflow.debounced` in
-`admit_start`, so a direct call counts too. Postgres counts it only at its
-HTTP start route. The
+SQLite runtime records them at the same steps, with the queue of the task
+or the run, as Postgres does. Both backends count
+`harvest.workflow.debounced` at the engine admission. The
 panic, breaker and debounce rules moved to `autumn_harvest::telemetry`,
 and the boundary reserve moved to `WorkflowHistoryPolicy`. Both backends
 use them. The saga counters already matched, and their twins prove it.
@@ -2087,3 +2084,28 @@ row id of the driver. Tests:
 `a_retention_run_now_purges_a_run_of_a_slot_file`,
 `a_route_trigger_reaches_each_tenant_file` and
 `a_route_trigger_of_one_host_reaches_the_slot_files_of_another`.
+
+**SQLite metrics name the real queue, and a seal records no duration.**
+SQLite labelled each engine metric with the queue `default`, whatever the
+queue of the run or the task. Now each workflow metric names the queue of
+its run, and each activity metric names the queue of its task, as on
+Postgres. A local activity names the queue of its run. The SLA breach, the
+debounce fire, the race losers, a superseded run and the workflow dead
+letter follow the same rule. A timeout seal, a cancel seal and a
+terminate on SQLite recorded `harvest.workflow.duration` with the status
+`timed_out` or `cancelled`. The Postgres timeout scan, cancel route and
+terminate route record the terminal counter and no duration. SQLite now
+records the same. A SQLite terminate and a cancel of a paused run
+recorded no terminal at all. Now each records it once, as the Postgres
+routes do. Postgres counted `harvest.workflow.debounced` only at its HTTP
+start route, so a direct engine admission counted nothing. The count now
+lives in `debounce::admit_debounced_start_recorded`, which the route
+calls, as SQLite counts it in `admit_start`. A local activity of a remote
+decision still names the queue `default` on SQLite. Tests: the
+`queue_labels` suite, `a_block_names_the_queue_of_its_run`,
+`a_gate_deadline_seal_records_no_duration`,
+`a_cancel_in_the_retry_backoff_records_no_duration`,
+`an_in_cycle_cancel_seal_records_no_duration`,
+`a_terminate_records_its_terminal_once`,
+`a_cancel_of_a_paused_run_records_its_terminal_once` and the Postgres
+`a_direct_debounced_admission_records_its_counter_once`.

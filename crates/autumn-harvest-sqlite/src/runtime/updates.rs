@@ -20,7 +20,6 @@ use super::SqliteRuntime;
 use super::cancel_seal::CANCEL_CLEANUP_EVENT_BUDGET;
 use super::checks::{capped, capped_pair, refuse_unless_running};
 use super::completion::Fire;
-use super::engine_metrics::QUEUE;
 use super::outcome::{AdmittedUpdate, UpdateWithStart, UpdateWithStartOutcome};
 use super::run_rows::RunFields;
 use super::spec::WorkflowPolicy;
@@ -191,6 +190,8 @@ impl SqliteRuntime {
         }
 
         let (ctx, run_input, base) = self.update_context(exec, &workflow_name, &declarative)?;
+        // The context reports the queue of the run. The metrics name it.
+        let queue = ctx.queue_name().to_owned();
         settle_update_context(exec, &ctx, handler, run_input).await?;
         // A validator is user code. Contain its panic, as the handler poll does.
         let validated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -260,6 +261,7 @@ impl SqliteRuntime {
             policy: self.cancel_policy(budget_end),
             base,
             workflow_name,
+            queue,
             now: now.as_millisecond(),
             at: now,
             result,
@@ -563,6 +565,8 @@ struct PreparedUpdate {
     /// The stored history before the two new events.
     base: store::StoredMark,
     workflow_name: String,
+    /// The queue of the run, the `queue` label of each update metric.
+    queue: String,
     /// The epoch-millisecond time of the admission.
     now: i64,
     /// The time of the admission, which `UpdateAdmitted` records.
@@ -592,7 +596,7 @@ impl PreparedUpdate {
     /// that the Postgres worker uses. Its duration is the time from the
     /// admission to the result, so it is zero here.
     fn record(&self, metrics: &dyn MetricsRecorder) {
-        metrics.record_update_admitted(&self.workflow_name, QUEUE);
+        metrics.record_update_admitted(&self.workflow_name, &self.queue);
         let command = WorkflowCommand::RecordUpdateResult {
             update_id: self.update_id,
             result: self.result.clone(),
@@ -601,7 +605,7 @@ impl PreparedUpdate {
             std::slice::from_ref(&self.admitted),
             std::slice::from_ref(&command),
         );
-        emit_update_result_metrics(metrics, &self.workflow_name, QUEUE, &results, self.at);
+        emit_update_result_metrics(metrics, &self.workflow_name, &self.queue, &results, self.at);
     }
 
     fn into_admitted(self) -> AdmittedUpdate {

@@ -928,7 +928,7 @@ ends the retry at once. The wake read reports the chain deadline, so a
 closed fleet tenant opens at it. A run past its chain deadline leaves the
 active run count of its schedule. A chain timeout records
 `harvest.workflow.chain_timeout`, and a run timeout records
-`harvest.workflow.timeout`, with the `default` queue. The chain deadline
+`harvest.workflow.timeout`, with the queue of the run. The chain deadline
 does not bound an activity or `ctx.deadline()`, as on Postgres. A paused
 run does not time out, and a resume does not move the chain deadline.
 
@@ -1406,8 +1406,8 @@ a large value. So the two byte counts can differ.
 A run that reaches a history cap also writes one row to
 `harvest_dead_letters`, in the transaction that seals it `FAILED`. Each
 Harvest file holds the dead letters of its own runs. The row has the shape
-of a Postgres dead letter: `task_type` is `workflow`, the queue is
-`default`, and `error` holds the cap reason JSON. Parse it as
+of a Postgres dead letter: `task_type` is `workflow`, the queue is the
+queue of the run, and `error` holds the cap reason JSON. Parse it as
 `DeadLetterReason`. The row copies the input, the triage tags, the
 workflow type and the quota key of the run.
 
@@ -1544,7 +1544,7 @@ that was still ahead at the pause by the pause span.
 
 Each drive pass ends with one breach scan. It flags each run past its
 deadline, records `harvest.workflow.sla_breached{workflow, queue}` once for
-it with the queue `default`, and logs a warning. An open run compares the
+it with the queue of the run, and logs a warning. An open run compares the
 deadline with the runtime clock. A closed run compares it with its close
 time, so a run that closed late is flagged after the fact. A paused run is
 not flagged. The scan ends no run, appends no event, and is no progress of
@@ -1554,8 +1554,13 @@ the scan. Postgres runs the same scan in its timeout sweeper.
 
 **Engine metrics.** `set_metrics` sets the recorder of the engine
 catalogue, as the Postgres worker records it. A run records
-`harvest.workflow.started` once, on its first drive, and its duration and
-terminal status when it ends. Each start path counts: a start, a delayed
+`harvest.workflow.started` once, on its first drive, and its terminal
+status when it ends. A decision that completes, fails or continues a run
+also records its duration. A timeout seal, a cancel seal and a terminate
+record the terminal status and no duration, as the Postgres timeout scan,
+cancel route and terminate route do. A terminate and a cancel of a paused
+run record their terminal status at the call, because no cycle ends the
+run. Each start path counts: a start, a delayed
 start, a signal-with-start, an update-with-start, a child, a successor, a
 fork, a reset, a rerun, a schedule run and a DAG run. Each start writes a
 marker on the run row, and the first drive clears it before the body runs.
@@ -1575,8 +1580,11 @@ records one failed attempt with no duration and the error type `Error`, and
 `harvest.activity.failed` counts it as non-retryable. A child records its
 `cancelled` terminal. A child in another slot file gets a cancel request on
 its row, and records no terminal here. A schedule records each run that it creates, and
-each skip for a gate or a calendar. Each label `queue` is `default`. Set
-the recorder before the first drive, so that no start goes to the default
+each skip for a gate or a calendar. Each workflow metric names the queue
+of its run, as the Postgres worker names the queue of its workflow task.
+Each activity metric names the queue of its task. A local activity runs on
+the workflow task of its run, so it names the queue of the run. Set the
+recorder before the first drive, so that no start goes to the default
 recorder.
 
 Each signal that a cycle delivers into a history records
@@ -1651,9 +1659,11 @@ The lifecycle metrics go through the shared rules of `telemetry`, as on
 Postgres. A saga unwind records `harvest.saga.compensated{workflow, queue}`
 once, with the queue of the run. An unwind with a failed compensation also
 records `harvest.saga.compensation_failed`. Each debounced admission records
-`harvest.workflow.debounced{workflow}` after its commit. Postgres counts it
-at its HTTP start route. Here `admit_start` counts it, so a direct call
-counts too. Each debounce fire that starts or finds its run records
+`harvest.workflow.debounced{workflow}` after its commit. Both backends
+count it at the engine admission. Postgres counts it in
+`debounce::admit_debounced_start_recorded`, which its start route calls.
+This runtime counts it in `admit_start`. So a direct call counts on both
+backends. Each debounce fire that starts or finds its run records
 `harvest.workflow.debounce_fired{workflow, queue}` and the exempt bypass
 `harvest.admission.bypassed{producer="debounce"}` after its commit. Each
 activity attempt that ends in a contained panic records
@@ -1696,7 +1706,9 @@ runtime has no such wall budget, so no decision times out. An activity
 task that the task market serves for a remote worker records no
 `harvest.activity.panic`, no breaker transition and no
 `harvest.activity.retries` here. A task of the inline drain records all
-three.
+three. A local activity of a decision that the market runs for a remote
+worker records its panic with the queue `default`. Postgres names the
+queue of the run there.
 
 A synthetic canary probe records only the `harvest.canary.*` metrics, as on
 Postgres. A completed probe records `harvest.canary.success` and its round

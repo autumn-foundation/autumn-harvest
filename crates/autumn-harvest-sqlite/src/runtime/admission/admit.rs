@@ -18,6 +18,7 @@ use crate::error::{SqliteError, SqliteResult};
 use crate::shard_identity::IdMint;
 use crate::store;
 
+use super::super::SqliteRuntime;
 use super::super::cancel_seal::CANCELLED_STATE;
 use super::super::checks::capped_start;
 use super::super::completion::{Fire, TerminalEffects};
@@ -27,7 +28,6 @@ use super::super::spec::{fresh_run_config, stored_retry_json};
 use super::super::start::check_options;
 use super::super::start_tx::{FreshRun, StartMatrix, stamp_schedule_source, start_in_tx};
 use super::super::support::duration_to_millis_ceil;
-use super::super::{METRICS_QUEUE, SqliteRuntime};
 use super::deferred::{self, HeldKind, OpenBatch, StoredOptions, millis};
 use super::throttle::{self, HeldStart};
 use super::{Admission, AdmissionPolicy, BatchAdmission, PendingStart};
@@ -766,8 +766,9 @@ impl SqliteRuntime {
             now,
         );
         // The Postgres scanner counts each debounce fire that starts or finds
-        // its run.
+        // its run, on the queue of the held row.
         let fired = matches!(due.kind, HeldKind::Debounce) && result.is_ok();
+        let queue = options.queue.as_deref().unwrap_or(store::DEFAULT_QUEUE);
         let settled = settle(result, &due.workflow_name)?;
         let tx = if matches!(settled, Settle::Done(true)) {
             tx
@@ -793,7 +794,7 @@ impl SqliteRuntime {
         };
         tx.commit()?;
         if fired {
-            emit_debounce_fired(self.metrics.as_ref(), &due.workflow_name, METRICS_QUEUE);
+            emit_debounce_fired(self.metrics.as_ref(), &due.workflow_name, queue);
         }
         Ok(created)
     }

@@ -322,7 +322,9 @@ pub struct PendingDebounceRecord {
 /// [`admit_debounced_start_with_codecs`], with the identity registry.
 ///
 /// The row then stores the input in clear. An envelope-shaped input gets an
-/// identity escape. Engine code calls the `_with_codecs` variant.
+/// identity escape. Engine code calls the `_with_codecs` variant. This call
+/// records no metric. [`admit_debounced_start_recorded`] counts the
+/// admission.
 ///
 /// # Errors
 ///
@@ -362,7 +364,9 @@ pub async fn admit_debounced_start(
 /// id instead of staying empty. Only an empty stored id is ever healed. A
 /// valid first-request id is still kept, as documented above.
 ///
-/// Returns the current state of the record after the upsert.
+/// Returns the current state of the record after the upsert. This call
+/// records no metric. [`admit_debounced_start_recorded`] counts the
+/// admission.
 ///
 /// # Errors
 /// Returns `HarvestError` if the database upsert fails.
@@ -556,6 +560,34 @@ pub async fn admit_debounced_start_with_codecs(
         Err(AdmitTxnErr::Gated) => Ok(None),
         Err(AdmitTxnErr::Db(e)) => Err(crate::error::database_error(e)),
     }
+}
+
+/// [`admit_debounced_start_with_codecs`], and record the admission on
+/// `metrics`.
+///
+/// A committed admission records `harvest.workflow.debounced` once, after
+/// its commit. A gated admission rolls back and records nothing. An error
+/// records nothing too. So the start route and an embedder that admits
+/// through this call count the same way. The `SQLite` runtime counts at the
+/// same step, in its `admit_start`.
+///
+/// # Errors
+///
+/// As [`admit_debounced_start_with_codecs`].
+#[cfg(feature = "db")]
+pub async fn admit_debounced_start_recorded(
+    conn: &mut diesel_async::AsyncPgConnection,
+    params: AdmitDebounceParams<'_>,
+    gate_active: bool,
+    codecs: &crate::payload_codec::PayloadCodecs,
+    metrics: &dyn crate::telemetry::MetricsRecorder,
+) -> crate::error::HarvestResult<Option<DebounceAdmitOutcome>> {
+    let workflow_name = params.workflow_name;
+    let outcome = admit_debounced_start_with_codecs(conn, params, gate_active, codecs).await?;
+    if outcome.is_some() {
+        metrics.record_workflow_debounced(workflow_name);
+    }
+    Ok(outcome)
 }
 
 /// Maximum number of debounce rows fired per scanner tick.

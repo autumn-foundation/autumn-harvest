@@ -13,6 +13,7 @@
 //! that end with the supersede, so the drain counts it too. A running run
 //! ends at its next cycle, and that cycle counts its end.
 
+use autumn_harvest::ExecutionId;
 use rusqlite::Connection;
 
 use crate::error::SqliteResult;
@@ -21,6 +22,7 @@ use crate::error::SqliteResult;
 pub(super) const INSTALL: &str = "
 CREATE TEMP TABLE IF NOT EXISTS harvest_superseded_runs (
     workflow_name TEXT    NOT NULL,
+    queue_name    TEXT    NOT NULL,
     ended         INTEGER NOT NULL
 );";
 
@@ -29,21 +31,25 @@ CREATE TEMP TABLE IF NOT EXISTS harvest_superseded_runs (
 pub(super) struct Superseded {
     /// The workflow type of the run.
     pub workflow_name: String,
+    /// The queue of the run, the `queue` label of its terminal.
+    pub queue_name: String,
     /// Whether the supersede ended the run at once.
     pub ended: bool,
 }
 
-/// Record that a start superseded a run of `workflow_name`. `ended` tells
-/// whether the supersede ended the run in the same transaction.
+/// Record that a start superseded the run `exec`. `ended` tells whether the
+/// supersede ended the run in the same transaction. The row copies the type
+/// and the queue of the run, which label its metrics.
 ///
 /// # Errors
 ///
 /// Returns a persistence error.
-pub(super) fn record(conn: &Connection, workflow_name: &str, ended: bool) -> SqliteResult<()> {
+pub(super) fn record(conn: &Connection, exec: ExecutionId, ended: bool) -> SqliteResult<()> {
     conn.prepare_cached(
-        "INSERT INTO temp.harvest_superseded_runs (workflow_name, ended) VALUES (?1, ?2)",
+        "INSERT INTO temp.harvest_superseded_runs (workflow_name, queue_name, ended) \
+         SELECT workflow_name, queue_name, ?2 FROM harvest_executions WHERE exec_id = ?1",
     )?
-    .execute(rusqlite::params![workflow_name, ended])?;
+    .execute(rusqlite::params![exec.to_string(), ended])?;
     Ok(())
 }
 
@@ -58,12 +64,14 @@ pub(super) fn record(conn: &Connection, workflow_name: &str, ended: bool) -> Sql
 pub(super) fn drain(conn: &Connection) -> SqliteResult<Vec<Superseded>> {
     let out: Vec<Superseded> = conn
         .prepare_cached(
-            "SELECT workflow_name, ended FROM temp.harvest_superseded_runs ORDER BY rowid",
+            "SELECT workflow_name, queue_name, ended FROM temp.harvest_superseded_runs \
+             ORDER BY rowid",
         )?
         .query_map([], |row| {
             Ok(Superseded {
                 workflow_name: row.get(0)?,
-                ended: row.get(1)?,
+                queue_name: row.get(1)?,
+                ended: row.get(2)?,
             })
         })?
         .collect::<Result<_, _>>()?;
@@ -78,38 +86,61 @@ pub(super) fn drain(conn: &Connection) -> SqliteResult<Vec<Superseded>> {
 mod tests {
     use super::*;
 
-    fn conn() -> Connection {
+    /// A connection with the table and one run row for each of `runs`, as
+    /// `(workflow_name, queue_name)`.
+    fn conn(runs: &[(&str, &str)]) -> (Connection, Vec<ExecutionId>) {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(INSTALL).unwrap();
-        conn
+        conn.execute_batch(
+            "CREATE TABLE harvest_executions \
+             (exec_id TEXT PRIMARY KEY, workflow_name TEXT NOT NULL, queue_name TEXT NOT NULL)",
+        )
+        .unwrap();
+        let ids = runs
+            .iter()
+            .map(|(name, queue)| {
+                let id = ExecutionId::new();
+                conn.execute(
+                    "INSERT INTO harvest_executions VALUES (?1, ?2, ?3)",
+                    rusqlite::params![id.to_string(), name, queue],
+                )
+                .unwrap();
+                id
+            })
+            .collect();
+        (conn, ids)
     }
 
-    fn superseded(name: &str, ended: bool) -> Superseded {
+    fn superseded(name: &str, queue: &str, ended: bool) -> Superseded {
         Superseded {
             workflow_name: name.to_string(),
+            queue_name: queue.to_string(),
             ended,
         }
     }
 
     #[test]
     fn each_record_is_drained_once() {
-        let conn = conn();
+        let (conn, ids) = conn(&[("a", "default"), ("b", "bulk")]);
         assert_eq!(drain(&conn).unwrap(), Vec::<Superseded>::new());
-        record(&conn, "a", false).unwrap();
-        record(&conn, "b", true).unwrap();
+        record(&conn, ids[0], false).unwrap();
+        record(&conn, ids[1], true).unwrap();
         assert_eq!(
             drain(&conn).unwrap(),
-            vec![superseded("a", false), superseded("b", true)]
+            vec![
+                superseded("a", "default", false),
+                superseded("b", "bulk", true)
+            ]
         );
         assert_eq!(drain(&conn).unwrap(), Vec::<Superseded>::new());
     }
 
     #[test]
     fn a_rolled_back_record_is_not_drained() {
-        let mut conn = conn();
+        let (mut conn, ids) = conn(&[("a", "default")]);
         {
             let tx = conn.transaction().unwrap();
-            record(&tx, "a", false).unwrap();
+            record(&tx, ids[0], false).unwrap();
             drop(tx);
         }
         assert_eq!(drain(&conn).unwrap(), Vec::<Superseded>::new());

@@ -61,7 +61,7 @@ use tokio::sync::mpsc;
 use crate::dispatch;
 use crate::error::SqliteResult;
 use crate::queue::{self, ClaimedTask};
-use crate::runtime::{ActivityRunner, ActivitySpec, ContextFn, LedgerActivityBody, METRICS_QUEUE};
+use crate::runtime::{ActivityRunner, ActivitySpec, ContextFn, LedgerActivityBody};
 use crate::{session, store};
 
 /// Run all ready work for `exec_id` at logical time `now`.
@@ -215,13 +215,9 @@ pub async fn drain_ready(
         } else {
             let run = run_body(conn, exec_id, owner, &task, spec, claim_now, max_attempts).await?;
             // Each attempt that ran counts a contained panic once, before any
-            // write of its result, as on Postgres.
-            emit_activity_panic(
-                owner.metrics.as_ref(),
-                &task.name,
-                METRICS_QUEUE,
-                &run.result,
-            );
+            // write of its result, as on Postgres. It names the queue of the
+            // task.
+            emit_activity_panic(owner.metrics.as_ref(), &task.name, &task.queue, &run.result);
             run
         };
         // A silent attempt times out with `Heartbeat`, as on Postgres. That
@@ -668,7 +664,7 @@ fn record_attempt(
         };
         (error_type, non_retryable)
     });
-    emit_attempt(owner, &task.name, elapsed, failure.as_ref());
+    emit_attempt(owner, task, elapsed, failure.as_ref());
 }
 
 /// Record an attempt whose body ran past a timeout as a failed attempt.
@@ -688,19 +684,14 @@ fn record_timed_out_attempt(
     }
     .to_string();
     let (error_type, non_retryable, _) = autumn_harvest::failure::parse_error_payload(&error);
-    emit_attempt(
-        owner,
-        &task.name,
-        elapsed,
-        Some(&(error_type, non_retryable)),
-    );
+    emit_attempt(owner, task, elapsed, Some(&(error_type, non_retryable)));
 }
 
-/// Record one attempt of `activity_name` on the metrics of `owner`, with
-/// the build label of this worker.
+/// Record one attempt of `task` on the metrics of `owner`, with the build
+/// label of this worker and the queue of the task.
 fn emit_attempt(
     owner: &RunOwner<'_>,
-    activity_name: &str,
+    task: &ClaimedTask,
     elapsed: std::time::Duration,
     failure: Option<&(String, bool)>,
 ) {
@@ -713,8 +704,8 @@ fn emit_attempt(
     let build = autumn_harvest::telemetry::build_id_label(owner.worker_build);
     autumn_harvest::telemetry::emit_activity_attempt(
         owner.metrics.as_ref(),
-        activity_name,
-        crate::runtime::METRICS_QUEUE,
+        &task.name,
+        &task.queue,
         build.as_ref(),
         elapsed.as_secs_f64(),
         status,
@@ -2538,13 +2529,14 @@ impl Finalized {
 
 /// Record `harvest.activity.retries` for a task that went back to the queue.
 ///
-/// Postgres records it once for each requeue that it applies. A seal at the
-/// total deadline, a terminal failure and a lost claim record nothing.
+/// Postgres records it once for each requeue that it applies, on the queue
+/// of the task. A seal at the total deadline, a terminal failure and a lost
+/// claim record nothing.
 fn record_retry(owner: &RunOwner<'_>, task: &ClaimedTask, settled: Finalized) {
     if settled == Finalized::Retried {
         owner
             .metrics
-            .record_activity_retried(&task.name, METRICS_QUEUE);
+            .record_activity_retried(&task.name, &task.queue);
     }
 }
 
@@ -3398,7 +3390,9 @@ impl LocalRun {
 ///
 /// It also returns the LLM calls of the attempt (issue #2275). A failure
 /// returns none. `now_ms` is the clock of the runtime, which a ledger body
-/// gets (issue #2272).
+/// gets (issue #2272). `queue` is the queue of the run. A local activity
+/// runs on the workflow task of its run, so its panic counter names that
+/// queue, as on Postgres.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_local_attempt(
     exec_id: ExecutionId,
@@ -3408,7 +3402,7 @@ pub async fn run_local_attempt(
     attempt: u32,
     previous_failure: Option<String>,
     deadline_left: Option<std::time::Duration>,
-    now_ms: i64,
+    (now_ms, queue): (i64, &str),
 ) -> (Result<Value, String>, Vec<LlmCall>, Option<StagedWrites>) {
     // The workflow deadline bounds the attempt too (issue #2029).
     let budget = deadline_left.map_or_else(|| run.budget(), |left| run.budget().min(left));
@@ -3459,7 +3453,7 @@ pub async fn run_local_attempt(
     };
     // A contained panic counts once for each attempt, as the Postgres local
     // activity path counts it.
-    emit_activity_panic(owner.metrics.as_ref(), &run.name, METRICS_QUEUE, &result);
+    emit_activity_panic(owner.metrics.as_ref(), &run.name, queue, &result);
     // Refuse a deep result at once, as the Postgres worker does. The budget
     // branch below drops the result, and a deep tree drops by recursion.
     let result = autumn_harvest::payload_depth::refuse_deep_result(&run.name, result);

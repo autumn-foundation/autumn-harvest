@@ -178,7 +178,7 @@ impl SqliteRuntime {
         // terminal persist counts it.
         if let Some(retry) = &failure.retry {
             self.metrics
-                .record_workflow_retry(retry.workflow_name, super::engine_metrics::QUEUE);
+                .record_workflow_retry(retry.workflow_name, retry.config.queue());
         }
         Ok(RunState::Failed(failure.message.clone()))
     }
@@ -197,7 +197,7 @@ impl SqliteRuntime {
     pub(super) fn block_for_non_determinism(
         &mut self,
         exec: ExecutionId,
-        workflow_name: &str,
+        (workflow_name, queue): (&str, &str),
         error: String,
         details: &autumn_harvest::error::NonDeterministicDetails,
         at_ms: i64,
@@ -216,11 +216,7 @@ impl SqliteRuntime {
             .record_workflow_non_determinism(workflow_name, &build);
         if let Some(backoff) = backoff {
             self.metrics
-                .record_workflow_nondeterministic_block_for_build(
-                    workflow_name,
-                    super::engine_metrics::QUEUE,
-                    &build,
-                );
+                .record_workflow_nondeterministic_block_for_build(workflow_name, queue, &build);
             tracing::warn!(
                 execution_id = %exec,
                 workflow = workflow_name,
@@ -295,7 +291,7 @@ impl SqliteRuntime {
                 autumn_harvest::telemetry::emit_workflow_terminal(
                     self.metrics.as_ref(),
                     &run.workflow_name,
-                    super::engine_metrics::QUEUE,
+                    &run.queue_name,
                     autumn_harvest::telemetry::WorkflowStatus::Cancelled,
                 );
             }
@@ -365,7 +361,7 @@ impl SqliteRuntime {
         (deadline, kind): (i64, TimeoutKind),
         now: i64,
     ) -> SqliteResult<RunState> {
-        let workflow_name = store::workflow_name_of(&self.conn, exec)?;
+        let (workflow_name, queue) = store::name_and_queue_of(&self.conn, exec)?;
         let timeout_type = match kind {
             TimeoutKind::Chain => autumn_harvest::TimeoutType::WorkflowChain,
             TimeoutKind::Run => autumn_harvest::TimeoutType::WorkflowExecution,
@@ -396,7 +392,7 @@ impl SqliteRuntime {
         composition::close_execution(&tx, exec, &event, now, Fire::All(&effects))?;
         tx.commit()?;
         self.forget_sealed_strikes()?;
-        self.record_timeout(&workflow_name, kind);
+        self.record_timeout(&workflow_name, &queue, kind);
         tracing::warn!(%exec, %error, "workflow passed its deadline");
         Ok(RunState::TimedOut(error))
     }

@@ -5,8 +5,8 @@
 //! Each armed timer and each schedule slot that starts a run are steps too.
 //! So are each delivered signal and each update result. This runtime
 //! records the same calls at the same steps, on the recorder of
-//! [`SqliteRuntime::set_metrics`]. One writer drains every queue, so each
-//! call names the `default` queue.
+//! [`SqliteRuntime::set_metrics`]. Each workflow call names the queue of its
+//! run, as the Postgres worker names the queue of its workflow task.
 
 use std::time::Duration;
 
@@ -25,7 +25,8 @@ use crate::store;
 use super::SqliteRuntime;
 use super::outcome::RunState;
 
-/// The queue of every run and every task on this backend.
+/// The `queue` label of a call that knows no queue: the Postgres column
+/// default. Only the remote paths of the task market use it.
 pub const QUEUE: &str = "default";
 
 /// The terminal outcome of `state`, or `None` when the run goes on.
@@ -70,10 +71,10 @@ impl SqliteRuntime {
         start_pending: bool,
     ) -> SqliteResult<()> {
         if start_pending
-            && store::take_start_pending(&self.conn, exec)?
+            && let Some(queue) = store::take_start_pending(&self.conn, exec)?
             && !is_canary_workflow(workflow_name)
         {
-            self.metrics.record_workflow_started(workflow_name, QUEUE);
+            self.metrics.record_workflow_started(workflow_name, &queue);
         }
         Ok(())
     }
@@ -88,7 +89,7 @@ impl SqliteRuntime {
     /// A canary probe records neither counter. A probe past its deadline is
     /// a failed probe, so it records `harvest.canary.failure` instead, as the
     /// Postgres scan does.
-    pub(super) fn record_timeout(&self, workflow_name: &str, kind: TimeoutKind) {
+    pub(super) fn record_timeout(&self, workflow_name: &str, queue: &str, kind: TimeoutKind) {
         if is_canary_workflow(workflow_name) {
             self.metrics
                 .record_canary_failure(canary_queue(workflow_name), CANARY_SHARD);
@@ -97,9 +98,9 @@ impl SqliteRuntime {
         match kind {
             TimeoutKind::Chain => {
                 self.metrics
-                    .record_workflow_chain_timeout(workflow_name, QUEUE);
+                    .record_workflow_chain_timeout(workflow_name, queue);
             }
-            TimeoutKind::Run => self.metrics.record_workflow_timeout(workflow_name, QUEUE),
+            TimeoutKind::Run => self.metrics.record_workflow_timeout(workflow_name, queue),
         }
     }
 
@@ -113,22 +114,29 @@ impl SqliteRuntime {
     ///
     /// A canary probe records no terminal, as on Postgres. Its seal records
     /// its failure in [`Self::record_timeout`].
-    pub(super) fn record_sealed_terminal(&self, workflow_name: &str) {
+    pub(super) fn record_sealed_terminal(&self, workflow_name: &str, queue: &str) {
         emit_workflow_terminal(
             self.metrics.as_ref(),
             workflow_name,
-            QUEUE,
+            queue,
             WorkflowStatus::TimedOut,
         );
     }
 
     /// Record the end of a run, when the cycle of an open run ends it.
     ///
-    /// The cycle records `harvest.workflow.duration` and the terminal
-    /// counter once, with the wall time of the cycle. A continue-as-new
-    /// also records `harvest.workflow.continue_as_new`. Postgres records the
-    /// duration of each cycle. This runtime drives a waiting run on each
-    /// pass, so it records only the cycle that ends the run.
+    /// The cycle records the terminal counter once. A decision that
+    /// completes, fails or continues the run also records
+    /// `harvest.workflow.duration`, with the wall time of the cycle. A
+    /// continue-as-new also records `harvest.workflow.continue_as_new`.
+    /// Postgres records the duration of each decision. This runtime drives a
+    /// waiting run on each pass, so it records only the cycle that ends the
+    /// run.
+    ///
+    /// A timeout seal, a cancel seal and a terminate record the terminal
+    /// counter and no duration. The Postgres timeout scan, cancel route and
+    /// terminate route close such a run outside a decision, and they record
+    /// no duration. Each call names `queue`, the queue of the run.
     ///
     /// A completed, failed or continued run also records
     /// `harvest.workflow.history_size`, as the Postgres worker does for each
@@ -144,7 +152,7 @@ impl SqliteRuntime {
     pub(super) fn record_cycle_end(
         &self,
         exec: ExecutionId,
-        workflow_name: &str,
+        (workflow_name, queue): (&str, &str),
         end: &CycleEnd,
         result: &SqliteResult<RunState>,
     ) {
@@ -164,13 +172,13 @@ impl SqliteRuntime {
             }
             return;
         }
-        self.metrics.record_workflow_completed(
-            workflow_name,
-            QUEUE,
-            end.elapsed.as_secs_f64(),
-            status,
-        );
         if ends_in_a_decision(status) {
+            self.metrics.record_workflow_completed(
+                workflow_name,
+                queue,
+                end.elapsed.as_secs_f64(),
+                status,
+            );
             self.record_history_size(exec, workflow_name);
         }
         // A continue-as-new also counts on its own counter, as the Postgres
@@ -178,7 +186,36 @@ impl SqliteRuntime {
         if matches!(status, WorkflowStatus::ContinuedAsNew) {
             self.metrics.record_workflow_continue_as_new(workflow_name);
         }
-        emit_workflow_terminal(self.metrics.as_ref(), workflow_name, QUEUE, status);
+        emit_workflow_terminal(self.metrics.as_ref(), workflow_name, queue, status);
+    }
+
+    /// Record the terminal counter of a run that a call sealed outside a
+    /// cycle with `status`, after its commit.
+    ///
+    /// A terminate and a cancel of a paused run end the run at once. No
+    /// cycle ends it, and a later drive reads the stored outcome. So the
+    /// call records the terminal here, as the Postgres terminate and cancel
+    /// routes do. Neither route records a duration. A canary probe records
+    /// no terminal, as on Postgres.
+    ///
+    /// A run that no cycle drove still holds its start marker. The call
+    /// clears it and records the start first, so each terminal has its
+    /// start, as for a seal at a passed deadline.
+    ///
+    /// A failed read logs a warning and records nothing, because a metric
+    /// never fails a call that committed.
+    pub(super) fn record_call_seal(&self, exec: ExecutionId, status: WorkflowStatus) {
+        match store::name_and_queue_of(&self.conn, exec) {
+            Ok((workflow_name, queue)) => {
+                if let Err(error) = self.record_first_cycle(exec, &workflow_name, true) {
+                    tracing::warn!(%exec, %error, "the start marker of a sealed run could not be cleared");
+                }
+                emit_workflow_terminal(self.metrics.as_ref(), &workflow_name, &queue, status);
+            }
+            Err(error) => {
+                tracing::warn!(%exec, %error, "the run of a seal could not be read; terminal not recorded");
+            }
+        }
     }
 }
 
@@ -272,6 +309,8 @@ impl SqliteRuntime {
 pub(super) struct CycleWatch {
     exec: ExecutionId,
     workflow_name: String,
+    /// The queue of the run, the `queue` label of each delivery.
+    queue: String,
     /// The first `seq` that the cycle can append.
     from_seq: i64,
     /// Whether the signal plan of the cycle holds a signal.
@@ -285,16 +324,18 @@ pub(super) struct CycleWatch {
 }
 
 impl CycleWatch {
-    /// The watch of a cycle of `exec` that appends from `from_seq` on.
+    /// The watch of a cycle of `exec`, a run of `queue`, that appends from
+    /// `from_seq` on.
     pub(super) fn new(
         exec: ExecutionId,
-        workflow_name: &str,
+        (workflow_name, queue): (&str, &str),
         from_seq: i64,
         history: &[WorkflowEvent],
     ) -> Self {
         Self {
             exec,
             workflow_name: workflow_name.to_owned(),
+            queue: queue.to_owned(),
             from_seq,
             signals: false,
             updates: Vec::new(),
@@ -371,7 +412,7 @@ impl SqliteRuntime {
     fn record_deliveries(&self, watch: &CycleWatch, deliveries: store::Deliveries, now: i64) {
         for _ in 0..deliveries.signals {
             self.metrics
-                .record_signal_received(&watch.workflow_name, QUEUE);
+                .record_signal_received(&watch.workflow_name, &watch.queue);
         }
         // Only the cycle appends an update result, so a count below the
         // watched results means that the cycle rolled them back.
@@ -382,7 +423,7 @@ impl SqliteRuntime {
             emit_update_result_metrics(
                 self.metrics.as_ref(),
                 &watch.workflow_name,
-                QUEUE,
+                &watch.queue,
                 &watch.updates,
                 at,
             );

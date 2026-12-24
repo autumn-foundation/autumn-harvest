@@ -92,6 +92,7 @@ impl SqliteRuntime {
             return self.terminal_run_state(exec, &row.state);
         }
         let workflow_name = row.workflow_name.clone();
+        let queue = row.config.queue().to_owned();
         let started_at = row.started_at;
         let began = std::time::Instant::now();
         // The open cycle goes on the heap. So this frame holds no copy of its
@@ -102,7 +103,7 @@ impl SqliteRuntime {
             started_at,
             ended_at_ms: failure_now(),
         };
-        self.record_cycle_end(exec, &workflow_name, &end, &result);
+        self.record_cycle_end(exec, (&workflow_name, &queue), &end, &result);
         result
     }
 
@@ -363,7 +364,7 @@ impl SqliteRuntime {
         // The drive records what this cycle commits once the cycle ends.
         self.watch_cycle(super::engine_metrics::CycleWatch::new(
             exec,
-            &workflow_name,
+            (&workflow_name, config.queue()),
             base.next_seq,
             &loaded.events,
         ));
@@ -508,7 +509,7 @@ impl SqliteRuntime {
         };
         if let Some(label) = outcome_label {
             self.metrics
-                .record_workflow_resident(&workflow_name, "", label);
+                .record_workflow_resident(&workflow_name, config.queue(), label);
         }
         // The settle runs in its own frame, and its future goes on the heap.
         // So this frame holds no space for its arms while the body runs.
@@ -832,7 +833,7 @@ impl SqliteRuntime {
             // Each panic entry counts, under the budget and at it, as the
             // Postgres worker counts it before its strike.
             self.metrics
-                .record_workflow_panic(workflow_name, super::engine_metrics::QUEUE);
+                .record_workflow_panic(workflow_name, config.queue());
             let clock = CycleClock { now, decided_at };
             return self
                 .contain_workflow_panic(exec, ingest, error, caps, clock)
@@ -995,7 +996,13 @@ impl SqliteRuntime {
                 error,
                 non_deterministic_details: Some(details),
                 ..
-            } => self.block_for_non_determinism(exec, workflow_name, error, &details, decided_at),
+            } => self.block_for_non_determinism(
+                exec,
+                (workflow_name, config.queue()),
+                error,
+                &details,
+                decided_at,
+            ),
             // A genuine author `Err(...)` carries `non_deterministic_details:
             // None` and fails terminally, exactly as before.
             WorkflowOutcome::Failed { error, .. } => {

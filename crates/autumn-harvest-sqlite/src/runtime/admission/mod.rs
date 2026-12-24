@@ -365,7 +365,7 @@ fn supersede_oldest(
         } else {
             crate::store::request_cancel(conn, id, concurrency::SUPERSEDE_CANCEL_REASON)?;
         }
-        super::superseded_runs::record(conn, workflow_name, ended)?;
+        super::superseded_runs::record(conn, id, ended)?;
     }
     Ok(())
 }

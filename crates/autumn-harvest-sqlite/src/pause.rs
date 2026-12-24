@@ -46,6 +46,8 @@ pub struct PauseRow {
     pub state: String,
     /// The workflow type.
     pub workflow_name: String,
+    /// The queue of the run. The pause metrics name it.
+    pub queue_name: String,
     /// The pause time in epoch microseconds.
     pub paused_at: Option<i64>,
     /// The stored pause reason.
@@ -60,8 +62,8 @@ pub struct PauseRow {
 /// [`SqliteError::ExecutionNotFound`].
 pub fn pause_row(conn: &Connection, exec: ExecutionId) -> SqliteResult<PauseRow> {
     conn.prepare_cached(
-        "SELECT state, workflow_name, paused_at, pause_reason, pause_actor, cancel_reason \
-         FROM harvest_executions WHERE exec_id = ?1",
+        "SELECT state, workflow_name, paused_at, pause_reason, pause_actor, cancel_reason, \
+         queue_name FROM harvest_executions WHERE exec_id = ?1",
     )?
     .query_row(params![exec.to_string()], |r| {
         Ok(PauseRow {
@@ -71,6 +73,7 @@ pub fn pause_row(conn: &Connection, exec: ExecutionId) -> SqliteResult<PauseRow>
             reason: r.get(3)?,
             actor: r.get(4)?,
             cancel_reason: r.get(5)?,
+            queue_name: r.get(6)?,
         })
     })
     .optional()?
