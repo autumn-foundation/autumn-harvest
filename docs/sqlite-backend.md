@@ -2686,6 +2686,52 @@ request that waits for an inbox outcome also retries at the next commit on
 the control database. See
 [The wake-up across processes](#the-wake-up-across-processes-issue-2948).
 
+#### Children in another slot file
+
+A claimed file gives its router to the workflow context and to each update
+handler. So a `Distributed`, `Shard` or `ResidencyKey` child resolves to a
+slot, as on a Postgres worker. A child of the slot of the parent file
+starts in that file, as before. A child of another slot follows the rules
+of the Postgres `cross_shard_child` module:
+
+- The parent cycle writes its `ChildWorkflowStarted` or
+  `ChildWorkflowSpawnedDetached` event and one row of
+  `harvest_cross_shard_children` in its own file. It writes nothing to the
+  target file. `child_spec` holds the input and the resolved run config of
+  the child, as a codec column. The parent parks as
+  `RunState::WaitingDelivery`.
+- After each pass, a driver hands the due rows to the relay. The core
+  `next_cross_shard_child_action` decides each step from observed facts
+  only.
+- A start creates the child in the file of its slot. The open creates a
+  missing file. A file that another process or host drives gets the start
+  through the inbox, and its owner creates the file. The child id dedups
+  each retry. The target anchors each deadline when it creates the child.
+- A terminal child gives the same parent event as a close in one file. The
+  parent file writes it and deletes the row in one transaction. A due
+  child deadline fires first, so a late child loses to it.
+- A race loser in another file gets a cancel request on its row. The relay
+  ends it in its file with the race reason. A detached child gets the
+  parent-close cascade there, and the parent records
+  `ChildWorkflowCascadeApplied`.
+- A slot that no host serves keeps the row pending. The child never falls
+  back to the parent file.
+- A child that ends while no relay runs leaves the row in place. The next
+  relay pulls the terminal from the file of the child, so no wake is lost.
+- A failed step waits five seconds for each failure, up to thirty seconds,
+  as on Postgres.
+- An erasure of the parent names each child that still has a row as a
+  failure, as a Postgres erasure with no pool for the target shard does.
+  The row and its spec stay. Postgres with a pool erases such a child on
+  its shard. Slot mode does not reach the file of the child yet, so erase
+  the child by its own id.
+
+A runtime with no fleet cannot relay. The cycle of a child of another slot
+then fails closed with `SqliteError::ShardUnavailable`, and the run waits
+and tries again, as a Postgres worker with no pool for the target shard
+does. A file with no router keeps the `Config` refusal of a context with
+no router.
+
 #### The inbox of the control database
 
 Only the driver of a file writes it. So a relay that must reach a file that
@@ -3743,7 +3789,8 @@ implementation does not ship. The silent gaps follow the list.
   shard of its file. `GET /admin/shards/health` reports each file as a
   shard, and `GET /admin/status` merges the reads of each file. A queue
   or activity hold reaches every file, and so do the dead-letter routes. A
-  search, a batch operation and a runtime schedule
+  `Distributed`, `Shard` or `ResidencyKey` child starts in the file of its
+  slot. A search, a batch operation and a runtime schedule
   still use the control file only. Slot files have no replica.
 
 The silent gaps have issues too. Two retry rules differ. Postgres retries

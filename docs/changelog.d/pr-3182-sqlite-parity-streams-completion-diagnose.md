@@ -1416,6 +1416,22 @@ suite, `a_front_settles_the_token_of_a_run_in_a_slot_file`,
 `a_refused_front_settle_keeps_its_run_on_the_inbox_row` and
 `a_refused_front_signal_with_start_keeps_its_run_on_the_inbox_row`.
 
+**Slot mode places a child on another slot file.** A `Distributed`,
+`Shard` or `ResidencyKey` child now resolves through the router of the
+parent file, as on a Postgres worker. Before, it failed with the `Config`
+refusal of a context with no router. A child of another slot gets one row
+of `harvest_cross_shard_children` in the parent file, and the parent
+transaction writes nothing else. The relay creates the child in the file
+of its slot, through its driver or the inbox. It pulls the terminal back,
+and moves a race-loser cancel and a parent-close cascade over the
+boundary. A runtime with no fleet fails the cycle closed and waits, as a
+Postgres worker with no pool for the target shard does. Tests: the
+`children` module of `sqlite_plugin_slots` and
+`a_child_of_another_slot_writes_only_its_row_to_the_parent_file`. An
+erasure of the parent names each child that still has a row as a failure,
+as a Postgres erasure with no pool does. Test:
+`an_erasure_names_a_child_in_another_slot_file_as_a_failure`.
+
 **SQLite encodes the buffered start, schedule, batch job and header
 columns.** With column encoding on, the context headers of a run, a
 schedule input, a schedule override input, a batch signal job payload and
@@ -1445,8 +1461,8 @@ clear skips it. A file that fails is an unavailable shard of a
 type-defaults report. A baseline that misses a file answers `503`. An
 override that misses a file answers the Postgres `207` with
 `shard_errors`, or `503` when no file takes it. Both backends build that
-answer with one helper. The circuit forces, the admission gates and the
-calendars still write the control file only in slot mode. Tests: the
+answer with one helper. The circuit forces and the admission gates
+still write the control file only in slot mode. Tests: the
 `admin_write_parity` module of the slot suite,
 `a_front_type_default_change_reaches_every_slot_file` and
 `a_front_pacing_write_reaches_every_slot_file`.
@@ -1462,3 +1478,25 @@ query does: the status is not `Stopped`, and the heartbeat is at most twice
 the heartbeat interval old. Tests: `the_shipped_source_skips_a_stale_and_a_stopped_worker`
 and `activation_ignores_a_worker_whose_heartbeat_is_stale` in the
 `codec_key_parity` module of the slot suite.
+
+**Each calendar write reaches every slot file.** In slot mode a calendar
+create, a date replace and a delete wrote the control file only. A slot
+schedule reads the calendars of its own file, and an unknown calendar
+excludes nothing. So a slot schedule fired on its excluded dates. Each
+write now goes through the fan-out of the other admin writes, on the
+driver and through a front, as each Postgres calendar write reaches every
+shard. A create opens a missing slot file. A replace reads each file
+first and answers `404` before it writes when one file lacks the
+calendar. A file that fails a write answers `503`, and a retry converges.
+A create that misses a file answers `503` too. The Postgres create
+answered `201` when one shard took it and another failed, so a schedule
+on the failed shard excluded nothing. It now answers `503` too. Tests: `each_calendar_write_reaches_every_slot_file`
+and `a_front_calendar_write_reaches_every_slot_file`.
+
+**The slot doc names a baseline set before the fan-out.** Before the
+pacing fan-out, a slot-mode rate-limit baseline went to the control file
+only. The fan-out copies no stored row, and a baseline has no TTL. So
+each slot file keeps the declared limit until an operator posts the
+baseline again. The slot doc now says so, as it does for an older
+calendar. An older override expires with its TTL. Test:
+`the_slot_doc_tells_an_operator_to_post_an_older_baseline_again`.

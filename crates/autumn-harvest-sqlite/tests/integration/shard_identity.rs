@@ -10,9 +10,11 @@
 //! mirrors `single_shard_deployment_is_unchanged` of the Postgres
 //! `sharded_runtime_tests.rs`: a deployment that never opts in is unchanged.
 //!
-//! The context of a drive gets no shard router. So a non-default child
-//! placement keeps the Postgres `Config` refusal of a context with no
-//! router, and writes nothing. Each new history replays on the core
+//! The context of a drive gets the shard router of the file. So a
+//! non-default child placement resolves to a slot, as on a Postgres worker.
+//! A child of another slot writes only a row of
+//! `harvest_cross_shard_children` to the parent file. With no fleet, its
+//! cycle fails closed and waits. Each new history replays on the core
 //! `WorkflowReplayer`.
 
 // A fixture workflow does not await.
@@ -34,8 +36,8 @@ use autumn_harvest::telemetry::MetricsRecorder;
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest::types::ShardId;
 use autumn_harvest_sqlite::{
-    Admission, ExecutionId, RunState, ScheduleTrigger, SqliteError, SqliteRerunRequest,
-    SqliteRuntime, StartOptions,
+    Admission, ChildAnswer, ExecutionId, InboxOp, InboxOutcome, RunState, ScheduleTrigger,
+    SqliteError, SqliteRerunRequest, SqliteRuntime, StartOptions,
 };
 use serde_json::{Value, json};
 
@@ -90,6 +92,19 @@ async fn slot_placed_parent(ctx: &WorkflowContext, n: i64) -> Result<Value, Stri
         Ok(output) => Ok(json!({ "child": output })),
         Err(error) => Ok(json!({ "refused": error.to_string() })),
     }
+}
+
+/// Awaits a `slot_echo` child pinned to the first slot of the fleet, which
+/// is not the slot of the file.
+#[workflow]
+async fn slot_pinned_parent(ctx: &WorkflowContext, n: i64) -> Result<Value, String> {
+    ctx.spawn_child_workflow_raw_placed(
+        "slot_echo",
+        json!(n),
+        &ChildPlacement::Shard(ShardId::new(0)),
+    )
+    .await
+    .map_err(|error| error.to_string())
 }
 
 /// Spawns `slot_echo` with a `Distributed` placement from an update of
@@ -150,6 +165,7 @@ fn infos() -> Vec<WorkflowInfo> {
         slot_loop_info(),
         slot_parent_info(),
         slot_placed_parent_info(),
+        slot_pinned_parent_info(),
         slot_batched_info(),
         slot_pinger_info(),
     ]
@@ -503,19 +519,185 @@ async fn an_unclaimed_file_keeps_unencoded_ids() {
     assert_eq!(workflow_id(&path, sites.start), sites.start.to_string());
 }
 
-/// A `Distributed` child keeps the Postgres refusal of a context with no
-/// router, even when the runtime holds a router. The parent gets the
-/// `Config` text, and the file gets no child row.
+/// The router of the fleet, over its four slots.
+fn fleet_router() -> ShardRouter {
+    let slots = fleet_slot_shards(4).unwrap();
+    ShardRouter::new(slots.clone(), slots, ShardId::new(0))
+}
+
+/// A probe that finds no run of a key in another file.
+struct NobodyElse(ShardRouter);
+
+impl autumn_harvest_sqlite::FleetOccupancy for NobodyElse {
+    fn router(&self) -> &ShardRouter {
+        &self.0
+    }
+
+    fn occupancy(
+        &self,
+        _scope: autumn_harvest_sqlite::ProbeScope,
+        _workflow_name: &str,
+        _workflow_id: &str,
+    ) -> autumn_harvest::shard_rules::CrossShardOccupancy {
+        autumn_harvest::shard_rules::CrossShardOccupancy::Free
+    }
+}
+
+/// The cross-slot child rows of the file at `path`: each child id, its
+/// target slot and its status.
+fn cross_slot_rows(path: &std::path::Path) -> Vec<(String, i32, String)> {
+    let raw = rusqlite::Connection::open(path).unwrap();
+    let mut statement = raw
+        .prepare("SELECT child_exec_id, target_shard, status FROM harvest_cross_shard_children")
+        .unwrap();
+    statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// A child pinned to another slot writes one row to the parent file, and
+/// no child run. The parent waits for the relay. The ops of the relay then
+/// create the child in its own file and bring its result back once. Twin of
+/// the Postgres
+/// `the_parents_decision_transaction_never_touches_the_target_shard`.
 #[tokio::test]
-async fn a_non_default_child_placement_is_refused_and_writes_nothing_to_the_parent_file() {
+async fn a_child_of_another_slot_writes_only_its_row_to_the_parent_file() {
     let (_dir, path) = temp_db();
     let mut rt = claimed(&path);
-    let slots = fleet_slot_shards(4).unwrap();
-    rt.set_shard_router(Some(ShardRouter::new(
-        slots.clone(),
-        slots,
-        ShardId::new(0),
-    )));
+    rt.set_shard_router(Some(fleet_router()));
+    rt.set_fleet_occupancy(Some(Arc::new(NobodyElse(fleet_router()))));
+    let parent = rt.start_workflow("slot_pinned_parent", json!(1)).unwrap();
+    let state = drive(&mut rt, parent).await;
+    assert!(matches!(state, RunState::WaitingDelivery), "{state:?}");
+
+    let child = child_of(&rt, parent).expect("the parent records its child");
+    assert_eq!(child.shard(), ShardId::new(0));
+    assert_eq!(run_rows(&path), 1, "the file holds the parent only");
+    assert_eq!(
+        cross_slot_rows(&path),
+        vec![(child.to_string(), 0, "PENDING_START".to_owned())]
+    );
+
+    // The relay creates the child in the file of its slot, and a second
+    // start changes nothing.
+    let row = rt.next_cross_slot_children(8).unwrap().remove(0);
+    let (_target_dir, target_path) = temp_db();
+    let mut target = runtime(&target_path);
+    target.claim_shard(ShardId::new(0), "slot-00000").unwrap();
+    let start = InboxOp::StartChild {
+        target: row.child,
+        parent: row.parent,
+        workflow_name: row.workflow_name.clone(),
+        parent_close_policy: None,
+        spec: Box::new(row.spec.clone().expect("a pending row holds its spec")),
+        cancel_reason: None,
+    };
+    for _ in 0..2 {
+        let outcome = target.run_inbox_op(&start).unwrap();
+        assert!(
+            matches!(outcome, InboxOutcome::Child(ChildAnswer::Started)),
+            "{outcome:?}"
+        );
+    }
+    assert_eq!(run_rows(&target_path), 1, "the target file holds the child");
+    rt.cross_slot_child_started(child).unwrap();
+
+    // The child ends in its file. The parent file records its result once.
+    target.run_until_idle().await.unwrap();
+    let observed = target
+        .run_inbox_op(&InboxOp::ObserveChild { target: child })
+        .unwrap();
+    let InboxOutcome::Child(ChildAnswer::Settled { state, event }) = observed else {
+        panic!("the child is terminal: {observed:?}");
+    };
+    assert_eq!(state, "COMPLETED");
+    assert!(rt.deliver_cross_slot_child(child, parent, &event).unwrap());
+    assert!(!rt.deliver_cross_slot_child(child, parent, &event).unwrap());
+    let state = drive(&mut rt, parent).await;
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+    assert_eq!(cross_slot_rows(&path), Vec::new());
+    assert_replays(
+        "parent of a cross-slot child",
+        rt.load_history(parent).unwrap(),
+        "slot_pinned_parent",
+    )
+    .await;
+    assert_replays(
+        "cross-slot child",
+        target.load_history(child).unwrap(),
+        "slot_echo",
+    )
+    .await;
+}
+
+/// An erasure of a parent cannot reach a child in another slot file. It
+/// names the child as a failure, as a Postgres erasure with no pool for the
+/// target shard does. It never reports the child as erased or clean.
+#[tokio::test]
+async fn an_erasure_names_a_child_in_another_slot_file_as_a_failure() {
+    let (_dir, path) = temp_db();
+    let mut rt = claimed(&path);
+    rt.set_shard_router(Some(fleet_router()));
+    rt.set_fleet_occupancy(Some(Arc::new(NobodyElse(fleet_router()))));
+    let parent = rt.start_workflow("slot_pinned_parent", json!(1)).unwrap();
+    drive(&mut rt, parent).await;
+    let child = child_of(&rt, parent).expect("the parent records its child");
+    rt.terminate(parent, "operator stop").unwrap();
+    assert_replays(
+        "terminated parent of a cross-slot child",
+        rt.load_history(parent).unwrap(),
+        "slot_pinned_parent",
+    )
+    .await;
+
+    let outcome = rt.erase_workflow_payloads(parent, "DSR-1").unwrap();
+    assert!(outcome.execution_row_scrubbed, "{outcome:?}");
+    assert!(outcome.children.is_empty(), "{outcome:?}");
+    let failure = outcome
+        .failures
+        .iter()
+        .find(|failure| failure.execution_id == child.to_string())
+        .unwrap_or_else(|| panic!("the child is a failure: {outcome:?}"));
+    assert!(
+        failure.reason.contains("child is on shard 0"),
+        "{}",
+        failure.reason
+    );
+    assert_eq!(
+        cross_slot_rows(&path),
+        vec![(child.to_string(), 0, "PENDING_START".to_owned())],
+        "the relay still needs the row"
+    );
+}
+
+/// With no fleet, a child of another slot fails its cycle closed. The
+/// parent records nothing and waits, as a Postgres worker with no pool for
+/// the target shard does. Its history holds only its start, so it has no
+/// decision to replay.
+#[tokio::test]
+async fn a_child_of_another_slot_waits_without_a_fleet() {
+    let (_dir, path) = temp_db();
+    let mut rt = claimed(&path);
+    rt.set_shard_router(Some(fleet_router()));
+    let parent = rt.start_workflow("slot_pinned_parent", json!(1)).unwrap();
+    let state = drive(&mut rt, parent).await;
+    assert!(
+        !matches!(state, RunState::Completed(_) | RunState::Failed(_)),
+        "{state:?}"
+    );
+    assert!(child_of(&rt, parent).is_none(), "no child starts");
+    assert_eq!(run_rows(&path), 1, "the file holds the parent only");
+    assert_eq!(cross_slot_rows(&path), Vec::new());
+}
+
+/// A file with no router keeps the Postgres refusal of a context with no
+/// router. The parent gets the `Config` text, and the file gets no child.
+#[tokio::test]
+async fn a_non_default_child_placement_with_no_router_is_refused() {
+    let (_dir, path) = temp_db();
+    let mut rt = claimed(&path);
     let parent = rt.start_workflow("slot_placed_parent", json!(1)).unwrap();
     let state = rt.run_until_idle().await;
     assert!(state.is_ok(), "{state:?}");
@@ -543,34 +725,27 @@ async fn a_non_default_child_placement_is_refused_and_writes_nothing_to_the_pare
     .await;
 }
 
-/// An update handler gets the router of the drive, as on Postgres. A drive
-/// has none. So a non-default placement from the handler gets the `Config`
-/// refusal of the body, even when the runtime holds a router.
+/// An update handler gets the router of the drive, as on Postgres. So its
+/// non-default placement resolves, and no refusal comes back. An update
+/// commits no child on this backend, so the update does not finish, and
+/// the file gets no child.
 #[tokio::test]
 async fn an_update_handler_keeps_the_placement_router_of_the_drive() {
     let (_dir, path) = temp_db();
     let mut rt = claimed(&path);
     rt.register_update(&slot_placed_update_info());
-    let slots = fleet_slot_shards(4).unwrap();
-    rt.set_shard_router(Some(ShardRouter::new(
-        slots.clone(),
-        slots,
-        ShardId::new(0),
-    )));
+    rt.set_shard_router(Some(fleet_router()));
     let exec = rt.start_workflow("slot_waits", json!(1)).unwrap();
     drive(&mut rt, exec).await;
 
-    let output = rt
-        .update(exec, "slot_placed_update", json!(2))
-        .await
-        .unwrap();
-    let refusal = output["refused"].as_str().unwrap_or_default();
+    let refused = rt.update(exec, "slot_placed_update", json!(2)).await;
     assert!(
-        refusal.contains("requires an installed ShardRouter"),
-        "{output}"
+        matches!(refused, Err(SqliteError::UpdateTimedOut { .. })),
+        "{refused:?}"
     );
     assert!(child_of(&rt, exec).is_none(), "no child starts");
     assert_eq!(run_rows(&path), 1, "the file holds the run only");
+    assert_eq!(cross_slot_rows(&path), Vec::new());
 }
 
 /// Each history of a claimed file replays on the core replayer.

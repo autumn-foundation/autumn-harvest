@@ -92,6 +92,9 @@ const fn field(table: &'static str, column: &'static str, key: &'static str) -> 
 /// Postgres. Its `CALLBACK` dead letter keeps one envelope layer of that
 /// envelope.
 ///
+/// The spec of a child in another slot file holds its input, as the
+/// Postgres `child_spec` cell does.
+///
 /// An activity task holds its input and its checkpoint in the column form,
 /// as the Postgres task row does. A successful attempt holds its output in
 /// that form, as the Postgres task row holds its result. A failed attempt
@@ -135,6 +138,7 @@ pub(crate) const CODEC_COLUMNS: &[CodecColumn] = &[
         rows: "1",
         shape: CellShape::Elements,
     },
+    cell("harvest_cross_shard_children", "child_spec"),
     field("harvest_event_batches", "start_options", "context_headers"),
     field("harvest_event_batches", "start_options", "memo"),
     cell("harvest_batch_jobs", "signal_payload_json"),

@@ -28,7 +28,7 @@ plan = "docs/ledger/plans/autumn-harvest-sqlite/codec_rotation.md"
 driver = "per_tick"
 backend = ["sqlite"]
 kind = ["read"]
-tables = ["harvest_activity_attempts", "harvest_batch_jobs", "harvest_completion_deliveries", "harvest_completion_trigger_outbox", "harvest_dead_letters", "harvest_debounce", "harvest_entity_state", "harvest_event_batches", "harvest_events", "harvest_execution_summaries", "harvest_executions", "harvest_external_tasks", "harvest_schedule_handoffs", "harvest_schedule_overrides", "harvest_schedules", "harvest_signals", "harvest_start_throttle", "harvest_tasks"]
+tables = ["harvest_activity_attempts", "harvest_batch_jobs", "harvest_completion_deliveries", "harvest_completion_trigger_outbox", "harvest_cross_shard_children", "harvest_dead_letters", "harvest_debounce", "harvest_entity_state", "harvest_event_batches", "harvest_events", "harvest_execution_summaries", "harvest_executions", "harvest_external_tasks", "harvest_schedule_handoffs", "harvest_schedule_overrides", "harvest_schedules", "harvest_signals", "harvest_start_throttle", "harvest_tasks"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/codec_rotation.md"
 
@@ -52,7 +52,7 @@ plan = "docs/ledger/plans/autumn-harvest-sqlite/codec_rotation.md"
 driver = "per_tick"
 backend = ["sqlite"]
 kind = ["read"]
-tables = ["harvest_activity_attempts", "harvest_batch_jobs", "harvest_completion_deliveries", "harvest_completion_trigger_outbox", "harvest_dead_letters", "harvest_debounce", "harvest_entity_state", "harvest_event_batches", "harvest_execution_summaries", "harvest_executions", "harvest_external_tasks", "harvest_schedule_handoffs", "harvest_schedule_overrides", "harvest_schedules", "harvest_signals", "harvest_start_throttle", "harvest_tasks"]
+tables = ["harvest_activity_attempts", "harvest_batch_jobs", "harvest_completion_deliveries", "harvest_completion_trigger_outbox", "harvest_cross_shard_children", "harvest_dead_letters", "harvest_debounce", "harvest_entity_state", "harvest_event_batches", "harvest_execution_summaries", "harvest_executions", "harvest_external_tasks", "harvest_schedule_handoffs", "harvest_schedule_overrides", "harvest_schedules", "harvest_signals", "harvest_start_throttle", "harvest_tasks"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/codec_rotation.md"
 

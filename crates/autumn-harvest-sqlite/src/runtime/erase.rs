@@ -420,7 +420,7 @@ fn cascade(
 ) -> SqliteResult<Cascade> {
     let mut children = Vec::new();
     let mut skipped = Vec::new();
-    let failures = Vec::new();
+    let mut failures = Vec::new();
     for child in stored::child_ids(scope.conn, exec)? {
         if !visited.insert(child) {
             continue;
@@ -431,8 +431,23 @@ fn cascade(
             TargetResolution::Gone => {}
         }
     }
+    // A child in another slot file lives in no row of this file. Its row
+    // of `harvest_cross_shard_children` is the only pointer to it here.
+    // No transaction spans two files, so each such child is a failure, as
+    // on a Postgres erasure with no pool for the target shard. The row and
+    // its spec stay, so the relay can still create the child.
+    for (child, target_shard) in crate::cross_slot_child::of_parent(scope.conn, exec)? {
+        failures.push(EraseFailure {
+            execution_id: child,
+            reason: format!("child is on shard {target_shard}; {CROSS_SLOT_CHILD}"),
+        });
+    }
     Ok((children, skipped, failures))
 }
+
+/// The failure reason of a child in another slot file.
+const CROSS_SLOT_CHILD: &str =
+    "this erasure cannot reach that slot file, so it could not be scrubbed";
 
 /// Gate and erase the run `exec`, as a child of an erased run.
 ///

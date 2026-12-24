@@ -58,6 +58,8 @@ mod list_filter_parity;
 #[path = "sqlite_plugin_slots/status_parity.rs"]
 mod status_parity;
 
+#[path = "sqlite_plugin_slots/children.rs"]
+mod children;
 #[path = "sqlite_plugin_slots/external_token_parity.rs"]
 mod external_token_parity;
 
@@ -190,6 +192,7 @@ fn plugin(shard_count: u32, harvest_file: &Path) -> HarvestPlugin {
         .workflows(list_filter_parity::workflows())
         .workflows(dlq_parity::workflows())
         .workflows(workers_parity::workflows())
+        .workflows(children::workflows())
         .workflows(external_token_parity::workflows())
         .workflows(admin_write_parity::workflows())
         .activities(activities![whereami, hold, slot_step, slot_capped])

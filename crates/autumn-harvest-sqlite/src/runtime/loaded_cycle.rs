@@ -292,9 +292,11 @@ impl SqliteRuntime {
             loaded.residence = None;
         }
         // A child over its quota rolls the cycle back. The run waits a short,
-        // jittered backoff, then the cycle runs again, as on Postgres.
+        // jittered backoff, then the cycle runs again, as on Postgres. A
+        // child in a slot file that this runtime cannot reach waits the same
+        // way.
         let result = match result {
-            Err(SqliteError::QuotaExceeded { .. }) => {
+            Err(SqliteError::QuotaExceeded { .. } | SqliteError::ShardUnavailable { .. }) => {
                 store::set_local_retry_at(
                     &self.conn,
                     exec,
@@ -551,6 +553,7 @@ impl SqliteRuntime {
         // A typed call resolves the operator override here, as on a
         // Postgres worker.
         let run_defaults = std::sync::Arc::clone(self.run_defaults());
+        let router = self.shard_router.clone();
         async move {
             let ColdDrive {
                 exec,
@@ -593,11 +596,12 @@ impl SqliteRuntime {
                 None,
                 None,
                 keep,
-                // The context gets no router. A non-default child
-                // placement then keeps the `Config` refusal, and never
-                // reads the Postgres process router. A `ParentShard`
-                // child takes the slot of the file from `span_meta`.
-                None,
+                // The router of a slot file places a non-default child on
+                // a slot, as a Postgres worker does. A file with no router
+                // keeps the `Config` refusal, and never reads the Postgres
+                // process router. A `ParentShard` child takes the slot of
+                // the file from `span_meta`.
+                router,
                 Some(run_defaults),
                 counted,
             )

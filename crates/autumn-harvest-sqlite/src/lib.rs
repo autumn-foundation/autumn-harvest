@@ -280,6 +280,15 @@
 //! `target_unknown` then waits for the grace window, through
 //! [`SqliteRuntime::fail_unknown_target`].
 //!
+//! A `Distributed`, `Shard` or `ResidencyKey` child resolves through the
+//! router of a claimed file, as on a Postgres worker. A child of another
+//! slot gets one row of `harvest_cross_shard_children` in the parent file,
+//! and the parent parks as [`RunState::WaitingDelivery`]. The relay reads
+//! the rows with [`SqliteRuntime::next_cross_slot_children`], and creates
+//! the child in its own file. It pulls the terminal back, and moves a
+//! race-loser cancel and a parent-close cascade over the boundary. A
+//! runtime with no fleet cannot relay. Its cycle fails closed and waits.
+//!
 //! A run that waits on a `RUNNING` child or await target parks as
 //! [`RunState::WaitingWorkflow`]. [`SqliteRuntime::run_until_blocked`] then
 //! drives each such run in the same call. When all of them block, the waiter
@@ -1060,6 +1069,7 @@ pub mod codec_rotation;
 mod completion_callback;
 pub mod completion_trigger;
 mod composition;
+pub mod cross_slot_child;
 mod dead_letter;
 mod diagnose;
 mod dispatch;
@@ -1170,8 +1180,9 @@ pub use crate::operator::{
     QUEUE_DEMAND_SAMPLE_CAP, QueueDemand, QueueTaskCounts, TimedEvent,
 };
 pub use crate::outbox::{
-    AwaitAnswer, CancelAnswer, ExternalRequest, ExternalRequestKind, InboxOp, InboxOutcome,
-    SignalAnswer, grace_expired, tombstone_fields, tombstone_listed, tombstone_pointer,
+    AwaitAnswer, CancelAnswer, ChildAnswer, ExternalRequest, ExternalRequestKind, InboxOp,
+    InboxOutcome, SignalAnswer, grace_expired, tombstone_fields, tombstone_listed,
+    tombstone_pointer,
 };
 pub use crate::overlay_log::SqliteConnector;
 #[doc(hidden)]

@@ -1563,6 +1563,7 @@ fn after_pass(runtime: &mut SqliteRuntime, hub: &StreamHub, relay: Option<&Relay
     }
     if let Some((relay, own)) = relay {
         relay.pass(runtime, own);
+        relay.children(runtime, own);
         if let Some(market) = relay.market() {
             market.pass(runtime, own);
         }

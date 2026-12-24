@@ -238,6 +238,16 @@ pub fn start_child(
     if !registry.workflows.contains_key(workflow_name) {
         return Err(SqliteError::UnknownWorkflow(workflow_name.to_string()));
     }
+    // A child in another slot file needs the relay of a fleet. A runtime
+    // with no fleet fails closed, as a Postgres worker with no pool for the
+    // target shard does. The cycle then waits and tries again.
+    let cross_slot = child_id.shard() != registry.delivery.caller_slot;
+    if cross_slot && !registry.delivery.multi_file {
+        return Err(SqliteError::ShardUnavailable {
+            shard: child_id.shard().as_i32(),
+            reason: "this runtime has no fleet to relay a child to another slot file".to_string(),
+        });
+    }
     let parent_event = policy.map_or_else(
         || WorkflowEvent::ChildWorkflowStarted {
             child_id,
@@ -272,6 +282,17 @@ pub fn start_child(
     config.tenant = parent_config.tenant;
     config.queue_name = parent_config.queue_name;
     config.build = parent_config.build;
+    if cross_slot {
+        // The parent transaction writes its own file only. The relay
+        // creates the child in its file from this row.
+        let spec = crate::cross_slot_child::CrossSlotChildSpec::of(
+            input,
+            &config,
+            store::context_headers(conn, parent)?,
+        );
+        crate::cross_slot_child::record(conn, parent, child_id, workflow_name, policy, &spec, now)?;
+        return Ok(true);
+    }
     store::insert_child_execution(
         conn,
         child_id,
@@ -401,16 +422,8 @@ pub fn close_execution(
             let policy: ParentClosePolicy = policy
                 .parse()
                 .map_err(|_| SqliteError::corrupt("parent_close_policy"))?;
-            let (action, child_terminal) = match policy {
-                ParentClosePolicy::Abandon => continue,
-                ParentClosePolicy::RequestCancel => (
-                    "request_cancel",
-                    seal_cancelled(conn, child, PARENT_CLOSED_REASON)?,
-                ),
-                ParentClosePolicy::Terminate => (
-                    "terminate",
-                    seal_failed(conn, child, PARENT_CLOSED_TERMINATE)?,
-                ),
+            let Some(child_terminal) = seal_by_parent(conn, child, policy)? else {
+                continue;
             };
             store::append_event(
                 conn,
@@ -418,13 +431,68 @@ pub fn close_execution(
                 &WorkflowEvent::ChildWorkflowCascadeApplied {
                     child_id: child,
                     policy,
-                    action: action.to_string(),
+                    action: cascade_action(policy).to_string(),
                 },
             )?;
             closed.push((child, child_terminal, fire.children()));
         }
         if let Some(effects) = effects {
             crate::runtime::fire_closed(conn, effects, exec, now)?;
+        }
+    }
+    Ok(())
+}
+
+/// The `action` text of the `ChildWorkflowCascadeApplied` event of
+/// `policy`, as Postgres writes it.
+pub const fn cascade_action(policy: ParentClosePolicy) -> &'static str {
+    match policy {
+        ParentClosePolicy::Terminate => "terminate",
+        _ => "request_cancel",
+    }
+}
+
+/// Seal the live detached `child` as the parent-close `policy` asks, and
+/// return its terminal event. `Abandon` seals nothing.
+fn seal_by_parent(
+    conn: &Connection,
+    child: ExecutionId,
+    policy: ParentClosePolicy,
+) -> SqliteResult<Option<WorkflowEvent>> {
+    Ok(match policy {
+        ParentClosePolicy::Abandon => None,
+        ParentClosePolicy::RequestCancel => {
+            Some(seal_cancelled(conn, child, PARENT_CLOSED_REASON)?)
+        }
+        ParentClosePolicy::Terminate => Some(seal_failed(conn, child, PARENT_CLOSED_TERMINATE)?),
+    })
+}
+
+/// Apply the parent-close `policy` to the live detached `child`, whose
+/// parent lives in another file, then close the child.
+pub fn close_by_parent(
+    conn: &Connection,
+    child: ExecutionId,
+    policy: ParentClosePolicy,
+    now: i64,
+    fire: Fire<'_>,
+) -> SqliteResult<()> {
+    seal_by_parent(conn, child, policy)?.map_or(Ok(()), |terminal| {
+        close_execution(conn, child, &terminal, now, fire)
+    })
+}
+
+/// Fire each child-timeout deadline of `parent` that is due at `now`. A
+/// child result goes after them, so a deadline wins over a child that
+/// ended too late (issue #779).
+pub fn fire_due_child_timeouts(
+    conn: &Connection,
+    parent: ExecutionId,
+    now: i64,
+) -> SqliteResult<()> {
+    for timer_id in queue::due_timers(conn, parent, now)? {
+        if timer_id.starts_with(CHILD_TIMEOUT_TIMER_PREFIX) {
+            worker::fire_timer_within_tx(conn, parent, &timer_id)?;
         }
     }
     Ok(())
@@ -470,11 +538,7 @@ fn notify_parent(
     {
         return Ok(());
     }
-    for timer_id in queue::due_timers(conn, parent, now)? {
-        if timer_id.starts_with(CHILD_TIMEOUT_TIMER_PREFIX) {
-            worker::fire_timer_within_tx(conn, parent, &timer_id)?;
-        }
-    }
+    fire_due_child_timeouts(conn, parent, now)?;
     // `terminate` writes `WorkflowCancelled` too. Only the state tells it apart.
     let terminated = store::execution_state(conn, exec)? == "TERMINATED";
     let event = match terminal {
@@ -495,7 +559,7 @@ fn notify_parent(
 /// A completion maps to `ChildWorkflowCompleted`. A failure keeps its typed
 /// fields. A cancel or a terminate becomes an untyped `ChildWorkflowFailed`,
 /// as on Postgres. `terminated` selects the terminate text.
-fn child_result_event(
+pub fn child_result_event(
     child_id: ExecutionId,
     terminal: &WorkflowEvent,
     terminated: bool,

@@ -87,6 +87,11 @@ impl SqliteRuntime {
         if crate::outbox::has_pending(&self.conn, exec)? {
             return Ok(RunState::WaitingDelivery);
         }
+        // A child in another slot file waits for the relay too. The row of
+        // the child proves the wait.
+        if crate::cross_slot_child::has_parent(&self.conn, exec)? {
+            return Ok(RunState::WaitingDelivery);
+        }
         // A task that another process runs waits for the market to deliver
         // its result.
         if crate::remote_task::has_running(&self.conn, exec)? {
