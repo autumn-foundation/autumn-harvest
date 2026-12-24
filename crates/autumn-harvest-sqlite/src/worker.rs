@@ -429,6 +429,10 @@ pub async fn run_remote_task(
 }
 
 /// The deadline that the remote task `task` passed at `now`, if any.
+///
+/// A serving process reads it before the body runs. A task past its
+/// deadline then runs no body. The rule is [`passed_bound`], the rule of
+/// the inline claim.
 #[must_use]
 pub fn remote_task_bound(task: &crate::remote_task::RemoteTask, now: i64) -> Option<TimeoutType> {
     passed_bound(&task.to_claimed(), now)

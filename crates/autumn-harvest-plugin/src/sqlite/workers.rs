@@ -8,9 +8,16 @@
 //! heartbeat ──► the files that this process drives now
 //!           ──► upsert: shard_assignments, in_flight_count, beat + 1
 //!           ──► read back: status and drain deadline of an operator
-//! Draining  ──► the fleet opens no new file
-//! deadline  ──► close each driven slot file ──► write Stopped, end
+//! Draining  ──► the fleet opens no new file, the market claims no row
+//! deadline  ──► give back each market claim in flight
+//!           ──► close each driven slot file ──► write Stopped, end
 //! ```
+//!
+//! - `in_flight_count` counts the `RUNNING` tasks of the driven files and
+//!   the market claims of the process.
+//! - The market claims give back before the row goes `Stopped`. A sweep
+//!   reads a `Stopped` claimant as dead, so it never returns a claim whose
+//!   body still runs.
 //!
 //! - `shard_assignments` holds the slots that the process drives now. The
 //!   control file is shard `65535` in slot mode, and shard `0` otherwise.
@@ -767,6 +774,9 @@ pub struct Heartbeat {
     pub interval: Duration,
     /// The drain window when an operator sets no deadline.
     pub shutdown_timeout: Duration,
+    /// The task market of the process, if the fleet has one. A drain stops
+    /// its claims.
+    pub market: Option<Arc<super::market::Market>>,
 }
 
 /// What the loop does after one beat.
@@ -817,7 +827,12 @@ impl Heartbeat {
     /// Write one beat, and act on a drain of an operator.
     async fn tick(&self, drain_seen: &mut Option<i64>) -> Result<Flow, String> {
         let driven = driven(&self.state);
-        let in_flight = in_flight(driven.iter().map(|file| file.path.clone()).collect()).await;
+        let claims = self.market.as_ref().map_or(0, |market| {
+            i32::try_from(market.in_flight()).unwrap_or(i32::MAX)
+        });
+        let in_flight = in_flight(driven.iter().map(|file| file.path.clone()).collect())
+            .await
+            .saturating_add(claims);
         let now = jiff::Timestamp::now().as_millisecond();
         let mut shards: Vec<i32> = driven.iter().filter_map(|file| file.shard).collect();
         shards.sort_unstable();
@@ -841,6 +856,9 @@ impl Heartbeat {
         if let Some(fleet) = fleet {
             fleet.set_draining();
         }
+        if let Some(market) = &self.market {
+            market.drain();
+        }
         let seen = *drain_seen.get_or_insert(now);
         let window = i64::try_from(self.shutdown_timeout.as_millis()).unwrap_or(i64::MAX);
         let deadline = row
@@ -849,8 +867,12 @@ impl Heartbeat {
         if now < deadline {
             return Ok(Flow::Beating);
         }
-        // The deadline passed. Each driven slot file closes, so a sibling
-        // drives it from its next open.
+        // The deadline passed. Each market claim in flight goes back first,
+        // so no sweep returns a claim whose body still runs. Each driven
+        // slot file then closes, so a sibling drives it from its next open.
+        if let Some(market) = &self.market {
+            market.release_in_flight().await;
+        }
         if let Some(fleet) = fleet {
             let files = fleet.database_fleet();
             for key in files.open_keys() {
