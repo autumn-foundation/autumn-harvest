@@ -2147,3 +2147,19 @@ decision still names the queue `default` on SQLite. Tests: the
 `a_terminate_records_its_terminal_once`,
 `a_cancel_of_a_paused_run_records_its_terminal_once` and the Postgres
 `a_direct_debounced_admission_records_its_counter_once`.
+
+**A SQLite task market claim never stays stranded on a live process.** At
+the end of its admission wait, a serving process puts its claim back with
+an unclaim that needs no admission. A driver that admitted the claim just
+before that unclaim made it change no row. The serving process then left
+the row `RUNNING`, and the sweep returns only the claims of a dead process.
+So the task waited until the process stopped. Now a lost unclaim reads the
+admission again: the body runs, or the claim goes back at a stop. A failed
+unclaim and a failed give back retry with the backoff of a failed post. A
+failed heartbeat write keeps its details for the next flush or the give
+back. Postgres has no separate admission step: its claim applies the
+gates itself, so it has no such race. Tests: `an_admission_that_wins_the_unclaim_runs_its_body`,
+`an_admission_that_wins_the_unclaim_at_the_stop_goes_back`,
+`a_failed_unclaim_is_retried_until_the_claim_goes_back`,
+`a_failed_give_back_is_retried_until_the_claim_returns` and
+`a_failed_heartbeat_write_keeps_its_details`.

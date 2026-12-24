@@ -1847,7 +1847,7 @@ impl Serving {
                             decision = %claim.decision.decision_id,
                             "a remote verdict lost its claim and changes nothing"
                         ),
-                        None => self.give_back(&claim.fence(), None).await,
+                        None => self.give_back(&claim.fence(), None, stop).await,
                     }
                     continue;
                 }
@@ -1913,7 +1913,7 @@ impl Serving {
     async fn run_claim(&self, claim: Claim, stop: &CancellationToken) {
         let _held = InFlight::hold(&self.market.in_flight);
         let Some(handler) = self.handlers.get(&claim.task.name).copied() else {
-            self.give_back(&claim.fence(), None).await;
+            self.give_back(&claim.fence(), None, stop).await;
             return;
         };
         if let Some(bound) = autumn_harvest_sqlite::remote_task_bound(&claim.task, now_ms()) {
@@ -1922,7 +1922,7 @@ impl Serving {
                 %bound,
                 "a remote task passed its deadline before its claim and runs no body"
             );
-            self.give_back(&claim.fence(), None).await;
+            self.give_back(&claim.fence(), None, stop).await;
             return;
         }
         let Some(admission) = self.admission(&claim, stop).await else {
@@ -1965,25 +1965,12 @@ impl Serving {
         loop {
             match self.market.admission_of(claim).await {
                 Ok(None) => return None,
-                Ok(Some(Some(text))) => match serde_json::from_str(&text) {
-                    Ok(admission) => return Some(admission),
-                    Err(error) => {
-                        tracing::warn!(%error, "harvest-sqlite task market admission is damaged");
-                        self.give_back(&claim.fence(), None).await;
-                        return None;
-                    }
-                },
+                Ok(Some(Some(text))) => return self.admitted(claim, &text, stop).await,
                 Ok(Some(None)) => {}
                 Err(error) => tracing::warn!(%error, "harvest-sqlite task market read failed"),
             }
-            if Instant::now() >= until
-                || stop.is_cancelled()
-                || self.market.releasing.is_cancelled()
-            {
-                if let Err(error) = self.market.unclaim(&claim.fence()).await {
-                    tracing::warn!(%error, "harvest-sqlite cannot put back a task market claim");
-                }
-                return None;
+            if Instant::now() >= until || self.stopping(stop) {
+                return self.put_back(claim, stop).await;
             }
             tokio::select! {
                 () = stop.cancelled() => {}
@@ -1992,6 +1979,72 @@ impl Serving {
                 () = wake.changed() => {}
             }
         }
+    }
+
+    /// The admission `text` of `claim`. A damaged admission gives the claim
+    /// back, and the answer is `None`.
+    async fn admitted(
+        &self,
+        claim: &Claim,
+        text: &str,
+        stop: &CancellationToken,
+    ) -> Option<RemoteAdmission> {
+        match serde_json::from_str(text) {
+            Ok(admission) => Some(admission),
+            Err(error) => {
+                tracing::warn!(%error, "harvest-sqlite task market admission is damaged");
+                self.give_back(&claim.fence(), None, stop).await;
+                None
+            }
+        }
+    }
+
+    /// Put `claim` back to `PENDING` at the end of its admission wait.
+    ///
+    /// The driver can admit the claim after the last read of the wait and
+    /// before the unclaim. The unclaim then changes no row, so the wait
+    /// reads the admission again. An admitted claim runs its body. At a stop
+    /// or a drain deadline, it goes back instead. A failed write runs again
+    /// with a backoff. At a stop, a failed write leaves the claim to the
+    /// sweep, which puts it back once this worker stops.
+    async fn put_back(&self, claim: &Claim, stop: &CancellationToken) -> Option<RemoteAdmission> {
+        let mut wait = POST_RETRY_FIRST;
+        loop {
+            match self.market.unclaim(&claim.fence()).await {
+                Ok(true) => return None,
+                Ok(false) => match self.market.admission_of(claim).await {
+                    Ok(None) => return None,
+                    Ok(Some(Some(text))) => {
+                        let admission = self.admitted(claim, &text, stop).await?;
+                        if !self.stopping(stop) {
+                            return Some(admission);
+                        }
+                        self.give_back(&claim.fence(), None, stop).await;
+                        return None;
+                    }
+                    Ok(Some(None)) => {}
+                    Err(error) => tracing::warn!(%error, "harvest-sqlite task market read failed"),
+                },
+                Err(error) => tracing::warn!(
+                    %error,
+                    "harvest-sqlite cannot put back a task market claim; it runs again"
+                ),
+            }
+            if self.stopping(stop) {
+                return None;
+            }
+            tokio::select! {
+                () = stop.cancelled() => {}
+                () = self.market.releasing.cancelled() => {}
+                () = tokio::time::sleep(wait) => {}
+            }
+            wait = wait.saturating_mul(2).min(POST_RETRY_MAX);
+        }
+    }
+
+    /// Whether a stop or a drain deadline ends the claims of this process.
+    fn stopping(&self, stop: &CancellationToken) -> bool {
+        stop.is_cancelled() || self.market.releasing.is_cancelled()
     }
 
     /// Run the body of the admitted `claim` with `handler`, write its
@@ -2032,6 +2085,12 @@ impl Serving {
                         && let Err(error) = self.market.heartbeat(claim, &details, &self.codecs).await
                     {
                         tracing::warn!(%error, "harvest-sqlite task market heartbeat failed");
+                        // The details wait for the next flush or the give
+                        // back, unless the body beat again.
+                        latest
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .get_or_insert(details);
                     }
                 }
             }
@@ -2041,7 +2100,7 @@ impl Serving {
             let sealed = details
                 .and_then(|details| remote_wire::seal_heartbeat(&self.codecs, &details).ok())
                 .map(|sealed| sealed.to_string());
-            self.give_back(&claim.fence(), sealed).await;
+            self.give_back(&claim.fence(), sealed, stop).await;
             return;
         };
         let posted = self
@@ -2053,15 +2112,16 @@ impl Serving {
                 task_id = %claim.task.task_id,
                 "a remote result lost its claim and changes nothing"
             ),
-            None => self.give_back(&claim.fence(), None).await,
+            None => self.give_back(&claim.fence(), None, stop).await,
         }
     }
 
-    /// Run `post` until it answers, with a backoff between the failures.
+    /// Run the fenced write `post` until it answers, with a backoff between
+    /// the failures.
     ///
-    /// A failed post keeps its claim, and nothing else settles a claim of
-    /// a live process. So the post runs again until the row takes the
-    /// result, or the fence shows that the claim is gone. `None` when a
+    /// A failed post or give back keeps its claim, and nothing else settles
+    /// a claim of a live process. So the write runs again until the row
+    /// takes it, or the fence shows that the claim is gone. `None` when a
     /// stop or a drain deadline came first.
     async fn post_until_settled<F, Fut>(
         &self,
@@ -2077,7 +2137,7 @@ impl Serving {
             match post().await {
                 Ok(current) => return Some(current),
                 Err(error) => {
-                    tracing::warn!(%error, "harvest-sqlite task market post failed; it runs again");
+                    tracing::warn!(%error, "harvest-sqlite task market write failed; it runs again");
                 }
             }
             tokio::select! {
@@ -2090,11 +2150,20 @@ impl Serving {
     }
 
     /// Give back the claim `fence` with no crash strike, with the sealed
-    /// `heartbeat`. A failed write leaves the claim to the sweep, which
-    /// returns it once this worker stops.
-    async fn give_back(&self, fence: &ClaimFence<'_>, heartbeat: Option<String>) {
-        if let Err(error) = self.market.give_back(fence, heartbeat).await {
-            tracing::warn!(%error, "harvest-sqlite cannot give back a task market claim");
+    /// `heartbeat`. A failed write runs again, as a failed post does. At a
+    /// stop or a drain deadline, a failed write leaves the claim to the
+    /// sweep, which returns it once this worker stops.
+    async fn give_back(
+        &self,
+        fence: &ClaimFence<'_>,
+        heartbeat: Option<String>,
+        stop: &CancellationToken,
+    ) {
+        let given = self
+            .post_until_settled(stop, || self.market.give_back(fence, heartbeat.clone()))
+            .await;
+        if given.is_none() {
+            tracing::warn!("harvest-sqlite cannot give back a task market claim");
         }
     }
 
