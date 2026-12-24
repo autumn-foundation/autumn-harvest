@@ -388,9 +388,9 @@ fn stall_cell() -> Option<String> {
 /// Sends one checkpoint while the codec fails, then waits in one long call
 /// and sends no other. Another thread heals the codec during the wait, so
 /// no poll of the body follows the heal. The body returns the stored cell
-/// that it reads after the wait.
+/// that it reads after the wait, and its input.
 #[activity]
-async fn cc_stall_checkpoint(ctx: &ActivityContext, _input: Value) -> Result<Value, String> {
+async fn cc_stall_checkpoint(ctx: &ActivityContext, input: Value) -> Result<Value, String> {
     STALL_FAILING.store(true, Ordering::SeqCst);
     ctx.heartbeat(checkpoint())
         .await
@@ -401,7 +401,7 @@ async fn cc_stall_checkpoint(ctx: &ActivityContext, _input: Value) -> Result<Val
         STALL_FAILING.store(false, Ordering::SeqCst);
     });
     tokio::time::sleep(Duration::from_millis(2_500)).await;
-    Ok(json!({ "cell": stall_cell() }))
+    Ok(json!({ "cell": stall_cell(), "input": input }))
 }
 
 #[workflow]

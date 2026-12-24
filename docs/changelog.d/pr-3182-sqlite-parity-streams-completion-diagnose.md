@@ -1869,3 +1869,15 @@ Tests: `a_percent_encoded_control_url_shares_the_gates_of_the_fleet`,
 `the_control_file_is_the_file_of_the_pool_in_each_spelling`,
 `an_in_memory_control_database_has_no_control_file` and
 `a_fleet_refuses_a_control_database_that_is_not_a_sqlite_file`.
+
+The replay of a SQLite `activity` dead letter now follows the Postgres
+replay in two more ways. A spread replay makes each requeued task due at
+its slot, and the slot is its `scheduled_at` anchor. Before, each task was
+due at once. An input that does not decode goes to the new task row as it
+is, and no codec sees it. Before, the insert ran it through the encoder,
+so a codec that was down refused the replay. A SQLite activity also tries
+an unsaved heartbeat checkpoint again each second, on the shared
+`heartbeat::FLUSH_INTERVAL`. Before, only the next poll of the body tried
+it. Tests: `a_spread_replay_holds_the_requeued_activity_until_its_slot`,
+`a_replay_requeues_an_undecodable_input_while_the_key_service_is_down` and
+`a_kept_checkpoint_is_retried_while_the_body_waits`.

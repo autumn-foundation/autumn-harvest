@@ -1250,6 +1250,7 @@ async fn run_handler(
     let mut gap = false;
     let (beat, gapped) = (&mut last_beat, &mut gap);
     let mut unsaved = None;
+    let mut retry = None;
     // `move` takes the `&mut` sink itself. A shared capture needs the sink
     // to be `Sync`, so the drive future would not be `Send`.
     let result = std::future::poll_fn(move |cx| {
@@ -1257,6 +1258,7 @@ async fn run_handler(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body.as_mut().poll(cx)));
         let wake = timeout.is_some().then_some(&mut *cx);
         let sent = persist_heartbeats(sink, &mut unsaved, &task.task_id, &mut heartbeats, wake);
+        schedule_checkpoint_retry(&mut retry, unsaved.is_some(), cx);
         if let Some(timeout) = timeout
             && !sent.is_empty()
         {
@@ -1291,7 +1293,9 @@ async fn run_handler(
     }
 }
 
-/// A timer that fires when an attempt sends no heartbeat in its timeout.
+/// A timer of the drive of an attempt. It fires when an attempt sends no
+/// heartbeat in its timeout. [`schedule_checkpoint_retry`] also uses it to
+/// try an unsaved checkpoint again.
 ///
 /// It needs a Tokio runtime with a timer. With none, [`Watchdog::arm`]
 /// returns `None`, and the drain checks the timeout when the body returns.
@@ -1316,6 +1320,41 @@ impl Watchdog {
     /// True once the timeout ends. A `false` registers the waker.
     fn fired(&mut self, cx: &mut std::task::Context<'_>) -> bool {
         self.0.as_mut().poll(cx).is_ready()
+    }
+}
+
+/// Wake the drive of an attempt when its unsaved checkpoint is due for a
+/// new try.
+///
+/// The Postgres flusher tries a kept checkpoint again on each tick of
+/// [`FLUSH_INTERVAL`](autumn_harvest::heartbeat::FLUSH_INTERVAL), whatever
+/// the body does. Here the drive writes the checkpoint, and the drive runs
+/// only when something wakes it. A body that waits on a long call would
+/// thus hold the checkpoint back. So a timer of the same interval wakes the
+/// drive while a checkpoint waits. A write removes the timer.
+///
+/// With no Tokio timer, no retry is armed, and the next poll of the body
+/// tries the checkpoint again.
+fn schedule_checkpoint_retry(
+    retry: &mut Option<Watchdog>,
+    pending: bool,
+    cx: &mut std::task::Context<'_>,
+) {
+    let interval = autumn_harvest::heartbeat::FLUSH_INTERVAL;
+    if !pending {
+        *retry = None;
+        return;
+    }
+    let timer = match retry {
+        Some(timer) => timer,
+        None => match Watchdog::arm(interval) {
+            Some(timer) => retry.insert(timer),
+            None => return,
+        },
+    };
+    if timer.fired(cx) {
+        timer.reset_from(std::time::Instant::now(), interval);
+        timer.fired(cx);
     }
 }
 
@@ -1642,9 +1681,10 @@ fn run_ledger_body(
 /// flusher does.
 ///
 /// A failed write keeps its checkpoint in `unsaved`, and the next poll
-/// writes it again, as the Postgres flusher retries on its next flush. A
-/// codec that fails for a time thus never loses the last checkpoint. A
-/// newer heartbeat replaces the unsaved one.
+/// writes it again. [`schedule_checkpoint_retry`] wakes the drive for that
+/// poll on the flush interval of the Postgres flusher. A codec that fails
+/// for a time thus never loses the last checkpoint. A newer heartbeat
+/// replaces the unsaved one.
 ///
 /// A payload nested past the cap is dropped with a warning (issue #2216). The
 /// next claim reads the checkpoint back, and `serde_json` cannot read that
@@ -1728,7 +1768,7 @@ struct RowSink<'a> {
 impl PutHeartbeat for RowSink<'_> {
     /// A failed write logs a warning and keeps the attempt alive, as the
     /// Postgres flusher does. It returns `false`, so the checkpoint waits
-    /// for the next poll.
+    /// for the next try.
     fn put(&mut self, details: &Value) -> bool {
         match queue::record_heartbeat(self.conn, self.task_id, details) {
             Ok(()) => true,

@@ -304,6 +304,85 @@ pub fn enqueue_activity(
     schedule_to_close_at: Option<i64>,
     defaults_frozen: bool,
 ) -> SqliteResult<String> {
+    insert_activity(
+        conn,
+        &ActivityRow {
+            exec_id,
+            activity_id,
+            name,
+            input,
+            input_is_stored: false,
+            queue,
+            run_at,
+            max_attempts,
+            retry_policy_json,
+            start_to_close_ms,
+            schedule_to_close_at,
+            defaults_frozen,
+        },
+    )
+}
+
+/// Enqueue an activity task whose input `cell` is already in the stored
+/// column form, as [`enqueue_activity`] does otherwise.
+///
+/// A dead letter replay calls it for an input that its codecs cannot
+/// decode. The row keeps the bytes as they are. The codecs never see the
+/// cell, so a codec that fails cannot refuse the replay. The Postgres
+/// `seal_requeued_input` also skips the encode of such an input.
+#[allow(clippy::too_many_arguments)]
+pub fn enqueue_activity_stored(
+    conn: &Connection,
+    exec_id: ExecutionId,
+    activity_id: ActivityExecId,
+    name: &str,
+    cell: &Value,
+    queue: &str,
+    run_at: i64,
+    max_attempts: Option<u32>,
+) -> SqliteResult<String> {
+    insert_activity(
+        conn,
+        &ActivityRow {
+            exec_id,
+            activity_id,
+            name,
+            input: cell,
+            input_is_stored: true,
+            queue,
+            run_at,
+            max_attempts,
+            retry_policy_json: None,
+            start_to_close_ms: None,
+            schedule_to_close_at: None,
+            defaults_frozen: false,
+        },
+    )
+}
+
+/// The fields of a new activity task row.
+struct ActivityRow<'a> {
+    exec_id: ExecutionId,
+    activity_id: ActivityExecId,
+    name: &'a str,
+    input: &'a Value,
+    /// True when `input` is already in the stored column form. The insert
+    /// then stores it as it is and calls no codec.
+    input_is_stored: bool,
+    queue: &'a str,
+    run_at: i64,
+    max_attempts: Option<u32>,
+    retry_policy_json: Option<&'a str>,
+    start_to_close_ms: Option<i64>,
+    schedule_to_close_at: Option<i64>,
+    defaults_frozen: bool,
+}
+
+/// Insert the activity task `row`. Returns the id of the task.
+///
+/// `CASE` evaluates only the branch that it takes. So a stored input never
+/// reaches the encode function.
+fn insert_activity(conn: &Connection, row: &ActivityRow<'_>) -> SqliteResult<String> {
     let seq = next_task_seq(conn)?;
     let task_id = uuid::Uuid::new_v4().to_string();
     conn.prepare_cached(
@@ -311,36 +390,27 @@ pub fn enqueue_activity(
          (task_id, exec_id, activity_id, name, input_json, queue, state, attempt, run_at, seq, \
           max_attempts, retry_policy_json, start_to_close_ms, scheduled_at, \
           schedule_to_close_at, defaults_frozen) \
-         VALUES (?1, ?2, ?3, ?4, harvest_encode_column(?5), ?6, 'PENDING', 0, ?7, ?8, ?9, \
-                 ?10, ?11, ?7, ?12, ?13)",
+         VALUES (?1, ?2, ?3, ?4, \
+                 CASE WHEN ?14 THEN ?5 ELSE harvest_encode_column(?5) END, \
+                 ?6, 'PENDING', 0, ?7, ?8, ?9, ?10, ?11, ?7, ?12, ?13)",
     )?
     .execute(params![
         task_id,
-        exec_id.to_string(),
-        activity_id.to_string(),
-        name,
-        serde_json::to_string(input)?,
-        queue,
-        run_at,
+        row.exec_id.to_string(),
+        row.activity_id.to_string(),
+        row.name,
+        serde_json::to_string(row.input)?,
+        row.queue,
+        row.run_at,
         seq,
-        max_attempts.map(i64::from),
-        retry_policy_json,
-        start_to_close_ms,
-        schedule_to_close_at,
-        i64::from(defaults_frozen),
+        row.max_attempts.map(i64::from),
+        row.retry_policy_json,
+        row.start_to_close_ms,
+        row.schedule_to_close_at,
+        i64::from(row.defaults_frozen),
+        row.input_is_stored,
     ])?;
     Ok(task_id)
-}
-
-/// Store `cell` as the input of the task `task_id`, as it is.
-///
-/// A dead letter replay calls it for an input that its codecs cannot
-/// decode. That input is already in the column form, so a second envelope
-/// must not wrap it.
-pub fn set_task_input_cell(conn: &Connection, task_id: &str, cell: &Value) -> SqliteResult<()> {
-    conn.prepare_cached("UPDATE harvest_tasks SET input_json = ?2 WHERE task_id = ?1")?
-        .execute(params![task_id, serde_json::to_string(cell)?])?;
-    Ok(())
 }
 
 /// Store the session fields of a task that [`enqueue_activity`] just added.

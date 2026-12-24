@@ -237,7 +237,8 @@ every sqlite3-C-frame allocation shows that assumption was wrong: only
 reachable from the reload query at all. The remaining 6,014,584 bytes
 (12.45%) come from other call sites entirely — task claiming
 (`queue::claim_next_ready_task_tx`), activity enqueueing
-(`queue::enqueue_activity`), and timer bookkeeping — none of which the
+(`queue::enqueue_activity`, whose insert now runs in
+`queue::insert_activity`), and timer bookkeeping — none of which the
 recommended cache below would touch. `sqlite3_internals` is therefore its
 own, third, cost bucket (no smaller a share of the total than
 `load_history_vec_query` itself), orthogonal to the reload/reparse story

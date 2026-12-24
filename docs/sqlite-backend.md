@@ -1440,7 +1440,10 @@ such a task. More than one such activity is `DeadLetterRefused`, because
 the Postgres worker refuses that task. The task keeps the attempt cap of
 the row, and takes its queue. The input is decoded once under the shared
 `dlq_model::open_dead_letter_input` rule. A decoded input takes the column
-form of the enqueue, and an input that does not decode keeps its bytes.
+form of the enqueue. An input that does not decode keeps its bytes, and no
+codec sees it, so a codec that is down does not refuse the replay. A spread
+replay makes each requeued task due at its slot. The slot is also the
+`scheduled_at` anchor of the task, as on Postgres.
 
 A `CALLBACK` dead letter belongs to a completion delivery, not to a run.
 A replay or a redrive of one calls `redrive_completion_delivery` and never
@@ -2486,8 +2489,10 @@ external handoff holds the column form of its input. Postgres keeps that
 input only in the encoded event.
 
 A checkpoint that the codec cannot encode is never stored in clear. The
-attempt keeps it, and the next poll of the body writes it again, as the
-Postgres flusher retries on its next flush. A newer heartbeat replaces it.
+attempt keeps it and tries it again each second, the flush interval of the
+Postgres flusher. A timer wakes the drive for each try, so a body that
+waits in one long call does not hold the checkpoint back. A newer
+heartbeat replaces it.
 
 The worker decodes the input and the checkpoint after its claim, so the
 body gets the plain values. A cell that does not decode fails the attempt
