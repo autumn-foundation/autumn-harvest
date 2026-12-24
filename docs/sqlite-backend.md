@@ -1609,6 +1609,32 @@ exempt from the quota, so they never count. A fork over the
 context of each activity attempt gets the recorder too. So `ctx.metrics()`
 in an activity records on it, and so does an LLM budget refusal.
 
+The pause, trigger and throttle metrics go through the shared rules of
+`telemetry`, as on Postgres. A pause that changes a run records
+`harvest.workflow.paused{workflow, queue}` after its commit. A resume that
+changes it records `harvest.workflow.pause_duration`, and so does an
+automatic resume at the pause ceiling. A repeat pause or resume records
+nothing. A plugin activity pause or resume that changes a hold in any file
+records `harvest_activity_pause_actions_total{activity, action}`. An
+unregistered name records under `__unregistered__`. Each manual trigger
+records `harvest.schedule.manual_trigger{schedule, outcome}` with the
+Postgres outcome. An unknown schedule and an admission gate record no
+outcome, as on Postgres. Each fire of a due slot records
+`harvest.schedule.fire_attempts{schedule, outcome="claimed"}`. One writer
+owns a file, so the outcome `lost_race` never applies here. Each start that
+the start throttle holds records `harvest.workflow.start_throttled`: a
+start, a retry that finds its held start, a schedule slot, a backfill slot
+and a manual trigger. Each task that the claim moves to its next rate token
+records `harvest.rate_limit.throttled{activity}` after the commit.
+
+Three rate-limit records differ from Postgres. The Postgres fleet also
+counts `harvest.rate_limit.throttled` once for each throttled activity at
+each poll. Here only a deferral counts. The Postgres sampler records the
+gauges `harvest.rate_limit.tokens_available` and
+`harvest.rate_limit.refill_rate`. This backend has no such sampler, so it
+records neither gauge. A task that the decision market claims for a remote
+worker records no `harvest.rate_limit.throttled` here.
+
 A synthetic canary probe records only the `harvest.canary.*` metrics, as on
 Postgres. A completed probe records `harvest.canary.success` and its round
 trip, from its start to the end of the cycle that completes it. A failed

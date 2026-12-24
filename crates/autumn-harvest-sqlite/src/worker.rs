@@ -842,20 +842,42 @@ fn claim_ready<'a>(
         served: owner.served_queues,
         build: owner.worker_build,
     };
+    // The tasks that a committed claim moved to their next rate token.
+    let mut deferred = Vec::new();
     if claim_sync == ClaimSync::Deferred {
         let mut relaxed = RelaxedSync::begin(conn)?;
-        let claimed = claim_in_tx(relaxed.conn, &scan, true);
+        let claimed = claim_in_tx(relaxed.conn, &scan, true, &mut deferred);
         // Restore the sync level first, so an error below cannot skip it.
         relaxed.restore()?;
         match claimed? {
-            Claimed::Idle => return Ok(None),
-            Claimed::Task(task, spec) => return Ok(Some((*task, spec, ClaimSync::Deferred))),
+            Claimed::Idle => {
+                record_rate_deferrals(owner, &deferred);
+                return Ok(None);
+            }
+            Claimed::Task(task, spec) => {
+                record_rate_deferrals(owner, &deferred);
+                return Ok(Some((*task, spec, ClaimSync::Deferred)));
+            }
             Claimed::NeedsSync => {}
         }
     }
-    match claim_in_tx(conn, &scan, false)? {
+    let claimed = claim_in_tx(conn, &scan, false, &mut deferred)?;
+    record_rate_deferrals(owner, &deferred);
+    match claimed {
         Claimed::Task(task, spec) => Ok(Some((*task, spec, ClaimSync::Full))),
         Claimed::Idle | Claimed::NeedsSync => Ok(None),
+    }
+}
+
+/// Record `harvest.rate_limit.throttled` once for each task in `deferred`,
+/// after the commit of its claim.
+///
+/// The Postgres worker records it each time that a task waits for a rate
+/// token. The label is the activity name, never the bucket key. A dynamic
+/// key holds caller input, so it has no bound on its cardinality.
+fn record_rate_deferrals(owner: &RunOwner<'_>, deferred: &[String]) {
+    for activity in deferred {
+        owner.metrics.record_rate_limit_throttled(activity);
     }
 }
 
@@ -892,11 +914,17 @@ struct ClaimScan<'a, 'b> {
 /// a rate limit, and returns [`Claimed::NeedsSync`]. A token taken in a lost
 /// claim commit would come back after a power loss. So that claim is synced,
 /// as a freeze is.
+///
+/// `deferred` gets the name of each task that the gate moves to its next
+/// rate token. A claim that rolls back keeps no move, so the call clears it
+/// first.
 fn claim_in_tx<'a>(
     conn: &mut Connection,
     scan: &ClaimScan<'a, '_>,
     frozen_only: bool,
+    deferred: &mut Vec<String>,
 ) -> SqliteResult<Claimed<'a>> {
+    deferred.clear();
     let tx = queue::begin_claim(conn)?;
     let mut after_seq = -1;
     loop {
@@ -961,7 +989,10 @@ fn claim_in_tx<'a>(
             }
             dispatch::Verdict::Park => queue::park_task(&tx, &task.task_id)?,
             dispatch::Verdict::Skip => {}
-            dispatch::Verdict::Defer(run_at) => queue::postpone_task(&tx, &task.task_id, run_at)?,
+            dispatch::Verdict::Defer(run_at) => {
+                queue::postpone_task(&tx, &task.task_id, run_at)?;
+                deferred.push(task.name.clone());
+            }
         }
     }
 }
@@ -1565,6 +1596,7 @@ fn breaker_admit<'a>(
                 // not start.
                 drop(ticket);
                 queue::postpone_task(conn, &task.task_id, dispatch::capped_by_deadlines(task, at))?;
+                record_rate_deferrals(owner, std::slice::from_ref(&task.name));
                 return Ok(BreakerAdmit::Deferred);
             }
             // An error or a lost claim here drops the ticket, so the breaker
@@ -5563,7 +5595,7 @@ mod tests {
             served: None,
             build: "",
         };
-        let relaxed = super::claim_in_tx(&mut conn, &scan, true).unwrap();
+        let relaxed = super::claim_in_tx(&mut conn, &scan, true, &mut Vec::new()).unwrap();
         assert!(matches!(relaxed, super::Claimed::NeedsSync));
         assert_eq!(
             state_and_frozen(&conn, exec),

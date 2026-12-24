@@ -11,6 +11,9 @@
 //!   run that is not paused changes nothing.
 //! - A pause past the ceiling resumes with the actor
 //!   [`AUTO_RESUME_ACTOR`].
+//! - A pause that changes the run records `harvest.workflow.paused`, and a
+//!   resume that changes it records `harvest.workflow.pause_duration`. Each
+//!   one records after its commit, through the shared rule of Postgres.
 //!
 //! Replay skips both events, so a paused history replays on any backend.
 //!
@@ -21,6 +24,7 @@
 
 use std::time::Duration;
 
+use autumn_harvest::telemetry::{emit_workflow_paused, emit_workflow_resumed};
 use autumn_harvest::{ExecutionId, WorkflowEvent};
 use jiff::Timestamp;
 
@@ -29,6 +33,7 @@ use crate::pause::{self as stored, PAUSED_STATE};
 use crate::store;
 
 use super::SqliteRuntime;
+use super::engine_metrics::QUEUE;
 
 /// The longest pause reason, in characters. It is the Postgres limit.
 pub const MAX_PAUSE_REASON_LEN: usize = 500;
@@ -189,6 +194,7 @@ impl SqliteRuntime {
         tx.commit()?;
         // The next cycle after the resume replays from the store.
         self.history_cache.forget(exec);
+        emit_workflow_paused(self.metrics.as_ref(), true, &row.workflow_name, QUEUE);
         Ok(PausedWorkflowExecution {
             exec_id: exec,
             state: PAUSED_STATE.to_string(),
@@ -265,6 +271,13 @@ impl SqliteRuntime {
         }
         tx.commit()?;
         self.history_cache.forget(exec);
+        emit_workflow_resumed(
+            self.metrics.as_ref(),
+            true,
+            &row.workflow_name,
+            QUEUE,
+            pause_duration_secs,
+        );
         Ok(ResumedWorkflowExecution {
             exec_id: exec,
             state: "RUNNING".to_string(),

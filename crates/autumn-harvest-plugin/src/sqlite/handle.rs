@@ -1786,6 +1786,10 @@ pub struct Catalog {
     /// that replays or derives from payloads reads each reference back
     /// through it, as the Postgres routes use the offloader of the registry.
     pub payload_offloader: Option<Arc<autumn_harvest::payload_store::PayloadOffloader>>,
+    /// The metrics recorder of the driver. A route that records an engine
+    /// metric records it here, as a Postgres route records it on the
+    /// recorder of its registry.
+    pub metrics: Arc<dyn autumn_harvest::telemetry::MetricsRecorder>,
     /// The app state of a replay.
     ///
     /// The state holds `AppState`, and `AppState` holds this handle. A weak
@@ -1914,6 +1918,7 @@ impl Catalog {
             },
             effective_config: registry.effective_config.clone(),
             payload_offloader: registry.payload_offloader.clone(),
+            metrics: Arc::clone(&registry.metrics),
             state: Arc::downgrade(&registry.state),
         }
     }

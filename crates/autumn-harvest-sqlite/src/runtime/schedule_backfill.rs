@@ -49,8 +49,10 @@ struct Dispatch<'a> {
 
 /// What one slot start did.
 enum SlotOutcome {
-    /// The slot got a run or a held start.
+    /// The slot got a run.
     Dispatched,
+    /// The start throttle holds the slot. It counts as dispatched.
+    Held,
     /// The slot is skipped for this reason.
     Skipped(&'static str),
     /// The start failed.
@@ -125,9 +127,9 @@ impl SqliteRuntime {
         if !request.dry_run && !self.workflows.contains_key(workflow_name) {
             return Err(SqliteError::UnknownWorkflow(workflow_name.to_string()));
         }
-        let report = if request.dry_run {
+        let (report, held) = if request.dry_run {
             let key = schedule::schedule_key(workflow_name, dispatch.effects.mint.schedule_slot());
-            dry_run(&tx, &row, &key, request, now)?
+            (dry_run(&tx, &row, &key, request, now)?, 0)
         } else {
             dispatch_slots(&mut tx, &dispatch, request)?
         };
@@ -141,6 +143,11 @@ impl SqliteRuntime {
             completed_at,
         )?;
         tx.commit()?;
+        // Each held slot counts once, after the commit, as the Postgres
+        // backfill counts each deferred slot.
+        for _ in 0..held {
+            self.metrics.record_start_throttled(workflow_name);
+        }
         Ok(report)
     }
 
@@ -218,7 +225,7 @@ fn dispatch_slots(
     tx: &mut rusqlite::Transaction<'_>,
     dispatch: &Dispatch<'_>,
     request: &BackfillRequest,
-) -> SqliteResult<BackfillReport> {
+) -> SqliteResult<(BackfillReport, usize)> {
     let row = dispatch.row;
     let name = &row.workflow_name;
     let key = schedule::schedule_key(name, dispatch.effects.mint.schedule_slot());
@@ -233,6 +240,7 @@ fn dispatch_slots(
         ..BackfillReport::default()
     };
     let mut dispatched: i64 = 0;
+    let mut held = 0;
     for (slot, _) in &request.slots {
         let started = i64::from(row.runs_started).saturating_add(dispatched);
         if row
@@ -255,11 +263,12 @@ fn dispatch_slots(
         }
         let savepoint = tx.savepoint()?;
         match start_one(&savepoint, dispatch, &id, *slot) {
-            Ok(SlotOutcome::Dispatched) => {
+            Ok(outcome @ (SlotOutcome::Dispatched | SlotOutcome::Held)) => {
                 schedule_backfill::count_run(&savepoint, name, row.max_runs, dispatch.now)?;
                 savepoint.commit()?;
                 report.dispatched += 1;
                 dispatched += 1;
+                held += usize::from(matches!(outcome, SlotOutcome::Held));
             }
             Ok(SlotOutcome::Skipped(reason)) => report.skip(reason),
             Ok(SlotOutcome::Failed(reason)) => report.fail(reason),
@@ -272,7 +281,7 @@ fn dispatch_slots(
         "partial"
     };
     status.clone_into(&mut report.status);
-    Ok(report)
+    Ok((report, held))
 }
 
 /// Start the run of `slot` inside the savepoint `conn`. A skip or a failure
@@ -322,7 +331,7 @@ fn start_one(
             dispatch.now,
         )?;
         match gate {
-            SlotGate::Held => return Ok(SlotOutcome::Dispatched),
+            SlotGate::Held => return Ok(SlotOutcome::Held),
             SlotGate::Open(bucket) => bucket,
         }
     } else {

@@ -33,6 +33,7 @@ use autumn_harvest::audit::{
     TARGET_WORKFLOW,
 };
 use autumn_harvest::execution::MAX_PAUSE_REASON_LEN;
+use autumn_harvest::telemetry::{ActivityPauseAction, emit_activity_pause_action};
 use autumn_harvest::{ExecutionId, HarvestError};
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
@@ -766,6 +767,7 @@ async fn pause_activity(
     )
     .await;
     let newly_paused = applied.per_shard.iter().any(|(_, o)| o.newly_paused);
+    record_hold_change(&state, &canonical, ActivityPauseAction::Pause, newly_paused);
     let held_task_count: i64 = applied
         .per_shard
         .iter()
@@ -846,9 +848,16 @@ async fn resume_activity(
     )
     .await;
     let outcomes = applied.per_shard.iter().map(|(_, outcome)| outcome);
+    let newly_resumed = outcomes.clone().any(|o| o.newly_resumed);
+    record_hold_change(
+        &state,
+        &canonical,
+        ActivityPauseAction::Resume,
+        newly_resumed,
+    );
     let body = json!({
         "activity_name": canonical,
-        "newly_resumed": outcomes.clone().any(|o| o.newly_resumed),
+        "newly_resumed": newly_resumed,
         "released_task_count": outcomes.clone().map(|o| o.released_task_count).sum::<i64>(),
         "paused_duration_secs": outcomes.map(|o| o.paused_duration_secs).max().unwrap_or(0),
         "released_reason": provenance.released_reason,
@@ -857,6 +866,30 @@ async fn resume_activity(
         "shards": provenance.shards,
     });
     hold_answer(body, partial)
+}
+
+/// Record `harvest_activity_pause_actions_total` for a hold change, as the
+/// Postgres route does.
+///
+/// `changed_state` is any file that changed its hold, as the answer
+/// reports it. The shared rule buckets an unregistered name. With no handle
+/// the route records nothing, so the metric never fails a hold.
+fn record_hold_change(
+    state: &ApiState,
+    activity_name: &str,
+    action: ActivityPauseAction,
+    changed_state: bool,
+) {
+    if let Ok(handle) = state.handle() {
+        let catalog = handle.catalog();
+        emit_activity_pause_action(
+            catalog.metrics.as_ref(),
+            activity_name,
+            catalog.activities.contains_key(activity_name),
+            action,
+            changed_state,
+        );
+    }
 }
 
 #[cfg(test)]

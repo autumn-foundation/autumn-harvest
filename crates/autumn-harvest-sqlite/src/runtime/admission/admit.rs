@@ -554,6 +554,9 @@ impl SqliteRuntime {
     /// The first is `AllowDuplicate` or `RejectDuplicate` with an open run of
     /// its id. The second is `AllowDuplicateFailedOnly` with an open run that
     /// did not fail. A `TerminateIfRunning` start always takes a token.
+    ///
+    /// Each held start records `harvest.workflow.start_throttled`, as each
+    /// Postgres start route records a `Deferred` admission.
     #[allow(clippy::too_many_arguments)]
     fn admit_throttled(
         &mut self,
@@ -581,6 +584,9 @@ impl SqliteRuntime {
             IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
         )?;
         if let Some(held) = throttle::held_row(&self.conn, workflow_name, &workflow_id, now)? {
+            // A retry that finds its held row counts again, as each
+            // Postgres `Deferred` does.
+            self.metrics.record_start_throttled(workflow_name);
             return Ok(Admission::Throttled(held));
         }
         // A fresh admission meets the gate before it takes a token or holds
@@ -621,6 +627,7 @@ impl SqliteRuntime {
             expires_at,
         )?;
         tx.commit()?;
+        self.metrics.record_start_throttled(workflow_name);
         Ok(Admission::Throttled(held))
     }
 

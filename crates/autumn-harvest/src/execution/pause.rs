@@ -230,9 +230,12 @@ pub async fn pause_workflow_execution(
     )
     .await?;
 
-    if result.newly_paused {
-        metrics.record_workflow_paused(&result.workflow_name, &result.queue_name);
-    }
+    crate::telemetry::emit_workflow_paused(
+        metrics,
+        result.newly_paused,
+        &result.workflow_name,
+        &result.queue_name,
+    );
 
     Ok(result)
 }

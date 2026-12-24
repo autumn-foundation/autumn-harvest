@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use autumn_harvest::policy::OverlapPolicy;
 use autumn_harvest::schedule_plan::next_fire_after;
 use autumn_harvest::schedule_plan::overlap::ALLOW_ALL_MAX_STARTS_PER_TICK;
+use autumn_harvest::telemetry::{FIRE_ATTEMPT_CLAIMED, MetricsRecorder};
 use autumn_harvest::workflow_retry::RetryPolicySource;
 use jiff::Timestamp;
 use rusqlite::Connection;
@@ -50,6 +51,9 @@ struct Outcome {
     runs: u32,
     /// The skip reason that the recorder counts, if the fire skipped its slot.
     skipped: Option<&'static str>,
+    /// The number of slots that the start throttle held. The recorder
+    /// counts each one as a throttled start.
+    held: u32,
     /// `true` when it sealed a run, so the caches must drop it.
     sealed: bool,
 }
@@ -340,7 +344,7 @@ impl SqliteRuntime {
         let tx = self.conn.transaction()?;
         // Read the row again inside the transaction, so the slot cannot fire
         // twice.
-        let Some(due) = schedule::load_due(&tx, name, now)? else {
+        let Some(due) = claim_due(self.metrics.as_ref(), &tx, name, now)? else {
             return Ok(Outcome::default());
         };
         // A matching gate skips the slot before the tick, as on Postgres.
@@ -432,11 +436,14 @@ impl SqliteRuntime {
         admission::gate::count_block(&*self.metrics, gate);
     }
 
-    /// Count the runs and the skip of one committed fire or drain, as the
-    /// Postgres tick does.
+    /// Count the runs, the held starts and the skip of one committed fire
+    /// or drain, as the Postgres tick does.
     fn record_fire(&self, name: &str, outcome: &Outcome) {
         for _ in 0..outcome.runs {
             self.metrics.record_schedule_run("workflow", name);
+        }
+        for _ in 0..outcome.held {
+            self.metrics.record_start_throttled(name);
         }
         if let Some(reason) = outcome.skipped {
             self.metrics
@@ -519,6 +526,7 @@ impl SqliteRuntime {
         let mut dispatched: u32 = 0;
         let mut created = false;
         let mut runs: u32 = 0;
+        let mut held: u32 = 0;
         let mut all_past_end = false;
         while i64::from(dispatched) < room && !buffered.is_empty() {
             let slot = buffered[0];
@@ -545,10 +553,13 @@ impl SqliteRuntime {
                 Err(error) => return Err(error),
             };
             dispatched += 1;
-            if let Started::Run(run) = started {
-                created |= run.created;
-                runs += u32::from(run.created);
-                record_fired(&tx, &due, &run, true, now, due.next_run_at.unwrap_or(now));
+            match started {
+                Started::Run(run) => {
+                    created |= run.created;
+                    runs += u32::from(run.created);
+                    record_fired(&tx, &due, &run, true, now, due.next_run_at.unwrap_or(now));
+                }
+                Started::Held => held += 1,
             }
         }
         let runs_started = due.runs_started.saturating_add(dispatched);
@@ -558,11 +569,31 @@ impl SqliteRuntime {
         let outcome = Outcome {
             created,
             runs,
+            held,
             ..Outcome::default()
         };
         self.record_fire(name, &outcome);
         Ok(outcome)
     }
+}
+
+/// Read the due row of `name` inside the fire transaction `tx`.
+///
+/// The transaction is the claim of the slot, so a due row records
+/// `harvest.schedule.fire_attempts` with the outcome `claimed`. The Postgres
+/// tick counts its claim before the gate and the tick too. One writer owns
+/// the file, so no tick here loses a race.
+fn claim_due(
+    metrics: &dyn MetricsRecorder,
+    tx: &Connection,
+    name: &str,
+    now: i64,
+) -> SqliteResult<Option<Due>> {
+    let due = schedule::load_due(tx, name, now)?;
+    if let Some(due) = &due {
+        metrics.record_schedule_fire_attempt(&due.workflow_name, FIRE_ATTEMPT_CLAIMED);
+    }
+    Ok(due)
 }
 
 /// Apply the overlap verdict `verdict` of `run`. Returns `None` when the
@@ -717,12 +748,15 @@ fn fire_run(
         dispatched += 1;
         last_run_at = Some(effective.as_millisecond());
         last_fired = Some(original);
-        if let Started::Run(slot_run) = started {
-            outcome.created |= slot_run.created;
-            outcome.runs += u32::from(slot_run.created);
-            let next_slot =
-                next_fire_after(&due.cfg.schedule, original).map_or(now, Timestamp::as_millisecond);
-            record_fired(tx, due, &slot_run, false, now, next_slot);
+        match started {
+            Started::Run(slot_run) => {
+                outcome.created |= slot_run.created;
+                outcome.runs += u32::from(slot_run.created);
+                let next_slot = next_fire_after(&due.cfg.schedule, original)
+                    .map_or(now, Timestamp::as_millisecond);
+                record_fired(tx, due, &slot_run, false, now, next_slot);
+            }
+            Started::Held => outcome.held += 1,
         }
     }
 

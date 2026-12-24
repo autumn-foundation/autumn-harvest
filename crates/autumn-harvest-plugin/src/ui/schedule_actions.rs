@@ -570,7 +570,10 @@ async fn execute_schedule_trigger_ui(
                     .registry()
                     .telemetry()
                     .metrics
-                    .record_schedule_manual_trigger(name, "start_failed");
+                    .record_schedule_manual_trigger(
+                        name,
+                        ::autumn_harvest::telemetry::MANUAL_TRIGGER_START_FAILED,
+                    );
                 return schedule_redirect(&format!(
                     "Failed to trigger {name}: could not count active runs"
                 ));
@@ -583,7 +586,10 @@ async fn execute_schedule_trigger_ui(
                     .registry()
                     .telemetry()
                     .metrics
-                    .record_schedule_manual_trigger(name, "skipped_overlap");
+                    .record_schedule_manual_trigger(
+                        name,
+                        ::autumn_harvest::telemetry::MANUAL_TRIGGER_SKIPPED_OVERLAP,
+                    );
                 return schedule_redirect(&format!(
                     "Skipped {name}: max_active_runs already reached"
                 ));
@@ -713,7 +719,10 @@ async fn execute_schedule_trigger_ui(
     )
     .await;
     let (status, outcome) = if result.is_ok() {
-        (STATUS_SUCCEEDED, "fired")
+        (
+            STATUS_SUCCEEDED,
+            ::autumn_harvest::telemetry::MANUAL_TRIGGER_FIRED,
+        )
     } else {
         (STATUS_FAILED, "start_failed")
     };

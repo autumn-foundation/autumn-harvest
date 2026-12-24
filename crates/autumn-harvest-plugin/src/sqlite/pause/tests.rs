@@ -12,9 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use autumn_harvest::prelude::*;
-use autumn_harvest::telemetry::{
-    ActivityPauseAction, MetricsRecorder, UNREGISTERED_ACTIVITY_NAME,
-};
+use autumn_harvest::telemetry::{ActivityPauseAction, MetricsRecorder, UNREGISTERED_ACTIVITY_NAME};
 use autumn_web::reexports::axum::body::Bytes;
 use autumn_web::reexports::axum::extract::{Path, State};
 use autumn_web::reexports::axum::http::{HeaderMap, StatusCode};

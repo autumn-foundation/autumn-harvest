@@ -137,7 +137,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let mut rt = SqliteRuntime::open(&dir.path().join("cm.db")).unwrap();
+        let mut rt = SqliteRuntime::open(dir.path().join("cm.db")).unwrap();
         rt.register_workflow(&cm_waiter_info());
         rt.register_workflow(&cm_paced_info());
         rt.register_workflow(&cm_mailer_info());
