@@ -971,6 +971,39 @@ async fn a_rate_limit_only_the_decider_declares_bounds_the_remote_starts() {
     );
 }
 
+/// The text of the doc at `path`, from the root of the repository, with its
+/// whitespace collapsed.
+fn repo_doc(path: &str) -> String {
+    let full = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(path);
+    let doc = std::fs::read_to_string(&full)
+        .unwrap_or_else(|err| panic!("read {}: {err}", full.display()));
+    doc.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+// The verdict carries the rate of the decider, so the gap lists must not
+// say that only a registered activity adds its bucket. The real gap is a
+// verdict of an older decider, which carries no rate. Each SQLite page
+// states that gap.
+#[test]
+fn the_docs_state_the_rate_limit_gap_of_an_older_decider_only() {
+    for path in ["docs/sqlite-plugin.md", "docs/sqlite-backend.md"] {
+        let doc = repo_doc(path);
+        assert!(
+            !doc.contains("Only an activity that the driver registers adds its rate limit bucket"),
+            "{path} still says that only a registered activity adds its bucket"
+        );
+        for needle in [
+            "A verdict of an older decider carries no rate.",
+            "A driver that does not register the activity then adds no bucket, so each \
+             remote start of it takes no token.",
+        ] {
+            assert!(doc.contains(needle), "{path} does not say: {needle}");
+        }
+    }
+}
+
 // The driver does not register the activity, which raises its result cap
 // to 8 MiB. The verdict carries the cap, and the task row stores it. So a
 // 3 MiB result completes after a reopen of the driver. Twin of

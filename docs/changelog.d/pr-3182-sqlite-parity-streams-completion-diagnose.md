@@ -2192,6 +2192,14 @@ that it registers, and reads its own cap. Tests:
 `a_rate_limit_only_the_decider_declares_bounds_the_remote_starts` and
 `a_result_cap_only_the_decider_declares_survives_a_reopen`.
 
+**The SQLite plugin guide states the real rate limit gap of a remote
+verdict.** Its gap list still said that only an activity that the driver
+registers adds its bucket. The verdict now carries the rate of the decider,
+so that gap is closed. The guide and the backend guide now name the one case
+that is left. A verdict of an older decider carries no rate, so a driver
+that does not register the activity adds no bucket. Test:
+`the_docs_state_the_rate_limit_gap_of_an_older_decider_only`.
+
 **A SQLite run-now and a route trigger reach the files of another
 process.** In a slot fleet with several hosts, a run-now on
 `POST /admin/retention/run-now` opened each slot of another host as a

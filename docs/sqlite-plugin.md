@@ -2004,8 +2004,9 @@ reads merge the files and name the diverged queues and pairs.
   task never leaves its file. A remote local activity stages no write
   ledger rows. A remote local body runs before the driver checks the
   history caps of its batch. A batch that reaches a cap still fails the
-  run, but the body has run. Only an activity that the driver registers adds its rate
-  limit bucket.
+  run, but the body has run. A verdict of an older decider carries no rate.
+  A driver that does not register the activity then adds no bucket, so each
+  remote start of it takes no token.
 - `POST /admin/build-routing/retire` counts the open runs and the pending
   activity tasks of the build in each file. The worker counts come from the
   registry. SQLite has no decision task rows, so a pending decision is not

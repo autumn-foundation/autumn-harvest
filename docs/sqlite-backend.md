@@ -1045,7 +1045,9 @@ hold each option that the driver reads for a task: the attempt cap, the
 retry policy, each budget, the queue, the concurrency key and cap, the
 `requires` expression, the rate limit key with its rate and burst, and the
 result cap. The settle adds the bucket of the rate limit with the rate of
-the decider. The task row stores the result cap, so a finalize after a
+the decider. A verdict of an older decider carries no rate. A driver that
+does not register the activity then adds no bucket, so each remote start of
+it takes no token. The task row stores the result cap, so a finalize after a
 reopen applies it. A driver that registers the activity reads its own result
 cap, as a Postgres worker reads its registry. The first deadline of
 the run bounds each remote local attempt, as it bounds an inline attempt.
