@@ -3839,7 +3839,10 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   admission takes the rate token, and records the start time in
   `harvest_tasks.remote_started_at`. A claim that no driver admits in the
   grace goes back to `PENDING`. So a task that waits in the market spends
-  no token, and a gate that changes after the publish still applies.
+  no token, and a gate that changes after the publish still applies. The
+  driver can admit the claim just before that unclaim. The unclaim then
+  changes no row, and the serving process reads the admission again. The
+  admitted body runs, or goes back at a stop.
 - **A remote attempt is an inline attempt.** The serving process asks its
   circuit breakers before the body and reports the outcome to them. In
   slot mode, each driver of the process shares the same breakers. An
@@ -3892,7 +3895,11 @@ driver pass ──► apply the result, fenced by attempt and reclaims
 - **A failed post keeps its result.** A serving process retries a post
   that fails, with a backoff from 100 milliseconds to 5 seconds, until the
   row takes it or the fence shows that the claim is gone. A Postgres
-  worker also keeps its claim when its completion write fails.
+  worker also keeps its claim when its completion write fails. A give
+  back and an unclaim retry in the same way, so a transient fault never
+  leaves a claim `RUNNING` on a live process. The sweep returns only the
+  claims of a dead process. A heartbeat write that fails keeps its
+  details for the next flush or the give back.
 - **A drain stops the claims of the process.** A drained process claims
   no new activity or decision. Its in-flight claims count in
   `in_flight_count`. At the drain deadline each claim in flight stops its

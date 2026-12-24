@@ -1,5 +1,5 @@
-//! The claim lifecycle of a serving process: drain, post and start
-//! deadline.
+//! The claim lifecycle of a serving process: drain, post, start
+//! deadline, admission wait and give back.
 //!
 //! Each test runs the serving loops of one process on a fresh control
 //! database. No driver runs, so a test that needs a body admits each claim
@@ -32,13 +32,34 @@ async fn late(_ctx: &ActivityContext, _input: Value) -> Result<Value, String> {
     Ok(Value::Null)
 }
 
-/// The runs of [`unadmitted`]. Only one test runs it.
+/// The runs of [`unadmitted`]. No test admits a claim of it to its body,
+/// so each test reads zero.
 static UNADMITTED_RUNS: AtomicUsize = AtomicUsize::new(0);
 
 /// Answers at once, and counts its runs.
 #[activity(queue = "remote")]
 async fn unadmitted(_ctx: &ActivityContext, _input: Value) -> Result<Value, String> {
     UNADMITTED_RUNS.fetch_add(1, Ordering::SeqCst);
+    Ok(Value::Null)
+}
+
+/// The runs of [`raced`]. Only one test runs it.
+static RACED_RUNS: AtomicUsize = AtomicUsize::new(0);
+
+/// Answers at once, and counts its runs.
+#[activity(queue = "remote")]
+async fn raced(_ctx: &ActivityContext, _input: Value) -> Result<Value, String> {
+    RACED_RUNS.fetch_add(1, Ordering::SeqCst);
+    Ok(Value::Null)
+}
+
+/// Beats once, then never answers.
+#[activity(queue = "remote")]
+async fn beat_once(ctx: &ActivityContext, _input: Value) -> Result<Value, String> {
+    ctx.heartbeat(serde_json::json!({ "step": 1 }))
+        .await
+        .map_err(|error| error.to_string())?;
+    std::future::pending::<()>().await;
     Ok(Value::Null)
 }
 
@@ -51,6 +72,19 @@ async fn stall(_ctx: &ActivityContext, _input: Value) -> Result<Value, String> {
 
 /// A market on a fresh control database in `dir`.
 fn market(dir: &std::path::Path) -> Arc<Market> {
+    Arc::new(bare_market(dir))
+}
+
+/// A market on a fresh control database in `dir`, whose claims wait
+/// `grace` for their admission.
+fn market_with_grace(dir: &std::path::Path, grace: Duration) -> Arc<Market> {
+    let mut market = bare_market(dir);
+    market.grace = grace;
+    Arc::new(market)
+}
+
+/// A market on a fresh control database in `dir`, with the default grace.
+fn bare_market(dir: &std::path::Path) -> Market {
     let pool = autumn_web::db::create_pool(&autumn_web::config::DatabaseConfig {
         url: Some(format!("sqlite://{}", dir.join("control.db").display())),
         ..autumn_web::config::DatabaseConfig::default()
@@ -61,7 +95,7 @@ fn market(dir: &std::path::Path) -> Arc<Market> {
         queues: vec!["remote".to_owned()],
         ..autumn_harvest::builder::WorkerConfig::default()
     };
-    Arc::new(Market::new(pool, &config))
+    Market::new(pool, &config)
 }
 
 /// A published task of the `remote` queue that runs `name`.
@@ -92,8 +126,8 @@ fn task(name: &str) -> RemoteTask {
     }
 }
 
-/// The serving loops of the worker `w-1` on `market`, with the bodies
-/// [`quick`], [`late`] and [`stall`].
+/// The serving loops of the worker `w-1` on `market`, with the bodies of
+/// this suite.
 async fn serving(market: &Arc<Market>, dir: &std::path::Path) -> Serving {
     let workers = Workers::open(None, dir.join("control.db"), &[], None, "w-1".to_owned())
         .await
@@ -106,6 +140,8 @@ async fn serving(market: &Arc<Market>, dir: &std::path::Path) -> Serving {
             ("late".to_owned(), late_info().handler),
             ("stall".to_owned(), stall_info().handler),
             ("unadmitted".to_owned(), unadmitted_info().handler),
+            ("raced".to_owned(), raced_info().handler),
+            ("beat_once".to_owned(), beat_once_info().handler),
         ]),
         state: autumn_harvest::context::empty_shared_state(),
         codecs: PayloadCodecs::default(),
@@ -280,4 +316,165 @@ async fn a_claim_past_its_start_deadline_runs_no_body() {
     assert_eq!(LATE_RUNS.load(Ordering::SeqCst), 0, "no body ran");
     stop.cancel();
     loops.await.unwrap();
+}
+
+/// The admission that the driver of a file writes.
+const ADMISSION: &str = r#"'{"started_at":0,"llm_budget":null}'"#;
+
+/// A trigger that admits a claim inside its unclaim. The driver then wins
+/// the race against the unclaim, and the unclaim changes no row.
+fn admit_first_sql() -> String {
+    format!(
+        "CREATE TRIGGER admit_first BEFORE UPDATE OF state ON harvest_fleet_tasks \
+         WHEN NEW.state = 'PENDING' AND OLD.admission IS NULL BEGIN \
+         UPDATE harvest_fleet_tasks SET admission = {ADMISSION} \
+         WHERE target_key = OLD.target_key AND task_id = OLD.task_id; \
+         SELECT RAISE(IGNORE); END"
+    )
+}
+
+/// The driver can admit a claim after the last read of the wait and before
+/// its unclaim. The lost unclaim then reads the admission again, and the
+/// body runs. The claim never stays `RUNNING` with no body.
+#[tokio::test]
+async fn an_admission_that_wins_the_unclaim_runs_its_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let market = market_with_grace(dir.path(), Duration::from_millis(500));
+    market.ready().await.unwrap();
+    let mut conn = market.conn().await.unwrap();
+    conn.batch_execute(&admit_first_sql()).await.unwrap();
+    market.publish("slot-0", &task("raced")).await.unwrap();
+    let stop = CancellationToken::new();
+    let loops = tokio::spawn(serving(&market, dir.path()).await.run(stop.clone()));
+
+    wait_for(&market, "DONE", Duration::from_secs(10)).await;
+    assert_eq!(RACED_RUNS.load(Ordering::SeqCst), 1, "the body ran once");
+    stop.cancel();
+    loops.await.unwrap();
+}
+
+/// At the stop, a lost unclaim of an admitted claim gives the claim back.
+/// The driver then puts the task back to `PENDING`, and no claim stays
+/// `RUNNING` on a live process.
+#[tokio::test]
+async fn an_admission_that_wins_the_unclaim_at_the_stop_goes_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let market = market(dir.path());
+    market.ready().await.unwrap();
+    let mut conn = market.conn().await.unwrap();
+    conn.batch_execute(&admit_first_sql()).await.unwrap();
+    market.publish("slot-0", &task("unadmitted")).await.unwrap();
+    let stop = CancellationToken::new();
+    let loops = tokio::spawn(serving(&market, dir.path()).await.run(stop.clone()));
+    wait_for(&market, "RUNNING", Duration::from_secs(10)).await;
+
+    stop.cancel();
+    loops.await.unwrap();
+    assert_eq!(
+        row_of(&market).await,
+        ("RETURNED".to_owned(), Some("w-1".to_owned()), 0)
+    );
+    assert_eq!(UNADMITTED_RUNS.load(Ordering::SeqCst), 0, "no body ran");
+}
+
+/// An unclaim that fails runs again until the claim goes back. A drained
+/// process takes no new claim, so the row then stays `PENDING`.
+#[tokio::test]
+async fn a_failed_unclaim_is_retried_until_the_claim_goes_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let market = market_with_grace(dir.path(), Duration::from_millis(500));
+    market.ready().await.unwrap();
+    let mut conn = market.conn().await.unwrap();
+    conn.batch_execute(
+        "CREATE TRIGGER fail_unclaim BEFORE UPDATE OF state ON harvest_fleet_tasks \
+         WHEN NEW.state = 'PENDING' BEGIN SELECT RAISE(ABORT, 'injected unclaim fault'); END",
+    )
+    .await
+    .unwrap();
+    market.publish("slot-0", &task("unadmitted")).await.unwrap();
+    let stop = CancellationToken::new();
+    let loops = tokio::spawn(serving(&market, dir.path()).await.run(stop.clone()));
+    wait_for(&market, "RUNNING", Duration::from_secs(10)).await;
+    market.drain();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(row_of(&market).await.0, "RUNNING", "each unclaim fails");
+
+    conn.batch_execute("DROP TRIGGER fail_unclaim")
+        .await
+        .unwrap();
+    wait_for(&market, "PENDING", Duration::from_secs(10)).await;
+    assert_eq!(row_of(&market).await, ("PENDING".to_owned(), None, 0));
+    stop.cancel();
+    loops.await.unwrap();
+}
+
+/// A give back that fails runs again until the claim goes back, as a
+/// failed post does. The claim of a task past its start deadline then
+/// goes `RETURNED`, and the driver times the task out.
+#[tokio::test]
+async fn a_failed_give_back_is_retried_until_the_claim_returns() {
+    let dir = tempfile::tempdir().unwrap();
+    let market = market(dir.path());
+    market.ready().await.unwrap();
+    let mut conn = market.conn().await.unwrap();
+    conn.batch_execute(
+        "CREATE TRIGGER fail_return BEFORE UPDATE OF state ON harvest_fleet_tasks \
+         WHEN NEW.state = 'RETURNED' BEGIN SELECT RAISE(ABORT, 'injected return fault'); END",
+    )
+    .await
+    .unwrap();
+    let late = RemoteTask {
+        schedule_to_start_at: Some(1),
+        ..task("quick")
+    };
+    market.publish("slot-0", &late).await.unwrap();
+    let stop = CancellationToken::new();
+    let loops = tokio::spawn(serving(&market, dir.path()).await.run(stop.clone()));
+    wait_for(&market, "RUNNING", Duration::from_secs(10)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(row_of(&market).await.0, "RUNNING", "each give back fails");
+
+    conn.batch_execute("DROP TRIGGER fail_return")
+        .await
+        .unwrap();
+    wait_for(&market, "RETURNED", Duration::from_secs(10)).await;
+    assert_eq!(row_of(&market).await.2, 0, "no crash strike");
+    stop.cancel();
+    loops.await.unwrap();
+}
+
+/// A heartbeat write that fails keeps its details. The next flush writes
+/// them again, and a give back carries them, so a retry resumes from the
+/// last beat of the body.
+#[tokio::test]
+async fn a_failed_heartbeat_write_keeps_its_details() {
+    let dir = tempfile::tempdir().unwrap();
+    let market = market(dir.path());
+    market.ready().await.unwrap();
+    let mut conn = market.conn().await.unwrap();
+    conn.batch_execute(
+        "CREATE TRIGGER fail_beat BEFORE UPDATE OF heartbeat ON harvest_fleet_tasks \
+         WHEN OLD.state = 'RUNNING' AND NEW.state = 'RUNNING' \
+         BEGIN SELECT RAISE(ABORT, 'injected heartbeat fault'); END",
+    )
+    .await
+    .unwrap();
+    market.publish("slot-0", &task("beat_once")).await.unwrap();
+    let admit = admit_claims(&market);
+    let stop = CancellationToken::new();
+    let loops = tokio::spawn(serving(&market, dir.path()).await.run(stop.clone()));
+    wait_for(&market, "RUNNING", Duration::from_secs(10)).await;
+    tokio::time::sleep(market.flush.saturating_mul(3)).await;
+
+    market.drain();
+    market.release_in_flight().await;
+    let row = market.rows_of("slot-0").await.unwrap().remove(0);
+    assert_eq!(row.state, "RETURNED");
+    assert!(
+        row.heartbeat.is_some(),
+        "the give back carries the last beat"
+    );
+    stop.cancel();
+    loops.await.unwrap();
+    admit.abort();
 }
