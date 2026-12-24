@@ -91,6 +91,12 @@ impl RoundBudget {
         Self::new(cap, 0, 0)
     }
 
+    /// The size of the next request with the results so far.
+    #[cfg(test)]
+    pub(crate) const fn projected(&self) -> u64 {
+        self.projected
+    }
+
     /// Can the round run a call? Only when a placeholder for each call fits
     /// the next request. A call that runs when no answer fits has a result
     /// that the model can never read.

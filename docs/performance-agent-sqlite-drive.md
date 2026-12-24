@@ -142,6 +142,9 @@ runs at N=50 gave 19,124,988,191 and 19,110,895,541 `Ir`.
 
 ## Ideas, not implemented
 
+Idea 1 shipped in part: a round encodes no old message now. See
+[the request measure page](performance-agent-request-measure.md).
+
 1. **Measure a request without a copy.** `sized_request` and `round_budget`
    clone the transcript and encode it to count its bytes. They cost
    4,432,394,126 `Ir`, 39.68% of the run after this change. The
