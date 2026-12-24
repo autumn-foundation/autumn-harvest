@@ -300,6 +300,15 @@ impl Workers {
     /// Each row with the shard that it covers when its assignment is
     /// empty, and the completeness of the read.
     async fn view(&self, state: &ApiState) -> FanoutRows<(i32, WorkerRow)> {
+        collect_fanout_rows(self.observations(state).await)
+    }
+
+    /// The rows of the registry under the control shard, and one failed
+    /// observation for each slot of a lapsed slot owner.
+    pub(super) async fn observations(
+        &self,
+        state: &ApiState,
+    ) -> Vec<ShardObservation<(i32, WorkerRow)>> {
         let source = control_shard(state);
         let observation = match self.health_rows(state).await {
             Ok(rows) => ShardObservation {
@@ -315,7 +324,7 @@ impl Workers {
         };
         let mut observations = vec![observation];
         observations.extend(self.lapsed_slots(state).await);
-        collect_fanout_rows(observations)
+        observations
     }
 
     /// Each row of the registry with its slot owner, on the clock of this
@@ -932,7 +941,7 @@ pub(super) fn routes() -> Router<ApiState> {
 }
 
 /// The registry of the app, or `503` before the boot.
-fn workers_of(state: &ApiState) -> Result<Arc<Workers>, AutumnError> {
+pub(super) fn workers_of(state: &ApiState) -> Result<Arc<Workers>, AutumnError> {
     state.workers.get().cloned().ok_or_else(|| {
         AutumnError::service_unavailable_msg(
             "the Harvest SQLite worker registry is not running yet",

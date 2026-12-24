@@ -2431,6 +2431,14 @@ the stored input, as the Postgres operator read does. The tick, a manual
 trigger and a backfill decode it before a run starts. An override read
 decodes its input, as the Postgres override read does.
 
+An upsert compares each stored input cell with its new input by the
+decoded value, under the rule of Postgres registration. A cell that holds
+its input keeps its bytes. So a second registration writes nothing, and a
+converged schedule registers again while the encoder is down. A changed
+input still needs the encoder, so it fails and never stores clear text.
+While writes encrypt, a cell in clear reads as a change, so the next upsert
+stores it encoded. A `PATCH` without an input keeps the stored envelope.
+
 A held start that does not decode moves back by 30 seconds and starts no
 run, as on Postgres. A full batch that does not decode stays buffered. A
 signal batch job whose payload does not decode stays as it is. A schedule
@@ -3839,11 +3847,11 @@ implementation does not ship. The silent gaps follow the list.
   outliers. A run takes no fairness key and no priority, so the claim
   reads no fairness weight and `PATCH /tasks/{id}` answers `501`. The
   eligibility routes answer `501` too.
-- Sharding and the last Vantage pages: #2949. The workers, build routing
-  and admission gate pages, the schedule run and backfill pages, and the
-  reset, update and agent answer forms of the run page answer `501`.
-  The schedule, DAG, timeline and dead-letter pages serve, with the
-  cancel, terminate, pause, resume and signal forms. The runtime stores,
+- Sharding and the last Vantage pages: #2949. The build routing page,
+  the schedule run and backfill pages, and the reset, update and agent
+  answer forms of the run page answer `501`. The schedule, DAG, timeline,
+  dead-letter, workers and admission gate pages serve, with the cancel,
+  terminate, pause, resume and signal forms. The runtime stores,
   replays and redrives dead letters, and the plugin serves their routes.
   Slot mode places each start on a slot file, from each start surface. It
   routes an exec id and a by-id lookup to their file. A list, the count,
