@@ -1428,3 +1428,21 @@ boundary. A runtime with no fleet fails the cycle closed and waits, as a
 Postgres worker with no pool for the target shard does. Tests: the
 `children` module of `sqlite_plugin_slots` and
 `a_child_of_another_slot_writes_only_its_row_to_the_parent_file`.
+
+**A type-defaults change and each pacing write reach every slot file.**
+In slot mode the SLA recompute and the activity cap rewrite moved the
+rows of the control file only, and named each slot as an unavailable
+shard. A rate-limit baseline, the activity rate-limit override and the
+start throttle override wrote the control file only. Postgres writes
+every shard for each of them. Each write now goes through the fan-out of
+the other admin writes, on the driver and through a front. A type-defaults
+job opens no missing slot file. A baseline and a set create one, and a
+clear skips it. A file that fails is an unavailable shard of a
+type-defaults report. A baseline that misses a file answers `503`. An
+override that misses a file answers the Postgres `207` with
+`shard_errors`, or `503` when no file takes it. Both backends build that
+answer with one helper. The circuit forces, the admission gates and the
+calendars still write the control file only in slot mode. Tests: the
+`admin_write_parity` module of the slot suite,
+`a_front_type_default_change_reaches_every_slot_file` and
+`a_front_pacing_write_reaches_every_slot_file`.

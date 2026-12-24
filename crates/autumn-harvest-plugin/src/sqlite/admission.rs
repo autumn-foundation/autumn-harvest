@@ -46,8 +46,10 @@ use serde_json::{Value, json};
 
 use super::HarvestSqlite;
 use super::api::{ApiState, map_error};
+use super::fanout::write_every_file;
 use super::forwarded::{ClearThrottleOverride, SetThrottleOverride};
 use super::ops::{Audit, audit};
+use super::rate_limits::PacingReply;
 use crate::api::{HarvestApiState, PacingOverrideResponse};
 
 /// The queue of every held start. This backend has one queue.
@@ -417,7 +419,8 @@ const SET_ROUTE: &str = "POST /admin/start-throttle/{workflow_name}/override";
 const CLEAR_ROUTE: &str = "DELETE /admin/start-throttle/{workflow_name}/override";
 
 /// `POST /admin/start-throttle/{workflow_name}/override`. It sets or
-/// replaces the override. Each call adds one audit row.
+/// replaces the override in every file, as the Postgres route writes every
+/// shard. Each call adds one audit row, failed when it missed a file.
 async fn set_override(
     State(state): State<ApiState>,
     Path(NameParams { workflow_name }): Path<NameParams>,
@@ -432,21 +435,23 @@ async fn set_override(
         target_id: Some(&target),
         route: SET_ROUTE,
     };
-    audit(
-        &state,
-        &headers,
-        &row,
-        outcome.as_ref().err().map(ToString::to_string),
-    )
-    .await;
-    outcome.map(|body| Json(body).into_response())
+    audit(&state, &headers, &row, summary_of(&outcome)).await;
+    outcome.map(PacingReply::into_response)
+}
+
+/// The error summary of the audit row of an override write.
+fn summary_of(outcome: &Result<PacingReply, AutumnError>) -> Option<String> {
+    match outcome {
+        Ok(reply) => reply.summary(),
+        Err(error) => Some(error.to_string()),
+    }
 }
 
 async fn set_override_inner(
     state: &ApiState,
     workflow_name: &str,
     body: Result<Json<OverrideBody>, JsonRejection>,
-) -> Result<PacingOverrideResponse, AutumnError> {
+) -> Result<PacingReply, AutumnError> {
     let Json(body) = body.map_err(|rejection| {
         AutumnError::bad_request_msg(format!("invalid request body: {}", rejection.body_text()))
     })?;
@@ -460,18 +465,24 @@ async fn set_override_inner(
         return Err(AutumnError::bad_request_msg(reason));
     }
     let policy = static_throttle(&handle, workflow_name)?;
-    let bucket = handle
-        .forward(SetThrottleOverride {
-            workflow_name: workflow_name.to_owned(),
-            pacing,
-        })
-        .await
-        .map_err(map_error)?;
-    Ok(override_body(workflow_name, &policy, Some(bucket)))
+    let write = SetThrottleOverride {
+        workflow_name: workflow_name.to_owned(),
+        pacing,
+    };
+    let applied = write_every_file(state, true, |_, file| {
+        let write = write.clone();
+        async move { file.forward(write).await }
+    })
+    .await;
+    Ok(PacingReply::of(&applied, |answers| {
+        override_body(workflow_name, &policy, answers.first().map(|(_, b)| *b))
+    }))
 }
 
 /// `DELETE /admin/start-throttle/{workflow_name}/override`. It is
-/// idempotent: a type with no override reports its declared pacing.
+/// idempotent: a type with no override reports its declared pacing. The
+/// clear reaches every file, as the Postgres route clears every shard. A
+/// slot with no file holds no override, so the clear opens none.
 async fn clear_override(
     State(state): State<ApiState>,
     Path(NameParams { workflow_name }): Path<NameParams>,
@@ -485,29 +496,28 @@ async fn clear_override(
         target_id: Some(&target),
         route: CLEAR_ROUTE,
     };
-    audit(
-        &state,
-        &headers,
-        &row,
-        outcome.as_ref().err().map(ToString::to_string),
-    )
-    .await;
-    outcome.map(|body| Json(body).into_response())
+    audit(&state, &headers, &row, summary_of(&outcome)).await;
+    outcome.map(PacingReply::into_response)
 }
 
 async fn clear_override_inner(
     state: &ApiState,
     workflow_name: &str,
-) -> Result<PacingOverrideResponse, AutumnError> {
+) -> Result<PacingReply, AutumnError> {
     let handle = state.handle()?;
     let policy = static_throttle(&handle, workflow_name)?;
-    let bucket = handle
-        .forward(ClearThrottleOverride {
-            workflow_name: workflow_name.to_owned(),
-        })
-        .await
-        .map_err(map_error)?;
-    Ok(override_body(workflow_name, &policy, bucket))
+    let write = ClearThrottleOverride {
+        workflow_name: workflow_name.to_owned(),
+    };
+    let applied = write_every_file(state, false, |_, file| {
+        let write = write.clone();
+        async move { file.forward(write).await }
+    })
+    .await;
+    Ok(PacingReply::of(&applied, |answers| {
+        let bucket = answers.iter().find_map(|(_, bucket)| *bucket);
+        override_body(workflow_name, &policy, bucket)
+    }))
 }
 
 #[cfg(test)]

@@ -797,10 +797,27 @@ Each file is one shard, and each row names the shard of its file:
   aggregate merge the rows of each file. A bulk call, a redrive and a
   single replay act on the file that holds each row. See
   [Dead-letter routes](#dead-letter-routes).
+- **A type-defaults change reaches every file.** The SLA recompute and
+  the cap rewrite move the rows of each slot file and of the control file,
+  as Postgres moves the rows of every shard. A slot with no file holds no
+  row, so the job opens no missing slot file. A file that does not open,
+  or a batch that fails, is in `unavailable_shards`. A front sends each
+  batch through the inbox to the driver of its file.
+- **A rate-limit baseline and each pacing override reach every file.** The
+  baseline, the activity rate-limit override and the start throttle
+  override write the bucket of each slot file and of the control file, as
+  Postgres writes every shard. A baseline and a set create a missing slot
+  file, so a task or a start that lands there later reads the change. A
+  clear opens no missing slot file, which holds no override. A baseline
+  that misses a file answers `503`. An override that misses a file answers
+  `207` with `shard_errors`, or `503` when no file takes it. The audit row
+  is then `failed`.
 - **Some routes stay on one file.** The batch operations, the canary
-  probes, the preflight checks and the start throttle override read and
-  write the file of the request. Each names the
-  shard of that file. Issue #2949 tracks the rest of the fan-out.
+  probes and the preflight checks read and write the file of the request.
+  Each names the shard of that file. The circuit forces, the admission
+  gates and the calendars write the control file only. In slot mode a run
+  in a slot file does not see them. Issue #2949 tracks the rest of the
+  fan-out.
 
 #### Shard health
 
@@ -1663,9 +1680,11 @@ file, so only the control router serves the routes.
   tenant file, as the routing slot of its tenant. A file that does not
   open, or that another host owns, is in `unavailable_shards`. A newer
   change of the SLA stops the recompute and sets `superseded`.
-- In slot mode the recompute moves the runs of the control file only. Each
-  slot is in `unavailable_shards`, because no route fans out over the slots
-  yet.
+- In slot mode the recompute moves the runs of each slot file and of the
+  control file. Each file names its shard, as in
+  [Shard ids in slot mode](#shard-ids-in-slot-mode). A file that fails is
+  in `unavailable_shards`. A newer change sets `superseded`, and each later
+  file then reads the newer value and moves no run.
 - `concurrency_raise` keeps the Postgres shape and condition. A SQLite file
   stores no cap on a task row. It defers one workflow task at a time and
   reads the limit at each claim. So the report has no raised task.
@@ -1694,9 +1713,8 @@ file, so only the control router serves the routes.
 - The pass runs again at each settle wait, as on Postgres: 10 seconds,
   1 minute and 5 minutes. A settle pass sets a row that an app with a
   stale cache stored under the old cap.
-- In slot mode the pass sets the rows of the control file only. Each slot
-  is in `unavailable_shards`, because no route fans out over the slots
-  yet.
+- In slot mode the pass sets the rows of each slot file and of the
+  control file. A file that fails is in `unavailable_shards`.
 - `GET /admin/overrides` lists each stored override, and `GET
   /admin/config` counts them.
 
@@ -2325,10 +2343,14 @@ cannot drift.
   waiting task runs at once. An unknown activity or one with no rate limit
   is a `404`, and a dynamic per-key limit is a `409`. Each refusal adds one
   failed audit row.
+- In slot mode the baseline and each override write the bucket of every
+  file. See [Shard ids in slot mode](#shard-ids-in-slot-mode).
 
 Breaker state lives in each process on both backends. On Postgres, a
-force reaches the worker of the API process only. SQLite runs the routes
-and the drain in one process, so a force always reaches the drain.
+force reaches the worker of the API process only. SQLite keeps the breakers
+in the runtime of each file. A force reaches the runtime of the file of the
+request. In slot mode that is the control file, so a force does not hold a
+claim in a slot file yet. Issue #2949 tracks that fan-out.
 
 ### Worker routes
 

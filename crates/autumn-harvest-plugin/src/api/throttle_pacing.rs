@@ -5,7 +5,7 @@ use super::db_access::acquire_conn;
 use super::errors::map_error;
 use super::rate_limits::{
     PacingOverrideResponse, PersistedBaseline, pacing_override_clear_sql, pacing_override_expiry,
-    pacing_override_upsert_sql,
+    pacing_override_reply, pacing_override_upsert_sql,
 };
 use super::state::HarvestApiState;
 use crate::state::HarvestDbPool;
@@ -425,43 +425,25 @@ pub(super) async fn finish_pacing_override_write(
         }
     }
 
-    if !shard_errors.is_empty() && !any_success {
-        return (
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            axum::Json(serde_json::json!({ "errors": shard_errors })),
-        )
-            .into_response();
-    }
-
     // `persisted_baseline` reports the last fan-out write or read that returned a row. It falls
     // back to the declared baseline in two cases. A clear finds no row when the bucket never
     // existed on any reachable shard. That is the documented idempotent clear of an unset bucket.
     // The registry declaration is exactly correct there. A set falls back only in the pathological
     // case where every reachable shard's write raced past the `any_success` check above without
-    // returning a row.
-    let (baseline_refill_rate, baseline_burst) =
-        persisted_baseline.unwrap_or((declared_refill_rate, declared_burst));
-    let response = PacingOverrideResponse::build(
-        key,
-        baseline_refill_rate,
-        baseline_burst,
-        override_refill_rate,
-        override_burst,
-        expires_at,
-    );
-
-    if shard_errors.is_empty() {
-        (axum::http::StatusCode::OK, axum::Json(response)).into_response()
-    } else {
-        (
-            axum::http::StatusCode::MULTI_STATUS,
-            axum::Json(serde_json::json!({
-                "override": response,
-                "shard_errors": shard_errors,
-            })),
+    // returning a row. A write that no shard took has no response, so it answers `503`.
+    let response = (any_success || shard_errors.is_empty()).then(|| {
+        let (baseline_refill_rate, baseline_burst) =
+            persisted_baseline.unwrap_or((declared_refill_rate, declared_burst));
+        PacingOverrideResponse::build(
+            key,
+            baseline_refill_rate,
+            baseline_burst,
+            override_refill_rate,
+            override_burst,
+            expires_at,
         )
-            .into_response()
-    }
+    });
+    pacing_override_reply(response, &shard_errors)
 }
 
 #[derive(Debug, Deserialize)]
