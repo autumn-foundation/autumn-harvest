@@ -1706,10 +1706,11 @@ recorder of the plugin renders `harvest_dlq_entries` on both backends. It
 renders none of the other metrics of this paragraph or the last one, on
 either backend.
 
-Two lifecycle records differ from Postgres. This backend never records
-`harvest.workflow.task_timeout`. The Postgres worker bounds each decision
-with `workflow_task_timeout` and counts a decision that passes it. This
-runtime has no such wall budget, so no decision times out. An activity
+A decision that passes the workflow task budget records
+`harvest.workflow.task_timeout{workflow, queue}`, as on Postgres. The
+section on the workflow task timeout below gives the rule.
+
+One lifecycle record differs from Postgres. An activity
 task that the task market serves for a remote worker records no
 `harvest.activity.panic`, no breaker transition and no
 `harvest.activity.retries` here. A task of the inline drain records all
@@ -1795,6 +1796,43 @@ a newer change replaced the cap. One writer holds the file during a batch, so
 the pass leaves no row unresolved. A tenant file reads the override from the
 control file. The `PATCH` of the plugin runs the pass on the control file and
 on each tenant file, then again at each settle wait, as on Postgres.
+
+### Workflow task timeout (issue #494)
+
+Each decision gets a wall-clock budget, as on a Postgres worker.
+`SqliteRuntime::set_workflow_task_timeout` sets it, as
+`WorkerConfig::workflow_task_timeout` does. `Duration::ZERO` turns it off.
+`set_poison_pill_threshold` sets the strikes that fail a run, as
+`WorkerConfig::poison_pill_threshold` does. Both defaults are the
+defaults of `WorkerConfig`. The rules are in
+`autumn_harvest::workflow_task_timeout`, which the Postgres worker calls
+too:
+
+- The budget rises to at least the local activity cap of 60 seconds.
+- A decision past the budget is cut off. The drive drops the body and
+  writes nothing, so the run stays `RUNNING`. The drive returns
+  `SqliteError::WorkflowTaskTimedOut`, and the next drive decides again.
+- Each cut records `harvest.workflow.task_timeout{workflow, queue}` and adds
+  one strike to the run. A decision within the budget clears them.
+- The cut that reaches the threshold fails the run. The run gets
+  `WorkflowFailed` and a dead letter, which hold the JSON of
+  `DeadLetterReason::WorkflowTaskTimeout`. The end records the terminal of
+  the run, and no duration, as a Postgres quarantine does. A canary probe
+  records a canary failure instead.
+- A threshold of `0` or less never fails a run.
+
+Three parts differ from Postgres, because this runtime decides in process.
+The budget bounds the poll of the workflow body. The writes of a decision
+are synchronous on this backend, so no budget can cut them. On Postgres
+the budget also bounds the database writes of the decision. A local
+activity runs after its decision commits, under its own cap, so the budget
+does not bound it. The cap of a local activity is fixed at 60 seconds,
+because this runtime has no `max_local_activity_start_to_close` setting.
+
+A decision that the task market runs for another process gets no budget
+yet. The plugin also does not pass `WorkerConfig::workflow_task_timeout`
+or `poison_pill_threshold` to its runtimes yet. Each runtime of the plugin
+keeps the defaults.
 
 ### Schedules, retention and the append-only guard (issue #2031)
 

@@ -915,6 +915,12 @@
 //!   `Err(...)` still fails terminally on the first strike, unchanged. Mirrors the
 //!   Postgres worker's issue #782 panic gate.
 //!
+//! - **A decision past the workflow task budget is cut off, not sealed on the
+//!   first strike.** The drive drops the body and writes nothing, so the run
+//!   stays `RUNNING`. It surfaces [`SqliteError::WorkflowTaskTimedOut`]. The cut
+//!   at the strike threshold fails the run with a `WorkflowTaskTimeout` dead
+//!   letter. This mirrors the issue #494 budget of the Postgres worker.
+//!
 //! - **Engine replay non-determinism is NON-TERMINAL.** If a workflow's code
 //!   drifts from its recorded history (a bad deploy), the determinism core
 //!   returns a non-determinism divergence. Sealing the run `FAILED` would poison

@@ -264,18 +264,22 @@ impl SqliteRuntime {
             self.history_cache.forget(exec);
         }
         self.count_superseded()?;
-        if self.workflow_panic_strikes.is_empty() {
+        if self.workflow_panic_strikes.is_empty() && self.workflow_task_timeout_strikes.is_empty() {
             return Ok(());
         }
-        let mut sealed = Vec::new();
-        for exec in self.workflow_panic_strikes.keys() {
-            let state = composition::state_of(&self.conn, *exec)?;
+        // The cut strikes of a sealed run go too, as the panic strikes do.
+        let struck: std::collections::HashSet<ExecutionId> = self
+            .workflow_panic_strikes
+            .keys()
+            .chain(self.workflow_task_timeout_strikes.keys())
+            .copied()
+            .collect();
+        for exec in struck {
+            let state = composition::state_of(&self.conn, exec)?;
             if !state.as_deref().is_some_and(crate::pause::is_live) {
-                sealed.push(*exec);
+                self.workflow_panic_strikes.remove(&exec);
+                self.workflow_task_timeout_strikes.remove(&exec);
             }
-        }
-        for exec in sealed {
-            self.workflow_panic_strikes.remove(&exec);
         }
         Ok(())
     }
@@ -452,6 +456,18 @@ impl SqliteRuntime {
         Ok(RunState::Failed(error.to_owned()))
     }
 
+    /// [`seal_failed`](Self::seal_failed) at `now`, with the dead letter of
+    /// the run in the same transaction.
+    pub(super) fn seal_failed_with_dead_letter(
+        &mut self,
+        exec: ExecutionId,
+        event: &WorkflowEvent,
+        error: &str,
+        now: i64,
+    ) -> SqliteResult<()> {
+        self.seal_failed_with(exec, event, error, now, now, DeadLetter::Write)
+    }
+
     /// Plan the staged signals of `exec` within the room the history caps
     /// leave after `count` events and `bytes` stored bytes (issue #2020).
     pub(super) fn plan_ingest(
@@ -522,6 +538,7 @@ impl SqliteRuntime {
         composition::close_execution(&tx, exec, event, closed_at, Fire::All(&effects))?;
         tx.commit()?;
         self.workflow_panic_strikes.remove(&exec);
+        self.workflow_task_timeout_strikes.remove(&exec);
         Ok(())
     }
 

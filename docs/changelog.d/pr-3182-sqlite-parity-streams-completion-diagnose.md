@@ -2148,6 +2148,20 @@ decision still names the queue `default` on SQLite. Tests: the
 `a_cancel_of_a_paused_run_records_its_terminal_once` and the Postgres
 `a_direct_debounced_admission_records_its_counter_once`.
 
+**SQLite decisions get the workflow task timeout.** A SQLite decision had
+no wall-clock budget, so it never timed out and never recorded
+`harvest.workflow.task_timeout`. `SqliteRuntime::set_workflow_task_timeout`
+and `set_poison_pill_threshold` now take the values of `WorkerConfig`,
+with the same defaults. A decision past the budget is cut off, and the
+run stays `RUNNING` for the next drive. Each cut records the metric and
+adds one strike. The cut at the threshold fails the run with a
+`WorkflowTaskTimeout` dead letter, as a Postgres quarantine does. The
+rules now live in `autumn_harvest::workflow_task_timeout`, and the Postgres
+worker calls them too. The budget bounds the poll of the body only. A
+decision of the task market and the plugin wiring of the two settings are
+not ported yet. Tests: the `workflow_task_timeout` suite of the SQLite
+crate and the unit tests of `workflow_task_timeout.rs`.
+
 **A SQLite task market claim never stays stranded on a live process.** At
 the end of its admission wait, a serving process puts its claim back with
 an unclaim that needs no admission. A driver that admitted the claim just
@@ -2158,7 +2172,8 @@ admission again: the body runs, or the claim goes back at a stop. A failed
 unclaim and a failed give back retry with the backoff of a failed post. A
 failed heartbeat write keeps its details for the next flush or the give
 back. Postgres has no separate admission step: its claim applies the
-gates itself, so it has no such race. Tests: `an_admission_that_wins_the_unclaim_runs_its_body`,
+gates itself, so it has no such race. Tests:
+`an_admission_that_wins_the_unclaim_runs_its_body`,
 `an_admission_that_wins_the_unclaim_at_the_stop_goes_back`,
 `a_failed_unclaim_is_retried_until_the_claim_goes_back`,
 `a_failed_give_back_is_retried_until_the_claim_returns` and

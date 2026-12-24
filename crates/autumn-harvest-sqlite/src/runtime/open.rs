@@ -387,6 +387,12 @@ impl SqliteRuntime {
             log_policy: None,
             update_timeout: UPDATE_TIMEOUT,
             workflow_panic_strikes: HashMap::new(),
+            workflow_task_timeout:
+                autumn_harvest::workflow_task_timeout::DEFAULT_WORKFLOW_TASK_TIMEOUT,
+            poison_pill_threshold:
+                autumn_harvest::workflow_task_timeout::DEFAULT_POISON_PILL_THRESHOLD,
+            workflow_task_timeout_strikes: HashMap::new(),
+            quarantined_run: None,
             cycle_watch: None,
             now_fn: Arc::new(Timestamp::now),
             writer_lock,

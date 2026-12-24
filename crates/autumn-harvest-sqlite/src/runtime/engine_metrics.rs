@@ -172,7 +172,7 @@ impl SqliteRuntime {
             }
             return;
         }
-        if ends_in_a_decision(status) {
+        if ends_in_a_decision(status) && !end.quarantined {
             self.metrics.record_workflow_completed(
                 workflow_name,
                 queue,
@@ -451,6 +451,10 @@ pub(super) struct CycleEnd {
     pub started_at: Option<i64>,
     /// The end of the cycle on the runtime clock, in epoch milliseconds.
     pub ended_at_ms: i64,
+    /// The cycle failed its run for its cut decisions. A Postgres
+    /// quarantine records the terminal of the run, and no duration and no
+    /// history size.
+    pub quarantined: bool,
 }
 
 impl CycleEnd {

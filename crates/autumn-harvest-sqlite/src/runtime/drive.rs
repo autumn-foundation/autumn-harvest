@@ -38,6 +38,8 @@ impl SqliteRuntime {
     /// Returns [`SqliteError::UnregisteredActivity`] for an unregistered activity.
     /// Returns [`SqliteError::NonDeterministic`] on replay divergence and
     /// [`SqliteError::WorkflowPanicked`] for a contained panic. Returns
+    /// [`SqliteError::WorkflowTaskTimedOut`] for a decision past the workflow
+    /// task budget, under the strike threshold (issue #494). Returns
     /// [`SqliteError::TaskFailed`] when a cycle deadlocks (issue #1797).
     /// Otherwise returns a persistence error.
     pub async fn run_until_blocked(&mut self, exec: ExecutionId) -> SqliteResult<RunState> {
