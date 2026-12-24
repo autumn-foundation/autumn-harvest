@@ -34,7 +34,7 @@ use autumn_harvest::shard::{ChildPlacement, ShardRouter};
 use autumn_harvest::shard_rules::{FLEET_SLOT_COUNT, fleet_slot_shards};
 use autumn_harvest::telemetry::MetricsRecorder;
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
-use autumn_harvest::types::ShardId;
+use autumn_harvest::types::{ParentClosePolicy, ShardId};
 use autumn_harvest_sqlite::{
     Admission, ChildAnswer, ExecutionId, InboxOp, InboxOutcome, RunState, ScheduleTrigger,
     SqliteError, SqliteRerunRequest, SqliteRuntime, StartOptions,
@@ -107,6 +107,53 @@ async fn slot_pinned_parent(ctx: &WorkflowContext, n: i64) -> Result<Value, Stri
     .map_err(|error| error.to_string())
 }
 
+/// Awaits a child of the workflow `name`, pinned to the first slot of the
+/// fleet. A failed child gives its error text as output, so a test can read it.
+#[workflow]
+async fn slot_pinned_awaiter(ctx: &WorkflowContext, name: String) -> Result<Value, String> {
+    match ctx
+        .spawn_child_workflow_raw_placed(&name, json!(1), &ChildPlacement::Shard(ShardId::new(0)))
+        .await
+    {
+        Ok(output) => Ok(output),
+        Err(error) => Ok(json!({ "child_failed": error.to_string() })),
+    }
+}
+
+/// Spawns a detached `slot_waits` grandchild that its close cancels.
+fn spawn_grandchild(ctx: &WorkflowContext, n: i64) -> Result<(), String> {
+    ctx.spawn_child_workflow_detached_raw("slot_waits", json!(n), ParentClosePolicy::RequestCancel)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Spawns a detached grandchild, then completes. Its close cascades.
+#[workflow]
+async fn slot_detaching_echo(ctx: &WorkflowContext, n: i64) -> Result<Value, String> {
+    spawn_grandchild(ctx, n)?;
+    Ok(json!({ "done": n }))
+}
+
+/// Spawns a detached grandchild, then fails with a typed failure.
+#[workflow]
+async fn slot_detaching_failure(ctx: &WorkflowContext, n: i64) -> Result<Value, String> {
+    spawn_grandchild(ctx, n)?;
+    Err(
+        WorkflowFailure::new("ValidationRejected", "issuer declined")
+            .with_details(json!({ "code": 51 }))
+            .non_retryable()
+            .into_workflow_error_payload(),
+    )
+}
+
+/// Spawns a detached grandchild, then waits for `go`.
+#[workflow]
+async fn slot_detaching_waiter(ctx: &WorkflowContext, n: i64) -> Result<Value, String> {
+    spawn_grandchild(ctx, n)?;
+    let _: Value = ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    Ok(json!({ "done": n }))
+}
+
 /// Spawns `slot_echo` with a `Distributed` placement from an update of
 /// `slot_waits`. It answers the refusal text, so a test can read it.
 #[update(workflow = "slot_waits")]
@@ -168,6 +215,10 @@ fn infos() -> Vec<WorkflowInfo> {
         slot_pinned_parent_info(),
         slot_batched_info(),
         slot_pinger_info(),
+        slot_pinned_awaiter_info(),
+        slot_detaching_echo_info(),
+        slot_detaching_failure_info(),
+        slot_detaching_waiter_info(),
     ]
 }
 
@@ -630,6 +681,193 @@ async fn a_child_of_another_slot_writes_only_its_row_to_the_parent_file() {
         "slot_echo",
     )
     .await;
+}
+
+/// A child in another slot file, and its parent, after the relay brought
+/// the terminal of the child back.
+struct RoundTrip {
+    /// The state that the observe of the child reports.
+    state: String,
+    /// The parent event that the observe of the child gives.
+    event: WorkflowEvent,
+    /// The output of the parent.
+    parent_output: Value,
+}
+
+/// Runs a parent that awaits a `child_workflow` child in another slot file.
+/// `end` acts on the child in its own file once it blocks. The ops of the
+/// relay then bring the terminal of the child back to the parent.
+///
+/// The child spawns a detached grandchild. So its close cascades, and the
+/// last event of its history is `ChildWorkflowCascadeApplied`.
+async fn round_trip(
+    child_workflow: &str,
+    end: impl FnOnce(&mut SqliteRuntime, ExecutionId),
+) -> RoundTrip {
+    let (_dir, path) = temp_db();
+    let mut rt = claimed(&path);
+    rt.set_shard_router(Some(fleet_router()));
+    rt.set_fleet_occupancy(Some(Arc::new(NobodyElse(fleet_router()))));
+    let parent = rt
+        .start_workflow("slot_pinned_awaiter", json!(child_workflow))
+        .unwrap();
+    let state = drive(&mut rt, parent).await;
+    assert!(matches!(state, RunState::WaitingDelivery), "{state:?}");
+    let child = child_of(&rt, parent).expect("the parent records its child");
+
+    let row = rt.next_cross_slot_children(8).unwrap().remove(0);
+    let (_target_dir, target_path) = temp_db();
+    let mut target = runtime(&target_path);
+    target.claim_shard(ShardId::new(0), "slot-00000").unwrap();
+    let start = InboxOp::StartChild {
+        target: row.child,
+        parent: row.parent,
+        workflow_name: row.workflow_name.clone(),
+        parent_close_policy: None,
+        spec: Box::new(row.spec.clone().expect("a pending row holds its spec")),
+        cancel_reason: None,
+    };
+    let started = target.run_inbox_op(&start).unwrap();
+    assert!(
+        matches!(started, InboxOutcome::Child(ChildAnswer::Started)),
+        "{started:?}"
+    );
+    rt.cross_slot_child_started(child).unwrap();
+    target.run_until_idle().await.unwrap();
+    end(&mut target, child);
+    target.run_until_idle().await.unwrap();
+
+    // The close of the child cascades to its grandchild. So the cascade
+    // event, not the terminal, is the last event of the child.
+    let history = target.load_history(child).unwrap();
+    let grandchild = history
+        .iter()
+        .find_map(|event| match event {
+            WorkflowEvent::ChildWorkflowSpawnedDetached { child_id, .. } => Some(*child_id),
+            _ => None,
+        })
+        .expect("the child spawns its grandchild");
+    assert!(
+        matches!(
+            history.last(),
+            Some(WorkflowEvent::ChildWorkflowCascadeApplied { child_id, .. }) if *child_id == grandchild
+        ),
+        "{history:?}"
+    );
+    assert_replays("cross-slot child", history, child_workflow).await;
+
+    let observed = target
+        .run_inbox_op(&InboxOp::ObserveChild { target: child })
+        .unwrap();
+    let InboxOutcome::Child(ChildAnswer::Settled { state, event }) = observed else {
+        panic!("the child is terminal: {observed:?}");
+    };
+    assert!(rt.deliver_cross_slot_child(child, parent, &event).unwrap());
+    let parent_state = drive(&mut rt, parent).await;
+    let RunState::Completed(parent_output) = parent_state else {
+        panic!("the parent completes: {parent_state:?}");
+    };
+    assert_replays(
+        "parent of a cross-slot child",
+        rt.load_history(parent).unwrap(),
+        "slot_pinned_awaiter",
+    )
+    .await;
+    RoundTrip {
+        state,
+        event,
+        parent_output,
+    }
+}
+
+/// The terminal of a child in another slot file reaches its parent when
+/// the close of the child cascades to a live detached grandchild. The
+/// parent gets the output of the child, as a parent in the same file does.
+/// Twin of the Postgres
+/// `an_awaited_cross_shard_child_with_a_live_detached_grandchild_delivers_its_output`.
+#[tokio::test]
+async fn an_awaited_cross_slot_child_with_a_live_detached_grandchild_delivers_its_output() {
+    let trip = round_trip("slot_detaching_echo", |_, _| {}).await;
+    assert_eq!(trip.state, "COMPLETED");
+    assert!(
+        matches!(
+            &trip.event,
+            WorkflowEvent::ChildWorkflowCompleted { output, .. } if *output == json!({ "done": 1 })
+        ),
+        "{:?}",
+        trip.event
+    );
+    assert_eq!(trip.parent_output, json!({ "done": 1 }));
+}
+
+/// A child in another slot file that fails, and whose close cascades,
+/// keeps its typed failure on the way to its parent.
+#[tokio::test]
+async fn a_failed_cross_slot_child_with_a_cascade_keeps_its_typed_failure() {
+    let trip = round_trip("slot_detaching_failure", |_, _| {}).await;
+    assert_eq!(trip.state, "FAILED");
+    let WorkflowEvent::ChildWorkflowFailed {
+        error,
+        error_type,
+        details,
+        non_retryable,
+        ..
+    } = &trip.event
+    else {
+        panic!("the parent gets a failure: {:?}", trip.event);
+    };
+    assert_eq!(error, "issuer declined");
+    assert_eq!(error_type.as_deref(), Some("ValidationRejected"));
+    assert_eq!(details.as_ref(), Some(&json!({ "code": 51 })));
+    assert_eq!(*non_retryable, Some(true));
+}
+
+/// A child in another slot file that a cancel ends, and whose close
+/// cascades, gives its parent the cancel reason.
+#[tokio::test]
+async fn a_cancelled_cross_slot_child_with_a_cascade_keeps_its_reason() {
+    let trip = round_trip("slot_detaching_waiter", |target, child| {
+        target.cancel(child, "operator stop").unwrap();
+    })
+    .await;
+    assert_eq!(trip.state, "CANCELLED");
+    assert!(
+        matches!(
+            &trip.event,
+            WorkflowEvent::ChildWorkflowFailed { error, .. }
+                if error == "child workflow cancelled: operator stop"
+        ),
+        "{:?}",
+        trip.event
+    );
+    assert_eq!(
+        trip.parent_output["child_failed"]
+            .as_str()
+            .map(|text| text.contains("operator stop")),
+        Some(true),
+        "{}",
+        trip.parent_output
+    );
+}
+
+/// A child in another slot file that a terminate ends, and whose close
+/// cascades, gives its parent the terminate reason.
+#[tokio::test]
+async fn a_terminated_cross_slot_child_with_a_cascade_keeps_its_reason() {
+    let trip = round_trip("slot_detaching_waiter", |target, child| {
+        target.terminate(child, "operator stop").unwrap();
+    })
+    .await;
+    assert_eq!(trip.state, "TERMINATED");
+    assert!(
+        matches!(
+            &trip.event,
+            WorkflowEvent::ChildWorkflowFailed { error, .. }
+                if error == "child workflow terminated: operator stop"
+        ),
+        "{:?}",
+        trip.event
+    );
 }
 
 /// An erasure of a parent cannot reach a child in another slot file. It

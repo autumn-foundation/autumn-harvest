@@ -263,6 +263,41 @@ fn typed_failure_parent<'a>(
     })
 }
 
+/// Spawns a detached `child_forever` grandchild that its close cancels, then
+/// completes. So its close appends `ChildWorkflowCascadeApplied` after its
+/// terminal event.
+fn child_detaching_echo<'a>(
+    ctx: &'a WorkflowContext,
+    _input: Value,
+) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>> {
+    Box::pin(async move {
+        ctx.spawn_child_workflow_detached_raw(
+            "child_forever",
+            json!(1),
+            ParentClosePolicy::RequestCancel,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(json!({ "done": 1 }))
+    })
+}
+
+/// Awaits one `child_detaching_echo` child pinned to a shard that is not the
+/// parent's, and completes with its output.
+fn detaching_echo_parent<'a>(
+    ctx: &'a WorkflowContext,
+    _input: Value,
+) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>> {
+    Box::pin(async move {
+        ctx.spawn_child_workflow_raw_placed(
+            "child_detaching_echo",
+            json!(1),
+            &ChildPlacement::Shard(ShardId::new(2)),
+        )
+        .await
+        .map_err(|e| e.to_string())
+    })
+}
+
 fn wf_info(name: &'static str, handler: autumn_harvest::info::WorkflowHandlerFn) -> WorkflowInfo {
     WorkflowInfo {
         mcp_hints: autumn_harvest::McpHints::DEFAULT,
@@ -300,6 +335,8 @@ fn all_workflows() -> Vec<WorkflowInfo> {
         wf_info("detached_parent", detached_parent),
         wf_info("child_typed_failure", child_typed_failure),
         wf_info("typed_failure_parent", typed_failure_parent),
+        wf_info("child_detaching_echo", child_detaching_echo),
+        wf_info("detaching_echo_parent", detaching_echo_parent),
     ]
 }
 
@@ -2743,6 +2780,76 @@ async fn a_cross_shard_typed_failure_reaches_the_parent_with_its_type_intact() {
         Some("issuer declined"),
         "the human message must still be the decoded message, got {data}"
     );
+}
+
+/// A cross-shard child whose close cascades to a live detached grandchild
+/// still gives its parent its output. The relay reads the output column of
+/// the child, so the trailing `ChildWorkflowCascadeApplied` cannot hide the
+/// terminal. A guard for the SQLite twin
+/// `an_awaited_cross_slot_child_with_a_live_detached_grandchild_delivers_its_output`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_awaited_cross_shard_child_with_a_live_detached_grandchild_delivers_its_output() {
+    let (urls, _container) = setup_shard_databases(&SHARDS).await;
+    let sharded = build_sharded_pool(&urls);
+    install_globals(&router_for(&SHARDS), &sharded);
+
+    let worker = build_worker(&sharded, "w-cascade-output");
+    let pool = sharded
+        .exact_pool_for(ShardId::new(PARENT_SHARD))
+        .expect("shard 0 pool")
+        .clone();
+    let runner = Arc::clone(&worker);
+    let handle = tokio::spawn(async move { runner.run(&pool).await });
+
+    let parent = start_parent(&sharded, "detaching_echo_parent", "cascade-output-1").await;
+    let completed = wait_for_state(
+        &sharded,
+        PARENT_SHARD,
+        parent,
+        "COMPLETED",
+        Duration::from_secs(120),
+    )
+    .await;
+    worker.shutdown();
+    let _ = handle.await;
+    assert!(completed, "the parent never received its child's terminal");
+
+    let child_ids = started_child_ids(&sharded, PARENT_SHARD, parent).await;
+    assert_eq!(child_ids.len(), 1, "exactly one child");
+    let child = child_ids[0];
+    assert_eq!(
+        child.shard(),
+        ShardId::new(2),
+        "the child lives off the parent's shard"
+    );
+
+    let mut conn = shard_conn(&sharded, 2).await;
+    let child_history = autumn_harvest::store::load_history(&mut conn, child)
+        .await
+        .expect("child history");
+    drop(conn);
+    assert!(
+        matches!(
+            child_history.events.last(),
+            Some(WorkflowEvent::ChildWorkflowCascadeApplied { .. })
+        ),
+        "the cascade event must trail the child's terminal: {:?}",
+        child_history.events
+    );
+
+    let mut conn = shard_conn(&sharded, PARENT_SHARD).await;
+    let delivered = autumn_harvest::store::load_history(&mut conn, parent)
+        .await
+        .expect("parent history")
+        .events
+        .into_iter()
+        .find_map(|e| match e {
+            WorkflowEvent::ChildWorkflowCompleted { child_id, output } if child_id == child => {
+                Some(output)
+            }
+            _ => None,
+        });
+    assert_eq!(delivered, Some(json!({ "done": 1 })));
 }
 
 /// **Issue #1823.** A cross-shard child sweep can run inside a fenced pass of
