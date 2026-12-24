@@ -20,6 +20,7 @@ mod audit_export;
 mod batch_jobs;
 mod batch_reset;
 mod batch_start;
+mod buffered_codec_columns;
 mod cancel_terminate;
 mod cancellable_timers;
 mod chain_timeout;
