@@ -1843,3 +1843,171 @@ async fn ui_answer_form_is_refused_for_a_non_admin() {
         assert_eq!(refused.status, 401, "{kind}: {refused:?}");
     }
 }
+
+// ── Build routing ────────────────────────────────────────────────────────────
+
+/// Twins of `build_routing_page_is_reachable_via_nav` and
+/// `build_routing_empty_state_shows_docs_link`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_build_routing_page_renders_the_empty_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let page = get(&client, "/ui/build-routing").await;
+    assert_eq!(page.status, 200, "{page:?}");
+    for needle in ["Build Routing", "workers", "schedules", "dead-letters"] {
+        assert!(page.text.contains(needle), "{needle}: {page:?}");
+    }
+    assert!(
+        page.text.contains("safe-deploy") || page.text.contains("No build routing configured"),
+        "{page:?}"
+    );
+    let flashed = get(
+        &client,
+        "/ui/build-routing?flash=Policy%20updated%20successfully",
+    )
+    .await;
+    assert!(
+        flashed.text.contains("Policy updated successfully"),
+        "{flashed:?}"
+    );
+}
+
+/// The build routing forms set a policy, declare and revoke a compat pair
+/// and check a retire, as on Postgres. Each write lands on the JSON routes
+/// and writes one audit row with the actor `ui` and the source `ui`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_build_routing_forms_write_the_routing_and_audit() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+
+    let set = post_form(
+        &client,
+        "/ui/build-routing/set-policy",
+        "queue_name=default&build_id=sha-v2&deployment_name=prod-v2",
+    )
+    .await;
+    assert_eq!(set.status, 303, "{set:?}");
+    assert_eq!(
+        set.location.as_deref(),
+        Some(
+            "../build-routing?flash=Build%20policy%20for%20queue%20%27default%27%20set%20to%20%27sha-v2%27"
+        )
+    );
+    let declared = post_form(
+        &client,
+        "/ui/build-routing/declare-compat",
+        "build_id=sha-v2&compatible_with=sha-v1",
+    )
+    .await;
+    assert_eq!(declared.status, 303, "{declared:?}");
+    assert!(
+        declared
+            .location
+            .as_deref()
+            .is_some_and(|to| to.starts_with("../build-routing?flash=Declared")),
+        "{declared:?}"
+    );
+
+    let page = get(&client, "/ui/build-routing").await;
+    assert_eq!(page.status, 200, "{page:?}");
+    for needle in [
+        "sha-v2",
+        "sha-v1",
+        "prod-v2",
+        "default",
+        "set-policy",
+        "declare-compat",
+        "Compatibility",
+        "Revoke",
+    ] {
+        assert!(page.text.contains(needle), "{needle}: {page:?}");
+    }
+    let routing = get(&client, "/admin/build-routing").await.json();
+    assert_eq!(routing["policies"][0]["build_id"], "sha-v2", "{routing}");
+
+    let revoked = post_form(
+        &client,
+        "/ui/build-routing/revoke-compat",
+        "build_id=sha-v2&compatible_with=sha-v1",
+    )
+    .await;
+    assert_eq!(revoked.status, 303, "{revoked:?}");
+    assert!(
+        revoked
+            .location
+            .as_deref()
+            .is_some_and(|to| to.contains("Revoked%20compatibility")),
+        "{revoked:?}"
+    );
+    let compat = get(&client, "/admin/build-routing/compat").await.json();
+    assert_eq!(compat["entries"], json!([]), "{compat}");
+
+    let retire = post_form(&client, "/ui/build-routing/retire", "build_id=sha-v1").await;
+    assert_eq!(retire.status, 303, "{retire:?}");
+    assert!(
+        retire
+            .location
+            .as_deref()
+            .is_some_and(|to| to.contains("safe%20to%20retire")),
+        "{retire:?}"
+    );
+
+    let empty = post_form(
+        &client,
+        "/ui/build-routing/set-policy",
+        "queue_name=&build_id=sha-v3",
+    )
+    .await;
+    assert_eq!(empty.status, 303, "{empty:?}");
+    assert!(
+        empty
+            .location
+            .as_deref()
+            .is_some_and(|to| to.contains("must%20not%20be%20empty")),
+        "{empty:?}"
+    );
+
+    for (operation, route) in [
+        (
+            autumn_harvest::audit::OP_BUILD_POLICY_SET,
+            "POST /ui/build-routing/set-policy",
+        ),
+        (
+            autumn_harvest::audit::OP_BUILD_COMPAT_DECLARE,
+            "POST /ui/build-routing/declare-compat",
+        ),
+        (
+            autumn_harvest::audit::OP_BUILD_COMPAT_REVOKE,
+            "POST /ui/build-routing/revoke-compat",
+        ),
+    ] {
+        let rows = audit_rows(&client, operation).await;
+        let ui: Vec<&Value> = rows
+            .iter()
+            .filter(|row| row["route_or_command"] == route)
+            .collect();
+        assert_eq!(ui.len(), 1, "{operation}: {rows:?}");
+        assert_eq!(ui[0]["source"], "ui", "{operation}: {rows:?}");
+        assert_eq!(ui[0]["actor"], "ui", "{operation}: {rows:?}");
+        assert_eq!(ui[0]["status"], "succeeded", "{operation}: {rows:?}");
+    }
+}
+
+/// The build routing forms need an admin, as on Postgres. The page stays
+/// open.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_build_routing_forms_require_admin() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app_with(dir.path(), "test");
+    for (path, body) in [
+        ("set-policy", "queue_name=default&build_id=sha-v2"),
+        ("declare-compat", "build_id=sha-v2&compatible_with=sha-v1"),
+        ("revoke-compat", "build_id=sha-v2&compatible_with=sha-v1"),
+        ("retire", "build_id=sha-v1"),
+    ] {
+        let refused = post_form(&client, &format!("/ui/build-routing/{path}"), body).await;
+        assert_eq!(refused.status, 401, "{path}: {refused:?}");
+    }
+    let page = get(&client, "/ui/build-routing").await;
+    assert_eq!(page.status, 200, "{page:?}");
+}
