@@ -832,9 +832,18 @@ Each file is one shard, and each row names the shard of its file:
   closed, as on Postgres. See [Admission gates](#admission-gates).
 - **Some routes stay on one file.** The batch operations, the canary
   probes and the preflight checks read and write the file of the request.
-  Each names the shard of that file. The circuit forces write the control
-  file only. In slot mode a run in a slot file does not see them. Issue
-  #2949 tracks the rest of the fan-out.
+  Each names the shard of that file. Issue #2949 tracks the rest of the
+  fan-out.
+- **One process keeps one set of circuit breakers.** A Postgres worker
+  process keeps one breaker registry for all of its shards. In slot mode
+  the control file and each slot file of one process share one registry.
+  So a force, and each automatic trip, holds the activity in each file
+  that the process drives. A slot file that opens later shares it too. A
+  file that cannot share it does not open, so no file misses a force
+  silently. A force from a front goes to the driver of the control file. A sibling
+  process that drives other slot files keeps its own breakers, as a second
+  Postgres worker process does. A force is in memory only, so a slot file
+  that moves to that sibling does not take it.
 
 #### Shard health
 
@@ -1415,7 +1424,7 @@ stores, so it can be a subset of the Postgres body.
 | `GET /executions/{exec_id}/events/stream` | admin only. `Last-Event-ID`. See [Execution event stream](#execution-event-stream) |
 | `GET /admin/history/exports` | `workflow_name`, `state`, `state_group`, `updated_after`, `updated_before`, `shard_id`, `limit`, `payload_policy`, `max_bytes`. See [Batch history export](#batch-history-export) |
 | `GET /admin/history/export-sample` | admin only. `workflow_name`, `states`, `per_workflow`, `order`, `shard_id`, `payload_policy`, `max_bytes`. See [Replay sample export](#replay-sample-export) |
-| `GET /ui/workflows`, `/ui/workflows/{id}` | [Vantage](#vantage) |
+| `GET /ui/workflows`, `/ui/workflows/{id}`, `/ui/schedules`, `/ui/dags`, `/ui/dead-letters` | [Vantage](#vantage) |
 | `GET`/`POST /admin/tokens`, `DELETE /admin/tokens/{id}` | the Postgres handlers. See [Auth](#auth-tokens-roles-and-audit) |
 | `GET /admin/audit` | the Postgres handler and filters |
 | `GET`, `PUT`, `DELETE /admin/tls/key-exchange-policy` | admin only. See [TLS key exchange policy](#tls-key-exchange-policy) |
@@ -2367,7 +2376,9 @@ A gate of a `/tenants/{key}/..` route stays in that tenant file, and binds
 that file only. A control file that does not answer fails closed, as on
 Postgres. A fresh start answers `503` with the nil gate id. A schedule
 fire waits for the next tick. A throttle fire, a completion trigger and its
-relay go on with the gates of their own file.
+relay match the gates of their own file and of the last good read of the
+control file, and go on. A Postgres replica matches its cached gates the
+same way.
 
 - `GET /admin/gates` lists each gate that is not lifted, expired gates too.
   Its `producers` block holds the Postgres contract entry of each start
@@ -2412,10 +2423,12 @@ cannot drift.
   file. See [Shard ids in slot mode](#shard-ids-in-slot-mode).
 
 Breaker state lives in each process on both backends. On Postgres, a
-force reaches the worker of the API process only. SQLite keeps the breakers
-in the runtime of each file. A force reaches the runtime of the file of the
-request. In slot mode that is the control file, so a force does not hold a
-claim in a slot file yet. Issue #2949 tracks that fan-out.
+force reaches the worker of the API process only, and that worker holds
+the activity on each shard that it polls. In slot mode each runtime of one
+process shares one registry. A force reaches the driver process of the
+control file, so it holds the claims of each slot file of that process. A
+tenant file keeps its own breakers. A tenant route forces the breaker of
+its own tenant file only.
 
 ### Worker routes
 
@@ -2694,26 +2707,45 @@ webhook `503` releases its replay key, so the provider retries.
 
 ## Vantage
 
-`.api(path)` also serves Vantage under `{path}/ui`, read-only. A tenant
-route serves it under `{path}/tenants/{key}/ui`:
+`.api(path)` also serves Vantage under `{path}/ui`. A tenant route serves
+it under `{path}/tenants/{key}/ui`:
 
 - `ui/workflows`: the runs, newest first, with the state, workflow and
   workflow id prefix filters, and a next-page link. A bad filter shows
   inline and is not applied.
 - `ui/workflows/{id}`: the run, its input, output and error, its first 50
   children, and its history in pages of 100 events. It links to the JSON
-  routes. When an archiver is set, the `404` page of a missing run links an
-  admin to its archive.
+  routes and to the timeline. When an archiver is set, the `404` page of a
+  missing run links an admin to its archive.
+- The action forms of the run page: cancel, terminate, pause, resume and
+  signal. Terminate needs an admin. Each form post goes back to the run
+  page with a flash, and audits with the source `ui`.
+- `ui/workflows/{id}/timeline`: the Gantt chart of the run.
 - `ui/workflows/{id}/archived-history`: the archived history of a run that
   retention removed, with its first 1,000 events. It is an admin page, and
   it answers the statuses of the JSON route.
+- `ui/schedules`: the schedules of every file, with the target, kind,
+  paused, health and `shard_id` filters. The page has the bulk pause and
+  resume, and the pause, resume, delete, trigger-now and preview of one
+  schedule.
+- `ui/dags`: the registered DAGs and their schedules. `ui/dags/{dag_name}`
+  shows the recent runs, the run graph of the selected run and the
+  schedule override. The retry confirm and commit need an admin.
+- `ui/dead-letters`: the dead letters of every file, with their filters
+  and the last events of each run, and the summary view with `?summary=1`.
+  It is an admin page.
 
-The pages link only to SQLite pages. The Postgres pages for DAGs, workers,
-schedules and dead letters read the Postgres shape of those tables, so they
-stay off until #2949. The pages hold no form that writes. The dead-letter
-JSON routes serve here, so a script or a CLI can triage the dead letters.
-A form post to the bulk routes redirects to `ui/dead-letters`, as on
-Postgres, and that page is one of those that stay off.
+The pages render with the Postgres render functions, so the two backends
+show the same markup. A list reads every file of a slot fleet, and a page
+of one run or one schedule reads the file that holds it. A form post
+passes the same-origin check and the #1802 mutation gate, as on Postgres.
+`maud` escapes every stored value.
+
+These Postgres pages do not serve here yet, and answer `501`: the
+workers, build routing and admission gate pages, the run history and
+backfill pages of a schedule, and the reset, update and agent answer forms
+of the run page. The shared navigation still links to the workers and the
+build routing pages.
 
 ### Where the contract differs
 

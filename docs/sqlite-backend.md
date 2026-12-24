@@ -311,6 +311,12 @@ Postgres routes change the breaker registry and the bucket table.
 - `rt.force_circuit(activity, open)` forces a breaker open, or clears the
   force and closes it. The next claim of the activity obeys it. An activity
   with no breaker returns `None`.
+- `rt.share_circuit_breakers(&shared)` gives several runtimes of one
+  process one registry, as the shards of a Postgres worker share one. The
+  first runtime puts its registry in the `OnceLock`, and each later runtime
+  takes it. A runtime with other breaker policies keeps its own registry,
+  and the call returns `false`. The plugin shares one registry over the
+  files of slot mode.
 - `rt.set_rate_limit(key, rate, burst)` sets the permanent baseline of a
   bucket. A new key starts full. A start throttle key writes the throttle
   bucket. A later registration keeps the baseline.
@@ -552,8 +558,12 @@ control file. A store that does not answer fails closed, as on Postgres:
 - A schedule fire fails, so its slot stays due and no decision skips it.
   The Postgres tick skips itself the same way.
 - A throttle fire, a completion trigger start and its outbox relay match
-  the gates of the own file only, and go on. Each continues admitted work
-  that cannot retry, as the Postgres `GateMode::CheckCached` does.
+  the gates of the own file and the gates of the last good read of the
+  store, and go on. Each continues admitted work that cannot retry. The
+  Postgres `GateMode::CheckCached` matches the last cached gates the same
+  way. A store that never answered has no last read, so these producers
+  then match the gates of the own file only. A Postgres cache that never
+  loaded is empty the same way.
 
 A blocked start returns `SqliteError::AdmissionBlocked` and writes no run.
 Each producer follows the Postgres contract:
@@ -3824,7 +3834,11 @@ implementation does not ship. The silent gaps follow the list.
   outliers. A run takes no fairness key and no priority, so the claim
   reads no fairness weight and `PATCH /tasks/{id}` answers `501`. The
   eligibility routes answer `501` too.
-- Sharding and the Vantage write pages: #2949. The runtime stores,
+- Sharding and the last Vantage pages: #2949. The workers, build routing
+  and admission gate pages, the schedule run and backfill pages, and the
+  reset, update and agent answer forms of the run page answer `501`.
+  The schedule, DAG, timeline and dead-letter pages serve, with the
+  cancel, terminate, pause, resume and signal forms. The runtime stores,
   replays and redrives dead letters, and the plugin serves their routes.
   Slot mode places each start on a slot file, from each start surface. It
   routes an exec id and a by-id lookup to their file. A list, the count,

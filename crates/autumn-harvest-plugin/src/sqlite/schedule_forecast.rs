@@ -103,7 +103,7 @@ pub(super) fn harvest_row(row: &ScheduleSummary, id: uuid::Uuid) -> HarvestSched
 
 /// The exclusion dates of `calendar`. An unknown calendar excludes nothing,
 /// as on Postgres.
-async fn exclusions(
+pub(super) async fn exclusions(
     handle: &HarvestSqlite,
     calendar: Option<&str>,
 ) -> Result<Vec<jiff::civil::Date>, AutumnError> {

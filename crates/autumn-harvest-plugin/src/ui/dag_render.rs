@@ -398,7 +398,7 @@ fn dag_retry_audit_warning_flash(new_run: &str) -> String {
 /// it behind a failure message. Every other failure opens the source run with
 /// the hard "Retry failed" message. Returns unencoded flash text; the caller
 /// percent-encodes it once.
-pub(super) fn dag_retry_commit_redirect(
+pub fn dag_retry_commit_redirect(
     outcome: Result<DagRetryResponse, DagRetryFailure>,
     source_run: &str,
 ) -> (String, String) {
@@ -422,7 +422,7 @@ pub(super) fn dag_retry_commit_redirect(
 }
 
 /// Default, editable retry reason pre-filled into the confirm-page textarea.
-pub(super) fn dag_retry_default_reason(from_node: &str) -> String {
+pub fn dag_retry_default_reason(from_node: &str) -> String {
     format!("retry from node {from_node} via Vantage")
 }
 

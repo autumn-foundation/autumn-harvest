@@ -1,0 +1,974 @@
+//! The Vantage schedule, DAG, timeline, action and dead-letter pages on
+//! SQLite.
+//!
+//! Each test is the twin of a test of `ui_integration.rs` of the same name.
+//! Each page calls the shared Postgres render functions, so the two backends
+//! serve the same markup. One file is one shard: shard `0`. The slot-mode
+//! twin of `ui_schedules_multi_shard` is in
+//! `sqlite_plugin_slots/ui_parity.rs`.
+
+// The `#[workflow]` macro reads the unused `_n` input through its expansion.
+#![allow(clippy::used_underscore_binding)]
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+use autumn_harvest::audit::OP_DAG_RETRY;
+use autumn_harvest::policy::RetryPolicy;
+use autumn_harvest::prelude::*;
+use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+use autumn_harvest_plugin::HarvestPlugin;
+use autumn_harvest_plugin::sqlite::HarvestSqlite;
+use autumn_web::test::{TestApp, TestClient, TestResponse};
+use serde_json::{Value, json};
+
+/// Completes at once with its input.
+#[workflow]
+async fn ui_payment(_ctx: &WorkflowContext, n: Value) -> Result<Value, String> {
+    Ok(n)
+}
+
+/// Completes at once with its input.
+#[workflow]
+async fn ui_invoice(_ctx: &WorkflowContext, n: Value) -> Result<Value, String> {
+    Ok(n)
+}
+
+/// Completes at once with its input.
+#[workflow]
+async fn ui_report(_ctx: &WorkflowContext, n: Value) -> Result<Value, String> {
+    Ok(n)
+}
+
+/// Waits for `go`, so it stays `RUNNING`.
+#[workflow]
+async fn invoice_workflow(ctx: &WorkflowContext, _n: Value) -> Result<Value, String> {
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())
+}
+
+/// Waits for `go`, so it stays `RUNNING`.
+#[workflow]
+async fn settlement_workflow(ctx: &WorkflowContext, _n: Value) -> Result<Value, String> {
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())
+}
+
+/// The attempts of `ui_charge_card`. Only the timeline test runs it.
+static CHARGE_ATTEMPTS: AtomicU32 = AtomicU32::new(0);
+
+/// Fails on its first two attempts, then completes.
+#[activity(retry = RetryPolicy::fixed(3, Duration::from_millis(10)))]
+async fn charge_card(_ctx: &ActivityContext, _n: Value) -> Result<Value, String> {
+    if CHARGE_ATTEMPTS.fetch_add(1, Ordering::SeqCst) < 2 {
+        return Err("transient failure".to_owned());
+    }
+    Ok(Value::Null)
+}
+
+/// Runs `charge_card` with retries, then the `wait_gate` timer, then waits
+/// for `go`.
+#[workflow]
+async fn ui_timed(ctx: &WorkflowContext, _n: Value) -> Result<Value, String> {
+    let _: Value = ctx
+        .execute_activity(&charge_card_info(), json!(1))
+        .await
+        .map_err(|e| e.to_string())?;
+    ctx.timer("wait_gate", 1).await.map_err(|e| e.to_string())?;
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())
+}
+
+#[activity]
+async fn ui_step_a(_ctx: &ActivityContext) -> Result<Value, String> {
+    Ok(json!(1))
+}
+
+/// Whether `ui_step_b` fails. Only the DAG tests read it.
+static STEP_B_FAILS: AtomicBool = AtomicBool::new(true);
+
+/// Held by each test that sets [`STEP_B_FAILS`]. The tests run in parallel,
+/// so a retry must not see the flag of another test.
+static STEP_B_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[activity]
+async fn ui_step_b(_ctx: &ActivityContext, n: Value) -> Result<Value, String> {
+    if STEP_B_FAILS.load(Ordering::SeqCst) {
+        return Err("step b is down".to_owned());
+    }
+    Ok(n)
+}
+
+#[activity]
+async fn ui_step_c(_ctx: &ActivityContext, n: Value) -> Result<Value, String> {
+    Ok(n)
+}
+
+/// `ui_step_a → ui_step_b → ui_step_c`, run on demand.
+#[dag]
+fn ui_linear(dag: &mut DagBuilder) {
+    let a = dag.activity(ui_step_a);
+    let b = dag.activity(ui_step_b).input_from(&a).retry(RetryPolicy {
+        max_attempts: 1,
+        ..RetryPolicy::default()
+    });
+    let _c = dag.activity(ui_step_c).input_from(&b);
+}
+
+/// A DAG on a nightly schedule. Its code schedule is upserted at boot.
+#[dag(schedule = "0 0 3 * * *", jitter = "0s")]
+fn nightly_etl(dag: &mut DagBuilder) {
+    let _a = dag.activity(ui_step_a);
+}
+
+/// A DAG on an hourly schedule. Its code schedule is upserted at boot.
+#[dag(schedule = "0 0 * * * *", jitter = "0s")]
+fn hourly_sync(dag: &mut DagBuilder) {
+    let _a = dag.activity(ui_step_a);
+}
+
+fn plugin() -> HarvestPlugin {
+    HarvestPlugin::new()
+        .workflows(workflows![
+            ui_payment,
+            ui_invoice,
+            ui_report,
+            invoice_workflow,
+            settlement_workflow,
+            ui_timed
+        ])
+        .dags(dags![ui_linear, nightly_etl, hourly_sync])
+        .activities(activities![charge_card, ui_step_a, ui_step_b, ui_step_c])
+        .api("/harvest")
+}
+
+/// A `dev` app: every caller is an admin.
+fn app(dir: &Path) -> TestClient {
+    app_with(dir, "dev")
+}
+
+fn app_with(dir: &Path, profile: &str) -> TestClient {
+    TestApp::new()
+        .config(super::config(dir))
+        .profile(profile)
+        .plugin(plugin())
+        .build()
+}
+
+/// One answer: the status, the `Location` header and the body text.
+#[derive(Debug)]
+struct Page {
+    status: u16,
+    location: Option<String>,
+    text: String,
+}
+
+impl Page {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.text).unwrap_or(Value::Null)
+    }
+}
+
+fn page(response: &TestResponse) -> Page {
+    Page {
+        status: response.status.as_u16(),
+        location: response.header("location").map(ToOwned::to_owned),
+        text: String::from_utf8_lossy(&response.body).into_owned(),
+    }
+}
+
+async fn get(client: &TestClient, path: &str) -> Page {
+    page(&client.get(&format!("/harvest{path}")).send().await)
+}
+
+async fn post(client: &TestClient, path: &str, body: &Value) -> Page {
+    page(
+        &client
+            .post(&format!("/harvest{path}"))
+            .header("x-harvest-actor", "oncall@corp")
+            .json(body)
+            .send()
+            .await,
+    )
+}
+
+/// A same-origin form post, as a browser sends it.
+async fn post_form(client: &TestClient, path: &str, body: &str) -> Page {
+    page(
+        &client
+            .post(&format!("/harvest{path}"))
+            .form(body)
+            .send()
+            .await,
+    )
+}
+
+/// Start `workflow`. Return the execution id.
+async fn start(client: &TestClient, workflow: &str) -> String {
+    let started = post(
+        client,
+        &format!("/workflows/{workflow}/start"),
+        &json!({ "input": 1 }),
+    )
+    .await;
+    assert_eq!(started.status, 201, "{started:?}");
+    started.json()["execution_id"].as_str().unwrap().to_owned()
+}
+
+/// Poll `path` until `done` holds for its JSON body.
+async fn wait_for(client: &TestClient, path: &str, done: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let read = get(client, path).await;
+        let body = read.json();
+        if read.status == 200 && done(&body) {
+            return body;
+        }
+        assert!(Instant::now() < deadline, "timed out on {path}: {read:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Poll the run `exec` until its state is `state`.
+async fn wait_state(client: &TestClient, exec: &str, state: &str) {
+    wait_for(client, &format!("/workflows/{exec}"), |body| {
+        body["execution"]["state"] == state
+    })
+    .await;
+}
+
+/// Create an API schedule of `workflow`, paused or active. Return its id.
+async fn schedule(client: &TestClient, workflow: &str, paused: bool) -> String {
+    let created = post(
+        client,
+        "/admin/schedules/workflow",
+        &json!({
+            "workflow_name": workflow,
+            "schedule_expr": "interval:3600",
+            "input": 1,
+            "paused": paused,
+        }),
+    )
+    .await;
+    assert_eq!(created.status, 201, "{created:?}");
+    created.json()["id"].as_str().unwrap().to_owned()
+}
+
+/// The JSON schedule entry of `name`, once the list holds it.
+async fn schedule_entry(client: &TestClient, name: &str) -> Value {
+    let list = wait_for(client, "/admin/schedules", |body| {
+        body.as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["name"] == name))
+    })
+    .await;
+    list.as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == name)
+        .cloned()
+        .unwrap()
+}
+
+/// Whether the schedule `id` is paused, read through the JSON route.
+async fn is_paused(client: &TestClient, id: &str) -> bool {
+    let read = get(client, &format!("/admin/schedules/{id}")).await;
+    assert_eq!(read.status, 200, "{read:?}");
+    read.json()["is_paused"].as_bool().expect("is_paused")
+}
+
+/// The audit rows of `operation`.
+async fn audit_rows(client: &TestClient, operation: &str) -> Vec<Value> {
+    let rows = get(client, &format!("/admin/audit?operation={operation}")).await;
+    assert_eq!(rows.status, 200, "{rows:?}");
+    rows.json().as_array().cloned().expect("audit rows")
+}
+
+/// Replay the history of `exec` on the core `WorkflowReplayer`.
+async fn assert_replays(client: &TestClient, exec: &str, info: WorkflowInfo) {
+    let handle = client
+        .state()
+        .extension::<HarvestSqlite>()
+        .expect("the startup hook installs the handle");
+    let events = handle
+        .history(exec.parse().expect("an execution id"))
+        .await
+        .expect("history");
+    let report = WorkflowReplayer::new()
+        .register(vec![info])
+        .replay_from_events(events)
+        .await;
+    assert!(
+        matches!(report.status, ReplayStatus::ReplaySucceeded),
+        "{report}"
+    );
+}
+
+// ── Schedules ────────────────────────────────────────────────────────────────
+
+/// Twin of `ui_schedules_lists_all_rows`. Three workflow schedules and two
+/// DAG schedules, paused and active, all render.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_schedules_lists_all_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let mut ids = vec![
+        schedule(&client, "ui_payment", false).await,
+        schedule(&client, "ui_invoice", true).await,
+        schedule(&client, "ui_report", false).await,
+    ];
+    for dag in ["nightly_etl", "hourly_sync"] {
+        let entry = schedule_entry(&client, dag).await;
+        ids.push(entry["id"].as_str().unwrap().to_owned());
+    }
+
+    let html = get(&client, "/ui/schedules").await;
+    assert_eq!(html.status, 200, "{html:?}");
+    let html = html.text;
+    for id in &ids {
+        assert!(
+            html.contains(id.as_str()),
+            "schedule id {id} missing: {html}"
+        );
+    }
+    for name in ["ui_payment", "ui_invoice", "ui_report", "nightly_etl"] {
+        assert!(html.contains(name), "{name} missing: {html}");
+    }
+    assert!(html.contains("Workflow"), "Workflow kind missing: {html}");
+    assert!(html.contains("Dag"), "Dag kind missing: {html}");
+    assert!(html.contains("Paused"), "paused badge missing: {html}");
+    assert!(html.contains("Active"), "active badge missing: {html}");
+    assert!(html.contains("schedules"), "nav link missing: {html}");
+}
+
+/// Twin of `ui_schedules_pause_action_redirects`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_schedules_pause_action_redirects() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let id = schedule(&client, "ui_payment", false).await;
+
+    let posted = post_form(&client, &format!("/ui/schedules/{id}/pause"), "").await;
+    assert_eq!(posted.status, 303, "{posted:?}");
+    let location = posted.location.expect("a Location header");
+    assert!(location.contains("schedules"), "{location}");
+    assert!(location.contains("flash"), "{location}");
+    assert!(is_paused(&client, &id).await, "the schedule is paused");
+
+    let rows = audit_rows(&client, "schedule.pause").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["source"], "ui", "{rows:?}");
+    assert_eq!(rows[0]["route_or_command"], "POST /ui/schedules/pause");
+
+    let resumed = post_form(&client, &format!("/ui/schedules/{id}/resume"), "").await;
+    assert_eq!(resumed.status, 303, "{resumed:?}");
+    assert!(!is_paused(&client, &id).await, "the schedule is active");
+}
+
+/// Twin of `ui_schedules_bulk_pause_pauses_matching_rows`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_schedules_bulk_pause_pauses_matching_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let a = schedule(&client, "ui_payment", false).await;
+    let b = schedule(&client, "ui_invoice", false).await;
+    let dag = schedule_entry(&client, "nightly_etl").await;
+    let dag = dag["id"].as_str().unwrap().to_owned();
+
+    let posted = post_form(
+        &client,
+        "/ui/schedules/bulk-pause",
+        "kind=Workflow&paused=Active",
+    )
+    .await;
+    assert_eq!(posted.status, 303, "{posted:?}");
+    let location = posted.location.expect("a Location header");
+    assert!(location.contains("schedules"), "{location}");
+    assert!(is_paused(&client, &a).await, "ui_payment is paused");
+    assert!(is_paused(&client, &b).await, "ui_invoice is paused");
+    assert!(!is_paused(&client, &dag).await, "the DAG schedule is not");
+}
+
+/// Twin of `ui_schedules_preview_modal_renders_fire_times`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_schedules_preview_modal_renders_fire_times() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let created = post(
+        &client,
+        "/admin/schedules/workflow",
+        &json!({
+            "workflow_name": "ui_report",
+            "schedule_expr": "cron:0 0 * * * *",
+            "jitter_secs": 120,
+            "input": 1,
+        }),
+    )
+    .await;
+    assert_eq!(created.status, 201, "{created:?}");
+    let id = created.json()["id"].as_str().unwrap().to_owned();
+
+    let html = get(&client, &format!("/ui/schedules/{id}/preview?count=3")).await;
+    assert_eq!(html.status, 200, "{html:?}");
+    let html = html.text;
+    assert!(html.contains("Fire-time preview"), "{html}");
+    assert!(html.contains("ui_report"), "{html}");
+    assert!(html.contains("cron+jitter"), "{html}");
+    assert!(html.contains("Jitter window"), "{html}");
+    assert!(!html.contains("<script"), "{html}");
+}
+
+/// Twin of `ui_all_pages_have_schedules_nav_link`. The Workers page is not
+/// served on this backend yet, so the loop leaves it out.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_all_pages_have_schedules_nav_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    for path in [
+        "/ui/workflows",
+        "/ui/schedules",
+        "/ui/dags",
+        "/ui/dead-letters",
+    ] {
+        let html = get(&client, path).await;
+        assert_eq!(html.status, 200, "{path}: {html:?}");
+        assert!(
+            html.text.contains("href=\"schedules\"")
+                || html.text.contains("href=\"/schedules\"")
+                || html.text.contains(">Schedules<"),
+            "{path} has no Schedules link: {}",
+            html.text
+        );
+    }
+}
+
+// ── DAGs ─────────────────────────────────────────────────────────────────────
+
+/// A failed run of `ui_linear`: `ui_step_a` completes and `ui_step_b` fails.
+async fn failed_linear_run(client: &TestClient) -> String {
+    STEP_B_FAILS.store(true, Ordering::SeqCst);
+    let triggered = post(client, "/dags/ui_linear/trigger", &json!({})).await;
+    assert_eq!(triggered.status, 201, "{triggered:?}");
+    let exec = triggered.json()["execution_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wait_state(client, &exec, "FAILED").await;
+    exec
+}
+
+/// Twin of `ui_dag_detail_without_an_override_shows_no_marker`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_dag_detail_without_an_override_shows_no_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let list = get(&client, "/ui/dags").await;
+    assert_eq!(list.status, 200, "{list:?}");
+    assert!(list.text.contains("nightly_etl"), "{}", list.text);
+    assert!(list.text.contains("ui_linear"), "{}", list.text);
+
+    let html = get(&client, "/ui/dags/ui_linear").await;
+    assert_eq!(html.status, 200, "{html:?}");
+    assert!(html.text.contains("Declared in code"), "{}", html.text);
+    assert!(!html.text.contains("override-marker"), "{}", html.text);
+    assert!(!html.text.contains("Operator override by"), "{}", html.text);
+    let missing = get(&client, "/ui/dags/nope").await;
+    assert_eq!(missing.status, 404, "{missing:?}");
+}
+
+/// Twin of `ui_dag_run_graph_renders_mixed_status_run`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_dag_run_graph_renders_mixed_status_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let _flag = STEP_B_LOCK.lock().await;
+    let exec = failed_linear_run(&client).await;
+
+    let html = get(&client, &format!("/ui/dags/ui_linear?run={exec}")).await;
+    assert_eq!(html.status, 200, "{html:?}");
+    let html = html.text;
+    assert!(html.contains("<svg"), "{html}");
+    for node in ["ui_step_a", "ui_step_b", "ui_step_c"] {
+        assert!(html.contains(node), "{node}: {html}");
+    }
+    assert!(html.contains("#166534"), "succeeded fill: {html}");
+    assert!(html.contains("#991b1b"), "failed fill: {html}");
+    let unknown = get(
+        &client,
+        &format!("/ui/dags/ui_linear?run={}", ExecutionId::new()),
+    )
+    .await;
+    assert_eq!(unknown.status, 404, "{unknown:?}");
+}
+
+/// Twin of `ui_dag_retry_commit_starts_new_run_and_audits`. The new run
+/// replays on the core `WorkflowReplayer`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_dag_retry_commit_starts_new_run_and_audits() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let _flag = STEP_B_LOCK.lock().await;
+    let exec = failed_linear_run(&client).await;
+    let path = format!("/ui/dags/ui_linear/runs/{exec}/retry");
+
+    let confirm = get(&client, &format!("{path}?from_node=ui_step_b")).await;
+    assert_eq!(confirm.status, 200, "{confirm:?}");
+    assert!(confirm.text.contains("Confirm retry"), "{}", confirm.text);
+    assert!(confirm.text.contains("ui_step_c"), "{}", confirm.text);
+
+    STEP_B_FAILS.store(false, Ordering::SeqCst);
+    let posted = post_form(
+        &client,
+        &path,
+        "from_node=ui_step_b&reason=retry+via+vantage",
+    )
+    .await;
+    assert!(
+        (300..400).contains(&posted.status),
+        "the commit redirects: {posted:?}"
+    );
+    let location = posted.location.expect("a Location header");
+    assert!(location.contains("flash="), "{location}");
+
+    let rows = audit_rows(&client, OP_DAG_RETRY).await;
+    let committed: Vec<&Value> = rows
+        .iter()
+        .filter(|row| {
+            row["route_or_command"] == "POST /ui/dags/{dag_name}/runs/{run_exec_id}/retry"
+        })
+        .collect();
+    assert_eq!(committed.len(), 1, "{rows:?}");
+    assert_eq!(committed[0]["source"], "ui", "{rows:?}");
+    assert_eq!(committed[0]["status"], "succeeded", "{rows:?}");
+
+    let runs = wait_for(&client, "/dags/ui_linear/runs", |body| {
+        body.as_array().is_some_and(|runs| runs.len() == 2)
+    })
+    .await;
+    let new_exec = runs
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|run| run["id"].as_str().unwrap().to_owned())
+        .find(|id| *id != exec)
+        .expect("the new run");
+    wait_state(&client, &new_exec, "COMPLETED").await;
+    let info = __autumn_dag_info_ui_linear()
+        .as_workflow_info()
+        .expect("a DAG lowers to a workflow");
+    assert_replays(&client, &new_exec, info).await;
+}
+
+/// Twin of `ui_dag_retry_requires_admin`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_dag_retry_requires_admin() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app_with(dir.path(), "test");
+    let bogus = ExecutionId::new();
+    let posted = post_form(
+        &client,
+        &format!("/ui/dags/ui_linear/runs/{bogus}/retry"),
+        "from_node=ui_step_b&reason=x",
+    )
+    .await;
+    assert_eq!(posted.status, 401, "{posted:?}");
+    let confirm = get(
+        &client,
+        &format!("/ui/dags/ui_linear/runs/{bogus}/retry?from_node=ui_step_b"),
+    )
+    .await;
+    assert_eq!(confirm.status, 401, "{confirm:?}");
+}
+
+// ── Timeline and the detail page ─────────────────────────────────────────────
+
+/// Stamp a replay-divergence block on `exec`, as a divergent cycle does.
+fn stamp_nd_block(dir: &Path, exec: &str) {
+    let conn = rusqlite::Connection::open(dir.join("app.harvest.db")).unwrap();
+    let changed = conn
+        .execute(
+            "UPDATE harvest_executions SET nd_blocked_at = ?2, \
+             nd_block_reason = 'expected ActivityScheduled got TimerStarted', \
+             nd_block_count = 1 WHERE exec_id = ?1",
+            rusqlite::params![exec, jiff::Timestamp::now().as_microsecond()],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+}
+
+/// Twin of `ui_timeline_renders_activity_timer_pause_ndblock`.
+///
+/// This backend writes no `ActivityStarted`, so the retry badge counts the
+/// failed attempts and the completion.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_timeline_renders_activity_timer_pause_ndblock() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let exec = start(&client, "ui_timed").await;
+    wait_for(&client, &format!("/workflows/{exec}/history"), |body| {
+        body["events"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["type"] == "TimerFired"))
+    })
+    .await;
+    let paused = post(
+        &client,
+        &format!("/workflows/{exec}/pause"),
+        &json!({ "reason": "incident-4821" }),
+    )
+    .await;
+    assert!(paused.status < 300, "{paused:?}");
+    stamp_nd_block(dir.path(), &exec);
+
+    let html = get(&client, &format!("/ui/workflows/{exec}/timeline")).await;
+    assert_eq!(html.status, 200, "{html:?}");
+    let html = html.text;
+    assert!(html.contains("<svg"), "{html}");
+    assert!(html.contains("charge_card"), "{html}");
+    assert!(html.contains("×"), "retry badge: {html}");
+    assert!(html.contains("wait_gate"), "{html}");
+    assert!(html.contains("Timer"), "{html}");
+    assert!(html.contains("gantt-pause-band"), "{html}");
+    assert!(html.contains("incident-4821"), "{html}");
+    assert!(html.contains("oncall@corp"), "{html}");
+    assert!(html.contains("gantt-nd-marker"), "{html}");
+    assert!(
+        html.contains("docs/runbooks/nondeterminism-block.md"),
+        "{html}"
+    );
+    assert!(
+        !html.contains("href=\"docs/runbooks/nondeterminism-block.md\""),
+        "{html}"
+    );
+    let missing = get(
+        &client,
+        &format!("/ui/workflows/{}/timeline", ExecutionId::new()),
+    )
+    .await;
+    assert_eq!(missing.status, 404, "{missing:?}");
+}
+
+/// Twin of `ui_detail_page_has_timeline_link`. The link names the Vantage
+/// page, not the JSON route.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_detail_page_has_timeline_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let exec = start(&client, "ui_payment").await;
+    wait_state(&client, &exec, "COMPLETED").await;
+    let html = get(&client, &format!("/ui/workflows/{exec}")).await;
+    assert_eq!(html.status, 200, "{html:?}");
+    assert!(
+        html.text
+            .contains(&format!("href=\"{exec}/timeline#slowest\"")),
+        "{}",
+        html.text
+    );
+}
+
+// ── Action forms ─────────────────────────────────────────────────────────────
+
+/// The detail page offers the action forms, and a form post redirects back
+/// with a flash and audits with `source = ui`. Twin of the Postgres
+/// `workflow_actions` handlers.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_action_forms_pause_resume_and_cancel_a_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let exec = start(&client, "invoice_workflow").await;
+    wait_state(&client, &exec, "RUNNING").await;
+    let html = get(&client, &format!("/ui/workflows/{exec}")).await;
+    for action in ["cancel", "terminate", "pause", "signal"] {
+        assert!(
+            html.text.contains(&format!("action=\"{exec}/{action}\"")),
+            "{action}: {}",
+            html.text
+        );
+    }
+
+    let paused = post_form(
+        &client,
+        &format!("/ui/workflows/{exec}/pause"),
+        "reason=drill",
+    )
+    .await;
+    assert_eq!(paused.status, 303, "{paused:?}");
+    let location = paused.location.expect("a Location header");
+    assert!(
+        location.starts_with(&format!("../../workflows/{exec}?flash=")),
+        "{location}"
+    );
+    wait_state(&client, &exec, "PAUSED").await;
+    let resumed = post_form(&client, &format!("/ui/workflows/{exec}/resume"), "").await;
+    assert_eq!(resumed.status, 303, "{resumed:?}");
+    wait_state(&client, &exec, "RUNNING").await;
+
+    // A cancel on this backend is cooperative. The run can still be running
+    // when the answer goes, so the flash can name a deferred cancel.
+    let cancelled = post_form(&client, &format!("/ui/workflows/{exec}/cancel"), "").await;
+    assert_eq!(cancelled.status, 303, "{cancelled:?}");
+    let location = cancelled.location.expect("a Location header");
+    let done = format!("../../workflows/{exec}?flash=Workflow%20cancelled");
+    let deferred = format!("../../workflows/{exec}?flash=Cancel%20deferred");
+    assert!(
+        location == done || location.starts_with(&deferred),
+        "{location}"
+    );
+    wait_state(&client, &exec, "CANCELLED").await;
+    let rows = audit_rows(&client, "workflow.cancel").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["source"], "ui", "{rows:?}");
+    assert_eq!(rows[0]["route_or_command"], "POST /workflows/{id}/cancel");
+}
+
+// ── Dead letters ─────────────────────────────────────────────────────────────
+
+/// One stored dead letter.
+struct Stored {
+    id: String,
+    activity: Option<&'static str>,
+}
+
+/// Store a dead letter of `exec` in the Harvest file under `dir`.
+fn store(dir: &Path, exec: &str, activity: Option<&'static str>, ordinal: usize) -> Stored {
+    let id = uuid::Uuid::new_v4().to_string();
+    let task_type = if activity.is_some() {
+        "ACTIVITY"
+    } else {
+        "WORKFLOW"
+    };
+    let failed_at =
+        jiff::Timestamp::now().as_microsecond() + i64::try_from(ordinal).expect("a small ordinal");
+    let conn = rusqlite::Connection::open(dir.join("app.harvest.db")).unwrap();
+    conn.execute(
+        "INSERT INTO harvest_dead_letters \
+           (id, original_task_id, queue_name, task_type, exec_id, activity_name, \
+            input_json, error, attempts, failed_at, owner, severity, workflow_name, \
+            quota_key) \
+         SELECT ?1, ?2, 'default', ?3, ?4, ?5, ?6, 'stripe: rate limited', 3, ?7, \
+                NULL, NULL, \
+                (SELECT workflow_name FROM harvest_executions WHERE exec_id = ?4), NULL",
+        rusqlite::params![
+            id,
+            uuid::Uuid::new_v4().to_string(),
+            task_type,
+            exec,
+            activity,
+            json!({ "ordinal": ordinal }).to_string(),
+            failed_at,
+        ],
+    )
+    .unwrap();
+    Stored { id, activity }
+}
+
+/// Six `invoice_workflow` rows, one of them an activity row, and four
+/// `settlement_workflow` rows.
+async fn seed_dead_letters(client: &TestClient, dir: &Path) -> Vec<Stored> {
+    let invoice = start(client, "invoice_workflow").await;
+    let settlement = start(client, "settlement_workflow").await;
+    wait_state(client, &invoice, "RUNNING").await;
+    wait_state(client, &settlement, "RUNNING").await;
+    let mut rows = vec![store(dir, &invoice, Some("charge_card"), 0)];
+    for ordinal in 1..6 {
+        rows.push(store(dir, &invoice, None, ordinal));
+    }
+    for ordinal in 6..10 {
+        rows.push(store(dir, &settlement, None, ordinal));
+    }
+    rows
+}
+
+/// The number of stored dead letters of `id`.
+fn stored_count(dir: &Path, id: &str) -> i64 {
+    rusqlite::Connection::open(dir.join("app.harvest.db"))
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM harvest_dead_letters WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// Twin of `ui_dead_letters_lists_filters_and_replays_single_entry`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_dead_letters_lists_filters_and_replays_single_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let seeded = seed_dead_letters(&client, dir.path()).await;
+
+    let html = get(&client, "/ui/dead-letters").await;
+    assert_eq!(html.status, 200, "{html:?}");
+    let html = html.text;
+    assert!(html.contains("Dead Letters"), "{html}");
+    assert!(html.contains("href=\"dead-letters\""), "{html}");
+    for field in [
+        "workflow_name",
+        "task_kind",
+        "failed_after",
+        "failed_before",
+        "shard_id",
+    ] {
+        assert!(
+            html.contains(&format!("name=\"{field}\"")),
+            "{field}: {html}"
+        );
+    }
+    assert!(html.contains("Replay all matching"), "{html}");
+    assert!(html.contains("Discard all matching"), "{html}");
+    assert!(html.contains("action=\"../dead-letters/replay\""), "{html}");
+    assert!(
+        html.contains("action=\"../dead-letters/discard\""),
+        "{html}"
+    );
+    assert!(
+        html.contains("view-toggle") && html.contains("view=summary"),
+        "{html}"
+    );
+    assert!(
+        html.contains("name=\"return_to\" value=\"../ui/dead-letters\""),
+        "{html}"
+    );
+    for row in &seeded {
+        assert!(html.contains(&row.id), "{}: {html}", row.id);
+    }
+    assert!(html.contains("invoice_workflow"), "{html}");
+    assert!(html.contains("&quot;ordinal&quot;"), "{html}");
+    assert!(html.contains("WorkflowStarted"), "the last events: {html}");
+
+    let filtered = get(&client, "/ui/dead-letters?workflow_name=invoice_workflow").await;
+    assert_eq!(filtered.status, 200, "{filtered:?}");
+    assert!(
+        filtered.text.contains("invoice_workflow"),
+        "{}",
+        filtered.text
+    );
+    assert!(
+        !filtered.text.contains("settlement_workflow"),
+        "{}",
+        filtered.text
+    );
+
+    for (kind, activities) in [("Activity", true), ("Workflow", false)] {
+        let page = get(&client, &format!("/ui/dead-letters?task_kind={kind}")).await;
+        assert_eq!(page.status, 200, "{page:?}");
+        for row in &seeded {
+            assert_eq!(
+                page.text.contains(&row.id),
+                row.activity.is_some() == activities,
+                "{kind} {}: {}",
+                row.id,
+                page.text
+            );
+        }
+    }
+
+    let target = seeded
+        .iter()
+        .find(|row| row.activity == Some("charge_card"))
+        .unwrap();
+    let legacy = post_form(
+        &client,
+        "/ui/dead-letters/replay",
+        &format!(
+            "dead_letter_id={}&return_to=ui%2Fdead-letters",
+            seeded[1].id
+        ),
+    )
+    .await;
+    assert_eq!(legacy.status, 404, "no duplicate replay route: {legacy:?}");
+    assert_eq!(stored_count(dir.path(), &seeded[1].id), 1);
+
+    let replayed = post_form(
+        &client,
+        "/dead-letters/replay",
+        &format!(
+            "dead_letter_id={}&return_to=..%2Fui%2Fdead-letters",
+            target.id
+        ),
+    )
+    .await;
+    assert_eq!(replayed.status, 303, "{replayed:?}");
+    let location = replayed.location.expect("a Location header");
+    assert!(
+        location.starts_with("../ui/dead-letters?flash="),
+        "{location}"
+    );
+    assert_eq!(stored_count(dir.path(), &target.id), 0);
+}
+
+/// Twin of `ui_dead_letters_summary_view_groups_and_links`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_dead_letters_summary_view_groups_and_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    seed_dead_letters(&client, dir.path()).await;
+
+    let html = get(&client, "/ui/dead-letters?view=summary").await;
+    assert_eq!(html.status, 200, "{html:?}");
+    let html = html.text;
+    assert!(html.contains("view-toggle"), "{html}");
+    assert!(
+        html.contains("<span class=\"active\">Summary</span>"),
+        "{html}"
+    );
+    assert!(html.contains("name=\"group_by\""), "{html}");
+    assert!(
+        html.contains("workflow_name") && html.contains("failure_signature"),
+        "{html}"
+    );
+    assert!(
+        html.contains("invoice_workflow") && html.contains("settlement_workflow"),
+        "{html}"
+    );
+    assert!(
+        html.contains("10 total in DLQ") || html.contains("10</strong> total in DLQ"),
+        "{html}"
+    );
+    assert!(
+        html.contains("View entries") && html.contains("workflow_name=invoice_workflow"),
+        "{html}"
+    );
+}
+
+/// Twin of `ui_dead_letters_summary_invalid_group_by_returns_400`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_dead_letters_summary_invalid_group_by_returns_400() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let page = get(&client, "/ui/dead-letters?view=summary&group_by=tenant_id").await;
+    assert_eq!(page.status, 400, "{page:?}");
+}
+
+// ── Same-origin guard ────────────────────────────────────────────────────────
+
+/// Twin of `vantage_and_dlq_mutations_reject_cross_site_post`. Each post
+/// carries neither `Origin` nor `Sec-Fetch-Site`, as a hostile form does.
+/// The gate and build-routing families are not served on this backend yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn vantage_mutations_reject_cross_site_post() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let placeholder = uuid::Uuid::nil();
+    let targets = [
+        ("workflow", format!("/ui/workflows/{placeholder}/cancel")),
+        ("dlq", "/dead-letters/replay".to_owned()),
+        (
+            "dag",
+            format!("/ui/dags/ui_linear/runs/{placeholder}/retry"),
+        ),
+        ("schedule", format!("/ui/schedules/{placeholder}/pause")),
+        ("bulk", "/ui/schedules/bulk-pause".to_owned()),
+    ];
+    for (family, path) in targets {
+        let response = client
+            .post(&format!("/harvest{path}"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body("")
+            .send()
+            .await;
+        assert_eq!(
+            response.status.as_u16(),
+            403,
+            "{family} mutation ({path}) must reject a cross-site post"
+        );
+    }
+}

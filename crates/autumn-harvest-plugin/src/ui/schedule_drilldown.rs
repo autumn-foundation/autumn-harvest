@@ -52,7 +52,7 @@ pub struct SchedulePreviewUiParams {
     // bookmarked or hand-edited `?count=` value. Clamped to 1..=100 by the
     // API.
     #[serde(default)]
-    count: Option<String>,
+    pub count: Option<String>,
 }
 
 /// Query parameters for the run-history drill-down.
@@ -182,9 +182,7 @@ pub(super) const SCHEDULE_PREVIEW_DEFAULT_COUNT: usize = 10;
 /// contract as [`parse_dag_node_query_field`]. This page has no form field
 /// backing `count` — it is link/URL-driven only. So the caller renders the
 /// error as a page-level notice, rather than next to a control.
-pub(super) fn parse_schedule_preview_count_query_field(
-    raw: Option<&str>,
-) -> (usize, Option<String>) {
+pub fn parse_schedule_preview_count_query_field(raw: Option<&str>) -> (usize, Option<String>) {
     let Some(trimmed) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
         return (SCHEDULE_PREVIEW_DEFAULT_COUNT, None);
     };
@@ -203,7 +201,7 @@ pub(super) fn parse_schedule_preview_count_query_field(
 }
 
 #[allow(clippy::too_many_lines)]
-pub(super) fn render_schedule_preview_page(
+pub fn render_schedule_preview_page(
     row: &HarvestSchedule,
     shard_id: ShardId,
     preview: &crate::api::SchedulePreview,

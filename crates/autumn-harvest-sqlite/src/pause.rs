@@ -14,6 +14,7 @@
 //! before the pause stays in the past, so the next scan still flags it.
 
 use autumn_harvest::ExecutionId;
+use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::{SqliteError, SqliteResult};
@@ -25,6 +26,17 @@ pub const PAUSED_STATE: &str = "PAUSED";
 /// as the active states.
 pub fn is_live(state: &str) -> bool {
     matches!(state, "RUNNING" | PAUSED_STATE)
+}
+
+/// The operator pause of one run, as the Vantage timeline reads it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PauseState {
+    /// When the run was paused, if it is paused.
+    pub paused_at: Option<Timestamp>,
+    /// The stored pause reason.
+    pub reason: Option<String>,
+    /// The stored pause actor.
+    pub actor: Option<String>,
 }
 
 /// The pause columns of one run, and the columns that a pause checks.

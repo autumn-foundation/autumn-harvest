@@ -194,7 +194,11 @@ pub(super) async fn retry_dag_run(
     headers: HeaderMap,
     Json(request): Json<DagRetryRequest>,
 ) -> Response {
-    match retry_inner(&state, &dag_name, &run_exec_id, &headers, request).await {
+    let surface = RetrySurface {
+        route: DAG_RETRY_ROUTE,
+        source: None,
+    };
+    match retry_inner(&state, &dag_name, &run_exec_id, &headers, request, surface).await {
         Ok(response) => {
             let status = if response.dry_run {
                 StatusCode::OK
@@ -205,16 +209,38 @@ pub(super) async fn retry_dag_run(
         }
         Err(failure) => match *failure {
             RetryFailure::Failure(failure) => failure.into_http_response(),
-            RetryFailure::Answer(response) => response,
+            RetryFailure::Answer(_, response) => response,
         },
     }
 }
 
-/// A failed DAG run retry: a refusal of the route, or the answer that the
-/// driver of the file rendered.
-enum RetryFailure {
+/// A failed DAG run retry: a refusal of the route, or the audit summary and
+/// the answer that the driver of the file rendered.
+pub(super) enum RetryFailure {
     Failure(DagRetryFailure),
-    Answer(Response),
+    Answer(String, Response),
+}
+
+impl RetryFailure {
+    /// The failure in the shape that the Vantage retry page reads.
+    ///
+    /// A rendered answer keeps its status and its summary.
+    pub(super) fn into_failure(self) -> DagRetryFailure {
+        match self {
+            Self::Failure(failure) => failure,
+            Self::Answer(summary, response) => DagRetryFailure::Other(
+                AutumnError::bad_request_msg(summary).with_status(response.status()),
+            ),
+        }
+    }
+}
+
+/// The audit route and source of one retry caller. The Vantage page names
+/// its own route and the source `ui`, as on Postgres.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RetrySurface<'a> {
+    pub(super) route: &'a str,
+    pub(super) source: Option<&'a str>,
 }
 
 impl From<DagRetryFailure> for Box<RetryFailure> {
@@ -276,12 +302,13 @@ fn check_retry_source(
 
 /// The flow of a DAG run retry. Only the reset call writes an audit row, as
 /// on Postgres.
-async fn retry_inner(
+pub(super) async fn retry_inner(
     state: &ApiState,
     dag_name: &str,
     run_exec_id: &str,
     headers: &HeaderMap,
     request: DagRetryRequest,
+    surface: RetrySurface<'_>,
 ) -> Result<DagRetryResponse, Box<RetryFailure>> {
     let DagRetryRequest {
         from_nodes,
@@ -333,7 +360,10 @@ async fn retry_inner(
         let write = ResetRun::plan(exec, reset, ResetForm::DagRetry);
         settle(&handle, write, ResetForm::DagRetry)
             .await
-            .map_err(|refused| Box::new(RetryFailure::Answer(refused.1)))?;
+            .map_err(|refused| {
+                let (summary, response) = *refused;
+                Box::new(RetryFailure::Answer(summary, response))
+            })?;
         return Ok(retry_response(dag_name, exec, plan, None));
     }
     // `operator_id` names the actor of an anonymous call, as on Postgres.
@@ -343,7 +373,7 @@ async fn retry_inner(
         operation: OP_DAG_RETRY,
         target_type: TARGET_DAG,
         target_id: Some(dag_name),
-        route: DAG_RETRY_ROUTE,
+        route: surface.route,
     };
     // One file is one shard, so the row names shard `0`, as each hold row
     // of this backend does.
@@ -358,6 +388,7 @@ async fn retry_inner(
             let outcome = AuditOutcome {
                 shard_id,
                 actor: actor.as_deref(),
+                source: surface.source,
                 ..succeeded()
             };
             audit_reset(state, headers, &row, outcome).await;
@@ -368,10 +399,11 @@ async fn retry_inner(
             let outcome = AuditOutcome {
                 shard_id,
                 actor: actor.as_deref(),
+                source: surface.source,
                 ..failed(Some(&summary))
             };
             audit_reset(state, headers, &row, outcome).await;
-            Err(Box::new(RetryFailure::Answer(response)))
+            Err(Box::new(RetryFailure::Answer(summary, response)))
         }
     }
 }

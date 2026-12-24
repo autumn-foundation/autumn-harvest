@@ -87,25 +87,25 @@ pub struct WorkflowDetailParams {
 /// open, and to pre-fill the inputs with what was submitted. It shows the
 /// error inline next to the field that caused it.
 #[derive(Debug, Default)]
-pub(super) struct WorkflowActionEcho {
-    pub(super) signal_error: Option<String>,
-    pub(super) signal_name: Option<String>,
-    pub(super) signal_payload: Option<String>,
-    pub(super) reset_error: Option<String>,
-    pub(super) reset_event: Option<String>,
-    pub(super) reset_reason: Option<String>,
-    pub(super) update_error: Option<String>,
-    pub(super) update_name: Option<String>,
-    pub(super) update_payload: Option<String>,
+pub struct WorkflowActionEcho {
+    pub signal_error: Option<String>,
+    pub signal_name: Option<String>,
+    pub signal_payload: Option<String>,
+    pub reset_error: Option<String>,
+    pub reset_event: Option<String>,
+    pub reset_reason: Option<String>,
+    pub update_error: Option<String>,
+    pub update_name: Option<String>,
+    pub update_payload: Option<String>,
     /// The error of a refused agent answer (issue #2972).
-    pub(super) answer_error: Option<String>,
-    pub(super) answer_signal_name: Option<String>,
-    pub(super) answer_payload: Option<String>,
-    pub(super) answer_key: Option<String>,
+    pub answer_error: Option<String>,
+    pub answer_signal_name: Option<String>,
+    pub answer_payload: Option<String>,
+    pub answer_key: Option<String>,
     /// The `<base href>` of a page that renders at an action URL. `None`
     /// means `..`, the base of `/workflows/{id}/<action>`. The answer route
     /// is one segment deeper, so it sets `../..`.
-    pub(super) action_base: Option<&'static str>,
+    pub action_base: Option<&'static str>,
 }
 
 // ---------------------------------------------------------------------------
@@ -113,28 +113,28 @@ pub(super) struct WorkflowActionEcho {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
-pub(super) struct WorkflowCancelForm {
+pub struct WorkflowCancelForm {
     #[serde(default)]
-    pub(super) reason: Option<String>,
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
-pub(super) struct WorkflowPauseForm {
+pub struct WorkflowPauseForm {
     #[serde(default)]
-    pub(super) reason: Option<String>,
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
-pub(super) struct WorkflowTerminateForm {
+pub struct WorkflowTerminateForm {
     #[serde(default)]
-    pub(super) reason: Option<String>,
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
-pub(super) struct WorkflowSignalForm {
-    pub(super) signal_name: String,
+pub struct WorkflowSignalForm {
+    pub signal_name: String,
     #[serde(default)]
-    pub(super) payload: Option<String>,
+    pub payload: Option<String>,
 }
 
 /// The Vantage answer form of an agent wait (issue #2972).
@@ -378,35 +378,35 @@ pub struct DeadLetterListParams {
     // text with a bare 400 before this handler ever runs. That discards
     // every other filter already on the URL.
     #[serde(default)]
-    pub(super) page: Option<String>,
+    pub page: Option<String>,
     #[serde(default)]
-    pub(super) limit: Option<String>,
+    pub limit: Option<String>,
     #[serde(default)]
-    pub(super) workflow_name: Option<String>,
+    pub workflow_name: Option<String>,
     #[serde(default)]
-    pub(super) task_kind: Option<String>,
+    pub task_kind: Option<String>,
     #[serde(default)]
-    pub(super) failed_after: Option<String>,
+    pub failed_after: Option<String>,
     #[serde(default)]
-    pub(super) failed_before: Option<String>,
+    pub failed_before: Option<String>,
     #[serde(default)]
-    pub(super) shard_id: Option<String>,
+    pub shard_id: Option<String>,
     // `refresh` is `String`, not `u64` — same fix as `page`/`limit` above
     // (issue #1604), reusing `parse_refresh_query_field` (issue #1630).
     #[serde(default)]
-    pub(super) refresh: Option<String>,
+    pub refresh: Option<String>,
     #[serde(default)]
-    pub(super) flash: Option<String>,
+    pub flash: Option<String>,
     /// `summary` switches to the root-cause aggregation view (issue #385).
     #[serde(default)]
-    pub(super) view: Option<String>,
+    pub view: Option<String>,
     /// Comma-separated grouping dimensions for the summary view.
     #[serde(default)]
-    pub(super) group_by: Option<String>,
+    pub group_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum DeadLetterTaskKind {
+pub enum DeadLetterTaskKind {
     Activity,
     Workflow,
 }
@@ -422,7 +422,7 @@ impl DeadLetterTaskKind {
         }
     }
 
-    pub(super) const fn as_db_value(self) -> &'static str {
+    pub const fn as_db_value(self) -> &'static str {
         match self {
             Self::Activity => "ACTIVITY",
             Self::Workflow => "WORKFLOW",
@@ -438,12 +438,12 @@ impl DeadLetterTaskKind {
 }
 
 #[derive(Debug, Clone, Default)]
-pub(super) struct DeadLetterUiFilters {
-    pub(super) workflow_name: Option<String>,
-    pub(super) task_kind: Option<DeadLetterTaskKind>,
-    pub(super) failed_after: Option<Timestamp>,
-    pub(super) failed_before: Option<Timestamp>,
-    pub(super) shard_id: Option<i32>,
+pub struct DeadLetterUiFilters {
+    pub workflow_name: Option<String>,
+    pub task_kind: Option<DeadLetterTaskKind>,
+    pub failed_after: Option<Timestamp>,
+    pub failed_before: Option<Timestamp>,
+    pub shard_id: Option<i32>,
 }
 
 impl DeadLetterUiFilters {
@@ -457,11 +457,11 @@ impl DeadLetterUiFilters {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct DeadLetterUiRow {
-    pub(super) shard_id: ShardId,
-    pub(super) dead_letter: DeadLetter,
-    pub(super) workflow_name: Option<String>,
-    pub(super) events: Vec<HarvestEvent>,
+pub struct DeadLetterUiRow {
+    pub shard_id: ShardId,
+    pub dead_letter: DeadLetter,
+    pub workflow_name: Option<String>,
+    pub events: Vec<HarvestEvent>,
 }
 
 // ---------------------------------------------------------------------------
@@ -470,7 +470,7 @@ pub(super) struct DeadLetterUiRow {
 
 pub(super) type ShardWorkerResult = (ShardId, Result<Vec<WorkerRow>, String>);
 
-pub(super) type ShardDeadLetterResult = (ShardId, Result<Vec<DeadLetterUiRow>, String>);
+pub type ShardDeadLetterResult = (ShardId, Result<Vec<DeadLetterUiRow>, String>);
 
 // ---------------------------------------------------------------------------
 // Internal fleet stats computed from the full unfiltered worker list

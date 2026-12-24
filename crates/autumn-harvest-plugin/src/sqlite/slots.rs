@@ -353,7 +353,12 @@ pub fn route_of(method: &axum::http::Method, path: &str) -> SlotRoute {
         {
             SlotRoute::WithStart(decode(name))
         }
-        ["workflows" | "executions", id, ..] | ["dags", _, "runs", id, ..] => id
+        // A Vantage page of one run or one schedule reads its file, as its
+        // JSON route does.
+        ["workflows" | "executions", id, ..]
+        | ["dags", _, "runs", id, ..]
+        | ["ui", "workflows", id, ..]
+        | ["ui", "dags", _, "runs", id, ..] => id
             .parse::<ExecutionId>()
             .map_or(SlotRoute::Control, SlotRoute::Exec),
         [
@@ -367,7 +372,7 @@ pub fn route_of(method: &axum::http::Method, path: &str) -> SlotRoute {
         ["dags", name, "trigger"] if method == axum::http::Method::POST => {
             SlotRoute::DagStart(decode(name))
         }
-        ["admin", "schedules", id, ..] => id
+        ["admin" | "ui", "schedules", id, ..] => id
             .parse::<uuid::Uuid>()
             .map_or(SlotRoute::Control, SlotRoute::Schedule),
         _ => SlotRoute::Control,

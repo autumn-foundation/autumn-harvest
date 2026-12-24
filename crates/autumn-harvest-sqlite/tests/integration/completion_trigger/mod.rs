@@ -266,6 +266,18 @@ impl MetricsRecorder for Capture {
     }
 }
 
+/// Add a gate row to the Harvest file at `path` that no read can decode. So
+/// the gate store of that file stops answering.
+fn break_gate_store(path: &Path) {
+    raw(path)
+        .execute(
+            "INSERT INTO harvest_admission_gates (id, scope_kind, reason, created_at, created_by) \
+             VALUES ('not-a-uuid', 'fleet', 'broken', 0, 'test')",
+            [],
+        )
+        .unwrap();
+}
+
 // ── Fixture ─────────────────────────────────────────────────────────────────
 
 /// A runtime on a file, with a clock and a metrics capture.

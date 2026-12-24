@@ -1461,8 +1461,7 @@ clear skips it. A file that fails is an unavailable shard of a
 type-defaults report. A baseline that misses a file answers `503`. An
 override that misses a file answers the Postgres `207` with
 `shard_errors`, or `503` when no file takes it. Both backends build that
-answer with one helper. The circuit forces still write the control
-file only in slot mode. Tests: the
+answer with one helper. Tests: the
 `admin_write_parity` module of the slot suite,
 `a_front_type_default_change_reaches_every_slot_file` and
 `a_front_pacing_write_reaches_every_slot_file`.
@@ -1527,7 +1526,8 @@ reads the gates of the control file through `FileGateStore`, beside its
 own gates. No gate is copied into a file. A slot file matches a `shard_id`
 gate with its slot. A store that does not answer fails closed as on
 Postgres: a fresh start is refused with the sentinel gate, a schedule fire
-stays due, and a throttle fire, a completion trigger and its relay go on.
+stays due, and a throttle fire, a completion trigger and its relay match
+the gates of the last good read of the store.
 Tests: the `gate_parity` module of the slot suite,
 `a_front_gate_blocks_a_front_start_in_a_slot_file`,
 `a_control_gate_blocks_a_start_in_each_tenant_file`, and the gate store
@@ -1555,6 +1555,50 @@ no change. Tests: `a_standby_decodes_an_encoded_override_input`,
 `a_remote_task_whose_headers_do_not_decode_fails_only_its_attempt`,
 `a_handoff_input_that_does_not_decode_keeps_the_dispatcher_list_whole` and
 `a_token_whose_input_does_not_decode_still_settles_in_slot_mode`.
+
+**One process keeps one set of circuit breakers in slot mode.** Each
+SQLite runtime built its own breaker registry. So a force through the
+admin route held the control file only, and a trip in one slot file did
+not show on the read route. A Postgres worker process keeps one registry
+for all of its shards. The control file and each slot file of one process
+now share one registry through `SqliteRuntime::share_circuit_breakers`. A
+slot file that opens later takes it too. A force and a trip stay in the
+memory of one process, as on Postgres. Tests: the `circuit_parity` module
+of the slot suite,
+`a_front_force_holds_an_activity_in_a_slot_file_of_the_driver_process`
+and the shared registry tests of the SQLite circuit breaker suite.
+
+**The slot fan-out writes have failure-path tests.** One slot file
+refuses a pacing override, and the answer is the Postgres `207` that names
+its shard. One slot file refuses a run-defaults recompute, and the report
+names it as an unavailable shard. One slot file that cannot open fails a
+calendar create with `503`. Tests: the `fanout_failure_parity` module of
+the slot suite.
+
+**Vantage serves the schedule, DAG, timeline and dead-letter pages on
+SQLite.** The SQLite plugin served only the run list and the run page.
+It now serves the schedule list with its filters, bulk actions, pause,
+resume, delete, trigger-now and preview, the DAG list, detail and retry
+flow, the run timeline, and the dead-letter list and summary. The run page
+has the cancel, terminate, pause, resume and signal forms. Each page
+renders with the Postgres render function. A form post passes the
+same-origin check, the mutation gate and the admin gates of the Postgres
+router. Tests: the `ui_parity` suites of `sqlite_plugin` and
+`sqlite_plugin_slots`.
+
+**A gate store that stops answering keeps its last gates.** A throttle
+fire, a completion trigger start and its outbox relay go on when the
+control file does not answer. They matched the gates of their own file
+only, so a fleet gate of the control file did not bind them. A Postgres
+replica matches the gates of its last good cache load in that case.
+`FileGateStore` now keeps the gates of its last good read, and
+`GateStore::last_gates` returns them. These producers match those gates
+when a read fails. A store that never answered has no last read, as a
+Postgres cache that never loaded is empty. Tests:
+`an_unread_gate_store_holds_a_throttle_fire_with_its_last_gates`,
+`a_gate_store_that_never_answered_lets_a_throttle_fire_go_on`,
+`an_unread_gate_store_blocks_the_target_start_with_its_last_gates` and
+`an_unread_gate_store_blocks_a_relayed_start_with_its_last_gates`.
 
 **A converged schedule upsert writes nothing on SQLite.** Postgres
 registration compares the decoded schedule input and skips a write that

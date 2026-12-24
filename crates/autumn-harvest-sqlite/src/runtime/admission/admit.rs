@@ -787,7 +787,8 @@ impl SqliteRuntime {
         };
         let tx = self.conn.transaction()?;
         // The fire meets the gate, as the Postgres throttle scanner does. A
-        // matching gate holds the row for a later fire and drops nothing.
+        // matching gate holds the row for a later fire and drops nothing. A
+        // store that does not answer gives the gates of its last good read.
         let owner = self
             .workflow_policies
             .get(&row.workflow_name)

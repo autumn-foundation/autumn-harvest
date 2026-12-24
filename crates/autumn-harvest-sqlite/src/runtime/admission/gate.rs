@@ -9,8 +9,8 @@
 //!   too, the control file. Each other file of the fleet reads the gates of
 //!   that file through a [`GateStore`], and the gates of its own file.
 //! - Each start producer reads the active gates in its start transaction.
-//!   This backend keeps no gate cache, so a create or a lift binds on the
-//!   next start.
+//!   So a create or a lift binds on the next start. A [`GateStore`] keeps
+//!   the gates of its last good read, for a read that fails.
 //! - The match is [`check_admission`], the Postgres rule. A run on this
 //!   backend has the queue `default`. Its shard is the slot of a slot file,
 //!   else 0. The owner is the `owner` of the registered type.
@@ -146,17 +146,35 @@ pub trait GateStore: Send + Sync {
     /// Returns an error when the store does not answer. The producer then
     /// fails closed. See [`OnUnread`].
     fn active_gates(&self, at_micros: i64) -> SqliteResult<Vec<AdmissionGate>>;
+
+    /// The gates of the last call of [`active_gates`](Self::active_gates)
+    /// that answered, oldest first. Empty before the first such call.
+    ///
+    /// A producer with [`OnUnread::Proceed`] matches these gates when the
+    /// store does not answer. The Postgres `check_cached` matches the last
+    /// cached gates the same way. The match checks the expiry again, so a
+    /// gate that expires after the read does not match.
+    fn last_gates(&self) -> Vec<AdmissionGate>;
 }
 
 /// A [`GateStore`] that reads the gates of another Harvest file, read only.
 ///
 /// It keeps one reader and opens it again after a failed read. A missing
 /// file does not answer, so each producer fails closed until the file is
-/// back. The runtime reads the store on its driver thread, so the read is
-/// synchronous.
+/// back. The store also keeps the gates of its last read that answered,
+/// for [`GateStore::last_gates`]. The runtime reads the store on its driver
+/// thread, so the read is synchronous.
 pub struct FileGateStore {
     path: PathBuf,
-    reader: Mutex<Option<crate::SqliteReader>>,
+    state: Mutex<FileGateState>,
+}
+
+/// The reader of a [`FileGateStore`] and the gates of its last good read.
+/// One lock holds both, so an older read never replaces a newer one.
+#[derive(Default)]
+struct FileGateState {
+    reader: Option<crate::SqliteReader>,
+    last: Vec<AdmissionGate>,
 }
 
 impl std::fmt::Debug for FileGateStore {
@@ -173,23 +191,33 @@ impl FileGateStore {
     pub fn new(path: impl AsRef<Path>) -> Self {
         Self {
             path: path.as_ref().to_path_buf(),
-            reader: Mutex::new(None),
+            state: Mutex::new(FileGateState::default()),
         }
     }
 }
 
 impl GateStore for FileGateStore {
     fn active_gates(&self, at_micros: i64) -> SqliteResult<Vec<AdmissionGate>> {
-        let mut slot = self.reader.lock().unwrap_or_else(PoisonError::into_inner);
-        let reader = match slot.take() {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let reader = match state.reader.take() {
             Some(reader) => reader,
             None => crate::SqliteReader::open(&self.path)?,
         };
         let gates = read_gates(&reader.conn, Some(at_micros))?;
         // A failed read drops the reader above, so the next read opens again.
-        *slot = Some(reader);
-        drop(slot);
+        // It also keeps the last gates, so a producer can still match them.
+        state.reader = Some(reader);
+        state.last.clone_from(&gates);
+        drop(state);
         Ok(gates)
+    }
+
+    fn last_gates(&self) -> Vec<AdmissionGate> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last
+            .clone()
     }
 }
 
@@ -199,8 +227,9 @@ pub(in crate::runtime) enum OnUnread {
     /// Refuse the start with the sentinel gate, so the caller retries. A
     /// fresh admission does this, as Postgres `GateMode::Check` does.
     Refuse,
-    /// Match the gates of the own file only, and go on. Admitted work that
-    /// cannot retry does this, as Postgres `GateMode::CheckCached` does.
+    /// Match the gates of the own file and the [`GateStore::last_gates`] of
+    /// the store, and go on. Admitted work that cannot retry does this. The
+    /// Postgres `GateMode::CheckCached` matches its cached gates the same way.
     Proceed,
     /// Fail the pass, so its work stays due for the next pass. The schedule
     /// tick does this, as the Postgres tick skips itself.
@@ -328,7 +357,7 @@ pub(in crate::runtime) fn blocking_gate(
                 );
                 match on_unread {
                     OnUnread::Refuse => return Ok(Some(unread_gate())),
-                    OnUnread::Proceed => {}
+                    OnUnread::Proceed => gates.extend(store.last_gates()),
                     OnUnread::Fail => return Err(error),
                 }
             }
