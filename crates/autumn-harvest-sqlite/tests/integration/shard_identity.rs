@@ -632,6 +632,46 @@ async fn a_child_of_another_slot_writes_only_its_row_to_the_parent_file() {
     .await;
 }
 
+/// An erasure of a parent cannot reach a child in another slot file. It
+/// names the child as a failure, as a Postgres erasure with no pool for the
+/// target shard does. It never reports the child as erased or clean.
+#[tokio::test]
+async fn an_erasure_names_a_child_in_another_slot_file_as_a_failure() {
+    let (_dir, path) = temp_db();
+    let mut rt = claimed(&path);
+    rt.set_shard_router(Some(fleet_router()));
+    rt.set_fleet_occupancy(Some(Arc::new(NobodyElse(fleet_router()))));
+    let parent = rt.start_workflow("slot_pinned_parent", json!(1)).unwrap();
+    drive(&mut rt, parent).await;
+    let child = child_of(&rt, parent).expect("the parent records its child");
+    rt.terminate(parent, "operator stop").unwrap();
+    assert_replays(
+        "terminated parent of a cross-slot child",
+        rt.load_history(parent).unwrap(),
+        "slot_pinned_parent",
+    )
+    .await;
+
+    let outcome = rt.erase_workflow_payloads(parent, "DSR-1").unwrap();
+    assert!(outcome.execution_row_scrubbed, "{outcome:?}");
+    assert!(outcome.children.is_empty(), "{outcome:?}");
+    let failure = outcome
+        .failures
+        .iter()
+        .find(|failure| failure.execution_id == child.to_string())
+        .unwrap_or_else(|| panic!("the child is a failure: {outcome:?}"));
+    assert!(
+        failure.reason.contains("child is on shard 0"),
+        "{}",
+        failure.reason
+    );
+    assert_eq!(
+        cross_slot_rows(&path),
+        vec![(child.to_string(), 0, "PENDING_START".to_owned())],
+        "the relay still needs the row"
+    );
+}
+
 /// With no fleet, a child of another slot fails its cycle closed. The
 /// parent records nothing and waits, as a Postgres worker with no pool for
 /// the target shard does. Its history holds only its start, so it has no
