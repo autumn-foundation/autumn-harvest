@@ -115,6 +115,32 @@ async fn xdetached_parent(ctx: &WorkflowContext, slot: i32) -> Result<Value, Str
     Ok(json!("parent done"))
 }
 
+/// Spawns a detached `xchild_forever` grandchild that its close cancels,
+/// then completes with its input. Its close cascades, so the cascade event
+/// trails its terminal event.
+#[workflow]
+async fn xchild_detaching(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    ctx.spawn_child_workflow_detached_raw(
+        "xchild_forever",
+        json!(1),
+        ParentClosePolicy::RequestCancel,
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(json!({ "done": input }))
+}
+
+/// Awaits one `xchild_detaching` child pinned to the slot `slot`.
+#[workflow]
+async fn xdetaching_parent(ctx: &WorkflowContext, slot: i32) -> Result<Value, String> {
+    ctx.spawn_child_workflow_raw_placed(
+        "xchild_detaching",
+        json!(slot),
+        &ChildPlacement::Shard(ShardId::new(slot)),
+    )
+    .await
+    .map_err(|error| error.to_string())
+}
+
 /// The workflows of this module, for the plugin of the slot tests.
 pub fn workflows() -> Vec<WorkflowInfo> {
     vec![
@@ -126,6 +152,8 @@ pub fn workflows() -> Vec<WorkflowInfo> {
         xpinned_parent_info(),
         xracing_parent_info(),
         xdetached_parent_info(),
+        xchild_detaching_info(),
+        xdetaching_parent_info(),
     ]
 }
 
@@ -421,6 +449,38 @@ async fn cancel_and_parent_close_cascade_cross_the_boundary() {
     assert_eq!(cross_slot_rows(&host.slot_file(slot(HOME))), Vec::new());
     replays(&host, &closer, xdetached_parent_info()).await;
     replays(&host, &orphan.to_string(), xchild_forever_info()).await;
+    host.close_all().await;
+}
+
+/// A child in another slot file whose close cascades to a live detached
+/// grandchild still gives its parent its output. Twin of the Postgres
+/// `an_awaited_cross_shard_child_with_a_live_detached_grandchild_delivers_its_output`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_awaited_cross_slot_child_with_a_live_detached_grandchild_delivers_its_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 2, None);
+    let parent_id = id_on(2, "xdetaching_parent", slot(HOME), "grandchild");
+    let parent = start(&host.client, "xdetaching_parent", &parent_id, json!(AWAY)).await;
+
+    assert_eq!(
+        completed(&host.client, &parent).await,
+        json!({ "done": AWAY })
+    );
+    let child = started_children(&host.client, &parent).await[0];
+    assert_eq!(child.shard(), slot(AWAY));
+    let child_events = events_of(&host.client, &child.to_string()).await;
+    assert_eq!(
+        child_events.last().map(|event| event["type"].clone()),
+        Some(json!("ChildWorkflowCascadeApplied")),
+        "the cascade event trails the terminal of the child"
+    );
+    assert_eq!(
+        count_of(&host.client, &parent, "ChildWorkflowCompleted").await,
+        1
+    );
+    assert_eq!(cross_slot_rows(&host.slot_file(slot(HOME))), Vec::new());
+    replays(&host, &parent, xdetaching_parent_info()).await;
+    replays(&host, &child.to_string(), xchild_detaching_info()).await;
     host.close_all().await;
 }
 

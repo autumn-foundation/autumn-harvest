@@ -1491,7 +1491,7 @@ pub fn load_history_with_codecs(
 /// Only a run that ends with `WorkflowContinuedAsNew` has one. A reuse-policy
 /// seal shares the `CONTINUED_AS_NEW` state but writes no such event.
 pub fn successor_of(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<Option<ExecutionId>> {
-    Ok(match last_event(conn, exec_id)? {
+    Ok(match terminal_event(conn, exec_id)? {
         Some(WorkflowEvent::WorkflowContinuedAsNew { new_exec_id, .. }) => Some(new_exec_id),
         _ => None,
     })
@@ -1513,21 +1513,38 @@ pub fn successor(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<Option
 /// The retry that the failed `exec_id` started, if any (issue #2029). Only a
 /// run that ends with `WorkflowRetryScheduled` has one.
 pub fn retry_of(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<Option<ExecutionId>> {
-    Ok(match last_event(conn, exec_id)? {
+    Ok(match terminal_event(conn, exec_id)? {
         Some(WorkflowEvent::WorkflowRetryScheduled { retry_exec_id, .. }) => Some(retry_exec_id),
         _ => None,
     })
 }
 
-pub fn last_event(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<Option<WorkflowEvent>> {
-    let last: Option<String> = conn
-        .prepare_cached(
-            "SELECT harvest_decode_event(event_json) FROM harvest_events \
-             WHERE exec_id = ?1 ORDER BY seq DESC LIMIT 1",
-        )?
+/// The read of [`terminal_event`]. Its type list is
+/// [`RUN_END_EVENT_TYPES`](autumn_harvest::event::RUN_END_EVENT_TYPES), and a
+/// unit test holds the two equal.
+const TERMINAL_EVENT_SQL: &str = "SELECT harvest_decode_event(event_json) FROM harvest_events \
+     WHERE exec_id = ?1 AND json_extract(event_json, '$.type') IN \
+     ('WorkflowCompleted', 'WorkflowFailed', 'WorkflowCancelled', 'WorkflowContinuedAsNew', \
+     'WorkflowResetTerminated', 'WorkflowExecutionTimedOut', 'WorkflowRetryScheduled') \
+     ORDER BY seq DESC LIMIT 1";
+
+/// The last event of `exec_id` that ends the run, decoded. See
+/// [`WorkflowEvent::ends_run`].
+///
+/// A close appends `ChildWorkflowCascadeApplied` after the terminal, one for
+/// each live detached child. So the last row is not always the terminal.
+/// The filter reads the `type` key, which the codec and an erasure leave in
+/// clear. The scan walks the primary key back from the newest row, and stops
+/// at the first match.
+pub fn terminal_event(
+    conn: &Connection,
+    exec_id: ExecutionId,
+) -> SqliteResult<Option<WorkflowEvent>> {
+    let event: Option<String> = conn
+        .prepare_cached(TERMINAL_EVENT_SQL)?
         .query_row(params![exec_id.to_string()], |row| row.get(0))
         .optional()?;
-    Ok(last.map(|json| serde_json::from_str(&json)).transpose()?)
+    Ok(event.map(|json| serde_json::from_str(&json)).transpose()?)
 }
 
 /// True if history already holds an `ActivityScheduled` for `activity_id`.
@@ -1987,6 +2004,80 @@ mod tests {
         assert_eq!(
             pending_timer_arms(&[started(), cancelled(), started()], "x"),
             1
+        );
+    }
+
+    /// The terminal read skips the cascade records that a close appends
+    /// after the terminal, and its type list is the core list.
+    #[test]
+    fn terminal_event_skips_trailing_cascade_events() {
+        use autumn_harvest::ExecutionId;
+        use autumn_harvest::event::RUN_END_EVENT_TYPES;
+        use autumn_harvest::types::ParentClosePolicy;
+        use serde_json::json;
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::schema::SCHEMA).unwrap();
+        crate::codec::install_identity(&conn).unwrap();
+        let exec = ExecutionId::new();
+        super::insert_execution(&conn, exec, "wf", "order-1", &json!(1)).unwrap();
+        assert!(super::terminal_event(&conn, exec).unwrap().is_none());
+
+        super::append_event(&conn, exec, &started()).unwrap();
+        assert!(
+            super::terminal_event(&conn, exec).unwrap().is_none(),
+            "a live run has no terminal"
+        );
+        let completed = WorkflowEvent::WorkflowCompleted {
+            output: json!({ "done": 1 }),
+        };
+        super::append_event(&conn, exec, &completed).unwrap();
+        for policy in [
+            ParentClosePolicy::RequestCancel,
+            ParentClosePolicy::Terminate,
+        ] {
+            super::append_event(
+                &conn,
+                exec,
+                &WorkflowEvent::ChildWorkflowCascadeApplied {
+                    child_id: ExecutionId::new(),
+                    policy,
+                    action: "request_cancel".to_string(),
+                },
+            )
+            .unwrap();
+        }
+        let terminal = super::terminal_event(&conn, exec).unwrap();
+        assert!(
+            matches!(
+                &terminal,
+                Some(WorkflowEvent::WorkflowCompleted { output }) if *output == json!({ "done": 1 })
+            ),
+            "{terminal:?}"
+        );
+
+        let listed = RUN_END_EVENT_TYPES
+            .iter()
+            .map(|name| format!("'{name}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert!(
+            super::TERMINAL_EVENT_SQL.contains(&format!("IN ({listed})")),
+            "the SQL list matches the core list: {}",
+            super::TERMINAL_EVENT_SQL
+        );
+
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", super::TERMINAL_EVENT_SQL))
+            .unwrap()
+            .query_map([exec.to_string()], |row| row.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            plan,
+            ["SEARCH harvest_events USING INDEX sqlite_autoindex_harvest_events_1 (exec_id=?)"],
+            "the read walks the key of the run, with no sort"
         );
     }
 

@@ -3011,6 +3011,12 @@ of the Postgres `cross_shard_child` module:
 - A terminal child gives the same parent event as a close in one file. The
   parent file writes it and deletes the row in one transaction. A due
   child deadline fires first, so a late child loses to it.
+- The relay reads the last event of the child whose type ends a run, not
+  the last row. A close that cascades to a live detached grandchild
+  appends `ChildWorkflowCascadeApplied` after the terminal. So the output,
+  the typed failure and the cancel or terminate reason still reach the
+  parent. The Postgres relay reads the output column and the
+  `WorkflowFailed` event, so it has the same result.
 - A race loser in another file gets a cancel request on its row. The relay
   ends it in its file with the race reason. A detached child gets the
   parent-close cascade there, and the parent records
