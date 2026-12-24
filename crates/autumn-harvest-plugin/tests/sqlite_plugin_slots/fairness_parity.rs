@@ -2,8 +2,8 @@
 //!
 //! Each file keeps its own weights, as each Postgres shard does. A weight
 //! write reaches each file. A file that misses the write makes the answer a
-//! `207` that names the file, and the audit row `failed`, as a Postgres
-//! shard that misses the write does.
+//! `207` that names the file. It also makes the audit row `failed`. A
+//! Postgres shard that misses the write does the same.
 
 use super::*;
 

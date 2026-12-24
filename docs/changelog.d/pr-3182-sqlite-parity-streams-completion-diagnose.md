@@ -1531,7 +1531,9 @@ stays due, and a throttle fire, a completion trigger and its relay go on.
 Tests: the `gate_parity` module of the slot suite,
 `a_front_gate_blocks_a_front_start_in_a_slot_file`,
 `a_control_gate_blocks_a_start_in_each_tenant_file`, and the gate store
-tests of the SQLite admission and completion trigger suites.
+tests of the SQLite admission and completion trigger suites. With
+`[database.fleet.ownership]` each host keeps its own control file, so a
+gate binds the slot files of its own host only.
 
 **The fairness weight writes use the shared fan-out.** The weight set and
 clear routes had their own loop over the files. They now run on

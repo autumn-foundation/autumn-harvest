@@ -910,7 +910,10 @@ goes through the control inbox, and the owner applies it. A redelivery of
 the message starts no second run. The HTTP start routes still answer `421`.
 
 The control Harvest file does not move with a slot. Each host drives the
-control file of its own volume (#2948).
+control file of its own volume (#2948). So an admission gate binds the
+slot files that the host of its control file drives. Postgres keeps one
+gate store for every shard. Create a gate on each host until the control
+file moves.
 
 A fork or a rerun with a caller-chosen `workflow_id` reads every other slot
 file for a live run of that key, as Postgres reads every other shard. A slot

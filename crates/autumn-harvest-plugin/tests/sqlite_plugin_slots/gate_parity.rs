@@ -216,9 +216,9 @@ async fn a_scoped_control_gate_blocks_only_its_type_in_a_slot_file() {
     host.close_all().await;
 }
 
-/// A gate blocks the code schedule of a slot file: no fire starts a run
-/// while the gate holds, and the next fire after the lift starts one. Twin
-/// of the Postgres scheduler gate check.
+/// A gate blocks the code schedule of a slot file. No fire starts a run
+/// while the gate holds. The next fire after the lift starts one. Twin of
+/// the Postgres scheduler gate check.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_control_gate_holds_the_code_schedule_of_a_slot_file() {
     const N: u32 = 4;
