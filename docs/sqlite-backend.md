@@ -2390,8 +2390,13 @@ The worker decodes the input and the checkpoint after its claim, so the
 body gets the plain values. A cell that does not decode fails the attempt
 with `PayloadDecodeFailed`, and the body never runs. The retry policy then
 applies, as on Postgres. A remote task carries the stored cells, and the
-serving process decodes them in the same way. The dispatcher list of the
-external handoffs decodes each input.
+serving process decodes them in the same way. The publish decodes the
+context headers of each run. A header cell that does not decode fails the
+attempt of its task with `PayloadDecodeFailed`, as on Postgres, and the
+other tasks of the pass still go. The dispatcher list of the external
+handoffs decodes each input. An input that does not decode keeps its stored
+envelope, with a warning, so one row never fails the list. Its token still
+settles.
 `SqliteRuntime::stored_external_handoffs` keeps the stored cell for an
 operator read. The stack decodes the input and the checkpoint of each
 pending activity under the read-path gate, as on Postgres.

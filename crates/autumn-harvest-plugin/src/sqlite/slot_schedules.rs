@@ -218,6 +218,10 @@ pub fn sync_control_schedules(
 /// the same state. Returns `false`, and loads nothing, while the handoff is
 /// not complete. The [module docs](self) say when it is.
 ///
+/// The read decodes with the codecs of `registry`, as the driving process
+/// does. So an override input that the column encoding stored as an
+/// envelope reads as plaintext.
+///
 /// # Errors
 ///
 /// Returns a message when the read fails. The caller then waits, as for an
@@ -227,8 +231,12 @@ pub fn load_when_complete(
     control: &std::path::Path,
     registry: &Registry,
 ) -> Result<bool, String> {
-    let state = autumn_harvest_sqlite::SqliteReader::open(control)
-        .and_then(|reader| reader.schedule_handoff_state())
+    let state = super::open_reader(control, registry)
+        .and_then(|reader| {
+            reader
+                .schedule_handoff_state()
+                .map_err(|error| error.to_string())
+        })
         .map_err(|error| format!("cannot read the moved schedules of the control file: {error}"))?;
     // A row to move means that a move has not committed yet.
     let unmoved = state
@@ -331,6 +339,7 @@ mod tests {
 
     use autumn_harvest::canary::CANARY_WORKFLOW_NAME_PREFIX;
     use autumn_harvest::policy::{Schedule, WorkflowSchedule};
+    use autumn_harvest::schedule_patch::WorkflowSchedulePatch;
 
     use autumn_harvest::shard::ShardRouter;
     use autumn_harvest::types::ShardId;
@@ -430,6 +439,61 @@ mod tests {
             .expect("a loaded set")
             .expect("the handoff of report");
         assert!(handoff.paused);
+    }
+
+    /// The codecs of the app: an AES-256-GCM key `k1`, with column encoding
+    /// on.
+    fn keyed_column_codecs() -> autumn_harvest::payload_codec::PayloadCodecs {
+        use autumn_harvest::aead_codec::{AeadCodec, DataKey};
+        let codecs = autumn_harvest::payload_codec::PayloadCodecs::default();
+        let key = DataKey::from_bytes(&[0x11; 32]).expect("key");
+        AeadCodec::new("k1", &key)
+            .expect("codec")
+            .register_with(&codecs)
+            .expect("register");
+        codecs.set_active_key("k1").expect("activate k1");
+        codecs.set_column_encoding(true);
+        codecs
+    }
+
+    /// The override input of a moved schedule holds an envelope of a keyed
+    /// codec. The standby reads the handoff with the codecs of the app, so
+    /// the handoff loads and the input reads as plaintext.
+    #[test]
+    fn a_standby_decodes_an_encoded_override_input() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let control = dir.path().join("control.db");
+        let codecs = keyed_column_codecs();
+        let registry = Registry {
+            codecs: codecs.clone(),
+            ..registry(true)
+        };
+        let mut owner = control_with_a_paused_row(&control, false);
+        owner.set_payload_codecs(codecs).expect("the codecs");
+        let patch = WorkflowSchedulePatch {
+            input: Some(serde_json::json!(41)),
+            ..WorkflowSchedulePatch::default()
+        };
+        owner
+            .set_schedule_override("report", &patch, "ops", None)
+            .expect("the override");
+        sync_control_schedules(&mut owner, &registry, &carried()).expect("the move");
+        // A reader with the identity codecs only cannot decode the stored
+        // input, so the handoff holds it as an envelope.
+        let identity = autumn_harvest_sqlite::SqliteReader::open(&control)
+            .and_then(|reader| reader.schedule_handoff_state());
+        assert!(
+            identity.is_err(),
+            "the handoff holds the override input in clear"
+        );
+        let standby = carried();
+        assert_eq!(load_when_complete(&standby, &control, &registry), Ok(true));
+        let handoff = standby
+            .for_slot("report", SLOT)
+            .expect("a loaded set")
+            .expect("the handoff of report");
+        let over = handoff.over.expect("the override of report");
+        assert_eq!(over.fields.input, Some(serde_json::json!(41)));
     }
 
     #[test]

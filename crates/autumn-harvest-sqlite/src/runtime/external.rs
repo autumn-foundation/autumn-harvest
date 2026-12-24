@@ -275,11 +275,13 @@ impl SqliteRuntime {
     /// A dispatcher polls [`ExternalHandoffFilter::pending`], narrowed to its
     /// activity name. Rows come by deadline first, then by the newest update,
     /// then by token, as on Postgres. Each row carries the activity input.
+    /// An input that the codecs cannot decode keeps its stored envelope, so
+    /// one row never fails the read. Its token still settles.
     ///
     /// # Errors
     ///
     /// Returns a persistence error, or [`SqliteError::Corrupt`] for a row
-    /// that does not decode.
+    /// that does not parse.
     pub fn list_external_handoffs(
         &self,
         filter: &ExternalHandoffFilter,

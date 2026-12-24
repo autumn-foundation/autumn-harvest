@@ -1539,6 +1539,22 @@ clear routes had their own loop over the files. They now run on
 `write_every_file`, as the other admin writes do. The answers do not
 change. Test: `a_weight_write_that_misses_a_slot_file_is_partial`.
 
+**One undecodable codec cell no longer stalls a whole read.** A slot
+standby read the schedule handoff with identity codecs only. An encoded
+override input then failed each read, and the slot files never opened.
+The standby now reads with the codecs of the app. The remote task publish
+decoded the headers of each run inside one transaction. One run whose
+headers did not decode rolled the whole pass back. That cell now fails
+the attempt of its own task with `PayloadDecodeFailed`, as on Postgres.
+The dispatcher list of the external handoffs failed on one input that did
+not decode. That input now keeps its stored envelope, with a warning. The
+slot token probe reads the stored handoff, so such a token settles. The
+Postgres paths decode per task and read no handoff input, so they needed
+no change. Tests: `a_standby_decodes_an_encoded_override_input`,
+`a_remote_task_whose_headers_do_not_decode_fails_only_its_attempt`,
+`a_handoff_input_that_does_not_decode_keeps_the_dispatcher_list_whole` and
+`a_token_whose_input_does_not_decode_still_settles_in_slot_mode`.
+
 **One process keeps one set of circuit breakers in slot mode.** Each
 SQLite runtime built its own breaker registry. So a force through the
 admin route held the control file only, and a trip in one slot file did

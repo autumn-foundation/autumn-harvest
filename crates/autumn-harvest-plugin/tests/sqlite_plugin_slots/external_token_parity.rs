@@ -186,3 +186,48 @@ async fn an_unknown_token_answers_404_in_slot_mode() {
     }
     host.close_all().await;
 }
+
+/// A handoff input that the codecs here cannot decode does not hide its
+/// token. The settle needs no input, so the token still settles, as in
+/// single-file mode and on Postgres.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_whose_input_does_not_decode_still_settles_in_slot_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    let target = slot(8192);
+    let exec = start(
+        &host.client,
+        "slot_approval",
+        &id_on(4, "slot_approval", target, "undecodable"),
+        json!(4),
+    )
+    .await;
+    let token = token_of(&host.client, &exec).await;
+    let foreign = json!({
+        autumn_harvest::payload_codec::CODEC_ENVELOPE_KEY: {
+            "codec_id": "cc-gone",
+            "data": "AAAA"
+        }
+    });
+    let file = rusqlite::Connection::open(host.slot_file(target)).unwrap();
+    file.busy_timeout(Duration::from_secs(10)).unwrap();
+    let changed = file
+        .execute(
+            "UPDATE harvest_external_tasks SET input_json = ?1 WHERE token = ?2",
+            [foreign.to_string(), token.clone()],
+        )
+        .unwrap();
+    assert_eq!(changed, 1, "the handoff row of {token}");
+    drop(file);
+
+    let (status, ack) = post(
+        &host.client,
+        &format!("/harvest/activities/external/{token}/complete"),
+        &json!({ "output": "yes" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{ack}");
+    assert_eq!(ack["status"], "completed", "{ack}");
+    assert_eq!(output_of(&host.client, &exec).await, json!("ok:\"yes\""));
+    host.close_all().await;
+}
