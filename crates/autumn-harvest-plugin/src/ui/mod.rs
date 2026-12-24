@@ -63,6 +63,8 @@ pub(crate) use forms::{
     ShardWorkerResult, WorkerListParams, WorkflowActionEcho, WorkflowCancelForm, WorkflowPauseForm,
     WorkflowSignalForm, WorkflowTerminateForm,
 };
+#[cfg(feature = "sqlite")]
+pub(crate) use gates::{GATE_LIFT_UI_ROUTE, GATE_LIST_FROM_LIFT, render_gates_page};
 pub use router::harvest_ui_router;
 #[cfg(feature = "sqlite")]
 pub(crate) use schedule_actions::{
@@ -88,6 +90,8 @@ pub(crate) use workflow_actions::{
 };
 #[cfg(feature = "sqlite")]
 pub(crate) use workflow_detail_render::{OperatorForms, render_operator_actions};
+#[cfg(feature = "sqlite")]
+pub(crate) use workflow_list::live_script;
 
 const DEFAULT_PAGE_SIZE: i64 = 25;
 

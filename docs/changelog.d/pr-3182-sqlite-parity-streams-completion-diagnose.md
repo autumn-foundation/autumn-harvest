@@ -1621,5 +1621,8 @@ becomes ciphertext at the next registration on Postgres too. Tests:
 the Postgres page: the fleet banner, the filters, the stale flag and the
 paused queue banner. The banner reads the holds of each file. The Postgres
 handler and the SQLite handler call one shared page builder. The SQLite run
-list links to the workers page, as the Postgres navigation does. Tests: the
-workers tests of the `ui_parity` suite of `sqlite_plugin`.
+list links to the workers page, as the Postgres navigation does. The gates
+page `ui/admin/gates` now serves too. Its lift form lifts a gate, writes the
+Postgres audit row and goes back to the list. `ui/assets/live.js` serves the
+live refresh script. Tests: the workers, gate and live script tests of the
+`ui_parity` suite of `sqlite_plugin`.

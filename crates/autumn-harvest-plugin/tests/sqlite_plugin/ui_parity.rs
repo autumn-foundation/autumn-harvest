@@ -1225,8 +1225,11 @@ async fn live_script_asset_is_served() {
         Some("text/javascript; charset=utf-8")
     );
     assert_eq!(response.header("x-content-type-options"), Some("nosniff"));
-    assert!(!response.body.is_empty());
+    assert_ne!(response.body.len(), 0);
 }
+
+/// The audit route of the lift form.
+const GATE_LIFT_ROUTE: &str = "POST /ui/admin/gates/{id}/lift";
 
 /// Create a gate on `ui_payment` through the JSON route. Return its id.
 async fn create_gate(client: &TestClient, reason: &str) -> String {
@@ -1259,8 +1262,8 @@ async fn ui_gates_page_lists_an_active_gate_and_lifts_it() {
     );
 
     let id = create_gate(&client, "payments freeze").await;
-    let listed = get(&client, "/ui/admin/gates").await;
-    assert_eq!(listed.status, 200, "{listed:?}");
+    let page = get(&client, "/ui/admin/gates").await;
+    assert_eq!(page.status, 200, "{page:?}");
     for needle in [
         "Admission Gates",
         "payments freeze",
@@ -1270,7 +1273,7 @@ async fn ui_gates_page_lists_an_active_gate_and_lifts_it() {
         "ACTIVE",
         &format!("gates/{id}/lift"),
     ] {
-        assert!(listed.text.contains(needle), "{needle}: {listed:?}");
+        assert!(page.text.contains(needle), "{needle}: {page:?}");
     }
 
     let lifted = post_form(&client, &format!("/ui/admin/gates/{id}/lift"), "").await;
@@ -1289,7 +1292,7 @@ async fn ui_gates_page_lists_an_active_gate_and_lifts_it() {
         .iter()
         .find(|row| row["target_id"] == id.as_str())
         .unwrap_or_else(|| panic!("no lift audit row: {rows:?}"));
-    assert_eq!(row["route_or_command"], "POST /ui/admin/gates/{id}/lift");
+    assert_eq!(row["route_or_command"], GATE_LIFT_ROUTE);
     assert_eq!(row["source"], "ui", "{row}");
     assert_eq!(row["actor"], "ui", "{row}");
     assert_eq!(row["status"], "succeeded", "{row}");
