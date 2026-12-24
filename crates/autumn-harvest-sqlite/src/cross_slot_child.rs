@@ -262,8 +262,9 @@ pub(crate) fn has_parent(conn: &Connection, parent: ExecutionId) -> SqliteResult
         .query_row(params![parent.to_string()], |row| row.get(0))?)
 }
 
-/// One due row as the query reads it: the child, the parent, the type, the
-/// status, the cancel flag and reason, the policy and the parent state.
+/// One due row as the query reads it. It holds the child, the parent and the
+/// type. Then come the status, the cancel flag, the reason, the policy and
+/// the parent state.
 type DueRow = (
     String,
     String,
