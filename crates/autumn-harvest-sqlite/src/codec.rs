@@ -413,6 +413,32 @@ pub fn decode_value(
     Ok(serde_json::from_str(&text)?)
 }
 
+/// [`decode_value`], with a cell that does not decode kept apart from a
+/// persistence error.
+///
+/// The inner `Err` holds the error text of the codec function. A read that
+/// lists many rows uses it, so one cell does not fail the whole read.
+///
+/// # Errors
+///
+/// Returns a persistence error that is not an error of the codec function.
+pub fn try_decode_value(
+    conn: &Connection,
+    cell: &serde_json::Value,
+) -> SqliteResult<Result<serde_json::Value, String>> {
+    match decode_value(conn, cell) {
+        Ok(value) => Ok(Ok(value)),
+        // The codec function reports its error as a plain `SQLITE_ERROR`.
+        // The statement is fixed, so no other plain error comes from it.
+        Err(crate::SqliteError::Sqlite(rusqlite::Error::SqliteFailure(failure, message)))
+            if failure.code == rusqlite::ErrorCode::Unknown =>
+        {
+            Ok(Err(message.unwrap_or_else(|| failure.to_string())))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// The stored text of start options: each payload key encoded by `conn`,
 /// as the Postgres buffered starts store them.
 ///

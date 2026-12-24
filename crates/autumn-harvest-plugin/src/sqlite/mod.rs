@@ -66,6 +66,7 @@ mod inbox;
 mod layout;
 mod ledger;
 mod list_filter;
+mod live_workers;
 mod market;
 #[cfg(feature = "mcp")]
 pub(crate) mod mcp;
@@ -122,6 +123,7 @@ pub use fleet::{HarvestFleet, HarvestTenant, tenant_harvest_file};
 pub use handle::{HarvestSqlite, HarvestSqliteError};
 pub use inbox::SCHEMA_SQL as FLEET_INBOX_SCHEMA_SQL;
 pub use layout::SCHEMA_SQL as FLEET_LAYOUT_SCHEMA_SQL;
+pub use live_workers::RegistryLiveWorkers;
 pub use outbox::{SCHEMA_SQL as OUTBOX_SCHEMA_SQL, enqueue_workflow_start_outbox};
 pub(crate) use outbox::{SqliteOutbox, warn_if_stranded};
 pub use replica::{REPLICA_ENGINE, TenantReplica, tenant_harvest_replica_root};
@@ -1301,6 +1303,13 @@ fn keep_tls_refresh(
         .tls_refresh = Some(tls_policy::start_refresh(Arc::clone(auth_store), fence));
 }
 
+/// The gate store of a fleet: the admission gates of the control file at
+/// `path`. Each tenant file and slot file reads it, as each Postgres shard
+/// reads the one gate store.
+fn control_gates(path: &std::path::Path) -> Arc<dyn autumn_harvest_sqlite::GateStore> {
+    Arc::new(autumn_harvest_sqlite::FileGateStore::new(path))
+}
+
 async fn start(
     state: &AppState,
     slot: &Arc<Mutex<Slot>>,
@@ -1358,6 +1367,7 @@ async fn start(
         history_archiver: parts.history_archiver,
         metrics: parts.metrics,
         payload_ref_scope: files.fleet().map(|f| FleetRefScope::shared(&path, f)),
+        gate_store: files.fleet().map(|_| control_gates(&path)),
         codec_rotation_batch_size: parts.worker_config.codec_rotation_batch_size,
         completion_triggers: parts.completion_triggers,
         completion_callbacks: parts.completion_callbacks,
@@ -1454,45 +1464,13 @@ impl WorkersBoot {
         let interval = config.worker_heartbeat_interval;
         api_state.set_worker_stale_threshold(interval.saturating_mul(2));
         api_state.set_worker_shutdown_timeout(config.shutdown_timeout);
-        // The worker routes check the lease of each slot and tenant file,
-        // so each fleet app reads the slot owner store.
-        let owners = if handles.fleet.get().is_some() {
-            autumn_web::fleet::ownership_store(state)
-        } else {
-            None
-        };
-        let registry = workers::Workers::open(
-            state.pool().cloned(),
-            self.control_path.clone(),
-            &self.registry.activities,
-            owners,
-            self.registry.worker_id.clone(),
-        )
-        .await
-        .map_err(|error| {
-            autumn_web::AutumnError::internal_server_error_msg(format!(
-                "the Harvest SQLite worker registry did not open: {error}"
-            ))
-        })?
-        .with_declared(self.declared_queues.clone());
-        // A driver serves the queues of its task market, or else the queues
-        // that its config names. With neither, it serves each queue.
-        let registry = if self.front {
-            registry
-        } else {
-            let market = self
-                .registry
-                .relay
-                .as_ref()
-                .and_then(|relay| relay.market());
-            registry.with_own(
-                market
-                    .map(|market| market.served().to_vec())
-                    .or_else(|| self.registry.served_queues.clone()),
-            )
-        };
+        let registry = self.open_registry(state, handles).await?;
         let registry = Arc::new(registry);
         let _ = handles.workers.set(Arc::clone(&registry));
+        state.insert_extension(live_workers::RegistryLiveWorkers::new(
+            registry.registry().clone(),
+            autumn_harvest::shard_rules::worker_stale_secs(interval),
+        ));
         if self.front {
             return Ok(());
         }
@@ -1552,6 +1530,54 @@ impl WorkersBoot {
             .unwrap_or_else(PoisonError::into_inner)
             .heartbeat = Some((stop, task));
         Ok(())
+    }
+}
+
+impl WorkersBoot {
+    /// Open the worker registry on the control database, with the queues
+    /// that this process serves.
+    async fn open_registry(
+        &self,
+        state: &AppState,
+        handles: &Handles,
+    ) -> autumn_web::AutumnResult<workers::Workers> {
+        // The worker routes check the lease of each slot and tenant file,
+        // so each fleet app reads the slot owner store.
+        let owners = if handles.fleet.get().is_some() {
+            autumn_web::fleet::ownership_store(state)
+        } else {
+            None
+        };
+        let registry = workers::Workers::open(
+            state.pool().cloned(),
+            self.control_path.clone(),
+            &self.registry.activities,
+            owners,
+            self.registry.worker_id.clone(),
+        )
+        .await
+        .map_err(|error| {
+            autumn_web::AutumnError::internal_server_error_msg(format!(
+                "the Harvest SQLite worker registry did not open: {error}"
+            ))
+        })?
+        .with_declared(self.declared_queues.clone());
+        // A driver serves the queues of its task market, or else the queues
+        // that its config names. With neither, it serves each queue.
+        Ok(if self.front {
+            registry
+        } else {
+            let market = self
+                .registry
+                .relay
+                .as_ref()
+                .and_then(|relay| relay.market());
+            registry.with_own(
+                market
+                    .map(|market| market.served().to_vec())
+                    .or_else(|| self.registry.served_queues.clone()),
+            )
+        })
     }
 }
 

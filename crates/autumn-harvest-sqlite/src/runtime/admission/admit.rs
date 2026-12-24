@@ -136,7 +136,7 @@ fn start_held(
             admission: policy
                 .as_ref()
                 .map(crate::runtime::WorkflowPolicy::admission),
-            gated: false,
+            gated: None,
             mint: effects.mint,
             superseded: Fire::All(effects),
             metrics: effects.metrics,
@@ -300,7 +300,7 @@ impl SqliteRuntime {
         // A debounce and a batch fire later with no gate, so the gate binds
         // here, as at the Postgres start route.
         if debounce_key.is_some() || batch_key.is_some() {
-            super::gate::check(&self.conn, &*self.metrics, workflow_name, policy.owner)?;
+            super::gate::check_in!(self, &self.conn, workflow_name, policy.owner)?;
         }
         if let (Some(debounce), Some(key)) = (policy.debounce, debounce_key) {
             return self.admit_debounced(workflow_name, &input, options, &key, debounce, now);
@@ -792,7 +792,14 @@ impl SqliteRuntime {
             .workflow_policies
             .get(&row.workflow_name)
             .and_then(|p| p.admission().owner);
-        if let Some(gate) = super::gate::blocking_gate(&tx, &row.workflow_name, owner)? {
+        let gate = super::gate::blocking_gate(
+            &tx,
+            super::gate::gate_source!(self),
+            &row.workflow_name,
+            owner,
+            super::gate::OnUnread::Proceed,
+        )?;
+        if let Some(gate) = gate {
             let at = now.saturating_add(GATE_REDEFER_BACKOFF_MS);
             throttle::hold_until(&tx, row.id, at)?;
             tx.commit()?;

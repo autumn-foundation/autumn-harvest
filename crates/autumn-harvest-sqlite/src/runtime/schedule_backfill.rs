@@ -288,6 +288,7 @@ fn start_one(
     // the error text as the failure of the slot.
     admission::gate::check(
         conn,
+        dispatch.effects.gates,
         dispatch.effects.metrics,
         name,
         dispatch.admission.and_then(|p| p.owner),
@@ -329,7 +330,7 @@ fn start_one(
         fields: RunFields::default(),
         input_check: None,
         admission: dispatch.admission,
-        gated: false,
+        gated: None,
         mint: dispatch.effects.mint,
         superseded: Fire::All(&dispatch.effects),
         metrics: dispatch.effects.metrics,

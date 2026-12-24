@@ -111,7 +111,7 @@ impl Launcher<'_> {
             fields: RunFields::default(),
             input_check: None,
             admission: self.admission,
-            gated: false,
+            gated: None,
             mint: self.effects.mint,
             superseded: Fire::All(&self.effects),
             metrics: self.effects.metrics,
@@ -347,7 +347,7 @@ impl SqliteRuntime {
         // The skip records its decision, counts the block and moves the
         // schedule to its next slot after `now`.
         let owner = admission.and_then(|p| p.owner);
-        if let Some(gate) = admission::gate::blocking_gate(&tx, name, owner)? {
+        if let Some(gate) = admission::gate::due_gate!(self, &tx, name, owner)? {
             let detail = json!({ "gate_id": gate.id.to_string(), "reason": gate.reason.as_str() });
             decide(&tx, &due, "skipped", "admission_blocked", detail, now, now);
             let next = next_fire_after(&due.cfg.schedule, at(now));
@@ -496,7 +496,7 @@ impl SqliteRuntime {
         // drain does. Each held pass counts one `harvest.admission.blocked`,
         // as on Postgres.
         let owner = admission.and_then(|p| p.owner);
-        if let Some(gate) = admission::gate::blocking_gate(&tx, name, owner)? {
+        if let Some(gate) = admission::gate::due_gate!(self, &tx, name, owner)? {
             admission::gate::count_block(&*self.metrics, &gate);
             return Ok(Outcome::default());
         }

@@ -534,9 +534,26 @@ A lift of an unknown or lifted gate returns `false` and changes nothing.
 The gates are rows of the Harvest file, so a gate survives a reopen. Each
 start producer reads the active gates in its start transaction. The match
 is the Postgres `check_admission`. A run on this backend has the queue
-`default` and the shard 0. An `owner` gate matches the `owner` of the
-workflow type, or of the DAG. The expiry uses the wall clock. The cap is
-`MAX_ACTIVE_GATES` active gates, and a blank reason is refused.
+`default`. Its shard is the slot of a slot file, else 0. An `owner` gate
+matches the `owner` of the workflow type, or of the DAG. The expiry uses
+the wall clock. The cap is `MAX_ACTIVE_GATES` active gates, and a blank
+reason is refused.
+
+Postgres keeps its gates in one store on the default shard, and a start on
+each shard reads that store. `set_gate_store` gives a file the same store:
+each producer then reads the gates of the store beside the gates of its own
+file. `FileGateStore` reads the gates of another Harvest file, read only.
+The plugin gives each slot file and each tenant file the store of its
+control file. A store that does not answer fails closed, as on Postgres:
+
+- A fresh start is refused with the sentinel gate: the nil gate id and the
+  reason `UNREAD_GATE_REASON`. The caller retries, as the Postgres
+  `GateMode::Check` asks.
+- A schedule fire fails, so its slot stays due and no decision skips it.
+  The Postgres tick skips itself the same way.
+- A throttle fire, a completion trigger start and its outbox relay match
+  the gates of the own file only, and go on. Each continues admitted work
+  that cannot retry, as the Postgres `GateMode::CheckCached` does.
 
 A blocked start returns `SqliteError::AdmissionBlocked` and writes no run.
 Each producer follows the Postgres contract:
@@ -2367,8 +2384,13 @@ The worker decodes the input and the checkpoint after its claim, so the
 body gets the plain values. A cell that does not decode fails the attempt
 with `PayloadDecodeFailed`, and the body never runs. The retry policy then
 applies, as on Postgres. A remote task carries the stored cells, and the
-serving process decodes them in the same way. The dispatcher list of the
-external handoffs decodes each input.
+serving process decodes them in the same way. The publish decodes the
+context headers of each run. A header cell that does not decode fails the
+attempt of its task with `PayloadDecodeFailed`, as on Postgres, and the
+other tasks of the pass still go. The dispatcher list of the external
+handoffs decodes each input. An input that does not decode keeps its stored
+envelope, with a warning, so one row never fails the list. Its token still
+settles.
 `SqliteRuntime::stored_external_handoffs` keeps the stored cell for an
 operator read. The stack decodes the input and the checkpoint of each
 pending activity under the read-path gate, as on Postgres.
@@ -2459,10 +2481,13 @@ of the deployment, by its shard. Its two calls keep the Postgres rules:
 
 - `activate_codec_key` refuses while a live worker cannot read the keyed
   envelope or does not hold the key. A `LiveWorkers` source names the live
-  workers of each file. It leaves out a stopped worker and a worker whose
-  heartbeat is stale, as the Postgres liveness query does. A process that
-  is the only worker of its files passes `NoWorkerRegistry`. The call checks each file, then checks each
-  file again before its own write. The write demotes the old active key
+  workers of each file. The shared rule `codec_key_state::is_live_worker`
+  decides which row is live, as the Postgres liveness query does: a
+  stopped worker and a worker whose heartbeat is older than the window
+  never block. The SQLite plugin ships `RegistryLiveWorkers` over its
+  worker registry, with that rule. A process that is the only worker of
+  its files passes `NoWorkerRegistry`. The call checks each file, then
+  checks each file again before its own write. The write demotes the old active key
   to `retiring`, and the codecs then use the new key.
 - `retire_codec_key` refuses the active key, a key that a sweep batch
   pins and a key that the codecs do not hold. With

@@ -568,6 +568,51 @@ async fn an_external_handoff_input_stays_clear_while_column_encoding_is_off() {
     );
 }
 
+/// A handoff input that does not decode keeps its stored envelope in the
+/// dispatcher list. The other handoffs still list as plaintext, and the
+/// token of the broken row still settles. The Postgres list reads no input,
+/// so one row never fails the read there either.
+#[tokio::test]
+async fn a_handoff_input_that_does_not_decode_keeps_the_dispatcher_list_whole() {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path, column_codecs());
+    let broken = rt.start_workflow("cc_bridge", input()).unwrap();
+    rt.run_until_blocked(broken).await.unwrap();
+    let healthy = rt.start_workflow("cc_bridge", input()).unwrap();
+    rt.run_until_blocked(healthy).await.unwrap();
+    raw(&path)
+        .execute(
+            "UPDATE harvest_external_tasks SET input_json = ?1 WHERE exec_id = ?2",
+            [foreign_envelope(), broken.to_string()],
+        )
+        .unwrap();
+    let foreign: Value = serde_json::from_str(&foreign_envelope()).unwrap();
+
+    let filter = ExternalHandoffFilter::pending();
+    let handoffs = rt.list_external_handoffs(&filter).unwrap();
+    let input_of = |exec: ExecutionId| {
+        handoffs
+            .iter()
+            .find(|handoff| handoff.execution_id == exec)
+            .map(|handoff| handoff.input.clone())
+    };
+    assert_eq!(input_of(healthy), Some(input()), "{handoffs:?}");
+    assert_eq!(input_of(broken), Some(foreign.clone()), "{handoffs:?}");
+
+    let reader = SqliteReader::open(&path).unwrap();
+    reader.set_payload_codecs(column_codecs()).unwrap();
+    let read = reader.list_external_handoffs(&filter).unwrap();
+    assert_eq!(read.len(), 2, "{read:?}");
+
+    let token = handoffs
+        .iter()
+        .find(|handoff| handoff.execution_id == broken)
+        .unwrap()
+        .token;
+    assert!(rt.complete_external(token, json!({ "ok": true })).unwrap());
+    assert_eq!(completed(&mut rt, broken).await, json!({ "ok": true }));
+}
+
 // ── The task market ──────────────────────────────────────────────────────────
 
 /// A published remote task carries the stored envelopes, so the market row
@@ -614,6 +659,42 @@ async fn a_remote_task_ships_the_envelopes_and_the_body_reads_plaintext() {
     assert!(rt.apply_remote_result(&result).await.unwrap());
     assert_eq!(completed(&mut rt, exec).await, checkpoint_output());
     assert_replays(rt.load_history(exec).unwrap(), cc_remote_flow_info()).await;
+}
+
+/// The headers of one run do not decode. Only the attempt of its remote
+/// task fails, with `PayloadDecodeFailed`, as the Postgres worker fails a
+/// task whose headers do not decode. The publish goes on, so the task of
+/// another run still reaches the market. The broken run then fails at its
+/// next cycle, as an inline run does.
+#[tokio::test]
+async fn a_remote_task_whose_headers_do_not_decode_fails_only_its_attempt() {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path, column_codecs());
+    rt.set_served_queues(Some(vec!["default".to_owned()]));
+    let broken = rt.start_workflow("cc_remote_flow", input()).unwrap();
+    rt.run_until_blocked(broken).await.unwrap();
+    let healthy = rt.start_workflow("cc_remote_flow", input()).unwrap();
+    rt.run_until_blocked(healthy).await.unwrap();
+    raw(&path)
+        .execute(
+            "UPDATE harvest_executions SET context_headers = ?1 WHERE exec_id = ?2",
+            [foreign_envelope(), broken.to_string()],
+        )
+        .unwrap();
+
+    let published = rt.publish_remote_tasks(10).unwrap();
+    let execs: Vec<ExecutionId> = published.iter().map(|task| task.exec_id).collect();
+    assert_eq!(execs, [healthy], "{published:?}");
+    let attempts = attempt_cells(&path, "cc_remote");
+    assert_eq!(attempts.len(), 1, "{attempts:?}");
+    assert_eq!(attempts[0].0, 0, "{attempts:?}");
+    assert!(
+        attempts[0].1.contains(ERROR_TYPE_PAYLOAD_DECODE_FAILED),
+        "{attempts:?}"
+    );
+
+    let state = rt.run_until_blocked(broken).await.unwrap();
+    assert!(matches!(state, RunState::Failed(_)), "{state:?}");
 }
 
 // ── Rotation and erasure ─────────────────────────────────────────────────────

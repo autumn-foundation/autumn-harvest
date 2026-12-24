@@ -613,13 +613,17 @@ pub async fn locate_token(
 }
 
 /// Whether the file of `handle` holds the external token `token`.
+///
+/// The probe reads the stored handoff, as the single-file token lookup
+/// does. It decodes no input, so an input that does not decode never hides
+/// the token.
 async fn holds_token(
     handle: &HarvestSqlite,
     token: ExternalActivityToken,
 ) -> Result<bool, HarvestSqliteError> {
     let filter = ExternalHandoffFilter::new().token(token).limit(1);
     let rows = handle
-        .read(move |reader| reader.list_external_handoffs(&filter))
+        .read(move |reader| reader.stored_external_handoffs(&filter))
         .await?;
     Ok(!rows.is_empty())
 }

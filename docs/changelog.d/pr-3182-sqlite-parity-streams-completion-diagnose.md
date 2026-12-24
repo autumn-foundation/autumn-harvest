@@ -1461,11 +1461,23 @@ clear skips it. A file that fails is an unavailable shard of a
 type-defaults report. A baseline that misses a file answers `503`. An
 override that misses a file answers the Postgres `207` with
 `shard_errors`, or `503` when no file takes it. Both backends build that
-answer with one helper. The circuit forces and the admission gates
-still write the control file only in slot mode. Tests: the
+answer with one helper. The circuit forces still write the control
+file only in slot mode. Tests: the
 `admin_write_parity` module of the slot suite,
 `a_front_type_default_change_reaches_every_slot_file` and
 `a_front_pacing_write_reaches_every_slot_file`.
+
+**The SQLite plugin ships the live workers of a key activation.**
+`CodecKeyFiles::activate_codec_key` takes a `LiveWorkers` source, and the
+plugin shipped none. An embedder had to read the worker registry and leave
+out each stopped or stale worker itself. The plugin now installs
+`RegistryLiveWorkers` as an app extension once its worker registry opens.
+It reads the registry on each pass of the activation. The new shared rule
+`codec_key_state::is_live_worker` keeps a row as the Postgres liveness
+query does: the status is not `Stopped`, and the heartbeat is at most twice
+the heartbeat interval old. Tests: `the_shipped_source_skips_a_stale_and_a_stopped_worker`
+and `activation_ignores_a_worker_whose_heartbeat_is_stale` in the
+`codec_key_parity` module of the slot suite.
 
 **Each calendar write reaches every slot file.** In slot mode a calendar
 create, a date replace and a delete wrote the control file only. A slot
@@ -1504,6 +1516,45 @@ A takeover loses up to `rpo_secs` of acknowledged writes, and Postgres
 loses none. Without a replica the boot warns, and it refuses nothing.
 The control Harvest file does not move across hosts yet. Tests: the
 `sqlite_plugin_fleet_takeover` suite.
+
+**Each slot file and tenant file reads the gates of the control file.**
+In slot mode the admission gate routes wrote the control file only, and
+each start read the gates of its own file. So a gate did not block a start
+whose run landed in a slot file. Tenant mode had the same gap for a gate of
+the control route. Postgres keeps its gates in one store on the default
+shard, and every producer reads it. Each slot file and tenant file now
+reads the gates of the control file through `FileGateStore`, beside its
+own gates. No gate is copied into a file. A slot file matches a `shard_id`
+gate with its slot. A store that does not answer fails closed as on
+Postgres: a fresh start is refused with the sentinel gate, a schedule fire
+stays due, and a throttle fire, a completion trigger and its relay go on.
+Tests: the `gate_parity` module of the slot suite,
+`a_front_gate_blocks_a_front_start_in_a_slot_file`,
+`a_control_gate_blocks_a_start_in_each_tenant_file`, and the gate store
+tests of the SQLite admission and completion trigger suites. With
+`[database.fleet.ownership]` each host keeps its own control file, so a
+gate binds the slot files of its own host only.
+
+**The fairness weight writes use the shared fan-out.** The weight set and
+clear routes had their own loop over the files. They now run on
+`write_every_file`, as the other admin writes do. The answers do not
+change. Test: `a_weight_write_that_misses_a_slot_file_is_partial`.
+
+**One undecodable codec cell no longer stalls a whole read.** A slot
+standby read the schedule handoff with identity codecs only. An encoded
+override input then failed each read, and the slot files never opened.
+The standby now reads with the codecs of the app. The remote task publish
+decoded the headers of each run inside one transaction. One run whose
+headers did not decode rolled the whole pass back. That cell now fails
+the attempt of its own task with `PayloadDecodeFailed`, as on Postgres.
+The dispatcher list of the external handoffs failed on one input that did
+not decode. That input now keeps its stored envelope, with a warning. The
+slot token probe reads the stored handoff, so such a token settles. The
+Postgres paths decode per task and read no handoff input, so they needed
+no change. Tests: `a_standby_decodes_an_encoded_override_input`,
+`a_remote_task_whose_headers_do_not_decode_fails_only_its_attempt`,
+`a_handoff_input_that_does_not_decode_keeps_the_dispatcher_list_whole` and
+`a_token_whose_input_does_not_decode_still_settles_in_slot_mode`.
 
 **Vantage serves the schedule, DAG, timeline and dead-letter pages on
 SQLite.** The SQLite plugin served only the run list and the run page.

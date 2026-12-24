@@ -120,9 +120,9 @@ impl StartMatrix {
         // An attach returns before this point, so only a new run meets the
         // gate. A replace meets it after the seal of its prior. The caller
         // then drops the transaction, so the prior stays live.
-        if fresh.gated {
+        if let Some(gates) = fresh.gated {
             let owner = fresh.admission.and_then(|policy| policy.owner);
-            super::admission::gate::check(conn, fresh.metrics, workflow_name, owner)?;
+            super::admission::gate::check(conn, gates, fresh.metrics, workflow_name, owner)?;
         }
         if self != Self::Plain {
             let cap = fresh.admission.map_or_else(
@@ -170,10 +170,10 @@ pub(super) struct FreshRun<'a> {
     /// The admission options of the type. The new run gets its keys, its
     /// quota check and its input cap from them.
     pub(super) admission: Option<&'a AdmissionPolicy>,
-    /// `true` when an admission gate can refuse the run. A producer that
-    /// checks the gate itself, or that relays a start admitted before,
-    /// sets `false`.
-    pub(super) gated: bool,
+    /// Where the start reads the admission gates that can refuse the run. A
+    /// producer that checks the gate itself, or that relays a start
+    /// admitted before, sets `None`.
+    pub(super) gated: Option<super::admission::gate::GateSource<'a>>,
     /// How the start mints the exec id, and the workflow id of a start with
     /// no business id.
     pub(super) mint: IdMint<'a>,

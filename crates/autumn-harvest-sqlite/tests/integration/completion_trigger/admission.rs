@@ -6,9 +6,11 @@
 //! `concurrency_supersede_tests.rs` of the core crate.
 //!
 //! This backend has no gate cache. Each trigger start reads the gate rows
-//! of the file in its own transaction. So a fail-closed cache has no twin
-//! here. The twins check the two rules of those tests instead: a gate that
-//! is not active never blocks, and a known active gate always blocks.
+//! of the file, and of the gate store of a fleet, in its own transaction. A
+//! store that does not answer stands in for the fail-closed cache. The twins
+//! check the rules of those tests. A gate that is not active never blocks.
+//! A known active gate always blocks. A store that does not answer lets the
+//! start proceed.
 
 use autumn_harvest::admission_gate::GateScope;
 
@@ -257,6 +259,63 @@ async fn a_gate_of_another_connection_blocks() {
     assert_eq!(
         f.metrics.take_blocked(),
         vec![("fleet".to_string(), "cached-incident".to_string())]
+    );
+    assert_eq!(fires_of(&f, source), vec![blocked_fire()]);
+}
+
+/// Mirrors `completion_trigger_fail_closed_no_cached_gate_proceeds` for a
+/// file of a fleet. A gate store that does not answer lets the target start,
+/// as the Postgres sentinel does: the start continues admitted work.
+#[tokio::test]
+async fn an_unread_gate_store_lets_the_target_start() {
+    let mut f = Fixture::new();
+    let trigger = f.trigger(
+        "ct_source",
+        "ct_target",
+        COMPLETED,
+        InputMapping::Passthrough,
+    );
+    let source = start_source(&mut f, json!({}));
+    let missing = f.path.with_file_name("missing-control.db");
+    f.rt.set_gate_store(Some(Arc::new(autumn_harvest_sqlite::FileGateStore::new(
+        missing,
+    ))));
+
+    finish(&mut f, source).await;
+    assert!(f.target(trigger, source).is_some(), "the start proceeds");
+    assert_eq!(f.metrics.take_blocked(), Vec::<(String, String)>::new());
+    assert_eq!(
+        fires_of(&f, source),
+        vec![(None, Some("ct_target".to_string()))]
+    );
+}
+
+/// A gate of the control file of a fleet blocks the target start of another
+/// file. A Postgres gate on the default shard blocks each shard the same way.
+#[tokio::test]
+async fn a_gate_of_the_control_file_blocks_the_target_start() {
+    let mut f = Fixture::new();
+    let trigger = f.trigger(
+        "ct_source",
+        "ct_target",
+        COMPLETED,
+        InputMapping::Passthrough,
+    );
+    let source = start_source(&mut f, json!({}));
+    let control_path = f.path.with_file_name("control.db");
+    let mut control = SqliteRuntime::open(&control_path).unwrap();
+    control
+        .create_admission_gate(&GateScope::Fleet, "control-incident", None, "ops", None)
+        .unwrap();
+    f.rt.set_gate_store(Some(Arc::new(autumn_harvest_sqlite::FileGateStore::new(
+        control_path,
+    ))));
+
+    finish(&mut f, source).await;
+    assert!(f.target(trigger, source).is_none());
+    assert_eq!(
+        f.metrics.take_blocked(),
+        vec![("fleet".to_string(), "control-incident".to_string())]
     );
     assert_eq!(fires_of(&f, source), vec![blocked_fire()]);
 }

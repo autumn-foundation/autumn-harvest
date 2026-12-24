@@ -902,6 +902,64 @@ fn decode_claimed(
     }
 }
 
+/// A claimed task whose stored payload does not decode, before any body
+/// runs.
+pub struct UndecodableTask<'a> {
+    /// The run of the task.
+    pub exec_id: ExecutionId,
+    /// The claimed task.
+    pub task: &'a ClaimedTask,
+    /// The resolved retry cap.
+    pub max_attempts: u32,
+    /// The worker id that the start event names.
+    pub worker_id: &'a str,
+}
+
+impl UndecodableTask<'_> {
+    /// Start and fail the attempt in the transaction `tx` at `now`, with a
+    /// retryable `PayloadDecodeFailed`.
+    ///
+    /// The remote publish calls it for a task whose run headers do not
+    /// decode, as the Postgres worker fails such a task. The retry policy
+    /// then applies, and an operator can restore the key. The body never
+    /// runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error. The caller then rolls back.
+    pub fn fail_within_tx(
+        &self,
+        tx: &Connection,
+        error: &autumn_harvest::error::HarvestError,
+        now: i64,
+    ) -> SqliteResult<()> {
+        use autumn_harvest::failure::IntoActivityErrorString as _;
+        tracing::warn!(
+            task_id = %self.task.task_id,
+            error_kind = autumn_harvest::codec_rotation::sweep_error_kind(error),
+            "the context headers of a remote task could not be decoded"
+        );
+        let failure = autumn_harvest::failure::ActivityFailure::retryable(
+            autumn_harvest::failure::ERROR_TYPE_PAYLOAD_DECODE_FAILED,
+            "the stored activity input, checkpoint or headers could not be decoded",
+        )
+        .into_error_payload();
+        queue::mark_running(tx, &self.task.task_id)?;
+        append_start(tx, self.exec_id, self.task, self.worker_id)?;
+        finalize_within_tx(
+            tx,
+            self.exec_id,
+            self.task,
+            self.max_attempts,
+            now,
+            now,
+            Err(failure),
+            &[],
+        )?;
+        Ok(())
+    }
+}
+
 /// The payload store and the codecs of the fan-out result writer.
 #[derive(Clone, Copy)]
 pub struct ResultStore<'a> {

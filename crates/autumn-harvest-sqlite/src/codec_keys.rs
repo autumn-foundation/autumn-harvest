@@ -28,6 +28,11 @@
 //!
 //! A file has no database clock. The clock of [`CodecKeyFiles`] stamps each
 //! transition and measures the staleness window.
+//!
+//! An activation asks a [`LiveWorkers`] source for the live workers of each
+//! file. The SQLite plugin installs `RegistryLiveWorkers` over its worker
+//! registry. That source applies the Postgres liveness rule of
+//! [`codec_key_state::is_live_worker`], so an embedder passes it unchanged.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -71,9 +76,11 @@ impl CodecKeyFile {
 
 /// The live workers that can read a file, for the check of an activation.
 ///
-/// The plugin reads its worker registry. A process that is the only worker
-/// of its files uses [`NoWorkerRegistry`]: its own codecs hold the key, or
-/// the activation fails before any read.
+/// A source names only the rows that
+/// [`codec_key_state::is_live_worker`] keeps, as the Postgres capability
+/// query does. The SQLite plugin ships `RegistryLiveWorkers` with that rule.
+/// A process that is the only worker of its files uses [`NoWorkerRegistry`]:
+/// its own codecs hold the key, or the activation fails before any read.
 pub trait LiveWorkers {
     /// The live workers that can read `file`, with their labels.
     ///

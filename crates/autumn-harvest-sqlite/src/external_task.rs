@@ -228,7 +228,8 @@ pub struct ExternalHandoff {
     pub activity_name: String,
     /// The queue that the workflow gave. Routing is a no-op on this backend.
     pub queue: String,
-    /// The activity input.
+    /// The activity input. The dispatcher list decodes it. An input that
+    /// does not decode stays as the stored envelope.
     pub input: Value,
     /// The state of the handoff.
     pub state: ExternalTaskState,
@@ -503,12 +504,25 @@ pub fn cancel_pending(conn: &Connection, exec: ExecutionId) -> SqliteResult<()> 
 /// update, then by token. This is the Postgres order.
 ///
 /// Each input is decoded with the codecs of `conn`, so a dispatcher reads
-/// the plain value. A cell that does not decode fails the read.
+/// the plain value. An input that does not decode keeps its stored
+/// envelope, with a warning. So one row never fails the read, as on
+/// Postgres, where the list reads no input. Its token still settles.
 pub fn list(
     conn: &Connection,
     filter: &ExternalHandoffFilter,
 ) -> SqliteResult<Vec<ExternalHandoff>> {
-    select(conn, filter, LIST_SQL)
+    let mut handoffs = select(conn, filter)?;
+    for handoff in &mut handoffs {
+        match crate::codec::try_decode_value(conn, &handoff.input)? {
+            Ok(input) => handoff.input = input,
+            Err(error) => tracing::warn!(
+                token = %handoff.token,
+                %error,
+                "the input of an external handoff could not be decoded; the list keeps it as stored"
+            ),
+        }
+    }
+    Ok(handoffs)
 }
 
 /// The handoffs of [`list`], with each input as stored. An operator read
@@ -517,15 +531,12 @@ pub fn list_stored(
     conn: &Connection,
     filter: &ExternalHandoffFilter,
 ) -> SqliteResult<Vec<ExternalHandoff>> {
-    select(conn, filter, LIST_STORED_SQL)
+    select(conn, filter)
 }
 
-/// Run one of the list statements with the parameters of `filter`.
-fn select(
-    conn: &Connection,
-    filter: &ExternalHandoffFilter,
-    sql: &str,
-) -> SqliteResult<Vec<ExternalHandoff>> {
+/// Run the list statement with the parameters of `filter`. Each input stays
+/// as stored.
+fn select(conn: &Connection, filter: &ExternalHandoffFilter) -> SqliteResult<Vec<ExternalHandoff>> {
     let limit = i64::from(filter.page_size());
     let states = if filter.states.is_empty() {
         None
@@ -533,7 +544,7 @@ fn select(
         let names: Vec<&str> = filter.states.iter().map(|s| s.as_str()).collect();
         Some(serde_json::to_string(&names)?)
     };
-    let mut stmt = conn.prepare_cached(sql)?;
+    let mut stmt = conn.prepare_cached(LIST_SQL)?;
     let rows = stmt.query_map(
         params![
             states,
@@ -565,16 +576,13 @@ fn select(
     rows.map(|row| row?.decode()).collect()
 }
 
-/// The list statement, with `$input` as the input column expression. A
-/// `NULL` parameter matches every row. `?1` is a JSON array of state names.
-macro_rules! list_sql {
-    ($input:literal) => {
-        concat!(
-            "SELECT x.token, x.exec_id, e.workflow_id, e.workflow_name, \
-               x.activity_id, x.name, x.queue, ",
-            $input,
-            ", x.state, x.created_at, x.updated_at, x.deadline_at \
-             FROM harvest_external_tasks x \
+/// The list statement of [`list`] and [`list_stored`]. It keeps each input
+/// as stored. A `NULL` parameter matches every row. `?1` is a JSON array of
+/// state names.
+const LIST_SQL: &str = "SELECT x.token, x.exec_id, e.workflow_id, e.workflow_name, \
+       x.activity_id, x.name, x.queue, x.input_json, \
+       x.state, x.created_at, x.updated_at, x.deadline_at \
+     FROM harvest_external_tasks x \
      JOIN harvest_executions e ON e.exec_id = x.exec_id \
      WHERE (?1 IS NULL OR x.state IN (SELECT value FROM json_each(?1))) \
        AND (?2 IS NULL OR x.name = ?2) \
@@ -583,17 +591,8 @@ macro_rules! list_sql {
        AND (?5 IS NULL OR e.workflow_name = ?5) \
        AND (?6 IS NULL OR x.deadline_at <= ?6) \
        AND (?7 IS NULL OR x.updated_at <= ?7) \
-             ORDER BY x.deadline_at ASC, x.updated_at DESC, x.token ASC \
-             LIMIT ?8"
-        )
-    };
-}
-
-/// The dispatcher list. It decodes each input.
-const LIST_SQL: &str = list_sql!("harvest_decode_column(x.input_json)");
-
-/// The operator list. It keeps each input as stored.
-const LIST_STORED_SQL: &str = list_sql!("x.input_json");
+     ORDER BY x.deadline_at ASC, x.updated_at DESC, x.token ASC \
+     LIMIT ?8";
 
 /// One stored row before the decode.
 struct RawHandoff {
