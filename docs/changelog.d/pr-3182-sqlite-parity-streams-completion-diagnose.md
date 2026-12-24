@@ -1480,3 +1480,11 @@ A create that misses a file answers `503` too. The Postgres create
 answered `201` when one shard took it and another failed, so a schedule
 on the failed shard excluded nothing. It now answers `503` too. Tests: `each_calendar_write_reaches_every_slot_file`
 and `a_front_calendar_write_reaches_every_slot_file`.
+
+**The slot doc names a baseline set before the fan-out.** Before the
+pacing fan-out, a slot-mode rate-limit baseline went to the control file
+only. The fan-out copies no stored row, and a baseline has no TTL. So
+each slot file keeps the declared limit until an operator posts the
+baseline again. The slot doc now says so, as it does for an older
+calendar. An older override expires with its TTL. Test:
+`the_slot_doc_tells_an_operator_to_post_an_older_baseline_again`.

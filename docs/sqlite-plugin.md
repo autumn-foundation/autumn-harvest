@@ -811,7 +811,10 @@ Each file is one shard, and each row names the shard of its file:
   clear opens no missing slot file, which holds no override. A baseline
   that misses a file answers `503`. An override that misses a file answers
   `207` with `shard_errors`, or `503` when no file takes it. The audit row
-  is then `failed`.
+  is then `failed`. A baseline set before this change is in the control
+  file only. A baseline has no TTL, so each slot file keeps the declared
+  limit. Post it again to copy it to each slot file. An older override
+  stays in the control file only until its TTL ends.
 - **Each calendar write reaches every file.** A slot schedule reads the
   calendars of its own file. So a create, a date replace and a delete
   write each slot file and the control file, as Postgres writes every
