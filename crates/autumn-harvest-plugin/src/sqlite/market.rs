@@ -204,9 +204,15 @@ const FENCE: &str = "target_key = ? AND task_id = ? AND attempt = ? AND reclaims
 /// The most tasks that one pass of a driver publishes.
 const PUBLISH_BATCH: usize = 64;
 
-/// The most `PENDING` rows that one claim reads. The claim filters them by
-/// the labels and the cost hold of the process, then takes the first fit.
+/// The most `PENDING` rows that one page of a claim reads. The claim
+/// filters them by the labels and the cost hold of the process, then takes
+/// the first fit. A page with no fit makes the claim read the next page.
 const CLAIM_PAGE: i64 = 32;
+
+/// The build rule of a claim: a row with builds needs the build of the
+/// claimant among them.
+const ELIGIBLE: &str =
+    "(builds IS NULL OR EXISTS (SELECT 1 FROM json_each(builds) WHERE value = ?))";
 
 /// The poll interval of a serving process, when no commit wakes it.
 const POLL: Duration = Duration::from_secs(1);
@@ -304,6 +310,9 @@ struct Candidate {
     name: String,
     #[diesel(sql_type = Nullable<Text>)]
     requires: Option<String>,
+    /// The publish time of the row, the first key of the claim order.
+    #[diesel(sql_type = BigInt)]
+    posted_at: i64,
 }
 
 /// The admission column of a claim.
@@ -1223,10 +1232,13 @@ impl Market {
     /// needs the build of this process among them, as a Postgres claim
     /// needs an eligible build.
     ///
-    /// The claim reads a page of candidates in publish order, then takes
-    /// the first fit by a compare-and-swap on its state. A lost swap tries
-    /// the next fit. The claim records the build of this process, so the
-    /// admission of the file checks it against the compat pairs of now.
+    /// The claim reads pages of candidates in publish order, and takes the
+    /// first fit by a compare-and-swap on its state. A lost swap tries the
+    /// next fit. A page with no fit moves the cursor past its last row. So
+    /// rows that this process cannot take never hide a later row that it
+    /// can take. The inline claim gets the same result from its query. The
+    /// claim records the build of this process, so the admission of the
+    /// file checks it against the compat pairs of now.
     async fn claim_row(
         &self,
         kind: &str,
@@ -1238,12 +1250,45 @@ impl Market {
             return Ok(None);
         }
         self.ready().await?;
-        let eligible =
-            "(builds IS NULL OR EXISTS (SELECT 1 FROM json_each(builds) WHERE value = ?))";
+        let mut conn = self.conn().await?;
+        let mut after: Option<(i64, String, String)> = None;
+        loop {
+            let mut candidates = self
+                .claim_page(&mut conn, kind, names, after.as_ref())
+                .await?;
+            for candidate in candidates.iter().filter(|candidate| fits(candidate)) {
+                if let Some(row) = self.take_candidate(&mut conn, candidate, claimant).await? {
+                    return Ok(Some(row));
+                }
+            }
+            let full = i64::try_from(candidates.len()).is_ok_and(|len| len >= CLAIM_PAGE);
+            match candidates.pop() {
+                Some(last) if full => {
+                    after = Some((last.posted_at, last.target_key, last.task_id));
+                }
+                _ => return Ok(None),
+            }
+        }
+    }
+
+    /// One page of `PENDING` rows of `kind` that a claim may take, in
+    /// publish order, after the cursor `after`.
+    async fn claim_page(
+        &self,
+        conn: &mut RuntimeConnection,
+        kind: &str,
+        names: &[String],
+        after: Option<&(i64, String, String)>,
+    ) -> Result<Vec<Candidate>, String> {
+        let cursor = if after.is_some() {
+            "AND (posted_at, target_key, task_id) > (?, ?, ?) "
+        } else {
+            ""
+        };
         let sql = format!(
-            "SELECT target_key, task_id, name, requires FROM harvest_fleet_tasks \
+            "SELECT target_key, task_id, name, requires, posted_at FROM harvest_fleet_tasks \
              WHERE state = 'PENDING' AND kind = ? AND queue IN ({}) AND name IN ({}) \
-             AND {eligible} ORDER BY posted_at LIMIT ?",
+             AND {ELIGIBLE} {cursor}ORDER BY posted_at, target_key, task_id LIMIT ?",
             placeholders(self.served.len()),
             placeholders(names.len()),
         );
@@ -1256,38 +1301,47 @@ impl Market {
         for name in names {
             query = query.bind::<Text, _>(name.clone());
         }
-        query = query
-            .bind::<Text, _>(self.build.clone())
-            .bind::<BigInt, _>(CLAIM_PAGE);
-        let mut conn = self.conn().await?;
-        let candidates: Vec<Candidate> = query
-            .load(&mut conn)
-            .await
-            .map_err(|error| format!("task market claim: {error}"))?;
-        for candidate in candidates.iter().filter(|candidate| fits(candidate)) {
-            let now = now_ms();
-            let rows: Vec<ClaimedRow> = diesel::sql_query(format!(
-                "UPDATE harvest_fleet_tasks SET state = 'RUNNING', claimant = ?, claimed_at = ?, \
-                 claimant_build = ?, admission = NULL, heartbeat = NULL, updated_at = ? \
-                 WHERE target_key = ? AND task_id = ? AND state = 'PENDING' AND {eligible} \
-                 RETURNING target_key, task"
-            ))
-            .into_boxed::<autumn_web::db::RuntimeBackend>()
-            .bind::<Text, _>(claimant.to_owned())
-            .bind::<BigInt, _>(now)
-            .bind::<Text, _>(self.build.clone())
-            .bind::<BigInt, _>(now)
-            .bind::<Text, _>(candidate.target_key.clone())
-            .bind::<Text, _>(candidate.task_id.clone())
-            .bind::<Text, _>(self.build.clone())
-            .load(&mut conn)
-            .await
-            .map_err(|error| format!("task market claim: {error}"))?;
-            if let Some(row) = rows.into_iter().next() {
-                return Ok(Some(row));
-            }
+        query = query.bind::<Text, _>(self.build.clone());
+        if let Some((posted_at, target_key, task_id)) = after {
+            query = query
+                .bind::<BigInt, _>(*posted_at)
+                .bind::<Text, _>(target_key.clone())
+                .bind::<Text, _>(task_id.clone());
         }
-        Ok(None)
+        query
+            .bind::<BigInt, _>(CLAIM_PAGE)
+            .load(conn)
+            .await
+            .map_err(|error| format!("task market claim: {error}"))
+    }
+
+    /// Take `candidate` for `claimant` by a compare-and-swap on its state.
+    /// `None` when another claim took it first.
+    async fn take_candidate(
+        &self,
+        conn: &mut RuntimeConnection,
+        candidate: &Candidate,
+        claimant: &str,
+    ) -> Result<Option<ClaimedRow>, String> {
+        let now = now_ms();
+        let rows: Vec<ClaimedRow> = diesel::sql_query(format!(
+            "UPDATE harvest_fleet_tasks SET state = 'RUNNING', claimant = ?, claimed_at = ?, \
+             claimant_build = ?, admission = NULL, heartbeat = NULL, updated_at = ? \
+             WHERE target_key = ? AND task_id = ? AND state = 'PENDING' AND {ELIGIBLE} \
+             RETURNING target_key, task"
+        ))
+        .into_boxed::<autumn_web::db::RuntimeBackend>()
+        .bind::<Text, _>(claimant.to_owned())
+        .bind::<BigInt, _>(now)
+        .bind::<Text, _>(self.build.clone())
+        .bind::<BigInt, _>(now)
+        .bind::<Text, _>(candidate.target_key.clone())
+        .bind::<Text, _>(candidate.task_id.clone())
+        .bind::<Text, _>(self.build.clone())
+        .load(conn)
+        .await
+        .map_err(|error| format!("task market claim: {error}"))?;
+        Ok(rows.into_iter().next())
     }
 
     /// The admitted start of `claim`. `Ok(None)` when the claim is no
@@ -1773,7 +1827,10 @@ impl Serving {
                     let verdict = tokio::select! {
                         () = stop.cancelled() => None,
                         () = self.market.releasing.cancelled() => None,
-                        verdict = decider.decide_remote(&claim.decision) => Some(verdict),
+                        verdict = self.scoped_to(
+                            &claim.target_key,
+                            decider.decide_remote(&claim.decision),
+                        ) => Some(verdict),
                     };
                     let posted = match &verdict {
                         Some(verdict) => {
@@ -1871,12 +1928,17 @@ impl Serving {
         let Some(admission) = self.admission(&claim, stop).await else {
             return;
         };
-        match self.scope_of(&claim.target_key) {
-            Some(key) => {
-                super::fleet::scoped(key, self.run_admitted(&claim, handler, &admission, stop))
-                    .await;
-            }
-            None => self.run_admitted(&claim, handler, &admission, stop).await,
+        let run = self.run_admitted(&claim, handler, &admission, stop);
+        self.scoped_to(&claim.target_key, run).await;
+    }
+
+    /// Run `future` in the fleet scope of the file `target_key`. A remote
+    /// activity body and a remote decision both run there, so user code
+    /// sees the tenant of its run, as an inline body does.
+    async fn scoped_to<F: std::future::Future>(&self, target_key: &str, future: F) -> F::Output {
+        match self.scope_of(target_key) {
+            Some(key) => super::fleet::scoped(key, future).await,
+            None => future.await,
         }
     }
 
@@ -2439,6 +2501,32 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(claim.target_key, "slot-0");
+    }
+
+    /// More rows than one claim page miss the labels of the process. The
+    /// claim reads past them and takes the later row that fits, as the
+    /// inline claim filters in its query.
+    #[tokio::test]
+    async fn a_claim_reads_past_a_full_page_of_rows_that_its_labels_miss() {
+        let dir = tempfile::tempdir().unwrap();
+        let market = market(dir.path(), 3);
+        market.ready().await.unwrap();
+        let held = usize::try_from(CLAIM_PAGE).unwrap() + 8;
+        for n in 0..held {
+            let gpu = RemoteTask {
+                required_capabilities: Some("gpu = true".to_owned()),
+                ..task()
+            };
+            market.publish(&format!("slot-{n:03}"), &gpu).await.unwrap();
+        }
+        market.publish("slot-plain", &task()).await.unwrap();
+
+        let claim = market.claim(&names(), "a", &open()).await.unwrap();
+        assert_eq!(
+            claim.map(|claim| claim.target_key).as_deref(),
+            Some("slot-plain"),
+            "the plain row behind a full page of gpu rows fits"
+        );
     }
 
     /// A row with builds needs the build of the claimant among them. A

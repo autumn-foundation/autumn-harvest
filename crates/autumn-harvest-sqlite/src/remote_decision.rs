@@ -19,6 +19,11 @@
 //!    Otherwise it discards the verdict, and the next drive publishes a
 //!    fresh decision.
 //!
+//! A run has one decision at a time. A drive never replaces a published
+//! decision, because its claimant can run a local activity. A verdict with
+//! local attempts settles also after later input or a pause. The later
+//! input waits for the next decision, as on Postgres.
+//!
 //! The write fence of the file guards each commit of the settle, so a
 //! driver that lost its slot commits nothing.
 //!
@@ -218,6 +223,16 @@ pub struct RecordedAttempt {
 }
 
 impl WireCycle {
+    /// Whether the serving process ran an attempt of a local activity for
+    /// this cycle. Its side effect happened, so a settle keeps it where it
+    /// can.
+    #[must_use]
+    pub fn ran_a_local_body(&self) -> bool {
+        self.local
+            .as_ref()
+            .is_some_and(|local| !local.attempts.is_empty())
+    }
+
     /// The wire form of `outcome` and `pending`.
     ///
     /// # Errors

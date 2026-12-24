@@ -73,6 +73,17 @@ pub(super) struct Decisions {
     /// A drive publishes no decision of such a run while its key stays the
     /// same. A signal, a due timer or a cancel changes the key.
     parked: HashMap<ExecutionId, DecisionKey>,
+    /// The verdicts with local attempts that arrived while their run was
+    /// paused, by run. The first drive after the resume settles each one.
+    held: HashMap<ExecutionId, Held>,
+}
+
+/// A verdict that waits for the resume of its run.
+pub(super) struct Held {
+    /// The decision of the verdict.
+    outstanding: Outstanding,
+    /// The opened cycle of the verdict.
+    cycle: WireCycle,
 }
 
 impl Decisions {
@@ -95,6 +106,7 @@ impl Decisions {
     pub(super) fn forget(&mut self, exec: ExecutionId) {
         self.outstanding.remove(&exec);
         self.parked.remove(&exec);
+        self.held.remove(&exec);
         self.outbox.retain(|decision| decision.exec_id != exec);
     }
 }
@@ -149,6 +161,24 @@ pub(super) struct Outstanding {
     decision: RemoteDecision,
     /// What the decision read.
     key: DecisionKey,
+}
+
+/// The planned events and the cancel request that a settle applies.
+type SettleView = (worker::SignalIngest, Option<(String, usize)>);
+
+/// What a settle compares with the read of a decision.
+#[derive(Clone, Copy)]
+struct ReadView<'a> {
+    /// The decision.
+    decision: &'a RemoteDecision,
+    /// What the decision read.
+    key: &'a DecisionKey,
+    /// The largest `seq` of the stored history now.
+    tail_seq: i64,
+    /// The stored history now.
+    events: &'a [WorkflowEvent],
+    /// The cancel request now.
+    cancel: Option<&'a (String, usize)>,
 }
 
 impl SqliteRuntime {
@@ -218,7 +248,8 @@ impl SqliteRuntime {
     fn forget_closed_decisions(&mut self) -> SqliteResult<()> {
         let mut closed = Vec::new();
         let decisions = &self.remote_decisions;
-        for &exec in decisions.outstanding.keys().chain(decisions.parked.keys()) {
+        let waiting = decisions.outstanding.keys().chain(decisions.parked.keys());
+        for &exec in waiting.chain(decisions.held.keys()) {
             let live = match store::execution_state(&self.conn, exec) {
                 Ok(state) => crate::pause::is_live(&state),
                 Err(crate::SqliteError::ExecutionNotFound(_)) => false,
@@ -280,18 +311,17 @@ impl SqliteRuntime {
         {
             return self.seal_cancelled(exec, reason, None, now);
         }
+        // A published decision is never replaced. Its claimant can run a
+        // local activity, so a second decision would run that body twice.
+        // A Postgres run also has one workflow task at a time. The input
+        // that arrives meanwhile waits for the next decision.
+        if self.remote_decisions.outstanding.contains_key(&exec) {
+            return Ok(RunState::WaitingDelivery);
+        }
         let base = loaded.mark();
         let ingest = self.plan_ingest(exec, now, loaded.events.len(), base.bytes)?;
         let cancel_reason = row.cancel.as_ref().map(|(reason, _)| reason.clone());
         let key = DecisionKey::of(base, &ingest, cancel_reason.as_deref())?;
-        if self
-            .remote_decisions
-            .outstanding
-            .get(&exec)
-            .is_some_and(|outstanding| outstanding.key == key)
-        {
-            return Ok(RunState::WaitingDelivery);
-        }
         // A parked run waits for a new event, as a Postgres run that waits
         // gets no workflow task until one arrives.
         if let Some(parked) = self.remote_decisions.parked.get(&exec) {
@@ -650,15 +680,26 @@ impl SqliteRuntime {
     ///
     /// A suspended verdict that appends nothing parks the run on its key.
     /// The next drive then publishes no decision until the key changes.
+    ///
+    /// A verdict with local attempts reports a body that ran. It settles
+    /// also after staged input or a pause, see
+    /// [`moved_view`](Self::moved_view). A verdict of a paused run waits
+    /// for the resume.
     async fn settle_remote(
         &mut self,
         outstanding: Outstanding,
         mut cycle: WireCycle,
         failure_now: &(dyn Fn() -> i64 + Send + Sync),
     ) -> SqliteResult<Option<RunState>> {
-        let Outstanding { decision, key } = outstanding;
-        let exec = decision.exec_id;
+        let exec = outstanding.decision.exec_id;
+        let ran_local = cycle.ran_a_local_body();
         let row = store::cycle_row(&self.conn, exec)?;
+        if ran_local && row.state == crate::pause::PAUSED_STATE {
+            let held = Held { outstanding, cycle };
+            self.remote_decisions.held.insert(exec, held);
+            return Ok(None);
+        }
+        let Outstanding { decision, key } = outstanding;
         if row.state != "RUNNING" || !self.decides_elsewhere(&row.config)? {
             return Ok(None);
         }
@@ -672,13 +713,27 @@ impl SqliteRuntime {
         // signal, timer or cancel arrived since the decision.
         let ingest = self.plan_ingest(exec, decision.now, loaded.events.len(), base.bytes)?;
         let cancel_reason = row.cancel.as_ref().map(|(reason, _)| reason.clone());
-        if DecisionKey::of(base, &ingest, cancel_reason.as_deref())? != key {
+        let view = if DecisionKey::of(base, &ingest, cancel_reason.as_deref())? == key {
+            Some((ingest, row.cancel.clone()))
+        } else if ran_local {
+            let read = ReadView {
+                decision: &decision,
+                key: &key,
+                tail_seq: base.next_seq.saturating_sub(1),
+                events: &loaded.events,
+                cancel: row.cancel.as_ref(),
+            };
+            Self::moved_view(&read, ingest)?
+        } else {
+            None
+        };
+        let Some((ingest, cancel)) = view else {
             self.history_cache.keep(exec, loaded);
             return Ok(None);
-        }
+        };
+        let cancel_reason = cancel.as_ref().map(|(reason, _)| reason.clone());
         let store::CycleRow {
             config,
-            cancel,
             workflow_name,
             workflow_id,
             context_headers,
@@ -723,6 +778,73 @@ impl SqliteRuntime {
             self.remote_decisions.parked.insert(exec, key);
         }
         Ok(Some(state))
+    }
+
+    /// The plan and the cancel of the settle of a verdict whose body ran,
+    /// on a run that moved since its decision. `None` when the verdict is
+    /// stale.
+    ///
+    /// The run may have moved only by input that waits for a cycle: new
+    /// signals, a due timer or a cancel request. Pause and resume events
+    /// may follow the tail too, and replay skips them. The settle then
+    /// appends the planned events that the decision read, and the rest
+    /// waits for the next decision. The cancel counts only when the
+    /// decision read it. A Postgres task that ran a local activity also
+    /// commits, and later input goes to the next task.
+    fn moved_view(
+        read: &ReadView<'_>,
+        mut ingest: worker::SignalIngest,
+    ) -> SqliteResult<Option<SettleView>> {
+        let ReadView {
+            decision,
+            key,
+            tail_seq,
+            events,
+            cancel,
+        } = *read;
+        let Some(since) = events.get(decision.history.len()..) else {
+            return Ok(None);
+        };
+        let moved = i64::try_from(since.len()).unwrap_or(i64::MAX);
+        let lifecycle_only = since.iter().all(|event| {
+            matches!(
+                event,
+                WorkflowEvent::WorkflowExecutionPaused { .. }
+                    | WorkflowEvent::WorkflowExecutionResumed { .. }
+            )
+        });
+        if tail_seq.saturating_sub(moved) != key.tail_seq || !lifecycle_only {
+            return Ok(None);
+        }
+        // Signals plan in arrival order, so the events that the decision
+        // read are the head of the plan of now.
+        if ingest.len() < decision.ingest.len() {
+            return Ok(None);
+        }
+        ingest.truncate(decision.ingest.len())?;
+        let planned: Vec<&WorkflowEvent> = ingest.events().collect();
+        if serde_json::to_string(&planned)? != key.ingest {
+            return Ok(None);
+        }
+        let cancel = match (&key.cancel, cancel) {
+            (None, _) => None,
+            (Some(seen), Some(now)) if *seen == now.0 => Some(now.clone()),
+            (Some(_), _) => return Ok(None),
+        };
+        Ok(Some((ingest, cancel)))
+    }
+
+    /// Settle the verdict that waited for the resume of `exec`, if any.
+    /// `None` when no verdict waited, or when it is stale.
+    pub(super) async fn settle_held_decision(
+        &mut self,
+        exec: ExecutionId,
+        failure_now: &(dyn Fn() -> i64 + Send + Sync),
+    ) -> SqliteResult<Option<RunState>> {
+        let Some(Held { outstanding, cycle }) = self.remote_decisions.held.remove(&exec) else {
+            return Ok(None);
+        };
+        boxed(|| self.settle_remote(outstanding, cycle, failure_now)).await
     }
 
     /// Publish the decision of `key` again, after the sweep returned the

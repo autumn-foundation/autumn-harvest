@@ -686,6 +686,20 @@ async fn remote_where_flow(ctx: &WorkflowContext, _input: Value) -> Result<Strin
         .map_err(|e| e.to_string())
 }
 
+/// Names the slot file whose run it serves, or `control` with no slot.
+#[activity(local = true)]
+async fn local_whereami(_ctx: &ActivityContext, _n: i64) -> Result<String, String> {
+    Ok(HarvestTenant::current().map_or_else(|| "control".to_owned(), |key| key.name()))
+}
+
+/// Runs [`local_whereami`] once as a local activity.
+#[workflow]
+async fn local_where_flow(ctx: &WorkflowContext, _input: Value) -> Result<String, String> {
+    ctx.execute_local_activity(&local_whereami_info(), 0)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// The worker knobs of one process.
 #[derive(Default)]
 struct Knobs {
@@ -802,7 +816,8 @@ fn plugin(dir: &Path, scheduled: bool, knobs: &Knobs) -> HarvestPlugin {
             remote_flaky_flow,
             remote_run_budget,
             remote_ledger_flow,
-            remote_where_flow
+            remote_where_flow,
+            local_where_flow
         ])
         .signals(vec![schema_go()])
         .activities(activities![
@@ -824,7 +839,8 @@ fn plugin(dir: &Path, scheduled: bool, knobs: &Knobs) -> HarvestPlugin {
             remote_flaky,
             remote_llm_step,
             remote_ledger_step,
-            remote_whereami
+            remote_whereami,
+            local_whereami
         ])
         .dags(dags![proc_dag, fail_dag])
         .sqlite_path(control_file(dir))
@@ -4097,6 +4113,34 @@ async fn a_remote_activity_sees_its_source_slot_tenant() {
     let _sibling = Sibling::spawn_with(dir.path(), "drive", &[], &serving("1000", "0"));
     let slot = fleet_slot_shards(N).unwrap()[2];
     let (exec, file) = start_driven(&client, "remote_where_flow", 2, "where", Value::Null).await;
+
+    completes(&file, &exec, Duration::from_secs(30)).await;
+    assert_eq!(output_in(&file, &exec), json!(key_of(slot).name()));
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A sibling decides the run. Its local activity runs in the fleet scope
+/// of the slot file of the run, as an inline local activity does. No
+/// Postgres twin: the fleet scope exists only on this backend.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_decided_local_activity_sees_its_source_slot_tenant() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let _decider = Sibling::spawn_with(dir.path(), "drive", &[], &[(QUEUES_VAR, "default,slow")]);
+    let slot = fleet_slot_shards(N).unwrap()[2];
+    let response = client
+        .post("/harvest/workflows/local_where_flow/start")
+        .json(&json!({
+            "workflow_id": id_on("local_where_flow", slot, "lwhere"),
+            "input": null,
+            "queue": "slow",
+        }))
+        .send()
+        .await;
+    let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+    assert_eq!(response.status.as_u16(), 201, "{body}");
+    let exec = body["execution_id"].as_str().expect("an id").to_owned();
+    let file = slot_file(&client, slot);
 
     completes(&file, &exec, Duration::from_secs(30)).await;
     assert_eq!(output_in(&file, &exec), json!(key_of(slot).name()));
