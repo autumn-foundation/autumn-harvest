@@ -1754,7 +1754,7 @@ impl WorkersBoot {
             codecs: self.registry.codecs.clone(),
             worker_id: self.registry.worker_id.clone(),
             fleet: Arc::clone(&handles.fleet),
-            decider: Mutex::new(self.decider()),
+            decider: Mutex::new(self.decider(handles.fleet.get())),
             labels: self.registry.worker_labels.clone(),
             cost_hold: self.registry.cost_hold.clone(),
             breakers,
@@ -1789,9 +1789,20 @@ impl WorkersBoot {
 
     /// The runtime that decides the claimed decisions of this process.
     /// `None` claims no decision: a decider that does not open logs why.
-    fn decider(&self) -> Option<autumn_harvest_sqlite::SqliteRuntime> {
+    ///
+    /// In slot mode it takes the router and the occupancy probe of `fleet`,
+    /// as each slot driver does. So a child of a remote cycle gets its slot.
+    fn decider(
+        &self,
+        fleet: Option<&HarvestFleet>,
+    ) -> Option<autumn_harvest_sqlite::SqliteRuntime> {
         match Driver::decider(&self.registry) {
-            Ok(runtime) => Some(runtime),
+            Ok(mut runtime) => {
+                if let Some(fleet) = fleet {
+                    fleet.place_decider(&mut runtime);
+                }
+                Some(runtime)
+            }
             Err(error) => {
                 tracing::warn!(%error, "harvest-sqlite cannot open its decision runtime");
                 None

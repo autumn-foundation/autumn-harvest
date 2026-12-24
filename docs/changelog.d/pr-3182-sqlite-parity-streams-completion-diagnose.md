@@ -1911,6 +1911,26 @@ breakers of the serving process. Tests:
 `the_admission_takes_the_rate_token_and_the_publish_takes_none` and
 `a_claim_runs_no_body_before_its_admission`.
 
+**A remote decision needs no registration on the driver.** A driver of an
+older build settled a remote verdict with its own registry. It ran the
+body of a local activity itself, or failed when it did not register it.
+An activity that only the decider registers stayed unfrozen, so the
+market never took it. The decider of the market had no router, so a
+`Distributed` child failed. An idle run published the same decision on
+each drive, and a timer of a verdict counted from the publish. Now the
+decider runs each local activity of the cycle and resolves the defaults
+of each new activity. The verdict carries both, and the driver appends
+them. The decider takes the router and the occupancy probe of the fleet.
+The settle anchors at the clock of the driver. A verdict that appends
+nothing parks the run until a signal, a due timer or a cancel arrives.
+A child type and a session of an incompatible run still need the driver.
+Tests: `a_remote_local_activity_runs_on_the_decider_and_its_outcome_settles`,
+`an_activity_only_the_decider_registers_is_published_and_runs`,
+`an_idle_remote_decided_workflow_publishes_at_most_one_decision_until_a_signal_arrives`,
+`a_timer_scheduled_after_a_queue_wait_fires_at_its_full_duration`,
+`a_remote_decision_with_distributed_child_placement_starts_the_child` and
+`a_driver_of_an_incompatible_build_leaves_the_decision_to_a_compatible_worker`.
+
 **SQLite records the signal, update, query and unfinished-handler
 metrics.** The SQLite runtime recorded no `harvest.signal.received`, no
 `harvest.update.*` counter or duration, no `harvest.query.duration` and

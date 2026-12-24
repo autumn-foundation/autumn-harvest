@@ -18,13 +18,16 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+use std::time::Duration;
 
+use autumn_harvest::policy::RetryPolicy;
 use autumn_harvest::prelude::*;
 use autumn_harvest_sqlite::fence::WriteFence;
 use autumn_harvest_sqlite::{
-    RemoteDecision, RemoteVerdict, RunState, SqliteError, SqliteRuntime, StartOptions,
+    RemoteDecision, RemoteResult, RemoteVerdict, RunState, SqliteError, SqliteRuntime, StartOptions,
 };
+use jiff::Timestamp;
 use serde_json::{Value, json};
 
 use super::dispatch_support::assert_replays;
@@ -62,6 +65,51 @@ async fn tail_flow(ctx: &WorkflowContext, _input: Value) -> Result<String, Strin
     .to_owned())
 }
 
+/// The count of the bodies of [`triple`] that ran.
+static TRIPLES: AtomicU32 = AtomicU32::new(0);
+
+/// A local activity that only the decider registers.
+#[activity(local = true)]
+async fn triple(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    TRIPLES.fetch_add(1, Ordering::SeqCst);
+    Ok(n * 3)
+}
+
+/// Runs [`triple`] as a local activity.
+#[workflow]
+async fn local_flow(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_local_activity(&triple_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// An activity of the `far` queue that only the decider registers.
+#[activity(queue = "far", retry = RetryPolicy::fixed(4, Duration::ZERO), start_to_close = "7s")]
+async fn far_bump(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n + 10)
+}
+
+/// Runs [`far_bump`] once.
+#[workflow]
+async fn far_flow(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_activity::<_, i64>(&far_bump_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Waits for `go` and returns its payload.
+#[workflow]
+async fn idle_flow(ctx: &WorkflowContext, _input: Value) -> Result<Value, String> {
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())
+}
+
+/// Sleeps ten seconds.
+#[workflow]
+async fn nap_flow(ctx: &WorkflowContext, _input: Value) -> Result<String, String> {
+    ctx.timer("nap", 10).await.map_err(|e| e.to_string())?;
+    Ok("woke".to_owned())
+}
+
 /// A fence that a test closes.
 struct Switch(AtomicBool);
 
@@ -78,6 +126,10 @@ impl WriteFence for Switch {
 fn register(rt: &mut SqliteRuntime) {
     rt.register_workflow(&bumped_flow_info());
     rt.register_workflow(&tail_flow_info());
+    rt.register_workflow(&local_flow_info());
+    rt.register_workflow(&far_flow_info());
+    rt.register_workflow(&idle_flow_info());
+    rt.register_workflow(&nap_flow_info());
     rt.register_activity(&bump_info());
 }
 
@@ -89,12 +141,23 @@ fn driver_on(mut rt: SqliteRuntime) -> SqliteRuntime {
     rt
 }
 
-/// A serving process with no file of its own.
+/// A serving process with no file of its own. It registers the types of
+/// a newer build, which the driver does not register.
 fn decider() -> SqliteRuntime {
     let mut rt = SqliteRuntime::open_in_memory().unwrap();
     register(&mut rt);
+    rt.register_activity(&triple_info());
+    rt.register_activity(&far_bump_info());
     rt.set_worker_id("decider");
     rt
+}
+
+/// A clock that a test moves, installed on `rt`. It starts at `at`.
+fn clock_on(rt: &mut SqliteRuntime, at: i64) -> Arc<AtomicI64> {
+    let clock = Arc::new(AtomicI64::new(at));
+    let read = Arc::clone(&clock);
+    rt.set_clock(move || Timestamp::from_millisecond(read.load(Ordering::SeqCst)).unwrap());
+    clock
 }
 
 /// Start `workflow` on the `far` queue.
@@ -311,4 +374,166 @@ async fn a_closed_run_forgets_its_outstanding_decision() {
     assert!(!rt.apply_remote_decision(verdict).await.unwrap());
     assert_eq!(stored(&path, exec), before);
     assert_eq!(run_state(&path, exec), "TERMINATED");
+}
+
+// The driver does not register the local activity of the run. The decider
+// runs its body, as a Postgres worker of a compatible build runs a local
+// activity inline. The driver appends the recorded outcome and never needs
+// the type.
+#[tokio::test]
+async fn a_remote_local_activity_runs_on_the_decider_and_its_outcome_settles() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("l.db");
+    let mut rt = driver_on(SqliteRuntime::open(&path).unwrap());
+    let mut far = decider();
+    let exec = start_far(&mut rt, "local_flow", json!(2));
+    let before = TRIPLES.load(Ordering::SeqCst);
+
+    let state = decide_to_the_end(&mut rt, &mut far, exec).await;
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == &json!(6)),
+        "{state:?}"
+    );
+    assert_eq!(TRIPLES.load(Ordering::SeqCst), before + 1, "one body ran");
+    let history = rt.load_history(exec).unwrap();
+    assert!(
+        history.iter().any(
+            |event| matches!(event, WorkflowEvent::LocalActivityCompleted { output, .. }
+                if output == &json!(6))
+        ),
+        "{history:?}"
+    );
+    assert_replays("local_flow", local_flow_info().handler, history).await;
+}
+
+// The driver does not register the activity of the run. The verdict
+// carries the defaults that the decider resolves, so the task is frozen at
+// its schedule and the market gets it. Twin of a Postgres worker that
+// resolves the defaults from its own registry.
+#[tokio::test]
+async fn an_activity_only_the_decider_registers_is_published_and_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.db");
+    let mut rt = driver_on(SqliteRuntime::open(&path).unwrap());
+    let mut far = decider();
+    let exec = start_far(&mut rt, "far_flow", json!(1));
+
+    let first = published(&mut rt, exec).await;
+    let verdict = far.decide_remote(&first).await;
+    assert!(rt.apply_remote_decision(verdict).await.unwrap());
+    let tasks = rt.publish_remote_tasks(8).unwrap();
+    assert_eq!(tasks.len(), 1, "the frozen task goes to the market");
+    let task = &tasks[0];
+    assert_eq!(task.name, "far_bump");
+    assert_eq!(task.queue, FAR);
+    assert_eq!(
+        task.max_attempts, 4,
+        "the declared retry policy of the decider"
+    );
+    assert_eq!(task.start_to_close_ms, Some(7_000));
+    let result = RemoteResult {
+        task_id: task.task_id.clone(),
+        attempt: task.attempt,
+        reclaims: task.reclaims,
+        worker_id: "decider".to_owned(),
+        outcome: Ok(json!(11)),
+        heartbeat: None,
+        elapsed_ms: 1,
+        silent: false,
+        llm_calls: Vec::new(),
+        short_circuit: false,
+        deferred_until: None,
+    };
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+
+    let state = decide_to_the_end(&mut rt, &mut far, exec).await;
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == &json!(11)),
+        "{state:?}"
+    );
+    let history = rt.load_history(exec).unwrap();
+    assert_replays("far_flow", far_flow_info().handler, history).await;
+}
+
+// A run that waits for a signal gets one decision. The settle appends
+// nothing, so the driver parks the run and publishes nothing more until a
+// signal arrives. A Postgres run that waits creates no workflow task until
+// a new event arrives.
+#[tokio::test]
+async fn an_idle_remote_decided_workflow_publishes_at_most_one_decision_until_a_signal_arrives() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("i.db");
+    let mut rt = driver_on(SqliteRuntime::open(&path).unwrap());
+    let mut far = decider();
+    let exec = start_far(&mut rt, "idle_flow", Value::Null);
+
+    let first = published(&mut rt, exec).await;
+    let verdict = far.decide_remote(&first).await;
+    assert!(rt.apply_remote_decision(verdict).await.unwrap());
+    let parked = stored(&path, exec);
+    for _ in 0..3 {
+        rt.run_until_blocked(exec).await.unwrap();
+        assert!(
+            rt.take_remote_decisions().is_empty(),
+            "a parked run publishes no decision"
+        );
+    }
+    assert_eq!(stored(&path, exec), parked);
+
+    rt.send_signal(exec, "go", json!("hi")).unwrap();
+    let woken = published(&mut rt, exec).await;
+    assert_eq!(woken.ingest.len(), 1, "the signal is in the decision");
+    let verdict = far.decide_remote(&woken).await;
+    assert!(rt.apply_remote_decision(verdict).await.unwrap());
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == &json!("hi")),
+        "{state:?}"
+    );
+    let history = rt.load_history(exec).unwrap();
+    assert_replays("idle_flow", idle_flow_info().handler, history).await;
+}
+
+// The decision waits five seconds in the market. The timer counts from
+// the settle, so it fires after its full ten seconds. A Postgres commit
+// anchors a timer at `NOW()` too.
+#[tokio::test]
+async fn a_timer_scheduled_after_a_queue_wait_fires_at_its_full_duration() {
+    const T0: i64 = 1_700_000_000_000;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("n.db");
+    let mut rt = driver_on(SqliteRuntime::open(&path).unwrap());
+    let clock = clock_on(&mut rt, T0);
+    let mut far = decider();
+    let exec = start_far(&mut rt, "nap_flow", Value::Null);
+
+    let decision = published(&mut rt, exec).await;
+    clock.store(T0 + 5_000, Ordering::SeqCst);
+    let verdict = far.decide_remote(&decision).await;
+    assert!(rt.apply_remote_decision(verdict).await.unwrap());
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    let fire_at: i64 = raw
+        .query_row(
+            "SELECT fire_at FROM harvest_timers WHERE exec_id = ?1",
+            [exec.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(fire_at, T0 + 15_000, "ten seconds after the settle");
+
+    clock.store(T0 + 12_000, Ordering::SeqCst);
+    for _ in 0..4 {
+        rt.run_until_blocked(exec).await.unwrap();
+        for decision in rt.take_remote_decisions() {
+            let verdict = far.decide_remote(&decision).await;
+            rt.apply_remote_decision(verdict).await.unwrap();
+        }
+    }
+    assert_eq!(run_state(&path, exec), "RUNNING", "the timer is not due");
+    clock.store(T0 + 15_000, Ordering::SeqCst);
+    let state = decide_to_the_end(&mut rt, &mut far, exec).await;
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == &json!("woke")),
+        "{state:?}"
+    );
 }

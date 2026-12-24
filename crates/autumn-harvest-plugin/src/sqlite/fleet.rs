@@ -836,6 +836,12 @@ impl HarvestFleet {
         &self.shared.fleet
     }
 
+    /// Give the decider of the task market the settings that each slot
+    /// driver gets, so a remote cycle reads the same router and occupancy.
+    pub(crate) fn place_decider(&self, runtime: &mut autumn_harvest_sqlite::SqliteRuntime) {
+        self.shared.place_decisions(runtime);
+    }
+
     /// The router and the slot set in slot mode, else `None`.
     pub(crate) fn slot_placement(&self) -> Option<(&ShardRouter, &[ShardId])> {
         match &self.shared.placement {
@@ -1168,20 +1174,36 @@ impl Shared {
         registry: &Registry,
         slot: ShardId,
     ) -> Result<Option<ShardId>, HarvestSqliteError> {
+        if !self.place_decisions(runtime) {
+            return Ok(None);
+        }
         let Placement::Slot {
-            router,
-            occupancy,
-            carried,
-            ..
+            router, carried, ..
         } = &self.placement
         else {
             return Ok(None);
         };
-        runtime.set_shard_router(Some(router.clone()));
-        runtime.set_fleet_occupancy(Some(Arc::clone(occupancy) as _));
         super::slot_schedules::sync_slot_schedules(runtime, registry, router, slot, carried)
             .map_err(HarvestSqliteError::Tenant)?;
         Ok((slot != router.default_shard()).then_some(slot))
+    }
+
+    /// Give `runtime` each setting of the slot placement that a decision
+    /// cycle reads: the router and the occupancy probe. Returns `false` for
+    /// a tenant placement, which has none.
+    ///
+    /// The driver of each slot file and the decider of the task market both
+    /// call it. So a remote cycle places a child as the driver would.
+    fn place_decisions(&self, runtime: &mut autumn_harvest_sqlite::SqliteRuntime) -> bool {
+        let Placement::Slot {
+            router, occupancy, ..
+        } = &self.placement
+        else {
+            return false;
+        };
+        runtime.set_shard_router(Some(router.clone()));
+        runtime.set_fleet_occupancy(Some(Arc::clone(occupancy) as _));
+        true
     }
 
     fn open_driver(

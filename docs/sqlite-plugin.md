@@ -1906,6 +1906,25 @@ reads merge the files and name the diverged queues and pairs.
   the builds that may take it. Only a process of such a build claims it.
   With no market, the run waits until a compat pair or a policy change lets
   the driver take it.
+- The process that decides a remote cycle runs its user code. It runs each
+  local activity of the cycle and resolves the defaults of each new
+  activity. The verdict carries the attempts and the frozen defaults. So
+  the driver needs no registration of either, as the Postgres claimant of a
+  workflow task needs none.
+- In slot mode, the decider of each process takes the router and the
+  occupancy probe of the fleet, as each slot driver does. So a child of a
+  remote cycle gets its slot.
+- The settle of a verdict reads the clock of the driver. So a timer of the
+  verdict runs its full duration after a wait in the market, as a Postgres
+  commit anchors at `NOW()`.
+- A verdict that appends nothing parks the run. The driver publishes no new
+  decision of it until a signal, a due timer or a cancel arrives.
+- Gaps: a child start of a remote cycle still reads the registry of the
+  driver. A driver that does not register the child type fails the cycle.
+  A session of a run that the driver may not run waits, because a session
+  task never leaves its file. A remote local activity stages no write
+  ledger rows. Only an activity that the driver registers adds its rate
+  limit bucket.
 - `POST /admin/build-routing/retire` counts the open runs and the pending
   activity tasks of the build in each file. The worker counts come from the
   registry. SQLite has no decision task rows, so a pending decision is not

@@ -308,20 +308,36 @@ pub async fn drain_ready(
         }
     }
 
+    Ok(fire_due_timers(conn, exec_id, now)? || produced)
+}
+
+/// Fire each due timer of `exec_id`, oldest deadline first. Returns
+/// whether one fired.
+///
+/// A drain calls it last. A run that another process decides calls it
+/// before its publish, so a parked run wakes at its timer.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub fn fire_due_timers(
+    conn: &mut Connection,
+    exec_id: ExecutionId,
+    now: i64,
+) -> SqliteResult<bool> {
     // A run that waits for a mutex fires no timer. Its `MutexGranted` must
     // land at a clean replay cursor, so a `TimerFired` cannot come first.
     // The timer fires on the pass after the grant.
     if crate::mutex::is_waiting(conn, exec_id)? {
-        return Ok(produced);
+        return Ok(false);
     }
-
+    let mut fired = false;
     // Each timer append and mark is atomic (see `fire_timer`).
     for timer_id in queue::due_timers(conn, exec_id, now)? {
         fire_timer(conn, exec_id, &timer_id)?;
-        produced = true;
+        fired = true;
     }
-
-    Ok(produced)
+    Ok(fired)
 }
 
 /// What a serving process runs one remote attempt with.

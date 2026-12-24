@@ -7,20 +7,28 @@ use std::collections::HashMap;
 use autumn_harvest::executor::LentCycle;
 use autumn_harvest::frame::boxed;
 use autumn_harvest::resident::Residency;
-use autumn_harvest::{ExecutionId, WorkflowEvent};
+use autumn_harvest::{
+    ActivityExecId, ExecutionId, WorkflowCommand, WorkflowEvent, WorkflowOutcome,
+};
+use serde_json::Value;
 
 use crate::codec::user_error;
 use crate::error::SqliteResult;
 use crate::history_cache::LoadedHistory;
-use crate::remote_decision::{RemoteDecision, RemoteVerdict, WireCycle};
+use crate::remote_decision::{
+    FrozenActivity, RecordedLocal, RemoteDecision, RemoteVerdict, WireCycle, WireOutcome,
+};
 use crate::remote_task::{RemoteKey, RemoteRunning};
 use crate::remote_wire;
 use crate::{store, worker};
 
 use super::SqliteRuntime;
 use super::cancel_seal::CANCEL_CLEANUP_EVENT_BUDGET;
+use super::commands::{check_batch_shape, local_run_of};
 use super::loaded_cycle::{ColdDrive, Decided};
+use super::local_activity::record_local_attempts;
 use super::outcome::RunState;
+use super::schedule_activity::{ScheduleCall, frozen_activity};
 use super::support::drive_span_meta;
 
 /// What a decision read: the tail seq, the planned events and the cancel
@@ -61,6 +69,10 @@ pub(super) struct Decisions {
     outstanding: HashMap<ExecutionId, Outstanding>,
     /// The decisions that the next market pass publishes.
     outbox: Vec<RemoteDecision>,
+    /// The key of each run whose last settled verdict appended nothing.
+    /// A drive publishes no decision of such a run while its key stays the
+    /// same. A signal, a due timer or a cancel changes the key.
+    parked: HashMap<ExecutionId, DecisionKey>,
 }
 
 impl Decisions {
@@ -82,8 +94,53 @@ impl Decisions {
     /// closed or erased run calls it, so the market sync deletes its row.
     pub(super) fn forget(&mut self, exec: ExecutionId) {
         self.outstanding.remove(&exec);
+        self.parked.remove(&exec);
         self.outbox.retain(|decision| decision.exec_id != exec);
     }
+}
+
+/// What the verdict of a remote cycle carries for its settle.
+///
+/// The deciding process does each step that reads a type registration or
+/// runs user code. So the settle reads no registration of the driver.
+pub(super) struct Recorded {
+    /// The frozen defaults of each scheduled activity, by activity.
+    frozen: HashMap<ActivityExecId, FrozenActivity>,
+    /// The attempts of the local activity of the batch.
+    pub(super) local: Option<RecordedLocal>,
+}
+
+impl Recorded {
+    /// The recorded steps of a verdict.
+    fn of(frozen: Vec<FrozenActivity>, local: Option<RecordedLocal>) -> Self {
+        Self {
+            frozen: frozen
+                .into_iter()
+                .map(|frozen| (frozen.activity_id, frozen))
+                .collect(),
+            local,
+        }
+    }
+
+    /// The frozen defaults of the activity that `cmd` schedules.
+    pub(super) fn frozen_of(&self, cmd: &WorkflowCommand) -> Option<&FrozenActivity> {
+        let WorkflowCommand::ScheduleActivity { activity_id, .. } = cmd else {
+            return None;
+        };
+        self.frozen.get(activity_id)
+    }
+}
+
+/// The decision of a decided remote cycle, with its opened input and
+/// headers.
+#[derive(Clone, Copy)]
+struct DecidedRemote<'a> {
+    /// The decision.
+    decision: &'a RemoteDecision,
+    /// The plain input of the run.
+    input: &'a Value,
+    /// The plain context headers of the run.
+    headers: &'a HashMap<String, String>,
 }
 
 /// One published decision that waits for its verdict.
@@ -157,10 +214,11 @@ impl SqliteRuntime {
         Ok(running)
     }
 
-    /// Drop each waiting decision whose run is no longer live.
+    /// Drop each waiting or parked decision whose run is no longer live.
     fn forget_closed_decisions(&mut self) -> SqliteResult<()> {
         let mut closed = Vec::new();
-        for &exec in self.remote_decisions.outstanding.keys() {
+        let decisions = &self.remote_decisions;
+        for &exec in decisions.outstanding.keys().chain(decisions.parked.keys()) {
             let live = match store::execution_state(&self.conn, exec) {
                 Ok(state) => crate::pause::is_live(&state),
                 Err(crate::SqliteError::ExecutionNotFound(_)) => false,
@@ -193,6 +251,12 @@ impl SqliteRuntime {
         now: i64,
         row: store::CycleRow,
     ) -> SqliteResult<RunState> {
+        // A due timer fires here, as the drain of a settle fires it. So a
+        // parked run wakes at its timer, and the decision reads the event.
+        // A decision that waits keeps its tail, so its verdict can settle.
+        if !self.remote_decisions.outstanding.contains_key(&exec) {
+            worker::fire_due_timers(&mut self.conn, exec, now)?;
+        }
         let mut loaded = self.history_cache.load(&self.conn, exec)?;
         self.record_first_cycle(exec, &row.workflow_name, row.start_pending)?;
         // A workflow that a local cycle parked never resumes here.
@@ -227,6 +291,14 @@ impl SqliteRuntime {
             .is_some_and(|outstanding| outstanding.key == key)
         {
             return Ok(RunState::WaitingDelivery);
+        }
+        // A parked run waits for a new event, as a Postgres run that waits
+        // gets no workflow task until one arrives.
+        if let Some(parked) = self.remote_decisions.parked.get(&exec) {
+            if *parked == key {
+                return Ok(RunState::WaitingDelivery);
+            }
+            self.remote_decisions.parked.remove(&exec);
         }
         // With no market, no publish reaches a serving process.
         if !self.remote_decisions.market {
@@ -324,6 +396,10 @@ impl SqliteRuntime {
                     context_headers,
                 } = opened;
                 lent.extend(ingest);
+                // The steps after the drive read the input and the headers
+                // again.
+                let plain_input = input.clone();
+                let headers = context_headers.clone();
                 let drive = ColdDrive {
                     exec: decision.exec_id,
                     lent,
@@ -336,7 +412,12 @@ impl SqliteRuntime {
                     counted: None,
                 };
                 let cycle = boxed(|| self.cold_cycle(drive)).await;
-                WireCycle::of(cycle.outcome, cycle.pending).unwrap_or_else(WireCycle::task_failed)
+                let decided = DecidedRemote {
+                    decision,
+                    input: &plain_input,
+                    headers: &headers,
+                };
+                boxed(|| self.record_remote_steps(decided, cycle)).await
             }
             None => WireCycle::task_failed(format!(
                 "workflow type {} is not registered on this worker",
@@ -351,6 +432,182 @@ impl SqliteRuntime {
             cycle,
         };
         remote_wire::seal_verdict(&self.payload_codecs, verdict)
+    }
+
+    /// The wire form of a decided `cycle`, with the steps that read a type
+    /// registration or run user code.
+    ///
+    /// - Each scheduled activity that this process registers gets its
+    ///   frozen defaults.
+    /// - The first local activity of the batch runs here, as a Postgres
+    ///   worker runs it inline. The verdict carries its attempts.
+    ///
+    /// So the driver settles the verdict with no registration of its own. A
+    /// local activity that this process does not register fails the task,
+    /// as a workflow type that it does not register does.
+    async fn record_remote_steps(
+        &mut self,
+        decided: DecidedRemote<'_>,
+        cycle: LentCycle,
+    ) -> WireCycle {
+        let commands: &[WorkflowCommand] = match &cycle.outcome {
+            WorkflowOutcome::Suspended { commands } => commands,
+            _ => &[],
+        };
+        let frozen = match self.frozen_defaults(commands, decided.input) {
+            Ok(frozen) => frozen,
+            Err(error) => {
+                return WireCycle::task_failed(format!(
+                    "the remote decision could not resolve its activity defaults: {error}"
+                ));
+            }
+        };
+        let local = match self.first_local_activity(commands) {
+            Ok(local) => local,
+            Err(error) => return WireCycle::task_failed(error),
+        };
+        let mut wire = match WireCycle::of(cycle.outcome, cycle.pending) {
+            Ok(wire) => wire,
+            Err(error) => return WireCycle::task_failed(error),
+        };
+        wire.frozen = frozen;
+        if let Some(run) = local {
+            wire.local = Some(boxed(|| self.run_remote_local(decided, run)).await);
+        }
+        wire
+    }
+
+    /// The frozen defaults of each activity that `commands` schedule and
+    /// that this process registers.
+    fn frozen_defaults(
+        &self,
+        commands: &[WorkflowCommand],
+        input: &Value,
+    ) -> SqliteResult<Vec<FrozenActivity>> {
+        let overrides = self.workflow_policies.run_defaults();
+        let mut frozen = Vec::new();
+        for cmd in commands {
+            let WorkflowCommand::ScheduleActivity {
+                activity_id,
+                name,
+                retry_policy_override,
+                start_to_close_override,
+                ..
+            } = cmd
+            else {
+                continue;
+            };
+            if autumn_harvest::is_reserved_session_activity_name(name) {
+                continue;
+            }
+            let Some(spec) = self.activities.get(name) else {
+                continue;
+            };
+            let call = ScheduleCall {
+                activity_id: *activity_id,
+                name,
+                retry_policy_override: retry_policy_override.as_ref(),
+                start_to_close_override: *start_to_close_override,
+            };
+            frozen.push(frozen_activity(
+                spec,
+                &call,
+                overrides,
+                &self.activities,
+                || Ok(input.clone()),
+            )?);
+        }
+        Ok(frozen)
+    }
+
+    /// The local activity that the batch of `commands` runs first, as the
+    /// settle of the driver picks it.
+    ///
+    /// A batch that fails its shape check runs none: the settle fails the
+    /// run. An activity that this process does not register gives the
+    /// error of the task.
+    fn first_local_activity(
+        &self,
+        commands: &[WorkflowCommand],
+    ) -> Result<Option<worker::LocalRun>, String> {
+        let Some(run) = commands.iter().find_map(local_run_of) else {
+            return Ok(None);
+        };
+        if check_batch_shape(commands).is_err() {
+            return Ok(None);
+        }
+        if !self.activities.contains_key(&run.name) {
+            return Err(format!(
+                "local activity {} is not registered on this worker",
+                run.name
+            ));
+        }
+        Ok(Some(run))
+    }
+
+    /// Run the attempts of the local activity `run` of a decision, as the
+    /// drive of its run would.
+    ///
+    /// It takes `&mut self` only so that its future stays `Send`. A shared
+    /// borrow of the runtime is not `Send`, because its connection is not
+    /// `Sync`.
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "a shared borrow of the runtime makes the future not Send"
+    )]
+    async fn run_remote_local(
+        &mut self,
+        decided: DecidedRemote<'_>,
+        run: worker::LocalRun,
+    ) -> RecordedLocal {
+        let DecidedRemote {
+            decision, headers, ..
+        } = decided;
+        let Some(spec) = self.activities.get(&run.name) else {
+            return RecordedLocal {
+                activity_id: run.activity_id,
+                attempts: Vec::new(),
+            };
+        };
+        let now_fn = std::sync::Arc::clone(&self.now_fn);
+        let now = move || now_fn().as_millisecond();
+        let owner = worker::RunOwner {
+            workflow_id: &decision.workflow_id,
+            workflow_type: &decision.workflow_name,
+            tenant: None,
+            context_headers: headers,
+            state: &self.shared_state,
+            codecs: &self.payload_codecs,
+            sessions: crate::session::SessionHost {
+                worker_id: &self.worker_id,
+                max_sessions: self.max_sessions,
+            },
+            quota: self
+                .workflow_policies
+                .get(&decision.workflow_name)
+                .and_then(|policy| policy.admission().quota),
+            labels: &self.worker_labels,
+            breakers: &self.breakers,
+            // The serving process holds no write ledger of the file.
+            write_ledger: None,
+            cost_hold: self.cost_hold.as_ref(),
+            result_store: None,
+            metrics: &self.metrics,
+            activity_defaults: self.workflow_policies.run_defaults(),
+            served_queues: None,
+            worker_build: &self.worker_build,
+            shard_label: 0,
+            progress: None,
+        };
+        record_local_attempts(
+            decision.exec_id,
+            &owner,
+            spec,
+            &run,
+            decision.deadline_at,
+            &now,
+        )
+        .await
     }
 
     /// Settle the posted `verdict` as a local cycle would.
@@ -373,22 +630,30 @@ impl SqliteRuntime {
         let exec = outstanding.decision.exec_id;
         let now_fn = self.now_fn.clone();
         let failure_now = move || now_fn().as_millisecond();
-        let now = outstanding.decision.now;
         let cycle = remote_wire::open_cycle(&self.payload_codecs, verdict.cycle);
         let result = boxed(|| self.settle_remote(outstanding, cycle, &failure_now)).await;
         let applied = matches!(result, Ok(Some(_)));
         let result = result.map(|state| state.unwrap_or(RunState::WaitingDelivery));
-        self.seal_after_error(exec, result, now, &failure_now)?;
+        // The settle commits now, so a failure seal reads the clock now.
+        self.seal_after_error(exec, result, failure_now(), &failure_now)?;
         self.forget_sealed_strikes()?;
         Ok(applied)
     }
 
     /// The settle of [`apply_remote_decision`](Self::apply_remote_decision).
     /// `None` when the verdict read a stale tail.
+    ///
+    /// The planned events compare at the clock of the decision. Each write
+    /// of the settle reads the clock of the settle, as a Postgres commit
+    /// anchors at `NOW()`. So a timer that a decision arms after a wait in
+    /// the market still runs its full duration.
+    ///
+    /// A suspended verdict that appends nothing parks the run on its key.
+    /// The next drive then publishes no decision until the key changes.
     async fn settle_remote(
         &mut self,
         outstanding: Outstanding,
-        cycle: WireCycle,
+        mut cycle: WireCycle,
         failure_now: &(dyn Fn() -> i64 + Send + Sync),
     ) -> SqliteResult<Option<RunState>> {
         let Outstanding { decision, key } = outstanding;
@@ -424,6 +689,8 @@ impl SqliteRuntime {
             .map(|(_, from)| from.saturating_add(CANCEL_CLEANUP_EVENT_BUDGET));
         loaded.events.extend(ingest.events().cloned());
         let seen = loaded.events.len();
+        let suspended = matches!(cycle.outcome, WireOutcome::Suspended { .. });
+        let (frozen, local) = cycle.take_recorded();
         let (outcome, pending) = cycle.into_core();
         let lent = LentCycle {
             outcome,
@@ -443,11 +710,19 @@ impl SqliteRuntime {
             base,
             ingest,
             seen,
+            recorded: Some(Recorded::of(frozen, local)),
         };
-        let now = decision.now;
+        let now = failure_now();
         let result =
             boxed(|| self.settle_cycle(exec, now, failure_now, &mut loaded, decided, lent)).await;
-        self.close_open_cycle(exec, now, result, loaded).map(Some)
+        let state = self.close_open_cycle(exec, now, result, loaded)?;
+        if suspended
+            && store::next_seq(&self.conn, exec)? == key.tail_seq.saturating_add(1)
+            && store::execution_state(&self.conn, exec)? == "RUNNING"
+        {
+            self.remote_decisions.parked.insert(exec, key);
+        }
+        Ok(Some(state))
     }
 
     /// Publish the decision of `key` again, after the sweep returned the
