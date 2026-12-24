@@ -1356,3 +1356,47 @@ async fn the_gates_of_a_control_file_move_to_the_control_database() {
     let (mut rt, _clock) = reading(&store);
     assert_blocked(rt.start_workflow("gated_plain", json!(1)), &row);
 }
+
+/// The control files of three hosts of an older build each hold 40 gates,
+/// under the cap of each file. The move keeps all 120 on the control
+/// database, so no gate that an operator set stops binding. A create then
+/// answers `GateLimitReached`, as a Postgres create over the cap does,
+/// until the operator lifts gates under the cap.
+#[tokio::test]
+async fn a_move_over_the_cap_keeps_each_gate_and_refuses_a_create() {
+    const PER_HOST: usize = 40;
+    let dir = tempfile::tempdir().unwrap();
+    let store = control_store(dir.path());
+    let mut first = None;
+    for host in 0..3 {
+        let path = dir.path().join(format!("host-{host}.harvest.db"));
+        let mut control = SqliteRuntime::open(path).unwrap();
+        for n in 0..PER_HOST {
+            let name = if first.is_none() {
+                "gated_plain".to_owned()
+            } else {
+                format!("h{host}-w{n}")
+            };
+            let row = gate(&mut control, &by_name(&name), "old");
+            first.get_or_insert(row);
+        }
+        assert_eq!(control.move_gates_to(&store).unwrap(), PER_HOST);
+    }
+    let moved = store.gates().unwrap();
+    assert_eq!(moved.len(), 3 * PER_HOST);
+    let first = first.unwrap();
+    let (mut rt, _clock) = reading(&store);
+    assert_blocked(rt.start_workflow("gated_plain", json!(1)), &first);
+
+    assert!(matches!(
+        store.create_gate(&GateScope::Fleet, "urgent", None, "ops", None),
+        Err(SqliteError::GateLimitReached { limit }) if limit == MAX_ACTIVE_GATES
+    ));
+    let over = moved.len() - MAX_ACTIVE_GATES + 1;
+    for gate in moved.iter().rev().take(over) {
+        assert!(store.lift_gate(gate.id.0, "ops").unwrap());
+    }
+    store
+        .create_gate(&GateScope::Fleet, "urgent", None, "ops", None)
+        .unwrap();
+}

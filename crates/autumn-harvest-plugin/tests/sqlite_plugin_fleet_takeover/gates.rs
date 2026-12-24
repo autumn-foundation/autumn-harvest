@@ -208,12 +208,12 @@ async fn a_create_that_cannot_reach_the_fleet_gate_store_fails_closed() {
     b.close_all().await;
 }
 
-/// A completion trigger with no queue on host `b` takes the queue of the
-/// schedule of its target. The schedule lives in the default slot file,
-/// which host `a` owns. Postgres reads it on the default shard.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_trigger_reads_the_schedule_queue_of_a_default_slot_of_another_host() {
-    let dir = tempfile::tempdir().unwrap();
+/// The trigger of the queue tests, and the plugin extension that adds it
+/// with the target and its code schedule on [`SCHEDULE_QUEUE`].
+fn trigger_fixture() -> (
+    autumn_harvest::completion_trigger::CompletionTrigger,
+    impl Fn(HarvestPlugin) -> HarvestPlugin + Clone + Send + 'static,
+) {
     let trigger = autumn_harvest::completion_trigger::CompletionTrigger::new(
         "takeover_flow",
         "takeover_target",
@@ -221,38 +221,46 @@ async fn a_trigger_reads_the_schedule_queue_of_a_default_slot_of_another_host() 
     let mut schedule = autumn_harvest::policy::WorkflowSchedule::new(
         "takeover_target",
         autumn_harvest::policy::Schedule::Interval(Duration::from_secs(3600)),
-    );
-    schedule.queue_name = SCHEDULE_QUEUE.to_owned();
+    )
+    .with_queue_name(SCHEDULE_QUEUE);
     schedule.paused = true;
-    let extend = |plugin: HarvestPlugin| {
+    let added = trigger.clone();
+    let extend = move |plugin: HarvestPlugin| {
         plugin
             .workflows(workflows![takeover_target])
-            .completion_triggers(vec![trigger.clone()])
+            .completion_triggers(vec![added.clone()])
             .workflow_schedule(schedule.clone())
     };
-    let b = boot_with(
-        dir.path(),
-        &Options::replicated("host-b").owning("8192-16383"),
-        extend,
-    );
-    let a = boot_with(
-        dir.path(),
-        &Options::replicated("host-a").owning("0-8191"),
-        extend,
-    );
+    (trigger, extend)
+}
+
+/// Boot host `a`, which owns the default slot, and open that slot. The open
+/// writes the code schedule of [`takeover_target`].
+async fn boot_default_owner(
+    dir: &Path,
+    extend: impl FnOnce(HarvestPlugin) -> HarvestPlugin,
+) -> Host {
+    let a = boot_with(dir, &Options::replicated("host-a").owning("0-8191"), extend);
     let default_slot = fleet_slot_shards(SHARDS).expect("a slot count")[0];
     let default_key = FleetDbKey::slot(u16::try_from(default_slot.as_i32()).unwrap()).unwrap();
-    // The open of the default slot on host `a` writes the code schedule.
     let harvest = a.harvest().open(&default_key).await.expect("open slot 0");
     drop(harvest);
+    a
+}
 
+/// Complete a source run of `trigger` on host `b`, and return the queue of
+/// its target run.
+async fn target_queue_on(
+    b: &Host,
+    trigger: &autumn_harvest::completion_trigger::CompletionTrigger,
+) -> String {
     let (slot, key) = slot_key();
     let source = start(&b.client, &id_on(slot, "trigger-src"), json!({})).await;
     completed(&b.client, &source).await;
     let target_id = format!("completion-trigger-{}-{source}", trigger.id);
     let file = b.slot_file(&key);
     let deadline = Instant::now() + Duration::from_secs(20);
-    let queue = loop {
+    loop {
         let conn = rusqlite::Connection::open(&file).unwrap();
         conn.busy_timeout(Duration::from_secs(5)).unwrap();
         let found: Option<String> = conn
@@ -263,12 +271,103 @@ async fn a_trigger_reads_the_schedule_queue_of_a_default_slot_of_another_host() 
             )
             .ok();
         if let Some(found) = found {
-            break found;
+            return found;
         }
         assert!(Instant::now() < deadline, "no trigger target on host b");
         tokio::time::sleep(Duration::from_millis(50)).await;
-    };
+    }
+}
+
+/// A completion trigger with no queue on host `b` takes the queue of the
+/// schedule of its target. The schedule lives in the default slot file,
+/// which host `a` owns. Postgres reads it on the default shard.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trigger_reads_the_schedule_queue_of_a_default_slot_of_another_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let (trigger, extend) = trigger_fixture();
+    let b = boot_with(
+        dir.path(),
+        &Options::replicated("host-b").owning("8192-16383"),
+        extend.clone(),
+    );
+    let a = boot_default_owner(dir.path(), extend).await;
+
+    let queue = target_queue_on(&b, &trigger).await;
     assert_eq!(queue, SCHEDULE_QUEUE, "the queue of the schedule on host a");
     a.close_all().await;
     b.close_all().await;
+}
+
+/// Boot a host on the current-thread runtime `tokio`, outside of a
+/// `block_on` of it. The build of a test app waits on this thread for a
+/// task of the runtime. So a scoped thread drives the runtime until the
+/// build ends.
+fn boot_on_current_thread(
+    tokio: &tokio::runtime::Runtime,
+    dir: &Path,
+    options: &Options<'_>,
+    extend: impl FnOnce(HarvestPlugin) -> HarvestPlugin,
+) -> Host {
+    let (built, wait) = tokio::sync::oneshot::channel::<()>();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            tokio.block_on(async {
+                let _ = wait.await;
+            });
+        });
+        let _entered = tokio.enter();
+        let host = boot_with(dir, options, extend);
+        let _ = built.send(());
+        host
+    })
+}
+
+/// The same read on a current-thread runtime. Host `b` runs on the one
+/// thread of the test, so its driver holds the only thread of its app.
+/// Host `a` runs on a runtime of its own thread, as another process does.
+/// The read of the schedule on host `a` still answers, as Postgres reads
+/// the default shard on any runtime.
+#[test]
+fn a_trigger_on_a_current_thread_runtime_reads_the_schedule_queue_of_another_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let (trigger, extend) = trigger_fixture();
+    let (ready, booted) = std::sync::mpsc::channel();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let path = dir.path().to_owned();
+    let owner_extend = extend.clone();
+    let owner = std::thread::spawn(move || {
+        let tokio = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("the runtime of host a");
+        tokio.block_on(async move {
+            let a = boot_default_owner(&path, owner_extend).await;
+            ready.send(()).expect("the test waits");
+            let _ = stopped.await;
+            a.close_all().await;
+        });
+    });
+    booted
+        .recv_timeout(Duration::from_secs(60))
+        .expect("host a boots");
+    let tokio = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("the runtime of host b");
+    let b = boot_on_current_thread(
+        &tokio,
+        dir.path(),
+        &Options::replicated("host-b").owning("8192-16383"),
+        extend,
+    );
+
+    let queue = tokio.block_on(async move {
+        let queue = target_queue_on(&b, &trigger).await;
+        b.close_all().await;
+        drop(b);
+        queue
+    });
+    let _ = stop.send(());
+    owner.join().expect("host a stops");
+    assert_eq!(queue, SCHEDULE_QUEUE, "the queue of the schedule on host a");
 }

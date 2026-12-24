@@ -28,6 +28,11 @@
 //! target in that file. A Postgres trigger reads it on the default shard.
 //! With `[database.fleet.ownership]`, another host can own the default
 //! slot. The probe then asks that host through a [`RemoteScheduleQueue`].
+//! That read blocks the driver inside its terminal transaction. So after a
+//! read that gets no answer, the probe asks no other host for
+//! [`REMOTE_BACKOFF`]. Each trigger in that window takes `default` at once,
+//! the answer of the failed read. A dead owner then costs one bounded wait
+//! for each window, not one wait for each trigger.
 //!
 //! The check is a read, not a lock, as on Postgres. A run that starts in
 //! another file between the read and the commit is not seen.
@@ -39,6 +44,8 @@
 //! clean close removes them.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use autumn_harvest::shard::ShardRouter;
 use autumn_harvest::shard_rules::{CrossShardOccupancy, UninspectedReasonKind, UninspectedShard};
@@ -119,6 +126,15 @@ type Readable = Box<dyn Fn(ShardId) -> bool + Send + Sync>;
 /// it must end within a bounded time.
 pub type RemoteScheduleQueue = Box<dyn Fn(&str) -> Result<Option<String>, String> + Send + Sync>;
 
+/// How long a probe asks no other host after a [`RemoteScheduleQueue`]
+/// read that got no answer.
+///
+/// An owner that does not answer is down or cut off until its lease lapses
+/// and another host takes the slot. Each read in that time waits its full
+/// bound on the driver thread. The window keeps one wait for each window.
+/// A recovered owner answers again after the window.
+pub const REMOTE_BACKOFF: Duration = Duration::from_secs(10);
+
 /// A [`FleetOccupancy`] that opens each other file read only.
 ///
 /// Each file is a `(shard, path)` pair. A missing file holds no run. A
@@ -131,6 +147,10 @@ pub struct SlotFileOccupancy {
     files: Vec<(ShardId, PathBuf)>,
     readable: Readable,
     remote: std::sync::OnceLock<RemoteScheduleQueue>,
+    /// How long the probe asks no other host after a failed read.
+    backoff: Duration,
+    /// When the last remote read got no answer.
+    failed_at: Mutex<Option<Instant>>,
 }
 
 impl std::fmt::Debug for SlotFileOccupancy {
@@ -155,7 +175,17 @@ impl SlotFileOccupancy {
             files,
             readable: Box::new(readable),
             remote: std::sync::OnceLock::new(),
+            backoff: REMOTE_BACKOFF,
+            failed_at: Mutex::new(None),
         }
+    }
+
+    /// Set how long the probe asks no other host after a remote read that
+    /// got no answer. The default is [`REMOTE_BACKOFF`].
+    #[must_use]
+    pub const fn with_remote_backoff(mut self, backoff: Duration) -> Self {
+        self.backoff = backoff;
+        self
     }
 
     /// Set how this probe reads the schedule queue of the default slot
@@ -227,7 +257,7 @@ impl FleetOccupancy for SlotFileOccupancy {
             // Another host owns the default slot. Ask it, else the read
             // has no answer.
             let remote = self.remote.get()?;
-            remote(workflow_name)
+            self.ask_remote(remote, workflow_name)
         };
         read.unwrap_or_else(|error| {
             tracing::warn!(
@@ -237,6 +267,37 @@ impl FleetOccupancy for SlotFileOccupancy {
             );
             None
         })
+    }
+}
+
+impl SlotFileOccupancy {
+    /// The answer of `remote` for `workflow_name`, or an error at once in
+    /// the backoff window of a failed read.
+    ///
+    /// The probe keeps no answer. So each trigger reads the schedule as it
+    /// is now, as a Postgres trigger reads the default shard.
+    fn ask_remote(
+        &self,
+        remote: &RemoteScheduleQueue,
+        workflow_name: &str,
+    ) -> Result<Option<String>, String> {
+        let failed_at = *self
+            .failed_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(at) = failed_at
+            && at.elapsed() < self.backoff
+        {
+            return Err("the owner of the default slot did not answer a recent read".to_owned());
+        }
+        let answer = remote(workflow_name);
+        let mut failed_at = self
+            .failed_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *failed_at = answer.is_err().then(Instant::now);
+        drop(failed_at);
+        answer
     }
 }
 
