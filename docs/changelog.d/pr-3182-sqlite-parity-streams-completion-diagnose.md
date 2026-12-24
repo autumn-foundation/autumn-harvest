@@ -1666,8 +1666,21 @@ too, with the shared Postgres page builders. The backfill form runs the
 backfill of the JSON route and writes its audit rows with the source `ui`.
 The run page now serves the reset, update and agent answer forms. The answer
 form goes through the checks of the answer routes, and only an admin sees
-it. Tests: the workers, gate, live script, schedule drill-down and run form
-tests of the `ui_parity` suite of `sqlite_plugin`.
+it. The build routing page serves too, with its set policy, declare,
+revoke and retire forms. Each form writes every file and the Postgres audit
+row with the source `ui`. The two backends share the page builder, the form
+parsers and the redirects. Tests: the workers, gate, live script, schedule
+drill-down, run form and build routing tests of the `ui_parity` suite of
+`sqlite_plugin`.
+
+**A guard keeps each Vantage page served on SQLite.**
+`every_postgres_vantage_route_is_served_or_backed_by_a_listed_route_gap`
+reads the routes of the Postgres Vantage router and probes each one on
+SQLite. A route that answers `501` or `405` fails the guard, unless
+`ROUTE_GAPS` lists the JSON route behind the page. The guard derives its
+exceptions from `ROUTE_GAPS`, so it adds no gap list.
+`every_vantage_route_names_a_postgres_backing_route` checks that each
+Postgres page names a real JSON route.
 
 **SQLite twins of the Postgres codec failure tests.** The Postgres tests in
 `codec_column_coverage_tests.rs` for the buffered starts, the batch jobs,
@@ -1713,3 +1726,34 @@ that does not answer is a lookup error, so the trigger takes `default`, as
 the Postgres lookup does. Tests: the `gates` module of
 `sqlite_plugin_fleet_takeover`, and the control database tests of the SQLite
 admission suite.
+
+The SQLite stack judges the decoded input and checkpoint of a pending
+activity with the caps of its activity, as the Postgres stack does. A
+declared cap raised neither one before. Both backends now resolve a cap
+through `raised_payload_cap`. Test:
+`the_stack_judges_the_input_and_the_checkpoint_with_the_caps_of_the_activity`.
+
+A SQLite session acquire whose input does not decode failed the drive with
+a corrupt error. It now fails the run with
+`session-acquire task input is not a valid SessionId`, as on Postgres. Both
+backends read the input through `autumn_harvest::sessions::session_id_of_input`.
+Test: `an_acquire_input_that_does_not_decode_fails_the_run`.
+
+A run that fails because its cells do not decode writes no dead letter on
+Postgres. SQLite already did the same, and two twins now hold it:
+`a_run_whose_headers_cannot_decode_writes_no_dead_letter` and
+`a_workflow_whose_headers_cannot_decode_writes_no_dead_letter`.
+
+A decode failure on SQLite counted toward a circuit breaker trip. Postgres
+cancels the breaker call, because the body never reaches the downstream.
+SQLite now does the same. Twins: `a_decode_failure_does_not_trip_the_breaker`
+on each backend.
+
+SQLite recorded no `harvest.activity.failed`. Each attempt on both backends
+now records through `telemetry::emit_activity_attempt`. A decode failure
+sets `non_retryable` from the retry decision, and a body failure from its
+payload, as on Postgres. A breaker short circuit and a timed out attempt
+count too. The SQLite attempt metrics now carry the worker build label.
+Tests: `a_decode_failure_records_the_failed_counter_as_retryable`,
+`a_decode_failure_the_policy_skips_is_counted_as_non_retryable` and
+`a_failed_attempt_records_the_failed_counter`.

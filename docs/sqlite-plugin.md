@@ -2778,6 +2778,12 @@ it under `{path}/tenants/{key}/ui`:
   needs an admin. It lifts the gate with the actor `ui`, writes the
   Postgres audit row and goes back to the list.
 - `ui/assets/live.js`: the live refresh script of the Postgres pages.
+- `ui/build-routing`: the build policies, the reachability and the compat
+  pairs of every file, with the queues and the pairs that the files
+  disagree on. The set policy, declare, revoke and retire forms need an
+  admin. Each form writes every file through the writes of the JSON
+  routes, writes the Postgres audit row with the actor and the source `ui`,
+  and goes back to the page.
 
 The pages render with the Postgres render functions, so the two backends
 show the same markup. A list reads every file of a slot fleet, and a page
@@ -2785,8 +2791,11 @@ of one run or one schedule reads the file that holds it. A form post
 passes the same-origin check and the #1802 mutation gate, as on Postgres.
 `maud` escapes every stored value.
 
-The build routing page of Postgres does not serve here yet, and answers
-`501`. The shared navigation still links to it.
+Each Vantage route of Postgres serves here. The test
+`every_postgres_vantage_route_is_served_or_backed_by_a_listed_route_gap`
+reads the Postgres Vantage router and sends one request to each route. A
+route that answers `501` or `405` fails it, unless `ROUTE_GAPS` lists the
+JSON route behind the page.
 
 ### Where the contract differs
 

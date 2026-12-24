@@ -887,6 +887,19 @@ pub enum SqliteError {
     #[error("execution {0} made no progress and could not be classified (stuck)")]
     Stuck(ExecutionId),
 
+    /// The input of a session acquire task is not a session id.
+    ///
+    /// An input that does not decode is not one either. The drive that meets
+    /// this error fails the run with `reason`, as the Postgres worker fails
+    /// it. The drive then reports the failed run, not this error.
+    #[error("{reason}")]
+    InvalidSessionInput {
+        /// The run of the acquire.
+        execution_id: ExecutionId,
+        /// The failure text of the run.
+        reason: String,
+    },
+
     /// The fleet-wide driver
     /// ([`run_until_idle`](crate::SqliteRuntime::run_until_idle)) never quiesced
     /// within its iteration safety bound.

@@ -10,6 +10,7 @@
 // The `#[workflow]` macro reads the unused `_n` input through its expansion.
 #![allow(clippy::used_underscore_binding)]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -958,7 +959,6 @@ async fn ui_dead_letters_summary_invalid_group_by_returns_400() {
 
 /// Twin of `vantage_and_dlq_mutations_reject_cross_site_post`. Each post
 /// carries neither `Origin` nor `Sec-Fetch-Site`, as a hostile form does.
-/// The build-routing family is not served on this backend yet.
 #[tokio::test(flavor = "multi_thread")]
 async fn vantage_mutations_reject_cross_site_post() {
     let dir = tempfile::tempdir().unwrap();
@@ -974,6 +974,7 @@ async fn vantage_mutations_reject_cross_site_post() {
         ),
         ("schedule", format!("/ui/schedules/{placeholder}/pause")),
         ("bulk", "/ui/schedules/bulk-pause".to_owned()),
+        ("build-routing", "/ui/build-routing/set-policy".to_owned()),
     ];
     for (family, path) in targets {
         let response = client
@@ -1220,7 +1221,12 @@ async fn nemesis_vantage_mutations_fail_closed_and_pages_stay_open() {
         let posted = post(&client, uri, &json!({})).await;
         assert_eq!(posted.status, 401, "POST {uri}: {posted:?}");
     }
-    for uri in ["/ui/workflows", "/ui/workers"] {
+    for uri in [
+        "/ui/workflows",
+        "/ui/workers",
+        "/ui/build-routing",
+        "/ui/admin/gates",
+    ] {
         let read = get(&client, uri).await;
         assert_ne!(read.status, 401, "GET {uri}: {read:?}");
         assert_eq!(read.status, 200, "GET {uri}: {read:?}");
@@ -1842,4 +1848,415 @@ async fn ui_answer_form_is_refused_for_a_non_admin() {
         .await;
         assert_eq!(refused.status, 401, "{kind}: {refused:?}");
     }
+}
+
+// ── Build routing ────────────────────────────────────────────────────────────
+
+/// Twins of `build_routing_page_is_reachable_via_nav` and
+/// `build_routing_empty_state_shows_docs_link`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_build_routing_page_renders_the_empty_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let page = get(&client, "/ui/build-routing").await;
+    assert_eq!(page.status, 200, "{page:?}");
+    for needle in ["Build Routing", "workers", "schedules", "dead-letters"] {
+        assert!(page.text.contains(needle), "{needle}: {page:?}");
+    }
+    assert!(
+        page.text.contains("safe-deploy") || page.text.contains("No build routing configured"),
+        "{page:?}"
+    );
+    let flashed = get(
+        &client,
+        "/ui/build-routing?flash=Policy%20updated%20successfully",
+    )
+    .await;
+    assert!(
+        flashed.text.contains("Policy updated successfully"),
+        "{flashed:?}"
+    );
+}
+
+/// The build routing forms set a policy, declare and revoke a compat pair
+/// and check a retire, as on Postgres. Each write lands on the JSON routes
+/// and writes one audit row with the actor `ui` and the source `ui`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_build_routing_forms_write_the_routing_and_audit() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+
+    let set = post_form(
+        &client,
+        "/ui/build-routing/set-policy",
+        "queue_name=default&build_id=sha-v2&deployment_name=prod-v2",
+    )
+    .await;
+    assert_eq!(set.status, 303, "{set:?}");
+    assert_eq!(
+        set.location.as_deref(),
+        Some(
+            "../build-routing?flash=Build%20policy%20for%20queue%20%27default%27%20set%20to%20%27sha-v2%27"
+        )
+    );
+    let declared = post_form(
+        &client,
+        "/ui/build-routing/declare-compat",
+        "build_id=sha-v2&compatible_with=sha-v1",
+    )
+    .await;
+    assert_eq!(declared.status, 303, "{declared:?}");
+    assert!(
+        declared
+            .location
+            .as_deref()
+            .is_some_and(|to| to.starts_with("../build-routing?flash=Declared")),
+        "{declared:?}"
+    );
+
+    let page = get(&client, "/ui/build-routing").await;
+    assert_eq!(page.status, 200, "{page:?}");
+    for needle in [
+        "sha-v2",
+        "sha-v1",
+        "prod-v2",
+        "default",
+        "set-policy",
+        "declare-compat",
+        "Compatibility",
+        "Revoke",
+    ] {
+        assert!(page.text.contains(needle), "{needle}: {page:?}");
+    }
+    let routing = get(&client, "/admin/build-routing").await.json();
+    assert_eq!(routing["policies"][0]["build_id"], "sha-v2", "{routing}");
+
+    let revoked = post_form(
+        &client,
+        "/ui/build-routing/revoke-compat",
+        "build_id=sha-v2&compatible_with=sha-v1",
+    )
+    .await;
+    assert_eq!(revoked.status, 303, "{revoked:?}");
+    assert!(
+        revoked
+            .location
+            .as_deref()
+            .is_some_and(|to| to.contains("Revoked%20compatibility")),
+        "{revoked:?}"
+    );
+    let compat = get(&client, "/admin/build-routing/compat").await.json();
+    assert_eq!(compat["entries"], json!([]), "{compat}");
+
+    let retire = post_form(&client, "/ui/build-routing/retire", "build_id=sha-v1").await;
+    assert_eq!(retire.status, 303, "{retire:?}");
+    assert!(
+        retire
+            .location
+            .as_deref()
+            .is_some_and(|to| to.contains("safe%20to%20retire")),
+        "{retire:?}"
+    );
+
+    assert_one_ui_audit_row(
+        &client,
+        autumn_harvest::audit::OP_BUILD_POLICY_SET,
+        "POST /ui/build-routing/set-policy",
+    )
+    .await;
+    assert_one_ui_audit_row(
+        &client,
+        autumn_harvest::audit::OP_BUILD_COMPAT_DECLARE,
+        "POST /ui/build-routing/declare-compat",
+    )
+    .await;
+    assert_one_ui_audit_row(
+        &client,
+        autumn_harvest::audit::OP_BUILD_COMPAT_REVOKE,
+        "POST /ui/build-routing/revoke-compat",
+    )
+    .await;
+}
+
+/// A set policy form with an empty queue goes back to the page with the
+/// error and the entered values, as on Postgres.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_build_routing_set_policy_with_an_empty_queue_echoes_the_form() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let empty = post_form(
+        &client,
+        "/ui/build-routing/set-policy",
+        "queue_name=&build_id=sha-v3",
+    )
+    .await;
+    assert_eq!(empty.status, 303, "{empty:?}");
+    assert!(
+        empty
+            .location
+            .as_deref()
+            .is_some_and(|to| to.contains("must%20not%20be%20empty")),
+        "{empty:?}"
+    );
+
+    let to = empty.location.unwrap();
+    let to = to
+        .strip_prefix("../")
+        .expect("a redirect relative to the form");
+    let echoed = get(&client, &format!("/ui/{to}")).await;
+    assert_eq!(echoed.status, 200, "{echoed:?}");
+    assert!(echoed.text.contains("sha-v3"), "{echoed:?}");
+    assert!(echoed.text.contains("must not be empty"), "{echoed:?}");
+}
+
+/// Assert one succeeded audit row of `operation` on `route`, with the actor
+/// and the source `ui`.
+async fn assert_one_ui_audit_row(client: &TestClient, operation: &str, route: &str) {
+    let rows = audit_rows(client, operation).await;
+    let ui: Vec<&Value> = rows
+        .iter()
+        .filter(|row| row["route_or_command"] == route)
+        .collect();
+    assert_eq!(ui.len(), 1, "{operation}: {rows:?}");
+    assert_eq!(ui[0]["source"], "ui", "{operation}: {rows:?}");
+    assert_eq!(ui[0]["actor"], "ui", "{operation}: {rows:?}");
+    assert_eq!(ui[0]["status"], "succeeded", "{operation}: {rows:?}");
+}
+
+/// The build routing forms need an admin, as on Postgres. The page stays
+/// open.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_build_routing_forms_require_admin() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app_with(dir.path(), "test");
+    for (path, body) in [
+        ("set-policy", "queue_name=default&build_id=sha-v2"),
+        ("declare-compat", "build_id=sha-v2&compatible_with=sha-v1"),
+        ("revoke-compat", "build_id=sha-v2&compatible_with=sha-v1"),
+        ("retire", "build_id=sha-v1"),
+    ] {
+        let refused = post_form(&client, &format!("/ui/build-routing/{path}"), body).await;
+        assert_eq!(refused.status, 401, "{path}: {refused:?}");
+    }
+    let page = get(&client, "/ui/build-routing").await;
+    assert_eq!(page.status, 200, "{page:?}");
+}
+
+// ── The page guard ───────────────────────────────────────────────────────────
+
+/// The source of the Postgres Vantage router. The guard reads its routes from
+/// it, so a new Postgres page joins the guard by itself.
+const POSTGRES_UI_ROUTER: &str = include_str!("../../src/ui/router.rs");
+
+/// The JSON route behind each Postgres Vantage route, relative to the API
+/// mount. A page may stay unserved on SQLite only while its JSON route is in
+/// `route_parity::ROUTE_GAPS`.
+const PAGE_BACKING: &[(&str, &str)] = &[
+    ("GET /", "GET /workflows"),
+    ("GET /dags", "GET /dags"),
+    ("GET /dags/{dag_name}", "GET /dags/{dag_name}/runs"),
+    (
+        "GET /dags/{dag_name}/runs/{run_exec_id}/retry",
+        "POST /dags/{dag_name}/runs/{run_exec_id}/retry",
+    ),
+    (
+        "POST /dags/{dag_name}/runs/{run_exec_id}/retry",
+        "POST /dags/{dag_name}/runs/{run_exec_id}/retry",
+    ),
+    ("GET /workflows", "GET /workflows"),
+    ("GET /assets/live.js", "GET /workflows/changes/stream"),
+    ("GET /workflows/{id}", "GET /workflows/{id}"),
+    (
+        "GET /workflows/{id}/timeline",
+        "GET /workflows/{id}/timeline",
+    ),
+    (
+        "GET /workflows/{id}/archived-history",
+        "GET /workflows/{id}/archived-history",
+    ),
+    ("POST /workflows/{id}/cancel", "POST /workflows/{id}/cancel"),
+    (
+        "POST /workflows/{id}/terminate",
+        "POST /workflows/{id}/terminate",
+    ),
+    ("POST /workflows/{id}/pause", "POST /workflows/{id}/pause"),
+    ("POST /workflows/{id}/resume", "POST /workflows/{id}/resume"),
+    (
+        "POST /workflows/{id}/signal",
+        "POST /workflows/{id}/signal/{signal_name}",
+    ),
+    (
+        "POST /workflows/{id}/agent-answers/{kind}",
+        "POST /workflows/{id}/agent-answers/approval/{signal_name}",
+    ),
+    ("POST /workflows/{id}/reset", "POST /workflows/{id}/reset"),
+    (
+        "POST /workflows/{id}/trigger-update",
+        "POST /workflows/{id}/update/{update_name}",
+    ),
+    ("GET /workers", "GET /workers"),
+    ("GET /dead-letters", "GET /dead-letters"),
+    ("GET /build-routing", "GET /admin/build-routing"),
+    (
+        "POST /build-routing/set-policy",
+        "POST /admin/build-routing/policies",
+    ),
+    (
+        "POST /build-routing/declare-compat",
+        "POST /admin/build-routing/compat",
+    ),
+    (
+        "POST /build-routing/revoke-compat",
+        "DELETE /admin/build-routing/compat/{build_id}/{compat_with}",
+    ),
+    (
+        "POST /build-routing/retire",
+        "POST /admin/build-routing/retire",
+    ),
+    ("GET /schedules", "GET /admin/schedules"),
+    (
+        "POST /schedules/bulk-pause",
+        "POST /admin/schedules/{id}/pause",
+    ),
+    (
+        "POST /schedules/bulk-resume",
+        "POST /admin/schedules/{id}/resume",
+    ),
+    (
+        "POST /schedules/{id}/pause",
+        "POST /admin/schedules/{id}/pause",
+    ),
+    (
+        "POST /schedules/{id}/resume",
+        "POST /admin/schedules/{id}/resume",
+    ),
+    (
+        "POST /schedules/{id}/delete",
+        "DELETE /admin/schedules/{id}",
+    ),
+    (
+        "POST /schedules/{id}/trigger-now",
+        "POST /admin/schedules/{id}/trigger",
+    ),
+    (
+        "GET /schedules/{id}/preview",
+        "GET /admin/schedules/{id}/preview",
+    ),
+    ("GET /schedules/{id}/runs", "GET /admin/schedules/{id}/runs"),
+    (
+        "GET /schedules/{id}/backfill",
+        "POST /admin/schedules/{id}/backfill",
+    ),
+    (
+        "POST /schedules/{id}/backfill",
+        "POST /admin/schedules/{id}/backfill",
+    ),
+    ("GET /admin/gates", "GET /admin/gates"),
+    ("POST /admin/gates/{id}/lift", "DELETE /admin/gates/{id}"),
+];
+
+/// The first string literal of `text`.
+fn first_literal(text: &str) -> Option<&str> {
+    let start = text.find('"')? + 1;
+    let len = text[start..].find('"')?;
+    Some(&text[start..start + len])
+}
+
+/// Whether `text` calls the routing function `name`, as in `get(handler)`.
+fn calls(text: &str, name: &str) -> bool {
+    let pattern = format!("{name}(");
+    text.match_indices(&pattern).any(|(at, _)| {
+        text[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+    })
+}
+
+/// Each `"METHOD /path"` of the Postgres Vantage router.
+fn postgres_vantage_routes() -> BTreeSet<String> {
+    let code: String = POSTGRES_UI_ROUTER
+        .lines()
+        .map(|line| line.split("//").next().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let body = code
+        .split_once("Router::new()")
+        .expect("the router builds a Router")
+        .1;
+    let mut routes = BTreeSet::new();
+    for chunk in body.split(".route(").skip(1) {
+        let path = first_literal(chunk).expect("each route names its path");
+        for (call, method) in [("get", "GET"), ("post", "POST")] {
+            if calls(chunk, call) {
+                routes.insert(format!("{method} {path}"));
+            }
+        }
+    }
+    routes
+}
+
+/// The Postgres Vantage routes that the guard reads, and their backing
+/// routes, are real Postgres routes.
+#[test]
+fn every_vantage_route_names_a_postgres_backing_route() {
+    let pages = postgres_vantage_routes();
+    assert!(pages.contains("GET /workers"), "{pages:?}");
+    assert!(pages.contains("POST /admin/gates/{id}/lift"), "{pages:?}");
+    let backing: BTreeMap<&str, &str> = PAGE_BACKING.iter().copied().collect();
+    let json: BTreeSet<String> = autumn_harvest_plugin::management_api_routes()
+        .iter()
+        .map(|(method, path)| format!("{method} {path}"))
+        .collect();
+    for page in &pages {
+        let route = backing
+            .get(page.as_str())
+            .unwrap_or_else(|| panic!("PAGE_BACKING names no JSON route for {page}"));
+        assert!(json.contains(*route), "{route} is not a Postgres route");
+    }
+    for (page, _) in PAGE_BACKING {
+        assert!(
+            pages.contains(*page),
+            "{page} is not a Postgres Vantage route"
+        );
+    }
+}
+
+/// Each Postgres Vantage route is served on SQLite, or the JSON route behind
+/// it is in `ROUTE_GAPS`. The list of pages that may stay unserved derives
+/// from `ROUTE_GAPS`, so this guard adds no gap list.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_postgres_vantage_route_is_served_or_backed_by_a_listed_route_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let backing: BTreeMap<&str, &str> = PAGE_BACKING.iter().copied().collect();
+    let gaps: BTreeSet<&str> = super::route_parity::ROUTE_GAPS
+        .iter()
+        .map(|(route, _)| *route)
+        .collect();
+    let mut unserved = Vec::new();
+    for page in postgres_vantage_routes() {
+        let (method, path) = page.split_once(' ').expect("a method and a path");
+        let uri = format!("/harvest/ui{}", super::route_parity::concrete(path));
+        let request = match method {
+            "GET" => client.get(&uri),
+            _ => client
+                .post(&uri)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(""),
+        };
+        let status = request.send().await.status.as_u16();
+        let listed = backing
+            .get(page.as_str())
+            .is_some_and(|route| gaps.contains(route));
+        if matches!(status, 501 | 405) && !listed {
+            unserved.push(format!("    {page}: {status}"));
+        }
+    }
+    assert!(
+        unserved.is_empty(),
+        "the SQLite plugin does not serve these Postgres Vantage routes, and \
+         ROUTE_GAPS does not list their JSON routes. Port the page:\n{}",
+        unserved.join("\n")
+    );
 }

@@ -297,8 +297,9 @@ impl From<&BuildRoutingListParams> for BuildRoutingActionEcho {
     }
 }
 
+/// The "Set Build Policy" form.
 #[derive(Debug, Deserialize)]
-pub(super) struct BuildRoutingSetPolicyForm {
+pub struct BuildRoutingSetPolicyForm {
     pub(super) queue_name: String,
     pub(super) build_id: String,
     #[serde(default)]
@@ -359,15 +360,18 @@ pub(super) fn set_policy_failure_redirect(
     )
 }
 
+/// The declare form and the revoke form of a compat pair.
 #[derive(Debug, Deserialize)]
-pub(super) struct BuildRoutingCompatForm {
+pub struct BuildRoutingCompatForm {
     pub(super) build_id: String,
     pub(super) compatible_with: String,
 }
 
+/// The retire check form.
 #[derive(Debug, Deserialize)]
-pub(super) struct BuildRoutingRetireForm {
-    pub(super) build_id: String,
+pub struct BuildRoutingRetireForm {
+    /// The build to check.
+    pub build_id: String,
 }
 
 #[derive(Debug, Deserialize)]

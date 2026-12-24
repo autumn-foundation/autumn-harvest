@@ -16,7 +16,7 @@ use serde_json::json;
 /// Each Postgres route that SQLite does not serve, as `"METHOD /path"`,
 /// with the issue that ports it. Remove an entry when its route ships.
 /// Never add one.
-const ROUTE_GAPS: &[(&str, u32)] = &[
+pub const ROUTE_GAPS: &[(&str, u32)] = &[
     ("GET /admin/queues/{queue_name}/eligibility", 2948),
     ("GET /admin/tasks/{id}/eligibility", 2948),
     ("PATCH /tasks/{id}", 2948),
@@ -34,7 +34,7 @@ const PROBE_BUDGET: Duration = Duration::from_secs(2);
 ///
 /// An id must be a UUID, or a served route answers `400` before it looks
 /// for the run. The guard needs only "not `501`", so any parse is enough.
-fn concrete(path: &str) -> String {
+pub fn concrete(path: &str) -> String {
     path.split('/')
         .map(|segment| match segment.strip_prefix('{') {
             Some(_) if segment == "{id}" || segment.ends_with("_id}") => {

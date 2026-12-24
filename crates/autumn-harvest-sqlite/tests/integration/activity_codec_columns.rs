@@ -144,7 +144,7 @@ async fn cc_resume_flow(ctx: &WorkflowContext, input: Value) -> Result<Value, St
         .map_err(|e| e.to_string())
 }
 
-/// Counts the runs of `cc_guarded`. Only one test runs it.
+/// Counts the runs of `cc_guarded`. No test runs its body.
 static GUARDED_RUNS: AtomicUsize = AtomicUsize::new(0);
 
 /// Returns its input. The default policy retries a decode failure once.
@@ -161,7 +161,7 @@ async fn cc_guarded_flow(ctx: &WorkflowContext, input: Value) -> Result<Value, S
         .map_err(|e| e.to_string())
 }
 
-/// Counts the runs of `cc_guarded_nr`. Only one test runs it.
+/// Counts the runs of `cc_guarded_nr`. No test runs its body.
 static GUARDED_NR_RUNS: AtomicUsize = AtomicUsize::new(0);
 
 /// A policy that skips `PayloadDecodeFailed`.
@@ -182,6 +182,30 @@ async fn cc_guarded_nr(_ctx: &ActivityContext, input: Value) -> Result<Value, St
 #[workflow]
 async fn cc_guarded_nr_flow(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
     ctx.execute_activity(&cc_guarded_nr_info(), input)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Counts the runs of `cc_guarded_cb`. No test runs its body.
+static GUARDED_CB_RUNS: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns its input, behind a breaker that one failure trips.
+#[activity(
+    retry = RetryPolicy::fixed(2, Duration::ZERO),
+    circuit_breaker = CircuitBreakerPolicy::new(
+        1,
+        Duration::from_secs(60),
+        Duration::from_secs(60)
+    )
+)]
+async fn cc_guarded_cb(_ctx: &ActivityContext, input: Value) -> Result<Value, String> {
+    GUARDED_CB_RUNS.fetch_add(1, Ordering::SeqCst);
+    Ok(input)
+}
+
+#[workflow]
+async fn cc_guarded_cb_flow(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    ctx.execute_activity(&cc_guarded_cb_info(), input)
         .await
         .map_err(|e| e.to_string())
 }
@@ -225,6 +249,7 @@ fn runtime(path: &std::path::Path, codecs: PayloadCodecs) -> SqliteRuntime {
         cc_resume_flow_info(),
         cc_guarded_flow_info(),
         cc_guarded_nr_flow_info(),
+        cc_guarded_cb_flow_info(),
         cc_bridge_info(),
         cc_remote_flow_info(),
     ] {
@@ -235,6 +260,7 @@ fn runtime(path: &std::path::Path, codecs: PayloadCodecs) -> SqliteRuntime {
         cc_resume_info(),
         cc_guarded_info(),
         cc_guarded_nr_info(),
+        cc_guarded_cb_info(),
         cc_remote_info(),
     ] {
         rt.register_activity(&info);
@@ -557,6 +583,92 @@ async fn a_decode_failure_the_policy_skips_is_non_retryable() {
         [(ERROR_TYPE_PAYLOAD_DECODE_FAILED.to_owned(), false, 1)],
         "the policy lists PayloadDecodeFailed, so one attempt is final"
     );
+}
+
+/// The `(error_type, non_retryable)` labels of each failed attempt.
+#[derive(Default)]
+struct FailureLabels(std::sync::Mutex<Vec<(String, bool)>>);
+
+impl autumn_harvest::telemetry::MetricsRecorder for FailureLabels {
+    fn record_activity_failed(
+        &self,
+        _activity_name: &str,
+        _workflow_type: &str,
+        error_type: &str,
+        non_retryable: bool,
+    ) {
+        self.0
+            .lock()
+            .unwrap()
+            .push((error_type.to_owned(), non_retryable));
+    }
+}
+
+/// Fail the corrupt task of `activity` with a recorder on the runtime, and
+/// return the labels that it recorded.
+async fn failure_labels(workflow: &str, activity: &str) -> Vec<(String, bool)> {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path, column_codecs());
+    let labels = Arc::new(FailureLabels::default());
+    rt.set_metrics(labels.clone());
+    let exec = corrupt_task_input(&mut rt, &path, workflow, activity).await;
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::Failed(_)), "{state:?}");
+    labels.0.lock().unwrap().clone()
+}
+
+/// Mirrors the metric assertion of
+/// `an_activity_that_cannot_decode_its_input_fails_the_attempt_and_never_runs`.
+/// Each failed attempt records `harvest.activity.failed`. The default
+/// policy retries a decode failure, so the label is retryable.
+#[tokio::test]
+async fn a_decode_failure_records_the_failed_counter_as_retryable() {
+    let labels = failure_labels("cc_guarded_flow", "cc_guarded").await;
+    assert_eq!(
+        labels,
+        [
+            (ERROR_TYPE_PAYLOAD_DECODE_FAILED.to_owned(), false),
+            (ERROR_TYPE_PAYLOAD_DECODE_FAILED.to_owned(), false)
+        ],
+        "one record for each failed attempt"
+    );
+}
+
+/// Mirrors `a_decode_failure_the_policy_skips_is_counted_as_non_retryable`.
+/// The policy lists the error type, so the label is non-retryable.
+#[tokio::test]
+async fn a_decode_failure_the_policy_skips_is_counted_as_non_retryable() {
+    let labels = failure_labels("cc_guarded_nr_flow", "cc_guarded_nr").await;
+    assert_eq!(
+        labels,
+        [(ERROR_TYPE_PAYLOAD_DECODE_FAILED.to_owned(), true)],
+        "the policy lists PayloadDecodeFailed, so the metric says non-retryable"
+    );
+}
+
+/// Mirrors `a_decode_failure_does_not_trip_the_breaker`. The Postgres worker
+/// fails such an attempt before its handler. Its breaker hears a cancel, not
+/// a failure. A downstream that never got the call is not unhealthy.
+#[tokio::test]
+async fn a_decode_failure_does_not_trip_the_breaker() {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path, column_codecs());
+    let exec = corrupt_task_input(&mut rt, &path, "cc_guarded_cb_flow", "cc_guarded_cb").await;
+
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::Failed(_)), "{state:?}");
+    assert_eq!(GUARDED_CB_RUNS.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        failures(&rt.load_history(exec).unwrap()).len(),
+        1,
+        "the second attempt also fails, so the breaker admitted it"
+    );
+    let snapshot = rt
+        .circuit_breakers()
+        .snapshot("cc_guarded_cb", std::time::Instant::now())
+        .expect("the breaker tracks the activity");
+    assert_eq!(snapshot.state, "closed", "{snapshot:?}");
+    assert_eq!(snapshot.rolling_failure_count, 0, "{snapshot:?}");
 }
 
 // ── External handoffs ────────────────────────────────────────────────────────
