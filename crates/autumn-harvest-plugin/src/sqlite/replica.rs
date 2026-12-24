@@ -9,6 +9,12 @@
 //! <base>/fleet/tenant/<id>/harvest/generations/..   its Harvest file
 //! ```
 //!
+//! Slot mode ships each slot Harvest file in the same way. The slot fleet
+//! `harvest` installs its own fleet replication, under the base
+//! `<base>/fleets/harvest`. So a slot file ships under the epoch of its
+//! slot, and a host that takes the slot over restores the file. See
+//! [`TenantReplica::for_fleet`].
+//!
 //! The fleet purge lists `<base>/fleet/tenant/<id>/` and the delete marker
 //! sits there. So one tombstone covers both files, and one purge removes
 //! both. The fleet restore reads `generations/` and `epochs/` of the tenant

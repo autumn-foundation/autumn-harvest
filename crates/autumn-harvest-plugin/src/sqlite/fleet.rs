@@ -401,10 +401,11 @@ impl HarvestFleet {
     /// A front handle of the slot file that another host owns, for a start
     /// surface with no client to redirect.
     ///
-    /// An HTTP route answers `421` for such a slot, so the client retries on
-    /// the owner. A broker connector or a webhook has no such client. So its
-    /// start goes through the inbox, and the owner of the slot applies it.
-    /// The owner restores the file before it applies the op.
+    /// An HTTP start route answers `421` for such a slot, so the client
+    /// retries on the owner. A broker connector, a webhook or an MCP tool
+    /// start has no such client. So its start goes through the inbox, and
+    /// the owner of the slot applies it. The owner restores the file before
+    /// it applies the op.
     ///
     /// # Errors
     ///

@@ -439,6 +439,18 @@ When a worker crashes and its heartbeat times out, the `timeout/` scanner transi
 
 This is handled entirely within the shard where the task lives — no cross-shard coordination is needed for crash recovery.
 
+### A host takeover on the SQLite backend
+
+A Postgres shard keeps each acknowledged write when a worker host dies.
+Another worker claims the task from the same database.
+
+The SQLite backend keeps a shard as a file on the disk of one host. A host
+that takes a slot range over restores each file of the range from its
+replica. So a takeover can lose up to `rpo_secs` of acknowledged writes.
+Without a replica, the new host starts from its own copy of each file, or
+from none, and the boot logs a warning. See
+[The write fence of a fleet file](sqlite-backend.md#the-write-fence-of-a-fleet-file).
+
 ---
 
 ## Tenant cells (issue #1837)

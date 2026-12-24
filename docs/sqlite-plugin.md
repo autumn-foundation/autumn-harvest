@@ -883,9 +883,24 @@ fleet. So a host drives only the slot files of its own ranges, and a slot of
 another host answers `421`. Each slot file opens behind the write fence of
 [the fleet file](sqlite-backend.md#the-write-fence-of-a-fleet-file).
 
-Slot files have no replica. With ownership on, the boot logs a warning. A
-host that takes over a range starts from its own copy of each slot file, or
-from none. Postgres loses no acknowledged write in a takeover.
+`sqlite_tenant_replica` ships each slot Harvest file too, under the epoch
+of its slot. Its root gets the suffix `fleets/harvest`. Without it, the
+plugin uses the `[replication]` settings of the app. With
+`[database.fleet] restore_missing`, a host that takes over a range restores
+each slot file at its first open. The wake sweep opens an owned slot with
+due work, so its runs go on with no request. A takeover loses up to
+`rpo_secs` of acknowledged writes. Postgres loses none.
+
+Without a replica, the boot logs a warning and refuses nothing. A host that
+takes over a range then starts from its own copy of each slot file, or from
+none.
+
+A broker connector, a webhook or an MCP tool start on a slot of another host
+goes through the control inbox, and the owner applies it. A redelivery of
+the message starts no second run. The HTTP start routes still answer `421`.
+
+The control Harvest file does not move with a slot. Each host drives the
+control file of its own volume (#2948).
 
 A fork or a rerun with a caller-chosen `workflow_id` reads every other slot
 file for a live run of that key, as Postgres reads every other shard. A slot

@@ -412,14 +412,19 @@ impl HarvestPlugin {
 
     /// Ship each tenant Harvest file to `replica`, with its tenant database.
     ///
-    /// It needs [`Self::sqlite_per_tenant`]. The files ship only when the
-    /// fleet replicates. By default the plugin builds the destination from
-    /// `[replication]`, as the fleet does. Set it here when app code builds
-    /// the fleet replication. Give it the same destination and settings.
+    /// It needs [`Self::sqlite_per_tenant`] or [`Self::sqlite_slots`]. The
+    /// files ship only when the fleet replicates. By default the plugin
+    /// builds the destination from `[replication]`, as the fleet does. Set
+    /// it here when app code builds the fleet replication. Give it the same
+    /// destination and settings.
     ///
     /// Each file ships under
     /// [`tenant_harvest_replica_root`](crate::sqlite::tenant_harvest_replica_root).
     /// A takeover restores the file before the tenant driver starts.
+    ///
+    /// In slot mode the plugin installs the replication of the slot fleet
+    /// from `replica`, under the root suffix `fleets/harvest`. Each slot file
+    /// ships under the epoch of its slot.
     #[cfg(feature = "sqlite")]
     #[must_use]
     pub fn sqlite_tenant_replica(mut self, replica: crate::sqlite::TenantReplica) -> Self {
