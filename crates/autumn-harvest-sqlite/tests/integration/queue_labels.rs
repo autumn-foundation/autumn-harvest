@@ -411,8 +411,9 @@ fn task_q() -> String {
     TASK_QUEUE.to_owned()
 }
 
-/// The start, the activity, the signal, the update, the duration and the
-/// terminal of one run each name the queue of the run or of its task.
+/// Each metric of one run names a real queue. The start, the signal, the
+/// update, the duration and the terminal name the queue of the run. The
+/// activity names the queue of its task.
 #[tokio::test]
 async fn a_run_and_its_activity_name_their_queues() {
     let mut f = Fixture::new();
