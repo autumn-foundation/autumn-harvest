@@ -923,6 +923,7 @@ fn api_router(
             workers: handles.workers,
             inbox: handles.inbox,
             gates: handles.gates,
+            serving_breakers: handles.serving_breakers,
             flags: api_state.clone(),
         },
         &stack,
@@ -1192,6 +1193,9 @@ struct Handles {
     /// The gate store of a fleet on the control database. The gate routes
     /// read it.
     gates: Arc<OnceLock<Arc<autumn_harvest_sqlite::FleetGateStore>>>,
+    /// The circuit breakers of the serving loops of this process. The force
+    /// routes force them too.
+    serving_breakers: api::ServingBreakers,
 }
 
 impl Handles {
@@ -1208,6 +1212,7 @@ impl Handles {
             workers: Arc::default(),
             inbox: Arc::default(),
             gates: Arc::default(),
+            serving_breakers: Arc::default(),
         };
         api_state.install_sqlite_run_tenants(RunTenants::new(
             Arc::clone(&handles.control),
@@ -1621,6 +1626,7 @@ impl WorkersBoot {
                 workers: Arc::clone(&handles.workers),
                 inbox: Arc::clone(&handles.inbox),
                 gates: Arc::clone(&handles.gates),
+                serving_breakers: Arc::clone(&handles.serving_breakers),
                 flags: api_state.clone(),
             },
             template,
@@ -1722,6 +1728,8 @@ impl WorkersBoot {
         let Some(market) = relay.and_then(|relay| relay.market()) else {
             return;
         };
+        let breakers = self.serving_breakers();
+        let _ = handles.serving_breakers.set(Arc::clone(&breakers));
         let serving = market::Serving {
             market: Arc::clone(market),
             workers: Arc::clone(workers),
@@ -1736,10 +1744,36 @@ impl WorkersBoot {
             worker_id: self.registry.worker_id.clone(),
             fleet: Arc::clone(&handles.fleet),
             decider: Mutex::new(self.decider()),
+            labels: self.registry.worker_labels.clone(),
+            cost_hold: self.registry.cost_hold.clone(),
+            breakers,
         };
         let stop = CancellationToken::new();
         let task = tokio::spawn(serving.run(stop.clone()));
         slot.lock().unwrap_or_else(PoisonError::into_inner).market = Some((stop, task));
+    }
+
+    /// The circuit breakers of the serving loops of this process.
+    ///
+    /// In slot mode, they are the one registry of the process, which each
+    /// driver of the process shares. So a trip on a remote call holds the
+    /// activity inline too. Else the serving loops keep their own registry.
+    /// Each holds the breaker policy of each activity that is not local.
+    fn serving_breakers(&self) -> Arc<autumn_harvest::circuit_breaker::CircuitBreakerRegistry> {
+        let fresh = || {
+            let policies = self
+                .registry
+                .activities
+                .iter()
+                .filter(|info| !info.is_local)
+                .filter_map(|info| Some((info.name.to_owned(), info.circuit_breaker?)))
+                .collect();
+            Arc::new(autumn_harvest::circuit_breaker::CircuitBreakerRegistry::new(policies))
+        };
+        self.registry
+            .circuit_breakers
+            .as_ref()
+            .map_or_else(fresh, |shared| Arc::clone(shared.get_or_init(fresh)))
     }
 
     /// The runtime that decides the claimed decisions of this process.

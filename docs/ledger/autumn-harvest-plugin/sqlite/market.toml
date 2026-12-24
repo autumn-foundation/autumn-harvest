@@ -99,3 +99,31 @@ backend = ["postgres", "sqlite"]
 kind = ["write"]
 tables = ["harvest_fleet_tasks"]
 measured = "unmeasured"
+
+["Market::admission_of"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["Market::record_admission"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["Market::refresh_builds"]
+driver = "per_tick"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["Market::unclaim"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"

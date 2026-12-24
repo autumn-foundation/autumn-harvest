@@ -281,6 +281,7 @@ mod tests {
             workers: Arc::new(OnceLock::new()),
             inbox: Arc::new(installed),
             gates: Arc::new(OnceLock::new()),
+            serving_breakers: Arc::new(OnceLock::new()),
             flags: HarvestApiState::new(),
         };
 

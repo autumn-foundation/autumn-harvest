@@ -92,6 +92,27 @@ async fn one(
         .ok_or_else(|| no_breaker(&activity_name))
 }
 
+/// Force the breaker of `activity` in the serving `breakers` of this
+/// process. `None` when the activity declares no breaker.
+fn force_serving(
+    breakers: &autumn_harvest::circuit_breaker::CircuitBreakerRegistry,
+    activity: &str,
+    open: bool,
+) -> Option<Value> {
+    if !breakers.has_policy(activity) {
+        return None;
+    }
+    let now = std::time::Instant::now();
+    if open {
+        breakers.force_open(activity, now);
+    } else {
+        breakers.force_close(activity);
+    }
+    breakers
+        .snapshot(activity, now)
+        .and_then(|snapshot| serde_json::to_value(snapshot).ok())
+}
+
 /// `POST /admin/circuits/{activity_name}/force-open`.
 async fn force_open(
     State(state): State<ApiState>,
@@ -112,6 +133,11 @@ async fn force_close(
 
 /// Force the breaker, then audit the change. An activity with no breaker is
 /// a `404` with no audit row, as on Postgres.
+///
+/// The force reaches the driver of the file, and the serving loops of this
+/// process. A remote call of the task market asks the breakers of the
+/// process that serves it, so a force on that process holds its calls. A
+/// serving process that drives no file forces its own breakers only.
 async fn force(
     state: &ApiState,
     headers: &HeaderMap,
@@ -122,11 +148,17 @@ async fn force(
         activity: activity_name.clone(),
         open,
     };
-    let snapshot = state
-        .handle()?
-        .forward(write)
-        .await
-        .map_err(map_error)?
+    let local = state
+        .serving_breakers
+        .get()
+        .and_then(|breakers| force_serving(breakers, &activity_name, open));
+    let forwarded = match state.handle() {
+        Ok(handle) => handle.forward(write).await.map_err(map_error)?,
+        Err(error) if local.is_none() => return Err(error),
+        Err(_) => None,
+    };
+    let snapshot = forwarded
+        .or(local)
         .ok_or_else(|| no_breaker(&activity_name))?;
     let (operation, route) = if open {
         (

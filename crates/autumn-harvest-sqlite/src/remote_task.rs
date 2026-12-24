@@ -21,10 +21,14 @@
 //! A session task never goes to the market. Its session lives on the worker
 //! of this runtime, as a Postgres session member is pinned to its worker.
 
+use autumn_harvest::llm_budget::{LlmBudgetSnapshot, LlmSpend};
+use autumn_harvest::llm_ledger::LlmCall;
+use autumn_harvest::quota::QuotaPolicy;
 use autumn_harvest::{ActivityExecId, ExecutionId};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 
 use crate::error::{SqliteError, SqliteResult};
 use crate::queue::{ClaimRow, ClaimedTask, claimed_task, read_claim_row};
@@ -95,6 +99,11 @@ pub struct RemoteTask {
     /// any build runs. A publish from an older process has none.
     #[serde(default)]
     pub builds: Option<Vec<String>>,
+    /// The frozen `requires` expression of the task, if any. A serving
+    /// process claims the task only when its labels meet it, with the rule
+    /// of the inline claim. A publish from an older process has none.
+    #[serde(default)]
+    pub required_capabilities: Option<String>,
 }
 
 impl RemoteTask {
@@ -123,6 +132,7 @@ impl RemoteTask {
             close_credit_ms: 0,
             dispatch: crate::dispatch::TaskDispatch {
                 heartbeat_timeout_ms: self.heartbeat_timeout_ms,
+                required_capabilities: self.required_capabilities.clone(),
                 ..crate::dispatch::TaskDispatch::default()
             },
             held: false,
@@ -163,9 +173,44 @@ pub struct RemoteResult {
     pub elapsed_ms: u64,
     /// `true` when the attempt broke its heartbeat timeout.
     pub silent: bool,
+    /// The LLM calls that the body recorded. The finalize of a completion
+    /// writes one ledger row for each, as an inline attempt does. A result
+    /// of an older process has none.
+    #[serde(default)]
+    pub llm_calls: Vec<RemoteLlmCall>,
+    /// `true` when an open breaker of the serving process stopped the call
+    /// before its body. The rate token of the start then goes back.
+    #[serde(default)]
+    pub short_circuit: bool,
+    /// The epoch millisecond of a `Defer` short circuit. The task waits in
+    /// its file until then and spends no attempt. `None` for each other
+    /// result.
+    #[serde(default)]
+    pub deferred_until: Option<i64>,
 }
 
 impl RemoteResult {
+    /// A result of `task` with `outcome` that ran no body.
+    pub(crate) fn without_body(
+        task: &RemoteTask,
+        worker_id: &str,
+        outcome: Result<Value, String>,
+    ) -> Self {
+        Self {
+            task_id: task.task_id.clone(),
+            attempt: task.attempt,
+            reclaims: task.reclaims,
+            worker_id: worker_id.to_owned(),
+            outcome,
+            heartbeat: None,
+            elapsed_ms: 0,
+            silent: false,
+            llm_calls: Vec::new(),
+            short_circuit: false,
+            deferred_until: None,
+        }
+    }
+
     /// The fence of the claim that produced this result.
     #[must_use]
     pub fn key(&self) -> RemoteKey {
@@ -175,6 +220,127 @@ impl RemoteResult {
             reclaims: self.reclaims,
         }
     }
+}
+
+/// One LLM call of a remote attempt, in its wire form.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteLlmCall {
+    /// The model id.
+    pub model: String,
+    /// The tokens that the call read.
+    pub input_tokens: u64,
+    /// The tokens that the call wrote.
+    pub output_tokens: u64,
+    /// The cost in millionths of a US dollar, if known.
+    pub cost_usd_micros: Option<u64>,
+    /// The latency of the call in milliseconds, if known.
+    pub latency_ms: Option<u64>,
+}
+
+impl From<&LlmCall> for RemoteLlmCall {
+    fn from(call: &LlmCall) -> Self {
+        Self {
+            model: call.model().to_owned(),
+            input_tokens: call.input_tokens(),
+            output_tokens: call.output_tokens(),
+            cost_usd_micros: call.cost_usd_micros(),
+            latency_ms: call
+                .latency()
+                .map(|latency| u64::try_from(latency.as_millis()).unwrap_or(u64::MAX)),
+        }
+    }
+}
+
+impl From<&RemoteLlmCall> for LlmCall {
+    fn from(call: &RemoteLlmCall) -> Self {
+        let mut out = Self::new(call.model.clone(), call.input_tokens, call.output_tokens);
+        if let Some(cost) = call.cost_usd_micros {
+            out = out.with_cost_usd_micros(cost);
+        }
+        if let Some(ms) = call.latency_ms {
+            out = out.with_latency(std::time::Duration::from_millis(ms));
+        }
+        out
+    }
+}
+
+/// The LLM budget of a run at the start of a remote attempt, in its wire
+/// form. It holds the LLM caps of the quota of the workflow type and the
+/// spend that the file of the run read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteLlmBudget {
+    pub max_run_llm_tokens: Option<u64>,
+    pub max_run_llm_cost_usd_micros: Option<u64>,
+    pub max_tenant_llm_tokens: Option<u64>,
+    pub max_tenant_llm_cost_usd_micros: Option<u64>,
+    pub tenant_llm_window_secs: u32,
+    pub run_tokens: i64,
+    pub run_cost_usd_micros: i64,
+    pub tenant_tokens: i64,
+    pub tenant_cost_usd_micros: i64,
+}
+
+impl From<LlmBudgetSnapshot> for RemoteLlmBudget {
+    fn from(snapshot: LlmBudgetSnapshot) -> Self {
+        let policy = snapshot.policy;
+        Self {
+            max_run_llm_tokens: policy.max_run_llm_tokens,
+            max_run_llm_cost_usd_micros: policy.max_run_llm_cost_usd_micros,
+            max_tenant_llm_tokens: policy.max_tenant_llm_tokens,
+            max_tenant_llm_cost_usd_micros: policy.max_tenant_llm_cost_usd_micros,
+            tenant_llm_window_secs: policy.tenant_llm_window_secs,
+            run_tokens: snapshot.spend.run_tokens,
+            run_cost_usd_micros: snapshot.spend.run_cost_usd_micros,
+            tenant_tokens: snapshot.spend.tenant_tokens,
+            tenant_cost_usd_micros: snapshot.spend.tenant_cost_usd_micros,
+        }
+    }
+}
+
+impl From<RemoteLlmBudget> for LlmBudgetSnapshot {
+    /// The key expression of the policy stays empty. The budget check reads
+    /// only the LLM caps.
+    fn from(budget: RemoteLlmBudget) -> Self {
+        let mut policy = QuotaPolicy::new("");
+        policy.max_run_llm_tokens = budget.max_run_llm_tokens;
+        policy.max_run_llm_cost_usd_micros = budget.max_run_llm_cost_usd_micros;
+        policy.max_tenant_llm_tokens = budget.max_tenant_llm_tokens;
+        policy.max_tenant_llm_cost_usd_micros = budget.max_tenant_llm_cost_usd_micros;
+        policy.tenant_llm_window_secs = budget.tenant_llm_window_secs;
+        Self {
+            policy,
+            spend: LlmSpend {
+                run_tokens: budget.run_tokens,
+                run_cost_usd_micros: budget.run_cost_usd_micros,
+                tenant_tokens: budget.tenant_tokens,
+                tenant_cost_usd_micros: budget.tenant_cost_usd_micros,
+            },
+        }
+    }
+}
+
+/// The start of a remote attempt, as the file of its run admitted it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteAdmission {
+    /// When the file admitted the start, in epoch milliseconds.
+    pub started_at: i64,
+    /// The LLM budget of the run at the start. `None` when the workflow
+    /// type has no LLM cap.
+    pub llm_budget: Option<RemoteLlmBudget>,
+}
+
+/// What the file of a run does with a claimed remote task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteAdmit {
+    /// The task starts. The serving process runs its body.
+    Admitted(RemoteAdmission),
+    /// A gate holds the task. It goes back to `PENDING` in its file and
+    /// spends no attempt. The market row goes, and the next publish hands
+    /// it out again.
+    Withdrawn,
+    /// The task left the claim: a deadline passed, or the claim is no
+    /// longer current. The market row goes.
+    Settled,
 }
 
 /// One remote task that is `RUNNING`, with its publish time and its
@@ -189,6 +355,11 @@ pub struct RemoteRunning {
     pub schedule_to_start_at: Option<i64>,
     /// The total deadline in epoch milliseconds, if any.
     pub schedule_to_close_at: Option<i64>,
+    /// The worker builds that may claim the task now, with the compat pairs
+    /// that the file holds now. `None` lets each build claim it. The market
+    /// sync writes it over the snapshot of a row that waits for a claim, so
+    /// a compat change after the publish applies.
+    pub builds: Option<Vec<String>>,
 }
 
 impl RemoteRunning {
@@ -335,11 +506,97 @@ fn parse_seq_row((row, exec): (ClaimRow, String)) -> SqliteResult<(ExecutionId, 
 /// Returns a persistence error.
 pub(crate) fn mark_remote(conn: &Connection, task_id: &str, now: i64) -> SqliteResult<()> {
     conn.prepare_cached(
-        "UPDATE harvest_tasks SET state = 'RUNNING', rate_deferred = 0, remote_at = ?2 \
-         WHERE task_id = ?1",
+        "UPDATE harvest_tasks SET state = 'RUNNING', rate_deferred = 0, remote_at = ?2, \
+         remote_started_at = NULL WHERE task_id = ?1",
     )?
     .execute(params![task_id, now])?;
     Ok(())
+}
+
+/// The start time of the remote task `task_id`, if its file admitted it.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub(crate) fn started_at(conn: &Connection, task_id: &str) -> SqliteResult<Option<i64>> {
+    Ok(conn
+        .prepare_cached("SELECT remote_started_at FROM harvest_tasks WHERE task_id = ?1")?
+        .query_row(params![task_id], |row| row.get(0))
+        .optional()?
+        .flatten())
+}
+
+/// Record that the file admitted the start of the remote task `task_id`
+/// at `now`. A short circuit of the task then gives back its rate token.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub(crate) fn mark_started(conn: &Connection, task_id: &str, now: i64) -> SqliteResult<()> {
+    conn.prepare_cached("UPDATE harvest_tasks SET remote_started_at = ?2 WHERE task_id = ?1")?
+        .execute(params![task_id, now])?;
+    Ok(())
+}
+
+/// Put the remote task `task_id` back to `PENDING` in its file, with no
+/// reclaim and no spent attempt. A gate at the start holds it. The next
+/// publish hands it out again.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub(crate) fn withdraw(conn: &Connection, task_id: &str) -> SqliteResult<()> {
+    conn.prepare_cached(
+        "UPDATE harvest_tasks SET state = 'PENDING', remote_at = NULL, \
+         remote_started_at = NULL WHERE task_id = ?1",
+    )?
+    .execute(params![task_id])?;
+    Ok(())
+}
+
+/// Whether an operator pause holds the task `task_id` now: a pause of its
+/// queue, of its activity or of its run. The rule is that of the publish,
+/// which reads only the tasks of a `RUNNING` run.
+const HELD_SQL: &str = concat!(
+    "SELECT EXISTS (SELECT 1 FROM harvest_tasks WHERE task_id = ?1 AND (",
+    crate::dispatch_pause::held_task_sql!("harvest_tasks"),
+    " OR exec_id NOT IN (SELECT exec_id FROM harvest_executions \
+       WHERE cast(state as blob) = cast('RUNNING' as blob))))"
+);
+
+/// Whether an operator pause holds the task `task_id` now: a pause of its
+/// queue, of its activity or of its run.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub(crate) fn held(conn: &Connection, task_id: &str) -> SqliteResult<bool> {
+    Ok(conn
+        .prepare_cached(HELD_SQL)?
+        .query_row(params![task_id], |row| row.get(0))?)
+}
+
+/// Whether the worker build `?2` may run the run `?1` now, with the compat
+/// pairs that the file holds now. It is the rule of the inline claim.
+const ELIGIBLE_SQL: &str = concat!(
+    "SELECT EXISTS (SELECT 1 FROM harvest_executions e WHERE e.exec_id = ?1 AND ",
+    crate::build_routing::eligible_build_sql!("?2", "e.assigned_build_id"),
+    ")"
+);
+
+/// Whether the worker build `build` may run the run `exec_id` now.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub(crate) fn build_eligible(
+    conn: &Connection,
+    exec_id: ExecutionId,
+    build: &str,
+) -> SqliteResult<bool> {
+    Ok(conn
+        .prepare_cached(ELIGIBLE_SQL)?
+        .query_row(params![exec_id.to_string(), build], |row| row.get(0))?)
 }
 
 /// The remote tasks of live runs that are `RUNNING`, with their publish
@@ -352,7 +609,7 @@ pub(crate) fn mark_remote(conn: &Connection, task_id: &str, now: i64) -> SqliteR
 pub(crate) fn running(conn: &Connection) -> SqliteResult<Vec<RemoteRunning>> {
     let mut stmt = conn.prepare_cached(
         "SELECT task_id, attempt, reclaims, remote_at, schedule_to_start_at, \
-         schedule_to_close_at FROM harvest_tasks \
+         schedule_to_close_at, exec_id FROM harvest_tasks \
          WHERE state = 'RUNNING' AND remote_at IS NOT NULL \
          AND EXISTS (SELECT 1 FROM harvest_executions e \
                      WHERE e.exec_id = harvest_tasks.exec_id \
@@ -367,11 +624,24 @@ pub(crate) fn running(conn: &Connection) -> SqliteResult<Vec<RemoteRunning>> {
             row.get::<_, i64>(3)?,
             row.get::<_, Option<i64>>(4)?,
             row.get::<_, Option<i64>>(5)?,
+            row.get::<_, String>(6)?,
         ))
     })?;
     let mut running = Vec::new();
+    // Many tasks of one run share its builds.
+    let mut builds_of: HashMap<String, Option<Vec<String>>> = HashMap::new();
     for row in rows {
-        let (task_id, attempt, reclaims, published_at, start_at, close_at) = row?;
+        let (task_id, attempt, reclaims, published_at, start_at, close_at, exec) = row?;
+        let builds = if let Some(builds) = builds_of.get(&exec) {
+            builds.clone()
+        } else {
+            let id = exec
+                .parse::<ExecutionId>()
+                .map_err(|_| SqliteError::corrupt("exec_id"))?;
+            let builds = crate::build_routing::allowed_builds_of_run(conn, id)?;
+            builds_of.insert(exec, builds.clone());
+            builds
+        };
         running.push(RemoteRunning {
             key: RemoteKey {
                 task_id,
@@ -381,6 +651,7 @@ pub(crate) fn running(conn: &Connection) -> SqliteResult<Vec<RemoteRunning>> {
             published_at,
             schedule_to_start_at: start_at,
             schedule_to_close_at: close_at,
+            builds,
         });
     }
     Ok(running)

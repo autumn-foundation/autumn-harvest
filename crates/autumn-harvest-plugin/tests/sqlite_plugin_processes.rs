@@ -694,6 +694,39 @@ fn control_file(dir: &Path) -> PathBuf {
     dir.join("fleet.harvest.db")
 }
 
+/// The worker config of `knobs`, or `None` when they set nothing.
+fn worker_of(knobs: &Knobs) -> Option<autumn_harvest::builder::WorkerConfig> {
+    let mut worker = autumn_harvest::builder::WorkerConfig::default();
+    if let Some(ms) = knobs.beat_ms {
+        worker.worker_heartbeat_interval = Duration::from_millis(ms);
+    }
+    if let Some(queues) = &knobs.queues {
+        worker.queues.clone_from(queues);
+    }
+    if knobs.sessions {
+        worker.max_concurrent_sessions = 4;
+    }
+    if let Some(build_id) = &knobs.build_id {
+        worker.build_id.clone_from(build_id);
+    }
+    for (key, value) in &knobs.labels {
+        worker.labels.insert(key.clone(), value.clone());
+    }
+    if let Some(flag) = knobs.cost_flag.clone() {
+        worker = worker.with_cost_hold(autumn_harvest::cost_hold::CostHold::new(
+            move || flag.exists(),
+            ["held_step"],
+        ));
+    }
+    let set = knobs.beat_ms.is_some()
+        || knobs.queues.is_some()
+        || knobs.sessions
+        || knobs.build_id.is_some()
+        || !knobs.labels.is_empty()
+        || knobs.cost_flag.is_some();
+    set.then_some(worker)
+}
+
 fn plugin(dir: &Path, scheduled: bool, knobs: &Knobs) -> HarvestPlugin {
     let plugin = HarvestPlugin::new()
         .workflows(workflows![
@@ -757,38 +790,9 @@ fn plugin(dir: &Path, scheduled: bool, knobs: &Knobs) -> HarvestPlugin {
     } else {
         plugin.sqlite_slots(N)
     };
-    let mut worker = autumn_harvest::builder::WorkerConfig::default();
-    if let Some(ms) = knobs.beat_ms {
-        worker.worker_heartbeat_interval = Duration::from_millis(ms);
-    }
-    if let Some(queues) = &knobs.queues {
-        worker.queues.clone_from(queues);
-    }
-    if knobs.sessions {
-        worker.max_concurrent_sessions = 4;
-    }
-    if let Some(build_id) = &knobs.build_id {
-        worker.build_id.clone_from(build_id);
-    }
-    for (key, value) in &knobs.labels {
-        worker.labels.insert(key.clone(), value.clone());
-    }
-    if let Some(flag) = knobs.cost_flag.clone() {
-        worker = worker.with_cost_hold(autumn_harvest::cost_hold::CostHold::new(
-            move || flag.exists(),
-            ["held_step"],
-        ));
-    }
-    let plugin = if knobs.beat_ms.is_some()
-        || knobs.queues.is_some()
-        || knobs.sessions
-        || knobs.build_id.is_some()
-        || !knobs.labels.is_empty()
-        || knobs.cost_flag.is_some()
-    {
-        plugin.worker(worker)
-    } else {
-        plugin
+    let plugin = match worker_of(knobs) {
+        Some(worker) => plugin.worker(worker),
+        None => plugin,
     };
     let plugin = with_connector(plugin, knobs);
     if scheduled {
@@ -3647,14 +3651,20 @@ async fn start_driven(
     (exec, slot_file(client, slot))
 }
 
-/// The run stays `RUNNING` for `quiet`, and the child prints no `marker`.
-async fn stays_waiting(file: &Path, exec: &str, sibling: &Sibling, marker: &str, quiet: Duration) {
+/// The run stays `RUNNING` for `quiet`. The caller then checks the child
+/// with `ran_no_body`. A borrow of a `Sibling` across an await makes the
+/// test future not `Send`.
+async fn stays_waiting(file: &Path, exec: &str, quiet: Duration) {
     tokio::time::sleep(quiet).await;
     assert_eq!(
         state_in(file, exec).as_deref(),
         Some("RUNNING"),
         "the remote task waits"
     );
+}
+
+/// `sibling` printed no `marker`, so no body ran on it.
+fn ran_no_body(sibling: &Sibling, marker: &str) {
     assert!(!sibling.printed(marker), "no body ran: {marker}");
 }
 
@@ -3710,7 +3720,8 @@ async fn a_cost_hold_on_the_serving_worker_holds_a_remote_deferrable_activity() 
     );
     let (exec, file) = start_driven(&client, "held_flow", 1, "held", Value::Null).await;
 
-    stays_waiting(&file, &exec, &sibling, "PROBE:HELD_BODY", Duration::from_secs(4)).await;
+    stays_waiting(&file, &exec, Duration::from_secs(4)).await;
+    ran_no_body(&sibling, "PROBE:HELD_BODY");
 
     std::fs::remove_file(&flag).unwrap();
     completes(&file, &exec, Duration::from_secs(30)).await;
@@ -3729,7 +3740,8 @@ async fn a_remote_activity_with_requires_waits_for_a_capable_worker() {
     let plain = Sibling::spawn_with(dir.path(), "drive", &[], &serving("1000", "0"));
     let (exec, file) = start_driven(&client, "gpu_flow", 3, "gpu", Value::Null).await;
 
-    stays_waiting(&file, &exec, &plain, "PROBE:GPU_BODY", Duration::from_secs(4)).await;
+    stays_waiting(&file, &exec, Duration::from_secs(4)).await;
+    ran_no_body(&plain, "PROBE:GPU_BODY");
 
     let capable = Sibling::spawn_with(
         dir.path(),
@@ -3771,7 +3783,8 @@ async fn a_forced_open_breaker_stops_remote_calls() {
     assert_eq!(forced.1["forced_open"], true, "{forced:?}");
     let (exec, file) = start_driven(&client, "remote_breaker_flow", 0, "forced", json!(7)).await;
 
-    stays_waiting(&file, &exec, &sibling, "PROBE:BREAKER_BODY", Duration::from_secs(4)).await;
+    stays_waiting(&file, &exec, Duration::from_secs(4)).await;
+    ran_no_body(&sibling, "PROBE:BREAKER_BODY");
 
     let closed = sibling_call_until_ok(&mut sibling, &format!("{one}/force-close"));
     assert_eq!(closed.1["forced_open"], false, "{closed:?}");
@@ -3837,7 +3850,8 @@ async fn a_queue_pause_after_publication_holds_the_unclaimed_remote_task() {
     assert_eq!(paused.0, 200, "{paused:?}");
 
     let sibling = Sibling::spawn_with(dir.path(), "drive", &[], &serving("1000", "0"));
-    stays_waiting(&file, &exec, &sibling, "PROBE:BODY", Duration::from_secs(4)).await;
+    stays_waiting(&file, &exec, Duration::from_secs(4)).await;
+    ran_no_body(&sibling, "PROBE:BODY");
 
     let resumed = call(
         &client,
@@ -3869,7 +3883,8 @@ async fn an_activity_pause_after_publication_holds_it() {
     assert_eq!(paused.0, 200, "{paused:?}");
 
     let sibling = Sibling::spawn_with(dir.path(), "drive", &[], &serving("1000", "0"));
-    stays_waiting(&file, &exec, &sibling, "PROBE:BODY", Duration::from_secs(4)).await;
+    stays_waiting(&file, &exec, Duration::from_secs(4)).await;
+    ran_no_body(&sibling, "PROBE:BODY");
 
     let resumed = call(&client, "/harvest/activities/pid_step/resume", &json!({})).await;
     assert_eq!(resumed.0, 200, "{resumed:?}");
@@ -3907,10 +3922,16 @@ async fn a_compat_pair_added_after_publication_lets_the_new_build_claim() {
     let client = boot_knobs(dir.path(), false, &build_v1());
     pin_default_to_v1(&client).await;
     drive_every_slot(&client).await;
-    let newer = Sibling::spawn_with(dir.path(), "drive", &[], &serving_with(&[(BUILD_VAR, "v2")]));
+    let newer = Sibling::spawn_with(
+        dir.path(),
+        "drive",
+        &[],
+        &serving_with(&[(BUILD_VAR, "v2")]),
+    );
     let (exec, file) = start_driven(&client, "remote_flow", 0, "compat-add", Value::Null).await;
     published(dir.path(), "pid_step").await;
-    stays_waiting(&file, &exec, &newer, "PROBE:BODY", Duration::from_secs(3)).await;
+    stays_waiting(&file, &exec, Duration::from_secs(3)).await;
+    ran_no_body(&newer, "PROBE:BODY");
 
     let added = call(
         &client,
@@ -3952,10 +3973,21 @@ async fn a_revoked_pair_stops_the_old_snapshot() {
     .await;
     assert!(revoked.0 < 300, "{revoked:?}");
 
-    let newer = Sibling::spawn_with(dir.path(), "drive", &[], &serving_with(&[(BUILD_VAR, "v2")]));
-    stays_waiting(&file, &exec, &newer, "PROBE:BODY", Duration::from_secs(4)).await;
+    let newer = Sibling::spawn_with(
+        dir.path(),
+        "drive",
+        &[],
+        &serving_with(&[(BUILD_VAR, "v2")]),
+    );
+    stays_waiting(&file, &exec, Duration::from_secs(4)).await;
+    ran_no_body(&newer, "PROBE:BODY");
 
-    let older = Sibling::spawn_with(dir.path(), "drive", &[], &serving_with(&[(BUILD_VAR, "v1")]));
+    let older = Sibling::spawn_with(
+        dir.path(),
+        "drive",
+        &[],
+        &serving_with(&[(BUILD_VAR, "v1")]),
+    );
     completes(&file, &exec, Duration::from_secs(30)).await;
     assert_eq!(output_in(&file, &exec), ran_on(older.child.id()));
     fleet_of(&client).database_fleet().close_all().await;

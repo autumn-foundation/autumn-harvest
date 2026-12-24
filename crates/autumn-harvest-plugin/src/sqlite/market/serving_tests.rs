@@ -2,8 +2,9 @@
 //! deadline.
 //!
 //! Each test runs the serving loops of one process on a fresh control
-//! database. No driver runs. A test reads the market row to see what the
-//! serving process did with its claim.
+//! database. No driver runs, so a test that needs a body admits each claim
+//! itself. A test reads the market row to see what the serving process did
+//! with its claim.
 
 // `#[activity]` needs an `async fn`. The activity macro reads an unused,
 // underscore-named input.
@@ -28,6 +29,16 @@ async fn quick(_ctx: &ActivityContext, _input: Value) -> Result<Value, String> {
 #[activity(queue = "remote")]
 async fn late(_ctx: &ActivityContext, _input: Value) -> Result<Value, String> {
     LATE_RUNS.fetch_add(1, Ordering::SeqCst);
+    Ok(Value::Null)
+}
+
+/// The runs of [`unadmitted`]. Only one test runs it.
+static UNADMITTED_RUNS: AtomicUsize = AtomicUsize::new(0);
+
+/// Answers at once, and counts its runs.
+#[activity(queue = "remote")]
+async fn unadmitted(_ctx: &ActivityContext, _input: Value) -> Result<Value, String> {
+    UNADMITTED_RUNS.fetch_add(1, Ordering::SeqCst);
     Ok(Value::Null)
 }
 
@@ -77,6 +88,7 @@ fn task(name: &str) -> RemoteTask {
         context_headers: None,
         published_at: 0,
         builds: None,
+        required_capabilities: None,
     }
 }
 
@@ -93,13 +105,38 @@ async fn serving(market: &Arc<Market>, dir: &std::path::Path) -> Serving {
             ("quick".to_owned(), quick_info().handler),
             ("late".to_owned(), late_info().handler),
             ("stall".to_owned(), stall_info().handler),
+            ("unadmitted".to_owned(), unadmitted_info().handler),
         ]),
         state: autumn_harvest::context::empty_shared_state(),
         codecs: PayloadCodecs::default(),
         worker_id: "w-1".to_owned(),
         fleet: Arc::new(OnceLock::new()),
         decider: Mutex::new(None),
+        labels: HashMap::new(),
+        cost_hold: None,
+        breakers: Arc::new(autumn_harvest::circuit_breaker::CircuitBreakerRegistry::empty()),
     }
+}
+
+/// Admit each claim of `market` at once, as the driver of its file does.
+/// These tests have no driver, and a claim runs its body only after its
+/// admission.
+fn admit_claims(market: &Arc<Market>) -> tokio::task::JoinHandle<()> {
+    let market = Arc::clone(market);
+    tokio::spawn(async move {
+        loop {
+            if let Ok(mut conn) = market.conn().await {
+                let _ = conn
+                    .batch_execute(
+                        "UPDATE harvest_fleet_tasks \
+                         SET admission = '{\"started_at\":0,\"llm_budget\":null}' \
+                         WHERE state = 'RUNNING' AND admission IS NULL",
+                    )
+                    .await;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
 }
 
 /// The state, the claimant and the crash strikes of the one row of
@@ -151,6 +188,7 @@ async fn a_drain_deadline_releases_a_market_claim_without_a_strike() {
     let market = market(dir.path());
     market.ready().await.unwrap();
     market.publish("slot-0", &task("stall")).await.unwrap();
+    let admit = admit_claims(&market);
     let stop = CancellationToken::new();
     let loops = tokio::spawn(serving(&market, dir.path()).await.run(stop.clone()));
     wait_for(&market, "RUNNING", Duration::from_secs(10)).await;
@@ -163,6 +201,7 @@ async fn a_drain_deadline_releases_a_market_claim_without_a_strike() {
     assert_eq!((state.as_str(), strikes), ("RETURNED", 0));
     stop.cancel();
     loops.await.unwrap();
+    admit.abort();
 }
 
 /// A post that fails keeps its result. The serving process retries it
@@ -182,6 +221,7 @@ async fn a_failed_post_is_retried_until_the_claim_settles() {
     .await
     .unwrap();
     market.publish("slot-0", &task("quick")).await.unwrap();
+    let admit = admit_claims(&market);
     let stop = CancellationToken::new();
     let loops = tokio::spawn(serving(&market, dir.path()).await.run(stop.clone()));
     wait_for(&market, "RUNNING", Duration::from_secs(10)).await;
@@ -192,6 +232,30 @@ async fn a_failed_post_is_retried_until_the_claim_settles() {
     wait_for(&market, "DONE", Duration::from_secs(10)).await;
     stop.cancel();
     loops.await.unwrap();
+    admit.abort();
+}
+
+/// A claim runs no body before the file of its task admits the start. The
+/// file holds each gate of the start: a pause, the rate limit or a build.
+/// At the stop, the claim goes back to `PENDING` with no crash strike, as
+/// no body ran.
+#[tokio::test]
+async fn a_claim_runs_no_body_before_its_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let market = market(dir.path());
+    market.ready().await.unwrap();
+    market.publish("slot-0", &task("unadmitted")).await.unwrap();
+    let stop = CancellationToken::new();
+    let loops = tokio::spawn(serving(&market, dir.path()).await.run(stop.clone()));
+    wait_for(&market, "RUNNING", Duration::from_secs(10)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(UNADMITTED_RUNS.load(Ordering::SeqCst), 0, "no body ran");
+    assert_eq!(row_of(&market).await.0, "RUNNING", "the claim waits");
+
+    stop.cancel();
+    loops.await.unwrap();
+    assert_eq!(row_of(&market).await, ("PENDING".to_owned(), None, 0));
+    assert_eq!(UNADMITTED_RUNS.load(Ordering::SeqCst), 0, "no body ran");
 }
 
 /// A claim that comes after the start deadline of its task runs no body.

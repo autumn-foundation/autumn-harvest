@@ -67,8 +67,8 @@ use autumn_harvest::payload_codec::PayloadCodecs;
 use autumn_harvest::poison_pill::{OrphanClaim, OrphanWitness, ReclaimAction, quarantine_decision};
 use autumn_harvest_sqlite::remote_wire;
 use autumn_harvest_sqlite::{
-    ContextFn, RemoteDecision, RemoteKey, RemoteResult, RemoteRunning, RemoteTask, RemoteVerdict,
-    SqliteRuntime,
+    ContextFn, RemoteAdmission, RemoteAdmit, RemoteDecision, RemoteKey, RemoteResult,
+    RemoteRunning, RemoteTask, RemoteVerdict, SqliteRuntime,
 };
 use autumn_web::db::RuntimeConnection;
 use diesel::sql_types::{BigInt, Integer, Nullable, Text};
@@ -95,6 +95,11 @@ use super::workers::{Sighting, Workers};
 /// `builds` holds the worker builds that may claim the row as a JSON array.
 /// `NULL` lets each build claim it. `exec_id` names the run, so an erasure
 /// deletes the rows of its runs. A row of an older build has none.
+/// `requires` holds the frozen `requires` expression of an activity. A
+/// serving process claims the row only when its labels meet it.
+/// `claimant_build` is the build of the claimant. `admission` holds the
+/// start that the file of the task admitted, as JSON. A claimed activity
+/// row with no admission runs no body yet.
 pub const SCHEMA_SQL: &str = "\
 CREATE TABLE IF NOT EXISTS harvest_fleet_tasks (
     target_key    TEXT    NOT NULL,
@@ -118,6 +123,9 @@ CREATE TABLE IF NOT EXISTS harvest_fleet_tasks (
     updated_at    BIGINT  NOT NULL,
     builds        TEXT,
     exec_id       TEXT,
+    requires      TEXT,
+    claimant_build TEXT,
+    admission     TEXT,
     PRIMARY KEY (target_key, task_id)
 );
 CREATE INDEX IF NOT EXISTS idx_harvest_fleet_tasks_state
@@ -129,7 +137,7 @@ const HAS_COLUMN_SQL: &str = "SELECT COUNT(*) AS n FROM pragma_table_info('harve
      WHERE name = ?";
 
 /// The columns that a later build added, with the DDL of each add.
-const ADDED_COLUMNS: [(&str, &str); 2] = [
+const ADDED_COLUMNS: [(&str, &str); 5] = [
     (
         "builds",
         "ALTER TABLE harvest_fleet_tasks ADD COLUMN builds TEXT",
@@ -137,6 +145,18 @@ const ADDED_COLUMNS: [(&str, &str); 2] = [
     (
         "exec_id",
         "ALTER TABLE harvest_fleet_tasks ADD COLUMN exec_id TEXT",
+    ),
+    (
+        "requires",
+        "ALTER TABLE harvest_fleet_tasks ADD COLUMN requires TEXT",
+    ),
+    (
+        "claimant_build",
+        "ALTER TABLE harvest_fleet_tasks ADD COLUMN claimant_build TEXT",
+    ),
+    (
+        "admission",
+        "ALTER TABLE harvest_fleet_tasks ADD COLUMN admission TEXT",
     ),
 ];
 
@@ -148,31 +168,34 @@ const EXEC_INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS idx_harvest_fleet_tasks
 /// Upsert a published task as `PENDING`. A row of the same attempt keeps
 /// its crash strikes. A new attempt starts at none.
 const PUBLISH_SQL: &str = "INSERT INTO harvest_fleet_tasks \
-     (target_key, task_id, attempt, reclaims, name, queue, kind, task, builds, exec_id, state, \
-      posted_at, updated_at) \
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?) \
+     (target_key, task_id, attempt, reclaims, name, queue, kind, task, builds, exec_id, requires, \
+      state, posted_at, updated_at) \
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?) \
      ON CONFLICT (target_key, task_id) DO UPDATE SET \
       crash_strikes = CASE WHEN harvest_fleet_tasks.attempt = excluded.attempt \
                       THEN harvest_fleet_tasks.crash_strikes ELSE 0 END, \
       attempt = excluded.attempt, reclaims = excluded.reclaims, name = excluded.name, \
       queue = excluded.queue, kind = excluded.kind, task = excluded.task, state = 'PENDING', \
-      builds = excluded.builds, exec_id = excluded.exec_id, claimant = NULL, \
-      claimed_at = NULL, heartbeat = NULL, result = NULL, error = NULL, \
+      builds = excluded.builds, exec_id = excluded.exec_id, requires = excluded.requires, \
+      claimant = NULL, claimed_at = NULL, claimant_build = NULL, admission = NULL, \
+      heartbeat = NULL, result = NULL, error = NULL, \
       posted_at = excluded.posted_at, updated_at = excluded.updated_at";
 
 /// The rows of one file.
 const ROWS_SQL: &str = "SELECT target_key, task_id, attempt, reclaims, kind, state, claimant, \
-     claimed_at, crash_strikes, heartbeat, result, error, updated_at \
-     FROM harvest_fleet_tasks WHERE target_key = ?";
+     claimed_at, crash_strikes, heartbeat, result, error, updated_at, builds, claimant_build, \
+     admission FROM harvest_fleet_tasks WHERE target_key = ?";
 
 /// The claimed rows, for the sweep.
 const RUNNING_SQL: &str = "SELECT target_key, task_id, attempt, reclaims, kind, state, claimant, \
-     claimed_at, crash_strikes, heartbeat, result, error, updated_at \
-     FROM harvest_fleet_tasks WHERE state = 'RUNNING'";
+     claimed_at, crash_strikes, heartbeat, result, error, updated_at, builds, claimant_build, \
+     admission FROM harvest_fleet_tasks WHERE state = 'RUNNING'";
 
-/// The files whose rows wait for their driver.
+/// The files whose rows wait for their driver: a settled row, or a claimed
+/// activity row that waits for its admission.
 const SETTLED_KEYS_SQL: &str = "SELECT DISTINCT target_key FROM harvest_fleet_tasks \
-     WHERE state IN ('DONE', 'RETURNED', 'QUARANTINED')";
+     WHERE state IN ('DONE', 'RETURNED', 'QUARANTINED') \
+     OR (state = 'RUNNING' AND kind = 'activity' AND admission IS NULL)";
 
 /// The fence of a claim: file, task, attempt, reclaims, claimant, `RUNNING`.
 const FENCE: &str = "target_key = ? AND task_id = ? AND attempt = ? AND reclaims = ? \
@@ -180,6 +203,10 @@ const FENCE: &str = "target_key = ? AND task_id = ? AND attempt = ? AND reclaims
 
 /// The most tasks that one pass of a driver publishes.
 const PUBLISH_BATCH: usize = 64;
+
+/// The most `PENDING` rows that one claim reads. The claim filters them by
+/// the labels and the cost hold of the process, then takes the first fit.
+const CLAIM_PAGE: i64 = 32;
 
 /// The poll interval of a serving process, when no commit wakes it.
 const POLL: Duration = Duration::from_secs(1);
@@ -230,9 +257,23 @@ struct Row {
     error: Option<String>,
     #[diesel(sql_type = BigInt)]
     updated_at: i64,
+    #[diesel(sql_type = Nullable<Text>)]
+    builds: Option<String>,
+    #[diesel(sql_type = Nullable<Text>)]
+    claimant_build: Option<String>,
+    /// The admitted start of a claimed activity row, as JSON. `None` while
+    /// the row waits for its admission.
+    #[diesel(sql_type = Nullable<Text>)]
+    admission: Option<String>,
 }
 
 impl Row {
+    /// Whether this row is a claimed activity whose file did not admit its
+    /// start yet. No body runs before the admission.
+    fn waits_for_admission(&self) -> bool {
+        self.kind == ACTIVITY && self.state == "RUNNING" && self.admission.is_none()
+    }
+
     /// The fence of this row in its file.
     fn key(&self) -> RemoteKey {
         RemoteKey {
@@ -250,6 +291,45 @@ struct ClaimedRow {
     target_key: String,
     #[diesel(sql_type = Text)]
     task: String,
+}
+
+/// One `PENDING` row that a claim may take.
+#[derive(diesel::QueryableByName)]
+struct Candidate {
+    #[diesel(sql_type = Text)]
+    target_key: String,
+    #[diesel(sql_type = Text)]
+    task_id: String,
+    #[diesel(sql_type = Text)]
+    name: String,
+    #[diesel(sql_type = Nullable<Text>)]
+    requires: Option<String>,
+}
+
+/// The admission column of a claim.
+#[derive(diesel::QueryableByName)]
+struct AdmissionRow {
+    #[diesel(sql_type = Nullable<Text>)]
+    admission: Option<String>,
+}
+
+/// What the claim of a serving process holds the claimed rows to.
+pub struct ClaimFilter<'a> {
+    /// The labels of the process. A row whose `requires` they do not meet
+    /// stays for another process.
+    pub labels: &'a HashMap<String, String>,
+    /// The cost hold of the process. A held activity stays for another
+    /// process.
+    pub cost_hold: Option<&'a autumn_harvest::cost_hold::CostHold>,
+}
+
+impl ClaimFilter<'_> {
+    /// Whether this process may take `candidate`, with the rules of the
+    /// inline claim.
+    fn fits(&self, candidate: &Candidate) -> bool {
+        autumn_harvest_sqlite::labels_meet(candidate.requires.as_deref(), self.labels)
+            && !autumn_harvest_sqlite::cost_holds(self.cost_hold, &candidate.name)
+    }
 }
 
 /// The file key of a row.
@@ -329,6 +409,8 @@ struct Published<'a> {
     builds: Option<String>,
     /// The run of the work.
     exec: String,
+    /// The frozen `requires` expression of an activity, if any.
+    requires: Option<String>,
 }
 
 /// The builds of a published row as a JSON array. `None` lets each build
@@ -755,12 +837,14 @@ impl Market {
                 .get(remote.key.task_id.as_str())
                 .filter(|row| row.key() == remote.key);
             match row {
+                Some(row) if row.waits_for_admission() => self.admit(row, own).await?,
                 Some(row)
                     if row.kind == ACTIVITY
                         && remote.past_deadline(now, row.state != "PENDING") =>
                 {
                     self.expire(row, own).await?;
                 }
+                Some(row) if row.state == "PENDING" => self.refresh_builds(row, remote).await?,
                 Some(row) => self.settle(row, own).await?,
                 None if now.saturating_sub(remote.published_at) > grace => {
                     let key = remote.key.clone();
@@ -784,6 +868,79 @@ impl Market {
                 self.delete(row).await?;
             }
         }
+        Ok(())
+    }
+
+    /// Admit the start of the claimed activity `row` in its file, through
+    /// the driver `own`.
+    ///
+    /// The file applies each gate whose state it holds, as an inline claim
+    /// does. An admitted start goes to the row, and the claimant then runs
+    /// the body. A held task goes back to `PENDING` in its file and spends
+    /// no attempt, so the row goes. A task past a deadline times out, and
+    /// the row goes too.
+    async fn admit(&self, row: &Row, own: &mpsc::WeakSender<Command>) -> Result<(), String> {
+        let key = row.key();
+        let build = row.claimant_build.clone().unwrap_or_default();
+        let Some(answer) =
+            ask_on(own, move |runtime| runtime.admit_remote_start(&key, &build)).await
+        else {
+            return Ok(());
+        };
+        match answer {
+            RemoteAdmit::Admitted(admission) => {
+                let text = serde_json::to_string(&admission).map_err(|error| error.to_string())?;
+                self.record_admission(row, text).await
+            }
+            RemoteAdmit::Withdrawn | RemoteAdmit::Settled => self.delete(row).await,
+        }
+    }
+
+    /// Write the admitted start `text` to the claim of `row`, while the
+    /// claim is current and holds no admission.
+    async fn record_admission(&self, row: &Row, text: String) -> Result<(), String> {
+        let sql = format!(
+            "UPDATE harvest_fleet_tasks SET admission = ?, updated_at = ? \
+             WHERE {FENCE} AND admission IS NULL"
+        );
+        let mut conn = self.conn().await?;
+        diesel::sql_query(sql)
+            .into_boxed::<autumn_web::db::RuntimeBackend>()
+            .bind::<Text, _>(text)
+            .bind::<BigInt, _>(now_ms())
+            .bind::<Text, _>(row.target_key.clone())
+            .bind::<Text, _>(row.task_id.clone())
+            .bind::<BigInt, _>(row.attempt)
+            .bind::<BigInt, _>(row.reclaims)
+            .bind::<Text, _>(row.claimant.clone().unwrap_or_default())
+            .execute(&mut conn)
+            .await
+            .map_err(|error| format!("task market admission: {error}"))?;
+        Ok(())
+    }
+
+    /// Write the builds that may claim the `PENDING` `row` now over its
+    /// snapshot. A compat pair that an operator adds or removes after the
+    /// publish then applies to the next claim.
+    async fn refresh_builds(&self, row: &Row, remote: &RemoteRunning) -> Result<(), String> {
+        let builds = builds_json(remote.builds.as_deref())?;
+        if builds == row.builds {
+            return Ok(());
+        }
+        let mut conn = self.conn().await?;
+        diesel::sql_query(
+            "UPDATE harvest_fleet_tasks SET builds = ? WHERE target_key = ? AND task_id = ? \
+             AND attempt = ? AND reclaims = ? AND state = 'PENDING'",
+        )
+        .into_boxed::<autumn_web::db::RuntimeBackend>()
+        .bind::<Nullable<Text>, _>(builds)
+        .bind::<Text, _>(row.target_key.clone())
+        .bind::<Text, _>(row.task_id.clone())
+        .bind::<BigInt, _>(row.attempt)
+        .bind::<BigInt, _>(row.reclaims)
+        .execute(&mut conn)
+        .await
+        .map_err(|error| format!("task market builds: {error}"))?;
         Ok(())
     }
 
@@ -929,6 +1086,7 @@ impl Market {
             text,
             builds: builds_json(task.builds.as_deref())?,
             exec: task.exec_id.to_string(),
+            requires: task.required_capabilities.clone(),
         };
         self.publish_row(row).await
     }
@@ -946,6 +1104,7 @@ impl Market {
             text,
             builds: builds_json(decision.builds.as_deref())?,
             exec: decision.exec_id.to_string(),
+            requires: None,
         };
         self.publish_row(row).await
     }
@@ -966,6 +1125,7 @@ impl Market {
             .bind::<Text, _>(row.text)
             .bind::<Nullable<Text>, _>(row.builds)
             .bind::<Text, _>(row.exec)
+            .bind::<Nullable<Text>, _>(row.requires)
             .bind::<BigInt, _>(now)
             .bind::<BigInt, _>(now)
             .execute(&mut conn)
@@ -1018,9 +1178,16 @@ impl Market {
     }
 
     /// Claim the oldest `PENDING` activity row of a served queue whose body
-    /// is in `names`, for `claimant`.
-    async fn claim(&self, names: &[String], claimant: &str) -> Result<Option<Claim>, String> {
-        let Some(row) = self.claim_row(ACTIVITY, names, claimant).await? else {
+    /// is in `names` and that `filter` lets this process take, for
+    /// `claimant`.
+    async fn claim(
+        &self,
+        names: &[String],
+        claimant: &str,
+        filter: &ClaimFilter<'_>,
+    ) -> Result<Option<Claim>, String> {
+        let fits = |candidate: &Candidate| filter.fits(candidate);
+        let Some(row) = self.claim_row(ACTIVITY, names, claimant, &fits).await? else {
             return Ok(None);
         };
         let task: RemoteTask =
@@ -1039,7 +1206,7 @@ impl Market {
         names: &[String],
         claimant: &str,
     ) -> Result<Option<DecisionClaim>, String> {
-        let Some(row) = self.claim_row(DECISION, names, claimant).await? else {
+        let Some(row) = self.claim_row(DECISION, names, claimant, &|_| true).await? else {
             return Ok(None);
         };
         let decision: RemoteDecision =
@@ -1052,35 +1219,36 @@ impl Market {
     }
 
     /// Claim the oldest `PENDING` row of `kind` of a served queue whose name
-    /// is in `names`, for `claimant`. A row with builds needs the build of
-    /// this process among them, as a Postgres claim needs an eligible build.
+    /// is in `names` and that `fits`, for `claimant`. A row with builds
+    /// needs the build of this process among them, as a Postgres claim
+    /// needs an eligible build.
+    ///
+    /// The claim reads a page of candidates in publish order, then takes
+    /// the first fit by a compare-and-swap on its state. A lost swap tries
+    /// the next fit. The claim records the build of this process, so the
+    /// admission of the file checks it against the compat pairs of now.
     async fn claim_row(
         &self,
         kind: &str,
         names: &[String],
         claimant: &str,
+        fits: &(dyn Fn(&Candidate) -> bool + Sync),
     ) -> Result<Option<ClaimedRow>, String> {
         if names.is_empty() || self.served.is_empty() {
             return Ok(None);
         }
         self.ready().await?;
+        let eligible =
+            "(builds IS NULL OR EXISTS (SELECT 1 FROM json_each(builds) WHERE value = ?))";
         let sql = format!(
-            "UPDATE harvest_fleet_tasks SET state = 'RUNNING', claimant = ?, claimed_at = ?, \
-             heartbeat = NULL, updated_at = ? \
-             WHERE (target_key, task_id) = (SELECT target_key, task_id FROM harvest_fleet_tasks \
-               WHERE state = 'PENDING' AND kind = ? AND queue IN ({}) AND name IN ({}) \
-               AND (builds IS NULL OR EXISTS (SELECT 1 FROM json_each(builds) WHERE value = ?)) \
-               ORDER BY posted_at LIMIT 1) \
-             AND state = 'PENDING' RETURNING target_key, task",
+            "SELECT target_key, task_id, name, requires FROM harvest_fleet_tasks \
+             WHERE state = 'PENDING' AND kind = ? AND queue IN ({}) AND name IN ({}) \
+             AND {eligible} ORDER BY posted_at LIMIT ?",
             placeholders(self.served.len()),
             placeholders(names.len()),
         );
-        let now = now_ms();
         let mut query = diesel::sql_query(sql)
             .into_boxed::<autumn_web::db::RuntimeBackend>()
-            .bind::<Text, _>(claimant.to_owned())
-            .bind::<BigInt, _>(now)
-            .bind::<BigInt, _>(now)
             .bind::<Text, _>(kind.to_owned());
         for queue in &self.served {
             query = query.bind::<Text, _>(queue.clone());
@@ -1088,13 +1256,72 @@ impl Market {
         for name in names {
             query = query.bind::<Text, _>(name.clone());
         }
-        query = query.bind::<Text, _>(self.build.clone());
+        query = query
+            .bind::<Text, _>(self.build.clone())
+            .bind::<BigInt, _>(CLAIM_PAGE);
         let mut conn = self.conn().await?;
-        let rows: Vec<ClaimedRow> = query
+        let candidates: Vec<Candidate> = query
             .load(&mut conn)
             .await
             .map_err(|error| format!("task market claim: {error}"))?;
-        Ok(rows.into_iter().next())
+        for candidate in candidates.iter().filter(|candidate| fits(candidate)) {
+            let now = now_ms();
+            let rows: Vec<ClaimedRow> = diesel::sql_query(format!(
+                "UPDATE harvest_fleet_tasks SET state = 'RUNNING', claimant = ?, claimed_at = ?, \
+                 claimant_build = ?, admission = NULL, heartbeat = NULL, updated_at = ? \
+                 WHERE target_key = ? AND task_id = ? AND state = 'PENDING' AND {eligible} \
+                 RETURNING target_key, task"
+            ))
+            .into_boxed::<autumn_web::db::RuntimeBackend>()
+            .bind::<Text, _>(claimant.to_owned())
+            .bind::<BigInt, _>(now)
+            .bind::<Text, _>(self.build.clone())
+            .bind::<BigInt, _>(now)
+            .bind::<Text, _>(candidate.target_key.clone())
+            .bind::<Text, _>(candidate.task_id.clone())
+            .bind::<Text, _>(self.build.clone())
+            .load(&mut conn)
+            .await
+            .map_err(|error| format!("task market claim: {error}"))?;
+            if let Some(row) = rows.into_iter().next() {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The admitted start of `claim`. `Ok(None)` when the claim is no
+    /// longer current. `Ok(Some(None))` while the claim waits for its
+    /// admission.
+    async fn admission_of(&self, claim: &Claim) -> Result<Option<Option<String>>, String> {
+        let sql = format!("SELECT admission FROM harvest_fleet_tasks WHERE {FENCE}");
+        let query = diesel::sql_query(sql).into_boxed::<autumn_web::db::RuntimeBackend>();
+        let mut conn = self.conn().await?;
+        let rows: Vec<AdmissionRow> = fenced(query, &claim.fence())
+            .load(&mut conn)
+            .await
+            .map_err(|error| format!("task market read: {error}"))?;
+        Ok(rows.into_iter().next().map(|row| row.admission))
+    }
+
+    /// Put the claim `fence` back to `PENDING`, while its file did not admit
+    /// it. No body ran, so the task keeps its attempt and its crash
+    /// strikes. Returns `false` when the claim changed.
+    async fn unclaim(&self, fence: &ClaimFence<'_>) -> Result<bool, String> {
+        let sql = format!(
+            "UPDATE harvest_fleet_tasks SET state = 'PENDING', claimant = NULL, \
+             claimed_at = NULL, claimant_build = NULL, updated_at = ? \
+             WHERE {FENCE} AND admission IS NULL"
+        );
+        let query = diesel::sql_query(sql)
+            .into_boxed::<autumn_web::db::RuntimeBackend>()
+            .bind::<BigInt, _>(now_ms());
+        let mut conn = self.conn().await?;
+        let changed = fenced(query, fence)
+            .execute(&mut conn)
+            .await
+            .map_err(|error| format!("task market unclaim: {error}"))?;
+        Ok(changed > 0)
     }
 
     /// Write the latest heartbeat of `claim`, sealed with `codecs`.
@@ -1300,6 +1527,22 @@ impl Market {
             }
         }
         for (row, claim, error) in moves {
+            // No body ran on a claim that waits for its admission. So it goes
+            // back to `PENDING` with no crash strike.
+            if row.waits_for_admission() {
+                let fence = ClaimFence {
+                    target_key: &row.target_key,
+                    key: row.key(),
+                    claimant: &claim.worker_id,
+                };
+                if self.unclaim(&fence).await? {
+                    self.witness
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .forget(&claim);
+                }
+                continue;
+            }
             let state = if error.is_some() {
                 "QUARANTINED"
             } else {
@@ -1405,6 +1648,27 @@ async fn run_on(
     }
 }
 
+/// Run `job` on the driver `own`, and return its answer. `None` when the
+/// driver is gone or the job failed. A failure logs a warning.
+async fn ask_on<T: Send + 'static>(
+    own: &mpsc::WeakSender<Command>,
+    job: impl FnOnce(&mut SqliteRuntime) -> autumn_harvest_sqlite::SqliteResult<T> + Send + 'static,
+) -> Option<T> {
+    let sender = own.upgrade()?;
+    let (reply, answer) = oneshot::channel();
+    let job: Box<dyn FnOnce(&mut SqliteRuntime) + Send> = Box::new(move |runtime| {
+        let _ = reply.send(job(runtime));
+    });
+    sender.send(Command::Run(job)).await.ok()?;
+    match answer.await.ok()? {
+        Ok(value) => Some(value),
+        Err(error) => {
+            tracing::warn!(%error, "harvest-sqlite cannot admit a remote task");
+            None
+        }
+    }
+}
+
 /// Apply `result` on the driver `own`. `None` when the driver is gone or
 /// the apply failed.
 async fn apply_on(own: &mpsc::WeakSender<Command>, result: RemoteResult) -> Option<bool> {
@@ -1462,6 +1726,16 @@ pub struct Serving {
     /// type of the process. `None` claims no decision. The lock keeps
     /// `&Serving` shareable: the run takes the runtime out once.
     pub decider: std::sync::Mutex<Option<SqliteRuntime>>,
+    /// `WorkerConfig::labels`. A claim takes only a row whose `requires`
+    /// they meet.
+    pub labels: HashMap<String, String>,
+    /// `WorkerConfig::cost_hold`. A claim leaves each held activity for
+    /// another process.
+    pub cost_hold: Option<autumn_harvest::cost_hold::CostHold>,
+    /// The circuit breakers of this process. In slot mode, each driver of
+    /// the process shares them. A remote call asks them first and reports
+    /// its outcome to them, as an inline call does.
+    pub breakers: Arc<autumn_harvest::circuit_breaker::CircuitBreakerRegistry>,
 }
 
 impl Serving {
@@ -1550,7 +1824,11 @@ impl Serving {
             if !self.admits(stop).await {
                 return;
             }
-            match self.market.claim(&names, &self.worker_id).await {
+            let filter = ClaimFilter {
+                labels: &self.labels,
+                cost_hold: self.cost_hold.as_ref(),
+            };
+            match self.market.claim(&names, &self.worker_id, &filter).await {
                 Ok(Some(claim)) => {
                     self.run_claim(claim, stop).await;
                     continue;
@@ -1570,8 +1848,10 @@ impl Serving {
     /// Run the body of `claim`, write its heartbeats, and post its result.
     ///
     /// A task past its start or total deadline runs no body. Its claim
-    /// goes back, and the driver times the task out. A `stop` or a drain
-    /// deadline stops the body, and the claim goes back with its last
+    /// goes back, and the driver times the task out. The body runs only
+    /// after the file of the task admits its start. It runs in the scope of
+    /// that file, as an inline attempt of the file runs. A `stop` or a
+    /// drain deadline stops the body, and the claim goes back with its last
     /// heartbeat. A post that fails runs again until the claim settles.
     async fn run_claim(&self, claim: Claim, stop: &CancellationToken) {
         let _held = InFlight::hold(&self.market.in_flight);
@@ -1588,6 +1868,79 @@ impl Serving {
             self.give_back(&claim.fence(), None).await;
             return;
         }
+        let Some(admission) = self.admission(&claim, stop).await else {
+            return;
+        };
+        match self.scope_of(&claim.target_key) {
+            Some(key) => {
+                super::fleet::scoped(key, self.run_admitted(&claim, handler, &admission, stop))
+                    .await;
+            }
+            None => self.run_admitted(&claim, handler, &admission, stop).await,
+        }
+    }
+
+    /// The fleet key of the file `target_key`, for the scope of a remote
+    /// body. `None` for the control file, whose bodies run in no tenant
+    /// scope.
+    fn scope_of(&self, target_key: &str) -> Option<autumn_web::fleet_layout::FleetDbKey> {
+        if target_key == CONTROL_KEY {
+            return None;
+        }
+        let fleet = self.fleet.get()?;
+        fleet.database_fleet().key_for_name(target_key).ok()
+    }
+
+    /// Wait for the file of `claim` to admit its start.
+    ///
+    /// `None` when the claim is gone: the file held the task, timed it
+    /// out, or took it back. A wait past the grace of the market puts the
+    /// claim back to `PENDING`, so a live driver of another process can
+    /// admit it.
+    async fn admission(&self, claim: &Claim, stop: &CancellationToken) -> Option<RemoteAdmission> {
+        let mut wake = self.market.wake();
+        let until = Instant::now() + self.market.grace;
+        loop {
+            match self.market.admission_of(claim).await {
+                Ok(None) => return None,
+                Ok(Some(Some(text))) => match serde_json::from_str(&text) {
+                    Ok(admission) => return Some(admission),
+                    Err(error) => {
+                        tracing::warn!(%error, "harvest-sqlite task market admission is damaged");
+                        self.give_back(&claim.fence(), None).await;
+                        return None;
+                    }
+                },
+                Ok(Some(None)) => {}
+                Err(error) => tracing::warn!(%error, "harvest-sqlite task market read failed"),
+            }
+            if Instant::now() >= until
+                || stop.is_cancelled()
+                || self.market.releasing.is_cancelled()
+            {
+                if let Err(error) = self.market.unclaim(&claim.fence()).await {
+                    tracing::warn!(%error, "harvest-sqlite cannot put back a task market claim");
+                }
+                return None;
+            }
+            tokio::select! {
+                () = stop.cancelled() => {}
+                () = self.market.releasing.cancelled() => {}
+                () = tokio::time::sleep(POLL) => {}
+                () = wake.changed() => {}
+            }
+        }
+    }
+
+    /// Run the body of the admitted `claim` with `handler`, write its
+    /// heartbeats, and post its result.
+    async fn run_admitted(
+        &self,
+        claim: &Claim,
+        handler: ActivityHandlerFn,
+        admission: &RemoteAdmission,
+        stop: &CancellationToken,
+    ) {
         let latest: Arc<Mutex<Option<Value>>> = Arc::default();
         let mut beat = {
             let latest = Arc::clone(&latest);
@@ -1596,14 +1949,15 @@ impl Serving {
             }
         };
         let body: &ContextFn = &handler;
-        let run = autumn_harvest_sqlite::run_remote_task(
-            &claim.task,
-            &self.codecs,
-            body,
-            &self.state,
-            &self.worker_id,
-            &mut beat,
-        );
+        let serve = autumn_harvest_sqlite::RemoteServe {
+            codecs: &self.codecs,
+            handler: body,
+            state: &self.state,
+            worker_id: &self.worker_id,
+            breakers: &self.breakers,
+            admission,
+        };
+        let run = autumn_harvest_sqlite::run_remote_task(&claim.task, &serve, &mut beat);
         tokio::pin!(run);
         let result = loop {
             tokio::select! {
@@ -1613,7 +1967,7 @@ impl Serving {
                 () = tokio::time::sleep(self.market.flush) => {
                     let details = latest.lock().unwrap_or_else(PoisonError::into_inner).take();
                     if let Some(details) = details
-                        && let Err(error) = self.market.heartbeat(&claim, &details, &self.codecs).await
+                        && let Err(error) = self.market.heartbeat(claim, &details, &self.codecs).await
                     {
                         tracing::warn!(%error, "harvest-sqlite task market heartbeat failed");
                     }
@@ -1629,7 +1983,7 @@ impl Serving {
             return;
         };
         let posted = self
-            .post_until_settled(stop, || self.market.post(&claim, &result, &self.codecs))
+            .post_until_settled(stop, || self.market.post(claim, &result, &self.codecs))
             .await;
         match posted {
             Some(true) => {}
@@ -1790,10 +2144,21 @@ mod tests {
             context_headers: None,
             published_at: 0,
             builds: None,
+            required_capabilities: None,
         }
     }
 
     /// The names that a claim of the tests may take.
+    /// A claim filter of a process with no labels and no cost hold.
+    fn open() -> ClaimFilter<'static> {
+        static LABELS: std::sync::LazyLock<HashMap<String, String>> =
+            std::sync::LazyLock::new(HashMap::new);
+        ClaimFilter {
+            labels: &LABELS,
+            cost_hold: None,
+        }
+    }
+
     fn names() -> Vec<String> {
         vec!["far".to_owned()]
     }
@@ -1809,6 +2174,42 @@ mod tests {
         (row.state, row.crash_strikes, row.error)
     }
 
+    /// Claim the one row for `claimant`, and admit its start as the driver
+    /// of its file does. A sweep strikes only a claim whose body can run.
+    async fn claim_admitted(market: &Market, claimant: &str) -> Claim {
+        let claim = market
+            .claim(&names(), claimant, &open())
+            .await
+            .unwrap()
+            .unwrap();
+        let row = market.rows_of(&claim.target_key).await.unwrap().remove(0);
+        let admission = r#"{"started_at":0,"llm_budget":null}"#.to_owned();
+        market.record_admission(&row, admission).await.unwrap();
+        claim
+    }
+
+    /// A dead claim that waits for its admission ran no body. The sweep
+    /// puts it back to `PENDING` with no crash strike.
+    #[tokio::test]
+    async fn a_dead_claim_with_no_admission_returns_with_no_strike() {
+        let dir = tempfile::tempdir().unwrap();
+        let market = market(dir.path(), 3);
+        market.ready().await.unwrap();
+        market.publish("slot-0", &task()).await.unwrap();
+        market
+            .claim(&names(), "dead", &open())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let rows = market.running_rows().await.unwrap();
+        market
+            .sweep_rows(rows, &seen("dead", Sighting::Dead), Instant::now())
+            .await
+            .unwrap();
+        assert_eq!(state_of(&market).await, ("PENDING".to_owned(), 0, None));
+    }
+
     /// Under the threshold, a claim of a dead claimant returns at once,
     /// with one crash strike. The next publish keeps the strike.
     #[tokio::test]
@@ -1818,7 +2219,7 @@ mod tests {
         market.ready().await.unwrap();
         let published = task();
         market.publish("slot-0", &published).await.unwrap();
-        market.claim(&names(), "dead").await.unwrap().unwrap();
+        claim_admitted(&market, "dead").await;
 
         let rows = market.running_rows().await.unwrap();
         market
@@ -1844,7 +2245,7 @@ mod tests {
         let market = market(dir.path(), 1);
         market.ready().await.unwrap();
         market.publish("slot-0", &task()).await.unwrap();
-        market.claim(&names(), "dead").await.unwrap().unwrap();
+        claim_admitted(&market, "dead").await;
         let dead = seen("dead", Sighting::Dead);
 
         let rows = market.running_rows().await.unwrap();
@@ -1876,7 +2277,7 @@ mod tests {
         let market = market(dir.path(), 1);
         market.ready().await.unwrap();
         market.publish("slot-0", &task()).await.unwrap();
-        market.claim(&names(), "live").await.unwrap().unwrap();
+        claim_admitted(&market, "live").await;
 
         for _ in 0..3 {
             let rows = market.running_rows().await.unwrap();
@@ -1896,7 +2297,7 @@ mod tests {
         let market = market(dir.path(), 3);
         market.ready().await.unwrap();
         market.publish("slot-0", &task()).await.unwrap();
-        market.claim(&names(), "new").await.unwrap().unwrap();
+        claim_admitted(&market, "new").await;
         let start = Instant::now();
 
         let rows = market.running_rows().await.unwrap();
@@ -1923,7 +2324,7 @@ mod tests {
         market.ready().await.unwrap();
         let published = task();
         market.publish("slot-0", &published).await.unwrap();
-        let first = market.claim(&names(), "a").await.unwrap().unwrap();
+        let first = market.claim(&names(), "a", &open()).await.unwrap().unwrap();
         let rows = market.running_rows().await.unwrap();
         market
             .sweep_rows(rows, &seen("a", Sighting::Dead), Instant::now())
@@ -1934,7 +2335,7 @@ mod tests {
             ..published
         };
         market.publish("slot-0", &again).await.unwrap();
-        let second = market.claim(&names(), "b").await.unwrap().unwrap();
+        let second = market.claim(&names(), "b", &open()).await.unwrap().unwrap();
 
         let result = |claim: &Claim| RemoteResult {
             task_id: claim.task.task_id.clone(),
@@ -1945,6 +2346,9 @@ mod tests {
             heartbeat: None,
             elapsed_ms: 0,
             silent: false,
+            llm_calls: Vec::new(),
+            short_circuit: false,
+            deferred_until: None,
         };
         let codecs = PayloadCodecs::default();
         assert!(!market.post(&first, &result(&first), &codecs).await.unwrap());
@@ -1974,16 +2378,65 @@ mod tests {
             ..task()
         };
         market.publish("slot-0", &other).await.unwrap();
-        assert!(market.claim(&names(), "a").await.unwrap().is_none());
-        market.publish("slot-1", &task()).await.unwrap();
         assert!(
             market
-                .claim(&["near".to_owned()], "a")
+                .claim(&names(), "a", &open())
                 .await
                 .unwrap()
                 .is_none()
         );
-        assert!(market.claim(&names(), "a").await.unwrap().is_some());
+        market.publish("slot-1", &task()).await.unwrap();
+        assert!(
+            market
+                .claim(&["near".to_owned()], "a", &open())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            market
+                .claim(&names(), "a", &open())
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    /// A claim passes over a row whose `requires` the labels of the process
+    /// miss, and takes a later row that fits. Twin of the inline claim
+    /// rule in `dispatch::gate`.
+    #[tokio::test]
+    async fn a_claim_passes_over_a_row_that_its_labels_miss() {
+        let dir = tempfile::tempdir().unwrap();
+        let market = market(dir.path(), 3);
+        market.ready().await.unwrap();
+        let gpu = RemoteTask {
+            required_capabilities: Some("gpu = true".to_owned()),
+            ..task()
+        };
+        market.publish("slot-0", &gpu).await.unwrap();
+        market.publish("slot-1", &task()).await.unwrap();
+
+        let plain = market.claim(&names(), "a", &open()).await.unwrap().unwrap();
+        assert_eq!(plain.target_key, "slot-1", "the plain row fits");
+        assert!(
+            market
+                .claim(&names(), "a", &open())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let labels = HashMap::from([("gpu".to_owned(), "true".to_owned())]);
+        let capable = ClaimFilter {
+            labels: &labels,
+            cost_hold: None,
+        };
+        let claim = market
+            .claim(&names(), "b", &capable)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.target_key, "slot-0");
     }
 
     /// A row with builds needs the build of the claimant among them. A
@@ -2015,11 +2468,11 @@ mod tests {
             ..task()
         };
         new.publish("slot-0", &pinned).await.unwrap();
-        assert!(none.claim(&names(), "a").await.unwrap().is_none());
-        assert!(old.claim(&names(), "a").await.unwrap().is_none());
-        assert!(new.claim(&names(), "a").await.unwrap().is_some());
+        assert!(none.claim(&names(), "a", &open()).await.unwrap().is_none());
+        assert!(old.claim(&names(), "a", &open()).await.unwrap().is_none());
+        assert!(new.claim(&names(), "a", &open()).await.unwrap().is_some());
         new.publish("slot-1", &task()).await.unwrap();
-        assert!(none.claim(&names(), "b").await.unwrap().is_some());
+        assert!(none.claim(&names(), "b", &open()).await.unwrap().is_some());
     }
 
     /// A codec that flips each byte, so a stored cell holds no plaintext.
@@ -2067,7 +2520,7 @@ mod tests {
         market.ready().await.unwrap();
         let codecs = flip_codecs();
         market.publish("slot-0", &task()).await.unwrap();
-        let claim = market.claim(&names(), "a").await.unwrap().unwrap();
+        let claim = market.claim(&names(), "a", &open()).await.unwrap().unwrap();
         let secret = serde_json::json!({ "ssn": "plain-ssn" });
 
         assert!(market.heartbeat(&claim, &secret, &codecs).await.unwrap());
@@ -2080,6 +2533,9 @@ mod tests {
             heartbeat: Some(secret.clone()),
             elapsed_ms: 0,
             silent: false,
+            llm_calls: Vec::new(),
+            short_circuit: false,
+            deferred_until: None,
         };
         assert!(market.post(&claim, &result, &codecs).await.unwrap());
 
