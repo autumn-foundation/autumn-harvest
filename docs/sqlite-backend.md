@@ -3834,9 +3834,9 @@ implementation does not ship. The silent gaps follow the list.
   outliers. A run takes no fairness key and no priority, so the claim
   reads no fairness weight and `PATCH /tasks/{id}` answers `501`. The
   eligibility routes answer `501` too.
-- Sharding and the last Vantage pages: #2949. The build routing page,
-  the schedule run and backfill pages, and the reset, update and agent
-  answer forms of the run page answer `501`. The schedule, DAG, timeline,
+- Sharding and the last Vantage pages: #2949. The build routing page and
+  the reset, update and agent answer forms of the run page answer `501`.
+  The schedule, schedule run history, backfill, DAG, timeline,
   dead-letter, workers and admission gate pages serve, with the cancel,
   terminate, pause, resume and signal forms. The runtime stores,
   replays and redrives dead letters, and the plugin serves their routes.

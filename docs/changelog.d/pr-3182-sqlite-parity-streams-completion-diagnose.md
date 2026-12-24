@@ -1624,5 +1624,8 @@ handler and the SQLite handler call one shared page builder. The SQLite run
 list links to the workers page, as the Postgres navigation does. The gates
 page `ui/admin/gates` now serves too. Its lift form lifts a gate, writes the
 Postgres audit row and goes back to the list. `ui/assets/live.js` serves the
-live refresh script. Tests: the workers, gate and live script tests of the
+live refresh script. The run history and backfill pages of a schedule serve
+too, with the shared Postgres page builders. The backfill form runs the
+backfill of the JSON route and writes its audit rows with the source `ui`.
+Tests: the workers, gate, live script and schedule drill-down tests of the
 `ui_parity` suite of `sqlite_plugin`.

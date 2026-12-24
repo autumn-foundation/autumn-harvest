@@ -185,6 +185,18 @@ async fn schedule_runs(
     let params =
         crate::schedule_runs::ScheduleRunsParams::from_query_pairs(&pairs, jiff::Timestamp::now())
             .map_err(AutumnError::bad_request_msg)?;
+    runs_response(&state, id, params).await.map(Json)
+}
+
+/// One page of the runs of the schedule `id`, in the Postgres shape. The
+/// JSON route and the run history page read it.
+///
+/// A bad filter is a `400`, and an unknown schedule is a `404`.
+pub(super) async fn runs_response(
+    state: &ApiState,
+    id: uuid::Uuid,
+    params: crate::schedule_runs::ScheduleRunsParams,
+) -> Result<crate::schedule_runs::ScheduleRunsResponse, AutumnError> {
     crate::api::validate_run_filters(&params)?;
     let handle = state.handle()?;
     let row = handle
@@ -229,10 +241,10 @@ async fn schedule_runs(
             .collect(),
         error: None,
     };
-    Ok(Json(crate::schedule_runs::build_runs_response(
+    Ok(crate::schedule_runs::build_runs_response(
         id,
         row.next_run_at,
         params.limit,
         vec![observation],
-    )))
+    ))
 }

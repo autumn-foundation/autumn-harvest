@@ -72,8 +72,14 @@ pub(crate) use schedule_actions::{
     schedule_redirect_from,
 };
 #[cfg(feature = "sqlite")]
+pub(crate) use schedule_backfill::{
+    SCHEDULE_BACKFILL_UI_ROUTE, ScheduleBackfillForm, schedule_backfill_form_page,
+    schedule_backfill_page,
+};
+#[cfg(feature = "sqlite")]
 pub(crate) use schedule_drilldown::{
-    SchedulePreviewUiParams, parse_schedule_preview_count_query_field, render_schedule_preview_page,
+    SchedulePreviewUiParams, ScheduleRunsUiParams, parse_schedule_preview_count_query_field,
+    render_schedule_preview_page, schedule_runs_page,
 };
 #[cfg(feature = "sqlite")]
 pub(crate) use schedules::{ScheduleBulkParams, ScheduleListParams};

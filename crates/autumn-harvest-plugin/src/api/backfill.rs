@@ -359,7 +359,7 @@ pub struct ScheduleBackfillRequest {
 }
 
 /// A shard that could not be reached or dispatched during a backfill.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct BackfillShardFailure {
     pub shard_id: i32,
     pub reason: String,
@@ -398,7 +398,7 @@ pub(super) fn classify_backfill_running_count(
 }
 
 /// Response for `POST /admin/schedules/{id}/backfill`.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ScheduleBackfillResponse {
     /// `"dry_run"`, `"complete"`, or `"partial"`.
     pub status: String,

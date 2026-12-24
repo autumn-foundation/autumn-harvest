@@ -1414,7 +1414,7 @@ async fn ui_schedules_backfill_form_previews_then_dispatches() {
     }
 
     let exec = runs[0]["execution_id"].as_str().unwrap().to_owned();
-    wait_state(&client, &exec, "completed").await;
+    wait_state(&client, &exec, "COMPLETED").await;
     assert_replays(&client, &exec, __autumn_workflow_info_ui_payment()).await;
 }
 
@@ -1437,7 +1437,7 @@ async fn ui_schedules_backfill_flash_renders_on_the_run_history() {
         followed.text.contains("Backfill dispatched 3 of 3"),
         "{followed:?}"
     );
-    for nominal in ["2026-01-01T09:00:00Z", "2026-01-03T09:00:00Z"] {
+    for nominal in ["2026-01-01 09:00:00 UTC", "2026-01-03 09:00:00 UTC"] {
         assert!(followed.text.contains(nominal), "{nominal}: {followed:?}");
     }
 }
