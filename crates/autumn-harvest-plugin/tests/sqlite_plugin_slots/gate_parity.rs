@@ -259,7 +259,7 @@ async fn a_control_gate_holds_the_code_schedule_of_a_slot_file() {
 }
 
 /// A queue gate of the control file matches the queue of a start that lands
-/// in a slot file, as a Postgres shard matches the queue of its start. A
+/// in a slot file. A Postgres shard matches the queue of its start. A
 /// gate on `billing` refuses a start on `billing` and admits one on
 /// `default`. A gate on `default` admits a start on `billing`.
 #[tokio::test(flavor = "multi_thread")]

@@ -1599,3 +1599,26 @@ Postgres cache that never loaded is empty. Tests:
 `a_gate_store_that_never_answered_lets_a_throttle_fire_go_on`,
 `an_unread_gate_store_blocks_the_target_start_with_its_last_gates` and
 `an_unread_gate_store_blocks_a_relayed_start_with_its_last_gates`.
+
+**SQLite: a queue gate matches the real task queue of each run.** The
+SQLite gate check passed the queue `default` for every new run. So a gate
+on `billing` never refused a start on `billing`, and a gate on `default`
+refused a start on every queue. Each producer now passes the queue of its
+run, as Postgres resolves it. A start, a signal-with-start, an
+update-with-start and a held start take the queue of the call. A rerun and
+a fork take the queue of the source. A schedule slot, a manual trigger and
+a backfill slot take the queue of the schedule. A DAG trigger takes the
+declared queue of the DAG. A completion trigger and its outbox relay take
+the queue of the trigger, else the queue of the schedule of the target
+type. A completion trigger target now runs on that queue too, and the
+outbox row keeps the queue of its trigger. The fail-closed modes of an
+unread gate store do not change. Tests:
+`a_queue_gate_matches_the_queue_of_the_start`,
+`each_producer_matches_the_queue_of_its_run`,
+`the_schedule_producers_match_the_queue_of_the_schedule`,
+`a_dag_trigger_matches_the_queue_of_the_dag`,
+`a_queue_gate_matches_the_queue_of_the_target`,
+`the_relay_blocks_on_a_gate_of_the_real_queue`,
+`a_deferred_start_keeps_the_queue_of_its_trigger`,
+`a_queue_gate_matches_the_queue_of_a_slot_file_start` and
+`a_front_queue_gate_matches_the_queue_of_a_front_start`.

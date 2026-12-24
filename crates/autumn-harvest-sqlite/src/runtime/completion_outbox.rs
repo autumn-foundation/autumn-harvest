@@ -22,7 +22,7 @@
 //! One writer holds the file, so a relay needs no claim lock. Each row
 //! commits in its own transaction, and the counters follow the commit.
 
-use autumn_harvest::admission_gate::StartProducer;
+use autumn_harvest::admission_gate::{AdmissionGate, StartProducer};
 use autumn_harvest::completion_trigger::{OUTCOME_ADMISSION_BLOCKED, OUTCOME_PAYLOAD_TOO_LARGE};
 use rusqlite::{Connection, TransactionBehavior};
 
@@ -32,7 +32,9 @@ use crate::store;
 
 use super::SqliteRuntime;
 use super::checks::check_input_cap;
-use super::completion::{TargetStart, TerminalEffects, start_target_run, terminal_effects};
+use super::completion::{
+    TargetStart, TerminalEffects, start_target_run, target_queue, terminal_effects,
+};
 
 /// The rows that one pass reads, as on Postgres.
 const CLAIM_BATCH_LIMIT: usize = 50;
@@ -54,6 +56,35 @@ enum Relayed {
     TooLarge,
     /// The row waits for its next attempt.
     BackedOff,
+}
+
+/// The first active gate that matches the relayed start of `name` on the
+/// queue `queue`, or `None`.
+///
+/// The relay starts admitted work that cannot retry. So a gate store that
+/// does not answer gives the gates of its last good read, and the relay
+/// matches them. The Postgres relay matches its cached gates the same way.
+fn relay_gate(
+    conn: &Connection,
+    effects: &TerminalEffects<'_>,
+    name: &str,
+    queue: &str,
+) -> SqliteResult<Option<AdmissionGate>> {
+    let owner = effects
+        .policies
+        .get(name)
+        .and_then(|policy| policy.admission().owner);
+    let run = super::admission::gate::NewRun {
+        workflow_name: name,
+        queue,
+        owner,
+    };
+    super::admission::gate::blocking_gate(
+        conn,
+        effects.gates,
+        run,
+        super::admission::gate::OnUnread::Proceed,
+    )
 }
 
 /// Relay one outbox row in the open transaction `conn`.
@@ -82,21 +113,10 @@ fn relay_row(
         stored::delete_outbox(conn, &row.id)?;
         return Ok(Relayed::Delivered);
     }
-    let owner = effects
-        .policies
-        .get(name)
-        .and_then(|policy| policy.admission().owner);
-    // The relay starts admitted work that cannot retry. So a gate store that
-    // does not answer gives the gates of its last good read, and the relay
-    // matches them. The Postgres relay matches its cached gates the same way.
-    let gate = super::admission::gate::blocking_gate(
-        conn,
-        effects.gates,
-        name,
-        owner,
-        super::admission::gate::OnUnread::Proceed,
-    )?;
-    if let Some(gate) = gate {
+    // The relay resolves the queue of the target run again, as the Postgres
+    // relay does. A row with no queue takes the queue of a schedule.
+    let queue = target_queue(conn, row.queue_name.as_deref(), name);
+    if let Some(gate) = relay_gate(conn, effects, name, &queue)? {
         stored::delete_outbox(conn, &row.id)?;
         stored::set_fire_outcome(
             conn,
@@ -135,6 +155,7 @@ fn relay_row(
             workflow_id: &row.target_workflow_id,
             input,
             tenant: row.tenant.as_deref(),
+            queue: &queue,
             source: row.source_exec_id,
         },
         now,

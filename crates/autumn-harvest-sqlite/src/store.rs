@@ -36,6 +36,9 @@ pub struct ActivityAttempt {
 
 // ── Executions ───────────────────────────────────────────────────────────────
 
+/// The task queue of a run with no queue, the Postgres column default.
+pub const DEFAULT_QUEUE: &str = "default";
+
 /// The timeout and retry settings of one run (issue #2029).
 ///
 /// The start freezes them on the row. A successor gets them from its
@@ -187,10 +190,10 @@ impl RunConfig {
         }
     }
 
-    /// The queue of the run. A config with no queue runs on `default`, the
-    /// Postgres column default.
+    /// The queue of the run. A config with no queue runs on
+    /// [`DEFAULT_QUEUE`], the Postgres column default.
     pub fn queue(&self) -> &str {
-        self.queue_name.as_deref().unwrap_or("default")
+        self.queue_name.as_deref().unwrap_or(DEFAULT_QUEUE)
     }
 
     /// The stored build of the run. `None` for a run that any build runs,

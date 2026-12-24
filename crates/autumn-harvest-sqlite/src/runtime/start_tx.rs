@@ -119,10 +119,15 @@ impl StartMatrix {
     ) -> SqliteResult<StartOutcome> {
         // An attach returns before this point, so only a new run meets the
         // gate. A replace meets it after the seal of its prior. The caller
-        // then drops the transaction, so the prior stays live.
+        // then drops the transaction, so the prior stays live. The gate
+        // matches the queue that the run stores.
         if let Some(gates) = fresh.gated {
-            let owner = fresh.admission.and_then(|policy| policy.owner);
-            super::admission::gate::check(conn, gates, fresh.metrics, workflow_name, owner)?;
+            let run = super::admission::gate::NewRun {
+                workflow_name,
+                queue: fresh.config.queue(),
+                owner: fresh.admission.and_then(|policy| policy.owner),
+            };
+            super::admission::gate::check(conn, gates, fresh.metrics, run)?;
         }
         if self != Self::Plain {
             let cap = fresh.admission.map_or_else(
