@@ -2161,3 +2161,21 @@ worker calls them too. The budget bounds the poll of the body only. A
 decision of the task market and the plugin wiring of the two settings are
 not ported yet. Tests: the `workflow_task_timeout` suite of the SQLite
 crate and the unit tests of `workflow_task_timeout.rs`.
+
+**A SQLite run-now and a route trigger reach the files of another
+process.** In a slot fleet with several hosts, a run-now on
+`POST /admin/retention/run-now` opened each slot of another host as a
+local file. That host owns the slot, so the call answered `421` on every
+host. Now the call sends the pass request of such a slot through the
+inbox, and its owner queues the pass. A missing slot file there holds no
+run, so the owner answers it as done. With a Harvest per tenant, an
+unscoped `POST /admin/completion-triggers` wrote only the tenant files
+that the serving process drove. A front drives no file, so its create
+reached no tenant file. A tenant file that a sibling process held missed
+the row too, until it opened again. Now the create lists each tenant file
+on disk. It writes each file that a process drives now, and sends the
+write of a file of another process through the inbox. A file with no
+driver copies the row from the control file at its next open, before its
+driver runs. Tests:
+`a_retention_run_now_of_one_host_purges_a_run_of_another` and
+`a_front_route_trigger_reaches_a_tenant_file_that_a_driver_holds`.

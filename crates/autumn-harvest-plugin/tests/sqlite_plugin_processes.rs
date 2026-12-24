@@ -1093,6 +1093,9 @@ async fn process_child() {
     if mode == "bootfail" {
         return boot_fail_child(&dir);
     }
+    if tenant_triggers::in_tenant_child() {
+        return tenant_triggers::front_child(&dir).await;
+    }
     let client = boot(&dir, mode == "schedule" || mode == "handoff");
     if mode == "front" {
         return front_child(&client).await;
@@ -6948,3 +6951,6 @@ async fn a_remote_decided_run_with_no_decider_diagnoses_workflow_no_worker() {
     assert_eq!(body["health"], "stalled", "{body}");
     fleet_of(&client).database_fleet().close_all().await;
 }
+
+#[path = "sqlite_plugin_processes/tenant_triggers.rs"]
+mod tenant_triggers;

@@ -1142,13 +1142,15 @@ const NO_RUNTIME_OWNER: &str = "no local retention runtime owner";
 /// The Postgres pass reads every shard. So the call queues a pass on each
 /// file of the request: each slot file and the control file in slot mode.
 /// A slot with no file holds no run, so the call opens no missing file. A
-/// front sends the call to the driver of each file. With retention off,
-/// the answer is `503` and a failed audit row, as on Postgres.
+/// front sends the call to the driver of each file. A slot of another host
+/// gets the call through the inbox, and its owner queues the pass. With
+/// retention off, the answer is `503` and a failed audit row, as on
+/// Postgres.
 async fn run_now(
     State(state): State<ApiState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, AutumnError> {
-    let applied = super::fanout::write_every_file(&state, false, |_, handle| async move {
+    let applied = super::fanout::write_every_host_file(&state, |_, handle| async move {
         handle.forward(RetentionRunNow {}).await
     })
     .await;
@@ -1359,6 +1361,12 @@ pub struct RetentionRunNow {}
 
 impl Forward for RetentionRunNow {
     type Output = Option<String>;
+
+    /// A missing slot file of another host holds no run, so its pass has
+    /// nothing to do.
+    fn absent(&self) -> Result<Self::Output, HarvestSqliteError> {
+        Ok(None)
+    }
 
     fn apply(
         self,

@@ -848,7 +848,9 @@ Each file is one shard, and each row names the shard of its file:
 - **A retention run-now queues a pass on every file.** The Postgres pass
   reads every shard. So `POST /admin/retention/run-now` queues a pass on
   each slot file and on the control file. A slot with no file holds no
-  run, so the call opens no missing file.
+  run, so the call opens no missing file. A slot of another host gets the
+  call through the inbox, and its owner queues the pass. So the call
+  answers `200` on each host of a fleet with several hosts.
 - **A completion trigger reaches every file.** A run fires the triggers
   of its own file, as a Postgres run fires those of its shard. So an
   unscoped create writes each slot file, in ascending slot order, then the
@@ -1420,9 +1422,11 @@ each field, so a missing `condition` clears the guard. Neither route
 writes an audit row, as on Postgres. A run fires the triggers of its own
 file, so a create writes every file, as Postgres writes every shard. With
 a Harvest per tenant, each tenant route reads and writes the file of its
-tenant only. An unscoped create writes the control file and each tenant
-file that this process drives. A tenant file copies the route triggers of
-the control file at its open, so a tenant file that opens later fires them
+tenant only. An unscoped create writes the control file, then each tenant
+file that a process drives now. A front, or a process beside the driver,
+sends that write through the inbox to the driver of the file. A tenant
+file with no driver runs no run. It copies the route triggers of the
+control file at its next open, before its driver runs, so it fires them
 too. In slot mode an unscoped create writes each slot file and the control
 file. See [Slot mode](#slot-mode). A file that fails stops the create and
 restores each file that took the row, as Postgres restores each shard.
@@ -2841,7 +2845,8 @@ task-queue janitor. They change nothing here.
   deletes in `deleted_count`, as on Postgres. `oldest_age_secs_skipped` is
   always `null`.
 - **`POST /admin/retention/run-now`** queues a pass, as on Postgres. The
-  driver runs it on its next turn.
+  driver runs it on its next turn. In slot mode the call queues a pass on
+  each file. A slot of another host gets the call through the inbox.
 - **Every role.** The driver runs the pass on every process role. It
   ignores `[harvest.retention] run_on`, which places the Postgres janitor
   (#2478). The app process is the only writer, so no other process runs
