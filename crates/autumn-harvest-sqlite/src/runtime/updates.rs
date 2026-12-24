@@ -362,7 +362,7 @@ impl SqliteRuntime {
                 },
                 input_check: None,
                 admission,
-                gated: false,
+                gated: None,
                 mint: effects.mint,
                 superseded: Fire::All(&effects),
                 metrics: effects.metrics,

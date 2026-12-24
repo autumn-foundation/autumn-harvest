@@ -1461,8 +1461,8 @@ clear skips it. A file that fails is an unavailable shard of a
 type-defaults report. A baseline that misses a file answers `503`. An
 override that misses a file answers the Postgres `207` with
 `shard_errors`, or `503` when no file takes it. Both backends build that
-answer with one helper. The circuit forces and the admission gates
-still write the control file only in slot mode. Tests: the
+answer with one helper. The circuit forces still write the control
+file only in slot mode. Tests: the
 `admin_write_parity` module of the slot suite,
 `a_front_type_default_change_reaches_every_slot_file` and
 `a_front_pacing_write_reaches_every_slot_file`.
@@ -1488,3 +1488,19 @@ each slot file keeps the declared limit until an operator posts the
 baseline again. The slot doc now says so, as it does for an older
 calendar. An older override expires with its TTL. Test:
 `the_slot_doc_tells_an_operator_to_post_an_older_baseline_again`.
+
+**Each slot file and tenant file reads the gates of the control file.**
+In slot mode the admission gate routes wrote the control file only, and
+each start read the gates of its own file. So a gate did not block a start
+whose run landed in a slot file. Tenant mode had the same gap for a gate of
+the control route. Postgres keeps its gates in one store on the default
+shard, and every producer reads it. Each slot file and tenant file now
+reads the gates of the control file through `FileGateStore`, beside its
+own gates. No gate is copied into a file. A slot file matches a `shard_id`
+gate with its slot. A store that does not answer fails closed as on
+Postgres: a fresh start is refused with the sentinel gate, a schedule fire
+stays due, and a throttle fire, a completion trigger and its relay go on.
+Tests: the `gate_parity` module of the slot suite,
+`a_front_gate_blocks_a_front_start_in_a_slot_file`,
+`a_control_gate_blocks_a_start_in_each_tenant_file`, and the gate store
+tests of the SQLite admission and completion trigger suites.

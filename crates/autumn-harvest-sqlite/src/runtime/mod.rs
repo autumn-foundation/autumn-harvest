@@ -86,6 +86,7 @@ pub use admission::{
     ConcurrencyUsage, HeldBatch, HeldDebounce, MAX_THROTTLE_OVERRIDE_TTL, QuotaUsage,
     ThrottleBacklog, ThrottleBucket, ThrottleOverride,
 };
+pub use admission::{FileGateStore, GateStore, UNREAD_GATE_REASON};
 pub use admission::{admit_child, llm_budget};
 pub use batch_reset::{BATCH_RESET_MAX_COHORT, BatchResetReport, BatchResetRequest};
 pub use batch_start::{BatchStartReport, BatchStartRequest};
@@ -286,6 +287,9 @@ pub struct SqliteRuntime {
     /// Reads the other files of a slot fleet for a cross-type
     /// continue-as-new. See [`fleet_occupancy`](crate::fleet_occupancy).
     fleet_occupancy: Option<std::sync::Arc<dyn crate::fleet_occupancy::FleetOccupancy>>,
+    /// The gate store of the fleet of this file. `None` reads the gates of
+    /// this file only. See [`GateStore`](admission::gate::GateStore).
+    gate_store: Option<std::sync::Arc<dyn admission::gate::GateStore>>,
     /// Where the live progress chunks go. `None` drops them. See
     /// [`set_progress_sink`](Self::set_progress_sink).
     progress_sink: Option<std::sync::Arc<dyn ProgressSink>>,

@@ -1300,6 +1300,13 @@ fn keep_tls_refresh(
         .tls_refresh = Some(tls_policy::start_refresh(Arc::clone(auth_store), fence));
 }
 
+/// The gate store of a fleet: the admission gates of the control file at
+/// `path`. Each tenant file and slot file reads it, as each Postgres shard
+/// reads the one gate store.
+fn control_gates(path: &std::path::Path) -> Arc<dyn autumn_harvest_sqlite::GateStore> {
+    Arc::new(autumn_harvest_sqlite::FileGateStore::new(path))
+}
+
 async fn start(
     state: &AppState,
     slot: &Arc<Mutex<Slot>>,
@@ -1357,6 +1364,7 @@ async fn start(
         history_archiver: parts.history_archiver,
         metrics: parts.metrics,
         payload_ref_scope: files.fleet().map(|f| FleetRefScope::shared(&path, f)),
+        gate_store: files.fleet().map(|_| control_gates(&path)),
         codec_rotation_batch_size: parts.worker_config.codec_rotation_batch_size,
         completion_triggers: parts.completion_triggers,
         completion_callbacks: parts.completion_callbacks,

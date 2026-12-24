@@ -1084,6 +1084,9 @@ impl Shared {
         // claim names the key too.
         let slot = ShardId::new(i32::from(key.routing_slot()));
         runtime.claim_shard(slot, &key.name())?;
+        // The gates live in the control file, as Postgres keeps them in one
+        // store. So each start of this file reads them there too.
+        runtime.set_gate_store(registry.gate_store.clone());
         let schedule_slot = self.place_on_slot(&mut runtime, &registry, slot)?;
         let export = tenant_export(&mut runtime, &registry, &key);
         // Each tenant file has its own retention status (issue #2471). The

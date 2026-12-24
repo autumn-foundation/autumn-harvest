@@ -157,7 +157,7 @@ fn start_item_in_tx(
             },
             input_check: None,
             admission: policy.map(crate::runtime::WorkflowPolicy::admission),
-            gated: true,
+            gated: Some(effects.gates),
             mint: effects.mint,
             superseded: Fire::All(effects),
             metrics: effects.metrics,

@@ -428,6 +428,7 @@ impl SqliteRuntime {
             shard_identity,
             shard_router: None,
             fleet_occupancy: None,
+            gate_store: None,
             progress_sink: None,
             change_notes: crate::change_notes::Recording::Off,
             callback_config: None,

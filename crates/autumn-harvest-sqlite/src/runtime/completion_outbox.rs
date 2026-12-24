@@ -86,7 +86,16 @@ fn relay_row(
         .policies
         .get(name)
         .and_then(|policy| policy.admission().owner);
-    if let Some(gate) = super::admission::gate::blocking_gate(conn, name, owner)? {
+    // The relay starts admitted work that cannot retry. So a gate store that
+    // does not answer lets it pass, as the Postgres relay does.
+    let gate = super::admission::gate::blocking_gate(
+        conn,
+        effects.gates,
+        name,
+        owner,
+        super::admission::gate::OnUnread::Proceed,
+    )?;
+    if let Some(gate) = gate {
         stored::delete_outbox(conn, &row.id)?;
         stored::set_fire_outcome(
             conn,
