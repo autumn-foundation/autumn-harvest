@@ -322,8 +322,9 @@ pub enum SlotRoute {
     /// A signal-with-start or an update-with-start of `workflow_name`. The
     /// body names the workflow id.
     WithStart(String),
-    /// A trigger of the DAG `dag_name`.
-    DagStart(String),
+    /// A trigger or a patch of the DAG `dag_name`. Each goes to the home
+    /// slot file of the DAG, which holds its runs and its schedule row.
+    DagHome(String),
     /// A by-id route of the key.
     ById {
         /// The workflow type.
@@ -370,8 +371,9 @@ pub fn route_of(method: &axum::http::Method, path: &str) -> SlotRoute {
             .parse::<ExternalActivityToken>()
             .map_or(SlotRoute::Control, SlotRoute::Token),
         ["dags", name, "trigger"] if method == axum::http::Method::POST => {
-            SlotRoute::DagStart(decode(name))
+            SlotRoute::DagHome(decode(name))
         }
+        ["dags", name] if method == axum::http::Method::PATCH => SlotRoute::DagHome(decode(name)),
         ["admin" | "ui", "schedules", id, ..] => id
             .parse::<uuid::Uuid>()
             .map_or(SlotRoute::Control, SlotRoute::Schedule),
@@ -1216,5 +1218,17 @@ mod tests {
         assert_eq!(route_of(&get, &path), SlotRoute::Control);
         let path = "/activities/external/not-a-token/complete";
         assert_eq!(route_of(&post, path), SlotRoute::Control);
+    }
+
+    #[test]
+    fn a_dag_trigger_and_a_dag_patch_go_to_the_home_of_the_dag() {
+        let home = SlotRoute::DagHome("night ly".to_owned());
+        let post = axum::http::Method::POST;
+        let patch = axum::http::Method::PATCH;
+        assert_eq!(route_of(&post, "/dags/night%20ly/trigger"), home);
+        assert_eq!(route_of(&patch, "/dags/night%20ly"), home);
+        let get = axum::http::Method::GET;
+        assert_eq!(route_of(&get, "/dags/night%20ly"), SlotRoute::Control);
+        assert_eq!(route_of(&post, "/dags/night%20ly"), SlotRoute::Control);
     }
 }

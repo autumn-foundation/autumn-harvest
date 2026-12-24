@@ -505,6 +505,11 @@ front_writes! {
     RedriveCompletionDelivery(RedriveCompletionDelivery),
     /// `POST /admin/completion-triggers`.
     PutCompletionTrigger(PutCompletionTrigger),
+    /// `POST /admin/completion-triggers`, for each file of a fan-out.
+    ReplaceCompletionTrigger(ReplaceCompletionTrigger),
+    /// The restore of a fan-out of `POST /admin/completion-triggers` that
+    /// failed on a later file.
+    RestoreCompletionTrigger(RestoreCompletionTrigger),
     /// `POST /workflows/{id}/pause` and its by-id form.
     PauseWorkflow(forwarded::PauseWorkflow),
     /// `POST /workflows/{id}/resume` and its by-id form.
@@ -742,6 +747,59 @@ impl Forward for PutCompletionTrigger {
     async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
         let Self { trigger } = self;
         file.run(move |runtime| runtime.put_completion_trigger(&trigger))
+            .await?
+            .map_err(HarvestSqliteError::Sqlite)
+    }
+}
+
+/// The replace of a runtime completion trigger in one file of a fan-out.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplaceCompletionTrigger {
+    pub trigger: CompletionTrigger,
+}
+
+/// The answer of a [`ReplaceCompletionTrigger`]: the stored row, and the
+/// row that the write replaced. `None` is a new row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplacedTrigger {
+    pub stored: CompletionTriggerView,
+    pub prior: Option<CompletionTriggerView>,
+}
+
+impl Forward for ReplaceCompletionTrigger {
+    type Output = ReplacedTrigger;
+    // A run that lands in a new slot file later must fire the trigger, as a
+    // hold must hold it there.
+    const CREATES_FILE: bool = true;
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { trigger } = self;
+        file.run(move |runtime| runtime.replace_completion_trigger(&trigger))
+            .await?
+            .map(|(stored, prior)| ReplacedTrigger { stored, prior })
+            .map_err(HarvestSqliteError::Sqlite)
+    }
+}
+
+/// Put back the trigger `id` of one file as `prior` held it. `None`
+/// deletes the route row that the failed fan-out added.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RestoreCompletionTrigger {
+    pub id: uuid::Uuid,
+    pub prior: Option<CompletionTriggerView>,
+}
+
+impl Forward for RestoreCompletionTrigger {
+    type Output = ();
+
+    // A missing file holds no row, so it has nothing to restore.
+    fn absent(&self) -> Result<Self::Output, HarvestSqliteError> {
+        Ok(())
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { id, prior } = self;
+        file.run(move |runtime| runtime.restore_completion_trigger(id, prior.as_ref()))
             .await?
             .map_err(HarvestSqliteError::Sqlite)
     }

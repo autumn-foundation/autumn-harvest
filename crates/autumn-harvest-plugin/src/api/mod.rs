@@ -156,6 +156,8 @@ pub(crate) use children::{
 };
 pub use completion_triggers::CreateCompletionTriggerRequest;
 #[cfg(feature = "sqlite")]
+pub(crate) use completion_triggers::with_unrestored;
+#[cfg(feature = "sqlite")]
 pub(crate) use concurrency::{
     admin_concurrency_limits, concurrency_overrides, effective_admin_on_conflict,
 };

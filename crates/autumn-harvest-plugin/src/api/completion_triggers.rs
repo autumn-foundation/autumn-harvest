@@ -297,10 +297,11 @@ async fn restore_shard(
 /// Name the shards that a failed restore left with the new row.
 ///
 /// The error keeps its status. An empty list returns the error unchanged.
-fn with_unrestored(
+/// The SQLite route names its files with the same message.
+pub fn with_unrestored<S: std::fmt::Display>(
     error: AutumnError,
     trigger_id: uuid::Uuid,
-    unrestored: &[ShardId],
+    unrestored: &[S],
 ) -> AutumnError {
     if unrestored.is_empty() {
         return error;

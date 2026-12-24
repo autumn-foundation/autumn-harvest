@@ -2085,3 +2085,30 @@ Tests: `a_claim_reads_past_a_full_page_of_rows_that_its_labels_miss`,
 `a_pause_while_a_local_decision_is_out_keeps_its_attempts` and
 `a_remote_decided_local_activity_sees_its_source_slot_tenant`. The fleet
 scope exists only on SQLite, so the last test has no Postgres twin.
+
+**A SQLite completion trigger reaches every file.** In slot mode,
+`POST /admin/completion-triggers` wrote the control file only. A run fires
+the triggers of its own file, so a run in a slot file never fired the new
+trigger. A tenant file missed it too. Now an unscoped create writes each
+slot file, the control file and each tenant file that the process drives,
+as Postgres writes every shard. A slot of another host gets the write
+through the inbox. A file that fails restores each file that took the row,
+and a failed restore names the files that keep it, as on Postgres. Each
+slot file and each tenant file copies the route triggers of the control
+file at its open, so a file that opens later fires them too. A
+`PATCH /dags/{dag_name}` in slot mode now goes to the home slot of the
+DAG, which holds its schedule row. A retention run-now queues a pass on
+each slot file and the control file, as the Postgres pass reads every
+shard. Each fan-out write that creates a missing slot file now reaches a
+slot of another host through the inbox. A front handle of a slot file
+now names the schedule ids of that slot, so a front DAG patch answers the
+row id of the driver. Tests:
+`a_route_trigger_reaches_every_slot_file_and_fires_there`,
+`a_slot_file_that_opens_after_the_create_reads_the_control_trigger`,
+`a_create_that_one_slot_file_refuses_restores_every_file`,
+`a_replace_that_one_slot_file_refuses_restores_the_old_row`,
+`a_failed_restore_names_the_unrestored_slot`,
+`a_dag_patch_changes_the_schedule_row_of_the_home_slot`,
+`a_retention_run_now_purges_a_run_of_a_slot_file`,
+`a_route_trigger_reaches_each_tenant_file` and
+`a_route_trigger_of_one_host_reaches_the_slot_files_of_another`.

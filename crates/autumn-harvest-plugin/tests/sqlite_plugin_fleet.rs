@@ -2606,6 +2606,98 @@ async fn a_tenant_erasure_reaches_the_trigger_target_in_the_tenant_file() {
     assert!(!input.contains(PII), "the target keeps no PII: {input}");
 }
 
+/// Wait until the tenant file of `tenant` holds a `fleet_trig_copy` run
+/// with the workflow id `workflow_id`.
+async fn wait_for_trigger_target(fleet: &DatabaseFleet, tenant: &str, workflow_id: &str) {
+    let file = harvest_file(fleet, tenant);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let conn = rusqlite::Connection::open(&file).unwrap();
+        conn.busy_timeout(Duration::from_secs(5)).unwrap();
+        let found: Option<String> = conn
+            .query_row(
+                "SELECT exec_id FROM harvest_executions WHERE workflow_id = ?1",
+                [workflow_id],
+                |row| row.get(0),
+            )
+            .ok();
+        if found.is_some() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no trigger target {workflow_id} in the file of {tenant}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A trigger that the control route creates reaches each tenant file. A
+/// tenant with a running Harvest takes it at the create. A tenant that
+/// opens later reads it from the control file at its open. The control
+/// list shows one row. Postgres writes the row to every shard.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_route_trigger_reaches_each_tenant_file() {
+    let fx = boot_plugin(
+        "dev",
+        "tenant",
+        &[],
+        HarvestPlugin::new()
+            .workflows(workflows![tenant_flow, fleet_trig_src, fleet_trig_copy])
+            .activities(activities![whoami])
+            .sqlite_per_tenant()
+            .api("/harvest"),
+    );
+    provision(&fx.fleet, &["acme"]).await;
+    let waiting = start(&fx.client, "acme", true).await;
+    let id = uuid::Uuid::new_v4();
+    let response = fx
+        .client
+        .post("/harvest/admin/completion-triggers")
+        .json(&json!({
+            "id": id,
+            "source_workflow_name": "fleet_trig_src",
+            "target_workflow_name": "fleet_trig_copy",
+        }))
+        .send()
+        .await;
+    response.assert_status(201);
+    assert_eq!(
+        list_len(&fx.client, "/harvest/admin/completion-triggers").await,
+        1
+    );
+    provision(&fx.fleet, &["globex"]).await;
+
+    for tenant in ["acme", "globex"] {
+        let response = fx
+            .client
+            .post(&format!(
+                "/harvest/tenants/{tenant}/workflows/fleet_trig_src/start"
+            ))
+            .json(&json!({ "input": { "tenant": tenant } }))
+            .send()
+            .await;
+        response.assert_status(201);
+        let source = response.json::<Value>()["execution_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        completed(&fx.client, tenant, &source).await;
+        let key = format!("completion-trigger-{id}-{source}");
+        wait_for_trigger_target(&fx.fleet, tenant, &key).await;
+    }
+    let response = fx
+        .client
+        .post(&format!(
+            "/harvest/tenants/acme/workflows/{waiting}/signal/go"
+        ))
+        .json(&json!(null))
+        .send()
+        .await;
+    assert!(response.status.is_success(), "{}", response.status);
+    fx.fleet.close_all().await;
+}
+
 /// Set by a test to release each `tenant_held` run.
 static TENANT_RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 

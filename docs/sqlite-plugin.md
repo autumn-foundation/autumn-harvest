@@ -468,7 +468,8 @@ directory `app.harvest-slots`.
   start checks each item on the control file first, then starts each item
   on its slot, in ascending slot order. An atomic batch is atomic in each
   file only, as on Postgres, where each shard commits apart. A DAG trigger
-  goes to the home slot of the DAG, `pick_for_dag`. The MCP tools, the
+  and a DAG patch go to the home slot of the DAG, `pick_for_dag`. That file
+  holds the runs and the schedule row of the DAG. The MCP tools, the
   webhooks, the connectors and the outbox relay use the rules of the
   matching route.
 - **Each exec id names its file.** A slot file stamps its slot once, and
@@ -801,6 +802,11 @@ Each file is one shard, and each row names the shard of its file:
   another host is one. A soft read then answers `partial` and names the
   slot in `unavailable_shards`, never an empty list. A hard read, such as
   the summaries and the held starts, fails the request, as on Postgres.
+- **A fan-out write reaches a slot of another host through the inbox.**
+  This covers each write that creates a missing slot file: a hold, a
+  calendar, a pacing write, a build routing write and a completion
+  trigger. The owner of the slot applies the write. An owner that does not
+  answer in ten seconds makes the slot a failed shard.
 - **A slot-mode run list pages over every file.** Its cursor holds the
   position of each file, `shard:rowid,shard:rowid`. A single file keeps its
   rowid cursor.
@@ -839,6 +845,22 @@ Each file is one shard, and each row names the shard of its file:
   A file that fails a write is a `503`, and a retry converges. A calendar
   made before this change is in the control file only. Create it again to
   copy it to each slot file, then replace its dates.
+- **A retention run-now queues a pass on every file.** The Postgres pass
+  reads every shard. So `POST /admin/retention/run-now` queues a pass on
+  each slot file and on the control file. A slot with no file holds no
+  run, so the call opens no missing file.
+- **A completion trigger reaches every file.** A run fires the triggers
+  of its own file, as a Postgres run fires those of its shard. So an
+  unscoped create writes each slot file, in ascending slot order, then the
+  control file, as Postgres writes every shard. A slot of another host
+  gets the write through the inbox. A file that fails stops the create.
+  Each file that took the row then gets its old row back, and the route
+  answers with the error of that file. A failed restore names each file
+  that keeps the new row, as on Postgres. Each slot file copies the route
+  triggers of the control file at its open. So a slot file that opens
+  after a create, or that a create missed, fires the trigger too. The
+  list reads the control file, so it shows each trigger once. No route
+  deletes a trigger, on either backend.
 - **The admission gates live on the control database.** Postgres keeps
   its gates in one store on the default shard, and a start on each shard
   reads that store. So a gate write goes to the control database only, and
@@ -1395,9 +1417,23 @@ with the Postgres checks, in the Postgres order:
 
 A new or replaced row is a `201` with the stored row. A re-POST replaces
 each field, so a missing `condition` clears the guard. Neither route
-writes an audit row, as on Postgres. With a Harvest per tenant, each
-tenant route reads and writes the file of its tenant. In slot mode the
-routes use the control file.
+writes an audit row, as on Postgres. A run fires the triggers of its own
+file, so a create writes every file, as Postgres writes every shard. With
+a Harvest per tenant, each tenant route reads and writes the file of its
+tenant only. An unscoped create writes the control file and each tenant
+file that this process drives. A tenant file copies the route triggers of
+the control file at its open, so a tenant file that opens later fires them
+too. In slot mode an unscoped create writes each slot file and the control
+file. See [Slot mode](#slot-mode). A file that fails stops the create and
+restores each file that took the row, as Postgres restores each shard.
+The list reads the control file, or the file of a tenant route.
+
+Each host of a slot fleet with several hosts keeps its own control file.
+An unscoped create reaches each slot file of each host, so a run on a
+slot fires the trigger on any host. The control file of another host gets
+the trigger only from a create on that host. So its list misses the
+trigger, and a run there with no shard does not fire it. Issue #2948
+tracks this gap.
 
 ## The management API
 
@@ -1477,8 +1513,8 @@ stores, so it can be a subset of the Postgres body.
 | `GET`, `POST`, `DELETE /admin/start-throttle/{workflow_name}/override` | admin only. Each write adds one audit row |
 | `GET /admin/gates` | the gates and the producer contract. See [Admission gates](#admission-gates) |
 | `POST /admin/gates`, `DELETE /admin/gates/{id}` | admin only. A create or a lift adds one audit row |
-| `GET /admin/completion-triggers` | the triggers of the file. See [Completion triggers](#completion-triggers) |
-| `POST /admin/completion-triggers` | admin only. Adds no audit row. The id of a code trigger is a `409` |
+| `GET /admin/completion-triggers` | the triggers of the control file, or of the tenant file of a tenant route. See [Completion triggers](#completion-triggers) |
+| `POST /admin/completion-triggers` | admin only. Adds no audit row. Writes every file, and a failed file restores each file. The id of a code trigger is a `409` |
 | `GET /admin/circuits`, `GET /admin/circuits/{activity_name}` | admin only. See [Circuit and rate-limit routes](#circuit-and-rate-limit-routes) |
 | `POST /admin/circuits/{activity_name}/force-open`, `/force-close` | admin only. Each force adds one audit row |
 | `GET /admin/rate-limits`, `POST /admin/rate-limits/{key}` | admin only. The list holds the start throttle buckets too |

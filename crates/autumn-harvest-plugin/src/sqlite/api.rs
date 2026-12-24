@@ -461,7 +461,7 @@ async fn slot_scope(
                 super::slots::with_start_file(fleet, &control, &workflow_name, &workflow_id).await;
             (request, handle)
         }
-        SlotRoute::DagStart(dag_name) => {
+        SlotRoute::DagHome(dag_name) => {
             let control = match control {
                 Ok(control) => control,
                 Err(error) => return error.into_response(),

@@ -87,6 +87,9 @@ mod fanout_failure_parity;
 #[path = "sqlite_plugin_slots/queue_market_parity.rs"]
 mod queue_market_parity;
 
+#[path = "sqlite_plugin_slots/trigger_fanout_parity.rs"]
+mod trigger_fanout_parity;
+
 #[path = "support/wire_contract.rs"]
 mod wire_contract;
 
@@ -217,6 +220,7 @@ fn plugin(shard_count: u32, harvest_file: &Path) -> HarvestPlugin {
         .workflows(external_token_parity::workflows())
         .workflows(admin_write_parity::workflows())
         .workflows(circuit_parity::workflows())
+        .workflows(trigger_fanout_parity::workflows())
         .activities(activities![whereami, hold, slot_step, slot_capped])
         .activities(workers_parity::activities())
         .activities(admin_write_parity::activities())

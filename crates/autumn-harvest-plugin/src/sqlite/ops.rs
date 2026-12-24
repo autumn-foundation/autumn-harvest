@@ -1139,15 +1139,25 @@ const NO_RUNTIME_OWNER: &str = "no local retention runtime owner";
 /// `POST /admin/retention/run-now`. It queues a pass, as on Postgres. The
 /// driver runs it on its next turn. `GET /admin/retention` shows the result.
 ///
-/// A front sends the call to the driver of the file. With retention off,
+/// The Postgres pass reads every shard. So the call queues a pass on each
+/// file of the request: each slot file and the control file in slot mode.
+/// A slot with no file holds no run, so the call opens no missing file. A
+/// front sends the call to the driver of each file. With retention off,
 /// the answer is `503` and a failed audit row, as on Postgres.
 async fn run_now(
     State(state): State<ApiState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, AutumnError> {
-    let outcome = match state.handle() {
-        Ok(handle) => handle.forward(RetentionRunNow {}).await.map_err(map_error),
-        Err(error) => Err(error),
+    let applied = super::fanout::write_every_file(&state, false, |_, handle| async move {
+        handle.forward(RetentionRunNow {}).await
+    })
+    .await;
+    let outcome = match applied.failed.into_iter().next() {
+        Some((_, error)) => Err(map_error(error)),
+        None => Ok(applied
+            .per_shard
+            .into_iter()
+            .find_map(|(_, summary)| summary)),
     };
     let (summary, outcome) = match outcome {
         Ok(None) => (None, Ok(())),

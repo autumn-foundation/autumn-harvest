@@ -692,6 +692,56 @@ impl super::SqliteRuntime {
         stored::upsert(&mut self.conn, trigger, now)
     }
 
+    /// As [`Self::put_completion_trigger`], and also return the row that
+    /// the write replaced, or `None` for a new row.
+    ///
+    /// The plugin writes a route trigger to each file of a fan-out with it.
+    /// A later file that fails then gets each earlier file back with
+    /// [`Self::restore_completion_trigger`], as the Postgres route restores
+    /// each shard.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::put_completion_trigger`].
+    pub fn replace_completion_trigger(
+        &mut self,
+        trigger: &CompletionTrigger,
+    ) -> SqliteResult<(CompletionTriggerView, Option<CompletionTriggerView>)> {
+        let now = (self.now_fn)().as_microsecond();
+        stored::replace(&mut self.conn, trigger, now)
+    }
+
+    /// Put back the trigger `id` as `prior` held it. `None` deletes the
+    /// route row. A static row stays.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub fn restore_completion_trigger(
+        &mut self,
+        id: uuid::Uuid,
+        prior: Option<&CompletionTriggerView>,
+    ) -> SqliteResult<()> {
+        stored::restore(&self.conn, id, prior)
+    }
+
+    /// Copy the route triggers `rows` of another file into this file, and
+    /// return how many rows changed.
+    ///
+    /// The plugin calls it at the open of a slot file or a tenant file,
+    /// with the rows of the control file. A missing row is added, and an
+    /// older route row takes the newer row. A static row stays.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error. The seed then changed nothing.
+    pub fn seed_completion_triggers(
+        &mut self,
+        rows: &[CompletionTriggerView],
+    ) -> SqliteResult<usize> {
+        stored::seed(&mut self.conn, rows)
+    }
+
     /// The triggers of this file, the oldest first.
     ///
     /// # Errors
