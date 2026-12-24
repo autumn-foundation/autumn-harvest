@@ -441,15 +441,16 @@ pub enum Commands {
     /// (issue #1240).
     ///
     /// For `harvest.mode = "split"` / `"external"` deployments, where Harvest
-    /// storage is a database Autumn has no handle on. `autumn migrate` reaches
-    /// the application database only. Outside the `dev` profile, the plugin
-    /// warns about pending Harvest migrations instead of applying them.
+    /// storage is a database Autumn has no handle on. An `AUTUMN_MIGRATE=1` run
+    /// of the app reaches the application database only. Outside the `dev`
+    /// profile, the plugin warns about pending Harvest migrations instead of
+    /// applying them.
     ///
     /// Talks to Postgres directly, with no management API and no running app.
     /// It uses the same `__diesel_schema_migrations` ledger as Autumn and
     /// Diesel. So a migration is applied exactly once, whichever of them
-    /// applies it. Under `embedded` mode use `autumn migrate` instead. The two
-    /// Harvest sets are Autumn's there.
+    /// applies it. Under `embedded` mode run your app binary once with
+    /// `AUTUMN_MIGRATE=1` instead. The two Harvest sets are Autumn's there.
     ///
     /// Harvest's own migrations are embedded in this binary. Sets that are not
     /// (the plugin's connector dead-letter table, an application's own) are

@@ -257,7 +257,10 @@ These 0.12 behaviors need care during the roll.
 ## Rolling deploy order
 
 1. Read the guide for N. Make the changes that it asks for.
-2. Apply the migrations of N while N-1 runs. Run `autumn migrate`. For a
+2. Apply the migrations of N while N-1 runs. Run the app binary of N once
+   with `AUTUMN_MIGRATE=1`, as
+   [Migrations](../getting-started/10-operations.md#migrations) shows. The
+   `autumn migrate` command does not apply them. For a
    split or external Harvest database, also run `harvest migrate run` on
    each shard database, with `--include-dir` for the plugin migrations. See
    the [0.6.0 guide](0.6.0.md#split--external-mode-still-applies-its-own-harvest-migrations).

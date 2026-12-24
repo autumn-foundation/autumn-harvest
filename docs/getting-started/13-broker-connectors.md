@@ -138,14 +138,15 @@ migration is only *warned* about, and it must be applied before you enable a
 connector: otherwise the first poison message will fail its dead-letter write,
 be downgraded to a retry, and redeliver forever.
 
-Which command applies it depends on the mode, because `autumn migrate` only
-ever reaches the **application** database:
+Which command applies it depends on the mode, because the `AUTUMN_MIGRATE=1`
+run of your app only ever reaches the **application** database:
 
 ```bash
 # embedded (default): the application database IS the harvest database.
-autumn migrate
+# `./harvest-tutorial` is your app binary.
+AUTUMN_MIGRATE=1 ./harvest-tutorial
 
-# split / external: the harvest database is a separate one. `autumn migrate`
+# split / external: the harvest database is a separate one. That run
 # does NOT apply this table there -- name the plugin's set explicitly.
 export HARVEST_DATABASE_URL=postgres://…   # == harvest.database.url
 harvest migrate run --include-dir crates/autumn-harvest-plugin/migrations/harvest

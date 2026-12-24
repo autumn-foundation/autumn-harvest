@@ -1848,6 +1848,15 @@ jobs:
           manifest-key: ${{ github.job }}-${{ strategy.job-index }}
       - name: Build quickstart
         run: cargo build -p quickstart
+      # Chapter 10 names one command that migrates a production database. A
+      # wrong command there leaves the database with no Harvest table.
+      - name: Run the documented production migration step on an empty database
+        env:
+          ADMIN_URL: postgres://quickstart:quickstart@localhost:5432/quickstart
+          MIGRATE_URL: postgres://quickstart:quickstart@localhost:5432/migrate_step
+        run: |
+          psql "$ADMIN_URL" -c 'CREATE DATABASE migrate_step'
+          cargo xtask dev clean-room-migrate --database-url "$MIGRATE_URL" --app-bin target/debug/quickstart
       - name: Run the exact README quickstart command and assert a workflow reaches COMPLETED
         # `cargo build -p quickstart` alone never exercises this: the crate has
         # two [[bin]] targets (quickstart, retry-jitter-example), and `cargo
