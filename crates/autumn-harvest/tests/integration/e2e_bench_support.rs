@@ -287,6 +287,25 @@ pub fn claim_loops_override(raw: Option<&str>) -> Option<usize> {
         .filter(|v| *v > 0)
 }
 
+/// Override the slots of each worker, as `<workflows>x<activities>`.
+///
+/// Unset keeps [`MAX_CONCURRENT_WORKFLOWS`] and [`MAX_CONCURRENT_ACTIVITIES`],
+/// as the published numbers were taken. `20x50` gives the slots of a default
+/// `WorkerConfig`. The pool stays at [`POOL_SIZE_PER_SHARD`], so a large slot
+/// count can wait for a connection.
+pub const WORKER_SLOTS_ENV_VAR: &str = "HARVEST_BENCH_WORKER_SLOTS";
+
+/// The workflow slots and the activity slots that `raw` asks for.
+///
+/// A malformed value, or one with a zero, means the default slots.
+#[must_use]
+pub fn worker_slots(raw: Option<&str>) -> (usize, usize) {
+    let slots = |v: &str| v.trim().parse::<usize>().ok().filter(|v| *v > 0);
+    raw.and_then(|v| v.split_once('x'))
+        .and_then(|(workflows, activities)| Some((slots(workflows)?, slots(activities)?)))
+        .unwrap_or((MAX_CONCURRENT_WORKFLOWS, MAX_CONCURRENT_ACTIVITIES))
+}
+
 /// The most rows of one claim statement.
 ///
 /// Unset keeps one row per claim. So do `0`, `1` and `off`. The published
@@ -2096,6 +2115,17 @@ mod tests {
     }
 
     #[test]
+    fn the_worker_slots_knob_reads_both_kinds_or_keeps_the_default() {
+        let default = (MAX_CONCURRENT_WORKFLOWS, MAX_CONCURRENT_ACTIVITIES);
+        assert_eq!(worker_slots(None), default);
+        assert_eq!(worker_slots(Some("20x50")), (20, 50));
+        assert_eq!(worker_slots(Some(" 64 x 128 ")), (64, 128));
+        for bad in ["", "20", "20x", "x50", "0x50", "20x0", "axb"] {
+            assert_eq!(worker_slots(Some(bad)), default, "{bad}");
+        }
+    }
+
+    #[test]
     fn the_claim_batch_knob_keeps_one_row_unless_it_names_a_cap_or_the_default() {
         let rows = |raw| claim_batch_override(raw).map(std::num::NonZeroU8::get);
         for one_row in [
@@ -3161,8 +3191,7 @@ pub mod db {
     use super::{
         BENCH_ACTIVITIES, BENCH_NOOP_WORKFLOW, BENCH_QUEUE, BENCH_SIGNAL, BENCH_SIGNAL_WORKFLOW,
         BENCH_WORKFLOW, BenchScenario, DISPATCH_WORKFLOWS_PER_SHARD, FEEDER_CONNECTIONS_PER_SHARD,
-        MAX_CONCURRENT_ACTIVITIES, MAX_CONCURRENT_WORKFLOWS, Metric,
-        PACED_STARTS_PER_SEC_PER_SHARD, POLL_INTERVAL_MS, POOL_SIZE_PER_SHARD, Pacing,
+        Metric, PACED_STARTS_PER_SEC_PER_SHARD, POLL_INTERVAL_MS, POOL_SIZE_PER_SHARD, Pacing,
         SCENARIO_BUDGET_SECS, SHARD_URLS_ENV_VAR, SIGNAL_PARK_SETTLE, SIGNAL_SOCKET_TIMEOUT,
         SIGNAL_WORKFLOWS_PER_SHARD, STATS_DIR_ENV_VAR, ScenarioReport, TeardownReport,
         WORKERS_PER_SHARD, clock_offset_soundness, dispatch_population_soundness,
@@ -4429,8 +4458,10 @@ pub mod db {
         runtime.worker_id = worker_id;
         runtime.poll_interval = std::time::Duration::from_millis(POLL_INTERVAL_MS);
         runtime.shutdown_timeout = std::time::Duration::from_secs(5);
-        runtime.max_concurrent_workflows = MAX_CONCURRENT_WORKFLOWS;
-        runtime.max_concurrent_activities = MAX_CONCURRENT_ACTIVITIES;
+        (
+            runtime.max_concurrent_workflows,
+            runtime.max_concurrent_activities,
+        ) = super::worker_slots(std::env::var(super::WORKER_SLOTS_ENV_VAR).ok().as_deref());
         if let Some(loops) =
             super::claim_loops_override(std::env::var(super::CLAIM_LOOPS_ENV_VAR).ok().as_deref())
         {

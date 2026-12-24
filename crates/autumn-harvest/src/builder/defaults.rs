@@ -48,17 +48,16 @@ pub const DEFAULT_MAX_CONCURRENT_CLAIMS: usize = 2;
 
 /// Default cap on the rows that one claim statement takes: 8.
 ///
-/// A claim loop takes its share of the free slots in one statement, up to
-/// this cap. The share is the smallest share of the free permits of each
-/// kind over the claim loops. A batch then rounds down to 2, 4 or 8 rows.
+/// One claim takes every free slot in one statement, up to this cap. The
+/// scarcer kind sets the count. A batch then rounds down to 2, 4 or 8 rows.
+/// A second claim loop runs only while it can add a useful claim.
 ///
-/// So the cap changes a batch only where a share reaches 8. On a small or
-/// busy worker the share rarely passes 4. Its batches stay as small as at a
-/// cap of 4, and its throughput is the same within noise. A worker with
+/// So the cap changes a batch only where 8 slots are free. A busy worker
+/// has few free slots, and its batches stay small. A worker with
 /// many free slots forms batches of 8, and it is faster. The hazards that
 /// grow with the cap grow only where batches of 8 form. They are the rows
 /// that a claim in flight locks and the crash strikes of a batch. So are the
-/// cached batch plans and the burst of one worker. A loop rounds its share
+/// cached batch plans and the burst of one worker. A loop rounds its count
 /// down to a batch size before it takes permits. So the permits that a
 /// claim holds also grow only where batches of 8 form.
 ///

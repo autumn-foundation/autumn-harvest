@@ -364,47 +364,61 @@ pub(super) fn ineligible_activities(
     Ok(ineligible_activities)
 }
 
-/// The permits per kind for one claim of `loops` claim loops.
+/// The permits per kind that one batch claim takes.
 ///
 /// A kind with no free permit takes no part, since the claim does not admit
-/// it. The batch must fit every admitted kind, so the result is the smallest
-/// share, capped at `max`. `formal/verus/src/claim_batch.rs` proves that each
-/// loop takes at most its share. Change that mirror with this function.
+/// it. The batch must fit every admitted kind, so the result is the smaller
+/// free count, capped at `max`. With no free permit of either kind, or a
+/// `max` of 0, the result is 1.
 ///
-/// A share is the free permits of a kind divided by `loops`, rounded up. A
-/// `loops` of 0 counts as 1. With no free permit of either kind, or a `max`
-/// of 0, the result is 1.
-pub(super) const fn claim_batch_share(
-    workflow: usize,
-    activity: usize,
-    loops: usize,
-    max: usize,
-) -> usize {
-    let loops = if loops == 0 { 1 } else { loops };
-    if workflow == 0 && activity == 0 {
-        return 1;
-    }
-    let workflow_share = if workflow == 0 {
-        usize::MAX
+/// The count is not divided by the claim loops. One statement for eight rows
+/// costs about 1.2 times one statement for one row. So one loop that claims
+/// every free permit costs less than two loops that claim half each.
+/// [`claim_wakes_peer`] adds a second loop where one is not enough.
+///
+/// `formal/verus/src/claim_batch.rs` proves that each allowed kind has a
+/// permit for every row. Change that mirror with this function.
+pub(super) const fn claim_batch_size(workflow: usize, activity: usize, max: usize) -> usize {
+    let rows = if workflow == 0 || (activity != 0 && activity < workflow) {
+        activity
     } else {
-        (workflow - 1) / loops + 1
+        workflow
     };
-    let activity_share = if activity == 0 {
-        usize::MAX
-    } else {
-        (activity - 1) / loops + 1
-    };
-    let rows = if workflow_share < activity_share {
-        workflow_share
-    } else {
-        activity_share
-    };
-    if rows <= max {
-        rows
-    } else if max == 0 {
+    if rows == 0 || max == 0 {
         1
+    } else if rows <= max {
+        rows
     } else {
         max
+    }
+}
+
+/// Whether a claim wakes one more claim loop.
+///
+/// `claimed` is the row count of the claim. `free` is the larger free permit
+/// count of the kinds that the poll may claim, after the claim. `cap` is the
+/// most rows of one claim of this worker.
+///
+/// - An empty claim wakes no loop.
+/// - With one row per claim, each success wakes a loop. One loop then holds
+///   one row per round trip, so a second loop adds throughput.
+/// - With batches, a claim wakes a loop only when half a batch of permits is
+///   free. With fewer permits, two loops only split one batch into two
+///   statements.
+///
+/// A short batch wakes a loop too. It does not show that the queue is empty.
+/// A key can cut a batch. Rows that this worker cannot claim can fill the
+/// claim window. Another shard can hold rows.
+///
+/// `formal/verus/src/claim_batch.rs` proves the bounds of the rule. Change
+/// that mirror with this function.
+pub(super) const fn claim_wakes_peer(claimed: usize, free: usize, cap: usize) -> bool {
+    if claimed == 0 {
+        false
+    } else if cap <= 1 {
+        true
+    } else {
+        free >= cap - cap / 2
     }
 }
 

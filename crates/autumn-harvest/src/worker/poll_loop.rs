@@ -129,7 +129,7 @@ impl Worker {
                 }
             }
 
-            let claimed = self
+            let polled = self
                 .poll_once(
                     pool,
                     shard_acquire_bound(false, self.config.poll_interval),
@@ -137,9 +137,11 @@ impl Worker {
                     Some(&mut lean),
                 )
                 .await;
-            if claimed > 0 {
-                // More work may wait. Wake one follower claim loop.
-                more_work.notify_one();
+            if polled.rows > 0 {
+                // Wake one follower claim loop when it can add a claim.
+                if polled.wakes_peer {
+                    more_work.notify_one();
+                }
                 // Per-shard dispatch counter (issue #961, AC5). Emitted on the
                 // single-shard path too, so `harvest.shard.dispatched` is a
                 // uniform series across deployment shapes whenever the worker
@@ -156,7 +158,7 @@ impl Worker {
                 // observe. Its dispatch stays visible on
                 // `harvest.queue.dispatched{queue}` (issue #515).
                 if let Some(shard) = shard {
-                    self.record_shard_dispatched_many(shard, claimed);
+                    self.record_shard_dispatched_many(shard, polled.rows);
                 }
                 continue;
             }

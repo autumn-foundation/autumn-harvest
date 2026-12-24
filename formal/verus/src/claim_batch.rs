@@ -1,170 +1,110 @@
-//! The size of one batch claim, and the rows that a batch keeps.
+//! The size of one batch claim, the rows that a batch keeps, and the wake
+//! of a second claim loop.
 //!
-//! Each claim loop holds its share of the free permits of each allowed kind
-//! across its claim. So one loop never holds the permits of every peer. A
-//! batch keeps its rows in claim order up to the second row with a key. So a
-//! concurrency key or a rate-limit bucket meets at most one row of a batch.
+//! A claim loop holds a permit of each allowed kind for each row that it asks
+//! for. A batch keeps its rows in claim order up to the second row with a
+//! key. So a concurrency key or a rate-limit bucket meets at most one row of
+//! a batch. A second claim loop wakes only when it can claim a useful batch.
 
 use vstd::prelude::*;
 
 verus! {
 
-pub open spec fn effective_loops(loops: int) -> int {
-    if loops == 0 {
+pub open spec fn spec_claim_batch_size(workflow: int, activity: int, max: int) -> int {
+    let rows = if workflow == 0 {
+        activity
+    } else if activity == 0 {
+        workflow
+    } else if workflow < activity {
+        workflow
+    } else {
+        activity
+    };
+    if rows == 0 || max == 0 {
         1
-    } else {
-        loops
-    }
-}
-
-/// The permits of one loop when `free` permits are free: `free / loops`,
-/// rounded up.
-pub open spec fn share(free: int, loops: int) -> int {
-    (free - 1) / loops + 1
-}
-
-pub open spec fn spec_claim_batch_share(workflow: int, activity: int, loops: int, max: int) -> int {
-    let l = effective_loops(loops);
-    if workflow == 0 && activity == 0 {
-        1
-    } else {
-        let rows = if workflow == 0 {
-            share(activity, l)
-        } else if activity == 0 {
-            share(workflow, l)
-        } else if share(workflow, l) < share(activity, l) {
-            share(workflow, l)
-        } else {
-            share(activity, l)
-        };
-        if rows <= max {
-            rows
-        } else if max == 0 {
-            1
-        } else {
-            max
-        }
-    }
-}
-
-proof fn lemma_a_share_fits_its_pool(free: int, loops: int)
-    requires
-        free >= 1,
-        loops >= 1,
-    ensures
-        1 <= share(free, loops) <= free,
-        (share(free, loops) - 1) * loops < free,
-{
-    assert((free - 1) / loops <= free - 1) by (nonlinear_arith)
-        requires
-            free >= 1,
-            loops >= 1,
-    ;
-    assert(((free - 1) / loops) * loops <= free - 1) by (nonlinear_arith)
-        requires
-            free >= 1,
-            loops >= 1,
-    ;
-}
-
-proof fn lemma_a_smaller_batch_fits_too(rows: int, bound: int, loops: int, free: int)
-    requires
-        1 <= rows <= bound,
-        loops >= 1,
-        (bound - 1) * loops < free,
-    ensures
-        (rows - 1) * loops < free,
-{
-    assert((rows - 1) * loops <= (bound - 1) * loops) by (nonlinear_arith)
-        requires
-            1 <= rows <= bound,
-            loops >= 1,
-    ;
-}
-
-// mirror: crates/autumn-harvest/src/worker/activity_gates.rs claim_batch_share
-pub fn claim_batch_share(workflow: usize, activity: usize, loops: usize, max: usize) -> (r: usize)
-    ensures
-        r as int == spec_claim_batch_share(workflow as int, activity as int, loops as int, max as int),
-{
-    let loops = if loops == 0 {
-        1
-    } else {
-        loops
-    };
-    if workflow == 0 && activity == 0 {
-        return 1;
-    }
-    proof {
-        if workflow > 0 {
-            lemma_a_share_fits_its_pool(workflow as int, loops as int);
-        }
-        if activity > 0 {
-            lemma_a_share_fits_its_pool(activity as int, loops as int);
-        }
-    }
-    let workflow_share = if workflow == 0 {
-        usize::MAX
-    } else {
-        (workflow - 1) / loops + 1
-    };
-    let activity_share = if activity == 0 {
-        usize::MAX
-    } else {
-        (activity - 1) / loops + 1
-    };
-    let rows = if workflow_share < activity_share {
-        workflow_share
-    } else {
-        activity_share
-    };
-    if rows <= max {
+    } else if rows <= max {
         rows
-    } else if max == 0 {
+    } else {
+        max
+    }
+}
+
+// mirror: crates/autumn-harvest/src/worker/activity_gates.rs claim_batch_size
+pub fn claim_batch_size(workflow: usize, activity: usize, max: usize) -> (r: usize)
+    ensures
+        r as int == spec_claim_batch_size(workflow as int, activity as int, max as int),
+{
+    let rows = if workflow == 0 || (activity != 0 && activity < workflow) {
+        activity
+    } else {
+        workflow
+    };
+    if rows == 0 || max == 0 {
         1
+    } else if rows <= max {
+        rows
     } else {
         max
     }
 }
 
 /// A batch is never empty and never over its cap. Each allowed kind has a
-/// permit for every row. The loops that take the same batch together take
-/// less than one batch past the free permits.
-pub proof fn theorem_a_batch_fits_each_allowed_kind(
-    workflow: int,
-    activity: int,
-    loops: int,
-    max: int,
-)
+/// permit for every row.
+pub proof fn theorem_a_batch_fits_each_allowed_kind(workflow: int, activity: int, max: int)
     requires
         workflow >= 0,
         activity >= 0,
-        loops >= 0,
         max >= 0,
     ensures
         ({
-            let r = spec_claim_batch_share(workflow, activity, loops, max);
-            let l = effective_loops(loops);
+            let r = spec_claim_batch_size(workflow, activity, max);
             &&& r >= 1
             &&& max >= 1 ==> r <= max
-            &&& workflow > 0 ==> (r - 1) * l < workflow
-            &&& activity > 0 ==> (r - 1) * l < activity
+            &&& workflow > 0 ==> r <= workflow
+            &&& activity > 0 ==> r <= activity
         }),
 {
-    let r = spec_claim_batch_share(workflow, activity, loops, max);
-    let l = effective_loops(loops);
-    if workflow > 0 {
-        lemma_a_share_fits_its_pool(workflow, l);
+}
+
+pub open spec fn spec_claim_wakes_peer(claimed: int, free: int, cap: int) -> bool {
+    if claimed == 0 {
+        false
+    } else if cap <= 1 {
+        true
+    } else {
+        free >= cap - cap / 2
     }
-    if activity > 0 {
-        lemma_a_share_fits_its_pool(activity, l);
+}
+
+// mirror: crates/autumn-harvest/src/worker/activity_gates.rs claim_wakes_peer
+pub fn claim_wakes_peer(claimed: usize, free: usize, cap: usize) -> (r: bool)
+    ensures
+        r == spec_claim_wakes_peer(claimed as int, free as int, cap as int),
+{
+    if claimed == 0 {
+        false
+    } else if cap <= 1 {
+        true
+    } else {
+        free >= cap - cap / 2
     }
-    if workflow > 0 {
-        lemma_a_smaller_batch_fits_too(r, share(workflow, l), l, workflow);
-    }
-    if activity > 0 {
-        lemma_a_smaller_batch_fits_too(r, share(activity, l), l, activity);
-    }
+}
+
+/// An empty claim wakes no loop, so an idle worker polls at the rate of one
+/// loop. A claim of one row per statement wakes a loop on each success. A
+/// batch claim that found rows wakes one exactly when half a batch of permits
+/// is free, so the woken loop has a permit.
+pub proof fn theorem_a_woken_peer_can_claim(claimed: int, free: int, cap: int)
+    requires
+        claimed >= 0,
+        free >= 0,
+        cap >= 0,
+    ensures
+        claimed == 0 ==> !spec_claim_wakes_peer(claimed, free, cap),
+        claimed > 0 && cap <= 1 ==> spec_claim_wakes_peer(claimed, free, cap),
+        claimed > 0 && cap > 1 ==> (spec_claim_wakes_peer(claimed, free, cap) <==> 2 * free >= cap),
+        cap > 1 && spec_claim_wakes_peer(claimed, free, cap) ==> free >= 1,
+{
 }
 
 /// The rows from `i` on that come before the next keyed row.

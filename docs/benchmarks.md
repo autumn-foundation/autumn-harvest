@@ -223,6 +223,7 @@ HARVEST_BENCH_SCENARIOS=signal_roundtrip HARVEST_BENCH_SHARDS=1 cargo xtask benc
 | `HARVEST_BENCH_INFLIGHT` | closed-loop in-flight workflows per shard — the load level. `throughput` only |
 | `HARVEST_BENCH_WORKFLOWS` | measured completions per shard. `throughput` only |
 | `HARVEST_BENCH_CLAIM_LOOPS` | claim loops per worker; unset keeps the worker default. The [resident hit-rate record](rnd/2026-10-11-resident-hit-rate.md) compares `1` against the default |
+| `HARVEST_BENCH_WORKER_SLOTS` | slots per worker as `<workflows>x<activities>`; unset keeps `8x16`. `20x50` gives the slots of a default worker. The [claim demand page](performance-claim-demand.md) compares three sizes |
 | `HARVEST_BENCH_CLAIM_BATCH` | the most rows of one claim statement (`WorkerConfig::with_claim_batch_max`). Unset, `0`, `1` or `off` keeps one row per claim, as the published numbers were taken. A number above 1 sets that cap. `default` takes the worker default. The report header prints the rows per claim statement |
 | `HARVEST_BENCH_CLAIM_LEAN` | `0` or `off` turns the lean claim statement off (`WorkerConfig::with_claim_lean(false)`), so one binary runs both arms of a comparison. Unset keeps the worker default, which is on |
 | `HARVEST_BENCH_WORKER_PROCESSES` | worker processes per shard. Capacity arms only; the default is 4. Each process adds 33 connections per shard, and a cell refuses to run past `max_connections` |

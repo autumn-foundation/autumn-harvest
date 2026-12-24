@@ -339,6 +339,9 @@ impl WorkerConfig {
     /// after a claim returns work, and stop at the first empty claim. An idle
     /// worker therefore polls at the rate of one loop.
     ///
+    /// A worker that claims in batches needs fewer loops. An extra loop then
+    /// runs only while half a batch of slots is free.
+    ///
     /// Each claim in flight holds one pool connection. Size the pool for
     /// this value plus the running tasks. `1` restores one serial claim
     /// loop. `0` fails worker validation.
@@ -363,8 +366,8 @@ impl WorkerConfig {
     /// Let one claim statement take up to `rows` rows.
     ///
     /// The batch claim is on by default, with a cap of
-    /// [`DEFAULT_CLAIM_BATCH_MAX`] rows. A claim loop takes up to its share
-    /// of the free slots in one statement: 2, 4 or 8 rows. A value above 8
+    /// [`DEFAULT_CLAIM_BATCH_MAX`] rows. One claim takes the free slots
+    /// of the worker in one statement: 2, 4 or 8 rows. A value above 8
     /// claims 8 rows at most. Queue weights, fairness keys, priority ageing
     /// and an owned workflow claim keep one row per claim. So do an adaptive
     /// limit, a cost hold and a dispatch channel.

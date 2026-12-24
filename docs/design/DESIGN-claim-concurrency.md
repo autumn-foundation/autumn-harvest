@@ -83,7 +83,8 @@ once. The value `1` is the old serial loop. The value `0` is invalid.
   Postgres claim succeeds, it wakes one follower.
 - A **follower** waits for a wake. It then claims until a claim returns
   nothing, and wakes one more follower after each success. It has no timer
-  and no listener.
+  and no listener. A worker that claims in batches stops earlier: see
+  [claim demand](../performance-claim-demand.md).
 - All loops run in one `join`. The drain starts after every loop returns.
 
 ### 1.3 Where a follower claims
@@ -124,7 +125,8 @@ re-charter item 1.
 
 1. Batched claims (B3), once the batched path reads the seek window.
 2. Eager activity dispatch (B5).
-3. An adaptive cap from claim-loop occupancy.
+3. An adaptive cap from claim-loop occupancy. Done for batch claims, from
+   the free permits: see [claim demand](../performance-claim-demand.md).
 4. Followers in degraded dispatch mode. While a channel fails, the leader
    drains Postgres alone in `drain_postgres`. A shared per-shard flag could
    let followers help.

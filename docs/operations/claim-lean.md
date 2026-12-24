@@ -8,7 +8,7 @@ both. It is on by default.
 
 A [batch claim](claim-batch.md) is also on by default, and it sends no lean
 statement. So a claim loop sends the lean statement only for a claim of one
-row. A claim takes one row when its share of the free permits is under 2.
+row. A claim takes one row when a kind has one free permit.
 It also takes one row with a feature that
 [keeps one row per claim](claim-batch.md#forms-that-keep-one-row-per-claim).
 An idle default worker polls with the batch statement.

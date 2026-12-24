@@ -41,7 +41,12 @@ of 8 rows. See [On by default](#on-by-default). The operator guide is
 `DEFAULT_CLAIM_BATCH_MAX`, 8 rows. `with_claim_batch_max(4)` keeps the
 earlier cap of 4 rows. `with_claim_batch_max(1)` keeps one row per claim. A
 value above 8 still claims 8 rows at most. The worker has no backlog gate
-and no slow start: a claim loop asks for its share on each claim.
+and no slow start: a claim asks for its full batch each time.
+
+This page describes the batch size as it was measured. Each claim loop then
+took its share of the free permits. A claim now asks for every free permit,
+and a second loop runs only on demand. See
+[Claim demand](performance-claim-demand.md).
 
 **Why 8.** The batch size is the smallest share of the free permits per
 kind over the claim loops, capped at the default. So the cap changes a
@@ -191,13 +196,16 @@ Each claimed row passes the post-claim rechecks of a single claim. The
 rechecks of all rows share one pipeline. A row that they give back is
 hinted after the commit.
 
-`formal/verus/src/claim_batch.rs` proves two things. A loop never asks for
-more than its share of the free permits of an allowed kind. Only the first
+`formal/verus/src/claim_batch.rs` proves two things. A claim never asks for
+more rows than the free permits of an allowed kind. Only the first
 kept row may carry a key, and the cut keeps the longest such prefix.
 
 ## Batch size
 
-A claim loop takes up to its share of the free permits of each kind that it
+[Claim demand](performance-claim-demand.md) replaced the rule of this
+section. The measurements below ran with it.
+
+A claim loop took up to its share of the free permits of each kind that it
 may claim: the free permits over `max_concurrent_claims`, rounded up. The
 batch is the smallest share over those kinds, capped at `claim_batch_max`,
 and rounded down to 2, 4 or 8. A share under 2 sends the single claim. The

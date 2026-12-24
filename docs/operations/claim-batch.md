@@ -39,30 +39,42 @@ assert_eq!(rows(WorkerConfig::default().with_claim_batch_max(4)), Some(4));
 
 ## Batch size
 
-Each claim loop takes its share of the free permits of each kind that it
-may claim. The share is the free permits over `max_concurrent_claims`,
-rounded up. The batch is the smallest share over those kinds, capped at
+One claim asks for every free permit of each kind that it may claim. The
+batch is the smallest free count over those kinds, capped at
 `claim_batch_max`. It then rounds down to 2, 4 or 8, before the loop takes
-its permits. So a share of 6 takes 4 permits of each kind and claims 4
-rows. A share under 2 sends the single claim.
+its permits. So 6 free permits take 4 permits of each kind and claim 4
+rows. A count under 2 sends the single claim.
 
-A default worker has 20 workflow permits, 50 activity permits and two claim
-loops. Its idle claim loop has a share of 10 rows, so it asks for 8 rows,
-the default cap. With a cap of 4 it asks for 4.
+A default worker has 20 workflow permits and 50 activity permits. When it
+is idle, its claim asks for 8 rows, the default cap. With a cap of 4 it
+asks for 4. A worker with a [slot tuner](adaptive-slot-tuner.md) leaves one
+permit of each kind free, so the tuner can shrink an idle pool.
+
+The claim loops do not divide the permits. A statement for eight rows costs
+about 1.2 times a statement for one row. So one claim of eight rows costs
+less than two claims of four. A second claim loop starts only when a claim
+found rows and half of the batch cap is still free for one kind. That is 4
+permits at the default cap. The rule reads the larger free count of the two
+kinds.
+
+A worker thus runs one claim at a time while each kind has fewer than 4 free
+permits. A worker with more free slots runs up to `max_concurrent_claims`
+claims at once. A worker that claims one row per statement keeps the earlier rule: each claim
+that finds a row starts one more loop. See
+[Claim demand](../performance-claim-demand.md) for the measurement.
 
 An idle default worker therefore sends the batch statement on each poll. It
 sends no [lean statement](claim-lean.md). A loop with one free permit of
 one kind claims one row, however many permits of the other kind are free.
 
-Under load the share is smaller. A busy default worker has few free permits
-per loop, so its share rarely passes 4. Its batches are then no larger than
-at a cap of 4. A worker with many free slots per loop forms batches of 8.
+Under load the batch is smaller. A busy worker has few free permits at the
+time of a claim. A worker with many free slots forms batches of 8.
 
 The loop holds one permit per row across the claim. So a slot tuner shrink
 cannot take the permit of a claimed row. The loop gives back the permits of
 the rows that it did not get. At the default cap one loop holds up to 8
-permits of each kind, 16 in all. The two loops of a default worker hold up
-to 32.
+permits of each kind, 16 in all. Two loops of a default worker hold up to
+32.
 
 No task runs on a permit that a poll holds. So the slot gauges, the slot
 tuner and the `in_flight_count` of the worker row leave those permits out.
@@ -157,8 +169,11 @@ claim, which is a worker with `with_claim_batch_max(1)`.
 | 32 | 1.07x | 6 of 6 |
 | 64 | 1.07x | 6 of 6 |
 
+These rounds ran under an earlier rule. Each claim loop took its share of
+the free permits, the free count divided by the claim loops.
+
 Caps of 2 and 8 measure the same as 4, within noise. The bench worker has 8
-workflow permits, 16 activity permits and two claim loops. No share passes
+workflow permits, 16 activity permits and two claim loops. No share passed
 4 there, so 4 is the largest batch that the bench formed. That is why the
 first default was 4.
 
@@ -172,9 +187,9 @@ cap of 8 over a cap of 4:
 | 20 / 50, the default | 160 | 0.99x | 3 of 6 | not taken |
 | 64 / 128 | 256 | 1.16x | 6 of 6 | 3.92 to 7.63 |
 
-On the default worker the share rarely passes 4. So its rows per statement
-stay about the same, and a cap of 8 measures the same within noise. On the
-64 / 128 worker it forms batches of 8 and is faster. That is why the
+On the default worker the share rarely passed 4. So its rows per statement
+stayed about the same, and a cap of 8 measured the same within noise. On the
+64 / 128 worker it formed batches of 8 and was faster. That is why the
 default is 8. There the cap-of-8 arm held 206 to 212 of 256 workflows in
 flight, under the 90% gate of the bench, so its rate understates it. The
 census of the default worker counts the window and batch statements
@@ -200,8 +215,8 @@ the first default cap of 4 took 44. With one row per claim it took 120.
 ## Choose a value
 
 The default is 8. Keep it unless one of these applies. A small or busy
-worker needs no lower cap for its own sake. Its share rarely passes 4, so
-it forms batches of 2 or 4 by itself, as at a cap of 4.
+worker needs no lower cap for its own sake. It has few free permits, so it
+forms smaller batches by itself.
 
 - **You compare the two, or you rule the batch out of a problem.** Set
   `with_claim_batch_max(1)`. Each claim then takes one row.
@@ -224,11 +239,11 @@ it forms batches of 2 or 4 by itself, as at a cap of 4.
 
 The batch gains most when most claims find a row and the claim loop is the
 limit. It gains little when the queue is often empty, or when a worker has
-few free permits per loop.
+few free permits.
 
 ## Known limits
 
-- **One worker can take a burst.** A share reads the free permits of its
+- **One worker can take a burst.** A claim reads the free permits of its
   own worker only. Nothing bounds it by the size of the fleet. The two
   loops of an idle default worker can take up to 16 rows of a burst in two
   statements, 8 for each loop. With one row per claim, each of those rows
@@ -290,7 +305,8 @@ connection can cache this many batch plans:
 
 A claim with a DR fence runs the fenced texts, a second set of the same
 size. These plans are in addition to the lean, window and full plans of a
-claim of one row. A worker still sends that claim when a share is under 2.
+claim of one row. A worker still sends that claim when a kind has one free
+permit.
 
 The size of a batch plan is not measured. A batch text derives from the
 window text, so its plan is at least as large as a window plan.

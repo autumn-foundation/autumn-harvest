@@ -7,7 +7,7 @@ use super::decider::{DeciderEvent, DeciderState, OwnerTake};
 use super::persist_timing::claim_kind;
 use super::poll::{
     CapacityWait, ClaimTarget, DeciderTarget, LoopLean, OWNER_SCAN_LIMIT_MAX, PollAdmission,
-    PollPermits, PollRole, claim_loops_fill_pool, follower_polls_postgres, poll_admission,
+    PollPermits, PollRole, Polled, claim_loops_fill_pool, follower_polls_postgres, poll_admission,
 };
 use super::pool_gauges::PollerGuard;
 use super::runtime::Worker;
@@ -473,8 +473,10 @@ impl Worker {
     ///
     /// Assay #14 measured claim-loop occupancy at 0.94, which fits one claim
     /// in flight. That loop capped throughput. A follower adds a claim in
-    /// flight only while claims return work. The leader alone still
-    /// guarantees progress, so a follower needs no timer and no listener. See
+    /// flight only while a claim shows that it can help. See
+    /// [`claim_wakes_peer`](super::activity_gates::claim_wakes_peer). The
+    /// leader alone still guarantees progress, so a follower needs no timer
+    /// and no listener. See
     /// `docs/design/DESIGN-claim-concurrency.md`.
     ///
     /// The caller joins this future with the leader. The drain therefore
@@ -493,8 +495,8 @@ impl Worker {
 
     /// One follower claim loop.
     ///
-    /// It waits for a wake from a successful claim. It then claims until a
-    /// claim returns nothing, and wakes one more follower after each success.
+    /// It waits for a wake. It then claims until a claim shows that one more
+    /// loop cannot help, and wakes one more follower after each other claim.
     async fn run_claim_follower(
         &self,
         targets: &[ClaimTarget<'_>],
@@ -516,9 +518,10 @@ impl Worker {
             {
                 more_work.notify_one();
             }
-            // This run ended on an empty claim or on shutdown. A wake stored
-            // during the run would only cost one more empty claim. The next
-            // success wakes a follower again.
+            // This run ended on shutdown, on an empty claim, or on a claim
+            // that left few free permits. A wake stored during the run would
+            // only cost one more such claim. The leader polls on, and wakes a
+            // follower again when one can help.
             let _ = futures::FutureExt::now_or_never(more_work.notified());
         }
     }
@@ -527,7 +530,7 @@ impl Worker {
     ///
     /// A follower claims only where the leader polls Postgres. It skips a
     /// target with an unverified registration or with a dispatch channel.
-    /// Returns `true` when it claimed and dispatched one task.
+    /// Returns `true` when it dispatched a task and one more claim can help.
     ///
     /// `lean` holds the lean-claim state of this follower for each target.
     async fn follower_claim(
@@ -553,7 +556,7 @@ impl Worker {
             if !follower_polls_postgres(pending, per_shard_channel, global_channel) {
                 continue;
             }
-            let claimed = self
+            let polled = self
                 .poll_once_as(
                     PollRole::Follower,
                     target.pool,
@@ -562,15 +565,35 @@ impl Worker {
                     lean.get_mut(idx),
                 )
                 .await;
-            if claimed > 0 {
+            if polled.rows > 0 {
                 if let Some(shard) = target.shard {
-                    self.record_shard_dispatched_many(shard, claimed);
+                    self.record_shard_dispatched_many(shard, polled.rows);
                 }
                 *start = (idx + 1) % n;
-                return true;
+                self.hand_over_to_leader(polled);
+                return polled.wakes_peer;
             }
         }
         false
+    }
+
+    /// Make the leader poll once more after a follower stops on a claim that
+    /// found rows.
+    ///
+    /// The follower stops because few permits are free, not because the queue
+    /// is empty. The leader can sit in its idle wait at that time. Its own
+    /// poll saw only rows that the follower had locked, or it got no claim
+    /// slot. Without this wake, the rows that are left wait for the next
+    /// NOTIFY or for the poll interval.
+    ///
+    /// The wake is stored, so a busy leader polls once more before it waits.
+    /// That poll records a refusal when a pool is full. A released permit
+    /// then ends the wait. An empty claim needs no wake: the leader keeps its
+    /// own timer and listener.
+    pub(super) fn hand_over_to_leader(&self, polled: Polled) {
+        if polled.rows > 0 && !polled.wakes_peer {
+            self.decision_done.notify_one();
+        }
     }
 
     /// Run one owner decider per owned database until shutdown (issue

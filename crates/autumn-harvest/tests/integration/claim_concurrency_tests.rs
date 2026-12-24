@@ -422,6 +422,8 @@ struct Knobs {
     workflows: usize,
     activities: usize,
     poll_interval: Duration,
+    /// The batch cap of a claim. `None` claims one row.
+    batch: Option<u8>,
 }
 
 impl Knobs {
@@ -433,6 +435,7 @@ impl Knobs {
             workflows: 16,
             activities,
             poll_interval: Duration::from_millis(25),
+            batch: None,
         }
     }
 }
@@ -449,8 +452,8 @@ fn build_worker(
     config.max_concurrent_workflows = knobs.workflows;
     config.max_concurrent_activities = knobs.activities;
     config.max_concurrent_claims = knobs.claims;
-    // One row per claim: the probes of this suite time and count each claim.
-    config.claim_batch_max = None;
+    // One row per claim by default: most probes time and count each claim.
+    config.claim_batch_max = knobs.batch.and_then(std::num::NonZeroU8::new);
     config.poll_interval = knobs.poll_interval;
     config.shutdown_timeout = Duration::from_secs(5);
     config.shard_assignments = vec![ShardId::new(0)];
@@ -684,8 +687,8 @@ async fn a_multi_shard_worker_overlaps_claims_up_to_its_cap() {
     config.max_concurrent_workflows = knobs.workflows;
     config.max_concurrent_activities = knobs.activities;
     config.max_concurrent_claims = knobs.claims;
-    // One row per claim: the probes of this suite time and count each claim.
-    config.claim_batch_max = None;
+    // One row per claim by default: most probes time and count each claim.
+    config.claim_batch_max = knobs.batch.and_then(std::num::NonZeroU8::new);
     config.poll_interval = knobs.poll_interval;
     config.shutdown_timeout = Duration::from_secs(5);
     config.shard_assignments = vec![ShardId::new(0), ShardId::new(1)];
@@ -708,6 +711,43 @@ async fn a_multi_shard_worker_overlaps_claims_up_to_its_cap() {
         (3..=4).contains(&overlap),
         "a multi-shard worker with 4 claim loops runs 3 or 4 claims at once; largest overlap {overlap}"
     );
+}
+
+/// Drain `n` no-activity workflows in batches of up to 8 rows, with two claim
+/// loops. Each claimed row sleeps, so claims of two loops overlap. Returns
+/// the largest claim overlap.
+async fn drain_batched_overlap(slots: usize, n: usize) -> i64 {
+    let (url, _container) = setup_db().await;
+    let queue = format!("cc-batch-{slots}-{}", Uuid::new_v4());
+    let probe = ClaimProbe::install(&url, &queue, 25).await;
+    seed(&url, &queue, n, false).await;
+    let pool = build_pool(&url);
+    let mut knobs = Knobs::new(2, slots);
+    knobs.workflows = slots;
+    knobs.batch = Some(8);
+    let worker = build_worker(&queue, &queue, &knobs, Arc::new(NoOpMetrics));
+    let handle = spawn_worker(&worker, &pool);
+    let drained = wait_completed(&url, &queue, as_count(n), Duration::from_secs(60)).await;
+    worker.shutdown();
+    handle.await.expect("worker joins");
+    let overlap = probe.max_overlap().await;
+    probe.remove().await;
+    assert!(drained, "every workflow completes");
+    overlap
+}
+
+/// Three slots never leave half a batch of permits free. A second loop would
+/// only split one batch into two statements, so the worker keeps one claim in
+/// flight.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batching_worker_with_few_slots_keeps_one_claim_in_flight() {
+    assert_eq!(drain_batched_overlap(3, 24).await, 1);
+}
+
+/// A full batch with many free slots shows that one loop is not enough.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batching_worker_with_many_slots_overlaps_its_claims() {
+    assert_eq!(drain_batched_overlap(32, 64).await, 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
