@@ -2390,8 +2390,13 @@ same way.
 - `DELETE /admin/gates/{id}` answers `{"lifted": true}`. A lift of an
   unknown or lifted gate answers `{"lifted": false}` with no audit row.
 
-A run on this backend has the queue `default`, so a gate of another queue
-never matches. Its shard is the slot of a slot file, else 0. A blocked start, signal-with-start,
+A `queue` gate matches the task queue of the new run, as on Postgres. A
+start takes the `queue` of its body, else `default`. A schedule producer
+takes the queue of the schedule, and a rerun or a fork the queue of its
+source. A completion trigger takes the queue of the trigger, else the
+queue of the schedule of its target. A gate on `billing` refuses a start
+on `billing` and admits a start on `default`. Its shard is the slot of a
+slot file, else 0. A blocked start, signal-with-start,
 update-with-start, rerun or fork answers the Postgres `503` body with
 `gate_id` and `reason`. A blocked schedule trigger or DAG trigger answers
 `503` with the gate text and adds a failed audit row. A backfill fails

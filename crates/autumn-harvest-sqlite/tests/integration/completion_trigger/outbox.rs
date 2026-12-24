@@ -501,6 +501,76 @@ async fn an_unread_gate_store_blocks_a_relayed_start_with_its_last_gates() {
     );
 }
 
+/// Mirrors `immediate_outbox_relay_blocks_on_real_queue_gate`. The row has
+/// no queue, so the relay resolves the queue of a schedule of the target
+/// type. A gate on that queue blocks the start. The relay drops the row,
+/// marks the fires row and counts the block once.
+#[tokio::test]
+async fn the_relay_blocks_on_a_gate_of_the_real_queue() {
+    let mut f = Fixture::new();
+    let schedule = WorkflowSchedule::new("ct_other_target", Schedule::Interval(HOUR))
+        .with_queue_name("real-q");
+    f.rt.upsert_schedule(&schedule).unwrap();
+    let row = f.insert_outbox("ct_other_target", &json!({}), created(0));
+    f.insert_pending_fire(&row, "ct_other_target");
+    f.rt.create_admission_gate(
+        &GateScope::Queue("real-q".to_string()),
+        "real-q incident",
+        None,
+        "ops",
+        None,
+    )
+    .unwrap();
+
+    f.pass().await;
+    assert!(!f.outbox_exists(&row.id), "the relay drops the row");
+    assert!(f.run_of(&row.workflow_id).is_none(), "no target starts");
+    assert_eq!(
+        f.fire(row.trigger, row.source),
+        Some((
+            Some("admission_blocked".to_string()),
+            Some("ct_other_target".to_string())
+        ))
+    );
+    assert_eq!(
+        f.metrics.take_blocked(),
+        vec![("queue".to_string(), "real-q incident".to_string())]
+    );
+    assert_eq!(f.metrics.take_bypassed(), Vec::<String>::new());
+}
+
+/// A deferred start keeps the queue of its trigger. The relay starts the
+/// target on that queue, as the Postgres outbox row and relay do.
+#[tokio::test]
+async fn a_deferred_start_keeps_the_queue_of_its_trigger() {
+    let mut f = Fixture::new();
+    let mut trigger = CompletionTrigger::new("ct_source", "ct_quota_target");
+    trigger.input_mapping = InputMapping::Static(json!({ "tenant": "acme" }));
+    trigger.queue_name = Some("billing".to_string());
+    let trigger = f.put(&trigger);
+    let blocker = f.blocker().await;
+    let (source, _) = f.run("ct_source", json!({})).await;
+    let queued: Option<String> = f
+        .raw()
+        .query_row(
+            "SELECT queue_name FROM harvest_completion_trigger_outbox WHERE source_exec_id = ?1",
+            [source.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        queued.as_deref(),
+        Some("billing"),
+        "the row keeps the queue"
+    );
+
+    f.rt.cancel(blocker, "free the slot").unwrap();
+    f.rt.run_until_blocked(blocker).await.unwrap();
+    f.pass().await;
+    let target = f.target(trigger, source).expect("the relay starts it");
+    assert_eq!(f.queue_of(target.exec), "billing");
+}
+
 /// An oversized relayed input never fits. The relay drops the row and
 /// marks the fires row `payload_too_large`, as the Postgres relay does.
 #[tokio::test]

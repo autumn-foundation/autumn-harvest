@@ -11,8 +11,9 @@
 //! - Each start producer reads the active gates in its start transaction.
 //!   So a create or a lift binds on the next start. A [`GateStore`] keeps
 //!   the gates of its last good read, for a read that fails.
-//! - The match is [`check_admission`], the Postgres rule. A run on this
-//!   backend has the queue `default`. Its shard is the slot of a slot file,
+//! - The match is [`check_admission`], the Postgres rule. The queue is the
+//!   task queue of the new run, as each producer stores it. A run with no
+//!   queue has the queue `default`. The shard is the slot of a slot file,
 //!   else 0. The owner is the `owner` of the registered type.
 //! - The expiry uses the wall clock, as `check_admission` does. A lift
 //!   keeps the row, so the row stays as an audit of the gate.
@@ -36,9 +37,6 @@ use rusqlite::{Connection, Row, TransactionBehavior, params};
 use crate::error::{SqliteError, SqliteResult};
 
 use super::super::SqliteRuntime;
-
-/// The queue of each run on this backend, the Postgres default queue.
-const QUEUE: &str = "default";
 
 /// The shard of each run of a file that is not a slot file.
 const SHARD: i32 = 0;
@@ -277,37 +275,43 @@ macro_rules! gate_source {
 }
 pub(in crate::runtime) use gate_source;
 
-/// [`check`] a new run of `$name` on `$conn`, with the gate store and the
-/// recorder of the runtime `$rt`.
+/// [`check`] a new run of `$name` on the queue `$queue` on `$conn`, with
+/// the gate store and the recorder of the runtime `$rt`.
 ///
 /// A macro, not a method: it borrows single fields. So the caller can hold
 /// a transaction on `$rt.conn` at the same time.
 macro_rules! check_in {
-    ($rt:ident, $conn:expr, $name:expr, $owner:expr) => {
+    ($rt:ident, $conn:expr, $name:expr, $queue:expr, $owner:expr) => {
         $crate::runtime::admission::gate::check(
             $conn,
             $crate::runtime::admission::gate::gate_source!($rt),
             &*$rt.metrics,
-            $name,
-            $owner,
+            $crate::runtime::admission::gate::NewRun {
+                workflow_name: $name,
+                queue: $queue,
+                owner: $owner,
+            },
         )
     };
 }
 pub(in crate::runtime) use check_in;
 
-/// The gate that holds a due schedule of `$name` on `$conn`, with the gate
-/// store of the runtime `$rt`.
+/// The gate that holds a due schedule of `$name` on the queue `$queue` on
+/// `$conn`, with the gate store of the runtime `$rt`.
 ///
 /// A gate store that does not answer fails the fire with
 /// [`OnUnread::Fail`]. So the slot stays due, as the Postgres tick skips
 /// itself.
 macro_rules! due_gate {
-    ($rt:ident, $conn:expr, $name:expr, $owner:expr) => {
+    ($rt:ident, $conn:expr, $name:expr, $queue:expr, $owner:expr) => {
         $crate::runtime::admission::gate::blocking_gate(
             $conn,
             $crate::runtime::admission::gate::gate_source!($rt),
-            $name,
-            $owner,
+            $crate::runtime::admission::gate::NewRun {
+                workflow_name: $name,
+                queue: $queue,
+                owner: $owner,
+            },
             $crate::runtime::admission::gate::OnUnread::Fail,
         )
     };
@@ -327,10 +331,34 @@ fn unread_gate() -> AdmissionGate {
     }
 }
 
-/// The first active gate that matches a new run of `workflow_name`, or
-/// `None`. It reads the own file on `conn`, then the store of `source`. A
-/// producer that answers a block with no error, such as the schedule tick,
-/// reads the gate here.
+/// The new run that a gate check matches.
+///
+/// The queue is the task queue that the run gets, as the producer stores
+/// it. Postgres matches the resolved queue of each producer the same way.
+/// [`run_queue`] gives `default` to a run with no queue.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::runtime) struct NewRun<'a> {
+    /// The registered type of the run.
+    pub(in crate::runtime) workflow_name: &'a str,
+    /// The task queue of the run.
+    pub(in crate::runtime) queue: &'a str,
+    /// The owner of the registered type, if it has one.
+    pub(in crate::runtime) owner: Option<&'a str>,
+}
+
+/// The task queue of a run with the queue `queue`. A run with no queue runs
+/// on `default`, the Postgres column default.
+#[must_use]
+pub(in crate::runtime) const fn run_queue(queue: Option<&str>) -> &str {
+    match queue {
+        Some(queue) => queue,
+        None => crate::store::DEFAULT_QUEUE,
+    }
+}
+
+/// The first active gate that matches `run`, or `None`. It reads the own
+/// file on `conn`, then the store of `source`. A producer that answers a
+/// block with no error, such as the schedule tick, reads the gate here.
 ///
 /// # Errors
 ///
@@ -339,10 +367,14 @@ fn unread_gate() -> AdmissionGate {
 pub(in crate::runtime) fn blocking_gate(
     conn: &Connection,
     source: GateSource<'_>,
-    workflow_name: &str,
-    owner: Option<&str>,
+    run: NewRun<'_>,
     on_unread: OnUnread,
 ) -> SqliteResult<Option<AdmissionGate>> {
+    let NewRun {
+        workflow_name,
+        queue,
+        owner,
+    } = run;
     let now = Timestamp::now().as_microsecond();
     let mut gates = read_gates(conn, Some(now))?;
     if let Some(store) = source.store {
@@ -363,10 +395,10 @@ pub(in crate::runtime) fn blocking_gate(
             }
         }
     }
-    Ok(check_admission(&gates, workflow_name, QUEUE, source.shard, owner).cloned())
+    Ok(check_admission(&gates, workflow_name, queue, source.shard, owner).cloned())
 }
 
-/// Refuse a new run of `workflow_name` that an active gate matches.
+/// Refuse a new run that an active gate matches.
 ///
 /// Each fresh start producer calls this inside its start transaction,
 /// before it writes the run. A path that attaches to a live run admits no
@@ -383,10 +415,9 @@ pub(in crate::runtime) fn check(
     conn: &Connection,
     source: GateSource<'_>,
     metrics: &dyn MetricsRecorder,
-    workflow_name: &str,
-    owner: Option<&str>,
+    run: NewRun<'_>,
 ) -> SqliteResult<()> {
-    blocking_gate(conn, source, workflow_name, owner, OnUnread::Refuse)?.map_or(Ok(()), |gate| {
+    blocking_gate(conn, source, run, OnUnread::Refuse)?.map_or(Ok(()), |gate| {
         count_block(metrics, &gate);
         Err(SqliteError::AdmissionBlocked {
             gate_id: gate.id.0,
@@ -410,15 +441,20 @@ impl SqliteRuntime {
             .and_then(|policy| policy.admission().owner)
     }
 
-    /// [`check`] a new run of `workflow_name` with the owner of its policy,
-    /// on the file, the gate store and the recorder of this runtime.
+    /// [`check`] a new run of `workflow_name` on the task queue `queue`.
+    /// The check uses the owner of its policy, and the file, the gate store
+    /// and the recorder of this runtime.
     ///
     /// # Errors
     ///
     /// The errors of [`check`].
-    pub(in crate::runtime) fn check_gate(&self, workflow_name: &str) -> SqliteResult<()> {
+    pub(in crate::runtime) fn check_gate(
+        &self,
+        workflow_name: &str,
+        queue: Option<&str>,
+    ) -> SqliteResult<()> {
         let owner = self.gate_owner(workflow_name);
-        check_in!(self, &self.conn, workflow_name, owner)
+        check_in!(self, &self.conn, workflow_name, run_queue(queue), owner)
     }
 
     /// Set the gate store of the fleet of this file. `None` removes it.

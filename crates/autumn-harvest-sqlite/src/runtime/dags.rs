@@ -140,12 +140,16 @@ impl SqliteRuntime {
         check_input_cap(&input, self.input_cap(dag_name))?;
         let now = (self.now_fn)().as_millisecond();
         self.ensure_dag_schedule(dag_name, now)?;
-        let config = self.start_config(dag_name, now)?;
+        // The run takes the declared queue of the DAG, else `default`, as the
+        // Postgres trigger does.
+        let queue = self.dags.get(dag_name).and_then(|info| info.default_queue);
+        let mut config = self.start_config(dag_name, now)?;
+        config.queue_name = queue.map(str::to_owned);
         let owner = self.gate_owner(dag_name);
         let tx = self.conn.transaction()?;
         // The gate binds before the pause and the run limit, as on Postgres.
         // The owner is the owner of the DAG.
-        super::admission::gate::check_in!(self, &tx, dag_name, owner)?;
+        super::admission::gate::check_in!(self, &tx, dag_name, config.queue(), owner)?;
         let scheduled = schedule::load_manual(&tx, dag_name)?;
         if let Some(manual) = &scheduled {
             if manual.paused {
@@ -179,6 +183,7 @@ impl SqliteRuntime {
             config: &config,
             started_at: now,
             fields: RunFields {
+                queue,
                 start_source: Some(StartSource::Schedule.as_str()),
                 start_source_ref: schedule_ref.as_deref(),
                 ..RunFields::default()

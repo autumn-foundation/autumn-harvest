@@ -1600,6 +1600,29 @@ Postgres cache that never loaded is empty. Tests:
 `an_unread_gate_store_blocks_the_target_start_with_its_last_gates` and
 `an_unread_gate_store_blocks_a_relayed_start_with_its_last_gates`.
 
+**SQLite: a queue gate matches the real task queue of each run.** The
+SQLite gate check passed the queue `default` for every new run. So a gate
+on `billing` never refused a start on `billing`, and a gate on `default`
+refused a start on every queue. Each producer now passes the queue of its
+run, as Postgres resolves it. A start, a signal-with-start, an
+update-with-start and a held start take the queue of the call. A rerun and
+a fork take the queue of the source. A schedule slot, a manual trigger and
+a backfill slot take the queue of the schedule. A DAG trigger takes the
+declared queue of the DAG. A completion trigger and its outbox relay take
+the queue of the trigger, else the queue of the schedule of the target
+type. A completion trigger target now runs on that queue too, and the
+outbox row keeps the queue of its trigger. The fail-closed modes of an
+unread gate store do not change. Tests:
+`a_queue_gate_matches_the_queue_of_the_start`,
+`each_producer_matches_the_queue_of_its_run`,
+`the_schedule_producers_match_the_queue_of_the_schedule`,
+`a_dag_trigger_matches_the_queue_of_the_dag`,
+`a_queue_gate_matches_the_queue_of_the_target`,
+`the_relay_blocks_on_a_gate_of_the_real_queue`,
+`a_deferred_start_keeps_the_queue_of_its_trigger`,
+`a_queue_gate_matches_the_queue_of_a_slot_file_start` and
+`a_front_queue_gate_matches_the_queue_of_a_front_start`.
+
 **A converged schedule upsert writes nothing on SQLite.** Postgres
 registration compares the decoded schedule input and skips a write that
 changes nothing. The SQLite upsert encoded the input on each call. So each
@@ -1631,3 +1654,20 @@ The run page now serves the reset, update and agent answer forms. The answer
 form goes through the checks of the answer routes, and only an admin sees
 it. Tests: the workers, gate, live script, schedule drill-down and run form
 tests of the `ui_parity` suite of `sqlite_plugin`.
+
+**SQLite twins of the Postgres codec failure tests.** The Postgres tests in
+`codec_column_coverage_tests.rs` for the buffered starts, the batch jobs,
+the schedules, a rerun and the copied run rows now have SQLite twins. Two
+twins
+found defects, and both are fixed. A full batch whose flush does not decode
+kept its `max_wait` deadline on SQLite. Its fire now moves in to 30 seconds,
+as on Postgres. A successor, a retry, a reset and a fork copied a clear
+legacy memo in clear on SQLite. The copy now calls the Postgres rule,
+`PayloadCodecs::recode_column_for_copy`, through the SQL function
+`harvest_recode_column`. So a clear memo is encoded, and an encoded memo is
+wrapped once. Tests:
+`a_flush_that_cannot_decode_gets_a_short_deadline_and_keeps_its_elements`,
+`a_successor_of_a_legacy_row_encodes_its_memo`,
+`a_reset_fork_of_a_legacy_row_encodes_input_and_memo` and
+`a_fork_of_a_legacy_row_encodes_input_and_memo`. The other twins guard the
+existing behaviour.

@@ -86,6 +86,11 @@ fn gated_dag(dag: &mut DagBuilder) {
     let _step = dag.activity(gated_dag_step);
 }
 
+#[dag(default_queue = "etl")]
+fn gated_etl_dag(dag: &mut DagBuilder) {
+    let _step = dag.activity(gated_dag_step);
+}
+
 fn infos() -> Vec<WorkflowInfo> {
     vec![
         gated_plain_info(),
@@ -969,4 +974,226 @@ async fn a_gate_store_that_never_answered_lets_a_throttle_fire_go_on() {
     rt.run_until_idle().await.unwrap();
     assert_eq!(throttle_rows(&rt), 0, "the fire goes on");
     assert_eq!(run_count(&rt, "gated_paced"), 2);
+}
+
+// ── Queue gates ─────────────────────────────────────────────────────────────
+
+fn on_queue(queue: &str) -> GateScope {
+    GateScope::Queue(queue.to_string())
+}
+
+fn queued(id: &str, queue: &str) -> StartOptions {
+    keyed(id).queue(queue)
+}
+
+/// The exec id of the start of `options`, which must create a run.
+fn started(rt: &mut SqliteRuntime, name: &str, options: StartOptions) -> ExecutionId {
+    match rt.admit_start(name, json!(1), options).unwrap() {
+        Admission::Started(outcome) => outcome.exec_id,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The stored queue of the run of `name` with the business id `id`.
+fn queue_of(rt: &SqliteRuntime, name: &str, id: &str) -> Option<String> {
+    rt.list_executions(&ExecutionFilter {
+        workflow_name: Some(name.to_string()),
+        ..ExecutionFilter::default()
+    })
+    .unwrap()
+    .executions
+    .into_iter()
+    .find(|run| run.workflow_id.value().map(String::as_str) == Some(id))
+    .and_then(|run| run.queue_name.value().cloned())
+}
+
+/// A queue gate matches the task queue of the new run, as the Postgres
+/// start route matches its resolved queue. A gate on `billing` refuses a
+/// start on `billing` and admits a start on `default`. A gate on `default`
+/// admits a start on `billing`.
+#[tokio::test]
+async fn a_queue_gate_matches_the_queue_of_the_start() {
+    let (mut rt, _clock) = runtime(&infos());
+    let billing = gate(&mut rt, &on_queue("billing"), "billing down");
+    assert_blocked(
+        rt.admit_start("gated_plain", json!(1), queued("q-1", "billing")),
+        &billing,
+    );
+    started(&mut rt, "gated_plain", keyed("q-2"));
+    rt.lift_admission_gate(billing.id.0, "ops").unwrap();
+
+    let default = gate(&mut rt, &on_queue("default"), "default down");
+    started(&mut rt, "gated_plain", queued("q-3", "billing"));
+    assert_blocked(
+        rt.admit_start("gated_plain", json!(4), keyed("q-4")),
+        &default,
+    );
+    assert_eq!(run_count(&rt, "gated_plain"), 2, "a block writes no run");
+    assert_eq!(
+        queue_of(&rt, "gated_plain", "q-3").as_deref(),
+        Some("billing")
+    );
+    rt.run_until_idle().await.unwrap();
+}
+
+/// Each other fresh producer matches the queue of the run that it would
+/// create. Signal-with-start, update-with-start, a debounce, a batch and a
+/// throttle admission take the queue of the call. A rerun and a fork take
+/// the queue of their source.
+#[tokio::test]
+async fn each_producer_matches_the_queue_of_its_run() {
+    let (mut rt, _clock) = runtime(&infos());
+    let billed = started(&mut rt, "gated_plain", queued("src-billing", "billing"));
+    let plain = started(&mut rt, "gated_plain", keyed("src-default"));
+    rt.run_until_idle().await.unwrap();
+    let row = gate(&mut rt, &on_queue("billing"), "billing down");
+
+    let sws = SignalWithStart {
+        queue: Some("billing"),
+        ..signal_with_start("s-billing")
+    };
+    assert_blocked(rt.signal_with_start(sws), &row);
+    let uws = UpdateWithStart {
+        queue: Some("billing"),
+        ..update_with_start("u-billing")
+    };
+    assert_blocked(rt.update_with_start(uws).await, &row);
+    for name in ["gated_debounced", "gated_batched", "gated_paced"] {
+        let options = StartOptions::new().queue("billing");
+        assert_blocked(rt.admit_start(name, json!({"k": "a"}), options), &row);
+    }
+    assert!(
+        rt.pending_starts().unwrap().is_empty(),
+        "a block holds nothing"
+    );
+    assert_blocked(rt.rerun(billed, SqliteRerunRequest::default()), &row);
+    assert_blocked(rt.fork(billed, WorkflowForkRequest::default()), &row);
+    assert_eq!(run_count(&rt, "gated_plain"), 2, "a block writes no run");
+    assert_eq!(run_count(&rt, "gated_waiting"), 0, "a block writes no run");
+
+    // A source on `default` passes the gate of `billing`.
+    let rerun = rt.rerun(plain, SqliteRerunRequest::default()).unwrap();
+    let fork = rt.fork(plain, WorkflowForkRequest::default()).unwrap();
+    rt.run_until_idle().await.unwrap();
+    assert_replays(&rt, rerun.exec_id, &infos()).await;
+    assert_replays(&rt, fork.new_exec_id, &infos()).await;
+}
+
+/// A schedule slot, a manual trigger and each backfill slot match the
+/// queue of the schedule, as the Postgres scheduler and routes do. A
+/// schedule on `default` still fires under a gate of `billing`.
+#[tokio::test]
+async fn the_schedule_producers_match_the_queue_of_the_schedule() {
+    let (mut rt, clock) = runtime(&infos());
+    let billed = WorkflowSchedule::new("gated_plain", Schedule::Interval(Duration::from_secs(60)))
+        .with_input(json!(7))
+        .with_queue_name("billing");
+    rt.upsert_schedule(&billed).unwrap();
+    let open = WorkflowSchedule::new("gated_other", Schedule::Interval(Duration::from_secs(60)))
+        .with_input(json!(8));
+    rt.upsert_schedule(&open).unwrap();
+    let row = gate(&mut rt, &on_queue("billing"), "billing down");
+
+    assert_blocked(rt.trigger_schedule("gated_plain", false, None), &row);
+    let at = |m: i64| Timestamp::from_millisecond(T0 + m * 60_000).unwrap();
+    let slots = vec![(at(1), at(1)), (at(2), at(2))];
+    let report = rt
+        .backfill_schedule(
+            "gated_plain",
+            &BackfillRequest::new(at(1), at(2), slots).by("ops", "api"),
+        )
+        .unwrap();
+    assert_eq!((report.dispatched, report.failed), (0, 2), "{report:?}");
+
+    clock.set(60_000);
+    rt.run_until_idle().await.unwrap();
+    assert_eq!(run_count(&rt, "gated_plain"), 0, "the gate holds the queue");
+    let decisions = rt
+        .list_schedule_decisions(&DecisionFilter::new().schedule_name("gated_plain"))
+        .unwrap();
+    assert_eq!(decisions.len(), 1, "{decisions:?}");
+    assert_eq!(decisions[0].reason_code, "admission_blocked");
+    assert_eq!(run_count(&rt, "gated_other"), 1, "the default queue fires");
+}
+
+/// Mirrors `throttle_gate_backoff_does_not_starve_ungated_keys`. A gate on
+/// one queue holds the throttle row of that queue and counts one block. The
+/// row of another queue fires in the same pass.
+#[tokio::test]
+async fn throttle_gate_backoff_does_not_starve_ungated_keys() {
+    let (mut rt, clock, spy) = spied();
+    for (key, queue) in [("gated", "gated-q"), ("open", "open-q")] {
+        let first = rt
+            .admit_start(
+                "gated_paced",
+                json!({ "k": key }),
+                queued(&format!("{key}-first"), queue),
+            )
+            .unwrap();
+        assert!(matches!(first, Admission::Started(_)), "{first:?}");
+        let held = rt
+            .admit_start(
+                "gated_paced",
+                json!({ "k": key }),
+                queued(&format!("{key}-starve"), queue),
+            )
+            .unwrap();
+        assert!(matches!(held, Admission::Throttled(_)), "{held:?}");
+    }
+    gate(&mut rt, &on_queue("gated-q"), "gated incident");
+
+    clock.set(2_000);
+    rt.run_until_idle().await.unwrap();
+    assert_eq!(throttle_rows(&rt), 1, "the gated row is held, not dropped");
+    assert_eq!(run_count(&rt, "gated_paced"), 3, "only the open row fires");
+    assert_eq!(
+        queue_of(&rt, "gated_paced", "open-starve").as_deref(),
+        Some("open-q")
+    );
+    assert_eq!(queue_of(&rt, "gated_paced", "gated-starve"), None);
+    assert_eq!(
+        spy.blocked(),
+        vec![("queue".to_string(), "gated incident".to_string())],
+        "exactly the gated row counts a block"
+    );
+}
+
+/// Mirrors `an_admission_gate_refuses_a_fork`. A fork is a fresh admission.
+/// A gate on the queue of its source refuses it.
+#[tokio::test]
+async fn an_admission_gate_refuses_a_fork() {
+    let (mut rt, _clock) = runtime(&infos());
+    let source = started(&mut rt, "gated_plain", queued("fork-src", "gate-q"));
+    rt.run_until_idle().await.unwrap();
+    let row = gate(&mut rt, &on_queue("gate-q"), "incident");
+    assert_blocked(rt.fork(source, WorkflowForkRequest::default()), &row);
+    assert_eq!(run_count(&rt, "gated_plain"), 1);
+}
+
+/// A DAG trigger runs on the declared queue of the DAG, else `default`, as
+/// the Postgres trigger does. A queue gate matches that queue.
+#[tokio::test]
+async fn a_dag_trigger_matches_the_queue_of_the_dag() {
+    let (mut rt, _clock) = runtime(&infos());
+    rt.register_activity(&gated_dag_step_info());
+    rt.register_dag(&__autumn_dag_info_gated_dag());
+    rt.register_dag(&__autumn_dag_info_gated_etl_dag());
+    let etl = gate(&mut rt, &on_queue("etl"), "etl down");
+    assert_blocked(rt.trigger_dag("gated_etl_dag", None), &etl);
+    let plain = rt.trigger_dag("gated_dag", None).unwrap();
+    rt.lift_admission_gate(etl.id.0, "ops").unwrap();
+
+    let default = gate(&mut rt, &on_queue("default"), "default down");
+    assert_blocked(rt.trigger_dag("gated_dag", None), &default);
+    let declared = rt.trigger_dag("gated_etl_dag", None).unwrap();
+    let queue = |exec: ExecutionId| {
+        rt.list_executions(&ExecutionFilter::default())
+            .unwrap()
+            .executions
+            .into_iter()
+            .find(|run| exec_of(run) == exec)
+            .and_then(|run| run.queue_name.value().cloned())
+    };
+    assert_eq!(queue(plain).as_deref(), Some("default"));
+    assert_eq!(queue(declared).as_deref(), Some("etl"));
 }

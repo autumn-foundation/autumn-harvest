@@ -1527,4 +1527,63 @@ mod tests {
             json!({ "ssn": new_secret })
         );
     }
+
+    /// A codec whose encode always fails, as a key service that is down
+    /// would.
+    struct DownEncoder;
+
+    impl autumn_harvest::payload_codec::PayloadCodec for DownEncoder {
+        fn codec_id(&self) -> &'static str {
+            "down-encoder"
+        }
+
+        fn encode(
+            &self,
+            _raw: &[u8],
+        ) -> Result<Vec<u8>, autumn_harvest::payload_codec::CodecError> {
+            Err(autumn_harvest::payload_codec::CodecError(
+                "the key service is down".to_owned(),
+            ))
+        }
+
+        fn decode(
+            &self,
+            encoded: &[u8],
+        ) -> Result<Vec<u8>, autumn_harvest::payload_codec::CodecError> {
+            Ok(encoded.to_vec())
+        }
+    }
+
+    /// Mirrors `a_patch_for_a_missing_schedule_reports_not_found_while_the_encoder_is_down`.
+    /// A missing row is an outcome, not a codec error. The in-place edit and
+    /// the operator override both answer 404.
+    #[test]
+    fn a_patch_for_a_missing_schedule_reports_not_found_while_the_encoder_is_down() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut runtime = autumn_harvest_sqlite::SqliteRuntime::open(dir.path().join("harvest.db"))
+            .expect("open");
+        let codecs = aead_column_codecs();
+        codecs
+            .register_key("down", std::sync::Arc::new(DownEncoder))
+            .expect("register");
+        codecs.set_active_key("down").expect("activate");
+        runtime.set_payload_codecs(codecs).expect("codecs");
+        runtime.register_workflow(&patched_info());
+        let request: PatchBody =
+            serde_json::from_value(json!({ "input": { "ssn": "cc-schedule-input-ssn-777" } }))
+                .expect("body");
+
+        let edit = edit_in_place(&mut runtime, "patched", uuid::Uuid::new_v4(), &request)
+            .expect_err("no schedule exists");
+        assert_eq!(edit.status(), StatusCode::NOT_FOUND, "{edit:?}");
+        let held = override_code(
+            &mut runtime,
+            "patched",
+            uuid::Uuid::new_v4(),
+            &request,
+            "ops",
+        )
+        .expect_err("no schedule exists");
+        assert_eq!(held.status(), StatusCode::NOT_FOUND, "{held:?}");
+    }
 }

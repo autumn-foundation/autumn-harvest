@@ -539,8 +539,21 @@ A lift of an unknown or lifted gate returns `false` and changes nothing.
 
 The gates are rows of the Harvest file, so a gate survives a reopen. Each
 start producer reads the active gates in its start transaction. The match
-is the Postgres `check_admission`. A run on this backend has the queue
-`default`. Its shard is the slot of a slot file, else 0. An `owner` gate
+is the Postgres `check_admission`. A `queue` gate matches the task queue
+of the new run, as Postgres matches the resolved queue of each producer:
+
+- A start, a signal-with-start, an update-with-start and a held start
+  take the queue of the call, else `default`. A batch item takes
+  `default`. A DAG trigger takes the declared queue of the DAG, else
+  `default`.
+- A rerun and a fork take the queue of their source.
+- A schedule slot, a manual trigger and a backfill slot take the queue of
+  the schedule.
+- A completion trigger and its outbox relay take the queue of the trigger.
+  A trigger with no queue takes the queue of the schedule of its target
+  type, else `default`. The target run gets the same queue.
+
+The shard is the slot of a slot file, else 0. An `owner` gate
 matches the `owner` of the workflow type, or of the DAG. The expiry uses
 the wall clock. The cap is `MAX_ACTIVE_GATES` active gates, and a blank
 reason is refused.
@@ -2276,7 +2289,10 @@ let run = rt.describe(started.exec_id)?;
   returns an existing run leaves its memo and its search attributes as they
   are.
 - **Continue-as-new and retry.** The successor keeps the memo and the
-  search attributes, as on Postgres.
+  search attributes, as on Postgres. The successor is a new write, so the
+  memo takes the copy rule of Postgres, `recode_column_for_copy`. With
+  column encoding on, a clear legacy memo is encoded, and an encoded memo
+  is wrapped once. A reset and a fork copy the memo under the same rule.
 
 Limits:
 
@@ -2427,7 +2443,12 @@ While writes encrypt, a cell in clear reads as a change, so the next upsert
 stores it encoded. A `PATCH` without an input keeps the stored envelope.
 
 A held start that does not decode moves back by 30 seconds and starts no
-run, as on Postgres. A full batch that does not decode stays buffered. A
+run, as on Postgres. A full batch that does not decode stays buffered, and
+its fire moves in to 30 seconds from the admission, as on Postgres. So a
+restored key does not wait for `max_wait`. A row that does not decode never
+holds up the next due row. An admission that only appends to a batch reads
+no header. A start that an admission gate refuses needs no encode, and a
+cancel batch job stores no payload, so neither needs the encoder. A
 signal batch job whose payload does not decode stays as it is. A schedule
 input that does not decode only logs a warning, so the pass goes on. Its
 slot stays due, and a restored key fires it.
@@ -3856,8 +3877,6 @@ Postgres applies the jitter of a retry policy, and this backend waits the
 base delay. `GET /admin/preflight` runs
 a subset of the Postgres checks. These gaps have no child issue yet, so they
 cite the epic.
-
-The `queue_name` of a completion trigger is accepted and ignored (#2948).
 
 ### The parity guard (issue #2942)
 

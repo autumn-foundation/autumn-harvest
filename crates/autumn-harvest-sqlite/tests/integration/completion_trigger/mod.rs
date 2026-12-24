@@ -413,6 +413,17 @@ impl Fixture {
             .unwrap()
     }
 
+    /// The stored task queue of `exec`.
+    fn queue_of(&self, exec: ExecutionId) -> String {
+        self.raw()
+            .query_row(
+                "SELECT queue_name FROM harvest_executions WHERE exec_id = ?1",
+                [exec.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
     /// The number of runs of `name`.
     fn runs_of(&self, name: &str) -> i64 {
         self.raw()
@@ -712,8 +723,8 @@ async fn the_drive_loop_runs_the_source_and_then_the_target() {
     f.assert_replays(target.exec).await;
 }
 
-/// Mirrors `test_trigger_with_custom_queue`. This backend has one queue
-/// (issue #2948), so the target runs on it. The trigger keeps its queue.
+/// Mirrors `test_trigger_with_custom_queue`. The target runs on the queue
+/// of its trigger, as on Postgres. The trigger keeps its queue.
 #[tokio::test]
 async fn a_trigger_with_a_custom_queue_still_starts_its_target() {
     let mut f = Fixture::new();
@@ -722,7 +733,8 @@ async fn a_trigger_with_a_custom_queue_still_starts_its_target() {
     let id = f.put(&trigger);
     let (source, _) = f.run("ct_source", json!({})).await;
 
-    assert!(f.target(id, source).is_some(), "the target started");
+    let target = f.target(id, source).expect("the target started");
+    assert_eq!(f.queue_of(target.exec), "custom-queue");
     let stored = f.rt.completion_triggers().unwrap();
     assert_eq!(stored[0].queue_name.as_deref(), Some("custom-queue"));
 }

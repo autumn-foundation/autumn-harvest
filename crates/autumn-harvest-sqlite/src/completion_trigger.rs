@@ -460,6 +460,9 @@ pub(crate) struct OutboxRow {
     pub(crate) max_workflow_input_bytes: u64,
     /// The tenant of the source run. The target run gets it.
     pub(crate) tenant: Option<String>,
+    /// The queue of the trigger. `None` makes the relay resolve the queue
+    /// of the target, as the Postgres relay does.
+    pub(crate) queue_name: Option<String>,
 }
 
 /// The values of a new outbox row.
@@ -486,6 +489,8 @@ pub(crate) struct NewOutboxRow<'a> {
     pub(crate) max_workflow_input_bytes: u64,
     /// The tenant of the source run.
     pub(crate) tenant: Option<&'a str>,
+    /// The queue of the trigger, if it names one.
+    pub(crate) queue_name: Option<&'a str>,
 }
 
 /// Write one outbox row. The row is due at once.
@@ -503,7 +508,7 @@ pub(crate) fn insert_outbox(
            target_shard, target_workflow_name, target_workflow_id, target_input, queue_name, \
            concurrency_key, concurrency_limit, priority, max_workflow_input_bytes, \
            created_at_us, tenant) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, ?11, ?12, ?13)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?14, ?8, ?9, ?10, ?11, ?12, ?13)",
     )?
     .execute(params![
         Uuid::new_v4().to_string(),
@@ -519,13 +524,14 @@ pub(crate) fn insert_outbox(
         i64::try_from(row.max_workflow_input_bytes).unwrap_or(i64::MAX),
         now_us,
         row.tenant,
+        row.queue_name,
     ])?;
     Ok(())
 }
 
 /// The columns of an outbox row, in the order of [`RawOutbox::read`].
 const OUTBOX_COLUMNS: &str = "id, source_exec_id, trigger_id, target_workflow_name, \
-     target_workflow_id, target_input, max_workflow_input_bytes, tenant \
+     target_workflow_id, target_input, max_workflow_input_bytes, tenant, queue_name \
      FROM harvest_completion_trigger_outbox";
 
 /// The text columns of one outbox row, before the parse.
@@ -538,6 +544,7 @@ struct RawOutbox {
     target_input: String,
     max_workflow_input_bytes: i64,
     tenant: Option<String>,
+    queue_name: Option<String>,
 }
 
 impl RawOutbox {
@@ -551,6 +558,7 @@ impl RawOutbox {
             target_input: row.get(5)?,
             max_workflow_input_bytes: row.get(6)?,
             tenant: row.get(7)?,
+            queue_name: row.get(8)?,
         })
     }
 
@@ -568,6 +576,7 @@ impl RawOutbox {
             target_input: serde_json::from_str(&self.target_input)?,
             max_workflow_input_bytes: u64::try_from(self.max_workflow_input_bytes).unwrap_or(0),
             tenant: self.tenant,
+            queue_name: self.queue_name,
         })
     }
 }

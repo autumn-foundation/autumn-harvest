@@ -2186,8 +2186,7 @@ impl PayloadCodecs {
     /// # Errors
     ///
     /// [`HarvestError`] when the codec fails to encode the decoded value.
-    #[cfg(feature = "db")]
-    pub(crate) fn recode_column_for_copy(&self, stored: &Value) -> HarvestResult<Value> {
+    pub fn recode_column_for_copy(&self, stored: &Value) -> HarvestResult<Value> {
         // Read the switch once. A concurrent flip must not leave a decoded
         // value to be stored in clear.
         if !self.column_encoding() {
@@ -2209,8 +2208,7 @@ impl PayloadCodecs {
     /// # Errors
     ///
     /// As [`PayloadCodecs::recode_column_for_copy`].
-    #[cfg(feature = "db")]
-    pub(crate) fn recode_column_opt_for_copy(
+    pub fn recode_column_opt_for_copy(
         &self,
         stored: Option<&Value>,
     ) -> HarvestResult<Option<Value>> {

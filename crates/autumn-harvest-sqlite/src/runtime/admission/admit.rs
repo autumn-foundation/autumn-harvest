@@ -298,9 +298,11 @@ impl SqliteRuntime {
         }
         let now = (self.now_fn)().as_millisecond();
         // A debounce and a batch fire later with no gate, so the gate binds
-        // here, as at the Postgres start route.
+        // here, as at the Postgres start route. The run takes the queue of
+        // the call.
         if debounce_key.is_some() || batch_key.is_some() {
-            super::gate::check_in!(self, &self.conn, workflow_name, policy.owner)?;
+            let queue = super::gate::run_queue(options.queue.as_deref());
+            super::gate::check_in!(self, &self.conn, workflow_name, queue, policy.owner)?;
         }
         if let (Some(debounce), Some(key)) = (policy.debounce, debounce_key) {
             return self.admit_debounced(workflow_name, &input, options, &key, debounce, now);
@@ -493,9 +495,10 @@ impl SqliteRuntime {
             });
         }
         let pending_count = batch.payloads.len();
+        let full = pending_count >= policy.max_size;
         // A flush that does not decode stays buffered, as on Postgres. The
         // fire pass then moves the row back.
-        let flush = if pending_count >= policy.max_size {
+        let flush = if full {
             open_batch_inputs(&tx, &batch)
                 .inspect_err(|error| {
                     tracing::warn!(
@@ -522,6 +525,13 @@ impl SqliteRuntime {
             Some(outcome.exec_id)
         } else {
             deferred::put_batch(&tx, workflow_name, &key, &batch, policy.max_size, now)?;
+            if full {
+                // A full batch that does not decode gets a short deadline, as
+                // on Postgres. So a restored key does not wait for max_wait.
+                let retry_at = now.saturating_add(UNDECODABLE_REFIRE_BACKOFF_MS);
+                deferred::pull_in_batch(&tx, workflow_name, &key, retry_at)?;
+                batch.fire_at = batch.fire_at.min(retry_at);
+            }
             None
         };
         tx.commit()?;
@@ -576,7 +586,7 @@ impl SqliteRuntime {
         // A fresh admission meets the gate before it takes a token or holds
         // a row. A retry of a held start finds its row above. The fire
         // checks the gate again.
-        self.check_gate(workflow_name)?;
+        self.check_gate(workflow_name, options.queue.as_deref())?;
         if key.len() > THROTTLE_KEY_MAX_BYTES {
             return Err(key_too_long("throttle", key, THROTTLE_KEY_MAX_BYTES));
         }
@@ -786,18 +796,23 @@ impl SqliteRuntime {
             }
         };
         let tx = self.conn.transaction()?;
-        // The fire meets the gate, as the Postgres throttle scanner does. A
-        // matching gate holds the row for a later fire and drops nothing. A
-        // store that does not answer gives the gates of its last good read.
+        // The fire meets the gate on the queue of the held start, as the
+        // Postgres throttle scanner does. A matching gate holds the row for
+        // a later fire and drops nothing. A store that does not answer gives
+        // the gates of its last good read.
         let owner = self
             .workflow_policies
             .get(&row.workflow_name)
             .and_then(|p| p.admission().owner);
+        let run = super::gate::NewRun {
+            workflow_name: &row.workflow_name,
+            queue: super::gate::run_queue(held.1.queue.as_deref()),
+            owner,
+        };
         let gate = super::gate::blocking_gate(
             &tx,
             super::gate::gate_source!(self),
-            &row.workflow_name,
-            owner,
+            run,
             super::gate::OnUnread::Proceed,
         )?;
         if let Some(gate) = gate {

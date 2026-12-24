@@ -4740,6 +4740,59 @@ async fn a_front_gate_blocks_a_front_start_in_a_slot_file() {
     fleet_of(&client).database_fleet().close_all().await;
 }
 
+/// A queue gate that a front sets matches the queue of a front start whose
+/// run lands in a slot file. A gate on `billing` refuses a start on
+/// `billing` and admits one on `default`. A gate on `default` admits a
+/// start on `billing`. A Postgres shard matches the queue of its start the
+/// same way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_queue_gate_matches_the_queue_of_a_front_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    drive_every_slot(&client).await;
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let gate = json!({ "scope_kind": "queue", "scope_value": "billing", "reason": "billing down" });
+    let created = front.call("POST", "/harvest/admin/gates", &gate);
+    assert_eq!(created.0, 201, "{created:?}");
+    let id = created.1["id"].as_str().expect("a gate id").to_owned();
+
+    let path = "/harvest/workflows/conn_flow/start";
+    let billed = id_on("conn_flow", ShardId::new(8192), "front-billing");
+    let billing = json!({ "workflow_id": billed, "input": null, "queue": "billing" });
+    assert_eq!(
+        front.call("POST", path, &billing),
+        (
+            503,
+            json!({ "error": "admission blocked", "gate_id": id, "reason": "billing down" })
+        ),
+        "the front start on billing meets the gate"
+    );
+    let open = id_on("conn_flow", ShardId::new(8192), "front-default");
+    let passed = front.call("POST", path, &json!({ "workflow_id": open, "input": null }));
+    assert_eq!(passed.0, 201, "a default start passes: {passed:?}");
+    assert_eq!(
+        front.call(
+            "DELETE",
+            &format!("/harvest/admin/gates/{id}"),
+            &Value::Null
+        ),
+        (200, json!({ "lifted": true }))
+    );
+
+    let gate = json!({ "scope_kind": "queue", "scope_value": "default", "reason": "default down" });
+    let created = front.call("POST", "/harvest/admin/gates", &gate);
+    assert_eq!(created.0, 201, "{created:?}");
+    let freed = front.call("POST", path, &billing);
+    assert_eq!(freed.0, 201, "a billing start passes: {freed:?}");
+    let exec: ExecutionId = freed.1["execution_id"]
+        .as_str()
+        .expect("an id")
+        .parse()
+        .unwrap();
+    assert_eq!(exec.shard(), ShardId::new(8192));
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
 /// A front creates, fills and deletes a calendar in the file of the driver
 /// process. Each answer is that of the driver process, refusals included.
 #[tokio::test(flavor = "multi_thread")]

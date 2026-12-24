@@ -36,6 +36,9 @@ pub struct ActivityAttempt {
 
 // ── Executions ───────────────────────────────────────────────────────────────
 
+/// The task queue of a run with no queue, the Postgres column default.
+pub const DEFAULT_QUEUE: &str = "default";
+
 /// The timeout and retry settings of one run (issue #2029).
 ///
 /// The start freezes them on the row. A successor gets them from its
@@ -187,10 +190,10 @@ impl RunConfig {
         }
     }
 
-    /// The queue of the run. A config with no queue runs on `default`, the
-    /// Postgres column default.
+    /// The queue of the run. A config with no queue runs on
+    /// [`DEFAULT_QUEUE`], the Postgres column default.
     pub fn queue(&self) -> &str {
-        self.queue_name.as_deref().unwrap_or("default")
+        self.queue_name.as_deref().unwrap_or(DEFAULT_QUEUE)
     }
 
     /// The stored build of the run. `None` for a run that any build runs,
@@ -1190,6 +1193,10 @@ pub fn set_start_fields(
 /// concurrency and quota keys, the completion-callback targets and the
 /// context headers. A continue-as-new and a workflow
 /// retry are the same logical run, as on Postgres.
+///
+/// The successor is a new write, so the memo takes the shared copy rule of
+/// Postgres. A clear legacy memo is encoded, and an encoded memo is wrapped
+/// once.
 pub fn copy_inherited_fields(
     conn: &Connection,
     from: ExecutionId,
@@ -1199,8 +1206,9 @@ pub fn copy_inherited_fields(
         "UPDATE harvest_executions SET \
            (memo, search_attrs, schedule_name, concurrency_key, quota_key, \
             schedule_origin, scheduled_for, completion_callbacks, context_headers) = \
-           (SELECT memo, search_attrs, schedule_name, concurrency_key, quota_key, \
-                   schedule_origin, scheduled_for, completion_callbacks, context_headers \
+           (SELECT harvest_recode_column(memo), search_attrs, schedule_name, concurrency_key, \
+                   quota_key, schedule_origin, scheduled_for, completion_callbacks, \
+                   context_headers \
               FROM harvest_executions WHERE exec_id = ?1) \
          WHERE exec_id = ?2",
     )?
