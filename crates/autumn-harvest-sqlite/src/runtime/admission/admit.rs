@@ -258,6 +258,10 @@ impl SqliteRuntime {
         self.refresh_own_run_defaults();
         let (input, options) = capped_start(input, options)?;
         self.check_registered(workflow_name)?;
+        // A committed key returns its run before each fresh-start check.
+        if let Some(outcome) = self.replayed_start(workflow_name, &options)? {
+            return Ok(Admission::Started(outcome));
+        }
         check_options(&options)?;
         self.check_start(workflow_name, &input)?;
         let policy = self
@@ -348,6 +352,9 @@ impl SqliteRuntime {
         self.refresh_own_run_defaults();
         let (input, options) = capped_start(input, options)?;
         self.check_registered(workflow_name)?;
+        if let Some(outcome) = self.replayed_start(workflow_name, &options)? {
+            return Ok(outcome);
+        }
         check_options(&options)?;
         self.check_start(workflow_name, &input)?;
         self.start_now(workflow_name, input, options, false)

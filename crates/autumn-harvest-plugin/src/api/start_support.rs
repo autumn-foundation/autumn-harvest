@@ -336,7 +336,8 @@ pub(super) async fn probe_committed_start_replay(
         .await
         .optional()
         .ok()??;
-    if tenant.is_some() && dup_tenant.as_deref() != tenant {
+    // The shared tenant rule of both backends. The SQLite probe reads it too.
+    if autumn_harvest::tenant::crosses_tenant(tenant, dup_tenant.as_deref()) {
         return None;
     }
     // Best-effort dedup audit. This is an intentional asymmetry with the fresh-start

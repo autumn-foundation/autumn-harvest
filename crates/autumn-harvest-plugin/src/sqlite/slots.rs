@@ -882,7 +882,12 @@ pub async fn start_slot_file(
     if workflow_id == Some("") {
         return None;
     }
-    let key = input.and_then(|input| deferred_key(info, input));
+    // A keyed start never defers, so its key or its id picks the file, as
+    // `plan_start_shard` does on Postgres. A retry after a new deferral
+    // policy then reaches the file of its claim.
+    let key = input
+        .filter(|_| idempotency_key.is_none())
+        .and_then(|input| deferred_key(info, input));
     let shard = key.map_or_else(
         || start_slot(router, workflow_name, workflow_id, idempotency_key),
         |key| router.pick_for_new_workflow(workflow_name, &key),

@@ -2220,7 +2220,12 @@ pub(super) async fn start(
     {
         return Ok(response);
     }
-    let request: SqliteStartBody = optional_body(&body)?;
+    let tenant = verified.map(|axum::Extension(tenant)| tenant.as_str().to_owned());
+    let request =
+        match start_body(&state, &headers, &workflow_name, tenant.as_deref(), &body).await? {
+            Ok(request) => request,
+            Err(replayed) => return Ok(replayed),
+        };
     let handle = state.handle()?;
     // The `Idempotency-Key` header wins over the body field. Both pass the
     // Postgres checks, so an empty, long or reserved key is a `400` (issue
@@ -2248,6 +2253,13 @@ pub(super) async fn start(
             .refuse(&state, &headers, &workflow_name, summary)
             .await;
         return Err(error);
+    }
+    // A retry of a committed keyed start returns its run before each check
+    // of a fresh start, as the Postgres committed-replay probe does. A
+    // later deployment can tighten a check, and the retry creates no work.
+    let replay = Replay::new(&handle, &workflow_name, tenant.as_deref());
+    if let Some(response) = replay.reply(&state, &headers, &audit).await {
+        return Ok(response);
     }
     if let Err(response) = crate::api::reject_empty_workflow_id(request.workflow_id.as_deref()) {
         let summary = "empty workflow_id";
@@ -2294,7 +2306,7 @@ pub(super) async fn start(
     options.queue = request.queue;
     // The binding layer sets the verified tenant, and the new run keeps it.
     // The body cannot set a tenant (issue #1977).
-    options.tenant = verified.map(|axum::Extension(tenant)| tenant.as_str().to_owned());
+    options.tenant = tenant;
     // The route records the `api` source, as the Postgres start route does.
     // A held start keeps it until its fire.
     options.start_source = Some(autumn_harvest::StartSource::Api);
@@ -2307,6 +2319,92 @@ pub(super) async fn start(
         audit.write(&state, &headers, &row).await;
     }
     Ok(admitted_reply(&workflow_name, admitted, keyed))
+}
+
+/// The body of a start request.
+///
+/// A body that does not parse still replays the committed run of its
+/// header key, as on Postgres. Only the header can name the key of a
+/// malformed body. `Ok(Err)` holds the answer of that replay. `Err` is the
+/// body error.
+async fn start_body(
+    state: &ApiState,
+    headers: &axum::http::HeaderMap,
+    workflow_name: &str,
+    tenant: Option<&str>,
+    body: &Bytes,
+) -> Result<Result<SqliteStartBody, Response>, AutumnError> {
+    let error = match optional_body(body) {
+        Ok(request) => return Ok(Ok(request)),
+        Err(error) => error,
+    };
+    let (Ok(handle), Ok(Some(key))) = (
+        state.handle(),
+        crate::api::extract_start_idempotency_header_key(headers),
+    ) else {
+        return Err(error);
+    };
+    let audit = WriteAudit {
+        operation: autumn_harvest::audit::OP_WORKFLOW_START,
+        route: START_ROUTE,
+        key: Some(&key),
+    };
+    let replay = Replay::new(&handle, workflow_name, tenant);
+    replay
+        .reply(state, headers, &audit)
+        .await
+        .map(Err)
+        .ok_or(error)
+}
+
+/// The committed-replay read of one keyed start request.
+struct Replay<'a> {
+    handle: &'a HarvestSqlite,
+    workflow_name: &'a str,
+    /// The verified tenant of the caller. A claim on a run of another
+    /// tenant is a miss.
+    tenant: Option<&'a str>,
+}
+
+impl<'a> Replay<'a> {
+    const fn new(
+        handle: &'a HarvestSqlite,
+        workflow_name: &'a str,
+        tenant: Option<&'a str>,
+    ) -> Self {
+        Self {
+            handle,
+            workflow_name,
+            tenant,
+        }
+    }
+
+    /// The `200` answer of a live claim of the key of `audit`, with its
+    /// `succeeded` audit row. `None` on a miss, or for a request with no
+    /// key.
+    ///
+    /// A failed read is a miss, as on Postgres. The start then runs every
+    /// check, and its own transaction reads the claim again.
+    async fn reply(
+        &self,
+        state: &ApiState,
+        headers: &axum::http::HeaderMap,
+        audit: &WriteAudit<'_>,
+    ) -> Option<Response> {
+        let mut options = StartOptions::new();
+        options.idempotency_key = Some(audit.key?.to_owned());
+        options.tenant = self.tenant.map(str::to_owned);
+        let started = self
+            .handle
+            .replayed_start(self.workflow_name, &options)
+            .await
+            .ok()??;
+        let admitted = Ok(super::driver::Admitted::replayed(started));
+        if let Some(row) = start_row(self.workflow_name, &admitted) {
+            audit.write(state, headers, &row).await;
+        }
+        Some(admitted_reply(self.workflow_name, admitted, true))
+    }
 }
 
 /// Start a run, or hold it, and answer the Postgres start response.

@@ -2437,3 +2437,29 @@ Postgres tests `erasing_a_copied_history_leaves_the_child_of_its_source`,
 `erasing_a_parent_ignores_a_legacy_child_id_that_names_no_shard`,
 `erasing_a_parent_reaches_the_live_copy_of_a_rebalanced_child` and
 `erasing_a_rebalanced_parent_reaches_its_child_on_the_shard_of_its_id`.
+
+A retry of a committed keyed start on SQLite now gets its run before each
+check of a fresh start, as on Postgres. Before, the plugin checked the
+input schema first, and the runtime checked the input cap and the
+admission options first. So a retry after a deployment that tightened a
+check failed, and the claim did not protect it. `SqliteRuntime::replayed_start`
+reads the live claim. `start_workflow_with_options`, `admit_start` and
+`start_workflow_undeferred` call it after the type lookup. The start route
+reads it before the empty id, reuse policy and callback checks, and a
+header key replays a malformed body too. `HarvestSqlite::admit` and
+`HarvestSqlite::start` read it before the schema check. A front forwards
+the read to the driver of the file. A claim on a run of another tenant is
+a miss, as on Postgres, and both backends now share
+`autumn_harvest::tenant::crosses_tenant` for that rule. A keyed start in
+slot mode goes to the file of its key or its id. New SQLite tests
+`a_committed_key_replays_after_its_type_tightens`,
+`a_crossed_tenant_retry_is_refused_after_its_type_tightens`,
+`a_key_past_its_window_meets_the_tightened_type`,
+`keyed_replay_bypasses_input_schema_validation`,
+`keyed_replay_bypasses_callback_validation`,
+`keyed_replay_against_a_throttled_workflow_dedups`,
+`a_committed_key_replays_after_a_redeploy_tightens_the_type`,
+`header_key_replay_survives_a_malformed_body`,
+`a_keyed_retry_replays_on_its_slot_file_before_the_input_schema` and
+`a_front_keyed_retry_replays_before_the_input_schema`. New Postgres test
+`committed_replay_dedupes_despite_an_input_cap_lowered_since_the_original_delivery`.

@@ -2099,6 +2099,62 @@ async fn committed_replay_dedupes_despite_a_debounce_policy_gained_since_the_ori
     assert_eq!(execution_row_count(&mut fresh, order_id).await, 1);
 }
 
+/// A retry of a committed keyed start dedupes after the per-type input cap
+/// falls. The first client raises the cap of `t763_plain_workflow` over the
+/// global cap. The second client keeps the global cap, which the same input
+/// exceeds. The cap governs a fresh start only. The SQLite twin is
+/// `a_committed_key_replays_after_its_type_tightens`.
+#[tokio::test]
+async fn committed_replay_dedupes_despite_an_input_cap_lowered_since_the_original_delivery() {
+    let (database_url, _container) = setup_database().await;
+    let key = "checkout-cap-drift-1";
+    let order_id = "order-cap-drift-1";
+    let input = serde_json::json!({
+        "order_id": order_id,
+        "amount_cents": 1,
+        "blob": "x".repeat(3 * 1024 * 1024),
+    });
+    let start = async |client: WorkflowHandleClient, input: serde_json::Value| {
+        let mut conn = connect(&database_url).await;
+        Box::pin(conn.transaction::<_, HarvestError, _>(async move |conn| {
+            client
+                .start_workflow_transactional(
+                    conn,
+                    "t763_plain_workflow",
+                    order_id,
+                    input,
+                    TransactionalStartOptions::new().with_idempotency_key(key),
+                )
+                .await
+        }))
+        .await
+    };
+
+    let raised = autumn_harvest::info::WorkflowInfo {
+        max_input_bytes: Some(4 * 1024 * 1024),
+        ..t763_plain_workflow_info()
+    };
+    let raised_client =
+        WorkflowHandleClient::single(build_pool(&database_url), database_url.clone())
+            .with_workflows(vec![raised]);
+    let first = start(raised_client, input.clone())
+        .await
+        .expect("the first keyed start fits the raised cap");
+    assert!(first.created);
+
+    let global_client =
+        WorkflowHandleClient::single(build_pool(&database_url), database_url.clone())
+            .with_workflows(vec![t763_plain_workflow_info()]);
+    let retry = start(global_client, input)
+        .await
+        .expect("the retry dedupes, and the lower cap governs a fresh start only");
+    assert_eq!(retry.exec_id, first.exec_id);
+    assert!(!retry.created);
+
+    let mut fresh = connect(&database_url).await;
+    assert_eq!(execution_row_count(&mut fresh, order_id).await, 1);
+}
+
 /// Bug (2): the idempotency dedup window must be the CLIENT's configured
 /// [`WorkflowHandleClient::with_start_idempotency_window`], not the hardcoded
 /// `DEFAULT_START_IDEMPOTENCY_WINDOW` (24h). The test backdates the

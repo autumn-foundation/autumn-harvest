@@ -614,9 +614,13 @@ impl HarvestSqlite {
         input: Value,
         options: StartOptions,
     ) -> Result<Started<StartOutcome>, HarvestSqliteError> {
-        self.validate_input(workflow_name, &input)
-            .map_err(HarvestSqliteError::InvalidInput)?;
         if let Some(front) = &self.inner.front {
+            // The driver of the file checks a keyed input after its claim
+            // read, so the front sends a keyed start unchecked.
+            if options.idempotency_key.is_none() {
+                self.validate_input(workflow_name, &input)
+                    .map_err(HarvestSqliteError::InvalidInput)?;
+            }
             return front
                 .started(
                     workflow_name,
@@ -626,6 +630,11 @@ impl HarvestSqlite {
                 )
                 .await;
         }
+        if let Some(started) = self.replayed_start(workflow_name, &options).await? {
+            return Ok(started);
+        }
+        self.validate_input(workflow_name, &input)
+            .map_err(HarvestSqliteError::InvalidInput)?;
         let workflow_name = workflow_name.to_owned();
         Ok(self
             .call(|reply| Command::Start {
@@ -667,11 +676,19 @@ impl HarvestSqlite {
         input: Value,
         options: StartOptions,
     ) -> Result<Admitted, HarvestSqliteError> {
-        self.validate_input(workflow_name, &input)
-            .map_err(HarvestSqliteError::InvalidInput)?;
         if let Some(front) = &self.inner.front {
+            // As in `start_with_state`, the driver checks a keyed input.
+            if options.idempotency_key.is_none() {
+                self.validate_input(workflow_name, &input)
+                    .map_err(HarvestSqliteError::InvalidInput)?;
+            }
             return front.admitted(workflow_name, input, options).await;
         }
+        if let Some(started) = self.replayed_start(workflow_name, &options).await? {
+            return Ok(Admitted::replayed(started));
+        }
+        self.validate_input(workflow_name, &input)
+            .map_err(HarvestSqliteError::InvalidInput)?;
         let workflow_name = workflow_name.to_owned();
         Ok(self
             .call(|reply| Command::Admit {
@@ -681,6 +698,34 @@ impl HarvestSqlite {
                 reply,
             })
             .await??)
+    }
+
+    /// The run of a live claim of the key in `options`, for a retry of a
+    /// committed keyed start. `None` for a start with no key.
+    ///
+    /// A retry creates no new work, so it skips the checks of a fresh
+    /// start: the input schema, the input cap and the admission options.
+    /// The Postgres start route reads its claim first for the same reason.
+    /// A claim on a run of another tenant is a miss. On a front, the driver
+    /// of the file answers the read.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of the read, or [`HarvestSqliteError::Stopped`].
+    pub(crate) async fn replayed_start(
+        &self,
+        workflow_name: &str,
+        options: &StartOptions,
+    ) -> Result<Option<Started<StartOutcome>>, HarvestSqliteError> {
+        let Some(key) = options.idempotency_key.clone() else {
+            return Ok(None);
+        };
+        self.forward(super::forwarded::ReplayStart {
+            workflow_name: workflow_name.to_owned(),
+            key,
+            tenant: options.tenant.clone(),
+        })
+        .await
     }
 
     /// Return the newest run of the key in `options`, in any state, or else
@@ -2085,6 +2130,26 @@ impl axum::extract::FromRequestParts<AppState> for HarvestSqlite {
                     )
                 }),
         )
+    }
+}
+
+impl Admitted {
+    /// The admission of a keyed retry that [`HarvestSqlite::replayed_start`]
+    /// answered. The start route answers it as a deduplicated start.
+    pub(crate) fn replayed(started: Started<StartOutcome>) -> Self {
+        let Started {
+            outcome,
+            state,
+            workflow_id,
+        } = started;
+        Self {
+            admission: Admission::Started(outcome),
+            started: Some(Started {
+                outcome: outcome.exec_id,
+                state,
+                workflow_id,
+            }),
+        }
     }
 }
 

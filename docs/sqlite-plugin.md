@@ -2455,8 +2455,26 @@ comes with a different workflow id each time can then reach two files.
 A front sends the key with the start through the control inbox, and the
 driver of the file claims it.
 
-On this backend the plugin checks the input schema of a keyed retry before
-the dedup. Postgres answers a committed key first.
+A committed key answers its run before each check of a fresh start, as
+the Postgres committed-replay probe does. The route reads the claim after
+the key check and the type lookup. So a retry still gets its run after a
+later deployment adds an input schema, lowers the input cap or adds a
+throttle. A retry with a completion callback target that the policy now
+refuses, an empty `workflow_id` or a bad reuse policy gets its run too. A
+retry with the `Idempotency-Key` header and a body that does not parse
+gets its run as well. The answer is `200` with `deduplicated: true`, and
+the audit row is a `succeeded` start. `HarvestSqlite::admit` and
+`HarvestSqlite::start` read the claim before the schema check too. A
+front sends the read to the driver of the file. It sends a keyed start
+without its own schema check, and the driver checks the input after its
+claim read. A claim on a run of another tenant is a miss:
+the start meets every check, and the tenant check refuses it. The start
+transaction reads the claim again, so two first starts of one key still
+give one run.
+
+In slot mode a keyed start goes to the file of its key or its id, never
+to the file of a debounce or a batch key. So a retry reaches the file of
+its claim after a deferral option is added.
 
 ### Activity routes
 
