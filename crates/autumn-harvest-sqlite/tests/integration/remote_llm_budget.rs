@@ -4,8 +4,8 @@
 //! The decider freezes the type of a child that it starts, and it decides
 //! each cycle of that child. The LLM caps of the type then come from the
 //! decider too. The admission of each remote step reads the spend of the
-//! run in the file of the run, and it checks that spend against these
-//! caps. So a remote step past a cap is refused, as an inline step is.
+//! run in the file of the run. It checks that spend against these caps.
+//! So a remote step past a cap is refused, as an inline step is.
 //!
 //! The inline twins are `admission::llm_budget::a_child_run_budget_stops_its_llm_steps`
 //! and `a_child_cost_budget_stops_its_llm_steps`. The Postgres twin is
