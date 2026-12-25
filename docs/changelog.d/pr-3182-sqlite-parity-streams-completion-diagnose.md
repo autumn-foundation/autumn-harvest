@@ -2688,3 +2688,15 @@ proves it. Tests in the SQLite `integration` suite:
 and `a_market_publish_that_defers_a_task_records_a_throttle`. The runtime
 tests of `rate_gauges` cover the sum of the gauge board. The Postgres twin
 is `a_cross_shard_child_with_an_oversized_quota_key_fails_the_parent`.
+
+**A remote result that settles again starts and refunds once.** The
+settle of a remote activity result committed the start of the attempt
+before its finalize. A finalize that failed left the task `RUNNING`, and the
+market settled the same result again. Each try then added one more
+`ActivityStarted`, and a short circuit gave back its rate token once more.
+The start, the refund and the last heartbeat now commit in the finalize
+transaction. A Postgres worker writes the start once, in the start
+transaction of its claim, and never settles one claim twice. Tests in the
+SQLite `integration` suite:
+`a_short_circuit_settle_that_fails_twice_starts_and_refunds_once` and
+`a_completion_settle_that_fails_twice_starts_once`.
