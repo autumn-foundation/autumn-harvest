@@ -36,6 +36,23 @@ use super::schedule_activity::{ScheduleCall, frozen_activity};
 use super::support::drive_span_meta;
 use super::task_timeout::under_budget;
 
+/// The runs that hold a concurrency slot, see
+/// [`slot_holders`](Decisions::slot_holders).
+pub(super) struct SlotHolders {
+    /// The runs with a decision in flight. They hold the slot while open.
+    pub(super) in_flight: Vec<String>,
+    /// The runs with a held verdict or an admitted local activity. They
+    /// hold the slot while `RUNNING`.
+    pub(super) running: Vec<String>,
+}
+
+impl SlotHolders {
+    /// Whether no run holds a slot.
+    pub(super) const fn is_empty(&self) -> bool {
+        self.in_flight.is_empty() && self.running.is_empty()
+    }
+}
+
 /// What a decision read: the tail seq, the planned events and the cancel
 /// request. A verdict applies only while the run still shows all three.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,18 +152,35 @@ impl Decisions {
         self.outbox.retain(|decision| decision.exec_id != exec);
     }
 
-    /// The runs other than `exec` that hold a concurrency slot: a published
-    /// decision or an admitted local activity. `None` when `exec` holds
-    /// one itself.
-    pub(super) fn slot_holders(&self, exec: ExecutionId) -> Option<Vec<String>> {
-        let holders = self.outstanding.keys().chain(self.admitted.keys());
-        if holders.clone().any(|held| *held == exec) {
+    /// The runs other than `exec` that hold a concurrency slot. `None`
+    /// when `exec` holds one itself.
+    ///
+    /// A decision in flight holds the slot of a run in any open state, as
+    /// a claimed Postgres workflow task does. A verdict that waits for the
+    /// resume of its run and an admitted local activity hold it only while
+    /// the run is `RUNNING`. A paused Postgres run holds no claimed task.
+    pub(super) fn slot_holders(&self, exec: ExecutionId) -> Option<SlotHolders> {
+        if self.outstanding.contains_key(&exec) || self.admitted.contains_key(&exec) {
             return None;
         }
-        let mut ids: Vec<String> = holders.map(ToString::to_string).collect();
-        ids.sort_unstable();
-        ids.dedup();
-        Some(ids)
+        let ids = |runs: Vec<&ExecutionId>| {
+            let mut ids: Vec<String> = runs.into_iter().map(ToString::to_string).collect();
+            ids.sort_unstable();
+            ids
+        };
+        let (held, in_flight): (Vec<_>, Vec<_>) = self
+            .outstanding
+            .iter()
+            .partition(|(_, outstanding)| outstanding.held);
+        let running = held
+            .into_iter()
+            .map(|(run, _)| run)
+            .chain(self.admitted.keys())
+            .collect();
+        Some(SlotHolders {
+            in_flight: ids(in_flight.into_iter().map(|(run, _)| run).collect()),
+            running: ids(running),
+        })
     }
 
     /// Put back the decision of a verdict that did not settle, so that the
@@ -223,6 +257,9 @@ pub(super) struct Outstanding {
     /// The batch of a verdict whose settle committed it and then failed.
     /// The next try appends only the local attempts that history lacks.
     resume: Option<Resume>,
+    /// Whether the verdict came back and waits for the resume of its
+    /// paused run. No decider then holds the decision.
+    held: bool,
 }
 
 /// What the settle of a verdict read before its batch committed.
@@ -498,6 +535,7 @@ impl SqliteRuntime {
                 key,
                 beat: None,
                 resume: None,
+                held: false,
             },
         );
         Ok(RunState::WaitingDelivery)
@@ -1099,7 +1137,10 @@ impl SqliteRuntime {
             }
         };
         if state == crate::pause::PAUSED_STATE {
-            self.remote_decisions.keep(outstanding);
+            self.remote_decisions.keep(Outstanding {
+                held: true,
+                ..outstanding
+            });
             return Ok(false);
         }
         if state != "RUNNING" {
@@ -1144,6 +1185,7 @@ impl SqliteRuntime {
             Ok(Settled::Done(state)) => Ok(Some(state)),
             Ok(Settled::Stale) => Ok(None),
             Ok(Settled::Held) => {
+                outstanding.held = true;
                 self.remote_decisions.keep(outstanding);
                 Ok(None)
             }
@@ -1627,6 +1669,7 @@ impl SqliteRuntime {
             key,
             beat: None,
             resume: None,
+            held: false,
         });
         Ok(true)
     }

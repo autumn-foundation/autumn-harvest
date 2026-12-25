@@ -551,6 +551,8 @@ CREATE TABLE IF NOT EXISTS harvest_executions (
                                            -- NULL = not a scheduled run.
     concurrency_key TEXT,                  -- the resolved concurrency key. A
                                            -- successor copies it. NULL = no key.
+    concurrency_limit INTEGER,             -- the limit of the type for the key.
+                                           -- A remote decision counts against it.
     quota_key TEXT,                        -- the resolved quota key. A successor
                                            -- copies it. NULL = no key.
     paused_at INTEGER,                     -- the pause time in epoch microseconds.
@@ -2502,7 +2504,7 @@ fn add_schedule_origin_columns(conn: &Connection) -> SqliteResult<()> {
 /// Add the admission keys of a run, and their indexes, to an older file.
 ///
 /// A run stores its concurrency and quota keys, so an admission counts the
-/// open runs of a key.
+/// open runs of a key. It stores the concurrency limit of its type too.
 fn add_admission_keys(conn: &Connection) -> SqliteResult<()> {
     for column in ["concurrency_key", "quota_key"] {
         add_column_if_absent(
@@ -2512,6 +2514,12 @@ fn add_admission_keys(conn: &Connection) -> SqliteResult<()> {
             &format!("ALTER TABLE harvest_executions ADD COLUMN {column} TEXT"),
         )?;
     }
+    add_column_if_absent(
+        conn,
+        "harvest_executions",
+        "concurrency_limit",
+        "ALTER TABLE harvest_executions ADD COLUMN concurrency_limit INTEGER",
+    )?;
     conn.execute_batch(ADMISSION_KEY_INDEXES)?;
     Ok(())
 }

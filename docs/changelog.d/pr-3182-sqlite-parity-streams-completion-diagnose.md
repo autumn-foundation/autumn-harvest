@@ -2823,3 +2823,13 @@ local activity keeps the slot until its body settles. A full key publishes
 no decision and runs no inline cycle. A settle, a cut claim and a closed
 run free the slot. The SQLite tests are in `remote_decision_concurrency.rs`.
 The Postgres twins are in `workflow_task_key_gate_db_tests.rs`.
+
+The SQLite decision slot of a concurrency key now holds on each driver
+and frees on a pause. Each run stores the limit of its type with its key,
+and a remote verdict freezes the limit of a child type. So a driver that
+does not register the child type still applies the limit. A paused run
+holds its slot only while a decider holds its decision. Before, a paused
+run with an admitted local activity or a held verdict blocked its key
+until the resume. The SQLite tests are in `remote_decision_concurrency.rs`.
+The Postgres twins are `two_workflow_tasks_of_one_key_never_run_at_once`
+and `a_paused_run_holds_no_slot_after_its_task`.

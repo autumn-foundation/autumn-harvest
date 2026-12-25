@@ -413,6 +413,7 @@ impl FrozenRun {
             quota_key: self.quota_key.clone(),
             quota: self.quota,
             quota_key_refusal: self.quota_key_refusal,
+            concurrency_limit: self.concurrency.map(|concurrency| concurrency.limit),
         }
     }
 }
@@ -449,6 +450,10 @@ pub struct FrozenAdmission {
     /// The refusal of a quota key over its cap, see [`FrozenRun`].
     #[serde(default)]
     pub quota_key_refusal: Option<FrozenKeyRefusal>,
+    /// The concurrency limit of the type. The run stores it with its key,
+    /// so a driver that does not register the type still applies it.
+    #[serde(default)]
+    pub concurrency_limit: Option<u32>,
 }
 
 /// The caps of a quota policy, with no key expression. The key of the run
