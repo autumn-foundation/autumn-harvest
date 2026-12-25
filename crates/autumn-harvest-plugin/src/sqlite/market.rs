@@ -2033,6 +2033,15 @@ pub struct Serving {
     /// the process shares them. A remote call asks them first and reports
     /// its outcome to them, as an inline call does.
     pub breakers: Arc<autumn_harvest::circuit_breaker::CircuitBreakerRegistry>,
+    /// The engine recorder of this process. Each remote attempt records
+    /// its attempt, panic and breaker metrics on it, as a Postgres worker
+    /// that runs the body does.
+    pub metrics: Arc<dyn autumn_harvest::telemetry::MetricsRecorder>,
+    /// The build of this process, the `build_id` label of each attempt.
+    pub worker_build: String,
+    /// `HarvestBuilder::write_ledger`. A body stages its entries under it,
+    /// and the driver stores them with the completion.
+    pub write_ledger: Option<Arc<autumn_harvest::write_ledger::WriteLedgerConfig>>,
 }
 
 impl Serving {
@@ -2342,6 +2351,12 @@ impl Serving {
             worker_id: &self.worker_id,
             breakers: &self.breakers,
             admission,
+            metrics: &self.metrics,
+            worker_build: &self.worker_build,
+            write_ledger: self.write_ledger.as_ref(),
+            // The stream hub of a run lives on its driver, and no relay
+            // carries a live chunk across processes yet.
+            progress: None,
         };
         // The body goes on the heap, so the serving loop keeps a small future.
         let run = Box::pin(autumn_harvest_sqlite::run_remote_task(
@@ -2774,6 +2789,7 @@ mod tests {
             llm_calls: Vec::new(),
             short_circuit: false,
             deferred_until: None,
+            staged_writes: Vec::new(),
         };
         let codecs = PayloadCodecs::default();
         assert!(!market.post(&first, &result(&first), &codecs).await.unwrap());
@@ -2987,6 +3003,7 @@ mod tests {
             llm_calls: Vec::new(),
             short_circuit: false,
             deferred_until: None,
+            staged_writes: Vec::new(),
         };
         assert!(market.post(&claim, &result, &codecs).await.unwrap());
 

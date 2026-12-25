@@ -149,6 +149,9 @@ async fn serving(market: &Arc<Market>, dir: &std::path::Path, decider: SqliteRun
         labels: HashMap::new(),
         cost_hold: None,
         breakers: Arc::new(autumn_harvest::circuit_breaker::CircuitBreakerRegistry::empty()),
+        metrics: Arc::new(autumn_harvest::telemetry::NoOpMetrics),
+        worker_build: String::new(),
+        write_ledger: None,
     }
 }
 

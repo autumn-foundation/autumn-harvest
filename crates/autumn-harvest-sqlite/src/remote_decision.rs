@@ -471,6 +471,11 @@ pub struct RecordedAttempt {
     /// The LLM calls of a completed attempt.
     #[serde(default)]
     pub llm_calls: Vec<crate::remote_task::RemoteLlmCall>,
+    /// The write ledger entries that a completed attempt staged. The settle
+    /// stores them with the completion. A verdict of an older process has
+    /// none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub staged_writes: Vec<autumn_harvest::write_ledger::WireStagedWrite>,
 }
 
 impl WireCycle {
@@ -547,14 +552,20 @@ impl WireCycle {
             payloads.extend(command.payloads_mut());
         }
         // The file stores the output of a local attempt as an event
-        // payload, and its error text in clear.
+        // payload, and its error text in clear. A staged write value takes
+        // the event rule too, as on the result of a remote attempt.
         if let Some(local) = &mut self.local {
-            payloads.extend(
-                local
-                    .attempts
-                    .iter_mut()
-                    .filter_map(|attempt| attempt.result.as_mut().ok()),
-            );
+            for attempt in &mut local.attempts {
+                if let Ok(output) = attempt.result.as_mut() {
+                    payloads.push(output);
+                }
+                payloads.extend(
+                    attempt
+                        .staged_writes
+                        .iter_mut()
+                        .flat_map(autumn_harvest::write_ledger::WireStagedWrite::values_mut),
+                );
+            }
         }
         payloads
     }

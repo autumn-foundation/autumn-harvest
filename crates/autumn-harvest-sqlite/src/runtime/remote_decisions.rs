@@ -838,8 +838,9 @@ impl SqliteRuntime {
                 .and_then(|policy| policy.admission().quota),
             labels: &self.worker_labels,
             breakers: &self.breakers,
-            // The serving process holds no write ledger of the file.
-            write_ledger: None,
+            // The body stages its entries here. The settle on the driver
+            // stores them with the completion.
+            write_ledger: self.write_ledger.as_ref(),
             cost_hold: self.cost_hold.as_ref(),
             result_store: None,
             metrics: &self.metrics,

@@ -1773,6 +1773,9 @@ impl WorkersBoot {
             labels: self.registry.worker_labels.clone(),
             cost_hold: self.registry.cost_hold.clone(),
             breakers,
+            metrics: Arc::clone(&self.registry.metrics),
+            worker_build: self.registry.worker_build.clone(),
+            write_ledger: self.registry.write_ledger.clone(),
         };
         let stop = CancellationToken::new();
         let task = tokio::spawn(serving.run(stop.clone()));

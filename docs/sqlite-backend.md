@@ -3990,10 +3990,29 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   its slot, as an inline local activity does. The force routes force the
   breakers of the serving loops of the process that gets the request, and
   the breakers of the driver of the file.
-- **A remote attempt has no write ledger and no progress sink.** The
-  serving process stages no write ledger entry, so a remote completion
-  stores no ledger row. Its progress chunks drop, as on a runtime with no
-  sink. An attempt of the inline drain has both, as on Postgres.
+- **A remote attempt records its metrics where its body runs.** The
+  serving process records the attempt, its duration, a contained panic,
+  each breaker trip and close and each deferral on its own recorder. Each
+  metric names the queue of the task and the build of the serving process.
+  A short circuit of an open `FailFast` breaker and a cell that does not
+  decode count as failed attempts, as inline. The driver records only the
+  retry, because its finalize puts the task back. A Postgres worker that
+  runs a body records the same metrics on its own recorder.
+- **A remote attempt stages its write ledger entries.** The body stages
+  its entries under the write ledger switch of the serving process. A
+  completed result carries them, with each value sealed under the event
+  rule. The driver checks that each entry names the run, the activity and
+  the attempt of the task. Then it stores the rows with the completion,
+  under its own switch and root. A result of an older peer carries no entry and
+  still parses. A local activity of a remote cycle carries its entries in
+  the verdict, and the settle stores them.
+- **A remote attempt has a progress sink only in the runtime API.**
+  `RemoteServe::progress` takes a sink, and each live chunk of the body
+  goes to it. The plugin passes none, because the stream hub of a run is
+  on its driver and no relay carries a live chunk across processes yet. So
+  a live chunk of a remote attempt does not reach
+  `/workflows/{id}/stream`. An attempt of the inline drain has the sink,
+  as on Postgres, which carries each chunk on its progress channel.
 - **A compat change applies to a waiting row.** Each sync writes the
   builds that may claim a `PENDING` row now over the snapshot of its
   publish.

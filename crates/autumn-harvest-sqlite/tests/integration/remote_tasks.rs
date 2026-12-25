@@ -111,6 +111,9 @@ fn serve<'a>(
             started_at: 0,
             llm_budget: None,
         };
+    static METRICS: std::sync::LazyLock<
+        std::sync::Arc<dyn autumn_harvest::telemetry::MetricsRecorder>,
+    > = std::sync::LazyLock::new(|| std::sync::Arc::new(autumn_harvest::telemetry::NoOpMetrics));
     autumn_harvest_sqlite::RemoteServe {
         codecs,
         handler,
@@ -118,6 +121,10 @@ fn serve<'a>(
         worker_id: worker,
         breakers: &BREAKERS,
         admission: &ADMISSION,
+        metrics: &METRICS,
+        worker_build: "",
+        write_ledger: None,
+        progress: None,
     }
 }
 
