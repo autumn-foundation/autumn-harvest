@@ -1322,6 +1322,23 @@ impl SqliteReader {
         crate::store::parent_link(&self.conn, exec)
     }
 
+    /// The children of `parents` that wait for their start in another file,
+    /// oldest record first.
+    ///
+    /// A parent records a child for another slot file with a relay row in
+    /// this file. Until the relay creates the child there, the relay row is
+    /// all that any file holds of it. A lineage read shows it from here.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`children`](Self::children).
+    pub fn pending_child_starts(
+        &self,
+        parents: &[ExecutionId],
+    ) -> SqliteResult<Vec<crate::PendingChildStart>> {
+        crate::operator::pending_child_starts(&self.conn, parents)
+    }
+
     /// The runs of `parents` that have at least one child.
     ///
     /// # Errors

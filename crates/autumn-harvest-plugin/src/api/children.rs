@@ -9,7 +9,8 @@ use super::list_filters::{
 use super::parsing::parse_execution_id;
 use super::state::HarvestApiState;
 use crate::lineage::{
-    LineageLimits, LineageTreeReport, LineageWalk, lineage_root_node, root_row_from_execution,
+    LineageLimits, LineageTreeReport, LineageWalk, PendingStart, lineage_root_node,
+    root_row_from_execution,
 };
 use crate::shard_fanout::{FanoutStatus, ShardObservation, UnavailableShard};
 use autumn_harvest::error::HarvestError;
@@ -142,6 +143,61 @@ async fn workflow_children_multi_on_shard(
     }
 }
 
+/// One shard's relay rows of `parents` whose start the relay has not run
+/// yet. A parent writes each relay row on its own shard.
+async fn pending_starts_on_shard(
+    shard_id: i32,
+    shard_pool: Option<autumn_harvest::worker::DbPool>,
+    parents: Vec<uuid::Uuid>,
+) -> ShardObservation<PendingStart> {
+    let Some(shard_pool) = shard_pool else {
+        return lineage_shard_unavailable(
+            shard_id,
+            "no connection pool configured for this shard".to_string(),
+        );
+    };
+    let mut conn = match autumn_harvest::replication::fenced_checkout(&shard_pool).await {
+        Ok(conn) => conn,
+        Err(error) => return lineage_shard_unavailable(shard_id, error.to_string()),
+    };
+    match store::load_pending_cross_shard_starts(&mut conn, &parents).await {
+        Ok(rows) => ShardObservation {
+            shard_id,
+            rows: rows.into_iter().map(pending_start).collect(),
+            error: None,
+        },
+        Err(error) => lineage_shard_unavailable(shard_id, error.to_string()),
+    }
+}
+
+/// The shared form of a Postgres relay row that waits for its start.
+fn pending_start(row: store::PendingCrossShardStart) -> PendingStart {
+    PendingStart {
+        child: ExecutionId::from_uuid(row.child_exec_id),
+        parent: ExecutionId::from_uuid(row.parent_exec_id),
+        workflow_name: row.workflow_name,
+        target_shard: row.target_shard,
+        parent_close_policy: row
+            .parent_close_policy
+            .as_deref()
+            .and_then(|policy| policy.parse().ok()),
+        recorded_at: row.created_at,
+    }
+}
+
+/// The relay rows of `parents` that wait for their start, from every
+/// expected shard.
+async fn pending_starts_from_shards(
+    pools: &BTreeMap<i32, DbPool>,
+    expected: &BTreeSet<i32>,
+    parents: &[uuid::Uuid],
+) -> Vec<ShardObservation<PendingStart>> {
+    futures::future::join_all(expected.iter().map(|shard_id| {
+        pending_starts_on_shard(*shard_id, pools.get(shard_id).cloned(), parents.to_vec())
+    }))
+    .await
+}
+
 async fn load_workflow_children_page_from_shards(
     api_state: &HarvestApiState,
     parent_id: ExecutionId,
@@ -155,7 +211,7 @@ async fn load_workflow_children_page_from_shards(
     let expected = crate::shard_fanout::expected_shards(api_state, &pools);
     let query_filters = workflow_children_store_filters(filters);
 
-    let observations = futures::future::join_all(expected.iter().map(|shard_id| {
+    let mut observations = futures::future::join_all(expected.iter().map(|shard_id| {
         workflow_children_on_shard(
             *shard_id,
             pools.get(shard_id).cloned(),
@@ -164,8 +220,38 @@ async fn load_workflow_children_page_from_shards(
         )
     }))
     .await;
+    // A shard that cannot give its relay rows may hide a child, so its
+    // error makes the read partial too.
+    let mut pending = Vec::new();
+    for observation in pending_starts_from_shards(&pools, &expected, &[parent_id.as_uuid()]).await {
+        if let Some(error) = observation.error {
+            if let Some(failed) = observations
+                .iter_mut()
+                .find(|failed| failed.shard_id == observation.shard_id)
+            {
+                failed.error.get_or_insert(error);
+            }
+            continue;
+        }
+        pending.extend(observation.rows);
+    }
 
-    Ok(crate::shard_fanout::collect_fanout_rows(observations))
+    let mut fanout = crate::shard_fanout::collect_fanout_rows(observations);
+    let found: HashSet<uuid::Uuid> = fanout
+        .rows
+        .iter()
+        .map(|row| row.exec_id.as_uuid())
+        .collect();
+    fanout.rows.extend(
+        crate::lineage::unstarted(pending, |child| found.contains(&child.as_uuid()))
+            .into_iter()
+            .map(|start| start.child_row(0))
+            .filter(|row| {
+                workflow_child_matches_filters(row, filters)
+                    && workflow_child_is_after_cursor(row, filters.cursor.as_ref())
+            }),
+    );
+    Ok(fanout)
 }
 
 async fn load_workflow_children_tree_from_shards(
@@ -229,6 +315,27 @@ async fn load_workflow_children_tree_from_shards(
                 {
                     rows.push(row);
                 }
+            }
+        }
+
+        // A child whose start the relay has not run yet is only a relay row
+        // on the shard of its parent. It has no children yet.
+        let mut pending = Vec::new();
+        for observation in pending_starts_from_shards(&pools, &expected, &parent_uuids).await {
+            if let Some(reason) = observation.error {
+                shard_errors.entry(observation.shard_id).or_insert(reason);
+                continue;
+            }
+            observed.insert(observation.shard_id);
+            pending.extend(observation.rows);
+        }
+        for start in crate::lineage::unstarted(pending, |child| seen.contains(&child.as_uuid())) {
+            seen.insert(start.child.as_uuid());
+            let row = start.child_row(depth);
+            if workflow_child_matches_filters(&row, filters)
+                && workflow_child_is_after_cursor(&row, filters.cursor.as_ref())
+            {
+                rows.push(row);
             }
         }
 
@@ -425,7 +532,18 @@ async fn build_lineage_report(
         let saturated = observations
             .iter()
             .any(|o| i64::try_from(o.rows.len()).unwrap_or(i64::MAX) >= fetch_limit);
-        let rows = absorb_lineage_observations(observations, &mut shard_errors, &mut observed);
+        let mut rows = absorb_lineage_observations(observations, &mut shard_errors, &mut observed);
+        let pending = absorb_lineage_observations(
+            pending_starts_from_shards(&pools, &expected, &frontier).await,
+            &mut shard_errors,
+            &mut observed,
+        );
+        let found: HashSet<uuid::Uuid> = rows.iter().map(|row| row.exec_id.as_uuid()).collect();
+        rows.extend(
+            crate::lineage::unstarted(pending, |child| found.contains(&child.as_uuid()))
+                .into_iter()
+                .map(PendingStart::lineage_row),
+        );
         frontier = walk.admit_level(depth, rows);
         if saturated {
             walk.note_saturated_fetch_window();
@@ -545,12 +663,25 @@ async fn lineage_probe_on_shard(
             format!("database connection for shard {shard_id} could not be acquired"),
         );
     };
-    match store::load_parents_with_children(&mut conn, &parents).await {
-        Ok(rows) => ShardObservation {
-            shard_id,
-            rows,
-            error: None,
-        },
+    let with_children = match store::load_parents_with_children(&mut conn, &parents).await {
+        Ok(rows) => rows,
+        Err(error) => return lineage_shard_unavailable(shard_id, error.to_string()),
+    };
+    // A child whose start the relay has not run yet is a child too.
+    match store::load_pending_cross_shard_starts(&mut conn, &parents).await {
+        Ok(pending) => {
+            let mut rows = with_children;
+            for start in pending {
+                if !rows.contains(&start.parent_exec_id) {
+                    rows.push(start.parent_exec_id);
+                }
+            }
+            ShardObservation {
+                shard_id,
+                rows,
+                error: None,
+            }
+        }
         Err(error) => lineage_shard_unavailable(shard_id, error.to_string()),
     }
 }
@@ -820,6 +951,7 @@ pub(super) fn workflow_child_status_label(status: &str) -> String {
         "TERMINATED" => "Terminated",
         "TIMED_OUT" => "TimedOut",
         "CONTINUED_AS_NEW" => "ContinuedAsNew",
+        crate::lineage::PENDING_START => "PendingStart",
         other => other,
     }
     .to_string()

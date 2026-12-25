@@ -618,6 +618,10 @@ front_writes! {
     EraseCrossSlotChild(super::erase_fleet::EraseCrossSlotChild),
     /// The scrub of the relay copy of a child spec, in the file of the parent.
     ScrubCrossSlotChildSpec(super::erase_fleet::ScrubCrossSlotChildSpec),
+    /// One level of a lineage read, in each file of the fleet.
+    ReadLineageLevel(super::lineage_reads::ReadLineageLevel),
+    /// The probe of the unexpanded leaves of a tree read, in each file.
+    ProbeLineage(super::lineage_reads::ProbeLineage),
     /// `POST /admin/schedules/workflow`.
     CreateSchedule(super::ops::CreateSchedule),
     /// `PATCH /admin/schedules/{id}`.

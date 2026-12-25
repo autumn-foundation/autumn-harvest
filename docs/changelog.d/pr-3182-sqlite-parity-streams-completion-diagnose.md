@@ -2527,3 +2527,19 @@ unknown activity is a `404`, and a fork override uses the registered cap.
 Tests: `a_fork_override_takes_the_result_cap_of_this_process` and
 `an_override_of_an_activity_that_this_process_does_not_register_is_a_404`,
 twin of `override_undeclared_rate_limit_activity_returns_404`.
+
+**A lineage read reaches each slot file and each shard.** Slot mode can
+place a child in another slot file. The SQLite children read and tree read
+read only the file of the root, and still said `complete`. Each level of
+the walk now reads every slot file and the control file. A slot of another
+host answers through its owner. A file that fails makes the answer
+`partial`, and `unavailable_shards` names its shard. A child whose start
+the relay has not run yet is only a relay row in the file of its parent.
+Both backends now show it on its target shard, with the status
+`PendingStart` in the children read and the state `PENDING_START` in the
+tree. Tests: `children_and_tree_gather_a_lineage_over_three_slot_files`,
+`an_undelivered_cross_slot_start_shows_as_a_pending_start` and
+`an_unreadable_slot_file_gives_a_partial_lineage`. Their Postgres twins
+are `children_and_tree_read_a_lineage_over_three_shards`,
+`a_pending_cross_shard_start_shows_in_children_and_tree` and
+`an_unreachable_shard_degrades_children_and_tree_to_partial`.
