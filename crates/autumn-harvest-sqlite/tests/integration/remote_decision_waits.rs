@@ -2,11 +2,12 @@
 //!
 //! A remote verdict that appends nothing parks its run on its decision
 //! key. The driver then publishes no decision until the key changes. Some
-//! waits resolve with no new event of the run: a mutex that another run
-//! releases, a child start that a quota refused, an await of a run that
-//! then ends, and an activity task that waits for its backoff or for a
-//! rate limit token. An inline cycle tries such a wait again on each pass. A parked run must publish again when its
-//! wait can resolve, or it waits for ever.
+//! waits resolve with no new event of the run. A mutex that another run
+//! releases is one. A child start that a quota refused is another. So is
+//! an await of a run that then ends. So is an activity task that waits for
+//! its backoff, a rate limit token or an operator resume. An inline cycle
+//! tries such a wait again on each pass. A parked run must publish again
+//! when its wait can resolve, or it waits for ever.
 //!
 //! Each history replays with `ReplaySucceeded` on the core.
 #![allow(
@@ -218,8 +219,16 @@ fn token(state: &RunState) -> i64 {
     }
 }
 
-/// Assert that the history of each run in `execs` replays on the core.
-async fn assert_all_replay(rt: &SqliteRuntime, name: &str, execs: &[ExecutionId]) {
+/// The stored history of each run in `execs`.
+fn histories(rt: &SqliteRuntime, execs: &[ExecutionId]) -> Vec<Vec<WorkflowEvent>> {
+    execs
+        .iter()
+        .map(|exec| rt.load_history(*exec).unwrap())
+        .collect()
+}
+
+/// Assert that each history in `histories` replays on the core.
+async fn assert_all_replay(name: &str, histories: Vec<Vec<WorkflowEvent>>) {
     let info = match name {
         "holds_k" => holds_k_info(),
         "quota_kid" => quota_kid_info(),
@@ -229,8 +238,8 @@ async fn assert_all_replay(rt: &SqliteRuntime, name: &str, execs: &[ExecutionId]
         "paced_flow" => paced_flow_info(),
         _ => quota_parent_info(),
     };
-    for exec in execs {
-        assert_replays(name, info.handler, rt.load_history(*exec).unwrap()).await;
+    for history in histories {
+        assert_replays(name, info.handler, history).await;
     }
 }
 
@@ -258,7 +267,7 @@ async fn a_remote_waiter_gets_the_lock_after_the_holder_releases_it() {
     rt.send_signal(waiter, "release", Value::Null).unwrap();
     let second = settle(&mut rt, &mut far, waiter).await;
     assert!(token(&second) > token(&first), "the waiter got the lock");
-    assert_all_replay(&rt, "holds_k", &[holder, waiter]).await;
+    assert_all_replay("holds_k", histories(&rt, &[holder, waiter])).await;
 }
 
 // Two remote waiters and an inline waiter queue in the order remote,
@@ -314,7 +323,7 @@ async fn remote_and_inline_waiters_get_the_lock_in_arrival_order() {
         held < first_seq && first_seq < inline_seq && inline_seq < last_seq,
         "arrival order: {held} {first_seq} {inline_seq} {last_seq}"
     );
-    assert_all_replay(&rt, "holds_k", &[holder, first, inline, last]).await;
+    assert_all_replay("holds_k", histories(&rt, &[holder, first, inline, last])).await;
 }
 
 // The holder ends with a terminate while it holds the lock. The close
@@ -336,7 +345,7 @@ async fn a_release_all_on_a_run_close_wakes_the_remote_waiter() {
     rt.send_signal(waiter, "release", Value::Null).unwrap();
     let state = settle(&mut rt, &mut far, waiter).await;
     assert!(token(&state) > 0, "the waiter got the lock");
-    assert_all_replay(&rt, "holds_k", &[waiter]).await;
+    assert_all_replay("holds_k", histories(&rt, &[waiter])).await;
 }
 
 // A remote parent starts a child over its quota. The settle rolls back,
@@ -371,8 +380,8 @@ async fn a_remote_parent_whose_child_is_over_its_quota_retries_after_the_backoff
         matches!(state, RunState::Completed(ref v) if v["tenant"] == json!("acme")),
         "the parent retries its child after the backoff: {state:?}"
     );
-    assert_all_replay(&rt, "quota_parent", &[parent]).await;
-    assert_all_replay(&rt, "quota_kid", &[occupant]).await;
+    assert_all_replay("quota_parent", histories(&rt, &[parent])).await;
+    assert_all_replay("quota_kid", histories(&rt, &[occupant])).await;
 }
 
 // A remote run awaits an inline run that still runs. The await stays open,
@@ -398,7 +407,7 @@ async fn a_remote_await_reads_the_result_after_its_target_completes() {
         matches!(state, RunState::Completed(ref v) if *v == json!("done")),
         "the waiter reads the result of its target: {state:?}"
     );
-    assert_all_replay(&rt, "awaits_target", &[waiter]).await;
+    assert_all_replay("awaits_target", histories(&rt, &[waiter])).await;
 }
 
 // A remote run calls an activity of a served queue. The first attempt
@@ -421,7 +430,7 @@ async fn a_remote_run_retries_its_activity_after_the_backoff() {
         matches!(state, RunState::Completed(ref v) if *v == json!(2)),
         "the retry runs after the backoff: {state:?}"
     );
-    assert_all_replay(&rt, "flaky_flow", &[exec]).await;
+    assert_all_replay("flaky_flow", histories(&rt, &[exec])).await;
 }
 
 // Two remote runs call an activity whose bucket holds one token. The first
@@ -447,7 +456,7 @@ async fn a_remote_run_runs_its_rate_limited_activity_after_the_refill() {
         matches!(state, RunState::Completed(ref v) if *v == json!(2)),
         "the second task runs after the refill: {state:?}"
     );
-    assert_all_replay(&rt, "paced_flow", &[first, second]).await;
+    assert_all_replay("paced_flow", histories(&rt, &[first, second])).await;
 }
 
 // An operator pauses an activity, and a remote run calls it. The hold
@@ -472,5 +481,5 @@ async fn a_remote_run_runs_its_held_activity_after_the_resume() {
         matches!(state, RunState::Completed(ref v) if *v == json!(3)),
         "the task runs after the resume: {state:?}"
     );
-    assert_all_replay(&rt, "paced_flow", &[exec]).await;
+    assert_all_replay("paced_flow", histories(&rt, &[exec])).await;
 }
