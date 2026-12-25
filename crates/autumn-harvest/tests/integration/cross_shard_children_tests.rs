@@ -3922,6 +3922,67 @@ async fn erasing_a_source_reaches_a_trigger_target_on_another_shard() {
     );
 }
 
+/// A trigger target on another shard has its own cross-shard child. The
+/// relay row of that child lives on the shard of the target, not on the
+/// shard of the source. The erasure of the source tombstones that relay
+/// copy on the shard of the target. Twin of the SQLite
+/// `an_erasure_scrubs_a_relay_row_of_a_child_of_a_trigger_target`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn erasing_a_source_scrubs_a_relay_spec_of_a_child_of_its_trigger_target() {
+    let (urls, _container) = setup_shard_databases(&SHARDS).await;
+    let sharded = build_sharded_pool(&urls);
+    install_globals(&router_for(&SHARDS), &sharded);
+    let (source, target, _key) = source_with_target_on_shard_1(&sharded).await;
+    let grandchild = ExecutionId::new_for_shard(ShardId::new(2));
+    let secret = json!({ "secret": "target-child-relay-secret" });
+    started_relay_child(&sharded, 1, (target, grandchild), secret).await;
+
+    let outcome = {
+        let mut conn = shard_conn(&sharded, PARENT_SHARD).await;
+        autumn_harvest::erase::erase_workflow_payloads_with_pool(
+            &mut conn,
+            source,
+            "gdpr",
+            Some(&sharded),
+        )
+        .await
+        .expect("erase must succeed")
+    };
+
+    assert!(outcome.failures.is_empty(), "{outcome:?}");
+    let erased_target = outcome
+        .trigger_targets
+        .iter()
+        .find(|node| node.outcome.execution_id == target.to_string())
+        .unwrap_or_else(|| panic!("the target is erased: {outcome:?}"));
+    assert!(
+        erased_target.outcome.failures.is_empty(),
+        "{:?}",
+        erased_target.outcome.failures
+    );
+    assert_eq!(
+        erased_target
+            .outcome
+            .children
+            .iter()
+            .map(|node| node.execution_id.clone())
+            .collect::<Vec<_>>(),
+        vec![grandchild.to_string()]
+    );
+    let mut target_conn = shard_conn(&sharded, 1).await;
+    let spec: Value = harvest_cross_shard_children::table
+        .find(grandchild.as_uuid())
+        .select(harvest_cross_shard_children::child_spec)
+        .first(&mut *target_conn)
+        .await
+        .expect("the relay row stays on the shard of the target");
+    assert!(
+        autumn_harvest::erase::is_erasure_tombstone(&spec["input"]),
+        "the relay copy on the shard of the target is a tombstone, got {spec}"
+    );
+    assert_eq!(spec["context_headers"], Value::Null, "{spec}");
+}
+
 /// An erasure with no sharded pool cannot reach a target on another shard.
 /// It reports a failure that names the source, and the source still
 /// erases. The `SQLite` twin is
