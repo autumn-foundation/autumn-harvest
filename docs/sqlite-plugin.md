@@ -2089,10 +2089,13 @@ reads merge the files and name the diverged queues and pairs.
   fork runs no remote local body that its record cannot serve. The decider
   refuses the cycle with the rule of the settle, so the run fails before
   any side effect, as on Postgres.
-- A local result that does not encode fails the run with the codec error,
-  as on Postgres. So the body never runs again. A verdict that does not
-  seal or open keeps each attempt with no output. Its settle fails the run
-  the same way, and no plaintext reaches the control database.
+- A local result that does not encode fails the run, as on Postgres. So
+  the body never runs again. An inline attempt stores the codec error, as
+  Postgres does. A verdict that does not seal or open keeps each attempt
+  with no output, and its settle fails the run. Its error starts with
+  `payload codec failure:` too, but it names only the kind of the codec
+  error. A codec message can hold any text, so it never goes on the wire.
+  So no plaintext reaches the control database.
 - In slot mode, the decider of each process takes the router and the
   occupancy probe of the fleet, as each slot driver does. So a child of a
   remote cycle gets its slot.
@@ -2184,6 +2187,8 @@ reads merge the files and name the diverged queues and pairs.
   schema and the type of each target that it registers. The fire and the
   outbox relay of the driver read the frozen target first. A verdict of an
   older decider carries none, so its fires read the registry of the driver.
+  A close with another state or another error than the decider planned,
+  such as a history cap failure, reads none too.
 - Gap: a session of a run that the driver may not run waits, because a
   session task never leaves its file.
 - `POST /admin/build-routing/retire` counts the open runs and the pending

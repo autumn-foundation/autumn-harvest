@@ -305,7 +305,17 @@ pub fn start_child(
             &config,
             store::context_headers(conn, parent)?,
         );
-        spec.frozen.clone_from(&frozen_admission);
+        // The file of the parent resolves the keys and the caps, as a
+        // Postgres parent shard resolves them into the spec. So the file of
+        // the child never reads its own policy of the type, and never
+        // refuses a key that this file passed.
+        spec.frozen = match frozen_admission {
+            Some(admission) => Some(admission),
+            None => type_policy
+                .as_ref()
+                .map(|policy| policy.child_admission(child_id, workflow_name, input))
+                .transpose()?,
+        };
         crate::cross_slot_child::record(conn, parent, child_id, workflow_name, policy, &spec, now)?;
         return Ok(true);
     }

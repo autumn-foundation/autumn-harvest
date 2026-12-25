@@ -25,8 +25,10 @@
 //! A child that ends while no relay runs leaves the row in place. The next
 //! relay pulls the terminal from the child file, so no wake is lost.
 //!
-//! The spec holds the run config that the parent resolves at spawn. The
-//! target anchors each deadline when it creates the child, as on Postgres.
+//! The spec holds the run config that the parent resolves at spawn. It
+//! holds the keys and the caps of the admission too, so the target never
+//! reads its own policy of the type. The target anchors each deadline when
+//! it creates the child, as on Postgres.
 
 use std::collections::HashMap;
 
@@ -100,9 +102,10 @@ pub struct CrossSlotChildSpec {
     pub retry_policy_json: Option<String>,
     /// The 1-based workflow attempt.
     pub attempt: u32,
-    /// The admission that a remote verdict froze for the child. The
-    /// target file reads it first, see `frozen_or`. `None` for a child
-    /// that no verdict froze.
+    /// The admission of the child: the keys, the quota caps and the
+    /// concurrency limit. A remote verdict freezes it, or else the file of
+    /// the parent resolves it. The target file reads it first, see
+    /// `frozen_or`. `None` only in a row of an older build.
     #[serde(default)]
     pub frozen: Option<crate::remote_decision::FrozenAdmission>,
 }

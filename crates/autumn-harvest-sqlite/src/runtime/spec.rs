@@ -342,26 +342,18 @@ impl WorkflowPolicy {
     #[must_use]
     pub fn thawed(run: &crate::remote_decision::FrozenRun) -> Self {
         let duration = std::time::Duration::from_millis;
-        let mut policy = Self {
+        Self {
             execution_timeout: run.execution_timeout_ms.map(duration),
             chain_execution_timeout: run.chain_execution_timeout_ms.map(duration),
             retry_policy: run.retry_policy.clone(),
             sla: run.sla_ms.map(duration),
             ..Self::admitting(&run.admission())
-        };
-        policy.admission.concurrency =
-            run.concurrency
-                .map(|frozen| autumn_harvest::concurrency::ConcurrencyPolicy {
-                    key_expr: "",
-                    limit: frozen.limit,
-                    on_conflict: frozen.on_conflict,
-                });
-        policy
+        }
     }
 
     /// The policy of a new run that `admission` froze, with no timeout and
-    /// no retry policy. Its admission holds the quota caps and the input
-    /// cap only, as [`thawed`](Self::thawed) gives.
+    /// no retry policy. Its admission holds the quota caps, the input cap
+    /// and the concurrency limit only, as [`thawed`](Self::thawed) gives.
     #[must_use]
     pub fn admitting(admission: &crate::remote_decision::FrozenAdmission) -> Self {
         Self {
@@ -374,9 +366,34 @@ impl WorkflowPolicy {
                     .quota
                     .map(crate::remote_decision::FrozenQuota::thawed),
                 max_input_bytes: admission.max_input_bytes,
+                concurrency: admission.concurrency.map(|frozen| {
+                    autumn_harvest::concurrency::ConcurrencyPolicy {
+                        key_expr: "",
+                        limit: frozen.limit,
+                        on_conflict: frozen.on_conflict,
+                    }
+                }),
                 ..super::admission::AdmissionPolicy::default()
             },
         }
+    }
+
+    /// The admission of a new child `child_id` of the type `workflow_name`
+    /// with `input`, frozen by the file of its parent. A cross-slot child
+    /// carries it to its own file, as a Postgres spec carries the key and
+    /// the caps that the parent shard resolved.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error of the key resolution, see [`freeze`](Self::freeze).
+    pub(crate) fn child_admission(
+        &self,
+        child_id: autumn_harvest::ExecutionId,
+        workflow_name: &str,
+        input: &Value,
+    ) -> SqliteResult<crate::remote_decision::FrozenAdmission> {
+        self.freeze(Some(child_id), workflow_name, input)
+            .map(|run| run.admission())
     }
 }
 

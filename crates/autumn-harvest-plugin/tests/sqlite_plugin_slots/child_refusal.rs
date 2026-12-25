@@ -1,10 +1,9 @@
-//! A child that the file of its slot refuses for good.
+//! The quota key of a child placed on the slot of another host.
 //!
-//! Each host of a fleet resolves the quota key of a child with its own
-//! policy of the type. So the host of the target slot can refuse a key
-//! that the host of the parent passed. That refusal repeats on each try.
-//! The relay then fails the parent with the refusal text, as a refusal in
-//! the parent file does, and drops its row. Only a deferral retries.
+//! The host of the parent resolves the quota key and the caps of the child
+//! with its own policy of the type. A Postgres parent shard does the same. The
+//! relay row carries them. So the host of the target slot starts the child
+//! with them, and never refuses a key that the host of the parent passed.
 
 use autumn_harvest::quota::{MAX_QUOTA_KEY_BYTES, QuotaPolicy};
 use autumn_harvest::shard::ChildPlacement;
@@ -70,55 +69,27 @@ fn relay_rows(path: &Path) -> Vec<String> {
         .collect()
 }
 
-/// The host of the away slot resolves a quota key over its cap, so it
-/// refuses the child for good. The parent fails with the Postgres text, the
-/// relay row goes, and no file holds the child. Postgres twin:
-/// `a_cross_shard_child_with_an_oversized_quota_key_fails_the_parent`.
+/// The host of the parent resolves the quota key and the caps of the child,
+/// as a Postgres parent shard does. The host of the away slot reads another
+/// field of the input, and that field is over the key cap. It still starts
+/// the child with the key of the parent host, so the parent completes.
+/// Postgres twin: `a_cross_shard_child_takes_the_key_and_caps_of_its_spec`.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_child_that_the_host_of_its_slot_refuses_for_good_fails_the_parent() {
+async fn a_child_takes_the_quota_key_that_the_host_of_its_parent_resolved() {
     let dir = tempfile::tempdir().unwrap();
     let a = boot_keyed(dir.path(), "a", "0-8191", "input.tenant");
     let b = boot_keyed(dir.path(), "b", "8192-16383", "input.note");
     let note = "k".repeat(usize::try_from(MAX_QUOTA_KEY_BYTES).unwrap() + 1);
-    let parent_id = id_on(2, "xrefused_parent", slot(HOME), "refused");
-    let parent = start(
-        &a.client,
-        "xrefused_parent",
-        &parent_id,
-        json!({ "tenant": "acme", "note": note }),
-    )
-    .await;
+    let parent_id = id_on(2, "xrefused_parent", slot(HOME), "keyed");
+    let input = json!({ "tenant": "acme", "note": note });
+    let parent = start(&a.client, "xrefused_parent", &parent_id, input.clone()).await;
 
     let body = wait_for(&a.client, &format!("/harvest/workflows/{parent}"), |body| {
-        body["execution"]["state"] == "FAILED"
+        body["execution"]["state"] != "RUNNING"
     })
     .await;
-    let expected = autumn_harvest::HarvestError::PayloadTooLarge {
-        kind: autumn_harvest::error::PayloadKind::QuotaKey,
-        observed_bytes: MAX_QUOTA_KEY_BYTES + 1,
-        cap_bytes: MAX_QUOTA_KEY_BYTES,
-        workflow_type: "xrefused_keyed".to_owned(),
-        activity_name: None,
-    }
-    .to_string();
-    assert_eq!(body["execution"]["error"], json!(expected), "{body}");
-    let history: Value = a
-        .client
-        .get(&format!("/harvest/workflows/{parent}/history"))
-        .send()
-        .await
-        .json();
-    let types: Vec<&str> = history["events"]
-        .as_array()
-        .expect("events")
-        .iter()
-        .filter_map(|event| event["type"].as_str())
-        .collect();
-    assert_eq!(
-        types,
-        ["WorkflowStarted", "ChildWorkflowStarted", "WorkflowFailed"],
-        "the parent file passed the key, so the file of the child refused it"
-    );
+    assert_eq!(body["execution"]["state"], "COMPLETED", "{body}");
+    assert_eq!(body["execution"]["output"], input, "{body}");
 
     let home = a.slot_file(slot(HOME));
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -127,10 +98,17 @@ async fn a_child_that_the_host_of_its_slot_refuses_for_good_fails_the_parent() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let away = b.slot_file(slot(AWAY));
-    assert!(
-        !away.exists() || runs_in(&away, "xrefused_keyed").is_empty(),
-        "no file holds the refused child"
-    );
+    let children = runs_in(&away, "xrefused_keyed");
+    assert_eq!(children.len(), 1, "the away file holds the child");
+    let conn = rusqlite::Connection::open(&away).expect("the away file");
+    let key: Option<String> = conn
+        .query_row(
+            "SELECT quota_key FROM harvest_executions WHERE exec_id = ?1",
+            [&children[0]],
+            |row| row.get(0),
+        )
+        .expect("the child row");
+    assert_eq!(key.as_deref(), Some("acme"), "the key of the parent host");
     a.close_all().await;
     b.close_all().await;
 }

@@ -2747,9 +2747,10 @@ retry paths. SQLite fails the parent with the same error text. The tests are
 `a_cross_shard_child_with_an_oversized_quota_key_fails_the_parent`.
 
 **A cross-slot child that its file refuses for good fails its SQLite
-parent.** The file of the child resolves the quota key with its own policy
-of the type. A host whose policy gives a key over its cap returned the
-refusal to the relay as an error. That error was not a deferral, so the
+parent.** For a row of an older build, the file of the child resolves the
+quota key with its own policy of the type. A later paragraph makes the
+parent file resolve it. A host whose policy gives a key over its cap
+returned the refusal to the relay as an error. That error was not a deferral, so the
 relay tried the start again each pass with no end, and the parent waited
 forever. The refusal is now a final `ChildAnswer::Refused`, through the
 driver and through the inbox alike. The parent fails with the Postgres
@@ -2760,7 +2761,7 @@ one. The tests are
 `a_cross_slot_child_that_its_file_refuses_for_good_fails_the_parent`,
 `a_cross_slot_child_over_the_quota_of_its_file_waits_and_starts_later` and
 the slot test
-`a_child_that_the_host_of_its_slot_refuses_for_good_fails_the_parent`. The
+`a_child_takes_the_quota_key_that_the_host_of_its_parent_resolved`. The
 Postgres twins are
 `a_cross_shard_child_with_an_oversized_quota_key_fails_the_parent` and
 `a_cross_shard_child_over_its_quota_on_the_target_retries_with_a_backoff`.
@@ -2813,3 +2814,29 @@ The Postgres twins are
 `a_detached_child_with_an_oversized_quota_key_fails_the_parent`,
 `a_detached_child_in_the_last_cycle_with_an_oversized_quota_key_fails_the_parent`
 and `a_timeout_race_child_with_an_oversized_quota_key_fails_the_parent`.
+
+**A frozen trigger target applies only to the error that the decider
+planned.** Each frozen target keeps the planned error. A remote cycle that
+fails with one error and then reaches a history cap on the driver closes
+with the cap reason. Its fire then reads the registry of the driver, so the
+keys of the first error never apply to the input of the cap reason. Tests:
+`a_failed_remote_cycle_starts_its_target_with_the_frozen_keys` and
+`a_history_cap_failure_of_a_failed_remote_cycle_reads_no_frozen_target`.
+The Postgres twin is
+`a_failed_source_starts_its_target_with_the_key_of_its_stored_error`.
+
+**The parent file resolves the admission of a cross-slot child.** The file
+of the parent resolves the quota key, the concurrency key, the quota caps
+and the concurrency limit, as a Postgres parent shard does. The relay row
+carries them, so the file of the child never refuses a key that the parent
+file passed. Only a row of an older build lets the file of the child
+resolve the key. Tests:
+`a_cross_slot_child_takes_the_key_and_caps_that_its_parent_file_resolved`
+and the two-host test
+`a_child_takes_the_quota_key_that_the_host_of_its_parent_resolved`. The
+Postgres twin is `a_cross_shard_child_takes_the_key_and_caps_of_its_spec`.
+The Postgres test of a child over the quota of its target now also proves
+the backoff and the later start. A new Postgres test,
+`completion_trigger_owner_gate_matches_the_owner_of_the_target`, is the
+twin of the SQLite owner gate test of a frozen target. The guide now states
+that a market codec failure names only the kind of the codec error.

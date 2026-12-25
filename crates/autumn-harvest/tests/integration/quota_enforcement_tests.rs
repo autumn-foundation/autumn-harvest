@@ -5169,3 +5169,82 @@ async fn quota_blocked_outbox_relay_backoff_stamp_skips_a_concurrently_claimed_r
          stamp normally"
     );
 }
+
+/// A failed source fires its trigger with the error that the run stores.
+/// The input of the target is the outcome envelope, so its quota key is
+/// that error. A history cap failure stores the cap reason, so the target
+/// takes the key of the reason. SQLite twin:
+/// `remote_frozen_triggers::a_history_cap_failure_of_a_failed_remote_cycle_reads_no_frozen_target`.
+#[tokio::test]
+async fn a_failed_source_starts_its_target_with_the_key_of_its_stored_error() {
+    let _serial = serial().await;
+    let (url, _c) = setup_test_database_url_or_env().await;
+    let mut conn = connect(&url).await;
+    autumn_harvest::shard::install_global_router(autumn_harvest::shard::ShardRouter::single());
+
+    let source_wf = leaked("failed_key_source");
+    let target_wf = leaked("failed_key_target");
+    let trigger = autumn_harvest::completion_trigger::CompletionTrigger::new(source_wf, target_wf)
+        .with_terminal_states(vec![
+            autumn_harvest::completion_trigger::TerminalState::Failed,
+        ])
+        .with_input_mapping(autumn_harvest::completion_trigger::InputMapping::Outcome {
+            projection: None,
+        })
+        .with_queue_name("default");
+    let trigger_id = trigger.id;
+    autumn_harvest::completion_trigger::sync_completion_triggers(&mut conn, &[trigger])
+        .await
+        .expect("register completion trigger");
+
+    let source = start_root(
+        &mut conn,
+        source_wf,
+        &format!("source-{}", Uuid::new_v4().simple()),
+        serde_json::json!({}),
+    )
+    .await;
+    let reason = format!(
+        "{{\"type\":\"HistoryCapExceeded\",\"count\":1,\"cap\":1,\"workflow_type\":\"{source_wf}\"}}"
+    );
+    diesel::sql_query(
+        "UPDATE harvest_workflow_executions SET state = 'FAILED', error = $2 WHERE id = $1",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(source.as_uuid())
+    .bind::<diesel::sql_types::Text, _>(&reason)
+    .execute(&mut conn)
+    .await
+    .expect("fail the source");
+
+    let guard = MetadataGuard::install_one(
+        target_wf,
+        QuotaPolicy::new("input.error").with_max_active_executions(100),
+    );
+    autumn_harvest::completion_trigger::evaluate_triggers_for_execution(
+        &mut conn,
+        source,
+        autumn_harvest::completion_trigger::TerminalState::Failed,
+        None,
+    )
+    .await
+    .expect("evaluate the triggers");
+    drop(guard);
+
+    #[derive(diesel::QueryableByName)]
+    struct KeyRow {
+        #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+        quota_key: Option<String>,
+    }
+    let row: KeyRow = diesel::sql_query(
+        "SELECT quota_key FROM harvest_workflow_executions WHERE workflow_id = $1",
+    )
+    .bind::<diesel::sql_types::Text, _>(format!("completion-trigger-{trigger_id}-{source}"))
+    .get_result(&mut conn)
+    .await
+    .expect("the target started");
+    assert_eq!(
+        row.quota_key.as_deref(),
+        Some(reason.as_str()),
+        "the key comes from the stored error"
+    );
+}

@@ -239,9 +239,14 @@ fn evaluate(
     };
     for trigger in &triggers {
         // The target that a remote verdict froze wins, see `frozen_or`.
-        let frozen = effects
-            .frozen
-            .and_then(|runs| runs.target(exec, trigger.id, &trigger.target_workflow_name, state));
+        let frozen = effects.frozen.and_then(|runs| {
+            runs.target(
+                exec,
+                trigger.id,
+                &trigger.target_workflow_name,
+                (state, source.error.as_deref()),
+            )
+        });
         let schema = || {
             frozen.map_or_else(
                 || {
