@@ -82,7 +82,8 @@ pub fn open_task_headers(
 ///
 /// A staged value takes the event rule, as the outcome does. A result that
 /// does not seal becomes a retryable failure with the error type
-/// [`ERROR_TYPE_PAYLOAD_ENCODE_FAILED`]. So no value goes out in clear.
+/// [`ERROR_TYPE_PAYLOAD_ENCODE_FAILED`]. It keeps no heartbeat and no
+/// staged write. So no value goes out in clear.
 #[must_use]
 pub fn seal_result(codecs: &PayloadCodecs, mut result: RemoteResult) -> RemoteResult {
     let sealed = seal_outcome(codecs, &result.outcome).and_then(|outcome| {
@@ -108,9 +109,12 @@ pub fn seal_result(codecs: &PayloadCodecs, mut result: RemoteResult) -> RemoteRe
                 "the remote activity result could not be encoded",
             )
             .into_error_payload();
+            // The staged writes can still hold plain values. A failed
+            // attempt stores no staged write, so the market gets none.
             RemoteResult {
                 outcome: Err(failure),
                 heartbeat: None,
+                staged_writes: Vec::new(),
                 ..result
             }
         }
@@ -147,9 +151,11 @@ pub fn open_result(codecs: &PayloadCodecs, mut result: RemoteResult) -> RemoteRe
                 "the remote activity result could not be decoded",
             )
             .into_error_payload();
+            // A failed attempt stores no staged write.
             RemoteResult {
                 outcome: Err(failure),
                 heartbeat: None,
+                staged_writes: Vec::new(),
                 ..result
             }
         }
