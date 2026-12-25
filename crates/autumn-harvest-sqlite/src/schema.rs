@@ -1645,7 +1645,8 @@ CREATE INDEX IF NOT EXISTS idx_harvest_completion_trigger_fires_fired_at
 -- the target puts a start here. `target_input` holds the column form of the
 -- input. `next_attempt_at` holds epoch milliseconds, as the wake reads
 -- them. NULL means that the row is due at once. `tenant` is the tenant of
--- the source run, and the target run gets it.
+-- the source run, and the target run gets it. `frozen_target_json` holds
+-- the target type that a remote verdict froze. NULL reads the registry.
 CREATE TABLE IF NOT EXISTS harvest_completion_trigger_outbox (
     id                       TEXT    PRIMARY KEY,
     source_exec_id           TEXT    NOT NULL,
@@ -1661,7 +1662,8 @@ CREATE TABLE IF NOT EXISTS harvest_completion_trigger_outbox (
     max_workflow_input_bytes INTEGER NOT NULL,
     created_at_us            INTEGER NOT NULL,
     next_attempt_at          INTEGER,
-    tenant                   TEXT
+    tenant                   TEXT,
+    frozen_target_json       TEXT
 );
 -- The relay reads the due rows, the oldest first.
 CREATE INDEX IF NOT EXISTS idx_harvest_completion_trigger_outbox_next_attempt
@@ -2094,8 +2096,30 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
     add_assigned_build(conn)?;
     add_inbox_applied_target(conn)?;
     add_remote_tasks(conn)?;
-    add_frozen_quota(conn)?;
+    add_frozen_columns(conn)?;
     widen_ledger_model_check(conn)
+}
+
+/// Add each column of a frozen remote value to an older file.
+fn add_frozen_columns(conn: &Connection) -> SqliteResult<()> {
+    add_frozen_quota(conn)?;
+    add_frozen_target(conn)
+}
+
+/// Add the frozen target type of an outbox row to an older file. An old
+/// row has none, so its relay reads the registry of the driver. A file with
+/// no outbox table gets the column with the table.
+fn add_frozen_target(conn: &Connection) -> SqliteResult<()> {
+    if !table_exists(conn, "harvest_completion_trigger_outbox")? {
+        return Ok(());
+    }
+    add_column_if_absent(
+        conn,
+        "harvest_completion_trigger_outbox",
+        "frozen_target_json",
+        "ALTER TABLE harvest_completion_trigger_outbox ADD COLUMN frozen_target_json TEXT",
+    )?;
+    Ok(())
 }
 
 /// Add the frozen quota of a run to an older file. An old row has none, so

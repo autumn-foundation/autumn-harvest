@@ -343,6 +343,7 @@ fn start_one(
         fields: RunFields::default(),
         input_check: None,
         admission: dispatch.admission,
+        frozen_keys: None,
         gated: None,
         mint: dispatch.effects.mint,
         superseded: Fire::All(&dispatch.effects),

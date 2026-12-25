@@ -383,21 +383,14 @@ impl SqliteRuntime {
                 },
                 input_check: None,
                 admission,
+                frozen_keys: None,
                 gated: None,
                 mint: effects.mint,
                 superseded: Fire::All(&effects),
                 metrics: effects.metrics,
             },
         )
-        .and_then(|started| {
-            deferrable.map(|()| started).or_else(|error| {
-                if started.created {
-                    Err(error)
-                } else {
-                    Ok(started)
-                }
-            })
-        });
+        .and_then(|started| refuse_created(started, deferrable));
         let started = match started {
             Ok(started) => started,
             Err(error) => {
@@ -719,6 +712,19 @@ impl SqliteRuntime {
             });
         }
         Ok(())
+    }
+}
+
+/// The start of an update-with-start, or the refusal `deferrable` of a
+/// deferring type when the start created the run. An attach ignores the
+/// refusal, because it creates no run.
+fn refuse_created(
+    started: super::StartOutcome,
+    deferrable: SqliteResult<()>,
+) -> SqliteResult<super::StartOutcome> {
+    match deferrable {
+        Err(error) if started.created => Err(error),
+        _ => Ok(started),
     }
 }
 

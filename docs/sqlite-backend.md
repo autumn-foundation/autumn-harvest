@@ -1080,7 +1080,19 @@ before it writes the relay row, as Postgres checks it on the parent shard.
 The failure text is the Postgres text, which names the type of the refused
 run and the `QuotaKey` kind. A cross-slot child carries the frozen
 admission to its target file. A type that neither the decider nor the
-driver registers fails the start, as on Postgres. A cancel seal counts a
+driver registers fails the start, as on Postgres. Each decision also
+carries the completion triggers of the type of its run. A cycle that
+completes or fails the run plans each fire with the shared
+`plan_trigger_fire` and the input schema of the decider. The verdict
+carries the schema and the frozen type of each target that the decider
+registers. That type also holds the owner and the concurrency limit of the
+target. The fire of the driver reads the frozen target first: the schema
+check, the gate owner, the input cap, the timeouts, the keys and the quota
+caps. A deferred fire keeps the frozen type on its outbox row, so the relay
+starts the target with it. A verdict of an older decider carries no target,
+so its fires read the registry of the driver. So does a cascade close of
+another run, and a close in a state that the decider did not plan, such as
+a history cap failure. A cancel seal counts a
 task row with frozen defaults as a registered activity, so it records
 `CancelSealed`. A fork override of an activity reads the result cap from
 the registry of the process that serves the fork, as on Postgres. The
@@ -3435,6 +3447,10 @@ rt.sync_completion_triggers(&[trigger])?;
 - The target takes its run defaults, the operator override, the fleet
   ceilings and the tenant of its source. It records `start_source =
   completion_trigger` and the source exec id.
+- A run that a remote verdict closes fires with the target types of the
+  decider. The verdict freezes the schema, the timeouts, the owner, the
+  keys and the quota caps of each target, and an outbox row keeps them. A
+  Postgres worker reads its own registry for the terminal that it writes.
 - An active admission gate on the target drops the start. The fires row
   records `admission_blocked`, and `harvest.admission.blocked` counts the
   block once.

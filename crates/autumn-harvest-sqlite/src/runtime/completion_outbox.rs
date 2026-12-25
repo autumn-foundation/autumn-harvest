@@ -18,6 +18,8 @@
 //!   clock.
 //! - The start takes the run defaults, the fleet ceilings and the
 //!   concurrency policy that hold at relay time, and the tenant of the row.
+//! - A row of a remote verdict keeps the target type that the decider
+//!   froze. Its gate and its start read that type first, see `frozen_or`.
 //!
 //! One writer holds the file, so a relay needs no claim lock. Each row
 //! commits in its own transaction, and the counters follow the commit.
@@ -33,7 +35,7 @@ use crate::store;
 use super::SqliteRuntime;
 use super::checks::check_input_cap;
 use super::completion::{
-    TargetStart, TerminalEffects, start_target_run, target_queue, terminal_effects,
+    TargetStart, TerminalEffects, start_target_run, target_owner, target_queue, terminal_effects,
 };
 
 /// The rows that one pass reads, as on Postgres.
@@ -58,8 +60,8 @@ enum Relayed {
     BackedOff,
 }
 
-/// The first active gate that matches the relayed start of `name` on the
-/// queue `queue`, or `None`.
+/// The first active gate that matches the relayed start of `row` on the
+/// queue `queue`, or `None`. The owner of a frozen target type wins.
 ///
 /// The relay starts admitted work that cannot retry. So a gate store that
 /// does not answer gives the gates of its last good read, and the relay
@@ -67,13 +69,11 @@ enum Relayed {
 fn relay_gate(
     conn: &Connection,
     effects: &TerminalEffects<'_>,
-    name: &str,
+    row: &OutboxRow,
     queue: &str,
 ) -> SqliteResult<Option<AdmissionGate>> {
-    let owner = effects
-        .policies
-        .get(name)
-        .and_then(|policy| policy.admission().owner);
+    let name = row.target_workflow_name.as_str();
+    let owner = target_owner(effects, name, row.frozen.as_ref());
     let run = super::admission::gate::NewRun {
         workflow_name: name,
         queue,
@@ -116,7 +116,7 @@ fn relay_row(
     // The relay resolves the queue of the target run again, as the Postgres
     // relay does. A row with no queue takes the queue of a schedule.
     let queue = target_queue(conn, effects, row.queue_name.as_deref(), name);
-    if let Some(gate) = relay_gate(conn, effects, name, &queue)? {
+    if let Some(gate) = relay_gate(conn, effects, row, &queue)? {
         stored::delete_outbox(conn, &row.id)?;
         stored::set_fire_outcome(
             conn,
@@ -157,6 +157,7 @@ fn relay_row(
             tenant: row.tenant.as_deref(),
             queue: &queue,
             source: row.source_exec_id,
+            frozen: row.frozen.as_ref(),
         },
         now,
     );

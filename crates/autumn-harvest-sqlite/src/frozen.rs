@@ -23,8 +23,10 @@
 use std::collections::HashMap;
 
 use autumn_harvest::ExecutionId;
+use autumn_harvest::completion_trigger::TerminalState;
+use uuid::Uuid;
 
-use crate::remote_decision::FrozenRun;
+use crate::remote_decision::{FrozenRun, FrozenTarget};
 
 /// The frozen value, or the value of the local registry when the frozen
 /// data lacks it.
@@ -39,7 +41,8 @@ pub fn frozen_or<T>(frozen: Option<T>, local: impl FnOnce() -> Option<T>) -> Opt
 ///
 /// A settle installs them before its batch applies, and takes them away
 /// after. The child starts and the cross-type continue-as-new of the batch
-/// read them, see [`frozen_or`].
+/// read them, see [`frozen_or`]. So do the completion triggers that the
+/// close of the run fires.
 #[derive(Debug, Default)]
 pub struct FrozenRuns {
     /// The run of the settle. Only its successor reads `successor`.
@@ -48,14 +51,22 @@ pub struct FrozenRuns {
     children: HashMap<ExecutionId, FrozenRun>,
     /// The frozen type of the successor of a cross-type continue-as-new.
     successor: Option<FrozenRun>,
+    /// The frozen target of each completion trigger of the run, by the
+    /// trigger id.
+    targets: HashMap<Uuid, FrozenTarget>,
 }
 
 impl FrozenRuns {
-    /// The frozen runs of a verdict of the run `exec`.
+    /// The frozen runs and the frozen trigger targets of a verdict of the
+    /// run `exec`.
     #[must_use]
-    pub fn of(exec: ExecutionId, runs: Vec<FrozenRun>) -> Self {
+    pub fn of(exec: ExecutionId, runs: Vec<FrozenRun>, targets: Vec<FrozenTarget>) -> Self {
         let mut frozen = Self {
             exec: Some(exec),
+            targets: targets
+                .into_iter()
+                .map(|target| (target.trigger_id, target))
+                .collect(),
             ..Self::default()
         };
         for run in runs {
@@ -85,6 +96,28 @@ impl FrozenRuns {
         self.successor
             .as_ref()
             .filter(|run| self.exec == Some(exec) && run.workflow_name == target)
+    }
+
+    /// The frozen target of the trigger `trigger` that the close of `exec`
+    /// in `state` fires. `None` when the verdict froze no such target.
+    ///
+    /// A cascade close of another run reads none. So does a close in a
+    /// state that the decider did not plan, such as a history cap failure
+    /// of a completed cycle. A frozen target of another type reads none too.
+    #[must_use]
+    pub fn target(
+        &self,
+        exec: ExecutionId,
+        trigger: Uuid,
+        target_name: &str,
+        state: TerminalState,
+    ) -> Option<&FrozenTarget> {
+        if self.exec != Some(exec) {
+            return None;
+        }
+        self.targets
+            .get(&trigger)
+            .filter(|target| target.state == state && target.workflow_name == target_name)
     }
 }
 

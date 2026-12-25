@@ -54,8 +54,12 @@ pub(super) fn insert_fresh_execution(
         Some(id) => id.to_string(),
         None => fresh.mint.workflow_id(workflow_name, exec)?,
     };
-    // The keys come from the input before the insert takes it.
-    let keys = fresh.admission.map(|p| p.run_keys(&input)).transpose()?;
+    // The keys come from the input before the insert takes it. Keys that a
+    // remote verdict resolved win.
+    let keys = match fresh.frozen_keys {
+        Some(keys) => Some(keys.clone()),
+        None => fresh.admission.map(|p| p.run_keys(&input)).transpose()?,
+    };
     insert_run(conn, exec, workflow_name, &workflow_id, input, fresh)?;
     if let (Some(policy), Some(keys)) = (fresh.admission, &keys) {
         admission::admit_run(
@@ -364,6 +368,7 @@ pub(super) fn start_retry(
             fields: RunFields::default(),
             input_check: None,
             admission: None,
+            frozen_keys: None,
             gated: None,
             mint,
             superseded: super::completion::Fire::Off,

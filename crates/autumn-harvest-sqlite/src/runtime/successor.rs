@@ -103,19 +103,20 @@ impl SqliteRuntime {
                 "continue_as_new target workflow type must not be blank".to_owned(),
             ));
         }
-        if self.dags.contains_key(target) {
-            return Ok(Err(format!(
-                "continue_as_new target '{target}' is a registered DAG, not a plain workflow \
-                 type. A DAG run needs its admission gates, so trigger the DAG instead"
-            )));
-        }
-        // The type that a remote verdict froze wins, see `frozen_or`.
+        // The type that a remote verdict froze wins, see `frozen_or`. The
+        // decider freezes a plain workflow type only, never a DAG.
         let frozen = self
             .remote_decisions
             .frozen
             .as_ref()
             .and_then(|runs| runs.successor(exec, target))
             .cloned();
+        if frozen.is_none() && self.dags.contains_key(target) {
+            return Ok(Err(format!(
+                "continue_as_new target '{target}' is a registered DAG, not a plain workflow \
+                 type. A DAG run needs its admission gates, so trigger the DAG instead"
+            )));
+        }
         if frozen.is_none() && !self.workflows.contains_key(target) {
             return Ok(Err(format!(
                 "continue_as_new target workflow type '{target}' is not registered on this \

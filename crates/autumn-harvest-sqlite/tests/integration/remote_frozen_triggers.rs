@@ -1,0 +1,378 @@
+//! A completion trigger of a run that a remote verdict closes keeps the
+//! target type of the decider.
+//!
+//! The driver publishes the triggers of the source type with each decision.
+//! The decider plans each fire with its own schema, and freezes the type of
+//! each target that it registers. The settle and the outbox relay read the
+//! frozen type first. Only a fire with no frozen type reads the registry of
+//! the driver. A decider of an older build freezes none.
+//!
+//! A Postgres worker writes the terminal of the run that it decides. So the
+//! target start reads the registry of the deciding worker. The twins are
+//! named on each test. Each history replays on the core.
+// The `#[workflow]` macro needs an `async fn`.
+#![allow(clippy::unused_async)]
+
+use std::path::Path;
+use std::time::Duration;
+
+use autumn_harvest::admission_gate::GateScope;
+use autumn_harvest::completion_trigger::{CompletionTrigger, InputMapping};
+use autumn_harvest::prelude::*;
+use autumn_harvest_sqlite::{RemoteVerdict, SqliteRuntime, StartOptions};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::dispatch_support::{T0, TestClock, assert_replays};
+
+/// The queue that only the decider serves.
+const FAR: &str = "far";
+
+/// The run timeout of the target type of the decider.
+const DECIDER_TIMEOUT_MS: i64 = 3_600_000;
+
+/// The run timeout of the older target type of the driver.
+const DRIVER_TIMEOUT_MS: i64 = 7_200_000;
+
+/// The source type. Both builds register it. It returns its input.
+#[workflow]
+async fn tf_source(_ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    Ok(input)
+}
+
+/// The target type of the newer build. It waits for `go`, so a target
+/// stays open. One open run for each tenant.
+#[workflow(
+    execution_timeout = "1h",
+    owner = "payments",
+    quota(key = "input.tenant", max_active_executions = 1)
+)]
+async fn tf_target(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    Ok(input)
+}
+
+/// The schema of [`tf_target`] on the decider: an input needs `tenant`.
+fn tenant_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["tenant"],
+        "properties": { "tenant": { "type": "string" } }
+    })
+}
+
+/// The target type of the decider, with its input schema.
+fn decider_target() -> WorkflowInfo {
+    let mut info = tf_target_info();
+    info.input_schema = Some(tenant_schema);
+    info
+}
+
+/// The target type of an older build: a longer timeout, no quota, no
+/// owner and no schema.
+fn older_target() -> WorkflowInfo {
+    let mut info = tf_target_info();
+    info.execution_timeout = Some(Duration::from_secs(7200));
+    info.quota = None;
+    info.owner = None;
+    info
+}
+
+/// The driver of a file. It serves `default` with the decision market,
+/// and registers the source type only.
+fn driver(path: &Path) -> (SqliteRuntime, TestClock) {
+    let mut rt = SqliteRuntime::open(path).unwrap();
+    rt.register_workflow(&tf_source_info());
+    rt.set_served_queues(Some(vec!["default".to_owned()]));
+    rt.set_decision_market(true);
+    let clock = TestClock::install(&mut rt, T0);
+    (rt, clock)
+}
+
+/// A serving process of the newer build, with no file of its own.
+fn decider() -> SqliteRuntime {
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    rt.register_workflow(&tf_source_info());
+    rt.register_workflow(&decider_target());
+    rt.set_worker_id("decider");
+    rt
+}
+
+/// Store the trigger from `tf_source` to `tf_target` on the driver. The
+/// target runs on the `far` queue.
+fn trigger(rt: &mut SqliteRuntime) -> Uuid {
+    let mut trigger = CompletionTrigger::new("tf_source", "tf_target");
+    trigger.input_mapping = InputMapping::Passthrough;
+    trigger.queue_name = Some(FAR.to_owned());
+    rt.put_completion_trigger(&trigger).unwrap();
+    trigger.id
+}
+
+/// Start a source run with `input` on the `far` queue.
+fn start_source(rt: &mut SqliteRuntime, input: Value) -> ExecutionId {
+    rt.start_workflow_with_options("tf_source", input, StartOptions::new().queue(FAR))
+        .unwrap()
+        .exec_id
+}
+
+/// The stored facts of one target run.
+#[derive(Debug)]
+struct Target {
+    exec: ExecutionId,
+    state: String,
+    timeout_ms: Option<i64>,
+    quota_key: Option<String>,
+}
+
+/// The target run of the pair `(trigger, source)`, if one started.
+fn target_of(path: &Path, trigger: Uuid, source: ExecutionId) -> Option<Target> {
+    let raw = rusqlite::Connection::open(path).unwrap();
+    let workflow_id = format!("completion-trigger-{trigger}-{source}");
+    let mut stmt = raw
+        .prepare(
+            "SELECT exec_id, state, execution_timeout_ms, quota_key FROM harvest_executions \
+             WHERE workflow_id = ?1",
+        )
+        .unwrap();
+    let rows: Vec<Target> = stmt
+        .query_map([&workflow_id], |r| {
+            Ok(Target {
+                exec: r.get::<_, String>(0)?.parse().unwrap(),
+                state: r.get(1)?,
+                timeout_ms: r.get(2)?,
+                quota_key: r.get(3)?,
+            })
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(rows.len() <= 1, "one target for each pair: {rows:?}");
+    rows.into_iter().next()
+}
+
+/// The stored state of `exec`.
+fn run_state(path: &Path, exec: ExecutionId) -> String {
+    let raw = rusqlite::Connection::open(path).unwrap();
+    raw.query_row(
+        "SELECT state FROM harvest_executions WHERE exec_id = ?1",
+        [exec.to_string()],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// The count of the waiting outbox rows of the file.
+fn outbox_rows(path: &Path) -> i64 {
+    let raw = rusqlite::Connection::open(path).unwrap();
+    raw.query_row(
+        "SELECT count(*) FROM harvest_completion_trigger_outbox",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// Drive the file and decide each published decision on `far`, with the
+/// verdict that `shape` gives, until `exec` leaves `RUNNING`.
+async fn drive_until_closed_with(
+    rt: &mut SqliteRuntime,
+    far: &mut SqliteRuntime,
+    path: &Path,
+    exec: ExecutionId,
+    shape: impl Fn(RemoteVerdict) -> RemoteVerdict + Send + Sync,
+) {
+    for _ in 0..32 {
+        rt.poll_once().await.unwrap();
+        for decision in rt.take_remote_decisions() {
+            let verdict = shape(far.decide_remote(&decision).await);
+            rt.apply_remote_decision(verdict).await.unwrap();
+        }
+        if run_state(path, exec) != "RUNNING" {
+            return;
+        }
+    }
+    panic!(
+        "the run did not close: {}: {:?}",
+        run_state(path, exec),
+        rt.load_history(exec).unwrap()
+    );
+}
+
+/// As [`drive_until_closed_with`], with the verdict of the decider.
+async fn drive_until_closed(
+    rt: &mut SqliteRuntime,
+    far: &mut SqliteRuntime,
+    path: &Path,
+    exec: ExecutionId,
+) {
+    drive_until_closed_with(rt, far, path, exec, |verdict| verdict).await;
+}
+
+/// The verdict of a decider of an older build: it freezes no target.
+fn older_decider(verdict: RemoteVerdict) -> RemoteVerdict {
+    let mut wire = serde_json::to_value(verdict).unwrap();
+    wire["cycle"]
+        .as_object_mut()
+        .unwrap()
+        .remove("targets")
+        .expect("the newer decider freezes the targets");
+    serde_json::from_value(wire).unwrap()
+}
+
+// A target type that only the decider registers starts with the run
+// timeout and the quota key of the decider. Twin of the Postgres
+// `an_inline_target_start_takes_the_declared_values`, which reads the
+// registry of the worker that writes the terminal. The inline twin has the
+// same name in `completion_trigger`.
+#[tokio::test]
+async fn a_target_of_a_type_only_the_decider_registers_takes_its_timeout_and_quota_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("target.db");
+    let (mut rt, _clock) = driver(&path);
+    let mut far = decider();
+    let id = trigger(&mut rt);
+    let source = start_source(&mut rt, json!({ "tenant": "a" }));
+    drive_until_closed(&mut rt, &mut far, &path, source).await;
+
+    assert_eq!(run_state(&path, source), "COMPLETED");
+    let target = target_of(&path, id, source).expect("the target started");
+    assert_eq!(target.timeout_ms, Some(DECIDER_TIMEOUT_MS), "{target:?}");
+    assert_eq!(target.quota_key.as_deref(), Some("a"), "{target:?}");
+    assert_eq!(target.state, "RUNNING");
+    let history = rt.load_history(source).unwrap();
+    assert_replays("tf_source", tf_source_info().handler, history).await;
+}
+
+// An input that breaks the schema of the decider starts no target, as an
+// inline fire refuses it. The skip writes no fires row. Twin of the
+// Postgres `test_trigger_evaluations_schema_validation`. The inline twin
+// is `an_input_that_breaks_the_target_schema_starts_nothing`.
+#[tokio::test]
+async fn an_input_that_breaks_the_schema_of_the_decider_starts_no_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("schema.db");
+    let (mut rt, _clock) = driver(&path);
+    let mut far = decider();
+    let id = trigger(&mut rt);
+    let source = start_source(&mut rt, json!({ "name": "no tenant" }));
+    drive_until_closed(&mut rt, &mut far, &path, source).await;
+
+    assert_eq!(run_state(&path, source), "COMPLETED");
+    assert!(
+        target_of(&path, id, source).is_none(),
+        "the schema of the decider refuses the input"
+    );
+    assert!(
+        rt.completion_trigger_fire(source, id).unwrap().is_none(),
+        "the skip writes no row"
+    );
+}
+
+// The quota of the decider holds one open target for each tenant. So the
+// second fire waits in the outbox. The row keeps the frozen type, and the
+// relay starts the target with it once the first target ends. Twin of the
+// Postgres `completion_trigger_defers_to_outbox_when_target_quota_exceeded`.
+// The inline twin is `a_full_target_quota_defers_the_start_to_the_outbox`.
+#[tokio::test]
+async fn a_deferred_fire_keeps_the_frozen_target_through_the_outbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("outbox.db");
+    let (mut rt, clock) = driver(&path);
+    let mut far = decider();
+    let id = trigger(&mut rt);
+    let first = start_source(&mut rt, json!({ "tenant": "a" }));
+    drive_until_closed(&mut rt, &mut far, &path, first).await;
+    let open = target_of(&path, id, first).expect("the first target started");
+    assert_eq!(open.state, "RUNNING");
+
+    let second = start_source(&mut rt, json!({ "tenant": "a" }));
+    drive_until_closed(&mut rt, &mut far, &path, second).await;
+    assert!(
+        target_of(&path, id, second).is_none(),
+        "the frozen quota of the decider holds the second target"
+    );
+    assert_eq!(outbox_rows(&path), 1, "the fire waits in the outbox");
+
+    rt.send_signal(open.exec, "go", json!(null)).unwrap();
+    drive_until_closed(&mut rt, &mut far, &path, open.exec).await;
+    assert_eq!(run_state(&path, open.exec), "COMPLETED");
+    for _ in 0..4 {
+        clock.advance(10_000);
+        rt.poll_once().await.unwrap();
+        if outbox_rows(&path) == 0 {
+            break;
+        }
+    }
+    assert_eq!(outbox_rows(&path), 0, "the relay delivers the row");
+    let relayed = target_of(&path, id, second).expect("the relay starts the target");
+    assert_eq!(relayed.timeout_ms, Some(DECIDER_TIMEOUT_MS), "{relayed:?}");
+    assert_eq!(relayed.quota_key.as_deref(), Some("a"), "{relayed:?}");
+}
+
+// An owner gate of the driver blocks a target whose type the decider owns.
+// The fires row records `admission_blocked`. Twin of the Postgres
+// `owner_scope_matches_specific_owner`, with the owner of the registry of
+// the worker that writes the terminal. The inline twins are in
+// `completion_trigger::admission`.
+#[tokio::test]
+async fn an_owner_gate_blocks_a_target_that_the_decider_owns() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("owner.db");
+    let (mut rt, _clock) = driver(&path);
+    let mut far = decider();
+    let id = trigger(&mut rt);
+    let source = start_source(&mut rt, json!({ "tenant": "a" }));
+    rt.create_admission_gate(
+        &GateScope::Owner("payments".to_owned()),
+        "freeze",
+        None,
+        "ops",
+        None,
+    )
+    .unwrap();
+    drive_until_closed(&mut rt, &mut far, &path, source).await;
+
+    assert!(target_of(&path, id, source).is_none(), "the gate blocks it");
+    let fire = rt
+        .completion_trigger_fire(source, id)
+        .unwrap()
+        .expect("the block resolves the pair");
+    assert_eq!(fire.outcome.as_deref(), Some("admission_blocked"));
+}
+
+// The driver registers an older target type with a longer timeout. The
+// frozen type of the decider wins over it. Twin of the Postgres
+// `an_inline_target_start_takes_the_declared_values`.
+#[tokio::test]
+async fn a_frozen_target_wins_over_an_older_driver_registration() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wins.db");
+    let (mut rt, _clock) = driver(&path);
+    rt.register_workflow(&older_target());
+    let mut far = decider();
+    let id = trigger(&mut rt);
+    let source = start_source(&mut rt, json!({ "tenant": "a" }));
+    drive_until_closed(&mut rt, &mut far, &path, source).await;
+
+    let target = target_of(&path, id, source).expect("the target started");
+    assert_eq!(target.timeout_ms, Some(DECIDER_TIMEOUT_MS), "{target:?}");
+}
+
+// A decider of an older build freezes no target. The fire then reads the
+// registry of the driver, as an inline fire does. Twin of the Postgres
+// `an_inline_target_start_takes_the_declared_values`.
+#[tokio::test]
+async fn an_older_decider_with_no_frozen_target_falls_back_to_the_driver() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("older.db");
+    let (mut rt, _clock) = driver(&path);
+    rt.register_workflow(&older_target());
+    let mut far = decider();
+    let id = trigger(&mut rt);
+    let source = start_source(&mut rt, json!({ "name": "no tenant" }));
+    drive_until_closed_with(&mut rt, &mut far, &path, source, older_decider).await;
+
+    let target = target_of(&path, id, source).expect("the driver has no schema");
+    assert_eq!(target.timeout_ms, Some(DRIVER_TIMEOUT_MS), "{target:?}");
+    assert_eq!(target.quota_key, None, "the driver has no quota");
+}

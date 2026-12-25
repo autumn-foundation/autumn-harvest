@@ -18,8 +18,8 @@ use crate::error::{SqliteError, SqliteResult};
 use crate::history_cache::LoadedHistory;
 use crate::history_cap::CapCheck;
 use crate::remote_decision::{
-    AdmittedLocal, FrozenActivity, FrozenQuota, FrozenRun, FrozenRunQuota, RecordedLocal,
-    RemoteDecision, RemoteVerdict, WireCycle, WireOutcome,
+    AdmittedLocal, FrozenActivity, FrozenQuota, FrozenRun, FrozenRunQuota, FrozenTarget,
+    RecordedLocal, RemoteDecision, RemoteVerdict, WireCycle, WireOutcome,
 };
 use crate::remote_task::{RemoteKey, RemoteRunning};
 use crate::remote_wire;
@@ -442,6 +442,9 @@ impl SqliteRuntime {
             .transpose()
             .map_err(user_error)?;
         let admitted_local = self.admitted_local(exec, &row.workflow_name, &loaded.events)?;
+        // The decider freezes the type of each target that a terminal
+        // outcome fires, so it needs the triggers of the type.
+        let triggers = crate::completion_trigger::load_by_source(&self.conn, &row.workflow_name)?;
         let decision = RemoteDecision {
             decision_id: RemoteDecision::id_of(exec, key.tail_seq),
             exec_id: exec,
@@ -466,6 +469,7 @@ impl SqliteRuntime {
             task_budget_ms: Some(self.published_task_budget_ms()),
             admits_locals: true,
             admitted_local,
+            triggers,
         };
         self.remote_decisions.outbox.push(decision.clone());
         self.remote_decisions.outstanding.insert(
@@ -697,10 +701,92 @@ impl SqliteRuntime {
                 ));
             }
         };
+        wire.targets = match self.frozen_targets(decided.decision, &wire.outcome) {
+            Ok(targets) => targets,
+            Err(error) => {
+                return WireCycle::task_failed(format!(
+                    "the remote decision could not resolve the targets of its triggers: {error}"
+                ));
+            }
+        };
         if let Some(run) = local {
             wire.local = Some(boxed(|| self.run_remote_local(decided, run)).await);
         }
         wire
+    }
+
+    /// The frozen target of each trigger of `decision` that a terminal
+    /// `outcome` fires, for each target type that this process registers.
+    ///
+    /// The plan is the shared `plan_trigger_fire`, with the schema of this
+    /// process. Each target keeps the schema, so the fire of the driver
+    /// refuses the same input. A plan that starts the target also freezes
+    /// its type, with the keys of the planned input. An outcome that does
+    /// not close the run freezes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error of the key resolution, other than a refused quota
+    /// key. The decision then fails, so no target starts with a type that
+    /// this process did not freeze.
+    fn frozen_targets(
+        &self,
+        decision: &RemoteDecision,
+        outcome: &WireOutcome,
+    ) -> SqliteResult<Vec<FrozenTarget>> {
+        use autumn_harvest::completion_trigger::{
+            FirePlan, FireSource, TerminalState, plan_trigger_fire,
+        };
+        // The driver stores the decoded message of a failure, so the plan
+        // reads the same error text.
+        let (state, output, error) = match outcome {
+            WireOutcome::Completed { output, .. } => (TerminalState::Completed, Some(output), None),
+            WireOutcome::Failed {
+                error,
+                non_deterministic_details: None,
+                ..
+            } => (
+                TerminalState::Failed,
+                None,
+                Some(autumn_harvest::failure::decode_workflow_failure(error).message),
+            ),
+            _ => return Ok(Vec::new()),
+        };
+        let source = FireSource {
+            exec_id: decision.exec_id,
+            workflow_id: &decision.workflow_id,
+            workflow_name: &decision.workflow_name,
+            error: error.as_deref(),
+        };
+        let mut targets = Vec::new();
+        for trigger in &decision.triggers {
+            let name = trigger.target_workflow_name.as_str();
+            // A type that this process does not register has nothing to freeze.
+            let Some(policy) = self.workflow_policies.get(name) else {
+                continue;
+            };
+            if !self.workflows.contains_key(name) || self.dags.contains_key(name) {
+                continue;
+            }
+            let input_schema = self
+                .workflow_infos
+                .get(name)
+                .and_then(|info| info.input_schema)
+                .map(|schema| schema());
+            let plan = plan_trigger_fire(trigger, state, output, &source, || input_schema.clone());
+            let run = match plan {
+                FirePlan::Start { input, .. } => Some(policy.freeze(None, name, &input)?),
+                FirePlan::Skip { .. } | FirePlan::Record { .. } => None,
+            };
+            targets.push(FrozenTarget {
+                trigger_id: trigger.id,
+                workflow_name: name.to_owned(),
+                state,
+                input_schema,
+                run,
+            });
+        }
+        Ok(targets)
     }
 
     /// The quota of the type `workflow_name`, as this process registers it.
@@ -747,11 +833,13 @@ impl SqliteRuntime {
         }
         let mut runs = Vec::with_capacity(starts.len());
         for (child, name, input) in starts {
-            // A type that this process does not register has nothing to freeze.
+            // A type that this process does not register has nothing to
+            // freeze. A DAG is no plain workflow type, so the driver checks
+            // its own registry for it.
             let Some(policy) = self.workflow_policies.get(name) else {
                 continue;
             };
-            if self.workflows.contains_key(name) {
+            if self.workflows.contains_key(name) && !self.dags.contains_key(name) {
                 runs.push(policy.freeze(child, name, input)?);
             }
         }
@@ -1181,6 +1269,7 @@ impl SqliteRuntime {
         let suspended = matches!(cycle.outcome, WireOutcome::Suspended { .. });
         let (frozen, local) = cycle.take_recorded();
         let runs = cycle.take_runs();
+        let targets = cycle.take_targets();
         let run_quota = cycle.run_quota;
         let (outcome, pending) = cycle.into_core();
         let lent = LentCycle {
@@ -1205,7 +1294,7 @@ impl SqliteRuntime {
         };
         let now = failure_now();
         self.remote_decisions.admitting = None;
-        self.remote_decisions.frozen = Some(crate::frozen::FrozenRuns::of(exec, runs));
+        self.remote_decisions.frozen = Some(crate::frozen::FrozenRuns::of(exec, runs, targets));
         let result =
             boxed(|| self.settle_cycle(exec, now, failure_now, &mut loaded, decided, lent)).await;
         self.remote_decisions.frozen = None;

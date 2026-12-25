@@ -325,22 +325,38 @@ impl WorkflowPolicy {
                 .as_ref()
                 .map(crate::remote_decision::FrozenQuota::of),
             quota_key_refusal,
+            owner: self.admission.owner.map(str::to_owned),
+            concurrency: self.admission.concurrency.map(|policy| {
+                crate::remote_decision::FrozenConcurrency {
+                    limit: policy.limit,
+                    on_conflict: policy.on_conflict,
+                }
+            }),
         })
     }
 
-    /// The policy that `run` froze. Its admission holds the quota caps and
-    /// the input cap only. The keys of the run come resolved in `run`, so
-    /// no key expression is needed.
+    /// The policy that `run` froze. Its admission holds the quota caps, the
+    /// input cap and the concurrency limit only. The keys of the run come
+    /// resolved in `run`, so no key expression is needed. The owner stays
+    /// in `run`, see [`FrozenRun::owner`](crate::remote_decision::FrozenRun::owner).
     #[must_use]
     pub fn thawed(run: &crate::remote_decision::FrozenRun) -> Self {
         let duration = std::time::Duration::from_millis;
-        Self {
+        let mut policy = Self {
             execution_timeout: run.execution_timeout_ms.map(duration),
             chain_execution_timeout: run.chain_execution_timeout_ms.map(duration),
             retry_policy: run.retry_policy.clone(),
             sla: run.sla_ms.map(duration),
             ..Self::admitting(&run.admission())
-        }
+        };
+        policy.admission.concurrency =
+            run.concurrency
+                .map(|frozen| autumn_harvest::concurrency::ConcurrencyPolicy {
+                    key_expr: "",
+                    limit: frozen.limit,
+                    on_conflict: frozen.on_conflict,
+                });
+        policy
     }
 
     /// The policy of a new run that `admission` froze, with no timeout and

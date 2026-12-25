@@ -34,7 +34,7 @@ use super::SqliteRuntime;
 use super::admission::AdmissionPolicy;
 use super::checks::{capped, check_input_cap};
 use super::run_rows::{ChainMode, RunFields, successor_config};
-use super::spec::{RunCeilings, stored_retry_json};
+use super::spec::{RunCeilings, WorkflowPolicy, stored_retry_json};
 use super::start_tx::{FreshRun, StartMatrix, start_in_tx};
 
 /// The caller options of [`SqliteRuntime::rerun`].
@@ -225,9 +225,7 @@ impl SqliteRuntime {
             return Err(SqliteError::UnknownWorkflow(source.workflow_name));
         }
         let policy = self.workflow_policies.get(&source.workflow_name);
-        let admission = policy
-            .as_ref()
-            .map(crate::runtime::WorkflowPolicy::admission);
+        let admission = policy.as_ref().map(WorkflowPolicy::admission);
         let input = input_override
             .clone()
             .unwrap_or_else(|| source.input.clone());
@@ -291,6 +289,7 @@ impl SqliteRuntime {
                 },
                 input_check: None,
                 admission,
+                frozen_keys: None,
                 gated: Some(effects.gates),
                 mint: effects.mint,
                 superseded: Fire::All(&effects),

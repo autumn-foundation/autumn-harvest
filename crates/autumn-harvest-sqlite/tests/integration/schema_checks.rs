@@ -190,6 +190,7 @@ const COMPLETION_TABLES: [(&str, &[&str]); 4] = [
             "created_at_us",
             "next_attempt_at",
             "tenant",
+            "frozen_target_json",
         ],
     ),
     (
