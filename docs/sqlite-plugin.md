@@ -2480,7 +2480,12 @@ throttle. A retry under a raised admission gate gets its run too. So does
 a retry with a completion callback target that the policy now refuses,
 an empty `workflow_id` or a bad reuse policy. A retry with the
 `Idempotency-Key` header and a body that does not parse gets its run as
-well. The answer is `200` with `deduplicated: true`, and
+well. In slot mode and on a front, such a body routes by the header key
+only, as on Postgres. A `workflow_id` in that body does not move it. So
+the retry finds the claim of a first start that sent no `workflow_id`. A
+first start that sent a `workflow_id` lives on the file of that id. The
+retry then misses its claim and gets `400`. A Postgres deployment with
+more than one shard misses it in the same way. The answer is `200` with `deduplicated: true`, and
 the audit row is a `succeeded` start. `HarvestSqlite::admit` and
 `HarvestSqlite::start` read the claim before the schema check too. A
 front sends the read to the driver of the file. It sends a keyed start

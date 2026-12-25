@@ -612,3 +612,68 @@ async fn header_key_replay_survives_a_malformed_body() {
     assert_eq!(unkeyed.status, 400, "{unkeyed:?}");
     assert_eq!(execution_count(&client, "si_order_flow").await, 1);
 }
+
+/// Twin of the runtime test `a_key_past_its_window_meets_the_tightened_type`.
+/// A key past its window holds no live claim, so its retry is a fresh start.
+/// The route, `admit` and `start` then meet the schema and the lower cap
+/// of the redeploy. The Postgres twin is
+/// `a_key_past_its_window_meets_the_lowered_input_cap`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_past_its_window_meets_the_tightened_type() {
+    use autumn_harvest_plugin::sqlite::HarvestSqliteError;
+    use autumn_harvest_sqlite::{Admission, SqliteError, StartOptions};
+
+    const WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+    let dir = tempfile::tempdir().unwrap();
+    let wide = || json!({ "email": "a@b.com", "blob": "x".repeat(WIDE_BYTES) });
+    let keyed = || StartOptions::new().idempotency_key("stale");
+    let deploy = |info: WorkflowInfo| {
+        TestApp::new()
+            .config(super::config(dir.path()))
+            .profile("dev")
+            .plugin(
+                HarvestPlugin::new()
+                    .workflows(vec![info])
+                    .start_idempotency_window(WINDOW)
+                    .api("/harvest"),
+            )
+            .build()
+    };
+    let loose = WorkflowInfo {
+        max_input_bytes: Some(4 * 1024 * 1024),
+        ..si_doc_flow_info()
+    };
+    {
+        let client = deploy(loose);
+        let first = handle(&client).admit("si_doc_flow", wide(), keyed()).await;
+        let Ok(Admission::Started(first)) = first else {
+            panic!("the first deployment starts the run: {first:?}");
+        };
+        assert!(first.created, "{first:?}");
+        shut_down(&client).await;
+    }
+    tokio::time::sleep(WINDOW + std::time::Duration::from_millis(500)).await;
+
+    let client = deploy(schema_doc());
+    let routed = post_start(
+        &client,
+        "si_doc_flow",
+        &json!({ "input": {} }),
+        Some("stale"),
+    )
+    .await;
+    assert_eq!(routed.status, 400, "the route meets the schema: {routed:?}");
+    let too_large = |error: Option<&HarvestSqliteError>| {
+        matches!(
+            error,
+            Some(HarvestSqliteError::Sqlite(
+                SqliteError::PayloadTooLarge { .. }
+            ))
+        )
+    };
+    let admitted = handle(&client).admit("si_doc_flow", wide(), keyed()).await;
+    assert!(too_large(admitted.as_ref().err()), "{admitted:?}");
+    let started = handle(&client).start("si_doc_flow", wide(), keyed()).await;
+    assert!(too_large(started.as_ref().err()), "{started:?}");
+    assert_eq!(execution_count(&client, "si_doc_flow").await, 1);
+}

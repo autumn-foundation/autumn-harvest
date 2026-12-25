@@ -1200,8 +1200,8 @@ fn hold_the_handoff(dir: &Path) {
 /// The front child. It reports the files that it drives, then runs each
 /// request that a line of stdin names, and prints the answer on one line.
 ///
-/// A request line is a JSON object with `method`, `path` and `body`. An
-/// answer line is `PROBE:RESP:` and a JSON object with `status` and `body`.
+/// A request line is a JSON object with `method`, `path`, `body` and
+/// optional `headers`. An answer line is `PROBE:RESP:` and a JSON object with `status` and `body`.
 async fn front_child(client: &TestClient) {
     let names: Vec<String> = driven(client).into_iter().collect();
     println!("PROBE:DRIVES:{}", names.join(","));
@@ -1233,7 +1233,8 @@ async fn serve(client: &TestClient) {
             continue;
         };
         let method = request["method"].as_str().unwrap_or("POST");
-        let (status, body) = send(client, method, path, &request["body"]).await;
+        let (status, body) =
+            send_with(client, method, path, &request["body"], &request["headers"]).await;
         let answer = json!({ "status": status, "body": body });
         println!("PROBE:RESP:{answer}");
     }
@@ -1367,8 +1368,20 @@ impl Sibling {
 
     /// Send one request to a front child, and return its status and body.
     fn call(&mut self, method: &str, path: &str, body: &Value) -> (u16, Value) {
+        self.call_with(method, path, body, &Value::Null)
+    }
+
+    /// [`Self::call`] with each header of `headers`, a JSON object of
+    /// strings.
+    fn call_with(
+        &mut self,
+        method: &str,
+        path: &str,
+        body: &Value,
+        headers: &Value,
+    ) -> (u16, Value) {
         use std::io::Write as _;
-        let request = json!({ "method": method, "path": path, "body": body });
+        let request = json!({ "method": method, "path": path, "body": body, "headers": headers });
         let stdin = self.child.stdin.as_mut().expect("the stdin of the child");
         writeln!(stdin, "{request}").expect("a request line");
         stdin.flush().expect("a flush");
@@ -2267,6 +2280,54 @@ async fn a_front_keyed_retry_replays_before_the_input_schema() {
     fleet_of(&client).database_fleet().close_all().await;
 }
 
+/// A front retry with the header key and a body that does not parse
+/// returns the first run, as on Postgres. Such a body routes by the key
+/// only, so a `workflow_id` of another slot in the retry body does not move
+/// it. A fresh header key and a request with no key get the body error.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_header_key_replays_a_malformed_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let path = "/harvest/workflows/email_flow/start";
+    let keyed = |key: &str| json!({ "Idempotency-Key": key });
+    let target = router().pick_for_idempotency_key("email_flow", "front-malformed");
+    let elsewhere = (0..10_000)
+        .map(|n| format!("elsewhere-{n}"))
+        .find(|id| router().pick_for_new_workflow("email_flow", id) != target)
+        .expect("a workflow id on another slot");
+    let valid = json!({ "input": { "email": "a@b.com" } });
+    let (status, first) = front.call_with("POST", path, &valid, &keyed("front-malformed"));
+    assert_eq!(status, 201, "{first}");
+
+    let not_a_request = json!("not a start request");
+    let wrong_type = json!({
+        "workflow_id": elsewhere,
+        "input": { "email": "a@b.com" },
+        "execution_timeout_secs": "not-a-number",
+    });
+    for malformed in [not_a_request.clone(), wrong_type] {
+        let (status, replay) = front.call_with("POST", path, &malformed, &keyed("front-malformed"));
+        assert_eq!(status, 200, "the header key replays {malformed}: {replay}");
+        assert_eq!(replay["execution_id"], first["execution_id"], "{replay}");
+        assert_eq!(replay["deduplicated"], true, "{replay}");
+    }
+    let (status, fresh) = front.call_with("POST", path, &not_a_request, &keyed("front-other"));
+    assert_eq!(status, 400, "a miss gets the body error: {fresh}");
+    let (status, unkeyed) = front.call("POST", path, &not_a_request);
+    assert_eq!(status, 400, "{unkeyed}");
+    let exec: String = rusqlite::Connection::open(slot_file(&client, target))
+        .expect("the slot file of the key")
+        .query_row(
+            "SELECT exec_id FROM harvest_executions WHERE workflow_name = 'email_flow'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("one run on the slot file of the key");
+    assert_eq!(json!(exec), first["execution_id"]);
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
 /// The task queue that the run `exec` in the file at `path` stores.
 fn queue_in(path: &Path, exec: &str) -> String {
     rusqlite::Connection::open(path)
@@ -2303,13 +2364,29 @@ async fn a_front_start_keeps_the_queue_of_its_body() {
 /// Send one request of `method` to the process of `client`, and return
 /// its status and body. A body that is not JSON reads as `null`.
 async fn send(client: &TestClient, method: &str, path: &str, body: &Value) -> (u16, Value) {
-    let request = match method {
+    send_with(client, method, path, body, &Value::Null).await
+}
+
+/// [`send`] with each header of `headers`, a JSON object of strings.
+async fn send_with(
+    client: &TestClient,
+    method: &str,
+    path: &str,
+    body: &Value,
+    headers: &Value,
+) -> (u16, Value) {
+    let mut request = match method {
         "GET" => client.get(path),
         "DELETE" => client.delete(path),
         "PUT" => client.put(path).json(body),
         "PATCH" => client.patch(path).json(body),
         _ => client.post(path).json(body),
     };
+    for (name, value) in headers.as_object().into_iter().flatten() {
+        if let Some(value) = value.as_str() {
+            request = request.header(name.as_str(), value);
+        }
+    }
     let response = request.send().await;
     let status = response.status.as_u16();
     let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);

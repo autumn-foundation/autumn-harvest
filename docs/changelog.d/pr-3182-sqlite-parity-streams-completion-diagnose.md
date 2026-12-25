@@ -2577,6 +2577,19 @@ Tests: the `sealed_staged_tests` module of the plugin library, with
 `the_staged_values_of_a_verdict_are_ciphertext_in_the_market` for the staged
 values of a local attempt in a verdict.
 
+**A malformed keyed retry routes by its header key in slot mode.** The slot
+route read the `workflow_id` of a start body that the handler then refused.
+A retry with the `Idempotency-Key` header and such a body could then go to
+the file of that id and miss its claim. A body that does not parse as a
+start now routes by the header key only, as the Postgres malformed-body
+probe does. A front routes it in the same way. Tests:
+`a_header_key_replays_a_malformed_body_on_its_slot_file` and
+`a_front_header_key_replays_a_malformed_body`, with the Postgres twin
+`header_key_replay_survives_a_malformed_body`. The plugin test
+`a_key_past_its_window_meets_the_tightened_type` and the Postgres test
+`a_key_past_its_window_meets_the_lowered_input_cap` twin the runtime test of
+that name.
+
 **A remote local retry waits for a fresh admission.** The admission of a
 remote local body froze the room of the history caps. An update that landed
 while the body ran used that room, but the decider still ran the next

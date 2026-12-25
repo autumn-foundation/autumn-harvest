@@ -597,6 +597,62 @@ async fn a_keyed_retry_replays_on_its_slot_file_before_the_input_schema() {
     host.close_all().await;
 }
 
+/// Twin of `header_key_replay_survives_a_malformed_body` in slot mode. A
+/// retry with the header key and a body that does not parse returns the
+/// committed run. Such a body routes by the key only, as the Postgres
+/// malformed-body probe does. So a `workflow_id` of another slot in the
+/// retry body does not move it away from its claim.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_header_key_replays_a_malformed_body_on_its_slot_file() {
+    const N: u32 = 4;
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", N, None);
+    let post = async |key: Option<&str>, body: Value| {
+        let mut request = host
+            .client
+            .post("/harvest/workflows/slot_email/start")
+            .json(&body);
+        if let Some(key) = key {
+            request = request.header("Idempotency-Key", key);
+        }
+        let response = request.send().await;
+        let parsed: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+        (response.status.as_u16(), parsed)
+    };
+    let target = router(N).pick_for_idempotency_key("slot_email", "malformed-key");
+    let elsewhere = (0..10_000)
+        .map(|n| format!("elsewhere-{n}"))
+        .find(|id| router(N).pick_for_new_workflow("slot_email", id) != target)
+        .expect("a workflow id on another slot");
+    let (status, first) = post(
+        Some("malformed-key"),
+        json!({ "input": { "email": "a@b.com" } }),
+    )
+    .await;
+    assert_eq!(status, 201, "{first}");
+
+    let not_a_request = json!("not a start request");
+    let wrong_type = json!({
+        "workflow_id": elsewhere,
+        "input": { "email": "a@b.com" },
+        "execution_timeout_secs": "not-a-number",
+    });
+    for malformed in [not_a_request.clone(), wrong_type] {
+        let (status, replay) = post(Some("malformed-key"), malformed.clone()).await;
+        assert_eq!(status, 200, "the header key replays {malformed}: {replay}");
+        assert_eq!(replay["execution_id"], first["execution_id"], "{replay}");
+        assert_eq!(replay["deduplicated"], true, "{replay}");
+    }
+    let (status, fresh) = post(Some("malformed-other"), not_a_request.clone()).await;
+    assert_eq!(status, 400, "a miss gets the body error: {fresh}");
+    let (status, unkeyed) = post(None, not_a_request).await;
+    assert_eq!(status, 400, "{unkeyed}");
+
+    let exec = first["execution_id"].as_str().expect("an id").to_owned();
+    assert_eq!(runs_in(&host.slot_file(target), "slot_email"), vec![exec]);
+    host.close_all().await;
+}
+
 /// A keyed retry reaches the file of its claim after a redeploy adds a
 /// debounce. A keyed start never defers, so its key picks its file, not
 /// the debounce key. The debounce key of the input hashes to another slot.

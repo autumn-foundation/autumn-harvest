@@ -341,7 +341,7 @@ const SLOT_START_BODY_LIMIT: usize = 64 * 1024 * 1024;
 /// The fields of a start body that pick its slot. These are the workflow
 /// id, the idempotency key, and the input. The input resolves the key of a
 /// deferred start.
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct SqliteSlotStartProbe {
     workflow_id: Option<String>,
     idempotency_key: Option<String>,
@@ -349,6 +349,29 @@ struct SqliteSlotStartProbe {
 }
 
 impl SqliteSlotStartProbe {
+    /// The probe of a `start` body.
+    ///
+    /// A body that the start handler cannot parse routes by its header key
+    /// only, as the Postgres malformed-body probe does. Its workflow id is
+    /// then unknown, so a retry finds the claim of a first start that sent
+    /// no id. A first start that sent an id misses on both backends.
+    fn of_start(body: &Bytes) -> Self {
+        optional_body::<SqliteStartBody>(body).map_or_else(
+            |_| Self::default(),
+            |body| Self {
+                workflow_id: body.workflow_id,
+                idempotency_key: body.idempotency_key,
+                input: body.input,
+            },
+        )
+    }
+
+    /// The probe of a with-start body. A body that does not parse goes to
+    /// the control file, whose handler answers its `400`.
+    fn of_with_start(body: &Bytes) -> Self {
+        serde_json::from_slice(body).unwrap_or_default()
+    }
+
     /// The idempotency key that routes the start. The `Idempotency-Key`
     /// header wins over the body field, as in the start handler. A key that
     /// the handler refuses routes nowhere, as its `400` writes nothing.
@@ -364,13 +387,14 @@ impl SqliteSlotStartProbe {
     }
 }
 
-/// The body of `request`, read once, with the probe of its slot fields.
+/// The body of `request`, read once, with the `probe` of its slot fields.
 ///
 /// # Errors
 ///
 /// Returns the `413` of a body over [`SLOT_START_BODY_LIMIT`].
 async fn probe_start(
     request: axum::extract::Request,
+    probe: fn(&Bytes) -> SqliteSlotStartProbe,
 ) -> Result<(axum::extract::Request, SqliteSlotStartProbe), Box<Response>> {
     let (parts, body) = request.into_parts();
     let Ok(bytes) = axum::body::to_bytes(body, SLOT_START_BODY_LIMIT).await else {
@@ -380,14 +404,7 @@ async fn probe_start(
                 .into_response(),
         ));
     };
-    // A body that does not parse goes to the control file, whose handler
-    // answers its `400`.
-    let probe =
-        serde_json::from_slice::<SqliteSlotStartProbe>(&bytes).unwrap_or(SqliteSlotStartProbe {
-            workflow_id: None,
-            idempotency_key: None,
-            input: None,
-        });
+    let probe = probe(&bytes);
     Ok((
         axum::extract::Request::from_parts(parts, bytes.into()),
         probe,
@@ -429,7 +446,8 @@ async fn slot_scope(
             if !fleet.has_workflow(&workflow_name) {
                 return next.run(request).await;
             }
-            let (request, probe) = match probe_start(request).await {
+            let (request, probe) = match probe_start(request, SqliteSlotStartProbe::of_start).await
+            {
                 Ok(probed) => probed,
                 Err(response) => return *response,
             };
@@ -445,10 +463,11 @@ async fn slot_scope(
             (request, handle)
         }
         SlotRoute::WithStart(workflow_name) => {
-            let (request, probe) = match probe_start(request).await {
-                Ok(probed) => probed,
-                Err(response) => return *response,
-            };
+            let (request, probe) =
+                match probe_start(request, SqliteSlotStartProbe::of_with_start).await {
+                    Ok(probed) => probed,
+                    Err(response) => return *response,
+                };
             // The handler answers a missing id with `400`.
             let Some(workflow_id) = probe.workflow_id else {
                 return next.run(request).await;
