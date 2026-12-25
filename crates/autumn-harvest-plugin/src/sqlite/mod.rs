@@ -78,6 +78,7 @@ mod outbox;
 mod parity;
 mod pause;
 mod payload_scope;
+mod progress_relay;
 mod queue_metrics;
 mod queues;
 mod rate_limits;
@@ -1490,6 +1491,7 @@ async fn start(
         gate_store,
         fleet_gates,
         circuit_breakers: matches!(files, Files::Slots(..)).then(Arc::default),
+        rate_gauges: Arc::default(),
         codec_rotation_batch_size: parts.worker_config.codec_rotation_batch_size,
         completion_triggers: parts.completion_triggers,
         completion_callbacks: parts.completion_callbacks,

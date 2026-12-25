@@ -329,7 +329,14 @@ impl SqliteRuntime {
         self.refresh_gates_active((self.now_fn)().as_millisecond());
         // The dead-letter depth samples once per gauge interval, as the
         // Postgres sampler does. It is no progress either.
-        self.sample_dlq_depth((self.now_fn)().as_millisecond());
+        let end = (self.now_fn)().as_millisecond();
+        self.sample_dlq_depth(end);
+        self.sample_rate_limits(end);
+        // An idle pass counts the tasks that wait for a token, as an idle
+        // Postgres poll does.
+        if !progress {
+            self.record_idle_throttles(end);
+        }
         Ok((progress, first_error))
     }
 
@@ -381,8 +388,13 @@ impl SqliteRuntime {
             }
         }
         self.scan_sla_breaches(now_us)?;
-        // The dead-letter depth samples on the clock of this pass.
+        // The dead-letter depth and the rate-limit gauges sample on the
+        // clock of this pass.
         self.sample_dlq_depth(now);
+        self.sample_rate_limits(now);
+        if !progress {
+            self.record_idle_throttles(now);
+        }
         first_error.map_or_else(|| Ok(progress), Err)
     }
 

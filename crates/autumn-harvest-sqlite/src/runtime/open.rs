@@ -438,6 +438,8 @@ impl SqliteRuntime {
             gate_store: None,
             gates_gauge_at: None,
             dlq_gauge_at: None,
+            rate_gauge_at: None,
+            rate_gauge_seat: super::rate_gauges::GaugeSeat::alone(),
             progress_sink: None,
             change_notes: crate::change_notes::Recording::Off,
             callback_config: None,

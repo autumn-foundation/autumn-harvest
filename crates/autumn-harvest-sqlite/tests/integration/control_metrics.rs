@@ -66,6 +66,8 @@ enum Call {
     FireAttempt(String, String),
     StartThrottled(String),
     RateThrottled(String),
+    Tokens(String, f64),
+    Refill(String, f64),
 }
 
 /// Records each call of this slice.
@@ -124,11 +126,19 @@ impl MetricsRecorder for Spy {
     fn record_rate_limit_throttled(&self, activity: &str) {
         self.push(Call::RateThrottled(activity.to_owned()));
     }
+
+    fn record_rate_limit_tokens_available(&self, key: &str, tokens: f64) {
+        self.push(Call::Tokens(key.to_owned(), tokens));
+    }
+
+    fn record_rate_limit_refill_rate(&self, key: &str, refill_rate: f64) {
+        self.push(Call::Refill(key.to_owned(), refill_rate));
+    }
 }
 
 /// A runtime on a file, with its clock in epoch milliseconds.
 struct Fixture {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     clock: Arc<AtomicI64>,
     spy: Arc<Spy>,
     rt: SqliteRuntime,
@@ -148,7 +158,7 @@ impl Fixture {
         let spy = Arc::new(Spy::default());
         rt.set_metrics(spy.clone());
         Self {
-            _dir: dir,
+            dir,
             clock,
             spy,
             rt,
@@ -381,5 +391,92 @@ async fn a_task_with_no_rate_token_records_a_throttle() {
         f.spy.select(|c| matches!(c, Call::RateThrottled(..))),
         vec![Call::RateThrottled("cm_send".into())],
         "a deferred task is not due again before its token"
+    );
+}
+
+/// The gauge calls of `spy`.
+fn gauges(spy: &Spy) -> Vec<Call> {
+    spy.select(|c| matches!(c, Call::Tokens(..) | Call::Refill(..)))
+}
+
+/// A pass samples `harvest.rate_limit.tokens_available{key}` and
+/// `harvest.rate_limit.refill_rate{key}` at most once per gauge interval.
+/// The balance is the refill at the clock of the pass, capped at the
+/// burst. A dynamic per-key bucket is no label, as on Postgres. Postgres
+/// twin: `gauge_election_db_tests::a_fleet_reads_each_shard_once_per_interval_and_emits_unchanged_values`.
+#[tokio::test]
+async fn a_pass_samples_the_rate_limit_gauges_once_per_interval() {
+    let mut f = Fixture::new();
+    let exec = f.rt.start_workflow("cm_mailer", json!(1)).unwrap();
+    f.rt.run_until_blocked(exec).await.unwrap();
+    let raw = rusqlite::Connection::open(f.dir.path().join("cm.db")).unwrap();
+    raw.execute(
+        "INSERT INTO harvest_rate_limit_buckets \
+         (bucket_key, tokens, refill_rate, burst, last_refilled_at) \
+         VALUES ('dyn-rate:tenant:acme', 3.0, 2.0, 3.0, ?1)",
+        [T0],
+    )
+    .unwrap();
+    f.spy.clear();
+
+    // The first task took the one token at T0. Half a second refills half.
+    f.advance(500);
+    f.rt.poll_once_as_of(f.now()).await.unwrap();
+    assert_eq!(
+        gauges(&f.spy),
+        vec![
+            Call::Tokens("cm_send".into(), 0.5),
+            Call::Refill("cm_send".into(), 1.0),
+        ]
+    );
+
+    f.spy.clear();
+    f.advance(1_000);
+    f.rt.poll_once_as_of(f.now()).await.unwrap();
+    assert_eq!(
+        gauges(&f.spy),
+        Vec::<Call>::new(),
+        "one sample per interval"
+    );
+
+    f.advance(15_000);
+    f.rt.poll_once_as_of(f.now()).await.unwrap();
+    assert_eq!(
+        gauges(&f.spy),
+        vec![
+            Call::Tokens("cm_send".into(), 1.0),
+            Call::Refill("cm_send".into(), 1.0),
+        ],
+        "the balance never passes the burst"
+    );
+}
+
+/// An idle pass records `harvest.rate_limit.throttled{activity}` once for
+/// each activity with a due task that waits for a token, as an idle
+/// Postgres poll does. A task of a paused run is still due, and no claim
+/// reaches it. Postgres rule: `queue::check_throttled_keys`.
+#[tokio::test]
+async fn an_idle_pass_records_a_throttle_for_each_due_task_with_no_token() {
+    let mut f = Fixture::new();
+    let first = f.rt.start_workflow("cm_mailer", json!(1)).unwrap();
+    f.rt.run_until_blocked(first).await.unwrap();
+    let second = f.rt.start_workflow("cm_mailer", json!(2)).unwrap();
+    f.rt.run_until_blocked(second).await.unwrap();
+    f.rt.pause_workflow(second, None, "ops").unwrap();
+    f.advance(2_000);
+    let raw = rusqlite::Connection::open(f.dir.path().join("cm.db")).unwrap();
+    raw.execute(
+        "UPDATE harvest_rate_limit_buckets SET tokens = 0.0, last_refilled_at = ?1 \
+         WHERE bucket_key = 'cm_send'",
+        [T0 + 2_000],
+    )
+    .unwrap();
+    f.spy.clear();
+
+    let progressed = f.rt.poll_once_as_of(f.now()).await.unwrap();
+    assert!(!progressed, "the pass is idle");
+    assert_eq!(
+        f.spy.select(|c| matches!(c, Call::RateThrottled(..))),
+        vec![Call::RateThrottled("cm_send".into())]
     );
 }

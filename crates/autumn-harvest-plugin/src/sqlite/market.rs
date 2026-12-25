@@ -67,6 +67,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use autumn_harvest::activity_progress::ActivityProgressSink;
 use autumn_harvest::dlq_model::DeadLetterReason;
 use autumn_harvest::info::ActivityHandlerFn;
 use autumn_harvest::payload_codec::PayloadCodecs;
@@ -89,6 +90,7 @@ use super::driver::Command;
 use super::fleet::{HarvestFleet, HarvestTenant};
 use super::front::CONTROL_KEY;
 use super::inbox::Inbox;
+use super::progress_relay::ProgressRelay;
 use super::workers::{Sighting, Workers};
 
 /// DDL of the market table on the control database.
@@ -132,6 +134,7 @@ CREATE TABLE IF NOT EXISTS harvest_fleet_tasks (
     requires      TEXT,
     claimant_build TEXT,
     admission     TEXT,
+    progress      TEXT,
     PRIMARY KEY (target_key, task_id)
 );
 CREATE INDEX IF NOT EXISTS idx_harvest_fleet_tasks_state
@@ -143,7 +146,7 @@ const HAS_COLUMN_SQL: &str = "SELECT COUNT(*) AS n FROM pragma_table_info('harve
      WHERE name = ?";
 
 /// The columns that a later build added, with the DDL of each add.
-const ADDED_COLUMNS: [(&str, &str); 5] = [
+const ADDED_COLUMNS: [(&str, &str); 6] = [
     (
         "builds",
         "ALTER TABLE harvest_fleet_tasks ADD COLUMN builds TEXT",
@@ -163,6 +166,10 @@ const ADDED_COLUMNS: [(&str, &str); 5] = [
     (
         "admission",
         "ALTER TABLE harvest_fleet_tasks ADD COLUMN admission TEXT",
+    ),
+    (
+        "progress",
+        "ALTER TABLE harvest_fleet_tasks ADD COLUMN progress TEXT",
     ),
 ];
 
@@ -184,18 +191,18 @@ const PUBLISH_SQL: &str = "INSERT INTO harvest_fleet_tasks \
       queue = excluded.queue, kind = excluded.kind, task = excluded.task, state = 'PENDING', \
       builds = excluded.builds, exec_id = excluded.exec_id, requires = excluded.requires, \
       claimant = NULL, claimed_at = NULL, claimant_build = NULL, admission = NULL, \
-      heartbeat = NULL, result = NULL, error = NULL, \
+      heartbeat = NULL, result = NULL, error = NULL, progress = NULL, \
       posted_at = excluded.posted_at, updated_at = excluded.updated_at";
 
 /// The rows of one file.
 const ROWS_SQL: &str = "SELECT target_key, task_id, attempt, reclaims, kind, state, claimant, \
      claimed_at, crash_strikes, heartbeat, result, error, updated_at, builds, claimant_build, \
-     admission FROM harvest_fleet_tasks WHERE target_key = ?";
+     admission, progress FROM harvest_fleet_tasks WHERE target_key = ?";
 
 /// The claimed rows, for the sweep.
 const RUNNING_SQL: &str = "SELECT target_key, task_id, attempt, reclaims, kind, state, claimant, \
      claimed_at, crash_strikes, heartbeat, result, error, updated_at, builds, claimant_build, \
-     admission FROM harvest_fleet_tasks WHERE state = 'RUNNING'";
+     admission, progress FROM harvest_fleet_tasks WHERE state = 'RUNNING'";
 
 /// The decision rows of one file that a driver can adopt: pending, claimed
 /// or posted. A claim can take a pending row at any time.
@@ -286,6 +293,11 @@ struct Row {
     /// the row waits for its admission.
     #[diesel(sql_type = Nullable<Text>)]
     admission: Option<String>,
+    /// The sealed live chunks of the body, as JSON. The driver of the file
+    /// hands each new one to its stream hub. See
+    /// [`progress_relay`](super::progress_relay).
+    #[diesel(sql_type = Nullable<Text>)]
+    progress: Option<String>,
 }
 
 impl Row {
@@ -600,6 +612,28 @@ pub struct Market {
     releasing: CancellationToken,
     /// The claims of this process whose work is in flight.
     in_flight: std::sync::atomic::AtomicUsize,
+    /// The index of the last live chunk that a driver of this process
+    /// relayed, for each claim. A write repeats the chunks of the write
+    /// before it, so the relay skips each chunk at or below it.
+    relayed: Mutex<HashMap<RelayKey, u64>>,
+}
+
+/// The claim of one relayed attempt: file, task, attempt, reclaims,
+/// claimant and claim time. A give back returns a row with the same attempt,
+/// and the next claim runs the body again from chunk 0. So the claimant and
+/// the claim time are part of the key.
+type RelayKey = (String, String, i64, i64, Option<String>, Option<i64>);
+
+/// The relay cursor key of the claim that `row` holds.
+fn relay_key(row: &Row) -> RelayKey {
+    (
+        row.target_key.clone(),
+        row.task_id.clone(),
+        row.attempt,
+        row.reclaims,
+        row.claimant.clone(),
+        row.claimed_at,
+    )
 }
 
 /// One claim in flight. The count drops when the claim settles.
@@ -659,6 +693,7 @@ impl Market {
             draining: CancellationToken::new(),
             releasing: CancellationToken::new(),
             in_flight: std::sync::atomic::AtomicUsize::new(0),
+            relayed: Mutex::new(HashMap::new()),
         }
     }
 
@@ -890,6 +925,11 @@ impl Market {
             let row = by_task
                 .get(remote.key.task_id.as_str())
                 .filter(|row| row.key() == remote.key);
+            // The live chunks go first, so a reader gets them before the
+            // result that ends the attempt.
+            if let Some(row) = row {
+                self.relay(row, own).await;
+            }
             match row {
                 Some(row) if row.waits_for_admission() => self.admit(row, own).await?,
                 Some(row)
@@ -926,7 +966,58 @@ impl Market {
                 self.delete(row).await?;
             }
         }
+        self.forget_relays(key, &rows);
         Ok(())
+    }
+
+    /// Hand the new live chunks of the activity `row` to its driver `own`.
+    ///
+    /// A chunk is best-effort, as on Postgres. A batch that does not parse,
+    /// or a driver that is gone, hands over nothing and keeps the cursor.
+    async fn relay(&self, row: &Row, own: &mpsc::WeakSender<Command>) {
+        // A row that waits for a claim holds no live attempt.
+        if row.kind != ACTIVITY || !matches!(row.state.as_str(), "RUNNING" | "DONE") {
+            return;
+        }
+        let Some(sealed) = row
+            .progress
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        else {
+            return;
+        };
+        let key = relay_key(row);
+        let after = self
+            .relayed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .copied();
+        let last = ask_on(own, move |runtime| {
+            Ok(runtime.relay_remote_progress(&sealed, after))
+        })
+        .await
+        .flatten();
+        if let Some(last) = last {
+            self.relayed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(key, last);
+        }
+    }
+
+    /// Drop the relay cursor of each claim of the file `key` that `rows` no
+    /// longer holds as a live claim.
+    fn forget_relays(&self, key: &str, rows: &[Row]) {
+        let live: HashSet<RelayKey> = rows
+            .iter()
+            .filter(|row| matches!(row.state.as_str(), "RUNNING" | "DONE"))
+            .map(relay_key)
+            .collect();
+        self.relayed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|relay, _| relay.0 != key || live.contains(relay));
     }
 
     /// Hand each pending, claimed or posted decision row of the file `key`
@@ -1513,7 +1604,8 @@ impl Market {
         let now = now_ms();
         let rows: Vec<ClaimedRow> = diesel::sql_query(format!(
             "UPDATE harvest_fleet_tasks SET state = 'RUNNING', claimant = ?, claimed_at = ?, \
-             claimant_build = ?, admission = NULL, heartbeat = NULL, updated_at = ? \
+             claimant_build = ?, admission = NULL, heartbeat = NULL, progress = NULL, \
+             updated_at = ? \
              WHERE target_key = ? AND task_id = ? AND state = 'PENDING' AND {ELIGIBLE} \
              RETURNING target_key, task"
         ))
@@ -1551,7 +1643,7 @@ impl Market {
     async fn unclaim(&self, fence: &ClaimFence<'_>) -> Result<bool, String> {
         let sql = format!(
             "UPDATE harvest_fleet_tasks SET state = 'PENDING', claimant = NULL, \
-             claimed_at = NULL, claimant_build = NULL, updated_at = ? \
+             claimed_at = NULL, claimant_build = NULL, progress = NULL, updated_at = ? \
              WHERE {FENCE} AND admission IS NULL"
         );
         let query = diesel::sql_query(sql)
@@ -1586,6 +1678,30 @@ impl Market {
             .execute(&mut conn)
             .await
             .map_err(|error| format!("task market heartbeat: {error}"))?;
+        Ok(changed > 0)
+    }
+
+    /// Write the live chunks `batch` of `claim`, sealed with `codecs`.
+    /// Returns `false` when the claim is no longer current.
+    async fn relay_progress(
+        &self,
+        claim: &Claim,
+        batch: &[autumn_harvest::activity_progress::ActivityProgress],
+        codecs: &PayloadCodecs,
+    ) -> Result<bool, String> {
+        let sealed = remote_wire::seal_progress(codecs, batch)
+            .map_err(|error| format!("task market progress: {error}"))?;
+        let sql =
+            format!("UPDATE harvest_fleet_tasks SET progress = ?, updated_at = ? WHERE {FENCE}");
+        let query = diesel::sql_query(sql)
+            .into_boxed::<autumn_web::db::RuntimeBackend>()
+            .bind::<Text, _>(sealed.to_string())
+            .bind::<BigInt, _>(now_ms());
+        let mut conn = self.conn().await?;
+        let changed = fenced(query, &claim.fence())
+            .execute(&mut conn)
+            .await
+            .map_err(|error| format!("task market progress: {error}"))?;
         Ok(changed > 0)
     }
 
@@ -2364,6 +2480,9 @@ impl Serving {
             }
         };
         let body: &ContextFn = &handler;
+        // The stream hub of the run lives on the driver of its file. So the
+        // live chunks wait here, and each flush writes them to the row.
+        let relay = Arc::new(ProgressRelay::default());
         let serve = autumn_harvest_sqlite::RemoteServe {
             codecs: &self.codecs,
             handler: body,
@@ -2374,9 +2493,7 @@ impl Serving {
             metrics: &self.metrics,
             worker_build: &self.worker_build,
             write_ledger: self.write_ledger.as_ref(),
-            // The stream hub of a run lives on its driver, and no relay
-            // carries a live chunk across processes yet.
-            progress: None,
+            progress: Some(Arc::clone(&relay) as Arc<dyn ActivityProgressSink>),
             max_result_bytes: self.result_caps.get(&claim.task.name).copied(),
         };
         // The body goes on the heap, so the serving loop keeps a small future.
@@ -2386,10 +2503,12 @@ impl Serving {
             &mut beat,
         ));
         let latest = &latest;
+        let chunks = &relay;
         // A flush keeps its details until its write ends. A stop can drop a
         // write in flight, and the give back then still carries the beat.
         // A failed write leaves them for the next flush or the give back.
         let flushing = beat_beside(run, self.market.flush, move || async move {
+            self.flush_progress(claim, chunks).await;
             let details = latest
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -2424,6 +2543,9 @@ impl Serving {
             self.give_back(&claim.fence(), sealed, stop).await;
             return;
         };
+        // The last chunks go before the result, so the driver relays them
+        // before it applies the result.
+        self.flush_progress(claim, &relay).await;
         let posted = self
             .post_until_settled(stop, || self.market.post(claim, &result, &self.codecs))
             .await;
@@ -2434,6 +2556,24 @@ impl Serving {
                 "a remote result lost its claim and changes nothing"
             ),
             None => self.give_back(&claim.fence(), None, stop).await,
+        }
+    }
+
+    /// Write the waiting live chunks of `claim` to its row, if any came
+    /// since the last write. A failed write keeps them for the next flush.
+    async fn flush_progress(&self, claim: &Claim, relay: &ProgressRelay) {
+        let Some(batch) = relay.pending() else {
+            return;
+        };
+        match self
+            .market
+            .relay_progress(claim, &batch, &self.codecs)
+            .await
+        {
+            Ok(_) => relay.sent(&batch),
+            Err(error) => {
+                tracing::warn!(%error, "harvest-sqlite task market progress write failed");
+            }
         }
     }
 
@@ -2833,6 +2973,62 @@ mod tests {
         assert_eq!(state_of(&market).await.0, "DONE");
     }
 
+    /// A claim writes its live chunks under its fence, sealed. A stale
+    /// claim writes nothing, and a new publish of the task clears them.
+    #[tokio::test]
+    async fn a_claim_relays_its_chunks_under_its_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let market = market(dir.path(), 3);
+        market.ready().await.unwrap();
+        let published = task();
+        market.publish("slot-0", &published).await.unwrap();
+        let claim = market.claim(&names(), "a", &open()).await.unwrap().unwrap();
+        let chunk = autumn_harvest::activity_progress::ActivityProgress {
+            execution_id: published.exec_id,
+            activity_id: published.activity_id,
+            activity_type: published.name.clone(),
+            attempt: 1,
+            index: 0,
+            chunk: serde_json::json!({ "text": "hel" }),
+        };
+        let codecs = PayloadCodecs::default();
+        assert!(
+            market
+                .relay_progress(&claim, std::slice::from_ref(&chunk), &codecs)
+                .await
+                .unwrap()
+        );
+        let rows = market.rows_of("slot-0").await.unwrap();
+        let sealed: Value = serde_json::from_str(rows[0].progress.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            remote_wire::open_progress(&codecs, &sealed).unwrap(),
+            std::slice::from_ref(&chunk)
+        );
+
+        let stale = Claim {
+            claimant: "b".to_owned(),
+            ..claim
+        };
+        assert!(
+            !market
+                .relay_progress(&stale, &[chunk], &codecs)
+                .await
+                .unwrap()
+        );
+        market
+            .publish(
+                "slot-0",
+                &RemoteTask {
+                    reclaims: 1,
+                    ..published
+                },
+            )
+            .await
+            .unwrap();
+        let rows = market.rows_of("slot-0").await.unwrap();
+        assert_eq!(rows[0].progress, None, "a new publish clears the chunks");
+    }
+
     /// A claim takes only a served queue and a registered body.
     #[tokio::test]
     async fn a_claim_takes_only_its_queues_and_its_bodies() {
@@ -3083,6 +3279,23 @@ mod tests {
         let mut conn = market.conn().await.unwrap();
         assert!(has_column(&mut conn, "builds").await.unwrap());
         assert!(has_column(&mut conn, "exec_id").await.unwrap());
+        market.publish("slot-0", &task()).await.unwrap();
+    }
+
+    /// The open adds the `progress` column to a table of an older build.
+    #[tokio::test]
+    async fn the_open_adds_the_progress_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let market = market(dir.path(), 3);
+        let old_schema = SCHEMA_SQL.replace("    progress      TEXT,\n", "");
+        assert_ne!(old_schema, SCHEMA_SQL);
+        let mut conn = market.conn().await.unwrap();
+        conn.batch_execute(&old_schema).await.unwrap();
+        assert!(!has_column(&mut conn, "progress").await.unwrap());
+        drop(conn);
+        market.ready().await.unwrap();
+        let mut conn = market.conn().await.unwrap();
+        assert!(has_column(&mut conn, "progress").await.unwrap());
         market.publish("slot-0", &task()).await.unwrap();
     }
 }

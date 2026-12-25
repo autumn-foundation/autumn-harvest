@@ -1731,13 +1731,22 @@ start, a retry that finds its held start, a schedule slot, a backfill slot
 and a manual trigger. Each task that the claim moves to its next rate token
 records `harvest.rate_limit.throttled{activity}` after the commit.
 
-Three rate-limit records differ from Postgres. The Postgres fleet also
-counts `harvest.rate_limit.throttled` once for each throttled activity at
-each poll. Here only a deferral counts. The Postgres sampler records the
-gauges `harvest.rate_limit.tokens_available` and
-`harvest.rate_limit.refill_rate`. This backend has no such sampler, so it
-records neither gauge. A task that the decision market claims for a remote
-worker records no `harvest.rate_limit.throttled` here.
+A remote start that finds no rate token records
+`harvest.rate_limit.throttled{activity}` too, after the commit of its
+deferral. So does a publish of the task market that defers a task. An idle
+pass counts `harvest.rate_limit.throttled` once for each activity with a due
+`PENDING` task of a served queue whose bucket holds no token, as an idle
+Postgres poll does. A deferral moves the run time of its task, so a pass
+never counts one wait twice.
+
+Each pass samples `harvest.rate_limit.tokens_available{key}` and
+`harvest.rate_limit.refill_rate{key}` at most once per gauge interval of the
+runtime clock, as the Postgres sampler does. The balance is the refill at
+the clock of the pass, capped at the burst. A `dyn-rate:` or
+`start-throttle:` key is no label. A file is one shard. The files of one
+plugin process share a `RateGaugeBoard`, so a gauge sums the tokens of a key
+over the files of the process and takes the largest refill rate, as the
+Postgres sampler sums the shards. Each process records its own files only.
 
 The lifecycle metrics go through the shared rules of `telemetry`, as on
 Postgres. A saga unwind records `harvest.saga.compensated{workflow, queue}`
@@ -4023,13 +4032,18 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   the completion still applies. So the body never runs a second time. A
   local activity of a remote cycle carries its entries in the verdict, and
   the settle stores them.
-- **A remote attempt has a progress sink only in the runtime API.**
+- **A live chunk of a remote attempt reaches the stream of its run.**
   `RemoteServe::progress` takes a sink, and each live chunk of the body
-  goes to it. The plugin passes none, because the stream hub of a run is
-  on its driver and no relay carries a live chunk across processes yet. So
-  a live chunk of a remote attempt does not reach
-  `/workflows/{id}/stream`. An attempt of the inline drain has the sink,
-  as on Postgres, which carries each chunk on its progress channel.
+  goes to it. The plugin passes a relay sink. Each heartbeat flush of the
+  claim writes the waiting chunks, sealed with `remote_wire::seal_progress`,
+  to the market row. The driver of the file hands them to its own hub with
+  `SqliteRuntime::relay_remote_progress`, once each and in order, before it
+  applies the result. So `/workflows/{id}/stream` on the driver gets them as
+  `activity` frames, as it gets an inline chunk. Postgres sends each chunk
+  with `NOTIFY`, so a reader in any process gets it. Here, as for an inline
+  chunk, only a reader on the driver of the file gets it. A chunk arrives up
+  to one flush interval late. A local activity that a remote decider runs
+  passes no sink, so its live chunks drop.
 - **A compat change applies to a waiting row.** Each sync writes the
   builds that may claim a `PENDING` row now over the snapshot of its
   publish.

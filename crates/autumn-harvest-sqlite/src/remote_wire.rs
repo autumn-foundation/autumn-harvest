@@ -33,6 +33,7 @@
 use std::collections::HashMap;
 
 use autumn_harvest::WorkflowEvent;
+use autumn_harvest::activity_progress::ActivityProgress;
 use autumn_harvest::error::HarvestResult;
 use autumn_harvest::failure::{
     ActivityFailure, ERROR_TYPE_PAYLOAD_DECODE_FAILED, IntoActivityErrorString as _,
@@ -63,6 +64,32 @@ pub fn seal_heartbeat(codecs: &PayloadCodecs, details: &Value) -> HarvestResult<
 /// Returns the codec error when the codec cannot decode the value.
 pub fn open_heartbeat(codecs: &PayloadCodecs, sealed: &Value) -> HarvestResult<Value> {
     codecs.decode_column(sealed)
+}
+
+/// Seal the live chunks of a remote attempt, for the relay of the task
+/// market.
+///
+/// A chunk can hold payload data, so the batch takes the column rule, as a
+/// heartbeat does.
+///
+/// # Errors
+///
+/// Returns the codec error when the codec cannot encode the batch.
+pub fn seal_progress(codecs: &PayloadCodecs, chunks: &[ActivityProgress]) -> HarvestResult<Value> {
+    codecs.encode_column(&serde_json::to_value(chunks)?)
+}
+
+/// Open a batch that [`seal_progress`] sealed.
+///
+/// # Errors
+///
+/// Returns the codec error when the codec cannot decode the batch, or a
+/// serialization error when the batch holds no chunk list.
+pub fn open_progress(
+    codecs: &PayloadCodecs,
+    sealed: &Value,
+) -> HarvestResult<Vec<ActivityProgress>> {
+    Ok(serde_json::from_value(codecs.decode_column(sealed)?)?)
 }
 
 /// The context headers of `task`, from the stored cell that it carries.

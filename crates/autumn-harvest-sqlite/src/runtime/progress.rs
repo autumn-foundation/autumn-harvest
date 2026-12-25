@@ -34,6 +34,44 @@ impl SqliteRuntime {
         self.progress_sink = sink;
     }
 
+    /// Hand the relayed chunks of a remote attempt to the progress sink, in
+    /// order. Returns the index of the last chunk handed over, or `after`
+    /// when none went.
+    ///
+    /// A serving process sends the chunks of a remote body through the task
+    /// market, sealed with [`seal_progress`](crate::remote_wire::seal_progress).
+    /// The driver of the file hands them to the sink here. So a stream
+    /// reader of the run gets them as it gets an inline chunk. A batch can repeat
+    /// the chunks of the batch before it, so each chunk at or below `after`
+    /// is skipped. A batch that does not open logs a warning and hands over
+    /// nothing. With no sink, nothing goes.
+    #[must_use]
+    pub fn relay_remote_progress(
+        &self,
+        sealed: &serde_json::Value,
+        after: Option<u64>,
+    ) -> Option<u64> {
+        let Some(sink) = &self.progress_sink else {
+            return after;
+        };
+        let chunks = match crate::remote_wire::open_progress(&self.payload_codecs, sealed) {
+            Ok(chunks) => chunks,
+            Err(error) => {
+                tracing::warn!(%error, "a relayed progress batch does not open; it drops");
+                return after;
+            }
+        };
+        let mut last = after;
+        for chunk in chunks {
+            if last.is_some_and(|seen| chunk.index <= seen) {
+                continue;
+            }
+            last = Some(chunk.index);
+            sink.publish(chunk);
+        }
+        last
+    }
+
     /// The sink of the activity attempts of this runtime.
     pub(super) fn activity_progress_sink(&self) -> Option<Arc<dyn ActivityProgressSink>> {
         self.progress_sink

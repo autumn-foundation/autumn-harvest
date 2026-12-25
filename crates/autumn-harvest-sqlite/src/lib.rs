@@ -1226,7 +1226,7 @@ pub use crate::runtime::{
     EraseElsewhere, ExecutionOutcome, FLEET_GATES_DDL, FileGateStore, FleetGateStore,
     ForceFailActivityOutcome, GateStore, HeldBatch, HeldDebounce, LedgerActivityBody,
     MAX_PAUSE_REASON_LEN, MAX_THROTTLE_OVERRIDE_TTL, PassReport, PausedWorkflowExecution,
-    PendingKind, PendingStart, ProgressSink, QuotaUsage, ResumedWorkflowExecution,
+    PendingKind, PendingStart, ProgressSink, QuotaUsage, RateGaugeBoard, ResumedWorkflowExecution,
     RetryActivityNowOutcome, RunCeilings, RunState, SignalDelivery, SignalWithStart,
     SignalWithStartOutcome, SqliteRerunRequest, SqliteRuntime, StartOptions, StartOutcome,
     ThrottleAdmission, ThrottleBacklog, ThrottleBucket, ThrottleOverride, TriggerTargetElsewhere,

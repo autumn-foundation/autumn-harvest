@@ -92,12 +92,13 @@ impl SqliteRuntime {
             now,
         };
         let mut published = Vec::new();
+        let mut deferred = Vec::new();
         loop {
             let rows = remote_task::candidates(&tx, &page)?;
             let last_page = rows.len() < page.limit;
             for (exec, seq, task) in rows {
                 page.after = seq;
-                if let Some(task) = marker.publish_one(&tx, exec, task)? {
+                if let Some(task) = marker.publish_one(&tx, exec, task, &mut deferred)? {
                     published.push(task);
                     if published.len() >= limit {
                         break;
@@ -109,6 +110,11 @@ impl SqliteRuntime {
             }
         }
         tx.commit()?;
+        // A deferral commits its new run time, so it records its throttle
+        // now, as an inline claim does.
+        for activity in &deferred {
+            self.metrics.record_rate_limit_throttled(activity);
+        }
         Ok(published)
     }
 
@@ -209,6 +215,9 @@ impl SqliteRuntime {
                 remote_task::withdraw(&tx, &task.task_id)?;
                 queue::postpone_task(&tx, &task.task_id, run_at)?;
                 tx.commit()?;
+                // The start found no rate token, so it records a throttle,
+                // as an inline claim does.
+                self.metrics.record_rate_limit_throttled(&task.name);
                 return Ok(RemoteAdmit::Withdrawn);
             }
         }
@@ -408,12 +417,14 @@ struct Publisher<'a> {
 impl Publisher<'_> {
     /// Pass the steps of an inline claim on `task` of the run `exec`, and
     /// mark it remote. `None` when a step settled the task or left it
-    /// `PENDING`.
+    /// `PENDING`. A task that waits for a rate token adds its activity name
+    /// to `deferred`.
     fn publish_one(
         &self,
         tx: &rusqlite::Transaction<'_>,
         exec: autumn_harvest::ExecutionId,
         mut task: queue::ClaimedTask,
+        deferred: &mut Vec<String>,
     ) -> SqliteResult<Option<RemoteTask>> {
         let now = self.now;
         let spec = self.activities.get(&task.name);
@@ -449,6 +460,7 @@ impl Publisher<'_> {
             dispatch::Verdict::Park | dispatch::Verdict::Skip => return Ok(None),
             dispatch::Verdict::Defer(run_at) => {
                 queue::postpone_task(tx, &task.task_id, run_at)?;
+                deferred.push(task.name);
                 return Ok(None);
             }
         }
