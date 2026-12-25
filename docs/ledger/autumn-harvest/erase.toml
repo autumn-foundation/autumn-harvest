@@ -119,3 +119,17 @@ backend = ["postgres"]
 kind = ["read"]
 tables = ["harvest_execution_summaries"]
 measured = "unmeasured"
+
+["db::stored_parent_of"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_execution_summaries", "harvest_workflow_executions"]
+measured = "unmeasured"
+
+["db::prior_residences_on"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_execution_summaries", "harvest_workflow_executions"]
+measured = "unmeasured"

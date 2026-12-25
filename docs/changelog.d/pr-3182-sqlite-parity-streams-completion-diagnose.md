@@ -2395,3 +2395,29 @@ the plugin tests `an_erasure_reaches_a_delivered_child_in_another_slot_file`,
 `an_erasure_reports_a_child_in_a_slot_file_that_it_cannot_open`, and the
 Postgres tests `erasing_a_parent_reaches_a_delivered_cross_shard_child` and
 `erasing_a_parent_without_a_pool_names_a_delivered_cross_shard_child`.
+
+**An erasure reaches the right child, and only that child.** The history
+pass of an erasure trusted each child id that the history named. A reset
+and a fork copy the start events of their source, so an erasure of a copy
+erased the children of the source. Both backends now erase a child that
+only the history names only when its row names the erased run, through
+the shared `erase::named_child_belongs` rule. On Postgres, the cascade now
+compares a child with the shard that the row of its parent lives on now,
+not with the shard bits of the parent id. A rebalanced parent then still
+reaches a child on its old shard, and an `UNENCODED` parent with no pool
+needs no pool for a child on its own shard. A legacy child id that names
+no shard of the pool is passed over. A sealed copy that a rebalance left
+now forwards the cascade to the live copy. The live copy answers the gate,
+and the sealed copies are scrubbed after it and listed in
+`prior_residences`. On SQLite, the route now tombstones the input of the
+relay copy of the spec in the file of the parent once the file of the
+child answers, as Postgres does, through the shared
+`erase::relay_spec_scrub` and `erase::tombstone_child_spec` rules. Tests:
+`an_erasure_of_a_copied_history_leaves_the_cross_slot_child_of_its_source`,
+`an_erasure_of_a_lone_file_needs_no_fleet_for_a_collected_child`, the
+stronger `an_erasure_reaches_an_undelivered_cross_slot_child`, and the
+Postgres tests `erasing_a_copied_history_leaves_the_child_of_its_source`,
+`erasing_an_unencoded_parent_needs_no_pool_for_a_collected_local_child`,
+`erasing_a_parent_ignores_a_legacy_child_id_that_names_no_shard`,
+`erasing_a_parent_reaches_the_live_copy_of_a_rebalanced_child` and
+`erasing_a_rebalanced_parent_reaches_its_child_on_the_shard_of_its_id`.

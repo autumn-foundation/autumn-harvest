@@ -930,6 +930,18 @@ anything that acts on an execution by id. The contract:
   contributes nothing and is not an error; a residence this node cannot reach
   fails the call, because an erasure that cannot be shown to be complete must
   not be reported as complete.
+- **The cascade into a child follows the seal too.** A child or a trigger
+  target that a rebalance moved leaves a sealed copy on its old shard. When
+  the cascade of an erasure meets that copy, the live copy answers the gate
+  first. The cascade erases the live copy, then scrubs each sealed copy, and
+  lists each one in `prior_residences` of that child. A held or running live
+  copy keeps every copy intact. Without a pool, the sealed copy is a
+  failure that names the child. The cascade compares a child with the shard
+  that the row of its parent lives on now, not with the shard that the id
+  of the parent encodes. A child that only the history of the parent names
+  must also name that parent in its own row. A reset or a fork copies the
+  start event of each child of its source, and that child is not erased
+  with the copy. SQLite has no rebalance. Its parent check is the same.
 - **Business-key targets resolve through the seal, not by hash alone.** The
   migration deliberately keeps `MIGRATED` inside the active-uniqueness index, so
   `(workflow_name, workflow_id)` never moves off the shard it hashes to — the

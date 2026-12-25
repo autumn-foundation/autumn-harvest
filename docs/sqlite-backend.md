@@ -3169,10 +3169,17 @@ of the Postgres `cross_shard_child` module:
   host that does not answer, is a failure that names the child. A runtime
   with no fleet reports each such child as a failure, as a Postgres erasure
   with no pool does.
-- The relay row and its spec stay after the erasure. Postgres tombstones
-  the input of the spec once the shard of the child confirms the erasure.
-  This backend does not yet. The relay still needs the spec of a row that
-  waits for its start.
+- The relay row stays after the erasure, so the relay still settles it.
+  The input and the context headers of its spec become the tombstone once
+  the file of the child confirms the erasure, as on Postgres. The plugin
+  runs `scrub_cross_slot_child_spec` in the file of the parent for that
+  step. A started child that its file no longer holds loses the spec copy
+  too. A row that waits for its start keeps its spec, because the relay
+  still needs that input.
+- An erasure reaches only a child whose row names the erased run as its
+  parent. A reset and a fork copy the start event of each child of their
+  source, so an erasure of the copy leaves the child of the source, as on
+  Postgres.
 - A purge removes the history of a parent. So an erasure of a purged parent
   does not reach a child whose result was delivered, on either backend.
   Erase that child by its own id.

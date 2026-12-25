@@ -12,7 +12,8 @@
 
 use autumn_harvest::append_only::EventRewrite;
 use autumn_harvest::erase::{
-    EraseFailure, EraseGate, KeyRun, StartedFire, erasure_tombstone, tombstone_payload_fields,
+    EraseFailure, EraseGate, KeyRun, StartedFire, StoredParent, erasure_tombstone,
+    tombstone_payload_fields,
 };
 use autumn_harvest::time::from_microsecond_clamped;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -127,6 +128,78 @@ pub fn relay_pending_start(conn: &Connection, child: &str) -> SqliteResult<bool>
         .query_row(params![child], |r| r.get::<_, String>(0))
         .optional()?
         .is_some_and(|status| status == autumn_harvest::erase::RELAY_PENDING_START))
+}
+
+/// The parent that the run row or the summary of `exec` names, as the
+/// Postgres `stored_parent_of` reads it.
+pub fn stored_parent(conn: &Connection, exec: ExecutionId) -> SqliteResult<StoredParent> {
+    let id = exec.to_string();
+    let mut stored: Option<Option<String>> = conn
+        .prepare_cached("SELECT parent_exec_id FROM harvest_executions WHERE exec_id = ?1")?
+        .query_row(params![id], |r| r.get(0))
+        .optional()?;
+    if stored.is_none() {
+        stored = conn
+            .prepare_cached(
+                "SELECT parent_exec_id FROM harvest_execution_summaries WHERE exec_id = ?1",
+            )?
+            .query_row(params![id], |r| r.get(0))
+            .optional()?;
+    }
+    let Some(parent) = stored else {
+        return Ok(StoredParent::NoRow);
+    };
+    let parent = parent
+        .map(|parent| {
+            parent
+                .parse()
+                .map_err(|_| SqliteError::corrupt("parent_exec_id"))
+        })
+        .transpose()?;
+    Ok(StoredParent::Row(parent))
+}
+
+/// Tombstone the relay copy of the spec of `child`, once the file of the
+/// child answered. Returns `true` when the copy changed.
+///
+/// Only the row of `parent` changes. A copied history names the child of
+/// another run, and the row of that run keeps its spec.
+/// [`relay_spec_scrub`](autumn_harvest::erase::relay_spec_scrub) decides on
+/// the status of the row, as on Postgres. The read takes the stored text,
+/// so no codec key is needed. An encoded spec becomes the tombstone whole.
+pub fn scrub_relay_spec(
+    conn: &Connection,
+    (parent, child): (ExecutionId, ExecutionId),
+    erased: bool,
+    gone: bool,
+) -> SqliteResult<bool> {
+    let id = child.to_string();
+    let row: Option<(String, String)> = conn
+        .prepare_cached(
+            "SELECT status, child_spec FROM harvest_cross_shard_children \
+             WHERE child_exec_id = ?1 AND parent_exec_id = ?2",
+        )?
+        .query_row(params![id, parent.to_string()], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+    let Some((status, stored)) = row else {
+        return Ok(false);
+    };
+    if !autumn_harvest::erase::relay_spec_scrub(erased, gone, &status) {
+        return Ok(false);
+    }
+    let mut spec: Value = serde_json::from_str(&stored)?;
+    autumn_harvest::erase::tombstone_child_spec(&mut spec);
+    let scrubbed = spec.to_string();
+    if scrubbed == stored {
+        return Ok(false);
+    }
+    conn.prepare_cached(
+        "UPDATE harvest_cross_shard_children SET child_spec = ?2 WHERE child_exec_id = ?1",
+    )?
+    .execute(params![id, scrubbed])?;
+    Ok(true)
 }
 
 /// Tombstone the result and the search attributes of the summary of

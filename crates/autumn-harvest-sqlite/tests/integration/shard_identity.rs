@@ -1013,6 +1013,10 @@ fn erase_across_files(pair: &mut CrossSlotPair) -> autumn_harvest::erase::EraseO
     for entry in &elsewhere.children {
         let (cascade, more) = pair.child_file.erase_cross_slot_child(entry).unwrap();
         assert!(more.is_empty(), "{more:?}");
+        let (erased, gone) = cascade.relay_answer(&pair.child.to_string());
+        pair.parent_file
+            .scrub_cross_slot_child_spec((entry.parent, entry.child.child), erased, gone)
+            .unwrap();
         entry.attach(&mut outcome, cascade);
     }
     outcome
@@ -1081,6 +1085,149 @@ async fn an_erasure_reaches_an_undelivered_cross_slot_child() {
         cross_slot_rows(&pair.path).len(),
         1,
         "the relay keeps its row"
+    );
+    let spec = relay_spec(&pair.path, pair.child);
+    assert_eq!(
+        spec["input"],
+        json!({ "_harvest_erased": true }),
+        "the relay copy of the input goes with the child: {spec}"
+    );
+    assert_eq!(spec["context_headers"], Value::Null, "{spec}");
+}
+
+/// The relay copy of the spec of `child` in the file at `path`, as stored.
+fn relay_spec(path: &std::path::Path, child: ExecutionId) -> Value {
+    let raw = rusqlite::Connection::open(path).unwrap();
+    let spec: String = raw
+        .query_row(
+            "SELECT child_spec FROM harvest_cross_shard_children WHERE child_exec_id = ?1",
+            [child.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    serde_json::from_str(&spec).unwrap()
+}
+
+/// A lone file mints `UNENCODED` ids, and its children live in the file
+/// too. Retention collected the child first. The erasure with no fleet
+/// still completes, because the child was never in another file. Twin of
+/// the Postgres
+/// `erasing_an_unencoded_parent_needs_no_pool_for_a_collected_local_child`.
+#[tokio::test]
+async fn an_erasure_of_a_lone_file_needs_no_fleet_for_a_collected_child() {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path);
+    let parent = rt.start_workflow("slot_parent", json!(3)).unwrap();
+    let state = drive(&mut rt, parent).await;
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+    let child = child_of(&rt, parent).expect("the parent records its child");
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.busy_timeout(Duration::from_secs(5)).unwrap();
+    for table in ["harvest_executions", "harvest_execution_summaries"] {
+        raw.execute(
+            &format!("DELETE FROM {table} WHERE exec_id = ?1"),
+            [child.to_string()],
+        )
+        .unwrap();
+    }
+
+    let outcome = rt.erase_workflow_payloads(parent, "DSR-6").unwrap();
+
+    assert!(outcome.failures.is_empty(), "{outcome:?}");
+}
+
+/// A reset and a fork copy the history of their source, with the start
+/// event of each child, byte for byte. That child names the source as its
+/// parent. So an erasure of the copy leaves the child, as it leaves the
+/// source. Twin of the Postgres
+/// `erasing_a_copied_history_leaves_the_child_of_its_source`.
+#[tokio::test]
+async fn an_erasure_of_a_copied_history_leaves_the_cross_slot_child_of_its_source() {
+    let mut pair = cross_slot_pair(true).await;
+    let copy = pair
+        .parent_file
+        .start_workflow("slot_echo", json!("copy"))
+        .unwrap();
+    let state = drive(&mut pair.parent_file, copy).await;
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+    let raw = rusqlite::Connection::open(&pair.path).unwrap();
+    raw.busy_timeout(Duration::from_secs(5)).unwrap();
+    raw.execute(
+        "INSERT INTO harvest_events (exec_id, seq, event_json, recorded_at) \
+         SELECT ?1, (SELECT max(seq) FROM harvest_events WHERE exec_id = ?1) + seq, \
+                event_json, recorded_at \
+         FROM harvest_events \
+         WHERE exec_id = ?2 AND json_extract(event_json, '$.type') = 'ChildWorkflowStarted'",
+        [copy.to_string(), pair.parent.to_string()],
+    )
+    .unwrap();
+    assert_eq!(
+        child_of(&pair.parent_file, copy),
+        Some(pair.child),
+        "the copy names the child of the source"
+    );
+
+    let (mut outcome, elsewhere) = pair
+        .parent_file
+        .erase_workflow_payloads_in_fleet(copy, "DSR-5")
+        .unwrap();
+    for entry in &elsewhere.children {
+        let (cascade, more) = pair.child_file.erase_cross_slot_child(entry).unwrap();
+        assert!(more.is_empty(), "{more:?}");
+        entry.attach(&mut outcome, cascade);
+    }
+
+    assert!(outcome.failures.is_empty(), "{outcome:?}");
+    assert!(outcome.children.is_empty(), "{outcome:?}");
+    assert_eq!(
+        started_input(&pair.child_file, pair.child),
+        json!(7),
+        "the child of the source keeps its input"
+    );
+}
+
+/// A copied history names a child whose relay row belongs to the source.
+/// The erasure of the copy leaves that row and its spec, so the relay can
+/// still settle the child of the source.
+#[tokio::test]
+async fn an_erasure_of_a_copied_history_keeps_the_relay_spec_of_its_source() {
+    let mut pair = cross_slot_pair(false).await;
+    let copy = pair
+        .parent_file
+        .start_workflow("slot_echo", json!("copy"))
+        .unwrap();
+    let state = drive(&mut pair.parent_file, copy).await;
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+    let raw = rusqlite::Connection::open(&pair.path).unwrap();
+    raw.busy_timeout(Duration::from_secs(5)).unwrap();
+    raw.execute(
+        "INSERT INTO harvest_events (exec_id, seq, event_json, recorded_at) \
+         SELECT ?1, (SELECT max(seq) FROM harvest_events WHERE exec_id = ?1) + seq, \
+                event_json, recorded_at \
+         FROM harvest_events \
+         WHERE exec_id = ?2 AND json_extract(event_json, '$.type') = 'ChildWorkflowStarted'",
+        [copy.to_string(), pair.parent.to_string()],
+    )
+    .unwrap();
+
+    let (mut outcome, elsewhere) = pair
+        .parent_file
+        .erase_workflow_payloads_in_fleet(copy, "DSR-7")
+        .unwrap();
+    for entry in &elsewhere.children {
+        let (cascade, _) = pair.child_file.erase_cross_slot_child(entry).unwrap();
+        let (erased, gone) = cascade.relay_answer(&entry.child.child.to_string());
+        pair.parent_file
+            .scrub_cross_slot_child_spec((entry.parent, entry.child.child), erased, gone)
+            .unwrap();
+        entry.attach(&mut outcome, cascade);
+    }
+
+    assert!(outcome.children.is_empty(), "{outcome:?}");
+    assert_eq!(
+        relay_spec(&pair.path, pair.child)["input"],
+        json!(7),
+        "the relay row of the source keeps its spec"
     );
 }
 

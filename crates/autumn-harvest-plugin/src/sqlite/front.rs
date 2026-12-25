@@ -614,6 +614,8 @@ front_writes! {
     EraseTriggerTarget(super::erase_fleet::EraseTriggerTarget),
     /// The erasure of one child in the file of its slot.
     EraseCrossSlotChild(super::erase_fleet::EraseCrossSlotChild),
+    /// The scrub of the relay copy of a child spec, in the file of the parent.
+    ScrubCrossSlotChildSpec(super::erase_fleet::ScrubCrossSlotChildSpec),
     /// `POST /admin/schedules/workflow`.
     CreateSchedule(super::ops::CreateSchedule),
     /// `PATCH /admin/schedules/{id}`.
