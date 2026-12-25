@@ -94,6 +94,7 @@ mod race_buffered_signal;
 mod race_fairness;
 mod relay_docs;
 mod remote_decision_moved_tail;
+mod remote_decision_settle_retry;
 mod remote_decision_waits;
 mod remote_decisions;
 mod remote_task_timeout;

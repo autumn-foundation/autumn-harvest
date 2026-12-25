@@ -669,8 +669,9 @@ async fn a_signal_while_a_local_decision_is_out_neither_supersedes_it_nor_runs_t
 
 // An operator pauses the run while a decision that runs a local activity
 // is out. The verdict waits for the resume, then settles with its
-// attempts. The body runs once. A Postgres worker keeps the local activity
-// of a paused task too, and replay skips the pause events.
+// attempts. The decision keeps waiting in the pause, so the market gives
+// the same verdict again. The body runs once. A Postgres worker keeps the
+// local activity of a paused task too, and replay skips the pause events.
 #[tokio::test]
 async fn a_pause_while_a_local_decision_is_out_keeps_its_attempts() {
     let dir = tempfile::tempdir().unwrap();
@@ -685,12 +686,17 @@ async fn a_pause_while_a_local_decision_is_out_keeps_its_attempts() {
     rt.pause_workflow(exec, None, "oncall").unwrap();
     let paused = stored(&path, exec);
     assert!(
-        !rt.apply_remote_decision(verdict).await.unwrap(),
+        !rt.apply_remote_decision(verdict.clone()).await.unwrap(),
         "a paused run settles nothing"
     );
+    assert!(rt.remote_decision_waits(&verdict.decision_id));
     assert_eq!(stored(&path, exec), paused, "no event lands in the pause");
     assert_eq!(run_state(&path, exec), "PAUSED");
     rt.resume_workflow(exec, "oncall").unwrap();
+    assert!(
+        rt.apply_remote_decision(verdict).await.unwrap(),
+        "the verdict settles after the resume"
+    );
 
     let state = decide_to_the_end(&mut rt, &mut far, exec).await;
     assert!(

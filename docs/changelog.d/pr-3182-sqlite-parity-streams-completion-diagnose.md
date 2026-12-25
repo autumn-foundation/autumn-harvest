@@ -2341,3 +2341,17 @@ beat. So Postgres has no such pause. Tests:
 `a_slow_beat_write_does_not_pause_the_work`,
 `a_hung_beat_write_does_not_stop_the_work` and
 `a_lost_beat_ends_the_work`.
+
+**A remote verdict waits until its settle commits.** The driver took the
+decision of a verdict before the settle committed. A transient error then
+lost the verdict, and the next drive published a fresh decision. Its
+claimant ran the local body again. A verdict of a paused run lived only
+in driver memory, so a restart in the pause lost it too. The driver now
+keeps the decision until the settle commits, and the market keeps the
+`DONE` row while the decision waits. A failure after the batch commits
+makes the retry append only the missing local attempts. A restarted
+driver adopts each claimed or posted decision row of its file, and it
+publishes no fresh decision of that tail. A Postgres worker leaves a
+failed completion to its lease, so the next claim runs the local body
+again. Tests: the `remote_decision_settle_retry` module of the SQLite
+`integration` suite and the plugin `market::settle_retry_tests` module.

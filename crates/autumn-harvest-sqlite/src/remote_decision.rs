@@ -24,6 +24,12 @@
 //! local attempts settles also after later input or a pause. The later
 //! input waits for the next decision, as on Postgres.
 //!
+//! A decision waits until its verdict commits. A settle that fails, or a
+//! verdict of a paused run, keeps the decision, and the same verdict comes
+//! again. A restarted driver adopts the decision of a claimed or posted
+//! market row, see
+//! [`adopt_remote_decision`](crate::SqliteRuntime::adopt_remote_decision).
+//!
 //! The write fence of the file guards each commit of the settle, so a
 //! driver that lost its slot commits nothing.
 //!

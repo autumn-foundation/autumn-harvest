@@ -4048,6 +4048,25 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   activity before its body runs. A foreign append that takes the event id
   of a later attempt makes the task re-drive, and the re-drive runs the
   body again. This is a Postgres gap. SQLite keeps the attempts.
+- **A verdict waits until its settle commits.** The driver keeps the
+  decision of a verdict whose settle fails, such as on a full disk. The
+  drive then publishes no fresh decision, and the same verdict settles on
+  the next try. A failure after the batch commits leaves the batch stored.
+  The retry then appends only the local attempts that history lacks, with
+  the caps of the first try. A fault that never ends keeps the run where
+  it is, as an inline cycle with the same fault stays. Each try fails
+  again, and an operator close ends the wait. A verdict for a paused run
+  keeps its decision the same way.
+- **A restart keeps a posted verdict.** The decisions of a driver live in
+  its memory, but the market row of a claimed or posted decision outlives
+  the process. A restarted driver adopts the decision of that row, see
+  `SqliteRuntime::adopt_remote_decision`. It publishes no fresh decision of
+  that tail, so no second claim runs the body. A row of an older tail, or
+  of a closed run, is not adopted and goes.
+- **Postgres differs on a failed commit.** A Postgres worker runs a local
+  activity inline. A failed commit of its workflow task completion leaves
+  the task to its lease, and the next claim runs the body again. SQLite
+  keeps the verdict and runs the body once.
 - **A decision of a dead claimant returns.** The sweep returns it as it
   returns an activity claim. At the poison-pill threshold the driver fails
   the run as a poison pill, with a dead letter, as the Postgres reclaimer

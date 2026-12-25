@@ -2069,6 +2069,20 @@ reads merge the files and name the diverged queues and pairs.
   an outbox outcome. So no foreign event runs the body twice. Postgres
   re-drives a task when a foreign append takes the event id of a local
   attempt, and the re-drive runs the body again. That is a Postgres gap.
+- A verdict row goes only once its decision no longer waits. A settle that
+  fails keeps the decision, and the row stays `DONE`. The next sync gives
+  the same verdict again, so the drive publishes no fresh decision. A
+  failure after the batch commits makes the retry append only the local
+  attempts that history lacks. A verdict of a paused run keeps its row the
+  same way until the resume. A fault that never ends keeps the run where
+  it is, as an inline cycle with the same fault stays, until an operator
+  closes the run.
+- A restarted driver adopts each claimed or posted decision row of its
+  file. It publishes no fresh decision of that tail, so no second claim
+  runs the body, and the posted verdict settles. A row of an older tail,
+  or of a closed run, goes. Postgres differs: a failed commit of a
+  workflow task completion leaves the task to its lease, and the next
+  claim runs the local body again.
 - A decision runs in the fleet scope of the file of its run. So a local
   activity of a remote cycle sees its tenant or slot through
   `HarvestTenant::current()`, as an inline one does.

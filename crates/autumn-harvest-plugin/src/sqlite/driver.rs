@@ -1127,7 +1127,8 @@ pub enum Command {
         result: autumn_harvest_sqlite::RemoteResult,
         reply: oneshot::Sender<SqliteResult<bool>>,
     },
-    /// Apply the verdict of a remote decision from the task market.
+    /// Apply the verdict of a remote decision from the task market. The
+    /// reply says whether the row of the verdict may go.
     ApplyRemoteDecision {
         verdict: autumn_harvest_sqlite::RemoteVerdict,
         reply: oneshot::Sender<SqliteResult<bool>>,
@@ -1952,10 +1953,23 @@ async fn job(runtime: &mut SqliteRuntime, command: Command) {
             let _ = reply.send(runtime.apply_remote_result(&result).await);
         }
         Command::ApplyRemoteDecision { verdict, reply } => {
-            let _ = reply.send(runtime.apply_remote_decision(verdict).await);
+            let _ = reply.send(apply_decision(runtime, verdict).await);
         }
         _ => {}
     }
+}
+
+/// Apply the remote `verdict`, and answer whether its market row may go.
+///
+/// The row stays while its decision waits: the settle failed, or the run
+/// is paused. The market then gives the same verdict again.
+pub(super) async fn apply_decision(
+    runtime: &mut SqliteRuntime,
+    verdict: autumn_harvest_sqlite::RemoteVerdict,
+) -> SqliteResult<bool> {
+    let decision_id = verdict.decision_id.clone();
+    runtime.apply_remote_decision(verdict).await?;
+    Ok(!runtime.remote_decision_waits(&decision_id))
 }
 
 fn run_job(runtime: &mut SqliteRuntime, job: Job) {

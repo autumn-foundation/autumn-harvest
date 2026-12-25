@@ -41,6 +41,12 @@
 //!   command batch. The driver applies the batch only while the run shows
 //!   the same tail seq and the same planned signals. Otherwise it publishes
 //!   a fresh decision.
+//! - A verdict row goes only once its decision no longer waits. A settle
+//!   that fails, or a verdict of a paused run, keeps the decision. The row
+//!   then stays `DONE`, and the next sync gives the same verdict again. A
+//!   claimed or posted decision row of a restarted driver is adopted, so
+//!   the driver publishes no fresh decision of that tail. So a local body
+//!   that a claimant ran never runs again.
 //! - Each commit on the control database wakes the drivers with remote
 //!   tasks, and each serving process. The poll interval stays the floor.
 //! - The sync times out a remote task past a deadline, as the Postgres
@@ -190,6 +196,14 @@ const ROWS_SQL: &str = "SELECT target_key, task_id, attempt, reclaims, kind, sta
 const RUNNING_SQL: &str = "SELECT target_key, task_id, attempt, reclaims, kind, state, claimant, \
      claimed_at, crash_strikes, heartbeat, result, error, updated_at, builds, claimant_build, \
      admission FROM harvest_fleet_tasks WHERE state = 'RUNNING'";
+
+/// The claimed and the posted decision rows of one file.
+const CLAIMED_DECISIONS_SQL: &str = "SELECT task_id FROM harvest_fleet_tasks \
+     WHERE target_key = ? AND kind = 'decision' AND state IN ('RUNNING', 'DONE')";
+
+/// The published task of one decision row.
+const DECISION_TASK_SQL: &str = "SELECT task FROM harvest_fleet_tasks \
+     WHERE target_key = ? AND task_id = ? AND kind = 'decision'";
 
 /// The files whose rows wait for their driver: a settled row, or a claimed
 /// activity row that waits for its admission.
@@ -346,6 +360,30 @@ impl ClaimFilter<'_> {
 struct KeyRow {
     #[diesel(sql_type = Text)]
     target_key: String,
+}
+
+/// The task id of a row.
+#[derive(diesel::QueryableByName)]
+struct TaskIdRow {
+    #[diesel(sql_type = Text)]
+    task_id: String,
+}
+
+/// The published task of a row.
+#[derive(diesel::QueryableByName)]
+struct TaskRow {
+    #[diesel(sql_type = Text)]
+    task: String,
+}
+
+/// The decision rows that one sync handed to the driver to adopt.
+#[derive(Default)]
+struct Adopted<'f> {
+    /// The task ids of the adopted rows. They are live work of the file.
+    rows: Vec<String>,
+    /// The ids of the fresh decisions that an adopted row replaced. The
+    /// sync publishes none of them.
+    replaced: HashSet<&'f str>,
 }
 
 /// One activity claim that this process holds.
@@ -833,11 +871,14 @@ impl Market {
         own: &mpsc::WeakSender<Command>,
     ) -> Result<(), String> {
         self.ready().await?;
+        let adopted = self.adopt_decisions(key, fresh, running, own).await?;
         for task in fresh.tasks {
             self.publish(key, task).await?;
         }
         for decision in fresh.decisions {
-            self.publish_decision(key, decision).await?;
+            if !adopted.replaced.contains(decision.decision_id.as_str()) {
+                self.publish_decision(key, decision).await?;
+            }
         }
         let rows = self.rows_of(key).await?;
         let now = now_ms();
@@ -875,6 +916,7 @@ impl Market {
         let live: HashSet<&str> = running
             .iter()
             .map(|remote| remote.key.task_id.as_str())
+            .chain(adopted.rows.iter().map(String::as_str))
             .collect();
         let keep = millis(RETURNED_KEEP);
         for row in &rows {
@@ -884,6 +926,56 @@ impl Market {
             }
         }
         Ok(())
+    }
+
+    /// Hand each claimed or posted decision row of the file `key` that the
+    /// driver `own` does not hold to it, to adopt.
+    ///
+    /// A restarted driver holds no decision. Its claimant can have run a
+    /// local activity, and a fresh decision would run that body again. So
+    /// the driver adopts the decision of the row. A fresh decision of the
+    /// same run in `fresh` is then not published: the driver adopts in its
+    /// place. A row that the driver refuses goes at the end of the sync.
+    async fn adopt_decisions<'f>(
+        &self,
+        key: &str,
+        fresh: Fresh<'f>,
+        running: &[RemoteRunning],
+        own: &mpsc::WeakSender<Command>,
+    ) -> Result<Adopted<'f>, String> {
+        let mut adopted = Adopted::default();
+        let held: HashSet<&str> = running
+            .iter()
+            .map(|remote| remote.key.task_id.as_str())
+            .collect();
+        for task_id in self.claimed_decisions(key).await? {
+            if held.contains(task_id.as_str()) {
+                continue;
+            }
+            let Some(decision) = self.decision_of(key, &task_id).await? else {
+                continue;
+            };
+            let unpublished = fresh
+                .decisions
+                .iter()
+                .find(|other| other.exec_id == decision.exec_id)
+                .map(|other| other.decision_id.as_str());
+            let replaced = unpublished.map(ToOwned::to_owned);
+            let taken = run_on(own, move |runtime| {
+                runtime.adopt_remote_decision(decision, replaced.as_deref())
+            })
+            .await;
+            if taken == Some(true) {
+                adopted.rows.push(task_id);
+                adopted.replaced.extend(unpublished);
+            }
+        }
+        if !adopted.rows.is_empty() {
+            // The next pass reads the adopted decisions as live work.
+            self.mark_dirty(key);
+            poke(own);
+        }
+        Ok(adopted)
     }
 
     /// Admit the start of the claimed activity `row` in its file, through
@@ -1087,7 +1179,9 @@ impl Market {
                 else {
                     return self.delete(row).await;
                 };
-                if apply_decision_on(own, verdict).await.is_some() {
+                // A verdict whose decision still waits stays for the next
+                // sync: its settle failed, or its run is paused.
+                if apply_decision_on(own, verdict).await == Some(true) {
                     self.delete(row).await?;
                 }
             }
@@ -1184,6 +1278,40 @@ impl Market {
             .await
             .map_err(|error| format!("task market publish: {error}"))?;
         Ok(())
+    }
+
+    /// The ids of the claimed and the posted decision rows of the file
+    /// `key`.
+    async fn claimed_decisions(&self, key: &str) -> Result<Vec<String>, String> {
+        let mut conn = self.conn().await?;
+        let rows: Vec<TaskIdRow> = diesel::sql_query(CLAIMED_DECISIONS_SQL)
+            .into_boxed::<autumn_web::db::RuntimeBackend>()
+            .bind::<Text, _>(key.to_owned())
+            .load(&mut conn)
+            .await
+            .map_err(|error| format!("task market read: {error}"))?;
+        Ok(rows.into_iter().map(|row| row.task_id).collect())
+    }
+
+    /// The published decision of the row `task_id` of the file `key`.
+    /// `None` when the row is gone or holds no decision of this build.
+    async fn decision_of(
+        &self,
+        key: &str,
+        task_id: &str,
+    ) -> Result<Option<RemoteDecision>, String> {
+        let mut conn = self.conn().await?;
+        let rows: Vec<TaskRow> = diesel::sql_query(DECISION_TASK_SQL)
+            .into_boxed::<autumn_web::db::RuntimeBackend>()
+            .bind::<Text, _>(key.to_owned())
+            .bind::<Text, _>(task_id.to_owned())
+            .load(&mut conn)
+            .await
+            .map_err(|error| format!("task market read: {error}"))?;
+        Ok(rows
+            .into_iter()
+            .next()
+            .and_then(|row| serde_json::from_str(&row.task).ok()))
     }
 
     /// The rows of the file `key`.
@@ -1820,7 +1948,8 @@ async fn apply_on(own: &mpsc::WeakSender<Command>, result: RemoteResult) -> Opti
     }
 }
 
-/// Apply `verdict` on the driver `own`. `None` when the driver is gone or
+/// Apply `verdict` on the driver `own`. `Some(true)` when its row may go,
+/// because its decision no longer waits. `None` when the driver is gone or
 /// the apply failed.
 async fn apply_decision_on(
     own: &mpsc::WeakSender<Command>,
@@ -2391,6 +2520,9 @@ mod serving_tests;
 
 #[cfg(test)]
 mod decision_budget_tests;
+
+#[cfg(test)]
+mod settle_retry_tests;
 
 #[cfg(test)]
 mod tests {
