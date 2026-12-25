@@ -2715,3 +2715,33 @@ output, so no plaintext reaches the market. Tests in the SQLite
 plugin test is
 `a_verdict_that_does_not_seal_keeps_the_record_of_its_local_body`. The
 Postgres twin is `a_local_result_that_does_not_encode_fails_the_run`.
+
+**A direct children read on Postgres drops the relay row of a started
+child.** The relay creates a child on its target shard before it marks the
+relay row. A direct read applies the status filter, the cursor and the page
+limit in SQL, so its rows could leave out that child. Its relay row then
+showed under `?status=PendingStart`, or a second time on a later page. Each
+relay row that the rows do not name now asks the target shard for its
+child, as the deep read and the SQLite read drop it. The SQLite twin
+`a_status_filter_selects_the_pending_cross_slot_starts` now holds both rows
+in place and reads the filters, the unfiltered read and every page. The
+Postgres twin `a_status_filter_selects_the_pending_cross_shard_starts` reads
+the same window. Two slot tests cover each other file that lists a child
+for the scrub of its relay row:
+`an_erasure_scrubs_a_relay_row_of_a_child_of_a_trigger_target` and
+`an_erasure_scrubs_a_grandchild_relay_row_in_the_control_file`. The
+Postgres twin of the first is
+`erasing_a_source_scrubs_a_relay_spec_of_a_child_of_its_trigger_target`.
+
+**A child start with an oversized quota key fails its Postgres parent
+once.** The persist of the child start refused the key, and the suspended
+path wrote the failure of the parent. The error then rolled back the whole
+persist transaction, and that failure write with it. The dispatcher reset
+the task, and replay repeated the same refusal at poll cadence with no
+end. The worker now fails the run again after the rollback, in its own
+transaction, for each payload over its cap. The refusal of an awaited
+child, a cross-shard child, a child of a timeout race and a detached child
+all take this path. An admission error and a transient error keep their
+retry paths. SQLite fails the parent with the same error text. The tests are
+`a_child_with_an_oversized_quota_key_fails_the_parent` and
+`a_cross_shard_child_with_an_oversized_quota_key_fails_the_parent`.

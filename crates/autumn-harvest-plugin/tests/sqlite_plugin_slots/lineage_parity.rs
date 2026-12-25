@@ -353,6 +353,101 @@ fn sorted(ids: &[&str]) -> Vec<String> {
     ids
 }
 
+/// The child ids of every page of the children read `base`, one child a
+/// page, sorted.
+async fn paged_ids(client: &TestClient, base: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..10 {
+        let page = cursor.as_ref().map_or_else(
+            || format!("{base}?limit=1"),
+            |cursor| format!("{base}?limit=1&cursor={cursor}"),
+        );
+        let body = read(client, &page).await;
+        ids.extend(item_ids(&body));
+        match body["next_cursor"].as_str() {
+            Some(next) => cursor = Some(next.replace('|', "%7C")),
+            None => break,
+        }
+    }
+    ids.sort();
+    ids
+}
+
+/// Let the relay create the child `pending` in the file at `away_file`,
+/// and keep its relay row in the file at `home_file` as `PENDING_START`.
+/// The home file refuses the mark and the delete of that row.
+async fn hold_the_relay_row(home_file: &Path, away_file: &Path, pending: &str) {
+    open(home_file)
+        .execute_batch(
+            "CREATE TRIGGER test_keep_mark BEFORE UPDATE OF status \
+               ON harvest_cross_shard_children WHEN NEW.status <> OLD.status \
+             BEGIN SELECT RAISE(ABORT, 'the test keeps the relay row'); END; \
+             CREATE TRIGGER test_keep_row BEFORE DELETE ON harvest_cross_shard_children \
+             BEGIN SELECT RAISE(ABORT, 'the test keeps the relay row'); END;",
+        )
+        .expect("create the triggers that keep the relay row");
+    open(away_file)
+        .execute_batch("DROP TRIGGER test_refuse_leaf;")
+        .expect("drop the refusal trigger");
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while !holds(away_file, pending) {
+        assert!(
+            Instant::now() < deadline,
+            "the relay never created the child"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        relay_status(home_file, pending).as_deref(),
+        Some("PENDING_START")
+    );
+}
+
+/// Drop the triggers of [`hold_the_relay_row`]. The reset of the backoff
+/// lets the relay mark the row of `pending` at once.
+fn release_the_relay_row(home_file: &Path, pending: &str) {
+    let home = open(home_file);
+    home.execute_batch("DROP TRIGGER test_keep_mark; DROP TRIGGER test_keep_row;")
+        .expect("drop the triggers that keep the relay row");
+    home.execute(
+        "UPDATE harvest_cross_shard_children SET attempts = 0, last_attempt_at = NULL \
+         WHERE child_exec_id = ?1",
+        [pending],
+    )
+    .expect("reset the backoff of the relay row");
+}
+
+/// The children reads of `base`, while the relay row of the started child
+/// `pending` still waits. No read lists `pending` as a pending start, and
+/// each read lists `done` and `pending` once.
+async fn no_read_lists_a_pending_start(client: &TestClient, base: &str, done: &str, pending: &str) {
+    for query in ["status=PendingStart", "status=PendingStart&depth=1"] {
+        let kept = read(client, &format!("{base}?{query}")).await;
+        wire_contract::children_shape(&kept);
+        assert_eq!(item_ids(&kept), [] as [String; 0], "{query}: {kept}");
+        assert_eq!(kept["status"], "complete", "{query}: {kept}");
+    }
+    for query in ["", "?depth=1"] {
+        let listed = read(client, &format!("{base}{query}")).await;
+        assert_eq!(
+            item_ids(&listed),
+            sorted(&[done, pending]),
+            "{query}: {listed}"
+        );
+        assert_ne!(
+            item(&listed, pending)["status"],
+            "PendingStart",
+            "{query}: {listed}"
+        );
+    }
+    assert_eq!(
+        paged_ids(client, base).await,
+        sorted(&[done, pending]),
+        "each child shows once over the pages"
+    );
+}
+
 /// The children filter `?status=PendingStart` selects the pending starts
 /// only. Each other status leaves them out. A direct read and a deep read
 /// filter in the same way. Twin of the Postgres
@@ -430,10 +525,14 @@ async fn a_status_filter_selects_the_pending_cross_slot_starts() {
     .await;
     assert_eq!(item_ids(&both), sorted(&[&done, &pending]), "{both}");
 
-    // Once the relay starts the child, no row is a pending start.
-    open(&away_file)
-        .execute_batch("DROP TRIGGER test_refuse_leaf;")
-        .expect("drop the refusal trigger");
+    // The relay creates a child before it marks the relay row. The home
+    // file refuses the mark and the delete, so both rows exist. No read
+    // lists that child as a pending start.
+    hold_the_relay_row(&home_file, &away_file, &pending).await;
+    no_read_lists_a_pending_start(&host.client, &base, &done, &pending).await;
+
+    // Once the relay marks the row, no row is a pending start.
+    release_the_relay_row(&home_file, &pending);
     wait_for(
         &host.client,
         &format!("/harvest/workflows/{parent}"),

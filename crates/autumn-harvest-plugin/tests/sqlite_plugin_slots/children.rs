@@ -996,3 +996,141 @@ async fn an_erasure_scrubs_a_grandchild_relay_row_on_the_host_of_its_parent() {
     a.close_all().await;
     b.close_all().await;
 }
+
+/// A trigger target in another slot file places its own child in a third
+/// file. The relay row of that child lives in the file of the target, not
+/// in the file of the source. The erasure of the source tombstones that
+/// relay copy in the file of the target. Twin of the Postgres
+/// `erasing_a_source_scrubs_a_relay_spec_of_a_child_of_its_trigger_target`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_erasure_scrubs_a_relay_row_of_a_child_of_a_trigger_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    let [home, away, third] = LINEAGE;
+    let id = id_on(4, "xchild_echo", slot(home), "erase-target-source");
+    let source = start(&host.client, "xchild_echo", &id, json!(1)).await;
+    completed(&host.client, &source).await;
+    let router = router(4);
+    let (trigger, key) = (0..10_000)
+        .map(|_| {
+            let trigger = uuid::Uuid::new_v4();
+            (trigger, format!("completion-trigger-{trigger}-{source}"))
+        })
+        .find(|(_, key)| router.pick_for_new_workflow("xerase_middle", key) == slot(away))
+        .expect("a trigger whose target key routes to the away slot");
+    let target = start(&host.client, "xerase_middle", &key, json!(third)).await;
+    completed(&host.client, &target).await;
+    let target_exec: ExecutionId = target.parse().expect("the id of the target");
+    let grandchild = started_children(&host.client, &target).await[0];
+    assert_eq!(grandchild.shard(), slot(third));
+    let target_file = host.slot_file(slot(away));
+    assert_eq!(cross_slot_rows(&target_file), Vec::new());
+    keep_relay_row(&target_file, target_exec, grandchild);
+    let fires = rusqlite::Connection::open(host.slot_file(slot(home))).unwrap();
+    fires.busy_timeout(Duration::from_secs(5)).unwrap();
+    fires
+        .execute(
+            "INSERT INTO harvest_completion_trigger_fires (source_exec_id, trigger_id, \
+               fired_at_us, target_shard, target_workflow_name) \
+             VALUES (?1, ?2, 0, ?3, 'xerase_middle')",
+            rusqlite::params![source, trigger.to_string(), away],
+        )
+        .unwrap();
+    drop(fires);
+
+    let body = erase(&host.client, &source).await;
+
+    assert_eq!(failures_of(&body), Vec::<Value>::new(), "{body}");
+    let outcome = &body["trigger_targets"][0]["outcome"];
+    assert_eq!(outcome["execution_id"], json!(target), "{body}");
+    assert_eq!(failures_of(outcome), Vec::<Value>::new(), "{body}");
+    assert_eq!(
+        erased_children(outcome),
+        vec![grandchild.to_string()],
+        "{body}"
+    );
+    assert_eq!(
+        input_in(&host.slot_file(slot(third)), grandchild),
+        json!({ "_harvest_erased": true }),
+        "the grandchild in the third slot file is a tombstone"
+    );
+    assert_eq!(
+        cross_slot_rows(&target_file),
+        vec![(grandchild.to_string(), "STARTED".to_owned())],
+        "the relay row stays, so the relay still retires it"
+    );
+    assert!(
+        !file_holds(&target_file, GRANDCHILD_SECRET),
+        "the file of the target keeps a copy of the grandchild input"
+    );
+    host.close_all().await;
+}
+
+/// A child with an `UNENCODED` id lives in the control file. The relay
+/// row of its own child in a slot file lives in the control file too. The
+/// erasure tombstones that relay copy in the control file. Postgres has no
+/// control file. Its closest twin is
+/// `erasing_a_parent_scrubs_a_grandchild_spec_on_the_shard_of_its_parent`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_erasure_scrubs_a_grandchild_relay_row_in_the_control_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    let [home, _, third] = LINEAGE;
+    let id = id_on(4, "xchild_echo", slot(home), "erase-control-root");
+    let root = start(&host.client, "xchild_echo", &id, json!(1)).await;
+    completed(&host.client, &root).await;
+    let root_exec: ExecutionId = root.parse().expect("the id of the root");
+    let middle = host
+        .control_harvest()
+        .start(
+            "xchild_echo",
+            json!(2),
+            StartOptions::new().workflow_id("erase-control-middle"),
+        )
+        .await
+        .expect("a control start")
+        .exec_id;
+    assert_eq!(middle.shard(), ShardId::UNENCODED);
+    completed(&host.client, &middle.to_string()).await;
+    assert_eq!(cross_slot_rows(&host.control), Vec::new());
+
+    // No placement puts a child in the control file, and a control run
+    // places no child in a slot. So the test links the runs by hand. The
+    // grandchild is a relay row whose run the retention of its file purged.
+    let control = rusqlite::Connection::open(&host.control).unwrap();
+    control.busy_timeout(Duration::from_secs(5)).unwrap();
+    control
+        .execute(
+            "UPDATE harvest_executions SET parent_exec_id = ?1 WHERE exec_id = ?2",
+            [root.clone(), middle.to_string()],
+        )
+        .expect("link the control run to the root");
+    drop(control);
+    let grandchild = ExecutionId::new_for_shard(slot(third));
+    let root_file = host.slot_file(slot(home));
+    keep_relay_row(&root_file, root_exec, middle);
+    keep_relay_row(&host.control, middle, grandchild);
+
+    let body = erase(&host.client, &root).await;
+
+    assert_eq!(failures_of(&body), Vec::<Value>::new(), "{body}");
+    assert_eq!(erased_children(&body), vec![middle.to_string()], "{body}");
+    assert_eq!(
+        input_in(&host.control, middle),
+        json!({ "_harvest_erased": true }),
+        "the child in the control file is a tombstone"
+    );
+    assert_eq!(
+        cross_slot_rows(&host.control),
+        vec![(grandchild.to_string(), "STARTED".to_owned())],
+        "the relay row stays, so the relay still retires it"
+    );
+    for file in [&host.control, &root_file] {
+        assert!(
+            !file_holds(file, GRANDCHILD_SECRET),
+            "{} keeps a copy of the grandchild input",
+            file.display()
+        );
+    }
+    host.close_all().await;
+}
