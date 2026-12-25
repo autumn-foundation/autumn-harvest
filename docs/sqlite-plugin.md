@@ -1266,7 +1266,10 @@ Postgres:
 - With the switch on, each resolved write of the agent stores one row in
   the transaction that completes its attempt. A run that does not opt in
   writes no ledger row. An attempt that the task market serves for
-  another process stores no row yet, unlike on Postgres.
+  another process stages its entries on that process. The driver of the
+  file stores them with the completion, as on Postgres. An entry with a
+  field that the build of the driver does not know stores no row. The
+  completion still applies, so the body does not run again.
 - With `WriteLedgerConfig::with_export`, a pump streams the rows at the
   driver tick. The claim and the apply run on the driver, and the delivery
   on a task of its own. The control file streams as
@@ -2043,7 +2046,8 @@ reads merge the files and name the diverged queues and pairs.
   rate, and the task row keeps the cap across a restart. Each step of a
   remote settle and of a remote task reads the frozen value first, and
   only a value that the frozen data lacks falls back to the registry of
-  the driver. The verdict also carries the type of each child and of the
+  the driver. The result cap of a remote result is the exception: the cap
+  of the serving process wins, as a later bullet states. The verdict also carries the type of each child and of the
   successor of a cross-type continue-as-new. So a child type that only the
   decider registers starts and completes, awaited or detached.
 - A remote local body runs only after the driver admits it, as an inline
@@ -2083,18 +2087,24 @@ reads merge the files and name the diverged queues and pairs.
   an outbox outcome. So no foreign event runs the body twice. Postgres
   re-drives a task when a foreign append takes the event id of a local
   attempt, and the re-drive runs the body again. That is a Postgres gap.
-- A verdict row goes only once its decision no longer waits. A settle that
-  fails keeps the decision, and the row stays `DONE`. The next sync gives
-  the same verdict again, so the drive publishes no fresh decision. A
+- A verdict row goes once its decision no longer waits. A settle of a
+  verdict whose local body ran keeps the decision when it fails, and the
+  row stays `DONE`. The next sync gives the same verdict again, so the
+  drive publishes no fresh decision. A verdict that ran no body loses its
+  decision when it reads a stale view, or when its settle fails for a
+  reason other than a storage fault. Its row then goes
+  in the same sync, and the next drive publishes a fresh decision. A
   failure after the batch commits makes the retry append only the local
   attempts that history lacks. A verdict of a paused run keeps its row the
   same way until the resume. A fault that never ends keeps the run where
   it is, as an inline cycle with the same fault stays, until an operator
   closes the run.
-- A restarted driver adopts each claimed or posted decision row of its
-  file. It publishes no fresh decision of that tail, so no second claim
-  runs the body, and the posted verdict settles. A row of an older tail,
-  or of a closed run, goes. Postgres differs: a failed commit of a
+- A restarted driver adopts each pending, claimed or posted decision row
+  of its file. It publishes no fresh decision of the run, so no second
+  claim runs the body, and the posted verdict settles. A tail that only
+  foreign appends moved since the publish does not stop the adoption. A run with more than one
+  row adopts the last one that its driver published, and the older rows
+  go. A row of a closed run goes. Postgres differs: a failed commit of a
   workflow task completion leaves the task to its lease, and the next
   claim runs the local body again.
 - A decision runs in the fleet scope of the file of its run. So a local
@@ -2115,12 +2125,16 @@ reads merge the files and name the diverged queues and pairs.
   missing and whose rate is unknown fails closed, as on Postgres. It takes
   no token, and the task waits until a bucket exists or a deadline ends it.
 - A cancel seal counts a task row with frozen defaults as a registered
-  activity, so it records `CancelSealed`. A fork override reads the result
-  cap that the task rows of its source froze, then the registry. The
+  activity, so it records `CancelSealed`. A fork override reads the
+  result cap from the registry of the process that serves the fork. The
   pacing override routes of `/admin/rate-limits/{activity_name}` read the
-  bucket that the task rows of an activity froze when this process does
-  not register it. Postgres reads only the registry of the process that
-  serves the route, so it answers `404` for such an activity.
+  registry of the process that serves the route. So an activity that only
+  a process of another build registers is a `404`, as on Postgres.
+- A remote result carries the result cap that the serving process
+  registers. That cap wins over the cap of the task row, as a Postgres
+  worker reads its registry when the result comes back. A result of an
+  older serving process carries no cap. The cap of the row then applies,
+  and the registry of the driver fills a row with no cap.
 - Gaps: a session of a run that the driver may not run waits, because a
   session task never leaves its file. A live chunk of a remote attempt
   does not reach the stream of its run. The stream hub is on the driver of
@@ -2765,9 +2779,7 @@ cannot drift.
   waiting task runs at once. An unknown activity or one with no rate limit
   is a `404`, and a dynamic per-key limit is a `409`. Each refusal adds one
   failed audit row. An activity that only a process of another build
-  registers is not unknown when a task row of it froze a bucket. The
-  override then targets that bucket, at the rate that the bucket holds.
-  Postgres answers `404` for it.
+  registers is unknown to this process, so it is a `404`, as on Postgres.
 - In slot mode the baseline and each override write the bucket of every
   file. See [Shard ids in slot mode](#shard-ids-in-slot-mode).
 

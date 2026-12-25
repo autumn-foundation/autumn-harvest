@@ -125,6 +125,7 @@ fn serve<'a>(
         worker_build: "",
         write_ledger: None,
         progress: None,
+        max_result_bytes: None,
     }
 }
 

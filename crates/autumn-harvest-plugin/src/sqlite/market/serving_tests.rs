@@ -155,6 +155,7 @@ async fn serving(market: &Arc<Market>, dir: &std::path::Path) -> Serving {
         metrics: Arc::new(autumn_harvest::telemetry::NoOpMetrics),
         worker_build: String::new(),
         write_ledger: None,
+        result_caps: HashMap::new(),
     }
 }
 

@@ -1961,15 +1961,27 @@ async fn job(runtime: &mut SqliteRuntime, command: Command) {
 
 /// Apply the remote `verdict`, and answer whether its market row may go.
 ///
-/// The row stays while its decision waits: the settle failed, or the run
-/// is paused. The market then gives the same verdict again.
+/// The row stays while its decision waits: the settle of a body that ran
+/// failed, or the run is paused. The market then gives the same verdict
+/// again. A failed settle of a verdict that ran no body drops its decision.
+/// Its row then goes too, so no later sync adopts the row again.
 pub(super) async fn apply_decision(
     runtime: &mut SqliteRuntime,
     verdict: autumn_harvest_sqlite::RemoteVerdict,
 ) -> SqliteResult<bool> {
     let decision_id = verdict.decision_id.clone();
-    runtime.apply_remote_decision(verdict).await?;
-    Ok(!runtime.remote_decision_waits(&decision_id))
+    let applied = runtime.apply_remote_decision(verdict).await;
+    let waits = runtime.remote_decision_waits(&decision_id);
+    match applied {
+        // A cut that counted its strike answers with this error.
+        Err(error @ autumn_harvest_sqlite::SqliteError::WorkflowTaskTimedOut { .. }) => Err(error),
+        Err(error) if waits => Err(error),
+        Err(error) => {
+            tracing::warn!(%error, "harvest-sqlite drops a remote verdict whose settle failed");
+            Ok(true)
+        }
+        Ok(_) => Ok(!waits),
+    }
 }
 
 fn run_job(runtime: &mut SqliteRuntime, job: Job) {

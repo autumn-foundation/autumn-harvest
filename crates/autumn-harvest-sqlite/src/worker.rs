@@ -377,6 +377,10 @@ pub struct RemoteServe<'a> {
     /// Where the live chunks of the body go. `None` drops them.
     pub progress:
         Option<std::sync::Arc<dyn autumn_harvest::activity_progress::ActivityProgressSink>>,
+    /// The declared result cap of the activity in the registry of the
+    /// serving process. The result carries it, and the driver checks the
+    /// result against it, as an inline finalize reads its own registry.
+    pub max_result_bytes: Option<u64>,
 }
 
 /// Run one remote attempt of `task`, as a serving process, after the file
@@ -496,6 +500,9 @@ pub async fn run_remote_task(
     };
     RemoteResult {
         staged_writes,
+        result_cap: Some(crate::remote_task::ServedResultCap {
+            max_result_bytes: serve.max_result_bytes,
+        }),
         heartbeat: last,
         elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
         silent: run.silent,
@@ -573,14 +580,9 @@ pub async fn apply_remote(
     let Some((exec_id, mut task)) = start_remote(conn, result, failure_now())? else {
         return Ok(None);
     };
-    // The cap that the row holds wins, see `frozen_or`. The registry of
-    // this process fills only a cap that the row lacks.
-    task.dispatch.max_result_bytes =
-        crate::frozen::frozen_or(task.dispatch.max_result_bytes, || {
-            activities
-                .get(&task.name)
-                .and_then(|spec| spec.dispatch.max_result_bytes)
-        });
+    // The serving process ran the body, so its cap wins, as inline.
+    let registered = activities.get(&task.name).map(|spec| &spec.dispatch);
+    task.dispatch = task.dispatch.with_remote_cap(result.result_cap, registered);
     // An open `FailFast` breaker fails the task at once, as inline.
     let max_attempts = if result.short_circuit {
         1

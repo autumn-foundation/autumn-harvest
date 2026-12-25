@@ -884,12 +884,12 @@ async fn rl_far_wf(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
         .map_err(|e| e.to_string())
 }
 
-/// An override of an activity that this process does not register reads
-/// the frozen data of the file. That data is the bucket key of its task
-/// rows and the declared rate of that bucket. Postgres reads the registry
-/// of the API process, so it refuses such an activity with `404`.
+/// An override of an activity that this process does not register is a
+/// `404`, also when a task row of the file froze its bucket. Postgres reads
+/// the registry of the API process, so both backends refuse it. Twin of
+/// `pacing_override_integration::override_undeclared_rate_limit_activity_returns_404`.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_override_of_an_activity_that_only_another_build_registers_reads_its_frozen_bucket() {
+async fn an_override_of_an_activity_that_this_process_does_not_register_is_a_404() {
     let dir = tempfile::tempdir().unwrap();
     {
         let mut runtime =
@@ -906,8 +906,13 @@ async fn an_override_of_an_activity_that_only_another_build_registers_reads_its_
         &json!({ "refill_rate": 3.0, "ttl_secs": 60 }),
     )
     .await;
-    assert_eq!(set.status, 200, "{set:?}");
-    assert_eq!(set.body["override_refill_rate"], 3.0, "{set:?}");
+    assert_eq!(set.status, 404, "{set:?}");
+    assert!(
+        set.body
+            .to_string()
+            .contains("activity 'rl_far' is not registered"),
+        "{set:?}"
+    );
     let cleared = delete(&client, "/admin/rate-limits/rl_far/override").await;
-    assert_eq!(cleared.status, 200, "{cleared:?}");
+    assert_eq!(cleared.status, 404, "{cleared:?}");
 }

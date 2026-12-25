@@ -541,6 +541,7 @@ async fn an_activity_only_the_decider_registers_is_published_and_runs() {
         short_circuit: false,
         deferred_until: None,
         staged_writes: Vec::new(),
+        result_cap: None,
     };
     assert!(rt.apply_remote_result(&result).await.unwrap());
 
@@ -942,6 +943,7 @@ fn remote_result(task: &autumn_harvest_sqlite::RemoteTask, outcome: Value) -> Re
         short_circuit: false,
         deferred_until: None,
         staged_writes: Vec::new(),
+        result_cap: None,
     }
 }
 

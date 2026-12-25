@@ -352,6 +352,7 @@ fn remote_result(task: &autumn_harvest_sqlite::RemoteTask, outcome: Value) -> Re
         short_circuit: false,
         deferred_until: None,
         staged_writes: Vec::new(),
+        result_cap: None,
     }
 }
 

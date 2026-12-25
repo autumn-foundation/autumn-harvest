@@ -14,7 +14,11 @@
 //!
 //! An inline claim runs the body with the registration of this process.
 //! So it keeps the Postgres rule: the registry of the worker that runs the
-//! body applies.
+//! body applies. A remote result keeps that rule too. The serving process
+//! ran the body, so the cap that its result carries wins over the row.
+//!
+//! An operator route reads the registry of this process only, as on
+//! Postgres. A fork override and a pacing override are such routes.
 
 use std::collections::HashMap;
 

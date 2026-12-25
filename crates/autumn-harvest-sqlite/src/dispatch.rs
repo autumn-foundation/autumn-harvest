@@ -266,10 +266,10 @@ pub struct TaskDispatch {
     /// The `requires` string of the activity.
     pub required_capabilities: Option<String>,
     /// The declared result cap. The schedule stores the cap that it
-    /// resolved. An inline finalize prefers the registered spec, as the
-    /// Postgres worker reads its registry when the result comes back. See
-    /// [`with_result_cap_of`](Self::with_result_cap_of). A remote result
-    /// keeps the cap of the row, see `frozen_or`.
+    /// resolved. A finalize prefers the registry of the process that ran
+    /// the body, as the Postgres worker reads its registry when the result
+    /// comes back. See [`with_result_cap_of`](Self::with_result_cap_of) and
+    /// [`with_remote_cap`](Self::with_remote_cap).
     pub max_result_bytes: Option<u64>,
 }
 
@@ -350,12 +350,37 @@ impl TaskDispatch {
     ///
     /// A registered activity gives its declared cap, as the Postgres worker
     /// reads its registry. The worker that runs the body registers it. Else
-    /// the cap of the row applies. A remote result does not use this rule.
-    /// It keeps the cap that the row froze, see `frozen_or`.
+    /// the cap of the row applies.
     #[must_use]
     pub fn with_result_cap_of(self, spec: Option<&DispatchSpec>) -> Self {
         Self {
             max_result_bytes: spec.map_or(self.max_result_bytes, |spec| spec.max_result_bytes),
+            ..self
+        }
+    }
+
+    /// These fields with the result cap that the finalize of a remote
+    /// result applies.
+    ///
+    /// The rule of [`with_result_cap_of`](Self::with_result_cap_of) holds:
+    /// the process that ran the body gives the cap. That is the serving
+    /// process, and `served` is the cap that its result carries. A result
+    /// of an older serving process carries none. The cap of the row then
+    /// applies, and `local` fills only a row with no cap, see `frozen_or`.
+    #[must_use]
+    pub fn with_remote_cap(
+        self,
+        served: Option<crate::remote_task::ServedResultCap>,
+        local: Option<&DispatchSpec>,
+    ) -> Self {
+        let max_result_bytes = match served {
+            Some(served) => served.max_result_bytes,
+            None => crate::frozen::frozen_or(self.max_result_bytes, || {
+                local.and_then(|spec| spec.max_result_bytes)
+            }),
+        };
+        Self {
+            max_result_bytes,
             ..self
         }
     }

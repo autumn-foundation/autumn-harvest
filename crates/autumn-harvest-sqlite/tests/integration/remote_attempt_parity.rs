@@ -316,6 +316,7 @@ impl Server {
             progress: self.progress.clone().map(|sink| {
                 sink as Arc<dyn autumn_harvest::activity_progress::ActivityProgressSink>
             }),
+            max_result_bytes: None,
         };
         autumn_harvest_sqlite::run_remote_task(task, &serve, &mut |_| {}).await
     }
@@ -513,6 +514,30 @@ async fn a_result_of_an_older_peer_parses_and_stores_no_ledger_row() {
     wire.as_object_mut().unwrap().remove("staged_writes");
     let older: RemoteResult = serde_json::from_value(wire).unwrap();
     assert!(rt.apply_remote_result(&older).await.unwrap());
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(entries_of(&conn, exec).expect("read").len(), 0);
+}
+
+/// A result of a newer serving process stages an entry with a field that
+/// this build does not know. The result still parses, so its body never
+/// runs again. The driver cannot read the entry, so it stores no ledger
+/// row, and the run completes.
+#[tokio::test]
+async fn a_result_with_a_later_ledger_field_parses_and_completes() {
+    let dir = tempfile::tempdir().unwrap();
+    let spy = Arc::new(Spy::default());
+    let (mut rt, path) = driver(&dir, &spy);
+    rt.set_write_ledger(Some(Arc::new(ledger_config())));
+    let mut server = Server::new(rt.circuit_breakers(), &spy);
+    server.ledger = Some(Arc::new(ledger_config()));
+
+    let (exec, task) = published(&mut rt, "rp_ledger").await;
+    let mut wire = serde_json::to_value(server.run(&task).await).unwrap();
+    wire["staged_writes"][0]["entry"]["added_by_a_later_build"] = json!(true);
+    let newer: RemoteResult = serde_json::from_value(wire).unwrap();
+    assert!(rt.apply_remote_result(&newer).await.unwrap());
     let state = rt.run_until_blocked(exec).await.unwrap();
     assert!(matches!(state, RunState::Completed(_)), "{state:?}");
     let conn = rusqlite::Connection::open(&path).unwrap();

@@ -870,10 +870,13 @@ impl SqliteRuntime {
     /// nothing, and the next drive publishes a fresh decision. Returns
     /// whether the verdict settled.
     ///
-    /// The decision waits until its verdict commits. A settle that fails,
-    /// or a verdict of a paused run, keeps it. The caller then gives the
-    /// same verdict again, and the drive publishes no fresh decision. So a
-    /// local body that ran never runs again. The plugin market keeps the
+    /// The decision of a verdict whose local body ran waits until the
+    /// verdict commits. A settle that fails, or a verdict of a paused run,
+    /// keeps it. The caller then gives the same verdict again, and the
+    /// drive publishes no fresh decision. So a local body that ran never
+    /// runs again. A verdict that ran no body keeps its decision only over
+    /// a storage fault. Each other error drops it, and the next drive
+    /// publishes a fresh one. The plugin market keeps the
     /// row of such a verdict, see
     /// [`remote_decision_waits`](Self::remote_decision_waits).
     ///
@@ -920,9 +923,11 @@ impl SqliteRuntime {
     /// `None` when the verdict read a stale tail, or when it waits for the
     /// resume of its run.
     ///
-    /// The decision of a verdict that waits, or whose settle fails, goes
-    /// back to the waiting decisions. A failure after the batch committed
-    /// marks it, so the next try appends only the attempts.
+    /// The decision of a verdict that waits goes back to the waiting
+    /// decisions. So does the decision of a failed settle of a verdict
+    /// whose body ran, or of a settle that a storage fault stopped. A
+    /// failure after the batch committed marks it, so the next try appends
+    /// only the attempts.
     async fn settle_remote(
         &mut self,
         mut outstanding: Outstanding,
@@ -941,15 +946,22 @@ impl SqliteRuntime {
                 self.remote_decisions.keep(outstanding);
                 Ok(None)
             }
-            Err(error) => {
-                // A batch that committed before the error stays, so the
-                // retry must not apply it again.
+            // A verdict whose body ran keeps its decision, so the body
+            // never runs again. A batch that committed before the error
+            // stays, so the retry must not apply it again. A storage fault
+            // ends, so the same verdict settles once it does.
+            Err(error) if ran_local || is_storage_fault(&error) => {
                 if ran_local && outstanding.resume.is_none() {
                     outstanding.resume = self.committed_resume(exec, resume);
                 }
                 self.remote_decisions.keep(outstanding);
                 Err(error)
             }
+            // Any other error of a verdict that ran no body repeats for the
+            // same verdict. So the verdict loses its decision, and the next
+            // drive publishes a fresh one, as a failed Postgres workflow
+            // task is decided again. A newer decider can then decide it.
+            Err(error) => Err(error),
         }
     }
 
@@ -1294,9 +1306,17 @@ impl SqliteRuntime {
     /// - The run must be live.
     /// - A run with no waiting decision adopts it.
     /// - A run whose waiting decision is `unpublished` adopts it in place
-    ///   of that one, when both read the same tail. The market then
-    ///   publishes no row for `unpublished`.
-    /// - Any other waiting decision stays, and the row goes.
+    ///   of that one. The market then publishes no row for `unpublished`.
+    ///   The tail of the run can have moved since the publish, by foreign
+    ///   appends only, see [`is_foreign_append`]. A due timer that the
+    ///   restarted driver fired is such an append.
+    /// - Any other waiting decision stays, and the row goes. So does a
+    ///   decision whose tail moved by an event of a cycle, such as the
+    ///   settle of its own verdict.
+    ///
+    /// An adopted verdict over a moved tail settles as any such verdict
+    /// does. A verdict that ran a body keeps its attempts, and a verdict
+    /// that ran no body is stale.
     ///
     /// # Errors
     ///
@@ -1321,9 +1341,10 @@ impl SqliteRuntime {
             if held.decision_id == decision.decision_id {
                 return Ok(true);
             }
-            let replaces = unpublished == Some(held.decision_id.as_str())
-                && held.tail_seq == decision.tail_seq;
-            if !replaces {
+            if unpublished != Some(held.decision_id.as_str()) {
+                return Ok(false);
+            }
+            if held.tail_seq != decision.tail_seq && !self.moved_by_foreign_appends(&decision)? {
                 return Ok(false);
             }
         }
@@ -1352,6 +1373,24 @@ impl SqliteRuntime {
             resume: None,
         });
         Ok(true)
+    }
+
+    /// Whether only foreign appends moved the tail of the run of `decision`
+    /// since the decision read it, see [`is_foreign_append`].
+    fn moved_by_foreign_appends(&mut self, decision: &RemoteDecision) -> SqliteResult<bool> {
+        let exec = decision.exec_id;
+        let loaded = self.history_cache.load(&self.conn, exec)?;
+        let tail_seq = loaded.mark().next_seq.saturating_sub(1);
+        let foreign = loaded
+            .events
+            .get(decision.history.len()..)
+            .is_some_and(|since| {
+                let moved = i64::try_from(since.len()).unwrap_or(i64::MAX);
+                tail_seq.saturating_sub(moved) == decision.tail_seq
+                    && since.iter().all(is_foreign_append)
+            });
+        self.history_cache.keep(exec, loaded);
+        Ok(foreign)
     }
 
     /// Publish the decision of `key` again, after the sweep returned the
@@ -1431,6 +1470,16 @@ fn local_progress(events: &[WorkflowEvent], activity_id: ActivityExecId) -> Opti
         }
     }
     scheduled.then_some(failed)
+}
+
+/// Whether `error` is a fault of the storage, not of the verdict. Such a
+/// fault ends, as a full disk or a lock does. Each other error repeats for
+/// the same verdict.
+const fn is_storage_fault(error: &SqliteError) -> bool {
+    matches!(
+        error,
+        SqliteError::Sqlite(_) | SqliteError::DatabaseLocked { .. } | SqliteError::Io { .. }
+    )
 }
 
 /// Whether a writer outside a decision cycle appends `event` to a live run.

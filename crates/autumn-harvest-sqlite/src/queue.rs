@@ -1048,27 +1048,6 @@ pub fn pending_tasks(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<Ve
     Ok(tasks)
 }
 
-/// The result cap that the latest task row of `exec` for the activity
-/// `name` stores, or `None` when no row stores one.
-///
-/// A remote verdict froze the cap from the registry of the deciding
-/// process. A fork override of the activity reads it, see `frozen_or`.
-pub fn frozen_result_cap(
-    conn: &Connection,
-    exec_id: ExecutionId,
-    name: &str,
-) -> SqliteResult<Option<u64>> {
-    let cap: Option<i64> = conn
-        .prepare_cached(
-            "SELECT max_result_bytes FROM harvest_tasks \
-             WHERE exec_id = ?1 AND name = ?2 AND max_result_bytes IS NOT NULL \
-             ORDER BY seq DESC LIMIT 1",
-        )?
-        .query_row(params![exec_id.to_string(), name], |row| row.get(0))
-        .optional()?;
-    Ok(cap.and_then(|cap| u64::try_from(cap).ok()))
-}
-
 /// Requeue a task for another attempt at `run_at`, recording the consumed
 /// attempt.
 ///

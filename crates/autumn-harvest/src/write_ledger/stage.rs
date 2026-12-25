@@ -251,7 +251,8 @@ impl StagedWrites {
         self.writes
             .iter()
             .map(|write| WireStagedWrite {
-                entry: write.entry.clone(),
+                // The entry is plain JSON on the wire, see `WireStagedWrite`.
+                entry: serde_json::to_value(&write.entry).unwrap_or(serde_json::Value::Null),
                 input: write.input.as_deref().map(wire_value),
                 output: write.output.as_deref().map(wire_value),
             })
@@ -267,8 +268,8 @@ impl StagedWrites {
     ///
     /// # Errors
     ///
-    /// The errors of a local stage, and [`WriteLedgerError::Row`] for a
-    /// value that is not base64 text.
+    /// The errors of a local stage. [`WriteLedgerError::Row`] for a value
+    /// that is not base64 text, or for an entry that does not parse.
     pub fn from_wire(
         config: Arc<WriteLedgerConfig>,
         attempt: AttemptIdentity<'_>,
@@ -279,11 +280,12 @@ impl StagedWrites {
         }
         let mut staged = Vec::with_capacity(writes.len());
         for write in writes {
+            let entry = wire_entry(&write.entry)?;
             let input = write.input.as_ref().map(plain_value).transpose()?;
             let output = write.output.as_ref().map(plain_value).transpose()?;
-            check_staged(attempt, &write.entry, input.is_some() || output.is_some())?;
+            check_staged(attempt, &entry, input.is_some() || output.is_some())?;
             staged.push(StagedWrite {
-                entry: write.entry.clone(),
+                entry,
                 input,
                 output,
             });
@@ -304,10 +306,16 @@ impl StagedWrites {
 /// Each value is base64 text in a JSON string. So the payload codec of the
 /// wire can seal it as it seals each other payload. `Debug` prints whether
 /// a value is there, never the value.
+///
+/// The entry is plain JSON, not a [`WriteLedgerEntry`]. That type refuses an
+/// unknown field, and a later build can add one. So a peer of an older
+/// build still reads the result or the verdict that carries the entry. Only
+/// [`StagedWrites::from_wire`] parses the entry, and it refuses the entries
+/// of an attempt when one does not parse.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WireStagedWrite {
-    /// The staged entry. It holds no digest.
-    pub entry: WriteLedgerEntry,
+    /// The staged entry as JSON. It holds no digest.
+    pub entry: serde_json::Value,
     /// The tool input to digest, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<serde_json::Value>,
@@ -337,6 +345,14 @@ impl std::fmt::Debug for WireStagedWrite {
 fn wire_value(bytes: &[u8]) -> serde_json::Value {
     use base64::Engine as _;
     serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+/// The staged entry of the wire JSON `entry`. An entry of a later build
+/// with a field that this build does not know is
+/// [`WriteLedgerError::Row`].
+fn wire_entry(entry: &serde_json::Value) -> Result<WriteLedgerEntry, WriteLedgerError> {
+    <WriteLedgerEntry as serde::Deserialize>::deserialize(entry)
+        .map_err(|_| WriteLedgerError::Row("wire_entry"))
 }
 
 /// Undo [`wire_value`].
@@ -843,6 +859,24 @@ mod tests {
         assert!(matches!(
             StagedWrites::from_wire(Arc::new(config()), same, &damaged),
             Err(WriteLedgerError::Row("wire_value"))
+        ));
+    }
+
+    /// An entry of a later build with a field that this build does not
+    /// know still parses as a wire entry. Only its stage is refused.
+    #[test]
+    fn a_wire_entry_with_a_later_field_parses_and_its_stage_is_refused() {
+        let ctx = ctx_on();
+        let entry = ctx.write_ledger_entry(LedgerStep::Call).expect("on");
+        ctx.record_write(entry, Some(b"args"), None).expect("stage");
+        let wire = ctx.take_staged_writes().expect("one entry").to_wire();
+        let mut text = serde_json::to_value(&wire).expect("encode");
+        text[0]["entry"]["added_by_a_later_build"] = serde_json::json!(true);
+        let parsed: Vec<WireStagedWrite> = serde_json::from_value(text).expect("decode");
+        let same = AttemptIdentity::new(ctx.execution_id(), ctx.activity_id(), "test_activity", 1);
+        assert!(matches!(
+            StagedWrites::from_wire(Arc::new(config()), same, &parsed),
+            Err(WriteLedgerError::Row("wire_entry"))
         ));
     }
 }

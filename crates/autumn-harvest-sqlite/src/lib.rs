@@ -1205,13 +1205,13 @@ pub use crate::overlay_log::SqliteOverlayLog;
 pub use crate::pause::PauseState;
 pub use crate::payload_scope::{PayloadRefScope, PayloadScopeError, PayloadScopeFuture};
 pub use crate::query::{DEFAULT_QUERY_TIMEOUT, ReplayInput};
-pub use crate::rate_limit_admin::{FrozenRateLimit, RateLimitBucketRow, RatePacing};
+pub use crate::rate_limit_admin::{RateLimitBucketRow, RatePacing};
 pub use crate::remote_decision::{
     AdmittedLocal, DECISION_BEAT_INTERVAL, RemoteDecision, RemoteVerdict,
 };
 pub use crate::remote_task::{
     RemoteAdmission, RemoteAdmit, RemoteKey, RemoteLlmBudget, RemoteLlmCall, RemoteResult,
-    RemoteRunning, RemoteTask,
+    RemoteRunning, RemoteTask, ServedResultCap,
 };
 pub use crate::retention::{PURGE_BATCH, PurgeCursor, PurgePolicy, PurgeReport};
 pub use crate::retention_archive::{

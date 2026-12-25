@@ -33,7 +33,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::api::{ApiState, map_error};
-use super::fanout::{Applied, gather, write_every_file};
+use super::fanout::{Applied, write_every_file};
 use super::forwarded::{ClearRateLimitOverride, SetRateLimit, SetRateLimitOverride};
 use super::handle::DeclaredRateLimit;
 use super::ops::{Audit, audit};
@@ -211,34 +211,13 @@ impl PacingReply {
 /// The declared static rate limit of `activity_name`, or the Postgres error.
 /// An unknown activity or one with no rate limit is a `404`. A dynamic
 /// per-key limit is a `409`.
-///
-/// The catalog of this process comes first. An activity that only a
-/// serving process of another build registers is not in it. Its frozen
-/// task rows then name the bucket, and the bucket holds the declared rate,
-/// see [`frozen_limit`]. Postgres reads only the registry of the API
-/// process, so it refuses such an activity.
-async fn static_limit(
-    state: &ApiState,
-    activity_name: &str,
-) -> Result<DeclaredRateLimit, AutumnError> {
-    if let Some(local) = local_limit(state, activity_name)? {
-        return Ok(local);
-    }
-    frozen_limit(state, activity_name).await?.ok_or_else(|| {
-        AutumnError::not_found_msg(format!("activity '{activity_name}' is not registered"))
-    })
-}
-
-/// The declared static rate limit of `activity_name` in the catalog of this
-/// process, or `None` when the catalog does not hold the activity.
-fn local_limit(
-    state: &ApiState,
-    activity_name: &str,
-) -> Result<Option<DeclaredRateLimit>, AutumnError> {
+fn static_limit(state: &ApiState, activity_name: &str) -> Result<DeclaredRateLimit, AutumnError> {
     let handle = state.handle()?;
     let catalog = handle.catalog();
     if !catalog.activities.contains_key(activity_name) {
-        return Ok(None);
+        return Err(AutumnError::not_found_msg(format!(
+            "activity '{activity_name}' is not registered"
+        )));
     }
     let Some(declared) = catalog.rate_limits.get(activity_name) else {
         return Err(AutumnError::not_found_msg(format!(
@@ -246,59 +225,19 @@ fn local_limit(
         )));
     };
     if let Some(expr) = declared.key_expr {
-        return Err(dynamic_refusal(activity_name, expr));
+        return Err(AutumnError::bad_request_msg(format!(
+            "activity '{activity_name}' uses a dynamic per-key rate limit \
+             (key expression '{expr}'); a pacing override targets a single \
+             static bucket and cannot be applied to a dynamically-keyed policy"
+        ))
+        .with_status(StatusCode::CONFLICT));
     }
-    Ok(Some(DeclaredRateLimit {
+    Ok(DeclaredRateLimit {
         refill_rate: declared.refill_rate,
         burst: declared.burst,
         key: declared.key.clone(),
         key_expr: None,
-    }))
-}
-
-/// The Postgres `409` for a dynamic per-key limit of `activity_name`.
-fn dynamic_refusal(activity_name: &str, expr: &str) -> AutumnError {
-    AutumnError::bad_request_msg(format!(
-        "activity '{activity_name}' uses a dynamic per-key rate limit \
-         (key expression '{expr}'); a pacing override targets a single \
-         static bucket and cannot be applied to a dynamically-keyed policy"
-    ))
-    .with_status(StatusCode::CONFLICT)
-}
-
-/// The frozen rate limit of `activity_name` in the files of the fleet.
-/// `None` when no file holds a frozen task row of it with a bucket.
-///
-/// The first file in shard order with such a row answers. A frozen row of
-/// a dynamic per-key limit is the Postgres `409`.
-async fn frozen_limit(
-    state: &ApiState,
-    activity_name: &str,
-) -> Result<Option<DeclaredRateLimit>, AutumnError> {
-    let name = activity_name.to_owned();
-    let found = gather(state, |_, handle| {
-        let name = name.clone();
-        async move {
-            let frozen = handle
-                .read(move |reader| reader.frozen_rate_limit(&name))
-                .await
-                .map_err(map_error)?;
-            Ok(frozen.into_iter().collect::<Vec<_>>())
-        }
     })
-    .await?;
-    let Some(frozen) = found.into_iter().next() else {
-        return Ok(None);
-    };
-    if let Some(expr) = &frozen.key_expr {
-        return Err(dynamic_refusal(activity_name, expr));
-    }
-    Ok(Some(DeclaredRateLimit {
-        refill_rate: frozen.refill_rate,
-        burst: frozen.burst,
-        key: frozen.key,
-        key_expr: None,
-    }))
 }
 
 /// A checked override: its declared bucket and its pacing.
@@ -308,7 +247,7 @@ struct CheckedOverride {
 }
 
 /// Check the override body in the Postgres order.
-async fn check_override(
+fn check_override(
     state: &ApiState,
     activity_name: &str,
     body: Result<Json<RateLimitPacingOverrideRequest>, JsonRejection>,
@@ -338,7 +277,7 @@ async fn check_override(
         ));
     }
     let expires_at = pacing_override_expiry(request.ttl_secs)?;
-    let declared = static_limit(state, activity_name).await?;
+    let declared = static_limit(state, activity_name)?;
     Ok(CheckedOverride {
         declared,
         pacing: RatePacing {
@@ -359,7 +298,7 @@ async fn set_override(
     Path(ActivityParams { activity_name }): Path<ActivityParams>,
     body: Result<Json<RateLimitPacingOverrideRequest>, JsonRejection>,
 ) -> Response {
-    let checked = match check_override(&state, &activity_name, body).await {
+    let checked = match check_override(&state, &activity_name, body) {
         Ok(checked) => checked,
         Err(error) => {
             let row = Audit {
@@ -420,7 +359,7 @@ async fn clear_override(
     headers: HeaderMap,
     Path(ActivityParams { activity_name }): Path<ActivityParams>,
 ) -> Response {
-    let declared = match static_limit(&state, &activity_name).await {
+    let declared = match static_limit(&state, &activity_name) {
         Ok(declared) => declared,
         Err(error) => {
             let row = Audit {
