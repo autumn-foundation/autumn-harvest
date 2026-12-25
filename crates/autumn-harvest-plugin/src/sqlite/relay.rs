@@ -258,7 +258,7 @@ impl Relay {
 
     /// The handle of the control file: its driver here, or else a front
     /// handle. `None` before the boot fills either.
-    fn control_handle(&self) -> Option<&HarvestSqlite> {
+    pub(super) fn control_handle(&self) -> Option<&HarvestSqlite> {
         self.control.get().or_else(|| self.control_front.get())
     }
 

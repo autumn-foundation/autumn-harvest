@@ -354,7 +354,10 @@ impl SqliteSlotStartProbe {
     /// A body that the start handler cannot parse routes by its header key
     /// only, as the Postgres malformed-body probe does. Its workflow id is
     /// then unknown, so a retry finds the claim of a first start that sent
-    /// no id. A first start that sent an id misses on both backends.
+    /// no id. A first start that sent an id has its claim in the file of
+    /// that id. The retry misses that claim only when that file is not the
+    /// file of the key. A Postgres deployment with more than one shard
+    /// misses it in the same way.
     fn of_start(body: &Bytes) -> Self {
         optional_body::<SqliteStartBody>(body).map_or_else(
             |_| Self::default(),

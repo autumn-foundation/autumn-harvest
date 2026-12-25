@@ -529,6 +529,22 @@ impl HarvestFleet {
         (slot != router.default_shard()).then_some(slot)
     }
 
+    /// The handle of the control file that the relay of this process uses.
+    /// It is the driver of this process, or a front handle while a sibling
+    /// process drives the control file. `None` before the boot fills either,
+    /// and after the release.
+    pub(crate) fn relay_control(&self) -> Option<HarvestSqlite> {
+        let relay = self
+            .shared
+            .registry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()?
+            .relay
+            .clone()?;
+        relay.control_handle().cloned()
+    }
+
     /// A front handle of the slot file that another host owns, for a start
     /// surface with no client to redirect.
     ///

@@ -802,6 +802,55 @@ async fn a_pending_cross_shard_start_shows_in_children_and_tree() {
     assert_eq!(children_of(&tree["root"])[0]["state"], "RUNNING", "{tree}");
 }
 
+/// The leaf probe of a tree read counts a relay row that waits for its
+/// start as a child. A tree cut at the child names that child as truncated,
+/// though its own child is only a relay row. Twin of the SQLite
+/// `the_leaf_probe_counts_a_pending_cross_slot_start`.
+#[tokio::test]
+async fn the_leaf_probe_counts_a_pending_cross_shard_start() {
+    let (admin, _guard) = setup_server().await;
+    let url0 = create_shard_db(&admin, &unique("lineage_p0")).await;
+    let url1 = create_shard_db(&admin, &unique("lineage_p1")).await;
+    let mut conn0 = AsyncPgConnection::establish(&url0).await.expect("shard 0");
+
+    let root = insert(&mut conn0, Spec::root("root")).await;
+    let child = insert(&mut conn0, Spec::child(root, "child", 1)).await;
+    diesel::insert_into(autumn_harvest::schema::harvest_cross_shard_children::table)
+        .values(&autumn_harvest::models::NewCrossShardChildRow {
+            child_exec_id: ExecutionId::new_for_shard(ShardId::new(1)).as_uuid(),
+            parent_exec_id: child.as_uuid(),
+            target_shard: 1,
+            status: "PENDING_START".to_owned(),
+            parent_close_policy: None,
+            workflow_name: "grandchild_wf".to_owned(),
+            child_spec: json!({}),
+        })
+        .execute(&mut conn0)
+        .await
+        .expect("insert the relay row");
+
+    let mut pools = BTreeMap::new();
+    pools.insert(ShardId::new(0), build_pool(&url0));
+    pools.insert(ShardId::new(1), build_pool(&url1));
+    let app = build_app(
+        HarvestDbPool::sharded(ShardedDbPool::from_map(pools, ShardId::new(0))),
+        router_for(&[0, 1]),
+    );
+
+    let (status, tree) = get_json(&app, &format!("/workflows/{root}/tree?max_depth=1")).await;
+    assert_eq!(status, StatusCode::OK, "{tree}");
+    wire_contract::tree_shape(&tree);
+    assert_eq!(tree["node_count"], 2, "{tree}");
+    assert_eq!(tree["status"], "complete", "{tree}");
+    assert_eq!(tree["truncated"], true, "{tree}");
+    assert_eq!(tree["truncation_reason"], "max_depth", "{tree}");
+    assert_eq!(
+        tree["truncated_parent_ids"],
+        json!([child.to_string()]),
+        "{tree}"
+    );
+}
+
 /// A shard that the children read cannot reach makes it partial. The answer
 /// names the shard and keeps the rows of each other shard. Twin of the
 /// SQLite `an_unreadable_slot_file_gives_a_partial_lineage`.

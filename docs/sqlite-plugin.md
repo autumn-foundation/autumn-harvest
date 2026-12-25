@@ -816,6 +816,13 @@ Each file is one shard, and each row names the shard of its file:
   fails at once, with no forward. So a host that is down costs one wait
   of ten seconds, not one for each of its slots. A retry sends each
   forward again.
+- **A lineage read reaches every file at each level.** The children read
+  and the tree read of a slot run read each slot file and the control
+  file. A slot of another host answers through its owner. One owner watch
+  spans all the levels of one read. So a host that is down costs one wait
+  of ten seconds for the whole walk. On a standby process a sibling
+  drives the control file. The read reaches that file through the driver
+  of the sibling, so the answer stays `complete`.
 - **A slot-mode run list pages over every file.** Its cursor holds the
   position of each file, `shard:rowid,shard:rowid`. A single file keeps its
   rowid cursor.
@@ -2497,13 +2504,8 @@ throttle. A retry under a raised admission gate gets its run too. So does
 a retry with a completion callback target that the policy now refuses,
 an empty `workflow_id` or a bad reuse policy. A retry with the
 `Idempotency-Key` header and a body that does not parse gets its run as
-well. In slot mode and on a front, such a body routes by the header key
-only, as on Postgres. A `workflow_id` in that body does not move it. So
-the retry finds the claim of a first start that sent no `workflow_id`. A
-first start that sent a `workflow_id` lives on the file of that id. The
-retry then misses its claim and gets `400`. A Postgres deployment with
-more than one shard misses it in the same way. The answer is `200` with `deduplicated: true`, and
-the audit row is a `succeeded` start. `HarvestSqlite::admit` and
+well. The answer is `200` with `deduplicated: true`, and the audit row is
+a `succeeded` start. `HarvestSqlite::admit` and
 `HarvestSqlite::start` read the claim before the schema check too. A
 front sends the read to the driver of the file. It sends a keyed start
 without its own schema check, and the driver checks the input after its
@@ -2511,6 +2513,14 @@ claim read. A claim on a run of another tenant is a miss:
 the start meets every check, and the tenant check refuses it. The start
 transaction reads the claim again, so two first starts of one key still
 give one run.
+
+In slot mode and on a front, a body that does not parse routes by the
+header key only, as on Postgres. A `workflow_id` in that body does not
+move it. So the retry finds the claim of a first start that sent no
+`workflow_id`. A first start that sent a `workflow_id` lives on the file
+of that id. When that file is not the file of the key, the retry misses
+its claim and gets `400`. A Postgres deployment with more than one shard
+misses it in the same way.
 
 In slot mode a keyed start goes to the file of its key or its id, never
 to the file of a debounce or a batch key. So a retry reaches the file of

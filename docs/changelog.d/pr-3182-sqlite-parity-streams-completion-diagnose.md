@@ -2590,6 +2590,21 @@ probe does. A front routes it in the same way. Tests:
 `a_key_past_its_window_meets_the_lowered_input_cap` twin the runtime test of
 that name.
 
+**A lineage read on a standby or past a down host stays bounded and true.**
+On a standby process the children read and the tree read of a slot run
+answered `partial`, because the control file had no handle there. The
+read now reaches the control file through the driver of the sibling, as
+the relay does. Each level of a walk also began a new owner watch. So a
+host that was down cost one deadline at each level. One watch now spans
+the whole walk, so that host costs one deadline. The leaf probe that
+counts a relay row as a child now has tests on both backends. Tests:
+`a_standby_reads_a_whole_lineage`,
+`a_lineage_read_over_a_down_host_waits_one_deadline` and
+`the_leaf_probe_counts_a_pending_cross_slot_start`. The Postgres twin of
+the probe test is `the_leaf_probe_counts_a_pending_cross_shard_start`.
+Postgres has no standby process and no inbox deadline, so
+`children_and_tree_read_a_lineage_over_three_shards` twins the first two.
+
 **A remote local retry waits for a fresh admission.** The admission of a
 remote local body froze the room of the history caps. An update that landed
 while the body ran used that room, but the decider still ran the next

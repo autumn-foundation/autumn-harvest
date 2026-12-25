@@ -2701,10 +2701,9 @@ pub struct PendingCrossShardStart {
 /// Load the cross-shard children of `parent_ids` on this shard whose start
 /// the relay has not run yet, oldest record first.
 ///
-/// The relay table has no index on `parent_exec_id`. The partial index on
-/// the actionable rows holds each pending start, so the read scans the
-/// start backlog only. That backlog is empty in a deployment that never
-/// places a child on another shard.
+/// The index `idx_harvest_cross_shard_children_parent` serves the parent
+/// filter, so the read visits the relay rows of `parent_ids` only. The
+/// SQLite schema has the same index.
 ///
 /// Returns an empty vector without a query when `parent_ids` is empty.
 ///
