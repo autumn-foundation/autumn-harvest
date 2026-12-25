@@ -3,10 +3,10 @@
 //! A Postgres children read and a tree read walk the lineage one level at a
 //! time, and each level reads every shard. A child on another shard is in
 //! the answer, and a shard that the read cannot reach makes it `partial`.
-//! Slot mode keeps these rules over its files. A child whose start is still
-//! only a relay row in the file of its parent shows as `PendingStart`, with
-//! the state `PENDING_START` in the tree. A Postgres relay row shows the
-//! same way.
+//! Slot mode keeps these rules over its files. The relay may not have run
+//! the start of a child yet. Then the child is only a relay row in the file
+//! of its parent. It shows as `PendingStart`, with the state `PENDING_START`
+//! in the tree. A Postgres relay row shows the same way.
 
 use autumn_harvest::shard::ChildPlacement;
 
@@ -130,7 +130,7 @@ fn nodes(node: &Value) -> Vec<Value> {
 }
 
 /// A child in another slot file and a grandchild in a third file are in the
-/// children read and in the tree read, each with the shard of its file. The
+/// children read and in the tree read. Each row carries the shard of its file. The
 /// read is complete. Twin of the Postgres
 /// `children_and_tree_read_a_lineage_over_three_shards`.
 #[tokio::test(flavor = "multi_thread")]

@@ -656,7 +656,7 @@ fn item(body: &Value, exec: ExecutionId) -> &Value {
 }
 
 /// A child on a second shard and a grandchild on a third shard are in the
-/// children read and in the tree read, each with its own shard. Twin of the
+/// children read and in the tree read. Each row carries its own shard. Twin of the
 /// SQLite `children_and_tree_gather_a_lineage_over_three_slot_files`.
 #[tokio::test]
 async fn children_and_tree_read_a_lineage_over_three_shards() {
