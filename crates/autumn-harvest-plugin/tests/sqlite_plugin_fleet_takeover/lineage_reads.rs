@@ -3,8 +3,8 @@
 //! A lineage read walks the lineage one level at a time. Each level reads
 //! every slot file, and a slot of another host answers through the inbox.
 //! A host that is down claims no op. So the first forward to that host
-//! waits one deadline, and each later forward to it in the same read fails
-//! at once, on every level.
+//! waits one deadline. Each later forward to it in the same read fails at
+//! once, on every level.
 
 use super::*;
 
