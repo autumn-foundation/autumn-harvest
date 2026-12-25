@@ -127,6 +127,7 @@ mod schedule_overrides;
 mod schedule_runs;
 mod schedules;
 mod schema_checks;
+mod seal_metrics;
 mod shard_identity;
 mod shared_state;
 mod signal_ingest;
