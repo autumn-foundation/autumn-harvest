@@ -343,6 +343,8 @@ impl SqliteRuntime {
             signal_check.as_ref(),
         )?;
         tx.commit()?;
+        // A replace can end a live prior. Its end counts after the commit.
+        self.forget_sealed_strikes()?;
         Ok(SignalWithStartOutcome {
             exec_id: started.exec_id,
             started_fresh: started.created,

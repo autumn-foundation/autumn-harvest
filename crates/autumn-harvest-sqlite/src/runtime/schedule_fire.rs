@@ -7,10 +7,11 @@
 
 use std::collections::HashMap;
 
+use autumn_harvest::ExecutionId;
 use autumn_harvest::policy::OverlapPolicy;
 use autumn_harvest::schedule_plan::next_fire_after;
 use autumn_harvest::schedule_plan::overlap::ALLOW_ALL_MAX_STARTS_PER_TICK;
-use autumn_harvest::telemetry::{FIRE_ATTEMPT_CLAIMED, MetricsRecorder};
+use autumn_harvest::telemetry::{FIRE_ATTEMPT_CLAIMED, MetricsRecorder, WorkflowStatus};
 use autumn_harvest::workflow_retry::RetryPolicySource;
 use jiff::Timestamp;
 use rusqlite::Connection;
@@ -43,6 +44,9 @@ fn at(millis: i64) -> Timestamp {
 }
 
 /// What one fire or drain did.
+/// Each run that an overlap cleanup sealed, with its terminal outcome.
+type Closed = Vec<(ExecutionId, WorkflowStatus)>;
+
 #[derive(Default)]
 struct Outcome {
     /// `true` when it created a run.
@@ -54,8 +58,10 @@ struct Outcome {
     /// The number of slots that the start throttle held. The recorder
     /// counts each one as a throttled start.
     held: u32,
-    /// `true` when it sealed a run, so the caches must drop it.
-    sealed: bool,
+    /// Each run that an overlap cleanup sealed, with its terminal outcome.
+    /// The caches drop each one, and the runtime records its terminal after
+    /// the commit.
+    closed: Closed,
 }
 
 impl Outcome {
@@ -176,7 +182,7 @@ fn record_fired(
 }
 
 /// Cancel or terminate up to `limit` of the oldest runs of `due`. Returns
-/// the runs that no longer count, and whether a seal ran.
+/// the runs that no longer count, and each run that a seal closed.
 ///
 /// A `RUNNING` run gets a cancel request. Its next drive ends it, and the
 /// active count skips it at once. A `PAUSED` run runs no cycle, so a cancel
@@ -189,30 +195,34 @@ fn clean_up(
     terminate: bool,
     activities: &HashMap<String, ActivitySpec>,
     (now, fire): (i64, Fire<'_>),
-) -> SqliteResult<(i64, bool)> {
+) -> SqliteResult<(i64, Closed)> {
     let mut freed = 0;
-    let mut sealed = false;
+    let mut closed = Vec::new();
     for (exec, state) in schedule::cleanup_targets(tx, &due.workflow_name, limit)? {
-        let done = if terminate {
-            sealed = true;
-            seal_with_cancel_event(
+        let (done, status) = if terminate {
+            let done = seal_with_cancel_event(
                 tx,
                 exec,
                 TERMINATED_STATE,
                 TERMINATE_OTHER_REASON,
                 now,
                 fire,
-            )
+            );
+            (done, Some(WorkflowStatus::Terminated))
         } else if state == PAUSED_STATE {
-            sealed = true;
-            fail_dropped_tasks(tx, exec, activities).and_then(|()| {
+            let done = fail_dropped_tasks(tx, exec, activities).and_then(|()| {
                 seal_with_cancel_event(tx, exec, CANCELLED_STATE, CANCEL_OTHER_REASON, now, fire)
-            })
+            });
+            (done, Some(WorkflowStatus::Cancelled))
         } else {
-            store::request_cancel(tx, exec, CANCEL_OTHER_REASON)
+            // The next cycle of the run ends it and records its terminal.
+            (store::request_cancel(tx, exec, CANCEL_OTHER_REASON), None)
         };
         match done {
-            Ok(()) => freed += 1,
+            Ok(()) => {
+                freed += 1;
+                closed.extend(status.map(|status| (exec, status)));
+            }
             Err(error) => tracing::warn!(
                 schedule = %due.workflow_name,
                 %exec,
@@ -221,7 +231,7 @@ fn clean_up(
             ),
         }
     }
-    Ok((freed, sealed))
+    Ok((freed, closed))
 }
 
 /// The epoch milliseconds of `at`, or `None`.
@@ -265,7 +275,13 @@ impl SqliteRuntime {
             };
             match result {
                 Ok(outcome) => {
-                    if outcome.sealed {
+                    if !outcome.closed.is_empty() {
+                        // No cycle ends a sealed run, so the fire records
+                        // its terminal, as the Postgres cancel and
+                        // terminate routes do for the tick.
+                        for &(exec, status) in &outcome.closed {
+                            self.record_call_seal(exec, status);
+                        }
                         self.forget_sealed_strikes()?;
                     }
                     started |= outcome.created;
@@ -597,8 +613,8 @@ fn claim_due(
 }
 
 /// Apply the overlap verdict `verdict` of `run`. Returns `None` when the
-/// slot does not fire now. Otherwise it returns the freed runs and whether
-/// a seal ran.
+/// slot does not fire now. Otherwise it returns the freed runs and each run
+/// that a seal closed.
 fn apply_overlap(
     tx: &Connection,
     due: &Due,
@@ -606,10 +622,10 @@ fn apply_overlap(
     verdict: Overlap,
     activities: &HashMap<String, ActivitySpec>,
     (now, fire): (i64, Fire<'_>),
-) -> SqliteResult<Option<(i64, bool)>> {
+) -> SqliteResult<Option<(i64, Closed)>> {
     let name = &due.workflow_name;
     match verdict {
-        Overlap::Proceed => Ok(Some((0, false))),
+        Overlap::Proceed => Ok(Some((0, Vec::new()))),
         Overlap::Drop {
             reason,
             next,
@@ -702,7 +718,7 @@ fn fire_run(
     };
     let mut outcome = Outcome::default();
     let verdict = schedule_tick::overlap(tick, run, running, &due.buffered);
-    let Some((freed, sealed)) = apply_overlap(
+    let Some((freed, closed)) = apply_overlap(
         tx,
         due,
         run,
@@ -714,7 +730,7 @@ fn fire_run(
         return Ok(outcome);
     };
     running -= freed;
-    outcome.sealed = sealed;
+    outcome.closed = closed;
 
     let mut dispatched: u32 = 0;
     let mut last_run_at = None;

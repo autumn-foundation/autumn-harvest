@@ -2264,3 +2264,17 @@ wait, not one for each slot. A recompute batch still checks the override
 in the control file of the serving host, by path, and the docs state that
 gap. Tests: the `host_writes` module of `sqlite_plugin_fleet_takeover` and
 `a_weight_write_reaches_the_slot_file_of_another_host`.
+
+**SQLite records the metrics of each run that it closes outside a cycle.**
+A schedule overlap cleanup that terminated a run, or cancelled a paused
+run, recorded no terminal. A write that reached a history cap recorded
+none either. A `TerminateIfRunning` start that ended its live prior
+recorded none. A pending cancel that ended a run that no drive can advance
+recorded none. Postgres records the terminal of each, with the `workflow`
+and `queue` labels and no duration. Each such close on SQLite now records
+the same terminal after its commit. A terminate, a cancel of a paused run
+and a seal at a passed deadline now also report the unfinished update
+handlers of the run, as each Postgres close does. A parent-close cascade
+still reports none for its children, and the docs state that gap. Tests:
+the `seal_metrics` module of the SQLite `integration` suite and its
+Postgres twin `seal_metrics_tests`.
