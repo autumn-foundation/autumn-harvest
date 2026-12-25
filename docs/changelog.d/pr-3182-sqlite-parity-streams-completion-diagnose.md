@@ -2539,3 +2539,15 @@ Before, the run stayed `RUNNING` and each drive failed again. Tests: the
 `remote_frozen_refusals` module of the SQLite `integration` suite, twin of
 `a_child_with_an_oversized_quota_key_fails_the_parent` and
 `continue_as_new_cross_type_oversized_quota_key_is_rejected`.
+
+**A remote step keeps the LLM caps of its decider.** The admission of a
+remote activity read the quota of the run type from the registry of the
+driver. A child type that only the decider registered then had no caps, so
+its steps passed a token or cost cap. Each remote batch now carries the
+quota of the run type, and the settle stores it on the run. The admission
+reads these caps first, and the spend still comes from the ledger of the
+file. A run with no frozen quota reads the registry of the driver. Tests:
+the `remote_llm_budget` module of the SQLite `integration` suite, the inline
+twins `a_child_run_budget_stops_its_llm_steps` and
+`a_child_cost_budget_stops_its_llm_steps`, and the Postgres twin
+`llm_budget_tests::a_child_run_budget_stops_its_llm_steps`.

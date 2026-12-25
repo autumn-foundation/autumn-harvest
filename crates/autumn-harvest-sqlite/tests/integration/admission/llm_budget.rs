@@ -197,3 +197,71 @@ async fn a_context_body_sees_the_run_budget() {
     assert_eq!(output, json!({ "ran": 2, "resource": "run_llm_tokens" }));
     assert_replays(&rt, exec, &[run_budget_info()]).await;
 }
+
+#[workflow(quota(key = "input.tenant", max_run_llm_tokens = 20))]
+async fn child_token_budget(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    run_steps(ctx, &input).await
+}
+
+#[workflow(quota(key = "input.tenant", max_run_llm_cost_usd_micros = 5))]
+async fn child_cost_budget(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    run_steps(ctx, &input).await
+}
+
+#[workflow]
+async fn token_budget_parent(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    ctx.spawn_child_workflow::<_, Value>(&child_token_budget_info(), input)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[workflow]
+async fn cost_budget_parent(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    ctx.spawn_child_workflow::<_, Value>(&child_cost_budget_info(), input)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// The child that the parent `exec` started.
+fn child_of(rt: &SqliteRuntime, exec: autumn_harvest::ExecutionId) -> autumn_harvest::ExecutionId {
+    rt.load_history(exec)
+        .unwrap()
+        .iter()
+        .find_map(|event| match event {
+            WorkflowEvent::ChildWorkflowStarted { child_id, .. } => Some(*child_id),
+            _ => None,
+        })
+        .expect("the parent records its child")
+}
+
+// A child reads the LLM caps of its own type. Inline twin of
+// `remote_llm_budget::a_remote_step_of_a_decider_only_child_is_refused_past_its_token_cap`.
+// Postgres twin: `llm_budget_tests::a_child_run_budget_stops_its_llm_steps`.
+#[tokio::test]
+async fn a_child_run_budget_stops_its_llm_steps() {
+    let infos = [token_budget_parent_info(), child_token_budget_info()];
+    let mut rt = with_step(&infos);
+    let (exec, output) = run(&mut rt, "token_budget_parent", "acme", 5).await;
+    assert_eq!(output, json!({ "ran": 2, "resource": "run_llm_tokens" }));
+    let child = child_of(&rt, exec);
+    assert_eq!(rt.llm_ledger(child).unwrap().len(), 2);
+    assert_replays(&rt, exec, &infos).await;
+    assert_replays(&rt, child, &infos).await;
+}
+
+// The cost cap of a child type. Inline twin of
+// `remote_llm_budget::a_remote_step_of_a_decider_only_child_is_refused_past_its_cost_cap`.
+#[tokio::test]
+async fn a_child_cost_budget_stops_its_llm_steps() {
+    let infos = [cost_budget_parent_info(), child_cost_budget_info()];
+    let mut rt = with_step(&infos);
+    let (exec, output) = run(&mut rt, "cost_budget_parent", "acme", 5).await;
+    assert_eq!(
+        output,
+        json!({ "ran": 2, "resource": "run_llm_cost_usd_micros" })
+    );
+    let child = child_of(&rt, exec);
+    assert_eq!(rt.llm_ledger(child).unwrap().len(), 2);
+    assert_replays(&rt, exec, &infos).await;
+    assert_replays(&rt, child, &infos).await;
+}

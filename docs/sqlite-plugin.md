@@ -2138,9 +2138,8 @@ reads merge the files and name the diverged queues and pairs.
 - Gaps: a session of a run that the driver may not run waits, because a
   session task never leaves its file. A live chunk of a remote attempt
   does not reach the stream of its run. The stream hub is on the driver of
-  the file. The LLM budget of a remote start reads the quota of
-  the run type from the registry of the driver. A completion trigger of a
-  run reads the registry of the driver too.
+  the file. A completion trigger of a run reads the registry of the
+  driver.
 - `POST /admin/build-routing/retire` counts the open runs and the pending
   activity tasks of the build in each file. The worker counts come from the
   registry. SQLite has no decision task rows, so a pending decision is not

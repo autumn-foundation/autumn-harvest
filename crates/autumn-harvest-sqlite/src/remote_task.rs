@@ -804,6 +804,52 @@ pub(crate) fn run_facts(conn: &Connection, exec_id: ExecutionId) -> SqliteResult
     Ok((workflow_id, workflow_type, tenant, headers))
 }
 
+/// Store the quota of the type of `exec`, as the decider of a remote batch
+/// registers it.
+///
+/// A remote start of the run then reads its LLM caps from it, see
+/// [`frozen_run_quota`]. A row that already holds the same quota is not
+/// written again.
+///
+/// # Errors
+///
+/// Returns a persistence or a serialization error.
+pub(crate) fn freeze_run_quota(
+    conn: &Connection,
+    exec_id: ExecutionId,
+    quota: &crate::remote_decision::FrozenRunQuota,
+) -> SqliteResult<()> {
+    let json = serde_json::to_string(quota)?;
+    conn.prepare_cached(
+        "UPDATE harvest_executions SET frozen_quota_json = ?2 \
+         WHERE exec_id = ?1 AND frozen_quota_json IS NOT ?2",
+    )?
+    .execute(params![exec_id.to_string(), json])?;
+    Ok(())
+}
+
+/// The quota that a remote batch froze on `exec`. `None` when no remote
+/// batch froze one, or for an unknown run.
+///
+/// # Errors
+///
+/// Returns a persistence error, or a corrupt error for a stored value that
+/// does not parse.
+pub(crate) fn frozen_run_quota(
+    conn: &Connection,
+    exec_id: ExecutionId,
+) -> SqliteResult<Option<crate::remote_decision::FrozenRunQuota>> {
+    let json: Option<String> = conn
+        .prepare_cached("SELECT frozen_quota_json FROM harvest_executions WHERE exec_id = ?1")?
+        .query_row(params![exec_id.to_string()], |row| row.get(0))
+        .optional()?
+        .flatten();
+    json.map(|json| {
+        serde_json::from_str(&json).map_err(|_| SqliteError::corrupt("frozen_quota_json"))
+    })
+    .transpose()
+}
+
 #[cfg(test)]
 mod tests {
     use rusqlite::Connection;
