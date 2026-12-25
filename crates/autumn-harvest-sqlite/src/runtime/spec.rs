@@ -289,6 +289,76 @@ impl WorkflowPolicy {
     pub(super) const fn admission(&self) -> &super::admission::AdmissionPolicy {
         &self.admission
     }
+
+    /// The frozen form of this policy for a new run of `workflow_name` with
+    /// `input`. `child_id` names the child of a child start. A remote
+    /// verdict carries it, so a driver of another build starts the run
+    /// with these values.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of [`AdmissionPolicy::run_keys`](super::admission::AdmissionPolicy)
+    /// for a key over its cap.
+    pub(super) fn freeze(
+        &self,
+        child_id: Option<autumn_harvest::ExecutionId>,
+        workflow_name: &str,
+        input: &Value,
+    ) -> SqliteResult<crate::remote_decision::FrozenRun> {
+        let keys = self.admission.run_keys(input)?;
+        let millis = |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        Ok(crate::remote_decision::FrozenRun {
+            child_id,
+            workflow_name: workflow_name.to_owned(),
+            execution_timeout_ms: self.execution_timeout.map(millis),
+            chain_execution_timeout_ms: self.chain_execution_timeout.map(millis),
+            retry_policy: self.retry_policy.clone(),
+            sla_ms: self.sla.map(millis),
+            max_input_bytes: self.admission.max_input_bytes,
+            concurrency_key: keys.concurrency,
+            quota_key: keys.quota,
+            quota: self
+                .admission
+                .quota
+                .as_ref()
+                .map(crate::remote_decision::FrozenQuota::of),
+        })
+    }
+
+    /// The policy that `run` froze. Its admission holds the quota caps and
+    /// the input cap only. The keys of the run come resolved in `run`, so
+    /// no key expression is needed.
+    #[must_use]
+    pub fn thawed(run: &crate::remote_decision::FrozenRun) -> Self {
+        let duration = std::time::Duration::from_millis;
+        Self {
+            execution_timeout: run.execution_timeout_ms.map(duration),
+            chain_execution_timeout: run.chain_execution_timeout_ms.map(duration),
+            retry_policy: run.retry_policy.clone(),
+            sla: run.sla_ms.map(duration),
+            ..Self::admitting(&run.admission())
+        }
+    }
+
+    /// The policy of a new run that `admission` froze, with no timeout and
+    /// no retry policy. Its admission holds the quota caps and the input
+    /// cap only, as [`thawed`](Self::thawed) gives.
+    #[must_use]
+    pub fn admitting(admission: &crate::remote_decision::FrozenAdmission) -> Self {
+        Self {
+            execution_timeout: None,
+            chain_execution_timeout: None,
+            retry_policy: None,
+            sla: None,
+            admission: super::admission::AdmissionPolicy {
+                quota: admission
+                    .quota
+                    .map(crate::remote_decision::FrozenQuota::thawed),
+                max_input_bytes: admission.max_input_bytes,
+                ..super::admission::AdmissionPolicy::default()
+            },
+        }
+    }
 }
 
 /// The policy of each registered type, and the run-default overrides that

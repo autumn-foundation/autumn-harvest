@@ -67,6 +67,10 @@ pub struct Registry<'a> {
     pub metrics: &'a dyn autumn_harvest::telemetry::MetricsRecorder,
     /// Where the external requests of the caller go.
     pub delivery: Delivery,
+    /// The types that a remote verdict froze for the runs that its settle
+    /// starts. A child start reads them first, see `frozen_or`. `None`
+    /// outside a remote settle.
+    pub frozen: Option<&'a crate::frozen::FrozenRuns>,
 }
 
 /// Where the external requests of a caller go.
@@ -235,7 +239,12 @@ pub fn start_child(
     if child_recorded(history, child_id) || store::execution_exists(conn, child_id)? {
         return Ok(false);
     }
-    if !registry.workflows.contains_key(workflow_name) {
+    // The type that a remote verdict froze wins, see `frozen_or`. Only a
+    // type that no verdict froze needs the registry of this process.
+    let frozen = registry
+        .frozen
+        .and_then(|runs| runs.child(child_id, workflow_name));
+    if frozen.is_none() && !registry.workflows.contains_key(workflow_name) {
         return Err(SqliteError::UnknownWorkflow(workflow_name.to_string()));
     }
     // A child in another slot file needs the relay of a fleet. A runtime
@@ -266,7 +275,10 @@ pub fn start_child(
     // #2029). An awaited child never retries, as on Postgres, so only a
     // detached child stores the retry policy. A detached child gets no run
     // timeout and no chain cap, as the Postgres child path decides.
-    let type_policy = registry.policies.get(workflow_name);
+    let type_policy = frozen.map_or_else(
+        || registry.policies.get(workflow_name),
+        |run| Some(crate::runtime::WorkflowPolicy::thawed(run)),
+    );
     let mut config = crate::runtime::child_run_config(
         type_policy.as_ref(),
         registry.ceilings,
@@ -285,11 +297,12 @@ pub fn start_child(
     if cross_slot {
         // The parent transaction writes its own file only. The relay
         // creates the child in its file from this row.
-        let spec = crate::cross_slot_child::CrossSlotChildSpec::of(
+        let mut spec = crate::cross_slot_child::CrossSlotChildSpec::of(
             input,
             &config,
             store::context_headers(conn, parent)?,
         );
+        spec.frozen = frozen.map(crate::remote_decision::FrozenRun::admission);
         crate::cross_slot_child::record(conn, parent, child_id, workflow_name, policy, &spec, now)?;
         return Ok(true);
     }
@@ -331,6 +344,9 @@ pub fn start_child(
         conn,
         registry.metrics,
         type_policy.as_ref(),
+        frozen
+            .map(crate::remote_decision::FrozenRun::admission)
+            .as_ref(),
         child_id,
         workflow_name,
         input,

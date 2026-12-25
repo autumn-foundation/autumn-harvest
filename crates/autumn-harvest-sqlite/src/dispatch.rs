@@ -266,9 +266,10 @@ pub struct TaskDispatch {
     /// The `requires` string of the activity.
     pub required_capabilities: Option<String>,
     /// The declared result cap. The schedule stores the cap that it
-    /// resolved. The finalize prefers the registered spec, as the Postgres
-    /// worker reads its registry when the result comes back. See
-    /// [`with_result_cap_of`](Self::with_result_cap_of).
+    /// resolved. An inline finalize prefers the registered spec, as the
+    /// Postgres worker reads its registry when the result comes back. See
+    /// [`with_result_cap_of`](Self::with_result_cap_of). A remote result
+    /// keeps the cap of the row, see `frozen_or`.
     pub max_result_bytes: Option<u64>,
 }
 
@@ -344,13 +345,13 @@ impl TaskDispatch {
             && self.max_result_bytes.is_none()
     }
 
-    /// These fields with the result cap that the finalize of the task
-    /// applies.
+    /// These fields with the result cap that the finalize of an inline
+    /// claim applies.
     ///
     /// A registered activity gives its declared cap, as the Postgres worker
-    /// reads its registry. Else the cap of the row applies. A remote verdict
-    /// froze it from the registry of the deciding process. So a driver that
-    /// does not register the activity keeps its cap, also after a reopen.
+    /// reads its registry. The worker that runs the body registers it. Else
+    /// the cap of the row applies. A remote result does not use this rule.
+    /// It keeps the cap that the row froze, see `frozen_or`.
     #[must_use]
     pub fn with_result_cap_of(self, spec: Option<&DispatchSpec>) -> Self {
         Self {
@@ -520,12 +521,21 @@ pub fn stored_bucket(conn: &Connection, key: &str) -> SqliteResult<Option<Stored
     .map_err(Into::into)
 }
 
+/// The wait of a task whose bucket is missing and whose rate is unknown.
+/// A claim checks the bucket again after it.
+pub const MISSING_BUCKET_RECHECK_MS: i64 = 1_000;
+
 /// Take one token from the bucket of `key` at `now`.
 ///
 /// The balance refills at the rate in effect, up to the burst in effect. An
 /// operator override changes both until it ends. A missing bucket comes
 /// back full from `rate`, the declared limit, as a new schedule adds it.
-/// With no declared limit, the task runs unlimited.
+///
+/// A missing bucket with no declared limit fails closed, as the Postgres
+/// claim gate does. The task takes no token and waits
+/// [`MISSING_BUCKET_RECHECK_MS`]. A `rate_limit_key` comes only with a
+/// limit, so the bucket of a frozen row is its frozen limit. A verdict of
+/// an older decider froze the key but no limit.
 ///
 /// # Errors
 ///
@@ -543,7 +553,7 @@ pub fn take_token(
                 ensure_bucket(conn, key, declared.bucket(), now)?;
                 take_token(conn, key, None, now)
             }
-            None => Ok(Token::Taken),
+            None => Ok(Token::NextAt(now.saturating_add(MISSING_BUCKET_RECHECK_MS))),
         };
     };
     let available = bucket.available(now);
@@ -682,13 +692,18 @@ pub fn gate<S: std::hash::BuildHasher>(
     {
         return Ok(Verdict::Skip);
     }
-    if let Some(key) = dispatch
-        .rate_limit_key
-        .as_ref()
-        .filter(|_| gates.take_token)
-        && let Token::NextAt(at) = take_token(conn, key, gates.rate, now)?
-    {
-        return Ok(Verdict::Defer(capped_by_deadlines(task, at)));
+    if let Some(key) = &dispatch.rate_limit_key {
+        if gates.take_token
+            && let Token::NextAt(at) = take_token(conn, key, gates.rate, now)?
+        {
+            return Ok(Verdict::Defer(capped_by_deadlines(task, at)));
+        }
+        // A later step takes the token. A task that it would refuse for a
+        // missing bucket waits here, so it never churns through the steps.
+        if !gates.take_token && gates.rate.is_none() && stored_bucket(conn, key)?.is_none() {
+            let at = now.saturating_add(MISSING_BUCKET_RECHECK_MS);
+            return Ok(Verdict::Defer(capped_by_deadlines(task, at)));
+        }
     }
     Ok(Verdict::Take)
 }
@@ -713,7 +728,7 @@ pub struct Gates<'a, S> {
     /// The capability labels of this worker.
     pub labels: &'a HashMap<String, String, S>,
     /// The declared rate limit of the activity. A missing bucket comes back
-    /// from it.
+    /// from it. With no limit, a missing bucket fails closed.
     pub rate: Option<&'a RateLimit>,
     /// `false` leaves the token to the breaker admission. Postgres takes the
     /// token of an activity with a breaker only after the breaker allows the
@@ -811,8 +826,12 @@ mod tests {
         conn.execute_batch(crate::schema::SCHEMA).unwrap();
         assert_eq!(
             take_token(&conn, "absent", None, 0).unwrap(),
-            Token::Taken,
-            "with no declared limit the task runs unlimited"
+            Token::NextAt(MISSING_BUCKET_RECHECK_MS),
+            "with no bucket and no declared limit the task fails closed"
+        );
+        assert!(
+            stored_bucket(&conn, "absent").unwrap().is_none(),
+            "a refused take adds no bucket"
         );
         let rate = RateLimit {
             key: RateKey::Static("lost".to_owned()),

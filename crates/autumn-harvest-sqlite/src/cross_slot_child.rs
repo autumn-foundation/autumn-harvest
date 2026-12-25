@@ -100,6 +100,11 @@ pub struct CrossSlotChildSpec {
     pub retry_policy_json: Option<String>,
     /// The 1-based workflow attempt.
     pub attempt: u32,
+    /// The admission that a remote verdict froze for the child. The
+    /// target file reads it first, see `frozen_or`. `None` for a child
+    /// that no verdict froze.
+    #[serde(default)]
+    pub frozen: Option<crate::remote_decision::FrozenAdmission>,
 }
 
 impl CrossSlotChildSpec {
@@ -122,6 +127,7 @@ impl CrossSlotChildSpec {
             chain_execution_timeout_ms: config.chain_execution_timeout_ms,
             retry_policy_json: config.retry_policy_json.clone(),
             attempt: config.attempt,
+            frozen: None,
         }
     }
 
@@ -595,11 +601,16 @@ fn create(
         };
         return composition::cancel_execution(conn, start.child, reason, now, Fire::All(effects));
     }
-    let policy = effects.policies.get(start.workflow_name);
+    let frozen = start.spec.frozen.as_ref();
+    let policy = frozen.map_or_else(
+        || effects.policies.get(start.workflow_name),
+        |admission| Some(crate::runtime::WorkflowPolicy::admitting(admission)),
+    );
     crate::runtime::admit_child(
         conn,
         effects.metrics,
         policy.as_ref(),
+        frozen,
         start.child,
         start.workflow_name,
         &start.spec.input,

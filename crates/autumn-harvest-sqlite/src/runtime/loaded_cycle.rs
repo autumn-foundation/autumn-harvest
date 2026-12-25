@@ -968,6 +968,7 @@ impl SqliteRuntime {
                             self.shard_identity.as_ref(),
                             self.fleet_occupancy.is_some(),
                         ),
+                        frozen: self.remote_decisions.frozen.as_ref(),
                     },
                     history,
                     cycle: TerminalCycle::Completing,

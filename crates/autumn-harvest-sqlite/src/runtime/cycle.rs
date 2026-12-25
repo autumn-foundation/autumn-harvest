@@ -137,6 +137,7 @@ impl SqliteRuntime {
                     self.shard_identity.as_ref(),
                     self.fleet_occupancy.is_some(),
                 ),
+                frozen: self.remote_decisions.frozen.as_ref(),
             },
             history: failure.history,
             cycle: TerminalCycle::Failing,
@@ -551,6 +552,27 @@ impl SqliteRuntime {
         Ok(())
     }
 
+    /// The run settings of a cross-type successor, from its own type. A
+    /// type that a remote verdict froze wins, see `frozen_or`. `None` for a
+    /// same-type successor, which keeps the settings of its run.
+    fn successor_type_config(
+        &self,
+        successor_run: &Successor,
+        now: i64,
+    ) -> SqliteResult<Option<store::RunConfig>> {
+        if successor_run.keys.is_none() {
+            return Ok(None);
+        }
+        let config = successor_run.frozen.as_ref().map_or_else(
+            || self.start_config(&successor_run.workflow_name, now),
+            |run| {
+                let policy = super::WorkflowPolicy::thawed(run);
+                super::spec::fresh_run_config(Some(&policy), self.run_ceilings, now)
+            },
+        )?;
+        Ok(Some(config))
+    }
+
     /// Seal `exec` `CONTINUED_AS_NEW` and start its successor, in one
     /// transaction (issue #2023).
     ///
@@ -594,12 +616,7 @@ impl SqliteRuntime {
         // The successor keeps the slot of the file, as a Postgres successor
         // keeps the shard of its row.
         let successor = self.id_mint().exec_id();
-        // A cross-type successor starts with the settings of its own type.
-        let type_config = successor_run
-            .keys
-            .as_ref()
-            .map(|_| self.start_config(&successor_run.workflow_name, now))
-            .transpose()?;
+        let type_config = self.successor_type_config(successor_run, now)?;
         let tx = self.conn.transaction()?;
         ingest.apply(&tx, exec)?;
         let history = store::load_history(&tx, exec)?;
@@ -615,6 +632,7 @@ impl SqliteRuntime {
                     self.shard_identity.as_ref(),
                     self.fleet_occupancy.is_some(),
                 ),
+                frozen: self.remote_decisions.frozen.as_ref(),
             },
             history: &history,
             cycle: TerminalCycle::Completing,

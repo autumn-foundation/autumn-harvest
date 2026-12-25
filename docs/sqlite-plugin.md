@@ -2040,7 +2040,12 @@ reads merge the files and name the diverged queues and pairs.
   the driver needs no registration of either, as the Postgres claimant of a
   workflow task needs none. The frozen defaults include the rate and burst
   of a rate limit and the result cap. The driver adds the bucket with that
-  rate, and the task row keeps the cap across a restart.
+  rate, and the task row keeps the cap across a restart. Each step of a
+  remote settle and of a remote task reads the frozen value first, and
+  only a value that the frozen data lacks falls back to the registry of
+  the driver. The verdict also carries the type of each child and of the
+  successor of a cross-type continue-as-new. So a child type that only the
+  decider registers starts and completes, awaited or detached.
 - A remote local body runs only after the driver admits it, as an inline
   cycle commits the batch before the body. The decider of the first
   decision runs no body of a fresh local activity. The driver settles the
@@ -2105,13 +2110,22 @@ reads merge the files and name the diverged queues and pairs.
   of the run, and a `WorkflowTaskTimeout` dead letter at
   `poison_pill_threshold`. See
   [the backend guide](sqlite-backend.md#workflow-task-timeout-issue-494).
-- Gaps: a child start of a remote cycle still reads the registry of the
-  driver. A driver that does not register the child type fails the cycle.
-  A session of a run that the driver may not run waits, because a session
-  task never leaves its file. A remote local activity stages no write
-  ledger rows. A verdict of an older decider carries no rate.
-  A driver that does not register the activity then adds no bucket, so each
-  remote start of it takes no token.
+- A verdict of an older decider carries no rate. A driver that does not
+  register the activity then adds no bucket. A start whose bucket is
+  missing and whose rate is unknown fails closed, as on Postgres. It takes
+  no token, and the task waits until a bucket exists or a deadline ends it.
+- A cancel seal counts a task row with frozen defaults as a registered
+  activity, so it records `CancelSealed`. A fork override reads the result
+  cap that the task rows of its source froze, then the registry. The
+  pacing override routes of `/admin/rate-limits/{activity_name}` read the
+  bucket that the task rows of an activity froze when this process does
+  not register it. Postgres reads only the registry of the process that
+  serves the route, so it answers `404` for such an activity.
+- Gaps: a session of a run that the driver may not run waits, because a
+  session task never leaves its file. A remote local activity stages no
+  write ledger rows. The LLM budget of a remote start reads the quota of
+  the run type from the registry of the driver. A completion trigger of a
+  run reads the registry of the driver too.
 - `POST /admin/build-routing/retire` counts the open runs and the pending
   activity tasks of the build in each file. The worker counts come from the
   registry. SQLite has no decision task rows, so a pending decision is not
@@ -2708,7 +2722,10 @@ cannot drift.
   ends. The cap is one day, as on Postgres. The next claim uses it, so a
   waiting task runs at once. An unknown activity or one with no rate limit
   is a `404`, and a dynamic per-key limit is a `409`. Each refusal adds one
-  failed audit row.
+  failed audit row. An activity that only a process of another build
+  registers is not unknown when a task row of it froze a bucket. The
+  override then targets that bucket, at the rate that the bucket holds.
+  Postgres answers `404` for it.
 - In slot mode the baseline and each override write the bucket of every
   file. See [Shard ids in slot mode](#shard-ids-in-slot-mode).
 

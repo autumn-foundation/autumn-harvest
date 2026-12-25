@@ -2370,3 +2370,19 @@ Postgres runs each local activity inline. Tests: the
 `remote_decision_caps` module of the SQLite `integration` suite, beside
 the Postgres `local_activity_retries_stop_when_hard_cap_is_reached` and
 `child_hard_cap_dlq_notifies_parent_and_stops_inline_growth`.
+
+**A remote verdict keeps the frozen values of its decider.** A driver of an
+older build that registered an activity with no result cap set the 8 MiB
+cap of the decider back to the 2 MiB default. A child type that only the
+decider registered failed its start, so the parent published the same
+decision for ever. Each step of a remote settle and of a remote task now
+reads the frozen value first. Only a value that the frozen data lacks
+falls back to the registry of the driver. The verdict also carries the
+type of each child and of the successor of a cross-type continue-as-new.
+A start whose bucket is missing and whose rate is unknown now fails
+closed, as on Postgres. A cancel seal counts a frozen row as registered. A
+fork override and the pacing override routes read the frozen cap and the
+frozen bucket of an activity that this process does not register. Tests:
+the `remote_frozen_wins` module of the SQLite `integration` suite and
+`an_override_of_an_activity_that_only_another_build_registers_reads_its_frozen_bucket`
+in the plugin `circuit_rate_parity` module.

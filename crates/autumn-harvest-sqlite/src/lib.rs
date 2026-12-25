@@ -1091,6 +1091,7 @@ mod filter_expr;
 pub mod fleet_epoch;
 pub mod fleet_occupancy;
 mod fork;
+mod frozen;
 mod history_cache;
 mod history_cap;
 mod history_export;
@@ -1201,7 +1202,7 @@ pub use crate::overlay_log::SqliteOverlayLog;
 pub use crate::pause::PauseState;
 pub use crate::payload_scope::{PayloadRefScope, PayloadScopeError, PayloadScopeFuture};
 pub use crate::query::{DEFAULT_QUERY_TIMEOUT, ReplayInput};
-pub use crate::rate_limit_admin::{RateLimitBucketRow, RatePacing};
+pub use crate::rate_limit_admin::{FrozenRateLimit, RateLimitBucketRow, RatePacing};
 pub use crate::remote_decision::{
     AdmittedLocal, DECISION_BEAT_INTERVAL, RemoteDecision, RemoteVerdict,
 };

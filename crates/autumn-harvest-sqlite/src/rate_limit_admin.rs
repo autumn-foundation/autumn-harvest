@@ -1,7 +1,7 @@
 //! The operator writes and reads of the token buckets, as on Postgres.
 
 use jiff::Timestamp;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::dispatch::millis;
 use crate::error::SqliteResult;
@@ -93,6 +93,52 @@ pub fn list_buckets(conn: &Connection) -> SqliteResult<Vec<RateLimitBucketRow>> 
     })?
     .collect::<Result<_, _>>()
     .map_err(Into::into)
+}
+
+/// The rate limit of an activity that the task rows of a file froze.
+///
+/// A remote verdict froze the bucket key of the deciding process on each
+/// row, and the schedule added the bucket at the frozen rate. So the
+/// bucket holds the declared rate, also when no process of this build
+/// registers the activity.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FrozenRateLimit {
+    /// The bucket key of the latest row.
+    pub key: String,
+    /// The declared refill rate of the bucket, in tokens per second.
+    pub refill_rate: f64,
+    /// The declared burst of the bucket.
+    pub burst: f64,
+    /// The bucket key again when it is a dynamic per-key bucket. A pacing
+    /// override cannot target it.
+    pub key_expr: Option<String>,
+}
+
+/// The frozen rate limit of the activity `name`: the bucket of its latest
+/// task row with a bucket key. `None` when no row has a bucket.
+pub fn frozen_rate_limit(conn: &Connection, name: &str) -> SqliteResult<Option<FrozenRateLimit>> {
+    let found = conn
+        .prepare_cached(
+            "SELECT t.rate_limit_key, b.refill_rate, b.burst FROM harvest_tasks t \
+             JOIN harvest_rate_limit_buckets b ON b.bucket_key = t.rate_limit_key \
+             WHERE t.name = ?1 ORDER BY t.seq DESC LIMIT 1",
+        )?
+        .query_row(params![name], |row| {
+            Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?))
+        })
+        .optional()?;
+    Ok(found.map(|(key, refill_rate, burst)| {
+        let prefix = autumn_harvest::rate_bucket_key::DYNAMIC_RATE_PREFIX;
+        let dynamic = key
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with(':'));
+        FrozenRateLimit {
+            key_expr: dynamic.then(|| key.clone()),
+            key,
+            refill_rate,
+            burst,
+        }
+    }))
 }
 
 /// Set the permanent baseline of the bucket `key` at `now`.

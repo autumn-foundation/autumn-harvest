@@ -561,8 +561,14 @@ pub async fn apply_remote(
     let Some((exec_id, mut task)) = start_remote(conn, result, failure_now())? else {
         return Ok(None);
     };
-    let spec = activities.get(&task.name).map(|spec| &spec.dispatch);
-    task.dispatch = task.dispatch.with_result_cap_of(spec);
+    // The cap that the row holds wins, see `frozen_or`. The registry of
+    // this process fills only a cap that the row lacks.
+    task.dispatch.max_result_bytes =
+        crate::frozen::frozen_or(task.dispatch.max_result_bytes, || {
+            activities
+                .get(&task.name)
+                .and_then(|spec| spec.dispatch.max_result_bytes)
+        });
     // An open `FailFast` breaker fails the task at once, as inline.
     let max_attempts = if result.short_circuit {
         1

@@ -72,18 +72,29 @@ pub(super) fn reason_or(reason: &str, default: &str) -> String {
 /// otherwise.
 ///
 /// A reserved session task has no spec, but the runtime runs it, so it
-/// counts as registered. A drop release gets no event, because no body
+/// counts as registered. So does a row that froze its defaults: the
+/// process that froze them registers the activity. A drop release gets no event, because no body
 /// awaits it. The seal deletes its row with the other open rows.
 pub(super) fn fail_dropped_tasks(
     conn: &Connection,
     exec: ExecutionId,
     activities: &HashMap<String, ActivitySpec>,
 ) -> SqliteResult<()> {
-    for (activity_id, name, attempt) in queue::pending_tasks(conn, exec)? {
+    for task in queue::pending_tasks(conn, exec)? {
+        let queue::PendingTask {
+            activity_id,
+            name,
+            attempt,
+            defaults_frozen,
+        } = task;
         if name == SESSION_DROP_RELEASE_ACTIVITY_NAME {
             continue;
         }
-        let known = activities.contains_key(&name) || is_reserved_session_activity_name(&name);
+        // A frozen row is known first, see `frozen_or`. A remote verdict
+        // froze it from the registry of the deciding process.
+        let known = defaults_frozen
+            || activities.contains_key(&name)
+            || is_reserved_session_activity_name(&name);
         let (error, error_type) = if known {
             (
                 format!("the cancel seal dropped pending activity: {name}"),
