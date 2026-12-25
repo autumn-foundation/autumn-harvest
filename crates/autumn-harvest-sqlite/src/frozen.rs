@@ -108,6 +108,12 @@ impl FrozenRuns {
     /// failed. The frozen keys come from the planned input, so they never
     /// apply to the input of another error. A frozen target of another type
     /// reads none too.
+    ///
+    /// The target type keeps the schema of the decider for the plan of the
+    /// driver. The frozen keys apply only to the input that the decider
+    /// planned, see [`FrozenTarget::run_for`]. A trigger whose mapping
+    /// changed before the settle plans another input. Its start then reads
+    /// the registry of this process, as a fire of an older decider does.
     #[must_use]
     pub fn target(
         &self,

@@ -59,6 +59,8 @@ const START_WAIT: Duration = Duration::from_secs(10);
 /// default slot file. The wait blocks the driver thread.
 const REMOTE_READ: Duration = Duration::from_secs(2);
 
+mod bounded;
+
 /// Run `read` to its end on this synchronous thread.
 ///
 /// On a worker thread of a multi-thread runtime, the runtime first moves
@@ -630,10 +632,11 @@ impl HarvestFleet {
         let read = super::forwarded::ScheduleQueue {
             workflow_name: workflow_name.to_owned(),
         };
-        block_on_bounded(
-            async move { tokio::time::timeout(REMOTE_READ, file.forward(read)).await },
-        )?
-        .map_err(|_| format!("the owner of {key} did not answer in time"))?
+        block_on_bounded(bounded::within(REMOTE_READ, async move {
+            file.forward(read).await
+        }))?
+        .ok_or_else(|| format!("the owner of {key} did not answer in time"))?
+        .map_err(|error| format!("the read of the owner of {key} failed: {error}"))?
         .map_err(|error| error.to_string())
     }
 

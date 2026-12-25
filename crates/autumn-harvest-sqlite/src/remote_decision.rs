@@ -357,6 +357,16 @@ pub struct FrozenTarget {
     pub run: Option<FrozenRun>,
 }
 
+impl FrozenTarget {
+    /// The frozen type of the target run when the driver plans the same
+    /// `input` as the decider, see [`FrozenRun::planned_for`]. `None`
+    /// otherwise, so the start resolves the keys of `input` again.
+    #[must_use]
+    pub fn run_for(&self, input: &Value) -> Option<&FrozenRun> {
+        self.run.as_ref().filter(|run| run.planned_for(input))
+    }
+}
+
 /// The quota of the type of a run, as the deciding process registers it.
 ///
 /// The driver may not register the type, or it may hold an older policy.
@@ -419,6 +429,28 @@ pub struct FrozenRun {
     /// of the run comes resolved in [`Self::concurrency_key`].
     #[serde(default)]
     pub concurrency: Option<FrozenConcurrency>,
+    /// The digest of the input whose keys this type holds, see
+    /// [`input_digest`]. A run of an older process has none.
+    #[serde(default)]
+    pub input_digest: Option<String>,
+}
+
+/// The lowercase hex SHA-256 of the JSON text of `input`.
+///
+/// A JSON map keeps its keys in sorted order, so two equal inputs give one
+/// digest. A digest that does not match only sends the start to the
+/// registry of the driver. So it never admits a start under foreign keys.
+#[must_use]
+pub fn input_digest(input: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    let text = serde_json::to_vec(input).unwrap_or_default();
+    Sha256::digest(&text)
+        .iter()
+        .fold(String::with_capacity(64), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
 }
 
 /// The limit and the conflict rule of a concurrency policy.
@@ -442,6 +474,19 @@ impl FrozenRun {
             quota_key_refusal: self.quota_key_refusal,
             concurrency: self.concurrency,
         }
+    }
+
+    /// Whether this type holds the keys of `input`.
+    ///
+    /// The keys come resolved from the input that the decider planned. An
+    /// operator can change the mapping of a trigger before the settle, and
+    /// the driver then plans another input. The keys of the old input must
+    /// never admit the new one. So the caller reads its own registry, and
+    /// resolves the keys of `input` again. A type with no digest matches no
+    /// input.
+    #[must_use]
+    pub fn planned_for(&self, input: &Value) -> bool {
+        self.input_digest.as_deref() == Some(input_digest(input).as_str())
     }
 }
 

@@ -1094,7 +1094,10 @@ so its fires read the registry of the driver. So does a cascade close of
 another run, and a close that the decider did not plan. Such a close has
 another state or another error, such as a history cap failure. Each target
 keeps the planned error, so a frozen key never applies to the input of
-another error. A cancel seal counts a
+another error. Each target also keeps the digest of the planned input. A
+trigger whose mapping changed before the settle plans another input. Its
+fire then resolves the keys of that input from the registry of the driver.
+The relay checks the input of its row the same way. A cancel seal counts a
 task row with frozen defaults as a registered activity, so it records
 `CancelSealed`. A fork override of an activity reads the result cap from
 the registry of the process that serves the fork, as on Postgres. The

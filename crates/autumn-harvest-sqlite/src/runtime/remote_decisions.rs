@@ -800,8 +800,9 @@ impl SqliteRuntime {
     /// The plan is the shared `plan_trigger_fire`, with the schema of this
     /// process. Each target keeps the schema, so the fire of the driver
     /// refuses the same input. A plan that starts the target also freezes
-    /// its type, with the keys of the planned input. Each target keeps the
-    /// planned error too, so a close with another error reads none. An
+    /// its type, with the keys and the digest of the planned input. Each
+    /// target keeps the planned error too, so a close with another error
+    /// reads none. A fire that plans another input reads no frozen keys. An
     /// outcome that does not close the run freezes nothing.
     ///
     /// # Errors

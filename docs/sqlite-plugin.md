@@ -2197,7 +2197,9 @@ reads merge the files and name the diverged queues and pairs.
   outbox relay of the driver read the frozen target first. A verdict of an
   older decider carries none, so its fires read the registry of the driver.
   A close with another state or another error than the decider planned,
-  such as a history cap failure, reads none too.
+  such as a history cap failure, reads none too. A fire or a relay of
+  another input than the decider planned reads no frozen keys. A trigger
+  mapping that changed before the settle gives such an input.
 - Gap: a session of a run that the driver may not run waits, because a
   session task never leaves its file.
 - `POST /admin/build-routing/retire` counts the open runs and the pending

@@ -484,3 +484,178 @@ async fn a_history_cap_failure_of_a_failed_remote_cycle_reads_no_frozen_target()
         "the key comes from the stored error, not from the frozen `boom`: {target:?}"
     );
 }
+
+/// Drive the file as [`drive_until_closed`] does. Before each settle,
+/// `change` runs on the driver. So a trigger can change between the
+/// publish and the settle of a decision.
+async fn drive_until_closed_changing(
+    rt: &mut SqliteRuntime,
+    far: &mut SqliteRuntime,
+    path: &Path,
+    exec: ExecutionId,
+    change: impl Fn(&mut SqliteRuntime),
+) {
+    for _ in 0..32 {
+        rt.poll_once().await.unwrap();
+        for decision in rt.take_remote_decisions() {
+            let verdict = far.decide_remote(&decision).await;
+            change(rt);
+            rt.apply_remote_decision(verdict).await.unwrap();
+        }
+        if run_state(path, exec) != "RUNNING" {
+            return;
+        }
+    }
+    panic!("the run did not close: {}", run_state(path, exec));
+}
+
+/// Store the trigger `id` again, with `mapping` and the same target type.
+fn re_put_trigger(rt: &mut SqliteRuntime, id: Uuid, mapping: InputMapping) {
+    let mut trigger = CompletionTrigger::new("tf_source", "tf_target");
+    trigger.id = id;
+    trigger.input_mapping = mapping;
+    trigger.queue_name = Some(FAR.to_owned());
+    rt.put_completion_trigger(&trigger).unwrap();
+}
+
+/// Relay the outbox of the file until it is empty.
+async fn relay_until_empty(rt: &mut SqliteRuntime, clock: &TestClock, path: &Path) {
+    for _ in 0..4 {
+        clock.advance(10_000);
+        rt.poll_once().await.unwrap();
+        if outbox_rows(path) == 0 {
+            break;
+        }
+    }
+    assert_eq!(outbox_rows(path), 0, "the relay delivers the row");
+}
+
+/// The stored input of the target run `exec`.
+fn run_input(path: &Path, exec: ExecutionId) -> Value {
+    let raw = rusqlite::Connection::open(path).unwrap();
+    let text: String = raw
+        .query_row(
+            "SELECT input_json FROM harvest_executions WHERE exec_id = ?1",
+            [exec.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+// An operator changes the mapping of a trigger between the publish and the
+// settle. The trigger keeps its id and its target type. The fire plans the
+// new input, so the frozen keys of the old input never apply. The quota of
+// the new key binds the start, and the relay starts it with that key. The
+// Postgres fire reads the stored trigger and resolves the keys of its
+// planned input in one evaluation, see the Postgres
+// `quota_enforcement_tests::a_failed_source_starts_its_target_with_the_key_of_its_stored_error`.
+#[tokio::test]
+async fn a_mapping_change_before_the_settle_resolves_the_keys_of_the_new_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("remapped.db");
+    let (mut rt, clock) = driver(&path);
+    rt.register_workflow(&decider_target());
+    let mut far = decider();
+    let id = trigger(&mut rt);
+    let open_b = rt
+        .start_workflow_with_options(
+            "tf_target",
+            json!({ "tenant": "b" }),
+            StartOptions::new().queue(FAR),
+        )
+        .unwrap()
+        .exec_id;
+    let source = start_source(&mut rt, json!({ "tenant": "a" }));
+    drive_until_closed_changing(&mut rt, &mut far, &path, source, |rt| {
+        re_put_trigger(rt, id, InputMapping::Static(json!({ "tenant": "b" })));
+    })
+    .await;
+
+    assert_eq!(run_state(&path, source), "COMPLETED");
+    assert!(
+        target_of(&path, id, source).is_none(),
+        "the quota of tenant b holds the target, not the free quota of the frozen tenant a"
+    );
+    assert_eq!(outbox_rows(&path), 1, "the fire waits in the outbox");
+
+    rt.send_signal(open_b, "go", json!(null)).unwrap();
+    drive_until_closed(&mut rt, &mut far, &path, open_b).await;
+    relay_until_empty(&mut rt, &clock, &path).await;
+    let relayed = target_of(&path, id, source).expect("the relay starts the target");
+    assert_eq!(relayed.quota_key.as_deref(), Some("b"), "{relayed:?}");
+    assert_eq!(run_input(&path, relayed.exec), json!({ "tenant": "b" }));
+}
+
+// A trigger stored again with the same mapping plans the same input. So
+// the frozen type of the decider still wins over an older registration of
+// the driver. Twin of the Postgres
+// `an_inline_target_start_takes_the_declared_values`.
+#[tokio::test]
+async fn an_unchanged_mapping_keeps_the_frozen_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unchanged.db");
+    let (mut rt, _clock) = driver(&path);
+    rt.register_workflow(&older_target());
+    let mut far = decider();
+    let id = trigger(&mut rt);
+    let source = start_source(&mut rt, json!({ "tenant": "a" }));
+    drive_until_closed_changing(&mut rt, &mut far, &path, source, |rt| {
+        re_put_trigger(rt, id, InputMapping::Passthrough);
+    })
+    .await;
+
+    let target = target_of(&path, id, source).expect("the target started");
+    assert_eq!(target.timeout_ms, Some(DECIDER_TIMEOUT_MS), "{target:?}");
+    assert_eq!(target.quota_key.as_deref(), Some("a"), "{target:?}");
+}
+
+// An outbox row holds an input that differs from the input of its frozen
+// type. A row that a driver of an older build deferred can hold such a
+// pair. The relay then resolves the keys of the input that it relays, from
+// the registry of the driver. Twin of the Postgres
+// `completion_trigger_defers_to_outbox_when_target_quota_exceeded`, whose
+// relay resolves the keys of the stored input.
+#[tokio::test]
+async fn a_relayed_input_that_differs_from_the_frozen_input_resolves_fresh_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("relayed.db");
+    let (mut rt, clock) = driver(&path);
+    rt.register_workflow(&decider_target());
+    let mut far = decider();
+    let id = trigger(&mut rt);
+    let first = start_source(&mut rt, json!({ "tenant": "a" }));
+    drive_until_closed(&mut rt, &mut far, &path, first).await;
+    let open = target_of(&path, id, first).expect("the first target started");
+    let second = start_source(&mut rt, json!({ "tenant": "a" }));
+    drive_until_closed(&mut rt, &mut far, &path, second).await;
+    assert_eq!(outbox_rows(&path), 1, "the fire waits in the outbox");
+
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    let stored: String = raw
+        .query_row(
+            "SELECT target_input FROM harvest_completion_trigger_outbox",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&stored).unwrap(),
+        json!({ "tenant": "a" })
+    );
+    raw.execute(
+        "UPDATE harvest_completion_trigger_outbox SET target_input = ?1",
+        [json!({ "tenant": "b" }).to_string()],
+    )
+    .unwrap();
+
+    rt.send_signal(open.exec, "go", json!(null)).unwrap();
+    drive_until_closed(&mut rt, &mut far, &path, open.exec).await;
+    relay_until_empty(&mut rt, &clock, &path).await;
+    let relayed = target_of(&path, id, second).expect("the relay starts the target");
+    assert_eq!(
+        relayed.quota_key.as_deref(),
+        Some("b"),
+        "the key comes from the relayed input, not from the frozen tenant a: {relayed:?}"
+    );
+}

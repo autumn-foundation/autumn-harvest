@@ -272,11 +272,15 @@ fn evaluate(
                 target_workflow_id,
                 input,
             } => {
+                // The frozen keys apply only to the input that the decider
+                // planned. A changed mapping plans another input, and its
+                // start resolves fresh keys.
+                let frozen = frozen.and_then(|target| target.run_for(&input));
                 let target = Target {
                     trigger,
                     workflow_id: &target_workflow_id,
                     input,
-                    frozen: frozen.and_then(|target| target.run.as_ref()),
+                    frozen,
                 };
                 start_target(conn, effects, exec, source, &target, now)?;
             }
