@@ -247,6 +247,28 @@ async fn schema_flow(ctx: &WorkflowContext, _input: Value) -> Result<(), String>
     Ok(())
 }
 
+/// Waits for `go`. Its input schema requires an `email` field.
+#[workflow]
+async fn email_flow(ctx: &WorkflowContext, _input: Value) -> Result<(), String> {
+    ctx.wait_for_signal("go")
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// The input schema of [`email_flow`]: an object with an `email` field.
+fn email_schema() -> Value {
+    json!({ "type": "object", "required": ["email"] })
+}
+
+/// [`email_flow`] with [`email_schema`] as its input schema.
+fn email_flow_with_schema() -> WorkflowInfo {
+    WorkflowInfo {
+        input_schema: Some(email_schema),
+        ..email_flow_info()
+    }
+}
+
 /// Awaits one external approval, and answers its output or its error.
 #[workflow]
 async fn approval_flow(ctx: &WorkflowContext, _input: Value) -> Result<String, String> {
@@ -819,6 +841,7 @@ fn plugin(dir: &Path, scheduled: bool, knobs: &Knobs) -> HarvestPlugin {
             remote_where_flow,
             local_where_flow
         ])
+        .workflows(vec![email_flow_with_schema()])
         .signals(vec![schema_go()])
         .activities(activities![
             stuck,
@@ -2213,6 +2236,34 @@ async fn a_front_start_with_an_idempotency_key_returns_the_existing_run() {
     );
     let file = slot_file(&client, slot);
     assert_eq!(workflow_ids_in(&file, "park_flow"), vec![workflow_id]);
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A keyed retry of a front returns the first run before the input schema
+/// check, as the Postgres committed-replay probe does. The front checks
+/// no input of a replay, and the driver process answers it. A fresh key
+/// still meets the schema.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_keyed_retry_replays_before_the_input_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let path = "/harvest/workflows/email_flow/start";
+    let valid = json!({ "input": { "email": "a@b.com" }, "idempotency_key": "front-replay" });
+    let (status, first) = front.call("POST", path, &valid);
+    assert_eq!(status, 201, "{first}");
+
+    let invalid = json!({ "input": {}, "idempotency_key": "front-replay" });
+    let (status, second) = front.call("POST", path, &invalid);
+    assert_eq!(status, 200, "the replay skips the schema: {second}");
+    assert_eq!(second["execution_id"], first["execution_id"], "{second}");
+    assert_eq!(second["deduplicated"], true, "{second}");
+    assert_eq!(second["started_fresh"], false, "{second}");
+    assert_eq!(second["state"], "RUNNING", "{second}");
+
+    let fresh = json!({ "input": {}, "idempotency_key": "front-fresh" });
+    let (status, body) = front.call("POST", path, &fresh);
+    assert_eq!(status, 400, "a fresh key meets the schema: {body}");
     fleet_of(&client).database_fleet().close_all().await;
 }
 

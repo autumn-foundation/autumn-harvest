@@ -26,7 +26,7 @@ use autumn_harvest::{ExecutionId, LegalHoldOutcome};
 use autumn_harvest_sqlite::{
     CalendarRow, ExternalHandoffFilter, ExternalTaskState, ForceFailActivityOutcome,
     PausedWorkflowExecution, RatePacing, ResumedWorkflowExecution, RetryActivityNowOutcome,
-    SqliteError, SqliteRuntime, ThrottleBucket, ThrottleOverride,
+    SqliteError, SqliteRuntime, StartOptions, StartOutcome, ThrottleBucket, ThrottleOverride,
 };
 use autumn_web::error::AutumnError;
 use autumn_web::middleware::AutumnErrorInfo;
@@ -38,6 +38,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::driver::Started;
 use super::front::{Forward, Reach};
 use super::handle::{HarvestSqlite, HarvestSqliteError};
 
@@ -51,6 +52,61 @@ pub(super) async fn on_driver<T: Send + 'static>(
 }
 
 // ── Runs ─────────────────────────────────────────────────────────────────────
+
+/// The read of a live claim of a start idempotency key, for a retry of a
+/// committed keyed start.
+///
+/// A start reads the claim before each fresh-start check, as the Postgres
+/// committed-replay probe does. A front sends the read to the driver of
+/// the file, because the driver owns the window and the clock of the key.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplayStart {
+    pub workflow_name: String,
+    pub key: String,
+    /// The verified tenant of the caller. A claim on a run of another
+    /// tenant is a miss.
+    pub tenant: Option<String>,
+}
+
+impl Forward for ReplayStart {
+    type Output = Option<Started<StartOutcome>>;
+    const READ: bool = true;
+
+    /// A file that does not exist holds no claim.
+    fn absent(&self) -> Result<Self::Output, HarvestSqliteError> {
+        Ok(None)
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self {
+            workflow_name,
+            key,
+            tenant,
+        } = self;
+        on_driver(file, move |runtime| {
+            let mut options = StartOptions::new().idempotency_key(key);
+            options.tenant = tenant;
+            let Some(outcome) = runtime.replayed_start(&workflow_name, &options)? else {
+                return Ok(None);
+            };
+            // A failed read reports `RUNNING` and no id, as after a start. A
+            // committed start must not answer an error.
+            let summary = runtime
+                .describe(outcome.exec_id)
+                .ok()
+                .map(|row| row.summary);
+            Ok(Some(Started {
+                outcome,
+                state: summary
+                    .as_ref()
+                    .and_then(|summary| summary.state.value().cloned())
+                    .unwrap_or_else(|| "RUNNING".to_owned()),
+                workflow_id: summary.and_then(|summary| summary.workflow_id.into_value()),
+            }))
+        })
+        .await
+    }
+}
 
 /// The pause of a run. A `FAILED` run with a live retry hands it to the
 /// retry, as on Postgres.

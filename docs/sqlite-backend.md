@@ -478,6 +478,14 @@ one run for the window. The second one returns that run with
   `SqliteError::TenantConflict`.
 - A key with a debounce, a batch or a throttle start returns
   `SqliteError::InvalidAdmission`, as the Postgres route refuses it.
+- A live claim returns its run before each check of a fresh start, as
+  the Postgres committed-replay probe does. `start_workflow_with_options`,
+  `admit_start` and `start_workflow_undeferred` read it right after the
+  type lookup. So a retry still gets its run after a later deployment
+  lowers the input cap or adds a debounce, a batch or a throttle.
+  `SqliteRuntime::replayed_start` is that read. A claim on a run of
+  another tenant is a miss, and the start then refuses the tenant. A
+  claim past the window is a miss too, so its retry meets every check.
 
 The key changes no event, so replay does not see it.
 

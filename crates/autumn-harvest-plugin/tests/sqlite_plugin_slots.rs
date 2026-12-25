@@ -202,6 +202,21 @@ fn slot_dag(dag: &mut DagBuilder) {
 }
 
 /// The shadow workflow of [`slot_dag`], for the core replayer.
+/// Waits for `go`. Its input schema requires an `email` field.
+#[workflow]
+async fn slot_email(ctx: &WorkflowContext, _input: Value) -> Result<(), String> {
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// [`slot_email`] with an input schema that requires an `email` field.
+fn slot_email_with_schema() -> WorkflowInfo {
+    WorkflowInfo {
+        input_schema: Some(|| json!({ "type": "object", "required": ["email"] })),
+        ..slot_email_info()
+    }
+}
+
 fn slot_dag_workflow_info() -> WorkflowInfo {
     __autumn_dag_info_slot_dag()
         .as_workflow_info()
@@ -227,6 +242,7 @@ fn plugin(shard_count: u32, harvest_file: &Path) -> HarvestPlugin {
         .workflows(admin_write_parity::workflows())
         .workflows(circuit_parity::workflows())
         .workflows(trigger_fanout_parity::workflows())
+        .workflows(vec![slot_email_with_schema()])
         .activities(activities![whereami, hold, slot_step, slot_capped])
         .activities(workers_parity::activities())
         .activities(admin_write_parity::activities())
@@ -541,6 +557,39 @@ async fn a_start_lands_on_the_router_slot_file_and_a_by_id_read_finds_it() {
         Some(exec.as_str())
     );
     assert_replays(&slot_harvest(&host, target).await, &exec, slot_flow_info()).await;
+    host.close_all().await;
+}
+
+/// A keyed retry in slot mode returns the first run before the input schema
+/// check, as the Postgres committed-replay probe does. The key routes both
+/// starts to one slot file. A fresh key still meets the schema.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_keyed_retry_replays_on_its_slot_file_before_the_input_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    let post = async |key: &str, body: Value| {
+        let response = host
+            .client
+            .post("/harvest/workflows/slot_email/start")
+            .header("Idempotency-Key", key)
+            .json(&body)
+            .send()
+            .await;
+        let parsed: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+        (response.status.as_u16(), parsed)
+    };
+    let (status, first) = post("slot-key", json!({ "input": { "email": "a@b.com" } })).await;
+    assert_eq!(status, 201, "{first}");
+    let (status, second) = post("slot-key", json!({ "input": {} })).await;
+    assert_eq!(status, 200, "the replay skips the schema: {second}");
+    assert_eq!(second["execution_id"], first["execution_id"], "{second}");
+    assert_eq!(second["deduplicated"], true, "{second}");
+    let (status, fresh) = post("slot-fresh", json!({ "input": {} })).await;
+    assert_eq!(status, 400, "a fresh key meets the schema: {fresh}");
+
+    let target = router(4).pick_for_idempotency_key("slot_email", "slot-key");
+    let exec = first["execution_id"].as_str().expect("an id").to_owned();
+    assert_eq!(runs_in(&host.slot_file(target), "slot_email"), vec![exec]);
     host.close_all().await;
 }
 

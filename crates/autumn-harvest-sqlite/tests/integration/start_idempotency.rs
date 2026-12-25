@@ -42,6 +42,38 @@ async fn si_debounced(_ctx: &WorkflowContext, input: Value) -> Result<Value, Str
     Ok(input)
 }
 
+/// Completes with its input. A test raises and lowers its input cap.
+#[workflow]
+async fn si_doc(_ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    Ok(input)
+}
+
+/// The size of a [`si_doc`] input: over the global cap, under the raised cap.
+const WIDE_BYTES: usize = 3 * 1024 * 1024;
+
+/// A `si_doc` input of [`WIDE_BYTES`] whose debounce key is `k`.
+fn wide_input() -> Value {
+    json!({ "k": "a", "blob": "x".repeat(WIDE_BYTES) })
+}
+
+/// The first `si_doc` deployment: a raised input cap and no admission option.
+fn loose_doc() -> WorkflowInfo {
+    WorkflowInfo {
+        max_input_bytes: Some(4 * 1024 * 1024),
+        ..si_doc_info()
+    }
+}
+
+/// The later `si_doc` deployment. The cap falls to the global cap, a
+/// debounce holds each start of `k`, and a schema requires `email`.
+fn tight_doc() -> WorkflowInfo {
+    WorkflowInfo {
+        debounce: si_debounced_info().debounce,
+        input_schema: Some(|| json!({ "type": "object", "required": ["email"] })),
+        ..si_doc_info()
+    }
+}
+
 /// A runtime on a file, with its clock in epoch milliseconds.
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -472,4 +504,119 @@ async fn a_keyed_admission_dedups_and_a_keyed_deferral_is_refused() {
         ),
         other => panic!("a keyed deferral is refused: {other:?}"),
     }
+}
+
+/// A committed key replays its run after the type tightens. A lower input
+/// cap, a new debounce and a new schema govern a fresh start only. So each
+/// keyed entry returns the first run, as the Postgres committed-replay
+/// probe does, and a fresh key still meets the cap.
+#[tokio::test]
+async fn a_committed_key_replays_after_its_type_tightens() {
+    let mut f = Fixture::new();
+    f.rt.register_workflow(&loose_doc());
+    let first =
+        f.rt.start_workflow_with_options(
+            "si_doc",
+            wide_input(),
+            StartOptions::new().idempotency_key("tight"),
+        )
+        .unwrap();
+    let exec = created(&first);
+
+    f.rt.register_workflow(&tight_doc());
+    let keyed = || StartOptions::new().idempotency_key("tight");
+    let started =
+        f.rt.start_workflow_with_options("si_doc", wide_input(), keyed());
+    assert!(
+        matches!(&started, Ok(o) if o.exec_id == exec && o.deduplicated && !o.created),
+        "{started:?}"
+    );
+    let admitted = f.rt.admit_start("si_doc", wide_input(), keyed());
+    assert!(
+        matches!(&admitted, Ok(Admission::Started(o)) if o.exec_id == exec && o.deduplicated),
+        "{admitted:?}"
+    );
+    let relayed =
+        f.rt.start_workflow_undeferred("si_doc", wide_input(), keyed());
+    assert!(
+        matches!(&relayed, Ok(o) if o.exec_id == exec && o.deduplicated),
+        "{relayed:?}"
+    );
+
+    let fresh = f.rt.start_workflow_with_options(
+        "si_doc",
+        wide_input(),
+        StartOptions::new().idempotency_key("fresh"),
+    );
+    assert!(
+        matches!(fresh, Err(SqliteError::PayloadTooLarge { .. })),
+        "a fresh key meets the lower cap: {fresh:?}"
+    );
+    assert_eq!(f.runs("si_doc"), 1);
+}
+
+/// A key of a run of another tenant never replays, also after the type
+/// tightens. The retry falls through to the fresh-start checks, and the
+/// start then refuses the crossed tenant.
+#[tokio::test]
+async fn a_crossed_tenant_retry_is_refused_after_its_type_tightens() {
+    let mut f = Fixture::new();
+    f.rt.register_workflow(&loose_doc());
+    let first =
+        f.rt.start_workflow_with_options(
+            "si_doc",
+            wide_input(),
+            StartOptions::new().tenant("acme").idempotency_key("shared"),
+        )
+        .unwrap();
+    created(&first);
+
+    f.rt.register_workflow(&tight_doc());
+    let globex = || {
+        StartOptions::new()
+            .tenant("globex")
+            .idempotency_key("shared")
+    };
+    let wide =
+        f.rt.start_workflow_with_options("si_doc", wide_input(), globex());
+    assert!(
+        matches!(wide, Err(SqliteError::PayloadTooLarge { .. })),
+        "the crossed retry meets the fresh-start checks: {wide:?}"
+    );
+    let small =
+        f.rt.start_workflow_undeferred("si_doc", json!({ "n": 1 }), globex());
+    assert!(
+        matches!(small, Err(SqliteError::TenantConflict { .. })),
+        "{small:?}"
+    );
+    assert_eq!(f.runs("si_doc"), 1);
+}
+
+/// A key past its window holds no live claim. Its retry is a fresh start,
+/// so the tightened type refuses it.
+#[tokio::test]
+async fn a_key_past_its_window_meets_the_tightened_type() {
+    let mut f = Fixture::new();
+    f.rt.register_workflow(&loose_doc());
+    let first =
+        f.rt.start_workflow_with_options(
+            "si_doc",
+            wide_input(),
+            StartOptions::new().idempotency_key("stale"),
+        )
+        .unwrap();
+    created(&first);
+
+    f.advance(DAY_MS + 1);
+    f.rt.register_workflow(&tight_doc());
+    let retry = f.rt.start_workflow_with_options(
+        "si_doc",
+        wide_input(),
+        StartOptions::new().idempotency_key("stale"),
+    );
+    assert!(
+        matches!(retry, Err(SqliteError::PayloadTooLarge { .. })),
+        "{retry:?}"
+    );
+    assert_eq!(f.runs("si_doc"), 1);
 }

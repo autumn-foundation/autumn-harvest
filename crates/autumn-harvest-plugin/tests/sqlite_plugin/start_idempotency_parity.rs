@@ -30,16 +30,53 @@ async fn si_sync_tenant(_ctx: &WorkflowContext, input: Value) -> Result<Value, S
     Ok(input)
 }
 
+/// Waits for `go`, then returns its input. Each test sets its schema and
+/// its input cap.
+#[workflow]
+async fn si_doc_flow(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    Ok(input)
+}
+
+/// A published input schema that requires an object with an `email` field.
+fn require_email_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": { "email": { "type": "string" } },
+        "required": ["email"]
+    })
+}
+
+/// `si_doc_flow` with the `require_email_schema` input schema, as the
+/// Postgres `schema_info` publishes it.
+fn schema_doc() -> WorkflowInfo {
+    WorkflowInfo {
+        input_schema: Some(require_email_schema),
+        ..si_doc_flow_info()
+    }
+}
+
+/// The default deployment: a plain type, a throttled type and a schema type.
 fn app(dir: &Path) -> TestClient {
+    app_with(
+        dir,
+        vec![si_order_flow_info(), si_sync_tenant_info(), schema_doc()],
+    )
+}
+
+/// An app on `dir` that registers `workflows`.
+fn app_with(dir: &Path, workflows: Vec<WorkflowInfo>) -> TestClient {
     TestApp::new()
         .config(super::config(dir))
         .profile("dev")
-        .plugin(
-            HarvestPlugin::new()
-                .workflows(workflows![si_order_flow, si_sync_tenant])
-                .api("/harvest"),
-        )
+        .plugin(HarvestPlugin::new().workflows(workflows).api("/harvest"))
         .build()
+}
+
+/// Stop the driver of `client`, as the shutdown hook does, so a second
+/// app can open the same file.
+async fn shut_down(client: &TestClient) {
+    handle(client).shutdown().await.unwrap();
 }
 
 /// One answer: the status and the JSON body.
@@ -276,4 +313,228 @@ async fn same_key_hit_short_circuits_reject_duplicate() {
     assert_eq!(second.status, 200, "{second:?}");
     assert_eq!(second.body["deduplicated"], json!(true), "{second:?}");
     assert_eq!(second.body["execution_id"], first.body["execution_id"]);
+}
+
+/// Twin of `keyed_replay_bypasses_input_schema_validation`. A committed
+/// keyed replay answers the `200` no-op before the fresh-start schema
+/// check. A same-key retry with a body that fails the schema is not
+/// checked again. It returns the first run.
+#[tokio::test(flavor = "multi_thread")]
+async fn keyed_replay_bypasses_input_schema_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+
+    let bad = post_start(
+        &client,
+        "si_doc_flow",
+        &json!({ "input": {} }),
+        Some("fresh-invalid"),
+    )
+    .await;
+    assert_eq!(
+        bad.status, 400,
+        "a fresh keyed start meets the schema: {bad:?}"
+    );
+
+    let first = post_start(
+        &client,
+        "si_doc_flow",
+        &json!({ "input": { "email": "a@b.com" } }),
+        Some("K"),
+    )
+    .await;
+    assert_eq!(first.status, 201, "{first:?}");
+
+    let second = post_start(&client, "si_doc_flow", &json!({ "input": {} }), Some("K")).await;
+    assert_eq!(
+        second.status, 200,
+        "the replay skips the schema: {second:?}"
+    );
+    assert_eq!(second.body["deduplicated"], json!(true), "{second:?}");
+    assert_eq!(second.body["started_fresh"], json!(false), "{second:?}");
+    assert_eq!(second.body["execution_id"], first.body["execution_id"]);
+    assert_eq!(second.body["state"], json!("RUNNING"), "{second:?}");
+    assert_eq!(execution_count(&client, "si_doc_flow").await, 1);
+}
+
+/// Twin of `keyed_replay_bypasses_callback_validation`. A same-key retry
+/// with a callback target that the policy refuses still returns the first
+/// run. A fresh key with that target is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn keyed_replay_bypasses_callback_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let bad_callback =
+        json!([{ "url": "https://evil.example.com/hook", "filter": {"type": "CompletedOnly"} }]);
+
+    let bad = post_start(
+        &client,
+        "si_order_flow",
+        &json!({ "input": {}, "completion_callbacks": bad_callback }),
+        Some("fresh-cb"),
+    )
+    .await;
+    assert_eq!(
+        bad.status, 422,
+        "a fresh keyed start meets the policy: {bad:?}"
+    );
+
+    let first = post_start(&client, "si_order_flow", &json!({ "input": {} }), Some("C")).await;
+    assert_eq!(first.status, 201, "{first:?}");
+    let second = post_start(
+        &client,
+        "si_order_flow",
+        &json!({ "input": {}, "completion_callbacks": bad_callback }),
+        Some("C"),
+    )
+    .await;
+    assert_eq!(
+        second.status, 200,
+        "the replay skips the policy: {second:?}"
+    );
+    assert_eq!(second.body["deduplicated"], json!(true), "{second:?}");
+    assert_eq!(second.body["execution_id"], first.body["execution_id"]);
+    assert_eq!(execution_count(&client, "si_order_flow").await, 1);
+}
+
+/// Twin of `keyed_replay_against_a_throttled_workflow_dedups`. The first
+/// deployment has no throttle. A later deployment adds one. A same-key
+/// retry returns the first run, and a fresh key is still refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn keyed_replay_against_a_throttled_workflow_dedups() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = WorkflowInfo {
+        throttle: None,
+        ..si_sync_tenant_info()
+    };
+    let body = json!({ "input": { "tenant_id": "acme" } });
+    let exec = {
+        let client = app_with(dir.path(), vec![plain]);
+        let first = post_start(&client, "si_sync_tenant", &body, Some("delivery-42")).await;
+        assert_eq!(first.status, 201, "{first:?}");
+        assert_eq!(first.body["started_fresh"], json!(true), "{first:?}");
+        shut_down(&client).await;
+        first.body["execution_id"].clone()
+    };
+
+    let client = app_with(dir.path(), vec![si_sync_tenant_info()]);
+    let retry = post_start(&client, "si_sync_tenant", &body, Some("delivery-42")).await;
+    assert_eq!(
+        retry.status, 200,
+        "the replay skips the throttle: {retry:?}"
+    );
+    assert_eq!(retry.body["deduplicated"], json!(true), "{retry:?}");
+    assert_eq!(retry.body["execution_id"], exec);
+
+    let fresh = post_start(&client, "si_sync_tenant", &body, Some("delivery-99")).await;
+    assert_eq!(fresh.status, 400, "{fresh:?}");
+    assert!(
+        fresh.body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("idempotency_key"),
+        "the error names the conflict: {fresh:?}"
+    );
+    assert_eq!(execution_count(&client, "si_sync_tenant").await, 1);
+}
+
+/// The size of a wide `si_doc_flow` input: over the global input cap, under
+/// the raised cap of the first deployment.
+const WIDE_BYTES: usize = 3 * 1024 * 1024;
+
+/// A committed key replays its run after a redeploy lowers the input cap
+/// and adds a schema. The route, `admit` and `start` each return the first
+/// run, and a fresh key meets the lower cap.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_committed_key_replays_after_a_redeploy_tightens_the_type() {
+    use autumn_harvest_sqlite::{Admission, SqliteError, StartOptions};
+
+    let dir = tempfile::tempdir().unwrap();
+    let wide = || json!({ "blob": "x".repeat(WIDE_BYTES) });
+    let keyed = || StartOptions::new().idempotency_key("redeploy");
+    let loose = WorkflowInfo {
+        max_input_bytes: Some(4 * 1024 * 1024),
+        ..si_doc_flow_info()
+    };
+    let exec = {
+        let client = app_with(dir.path(), vec![loose]);
+        let first = handle(&client).admit("si_doc_flow", wide(), keyed()).await;
+        let Ok(Admission::Started(first)) = first else {
+            panic!("the first deployment starts the run: {first:?}");
+        };
+        assert!(first.created, "{first:?}");
+        shut_down(&client).await;
+        first.exec_id
+    };
+
+    let client = app_with(dir.path(), vec![schema_doc()]);
+    let routed = post_start(
+        &client,
+        "si_doc_flow",
+        &json!({ "input": {} }),
+        Some("redeploy"),
+    )
+    .await;
+    assert_eq!(routed.status, 200, "{routed:?}");
+    assert_eq!(routed.body["execution_id"], json!(exec.to_string()));
+    assert_eq!(routed.body["deduplicated"], json!(true), "{routed:?}");
+
+    let admitted = handle(&client).admit("si_doc_flow", wide(), keyed()).await;
+    assert!(
+        matches!(&admitted, Ok(Admission::Started(o)) if o.exec_id == exec && o.deduplicated),
+        "{admitted:?}"
+    );
+    let started = handle(&client).start("si_doc_flow", wide(), keyed()).await;
+    assert!(
+        matches!(&started, Ok(o) if o.exec_id == exec && o.deduplicated && !o.created),
+        "{started:?}"
+    );
+
+    let fresh = handle(&client)
+        .admit(
+            "si_doc_flow",
+            json!({ "email": "a@b.com", "blob": "x".repeat(WIDE_BYTES) }),
+            StartOptions::new().idempotency_key("fresh"),
+        )
+        .await;
+    assert!(
+        matches!(
+            fresh,
+            Err(autumn_harvest_plugin::sqlite::HarvestSqliteError::Sqlite(
+                SqliteError::PayloadTooLarge { .. }
+            ))
+        ),
+        "a fresh key meets the lower cap: {fresh:?}"
+    );
+    assert_eq!(execution_count(&client, "si_doc_flow").await, 1);
+}
+
+/// Twin of `header_key_replay_survives_a_malformed_body`. A retry with the
+/// header key and a body that does not parse returns the committed run. A
+/// fresh header key with that body gets the body error.
+#[tokio::test(flavor = "multi_thread")]
+async fn header_key_replay_survives_a_malformed_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+
+    let first = post_start(
+        &client,
+        "si_order_flow",
+        &json!({ "input": { "n": 1 } }),
+        Some("mk"),
+    )
+    .await;
+    assert_eq!(first.status, 201, "{first:?}");
+
+    let malformed = json!("not a start request");
+    let replay = post_start(&client, "si_order_flow", &malformed, Some("mk")).await;
+    assert_eq!(replay.status, 200, "the header key replays: {replay:?}");
+    assert_eq!(replay.body["deduplicated"], json!(true), "{replay:?}");
+    assert_eq!(replay.body["execution_id"], first.body["execution_id"]);
+
+    let fresh = post_start(&client, "si_order_flow", &malformed, Some("mk-other")).await;
+    assert_eq!(fresh.status, 400, "a miss gets the body error: {fresh:?}");
+    let unkeyed = post_start(&client, "si_order_flow", &malformed, None).await;
+    assert_eq!(unkeyed.status, 400, "{unkeyed:?}");
+    assert_eq!(execution_count(&client, "si_order_flow").await, 1);
 }

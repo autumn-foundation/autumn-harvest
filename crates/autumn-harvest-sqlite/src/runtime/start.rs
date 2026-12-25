@@ -173,6 +173,9 @@ impl SqliteRuntime {
         // An unknown workflow is the first other error, as on every other
         // start path.
         self.check_registered(workflow_name)?;
+        if let Some(outcome) = self.replayed_start(workflow_name, &options)? {
+            return Ok(outcome);
+        }
         check_options(&options)?;
         let StartOptions {
             workflow_id,
@@ -392,6 +395,54 @@ impl SqliteRuntime {
         // (issue #2026).
         self.forget_sealed_strikes()?;
         Ok(outcome)
+    }
+
+    /// The run of a live claim of the key in `options`, for a retry of a
+    /// committed keyed start. `None` for a start with no key.
+    ///
+    /// A retry creates no new work, so the checks of a fresh start do not
+    /// apply to it, as on Postgres. A later deployment can lower the input
+    /// cap, add a schema or add a throttle, and the retry still gets its
+    /// run. So each keyed entry calls this after the type lookup and before
+    /// each other check.
+    ///
+    /// A claim on a run of another tenant is a miss. The start then meets
+    /// every check, and its transaction refuses the tenant. That
+    /// transaction reads the claim again, so two first starts of one key
+    /// still give one run.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::InvalidTenant`] for a tenant that is not
+    /// valid, or a read error.
+    pub fn replayed_start(
+        &self,
+        workflow_name: &str,
+        options: &StartOptions,
+    ) -> SqliteResult<Option<StartOutcome>> {
+        let Some(key) = options.idempotency_key.as_deref() else {
+            return Ok(None);
+        };
+        let tenant = options.tenant.as_deref();
+        check_tenant(tenant)?;
+        let now = (self.now_fn)().as_millisecond();
+        let window = self.start_idempotency_window_ms;
+        let Claim::Live(exec_id) =
+            start_idempotency::claimed(&self.conn, workflow_name, key, now, window)?
+        else {
+            return Ok(None);
+        };
+        if tenant.is_some() {
+            let run = store::run_tenant(&self.conn, exec_id)?;
+            if autumn_harvest::tenant::crosses_tenant(tenant, run.as_deref()) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(StartOutcome {
+            exec_id,
+            created: false,
+            deduplicated: true,
+        }))
     }
 
     /// Set the window of a start idempotency key, as

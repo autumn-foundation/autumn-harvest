@@ -496,6 +496,8 @@ macro_rules! front_writes {
 }
 
 front_writes! {
+    /// The read of a committed start key, before the checks of a start.
+    ReplayStart(forwarded::ReplayStart),
     /// `POST /workflows/{workflow_name}/signal-with-start`, the webhook
     /// and connector triggers, the compensation route and the agent API.
     SignalWithStart(SignalWithStartParams),
