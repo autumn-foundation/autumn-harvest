@@ -2102,7 +2102,8 @@ async fn committed_replay_dedupes_despite_a_debounce_policy_gained_since_the_ori
 /// A retry of a committed keyed start dedupes after the per-type input cap
 /// falls. The first client raises the cap of `t763_plain_workflow` over the
 /// global cap. The second client keeps the global cap, which the same input
-/// exceeds. The cap governs a fresh start only. The SQLite twin is
+/// exceeds. The cap governs a fresh start only, so a fresh key with the
+/// same input is refused. The SQLite twin is
 /// `a_committed_key_replays_after_its_type_tightens`.
 #[tokio::test]
 async fn committed_replay_dedupes_despite_an_input_cap_lowered_since_the_original_delivery() {
@@ -2114,14 +2115,17 @@ async fn committed_replay_dedupes_despite_an_input_cap_lowered_since_the_origina
         "amount_cents": 1,
         "blob": "x".repeat(3 * 1024 * 1024),
     });
-    let start = async |client: WorkflowHandleClient, input: serde_json::Value| {
+    let start = async |client: WorkflowHandleClient,
+                       key: &'static str,
+                       workflow_id: &'static str,
+                       input: serde_json::Value| {
         let mut conn = connect(&database_url).await;
         Box::pin(conn.transaction::<_, HarvestError, _>(async move |conn| {
             client
                 .start_workflow_transactional(
                     conn,
                     "t763_plain_workflow",
-                    order_id,
+                    workflow_id,
                     input,
                     TransactionalStartOptions::new().with_idempotency_key(key),
                 )
@@ -2137,7 +2141,7 @@ async fn committed_replay_dedupes_despite_an_input_cap_lowered_since_the_origina
     let raised_client =
         WorkflowHandleClient::single(build_pool(&database_url), database_url.clone())
             .with_workflows(vec![raised]);
-    let first = start(raised_client, input.clone())
+    let first = start(raised_client, key, order_id, input.clone())
         .await
         .expect("the first keyed start fits the raised cap");
     assert!(first.created);
@@ -2145,14 +2149,24 @@ async fn committed_replay_dedupes_despite_an_input_cap_lowered_since_the_origina
     let global_client =
         WorkflowHandleClient::single(build_pool(&database_url), database_url.clone())
             .with_workflows(vec![t763_plain_workflow_info()]);
-    let retry = start(global_client, input)
+    let retry = start(global_client.clone(), key, order_id, input.clone())
         .await
         .expect("the retry dedupes, and the lower cap governs a fresh start only");
     assert_eq!(retry.exec_id, first.exec_id);
     assert!(!retry.created);
 
+    // A fresh key on a fresh workflow id is a fresh start, so it meets the
+    // lower cap.
+    let fresh_id = "order-cap-drift-fresh";
+    let refused = start(global_client, "checkout-cap-drift-fresh", fresh_id, input).await;
+    assert!(
+        matches!(refused, Err(HarvestError::PayloadTooLarge { .. })),
+        "a fresh key meets the lower cap: {refused:?}"
+    );
+
     let mut fresh = connect(&database_url).await;
     assert_eq!(execution_row_count(&mut fresh, order_id).await, 1);
+    assert_eq!(execution_row_count(&mut fresh, fresh_id).await, 0);
 }
 
 /// Bug (2): the idempotency dedup window must be the CLIENT's configured

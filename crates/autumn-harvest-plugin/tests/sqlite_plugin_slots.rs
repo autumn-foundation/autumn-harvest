@@ -201,8 +201,7 @@ fn slot_dag(dag: &mut DagBuilder) {
     let _step = dag.activity(slot_step);
 }
 
-/// The shadow workflow of [`slot_dag`], for the core replayer.
-/// Waits for `go`. Its input schema requires an `email` field.
+/// Waits for `go`. [`slot_email_with_schema`] gives it an input schema.
 #[workflow]
 async fn slot_email(ctx: &WorkflowContext, _input: Value) -> Result<(), String> {
     ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
@@ -217,6 +216,7 @@ fn slot_email_with_schema() -> WorkflowInfo {
     }
 }
 
+/// The shadow workflow of [`slot_dag`], for the core replayer.
 fn slot_dag_workflow_info() -> WorkflowInfo {
     __autumn_dag_info_slot_dag()
         .as_workflow_info()
@@ -591,6 +591,62 @@ async fn a_keyed_retry_replays_on_its_slot_file_before_the_input_schema() {
     let exec = first["execution_id"].as_str().expect("an id").to_owned();
     assert_eq!(runs_in(&host.slot_file(target), "slot_email"), vec![exec]);
     host.close_all().await;
+}
+
+/// A keyed retry reaches the file of its claim after a redeploy adds a
+/// debounce. A keyed start never defers, so its key picks its file, not
+/// the debounce key. The debounce key of the input hashes to another slot.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_keyed_retry_reaches_its_slot_file_after_a_debounce_is_added() {
+    const N: u32 = 4;
+    let dir = tempfile::tempdir().unwrap();
+    let control = dir.path().join("a.harvest.db");
+    let with = |info: WorkflowInfo| {
+        HarvestPlugin::new()
+            .workflows(vec![info])
+            .sqlite_slots(N)
+            .sqlite_path(&control)
+            .api("/harvest")
+    };
+    let target = router(N).pick_for_idempotency_key("slot_email", "redeploy-key");
+    let k = (0..10_000)
+        .map(|n| format!("k-{n}"))
+        .find(|k| router(N).pick_for_new_workflow("slot_email", k) != target)
+        .expect("a debounce key on another slot");
+    let body = json!({ "input": { "k": k } });
+    let post = async |host: &Host, key: &str| {
+        let response = host
+            .client
+            .post("/harvest/workflows/slot_email/start")
+            .header("Idempotency-Key", key)
+            .json(&body)
+            .send()
+            .await;
+        let parsed: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+        (response.status.as_u16(), parsed)
+    };
+
+    let host = boot_plugin(dir.path(), "a", with(slot_email_info()));
+    let (status, first) = post(&host, "redeploy-key").await;
+    assert_eq!(status, 201, "{first}");
+    stop(host).await;
+
+    let debounced = slot_email_info().with_debounce(autumn_harvest::debounce::DebouncePolicy {
+        key_expr: "input.k",
+        window: Duration::from_secs(3600),
+        max_wait: None,
+    });
+    let host = boot_plugin(dir.path(), "a", with(debounced));
+    let (status, retry) = post(&host, "redeploy-key").await;
+    assert_eq!(status, 200, "the retry reaches its claim: {retry}");
+    assert_eq!(retry["execution_id"], first["execution_id"], "{retry}");
+    assert_eq!(retry["deduplicated"], true, "{retry}");
+    let (status, fresh) = post(&host, "fresh-key").await;
+    assert_eq!(status, 400, "a fresh key meets the debounce: {fresh}");
+
+    let exec = first["execution_id"].as_str().expect("an id").to_owned();
+    assert_eq!(runs_in(&host.slot_file(target), "slot_email"), vec![exec]);
+    stop(host).await;
 }
 
 /// A route that names an exec id opens the slot of the id, and no other.
