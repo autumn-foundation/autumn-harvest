@@ -179,6 +179,10 @@ pub(super) struct FreshRun<'a> {
     /// The admission options of the type. The new run gets its keys, its
     /// quota check and its input cap from them.
     pub(super) admission: Option<&'a AdmissionPolicy>,
+    /// The keys that a remote verdict resolved for the run. They win over
+    /// the keys that `admission` resolves, see `frozen_or`. A frozen policy
+    /// holds no key expression, so it cannot resolve its own keys.
+    pub(super) frozen_keys: Option<&'a super::admission::RunKeys>,
     /// Where the start reads the admission gates that can refuse the run. A
     /// producer that checks the gate itself, or that relays a start
     /// admitted before, sets `None`.

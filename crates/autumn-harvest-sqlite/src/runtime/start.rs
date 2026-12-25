@@ -381,6 +381,7 @@ impl SqliteRuntime {
                     .get(workflow_name)
                     .as_ref()
                     .map(crate::runtime::WorkflowPolicy::admission),
+                frozen_keys: None,
                 gated: gated.then_some(effects.gates),
                 mint: effects.mint,
                 superseded: Fire::All(&effects),

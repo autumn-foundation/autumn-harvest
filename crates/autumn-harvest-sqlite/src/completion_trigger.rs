@@ -19,6 +19,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::error::{SqliteError, SqliteResult};
+use crate::remote_decision::FrozenRun;
 
 /// The fires row of one `(source run, trigger)` pair.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -554,7 +555,7 @@ pub(crate) fn load_source(conn: &Connection, exec: ExecutionId) -> SqliteResult<
 }
 
 /// One target start that waits in the outbox, as on Postgres.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct OutboxRow {
     /// The row id.
     pub(crate) id: String,
@@ -575,6 +576,9 @@ pub(crate) struct OutboxRow {
     /// The queue of the trigger. `None` makes the relay resolve the queue
     /// of the target, as the Postgres relay does.
     pub(crate) queue_name: Option<String>,
+    /// The target type that a remote verdict froze. `None` makes the relay
+    /// read the registry of this process.
+    pub(crate) frozen: Option<FrozenRun>,
 }
 
 /// The values of a new outbox row.
@@ -603,6 +607,8 @@ pub(crate) struct NewOutboxRow<'a> {
     pub(crate) tenant: Option<&'a str>,
     /// The queue of the trigger, if it names one.
     pub(crate) queue_name: Option<&'a str>,
+    /// The target type that a remote verdict froze, if any.
+    pub(crate) frozen: Option<&'a FrozenRun>,
 }
 
 /// Write one outbox row. The row is due at once.
@@ -619,8 +625,8 @@ pub(crate) fn insert_outbox(
         "INSERT INTO harvest_completion_trigger_outbox (id, source_exec_id, trigger_id, \
            target_shard, target_workflow_name, target_workflow_id, target_input, queue_name, \
            concurrency_key, concurrency_limit, priority, max_workflow_input_bytes, \
-           created_at_us, tenant) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?14, ?8, ?9, ?10, ?11, ?12, ?13)",
+           created_at_us, tenant, frozen_target_json) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?14, ?8, ?9, ?10, ?11, ?12, ?13, ?15)",
     )?
     .execute(params![
         Uuid::new_v4().to_string(),
@@ -637,14 +643,15 @@ pub(crate) fn insert_outbox(
         now_us,
         row.tenant,
         row.queue_name,
+        row.frozen.map(serde_json::to_string).transpose()?,
     ])?;
     Ok(())
 }
 
 /// The columns of an outbox row, in the order of [`RawOutbox::read`].
 const OUTBOX_COLUMNS: &str = "id, source_exec_id, trigger_id, target_workflow_name, \
-     target_workflow_id, target_input, max_workflow_input_bytes, tenant, queue_name \
-     FROM harvest_completion_trigger_outbox";
+     target_workflow_id, target_input, max_workflow_input_bytes, tenant, queue_name, \
+     frozen_target_json FROM harvest_completion_trigger_outbox";
 
 /// The text columns of one outbox row, before the parse.
 struct RawOutbox {
@@ -657,6 +664,7 @@ struct RawOutbox {
     max_workflow_input_bytes: i64,
     tenant: Option<String>,
     queue_name: Option<String>,
+    frozen_target: Option<String>,
 }
 
 impl RawOutbox {
@@ -671,6 +679,7 @@ impl RawOutbox {
             max_workflow_input_bytes: row.get(6)?,
             tenant: row.get(7)?,
             queue_name: row.get(8)?,
+            frozen_target: row.get(9)?,
         })
     }
 
@@ -689,6 +698,11 @@ impl RawOutbox {
             max_workflow_input_bytes: u64::try_from(self.max_workflow_input_bytes).unwrap_or(0),
             tenant: self.tenant,
             queue_name: self.queue_name,
+            frozen: self
+                .frozen_target
+                .map(|text| serde_json::from_str(&text))
+                .transpose()
+                .map_err(|_| SqliteError::corrupt("outbox frozen_target_json"))?,
         })
     }
 }

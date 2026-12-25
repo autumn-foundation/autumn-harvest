@@ -2776,6 +2776,23 @@ because the market now relays them. The tests are
 `an_inline_local_activity_hands_no_chunk_to_its_sink` and the Postgres twin
 `a_local_activity_sends_no_live_chunk`.
 
+**A completion trigger of a run that a remote verdict closes reads the
+target type of the decider.** The fire and the outbox relay of the driver
+read the target type from the registry of the driver. A target type that
+only the decider registers started with no timeout, no quota cap, no
+schema check and no owner. Each decision now carries the triggers of the
+type of its run. The decider plans each fire with its own schema, and the
+verdict freezes the schema and the type of each target. The fire, the gate,
+the input cap, the start and the outbox row read the frozen target first.
+A verdict of an older decider carries none, so its fires read the registry
+of the driver. The tests are in `remote_frozen_triggers`. The inline twins
+are `an_inline_target_start_takes_the_declared_values`,
+`an_input_that_breaks_the_target_schema_starts_nothing` and
+`a_full_target_quota_defers_the_start_to_the_outbox`. The Postgres twins
+are `an_inline_target_start_takes_the_declared_values`,
+`test_trigger_evaluations_schema_validation` and
+`completion_trigger_defers_to_outbox_when_target_quota_exceeded`.
+
 **The drain handoff test waits until this process drives the slot file.**
 A sweep probe marks a file as the sibling's for one tick. A signal in that
 tick went through the inbox, and a background open applied it and closed

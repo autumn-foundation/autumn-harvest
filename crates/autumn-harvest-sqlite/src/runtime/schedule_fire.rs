@@ -121,6 +121,7 @@ impl Launcher<'_> {
             fields: RunFields::default(),
             input_check: None,
             admission: self.admission,
+            frozen_keys: None,
             gated: None,
             mint: self.effects.mint,
             superseded: Fire::All(&self.effects),

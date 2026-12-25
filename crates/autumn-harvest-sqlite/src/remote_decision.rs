@@ -156,6 +156,12 @@ pub struct RemoteDecision {
     /// body this decision runs. `None` when no body is admitted.
     #[serde(default)]
     pub admitted_local: Option<AdmittedLocal>,
+    /// The completion triggers of the type of the run, as the file stores
+    /// them. The decider freezes the type of each target from its own
+    /// registry, see [`FrozenTarget`]. A publish from an older process has
+    /// none.
+    #[serde(default)]
+    pub triggers: Vec<autumn_harvest::completion_trigger::CompletionTriggerView>,
 }
 
 /// A local activity whose body a decision runs.
@@ -290,6 +296,38 @@ pub struct WireCycle {
     /// `false`.
     #[serde(default)]
     pub seal_failed: bool,
+    /// The target of each completion trigger of the run that a terminal
+    /// outcome fires, as the serving process registers its type. A
+    /// verdict of an older process has none.
+    #[serde(default)]
+    pub targets: Vec<FrozenTarget>,
+}
+
+/// The target of one completion trigger, as the deciding process
+/// registers its type.
+///
+/// A terminal outcome of a remote cycle fires the triggers of the run. The
+/// driver may not register a target type, or it may hold an older one. So
+/// the decider plans each fire with its own schema, and freezes the type
+/// of the target. The fire and the outbox relay of the driver read it
+/// first, see `frozen_or`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FrozenTarget {
+    /// The trigger of the fire.
+    pub trigger_id: uuid::Uuid,
+    /// The target type that the decider froze.
+    pub workflow_name: String,
+    /// The terminal state that the decider planned the fire for. A close
+    /// in another state reads no frozen target.
+    pub state: autumn_harvest::completion_trigger::TerminalState,
+    /// The input schema of the target type. `None` for a type with no
+    /// schema.
+    #[serde(default)]
+    pub input_schema: Option<Value>,
+    /// The frozen type of the target run, with the keys of the planned
+    /// input. `None` when the plan of the decider starts no target.
+    #[serde(default)]
+    pub run: Option<FrozenRun>,
 }
 
 /// The quota of the type of a run, as the deciding process registers it.
@@ -347,6 +385,22 @@ pub struct FrozenRun {
     /// it, as an inline start fails. `None` for a key that the cap admits.
     #[serde(default)]
     pub quota_key_refusal: Option<FrozenKeyRefusal>,
+    /// The team owner of the type. An `owner` admission gate matches it.
+    #[serde(default)]
+    pub owner: Option<String>,
+    /// The concurrency limit of the type, with no key expression. The key
+    /// of the run comes resolved in [`Self::concurrency_key`].
+    #[serde(default)]
+    pub concurrency: Option<FrozenConcurrency>,
+}
+
+/// The limit and the conflict rule of a concurrency policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrozenConcurrency {
+    /// The cap of the open runs of the key.
+    pub limit: u32,
+    /// What a start does when the key is full.
+    pub on_conflict: autumn_harvest::concurrency::ConcurrencyOnConflict,
 }
 
 impl FrozenRun {
@@ -550,6 +604,7 @@ impl WireCycle {
             runs: Vec::new(),
             run_quota: None,
             seal_failed: false,
+            targets: Vec::new(),
         })
     }
 
@@ -566,6 +621,7 @@ impl WireCycle {
             runs: Vec::new(),
             run_quota: None,
             seal_failed: false,
+            targets: Vec::new(),
         }
     }
 
@@ -671,6 +727,13 @@ impl WireCycle {
     #[must_use]
     pub fn take_runs(&mut self) -> Vec<FrozenRun> {
         std::mem::take(&mut self.runs)
+    }
+
+    /// Take the frozen target of each completion trigger of this cycle.
+    /// [`into_core`](Self::into_core) drops them.
+    #[must_use]
+    pub fn take_targets(&mut self) -> Vec<FrozenTarget> {
+        std::mem::take(&mut self.targets)
     }
 
     /// The core outcome and the pending commands.

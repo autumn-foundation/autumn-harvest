@@ -464,6 +464,7 @@ impl SqliteRuntime {
             fields: RunFields::default(),
             input_check: None,
             admission,
+            frozen_keys: None,
             gated: None,
             mint: effects.mint,
             superseded: Fire::All(&effects),

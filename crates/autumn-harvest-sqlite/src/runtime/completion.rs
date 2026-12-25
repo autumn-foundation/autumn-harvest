@@ -26,6 +26,11 @@
 //!
 //! Each metric goes through the shared helpers, on every terminal path.
 //!
+//! A run that a remote verdict closes fires with the target types of the
+//! decider. The schema check, the gate owner, the input cap, the start and
+//! the outbox row read the frozen target first, see `frozen_or`. A fire
+//! with no frozen target reads the registry of this process.
+//!
 //! [`composition::close_execution`]: crate::composition::close_execution
 
 use std::collections::HashMap;
@@ -50,11 +55,12 @@ use uuid::Uuid;
 use crate::completion_callback::{DeliveryRun, insert_delivery};
 use crate::completion_trigger::{self as stored, NewOutboxRow, SourceRun, TriggerFire};
 use crate::error::{SqliteError, SqliteResult};
+use crate::remote_decision::FrozenRun;
 use crate::shard_identity::IdMint;
 use crate::store;
 
 use super::RunCeilings;
-use super::admission::AdmissionPolicy;
+use super::admission::{AdmissionPolicy, RunKeys};
 use super::checks::check_input_cap;
 use super::fork::is_fork;
 use super::run_rows::RunFields;
@@ -87,6 +93,10 @@ pub struct TerminalEffects<'a> {
     /// The probe over the files of a slot fleet. A target with no trigger
     /// queue reads the schedule queue of the default slot through it.
     pub fleet: Option<&'a dyn crate::fleet_occupancy::FleetOccupancy>,
+    /// The types that the remote verdict in settle froze. A fire of its run
+    /// reads the frozen target first, see `frozen_or`. `None` outside a
+    /// remote settle.
+    pub frozen: Option<&'a crate::frozen::FrozenRuns>,
 }
 
 /// Build the [`TerminalEffects`] of the runtime `$rt`.
@@ -108,6 +118,7 @@ macro_rules! terminal_effects {
             callbacks: $rt.callback_config.as_deref(),
             gates: $crate::runtime::admission::gate::gate_source!($rt),
             fleet: $rt.fleet_occupancy.as_deref(),
+            frozen: $rt.remote_decisions.frozen.as_ref(),
         }
     };
 }
@@ -227,12 +238,21 @@ fn evaluate(
         error: source.error.as_deref(),
     };
     for trigger in &triggers {
+        // The target that a remote verdict froze wins, see `frozen_or`.
+        let frozen = effects
+            .frozen
+            .and_then(|runs| runs.target(exec, trigger.id, &trigger.target_workflow_name, state));
         let schema = || {
-            effects
-                .infos
-                .get(&trigger.target_workflow_name)
-                .and_then(|info| info.input_schema)
-                .map(|schema| schema())
+            frozen.map_or_else(
+                || {
+                    effects
+                        .infos
+                        .get(&trigger.target_workflow_name)
+                        .and_then(|info| info.input_schema)
+                        .map(|schema| schema())
+                },
+                |target| target.input_schema.clone(),
+            )
         };
         match plan_trigger_fire(trigger, state, source.output.as_ref(), &fire_source, schema) {
             FirePlan::Skip { reason } => reason.record(effects.metrics, &trigger.id.to_string()),
@@ -251,6 +271,7 @@ fn evaluate(
                     trigger,
                     workflow_id: &target_workflow_id,
                     input,
+                    frozen: frozen.and_then(|target| target.run.as_ref()),
                 };
                 start_target(conn, effects, exec, source, &target, now)?;
             }
@@ -328,6 +349,41 @@ struct Target<'a> {
     trigger: &'a CompletionTriggerView,
     workflow_id: &'a str,
     input: Value,
+    /// The type of the target that a remote verdict froze. `None` reads
+    /// the registry of this process.
+    frozen: Option<&'a FrozenRun>,
+}
+
+/// The policy of a target run of `name`: the type that a remote verdict
+/// froze, else the registry of this process. `None` for a type that
+/// neither holds.
+pub(super) fn target_policy(
+    effects: &TerminalEffects<'_>,
+    name: &str,
+    frozen: Option<&FrozenRun>,
+) -> Option<WorkflowPolicy> {
+    frozen.map_or_else(
+        || effects.policies.get(name),
+        |run| Some(WorkflowPolicy::thawed(run)),
+    )
+}
+
+/// The owner of the target type `name`: the owner that a remote verdict
+/// froze, else the owner of the registry of this process.
+pub(super) fn target_owner<'a>(
+    effects: &TerminalEffects<'_>,
+    name: &str,
+    frozen: Option<&'a FrozenRun>,
+) -> Option<&'a str> {
+    frozen.map_or_else(
+        || {
+            effects
+                .policies
+                .get(name)
+                .and_then(|policy| policy.admission().owner)
+        },
+        |run| run.owner.as_deref(),
+    )
 }
 
 /// The task queue of a target run of `target_name`, as the Postgres
@@ -413,6 +469,9 @@ pub(super) struct TargetStart<'a> {
     pub queue: &'a str,
     /// The source run. The target records it as its start source.
     pub source: ExecutionId,
+    /// The type of the target that a remote verdict froze. `None` reads
+    /// the registry of this process.
+    pub frozen: Option<&'a FrozenRun>,
 }
 
 /// Start the target run in a savepoint, with the run defaults, the fleet
@@ -430,10 +489,15 @@ pub(super) fn start_target_run(
     target: TargetStart<'_>,
     now: i64,
 ) -> SqliteResult<super::StartOutcome> {
-    let policy = effects.policies.get(target.name);
+    let policy = target_policy(effects, target.name, target.frozen);
     let admission = policy.as_ref().map(WorkflowPolicy::admission);
     let config = fresh_run_config(policy.as_ref(), effects.ceilings, now)?
         .of_caller(target.tenant, Some(target.queue));
+    // A frozen type holds the keys of the input, resolved by the decider.
+    let frozen_keys = target
+        .frozen
+        .map(|run| RunKeys::frozen(&run.admission()))
+        .transpose()?;
     in_savepoint(conn, || {
         let outcome = start_in_tx(
             conn,
@@ -452,6 +516,7 @@ pub(super) fn start_target_run(
                 },
                 input_check: None,
                 admission,
+                frozen_keys: frozen_keys.as_ref(),
                 gated: None,
                 mint: effects.mint,
                 superseded: Fire::All(effects),
@@ -482,13 +547,10 @@ fn gate_blocks(
     effects: &TerminalEffects<'_>,
     exec: ExecutionId,
     trigger: Uuid,
-    (target_name, queue): (&str, &str),
+    (target_name, queue, frozen): (&str, &str, Option<&FrozenRun>),
     now: i64,
 ) -> SqliteResult<bool> {
-    let owner = effects
-        .policies
-        .get(target_name)
-        .and_then(|policy| policy.admission().owner);
+    let owner = target_owner(effects, target_name, frozen);
     // A trigger start continues admitted work. So a gate store that does
     // not answer gives the gates of its last good read, and the start
     // matches them. The Postgres start matches its cached gates the same way.
@@ -532,8 +594,9 @@ fn gate_blocks(
 /// Defer a target start that the quota of its target refused.
 ///
 /// The outbox row keeps the column form of the input, the tenant of the
-/// source and the start limits of the fire. The fire counts `started`, as
-/// on Postgres.
+/// source and the start limits of the fire. It also keeps the type that a
+/// remote verdict froze, so the relay starts the target with it. The fire
+/// counts `started`, as on Postgres.
 fn defer_to_outbox(
     conn: &Connection,
     effects: &TerminalEffects<'_>,
@@ -543,12 +606,13 @@ fn defer_to_outbox(
     now: i64,
 ) -> SqliteResult<()> {
     let target_name = target.trigger.target_workflow_name.as_str();
-    let admission = effects
-        .policies
-        .get(target_name)
+    let admission = target_policy(effects, target_name, target.frozen)
         .map(|policy| policy.admission().clone())
         .unwrap_or_default();
-    let keys = admission.run_keys(&target.input)?;
+    let keys = match target.frozen {
+        Some(run) => RunKeys::frozen(&run.admission())?,
+        None => admission.run_keys(&target.input)?,
+    };
     let encoded = effects
         .codecs
         .encode_column(&target.input)
@@ -569,6 +633,7 @@ fn defer_to_outbox(
             max_workflow_input_bytes: admission.input_cap(),
             tenant: source.tenant.as_deref(),
             queue_name: target.trigger.queue_name.as_deref(),
+            frozen: target.frozen,
         },
         now * 1000,
     )?;
@@ -596,7 +661,8 @@ fn start_target(
     let trigger = target.trigger;
     let target_name = trigger.target_workflow_name.as_str();
     let queue = target_queue(conn, effects, trigger.queue_name.as_deref(), target_name);
-    if gate_blocks(conn, effects, exec, trigger.id, (target_name, &queue), now)? {
+    let gated = (target_name, queue.as_str(), target.frozen);
+    if gate_blocks(conn, effects, exec, trigger.id, gated, now)? {
         return Ok(());
     }
     let inserted = stored::insert_fire(
@@ -611,7 +677,7 @@ fn start_target(
         record_resolution(effects, trigger.id, false, |_, _| {});
         return Ok(());
     }
-    let cap = effects.policies.get(target_name).map_or_else(
+    let cap = target_policy(effects, target_name, target.frozen).map_or_else(
         || AdmissionPolicy::default().input_cap(),
         |policy| policy.admission().input_cap(),
     );
@@ -626,6 +692,7 @@ fn start_target(
                 tenant: source.tenant.as_deref(),
                 queue: &queue,
                 source: exec,
+                frozen: target.frozen,
             },
             now,
         )

@@ -2178,9 +2178,14 @@ reads merge the files and name the diverged queues and pairs.
 - A local activity gets no progress sink, inline or on a remote decider,
   as a Postgres local activity gets none. So its live chunks drop on each
   path.
-- Gaps: a session of a run that the driver may not run waits, because a
-  session task never leaves its file. A completion trigger of a run reads
-  the registry of the driver.
+- A completion trigger of a run that a remote verdict closes reads the
+  target type of the decider. Each decision carries the triggers of its
+  type. The decider plans each fire with its own schema, and freezes the
+  schema and the type of each target that it registers. The fire and the
+  outbox relay of the driver read the frozen target first. A verdict of an
+  older decider carries none, so its fires read the registry of the driver.
+- Gap: a session of a run that the driver may not run waits, because a
+  session task never leaves its file.
 - `POST /admin/build-routing/retire` counts the open runs and the pending
   activity tasks of the build in each file. The worker counts come from the
   registry. SQLite has no decision task rows, so a pending decision is not
