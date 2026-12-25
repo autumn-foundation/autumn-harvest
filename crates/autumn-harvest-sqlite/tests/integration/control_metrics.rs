@@ -454,7 +454,8 @@ async fn a_pass_samples_the_rate_limit_gauges_once_per_interval() {
 /// An idle pass records `harvest.rate_limit.throttled{activity}` once for
 /// each activity with a due task that waits for a token, as an idle
 /// Postgres poll does. A task of a paused run is still due, and no claim
-/// reaches it. Postgres rule: `queue::check_throttled_keys`.
+/// reaches it. Postgres twin:
+/// `rate_limit_key_tests::throttled_keys_name_each_due_activity_with_no_token_once`.
 #[tokio::test]
 async fn an_idle_pass_records_a_throttle_for_each_due_task_with_no_token() {
     let mut f = Fixture::new();
