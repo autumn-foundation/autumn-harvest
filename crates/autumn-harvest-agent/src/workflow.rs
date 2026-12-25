@@ -275,9 +275,13 @@ pub(crate) struct Progress {
     pub(crate) delta: bool,
     /// The last window that a turn sent, when `delta` is on.
     pub(crate) sent: Option<Sent>,
-    /// The messages of the last delta turn. The prefix check of the next
-    /// segment reads them in place of a hash.
+    /// The messages of `sent` from before this segment. The prefix check of
+    /// the segment reads them in place of a hash.
     pub(crate) kept_window: Option<Arc<KeptWindow>>,
+    /// The window of `sent` is a prefix of `messages`. It holds from the
+    /// prefix check of a segment to its end, because a segment only adds
+    /// messages. A reset starts another window, and it clears `sent`.
+    pub(crate) sent_is_prefix: bool,
     /// The memory blocks of a durable agent with state memory (issue
     /// #2273). The workflow runs the `memory` tool on them.
     pub(crate) memory: Option<Vec<MemoryBlock>>,
@@ -382,6 +386,7 @@ impl Progress {
             delta: false,
             sent: None,
             kept_window: None,
+            sent_is_prefix: false,
             memory: None,
             parked_until: None,
             workspace: None,
@@ -402,6 +407,23 @@ impl Progress {
             role: ChatRole::Assistant,
             content: turn.content.clone(),
         });
+    }
+
+    /// Take the messages of `sent` for the prefix check of the next segment.
+    ///
+    /// Call it when the segment ends: it moves the messages out of the run. A
+    /// segment that stopped before its prefix check keeps the window that it
+    /// got.
+    pub(crate) fn take_kept_window(&mut self, sent: Option<&Sent>) -> Option<Arc<KeptWindow>> {
+        if !std::mem::take(&mut self.sent_is_prefix) {
+            return self.kept_window.take();
+        }
+        let messages = std::mem::take(&mut self.messages);
+        sent.map(|sent| {
+            let window = messages.into_prefix(sent.len);
+            debug_assert_eq!(Sent::of(&window), *sent, "a segment only adds messages");
+            KeptWindow::new(sent, window)
+        })
     }
 
     /// The text of a segment to deliver. `last` is the last non-empty text.
@@ -948,6 +970,8 @@ async fn drive_tree(
         progress.chain = progress.chain.saturating_add(1);
         progress.step_base = progress.step_base.saturating_add(progress.steps);
         progress.steps = 0;
+        let sent = progress.sent.clone();
+        progress.kept_window = progress.take_kept_window(sent.as_ref());
         progress.messages = report.messages.into();
         progress.last_text.clear();
         progress.answer = None;
@@ -1119,6 +1143,7 @@ async fn open_segment(
     }) {
         progress.sent = None;
     }
+    progress.sent_is_prefix = true;
     Ok(labels)
 }
 
@@ -1489,7 +1514,8 @@ fn sized_request(
     }
 }
 
-/// The next request over the window, and its size.
+/// The next request with an empty message list, and the size that it has with
+/// the window. [`send_turn`] adds the messages that the turn sends.
 ///
 /// The window holds the size of its messages. So this encodes the other
 /// fields of the request only, and the size equals [`json_len`] of the
@@ -1500,10 +1526,16 @@ fn measured_request(
     tree: &Tree,
     extra_tools: &[ToolDefinition],
 ) -> (ModelTurnRequest, u64) {
-    let mut request = next_request(run, progress, tree, extra_tools, Vec::new());
+    let request = next_request(run, progress, tree, extra_tools, Vec::new());
     let len = request_len(json_len(&request), progress.messages.json_len());
-    request.messages = progress.messages.to_vec();
-    debug_assert_eq!(len, json_len(&request), "the size of the whole request");
+    debug_assert_eq!(
+        len,
+        json_len(&ModelTurnRequest {
+            messages: progress.messages.to_vec(),
+            ..request.clone()
+        }),
+        "the size of the whole request"
+    );
     (request, len)
 }
 
@@ -1732,6 +1764,9 @@ fn boxed_model_turn(
 /// Send one model turn: as a delta on the last window when the run allows
 /// it, else in the full form (issue #2264).
 ///
+/// `request` has an empty message list. This adds the messages that the turn
+/// sends, so a delta copies no old message.
+///
 /// A delta whose prefix the store does not hold fails before any model
 /// call. The turn then goes again in the full form. Both outcomes are
 /// recorded, so replay takes the same path.
@@ -1742,37 +1777,35 @@ async fn send_turn(
     mut request: ModelTurnRequest,
 ) -> HarvestResult<Option<ModelTurn>> {
     if !progress.delta {
+        request.messages = progress.messages.to_vec();
         return boxed_model_turn(ctx, live, request).await;
     }
     request.remember = true;
-    let window = std::mem::take(&mut request.messages);
     if let Some(sent) = progress
         .sent
         .clone()
-        .filter(|sent| sent.len <= window.len())
+        .filter(|sent| sent.len <= progress.messages.len())
     {
         let delta = ModelTurnRequest {
             prefix: Some(PrefixRef {
                 digest: sent.digest.clone(),
                 len: u32::try_from(sent.len).unwrap_or(u32::MAX),
             }),
-            messages: window[sent.len..].to_vec(),
+            messages: progress.messages[sent.len..].to_vec(),
             ..request.clone()
         };
         match boxed_model_turn(ctx, live, delta).await {
             Err(error) if error.activity_error_type() == Some(PREFIX_MISSING) => {}
             other => {
                 if matches!(other, Ok(Some(_))) {
-                    let sent = sent.after(&window);
-                    progress.kept_window = Some(KeptWindow::new(&sent, window));
-                    progress.sent = Some(sent);
+                    progress.sent = Some(sent.after(&progress.messages));
                 }
                 return other;
             }
         }
     }
-    let sent = Sent::of(&window);
-    request.messages = window;
+    let sent = Sent::of(&progress.messages);
+    request.messages = progress.messages.to_vec();
     let turn = boxed_model_turn(ctx, live, request).await;
     if matches!(turn, Ok(Some(_))) {
         progress.sent = Some(sent);
@@ -8887,6 +8920,44 @@ mod tests {
             let budget = round_budget(run, &progress, &tree, &turn, &calls);
             assert_eq!(budget.projected(), json_len(&whole));
         }
+    }
+
+    /// The kept window must hold the exact messages of its digest. A wrong
+    /// one makes the next turn a delta on a window that the run never sent.
+    #[test]
+    fn a_kept_window_is_the_sent_part_of_the_messages() {
+        let (_, mut progress, _) = reset_fixture();
+        let window = progress.messages.to_vec();
+        let sent = crate::transcript::Sent::of(&window);
+        progress
+            .messages
+            .push(ChatMessage::text(ChatRole::User, "later"));
+        progress.sent_is_prefix = true;
+        let kept = progress.take_kept_window(Some(&sent)).expect("a window");
+        assert!(kept.holds(&sent, &window));
+        assert!(progress.messages.is_empty(), "the messages move");
+        assert!(!progress.sent_is_prefix);
+    }
+
+    #[test]
+    fn a_segment_with_no_prefix_check_keeps_the_window_that_it_got() {
+        let (_, mut progress, _) = reset_fixture();
+        let before = vec![ChatMessage::text(ChatRole::User, "before")];
+        let sent = crate::transcript::Sent::of(&before);
+        progress.kept_window = Some(KeptWindow::new(&sent, before.clone()));
+        let kept = progress.take_kept_window(Some(&sent)).expect("a window");
+        assert!(kept.holds(&sent, &before));
+
+        // With no window to keep, it makes none from the unchecked messages.
+        assert!(progress.take_kept_window(Some(&sent)).is_none());
+        assert!(!progress.messages.is_empty());
+    }
+
+    #[test]
+    fn a_segment_that_sent_no_window_keeps_none() {
+        let (_, mut progress, _) = reset_fixture();
+        progress.sent_is_prefix = true;
+        assert!(progress.take_kept_window(None).is_none());
     }
 
     #[test]
