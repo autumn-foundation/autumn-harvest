@@ -895,17 +895,66 @@ async fn a_status_filter_selects_the_pending_cross_shard_starts() {
     assert_eq!(status, StatusCode::OK, "{both}");
     assert_eq!(item_ids(&both), sorted_ids(&[done, pending]), "{both}");
 
-    // Once the target shard holds the child, no row is a pending start.
+    // The target shard holds the child, and its relay row still waits. The
+    // relay creates a child before it marks the row. No read lists that
+    // child as a pending start, with or without a filter.
     insert_as(
         &mut conn1,
         pending,
         Spec::child(root, "child", 2).on_shard(1),
     )
     .await;
-    let (_, after) = get_json(&app, &format!("{base}?status=PendingStart")).await;
-    assert_eq!(item_ids(&after), [] as [String; 0], "{after}");
-    let (_, running) = get_json(&app, &format!("{base}?status=Running")).await;
-    assert_eq!(item_ids(&running), sorted_ids(&[pending]), "{running}");
+    for query in ["status=PendingStart", "status=PendingStart&depth=1"] {
+        let (status, after) = get_json(&app, &format!("{base}?{query}")).await;
+        assert_eq!(status, StatusCode::OK, "{query}: {after}");
+        assert_eq!(item_ids(&after), [] as [String; 0], "{query}: {after}");
+        assert_eq!(after["status"], "complete", "{query}: {after}");
+    }
+    for query in ["status=Running", "status=Running&depth=1"] {
+        let (_, running) = get_json(&app, &format!("{base}?{query}")).await;
+        assert_eq!(
+            item_ids(&running),
+            sorted_ids(&[pending]),
+            "{query}: {running}"
+        );
+    }
+    for query in ["", "?depth=1"] {
+        let (_, all) = get_json(&app, &format!("{base}{query}")).await;
+        assert_eq!(
+            item_ids(&all),
+            sorted_ids(&[done, pending]),
+            "{query}: {all}"
+        );
+        assert_eq!(item(&all, pending)["status"], "Running", "{query}: {all}");
+    }
+    // A page that does not list the child still drops its relay row.
+    assert_eq!(
+        paged_ids(&app, &base).await,
+        sorted_ids(&[done, pending]),
+        "each child shows once over the pages"
+    );
+}
+
+/// The child ids of every page of the children read `base`, one child a
+/// page, sorted.
+async fn paged_ids(app: &HarvestApiApp, base: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..10 {
+        let page = cursor.as_ref().map_or_else(
+            || format!("{base}?limit=1"),
+            |cursor| format!("{base}?limit=1&cursor={cursor}"),
+        );
+        let (status, body) = get_json(app, &page).await;
+        assert_eq!(status, StatusCode::OK, "{page}: {body}");
+        ids.extend(item_ids(&body));
+        match body["next_cursor"].as_str() {
+            Some(next) => cursor = Some(next.replace('|', "%7C")),
+            None => break,
+        }
+    }
+    ids.sort();
+    ids
 }
 
 /// The leaf probe of a tree read counts a relay row that waits for its

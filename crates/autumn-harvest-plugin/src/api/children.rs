@@ -236,14 +236,33 @@ async fn load_workflow_children_page_from_shards(
         pending.extend(observation.rows);
     }
 
-    let mut fanout = crate::shard_fanout::collect_fanout_rows(observations);
-    let found: HashSet<uuid::Uuid> = fanout
-        .rows
+    // The query filters, the cursor and the page limit apply in SQL. So a
+    // child that the relay started can be absent from these rows, and its
+    // relay row would show it twice or as `PendingStart`. Each relay row
+    // that the rows do not name asks the target shard for its child.
+    let found: HashSet<uuid::Uuid> = observations
         .iter()
+        .flat_map(|observation| &observation.rows)
         .map(|row| row.exec_id.as_uuid())
         .collect();
+    let unlisted = crate::lineage::unstarted(pending, |child| found.contains(&child.as_uuid()));
+    let mut held = HashSet::new();
+    for observation in started_children_on_shards(&pools, &unlisted).await {
+        if let Some(error) = observation.error {
+            if let Some(failed) = observations
+                .iter_mut()
+                .find(|failed| failed.shard_id == observation.shard_id)
+            {
+                failed.error.get_or_insert(error);
+            }
+            continue;
+        }
+        held.extend(observation.rows);
+    }
+
+    let mut fanout = crate::shard_fanout::collect_fanout_rows(observations);
     fanout.rows.extend(
-        crate::lineage::unstarted(pending, |child| found.contains(&child.as_uuid()))
+        crate::lineage::unstarted(unlisted, |child| held.contains(&child.as_uuid()))
             .into_iter()
             .map(|start| start.child_row(0))
             .filter(|row| {
@@ -252,6 +271,56 @@ async fn load_workflow_children_page_from_shards(
             }),
     );
     Ok(fanout)
+}
+
+/// The children of `pending` that their target shard holds already.
+///
+/// The relay creates a child on its target shard before it marks the relay
+/// row. Each observation names the target shard, and its rows are the ids
+/// of the children that the shard holds. A shard that cannot answer gives
+/// an error, so the read is partial and the relay row stays.
+async fn started_children_on_shards(
+    pools: &BTreeMap<i32, DbPool>,
+    pending: &[PendingStart],
+) -> Vec<ShardObservation<uuid::Uuid>> {
+    futures::future::join_all(pending.iter().map(|start| {
+        child_on_shard(
+            start.target_shard,
+            pools.get(&start.target_shard).cloned(),
+            start.child,
+        )
+    }))
+    .await
+}
+
+/// Whether the shard `shard_id` holds the run `child`, as one observation.
+async fn child_on_shard(
+    shard_id: i32,
+    shard_pool: Option<DbPool>,
+    child: ExecutionId,
+) -> ShardObservation<uuid::Uuid> {
+    let Some(shard_pool) = shard_pool else {
+        return lineage_shard_unavailable(
+            shard_id,
+            "no connection pool configured for this shard".to_string(),
+        );
+    };
+    let mut conn = match autumn_harvest::replication::fenced_checkout(&shard_pool).await {
+        Ok(conn) => conn,
+        Err(error) => return lineage_shard_unavailable(shard_id, error.to_string()),
+    };
+    match store::check_execution_exists(&mut conn, child).await {
+        Ok(held) => ShardObservation {
+            shard_id,
+            rows: if held {
+                vec![child.as_uuid()]
+            } else {
+                Vec::new()
+            },
+            error: None,
+        },
+        Err(error) => lineage_shard_unavailable(shard_id, error.to_string()),
+    }
 }
 
 async fn load_workflow_children_tree_from_shards(

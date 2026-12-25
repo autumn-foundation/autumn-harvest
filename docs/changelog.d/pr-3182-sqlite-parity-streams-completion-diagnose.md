@@ -2670,3 +2670,20 @@ in `sqlite_plugin_processes`, and in the SQLite `integration` suite
 `a_pass_samples_the_rate_limit_gauges_once_per_interval`,
 `an_idle_pass_records_a_throttle_for_each_due_task_with_no_token` and
 `a_relayed_batch_hands_each_chunk_once_and_in_order`.
+
+**A direct children read on Postgres drops the relay row of a started
+child.** The relay creates a child on its target shard before it marks the
+relay row. A direct read applies the status filter, the cursor and the page
+limit in SQL, so its rows could leave out that child. Its relay row then
+showed under `?status=PendingStart`, or a second time on a later page. Each
+relay row that the rows do not name now asks the target shard for its
+child, as the deep read and the SQLite read drop it. The SQLite twin
+`a_status_filter_selects_the_pending_cross_slot_starts` now holds both rows
+in place and reads the filters, the unfiltered read and every page. The
+Postgres twin `a_status_filter_selects_the_pending_cross_shard_starts` reads
+the same window. Two slot tests cover each other file that lists a child
+for the scrub of its relay row:
+`an_erasure_scrubs_a_relay_row_of_a_child_of_a_trigger_target` and
+`an_erasure_scrubs_a_grandchild_relay_row_in_the_control_file`. The
+Postgres twin of the first is
+`erasing_a_source_scrubs_a_relay_spec_of_a_child_of_its_trigger_target`.
