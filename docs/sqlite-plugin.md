@@ -2041,6 +2041,15 @@ reads merge the files and name the diverged queues and pairs.
   workflow task needs none. The frozen defaults include the rate and burst
   of a rate limit and the result cap. The driver adds the bucket with that
   rate, and the task row keeps the cap across a restart.
+- A remote local body runs only after the driver admits it, as an inline
+  cycle commits the batch before the body. The decider of the first
+  decision runs no body of a fresh local activity. The driver settles the
+  batch under the history caps, so a batch at a cap fails the run before
+  any body runs, with the event, error, dead letter and metrics of an
+  inline cycle. The next decision admits the body, with the room of the
+  caps of its batch. The decider stops at the attempt whose commit reaches
+  a cap. Each local activity on the market costs one more decision.
+  Postgres runs each local activity inline, so it has no such step.
 - The first deadline of the run, the run deadline or the chain deadline,
   bounds each remote local attempt, as it bounds an inline one. A recorded
   fork runs no remote local body that its record cannot serve. The decider
@@ -2069,6 +2078,20 @@ reads merge the files and name the diverged queues and pairs.
   an outbox outcome. So no foreign event runs the body twice. Postgres
   re-drives a task when a foreign append takes the event id of a local
   attempt, and the re-drive runs the body again. That is a Postgres gap.
+- A verdict row goes only once its decision no longer waits. A settle that
+  fails keeps the decision, and the row stays `DONE`. The next sync gives
+  the same verdict again, so the drive publishes no fresh decision. A
+  failure after the batch commits makes the retry append only the local
+  attempts that history lacks. A verdict of a paused run keeps its row the
+  same way until the resume. A fault that never ends keeps the run where
+  it is, as an inline cycle with the same fault stays, until an operator
+  closes the run.
+- A restarted driver adopts each claimed or posted decision row of its
+  file. It publishes no fresh decision of that tail, so no second claim
+  runs the body, and the posted verdict settles. A row of an older tail,
+  or of a closed run, goes. Postgres differs: a failed commit of a
+  workflow task completion leaves the task to its lease, and the next
+  claim runs the local body again.
 - A decision runs in the fleet scope of the file of its run. So a local
   activity of a remote cycle sees its tenant or slot through
   `HarvestTenant::current()`, as an inline one does.
@@ -2086,9 +2109,7 @@ reads merge the files and name the diverged queues and pairs.
   driver. A driver that does not register the child type fails the cycle.
   A session of a run that the driver may not run waits, because a session
   task never leaves its file. A remote local activity stages no write
-  ledger rows. A remote local body runs before the driver checks the
-  history caps of its batch. A batch that reaches a cap still fails the
-  run, but the body has run. A verdict of an older decider carries no rate.
+  ledger rows. A verdict of an older decider carries no rate.
   A driver that does not register the activity then adds no bucket, so each
   remote start of it takes no token.
 - `POST /admin/build-routing/retire` counts the open runs and the pending

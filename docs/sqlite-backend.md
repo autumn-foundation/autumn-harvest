@@ -1054,9 +1054,21 @@ the run bounds each remote local attempt, as it bounds an inline attempt.
 That is the run deadline or the chain deadline. A recorded fork runs no
 local body that its record cannot serve. The decider applies the refusal
 rule of the settle to the history of the decision, before the body runs.
-Gap: the decider runs a local body before the driver checks the history
-caps of its batch. A batch that reaches a cap still fails the run, but the
-body has run. An inline cycle checks the caps first.
+A local body runs only after the driver admits it. An inline cycle commits
+the batch of a local activity under the history caps, then runs the body.
+The market splits the same steps over two decisions. The decider of the
+first decision runs no body of a fresh local activity. The driver settles
+the batch with the caps of an inline cycle, so a batch at a cap fails the
+run before any body runs. The event, the error, the dead letter and the
+metrics are those of an inline cycle. A batch that commits admits the body,
+and the next decision names it. Its decider runs the attempts of that
+activity, and the settle appends them under the caps of the batch. The
+admission holds the room of those caps, so the decider stops at the attempt
+whose commit reaches a cap. No next attempt runs, as inline. Each local
+activity on the market costs one more decision than inline. Postgres runs
+each local activity inline, so it has no such step.
+A verdict that ends its run records the duration, the history size and the
+terminal of an inline end. The duration is the wall time of the settle.
 `apply_remote_decision` appends them, so the driver needs no registration
 of either. The settle reads the clock of the driver, so a timer of the
 verdict counts from the settle. A suspended verdict that appends nothing
@@ -4067,6 +4079,25 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   activity before its body runs. A foreign append that takes the event id
   of a later attempt makes the task re-drive, and the re-drive runs the
   body again. This is a Postgres gap. SQLite keeps the attempts.
+- **A verdict waits until its settle commits.** The driver keeps the
+  decision of a verdict whose settle fails, such as on a full disk. The
+  drive then publishes no fresh decision, and the same verdict settles on
+  the next try. A failure after the batch commits leaves the batch stored.
+  The retry then appends only the local attempts that history lacks, with
+  the caps of the first try. A fault that never ends keeps the run where
+  it is, as an inline cycle with the same fault stays. Each try fails
+  again, and an operator close ends the wait. A verdict for a paused run
+  keeps its decision the same way.
+- **A restart keeps a posted verdict.** The decisions of a driver live in
+  its memory, but the market row of a claimed or posted decision outlives
+  the process. A restarted driver adopts the decision of that row, see
+  `SqliteRuntime::adopt_remote_decision`. It publishes no fresh decision of
+  that tail, so no second claim runs the body. A row of an older tail, or
+  of a closed run, is not adopted and goes.
+- **Postgres differs on a failed commit.** A Postgres worker runs a local
+  activity inline. A failed commit of its workflow task completion leaves
+  the task to its lease, and the next claim runs the body again. SQLite
+  keeps the verdict and runs the body once.
 - **A decision of a dead claimant returns.** The sweep returns it as it
   returns an activity claim. At the poison-pill threshold the driver fails
   the run as a poison pill, with a dead letter, as the Postgres reclaimer

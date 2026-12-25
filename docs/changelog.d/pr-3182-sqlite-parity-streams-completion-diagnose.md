@@ -2342,6 +2342,35 @@ beat. So Postgres has no such pause. Tests:
 `a_hung_beat_write_does_not_stop_the_work` and
 `a_lost_beat_ends_the_work`.
 
+**A remote verdict waits until its settle commits.** The driver took the
+decision of a verdict before the settle committed. A transient error then
+lost the verdict, and the next drive published a fresh decision. Its
+claimant ran the local body again. A verdict of a paused run lived only
+in driver memory, so a restart in the pause lost it too. The driver now
+keeps the decision until the settle commits, and the market keeps the
+`DONE` row while the decision waits. A failure after the batch commits
+makes the retry append only the missing local attempts. A restarted
+driver adopts each claimed or posted decision row of its file, and it
+publishes no fresh decision of that tail. A Postgres worker leaves a
+failed completion to its lease, so the next claim runs the local body
+again. Tests: the `remote_decision_settle_retry` module of the SQLite
+`integration` suite and the plugin `market::settle_retry_tests` module.
+
+**A remote local body runs only after the driver admits it.** The decider
+of a remote decision ran a local body before the driver checked the
+history caps of its batch. A batch at a cap then failed the run, and the
+side effect of the body had no record. An inline cycle commits the batch
+under the caps first. The market now splits the same steps over two
+decisions. The decider of the first decision runs no body of a fresh local
+activity, and the driver settles the batch with the caps of an inline
+cycle. The next decision admits the body, with the room of those caps. So
+the decider also stops at the attempt whose commit reaches a cap. A remote
+verdict that ends its run now records the cycle metrics of an inline end.
+Postgres runs each local activity inline. Tests: the
+`remote_decision_caps` module of the SQLite `integration` suite, beside
+the Postgres `local_activity_retries_stop_when_hard_cap_is_reached` and
+`child_hard_cap_dlq_notifies_parent_and_stops_inline_growth`.
+
 **An erasure reaches a child whose result was delivered.** An erasure of
 a parent found a child in another slot file only through its relay row.
 The relay deletes that row when it delivers the result of the child. So

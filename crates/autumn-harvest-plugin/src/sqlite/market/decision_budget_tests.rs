@@ -109,7 +109,8 @@ fn drive(mut rt: SqliteRuntime) -> mpsc::Sender<Command> {
             match command {
                 Command::Run(job) => job(&mut rt),
                 Command::ApplyRemoteDecision { verdict, reply } => {
-                    let _ = reply.send(rt.apply_remote_decision(verdict).await);
+                    let _ =
+                        reply.send(super::super::driver::apply_decision(&mut rt, verdict).await);
                 }
                 _ => {}
             }

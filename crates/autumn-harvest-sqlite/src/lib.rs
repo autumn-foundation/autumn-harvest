@@ -1179,7 +1179,7 @@ pub use crate::fleet_occupancy::{
     FleetOccupancy, ProbeScope, RemoteScheduleQueue, SlotFileOccupancy,
 };
 pub use crate::history_cache::DEFAULT_HISTORY_CACHE_BYTES;
-pub use crate::history_cap::HistoryCapReason;
+pub use crate::history_cap::{CapRoom, HistoryCapReason};
 pub use crate::history_export::{
     HistoryExportFilter, HistoryExportRow, HistorySampleFilter, HistorySampleRow,
 };
@@ -1205,7 +1205,9 @@ pub use crate::pause::PauseState;
 pub use crate::payload_scope::{PayloadRefScope, PayloadScopeError, PayloadScopeFuture};
 pub use crate::query::{DEFAULT_QUERY_TIMEOUT, ReplayInput};
 pub use crate::rate_limit_admin::{RateLimitBucketRow, RatePacing};
-pub use crate::remote_decision::{DECISION_BEAT_INTERVAL, RemoteDecision, RemoteVerdict};
+pub use crate::remote_decision::{
+    AdmittedLocal, DECISION_BEAT_INTERVAL, RemoteDecision, RemoteVerdict,
+};
 pub use crate::remote_task::{
     RemoteAdmission, RemoteAdmit, RemoteKey, RemoteLlmBudget, RemoteLlmCall, RemoteResult,
     RemoteRunning, RemoteTask,

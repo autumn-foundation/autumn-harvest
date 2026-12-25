@@ -7,7 +7,7 @@ use autumn_harvest::{ExecutionId, WorkflowEvent};
 use serde_json::Value;
 
 use crate::error::{SqliteError, SqliteResult};
-use crate::history_cap::CapCheck;
+use crate::history_cap::{CapCheck, CapRoom};
 use crate::remote_decision::{RecordedAttempt, RecordedLocal};
 use crate::remote_task::RemoteLlmCall;
 use crate::{store, worker};
@@ -289,16 +289,22 @@ enum AttemptEnd {
 /// ends the run `TIMED_OUT`. The serving process holds no write ledger of the
 /// file, so an attempt stages no write. `queue` is the queue of the run. A
 /// panic counter names it, as the counter of an inline attempt does.
+///
+/// `room` is the room of the caps that the attempts commit under. The
+/// attempts stop at the attempt whose commit reaches a cap, because the
+/// settle ends the run there. An inline drive stops at the same attempt.
 pub(super) async fn record_local_attempts(
     exec: ExecutionId,
     (owner, queue): (&worker::RunOwner<'_>, &str),
     spec: &ActivitySpec,
     run: &worker::LocalRun,
-    deadline_at: Option<i64>,
+    (deadline_at, room): (Option<i64>, Option<&CapRoom>),
     now: &(dyn Fn() -> i64 + Send + Sync),
 ) -> RecordedLocal {
     let mut previous_failure = run.last_error.clone();
     let mut attempts = Vec::new();
+    // The events that the recorded attempts add to the history.
+    let mut added = 0_u64;
     for attempt in run.failed_attempts.saturating_add(1)..=run.max_attempts() {
         let left = match deadline_at {
             Some(at) if now() >= at => break,
@@ -333,6 +339,12 @@ pub(super) async fn record_local_attempts(
         });
         // Only a failure with no backoff runs the next attempt at once.
         if !backoff.is_some_and(|delay| delay.is_zero()) {
+            break;
+        }
+        // The commit of this attempt reaches a cap, so the settle ends the
+        // run there. An inline drive runs no next attempt, so none runs here.
+        added = added.saturating_add(u64::try_from(events.len()).unwrap_or(u64::MAX));
+        if room.is_some_and(|room| room.reached_after(added, "").is_some()) {
             break;
         }
     }

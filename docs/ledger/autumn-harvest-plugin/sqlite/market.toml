@@ -72,6 +72,20 @@ kind = ["read"]
 tables = ["harvest_fleet_tasks"]
 measured = "unmeasured"
 
+["Market::claimed_decisions"]
+driver = "per_tick"
+backend = ["postgres", "sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["Market::decision_of"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
 ["Market::running_rows"]
 driver = "per_tick"
 backend = ["postgres", "sqlite"]

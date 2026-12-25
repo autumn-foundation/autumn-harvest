@@ -177,15 +177,60 @@ impl<'a> CapCheck<'a> {
         exec: ExecutionId,
         extra: u64,
     ) -> SqliteResult<Option<HistoryCapReason>> {
+        Ok(self
+            .room(conn, exec)?
+            .reached_after(extra, self.workflow_type))
+    }
+
+    /// The count and the bytes that this check reads in `conn` now, with
+    /// its caps.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error if the stored rows cannot be read.
+    pub fn room(&self, conn: &Connection, exec: ExecutionId) -> SqliteResult<CapRoom> {
         let (next_seq, added) =
             store::stored_tail(conn, exec, self.base.next_seq, self.counted_below)?;
-        let count = u64::try_from(next_seq).unwrap_or(0).saturating_add(extra);
-        Ok(breach(
-            self.policy,
-            count,
-            self.base.bytes.saturating_add(added),
-            self.workflow_type,
-        ))
+        Ok(CapRoom {
+            event_cap: self.policy.event_hard_cap(),
+            byte_cap: self.policy.byte_hard_cap(),
+            count: u64::try_from(next_seq).unwrap_or(0),
+            bytes: self.base.bytes.saturating_add(added),
+        })
+    }
+}
+
+/// What one [`CapCheck`] reads: its caps, the stored event count and the
+/// stored bytes that count toward the byte cap.
+///
+/// The driver of a remote decision freezes it into the decision. The
+/// decider runs the attempts of a local activity, and it reads no file. It
+/// stops at the attempt whose commit reaches a cap, as an inline drive
+/// stops. Both use [`Self::reached_after`], so both apply one rule.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapRoom {
+    /// The event cap. `None` is unlimited.
+    pub event_cap: Option<u64>,
+    /// The byte cap. `None` is unlimited.
+    pub byte_cap: Option<u64>,
+    /// The stored event count.
+    pub count: u64,
+    /// The stored bytes that count toward the byte cap.
+    pub bytes: u64,
+}
+
+impl CapRoom {
+    /// The cap reached once `extra` more events are stored, if any. An
+    /// event of a decision adds no counted bytes, so `extra` adds only to
+    /// the count.
+    #[must_use]
+    pub fn reached_after(&self, extra: u64, workflow_type: &str) -> Option<HistoryCapReason> {
+        breach_of(
+            (self.event_cap, self.byte_cap),
+            self.count.saturating_add(extra),
+            self.bytes,
+            workflow_type,
+        )
     }
 }
 
@@ -200,7 +245,23 @@ pub fn breach(
     bytes: u64,
     workflow_type: &str,
 ) -> Option<HistoryCapReason> {
-    if let Some(cap) = policy.event_hard_cap()
+    breach_of(
+        (policy.event_hard_cap(), policy.byte_hard_cap()),
+        count,
+        bytes,
+        workflow_type,
+    )
+}
+
+/// The cap of `(event_cap, byte_cap)` that `count` events or `bytes` stored
+/// bytes reach, if any. See [`breach`].
+fn breach_of(
+    (event_cap, byte_cap): (Option<u64>, Option<u64>),
+    count: u64,
+    bytes: u64,
+    workflow_type: &str,
+) -> Option<HistoryCapReason> {
+    if let Some(cap) = event_cap
         && count >= cap
     {
         return Some(HistoryCapReason::HistoryCapExceeded {
@@ -209,7 +270,7 @@ pub fn breach(
             workflow_type: workflow_type.to_string(),
         });
     }
-    if let Some(cap) = policy.byte_hard_cap()
+    if let Some(cap) = byte_cap
         && bytes >= cap
     {
         return Some(HistoryCapReason::HistoryBytesCapExceeded {

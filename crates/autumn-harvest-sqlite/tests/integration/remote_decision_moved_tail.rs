@@ -1,10 +1,11 @@
 //! A foreign event that lands while a decision with a local activity is out.
 //!
 //! A decision of a run of an unserved queue reads the stored history. The
-//! serving process then runs the local activity of the batch. Meanwhile
-//! another writer can append to the run: an update, a remote activity
-//! result, a child result, an external outcome, an operator action. The
-//! verdict then reports a body that ran on a tail that moved.
+//! driver commits the batch, and the serving process of the next decision
+//! runs the body of the local activity. Meanwhile another writer can append
+//! to the run: an update, a remote activity result, a child result, an
+//! external outcome, an operator action. The verdict then reports a body
+//! that ran on a tail that moved.
 //!
 //! Each test makes one such writer append before the verdict settles. The
 //! local body must run exactly once, and the history must replay with
@@ -13,7 +14,9 @@
 //! A local activity never shares a batch with a durable await, as on
 //! Postgres. An external activity must be alone in its batch. So an await
 //! outcome or an external completion cannot land while a local decision is
-//! out. A race leaves its losers open, so the activity and child cases race.
+//! out. The activity and child cases race. The settle of the scheduling
+//! batch cancels the race losers before the body runs, as an inline cycle
+//! does. So a result of a loser lands nothing.
 #![allow(
     clippy::used_underscore_binding,
     reason = "the workflow macro reads the unused input of a body"
@@ -32,7 +35,7 @@ use autumn_harvest::shard::ShardRouter;
 use autumn_harvest::types::ShardId;
 use autumn_harvest_sqlite::{
     FleetOccupancy, RemoteAdmit, RemoteDecision, RemoteResult, RunState, SlotFileOccupancy,
-    SqliteRuntime, StartOptions,
+    SqliteError, SqliteRuntime, StartOptions,
 };
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -265,8 +268,9 @@ async fn park_on_go(rt: &mut SqliteRuntime, far: &mut SqliteRuntime, exec: Execu
     assert!(rt.apply_remote_decision(verdict).await.unwrap());
 }
 
-/// Send `go`, publish the decision that runs the local activity, and
-/// decide it. The body runs here, once. The verdict waits for its settle.
+/// Send `go`, settle the decision that schedules the local activity, then
+/// decide the next decision, which runs the body. The body runs here,
+/// once. The verdict waits for its settle.
 async fn decided_with_go(
     rt: &mut SqliteRuntime,
     far: &mut SqliteRuntime,
@@ -274,7 +278,14 @@ async fn decided_with_go(
     key: &str,
 ) -> autumn_harvest_sqlite::RemoteVerdict {
     rt.send_signal(exec, "go", json!(1)).unwrap();
+    // The first decision schedules the local activity, and no body runs.
+    // The driver admits the body, and the next decision runs it.
+    let scheduling = published(rt, exec).await;
+    let verdict = far.decide_remote(&scheduling).await;
+    assert_eq!(bodies(key), 0, "the batch commits first: {verdict:?}");
+    assert!(rt.apply_remote_decision(verdict).await.unwrap());
     let out = published(rt, exec).await;
+    assert!(out.admitted_local.is_some(), "{out:?}");
     let verdict = far.decide_remote(&out).await;
     assert_eq!(bodies(key), 1, "the decider ran the body: {verdict:?}");
     assert!(verdict.cycle.ran_a_local_body(), "{verdict:?}");
@@ -441,7 +452,9 @@ async fn a_signal_after_the_body_ran_keeps_its_attempts() {
 }
 
 // A remote activity of the run completes while the decision is out. The
-// verdict settles after its result. This is the case of the tracked item.
+// settle of the scheduling batch cancelled that race loser before the body
+// ran, as an inline cycle cancels it. So its result lands nothing, and the
+// verdict of the body still settles once.
 #[tokio::test]
 async fn a_remote_activity_result_while_a_local_decision_is_out_keeps_its_attempts() {
     let dir = tempfile::tempdir().unwrap();
@@ -454,9 +467,10 @@ async fn a_remote_activity_result_while_a_local_decision_is_out_keeps_its_attemp
     let verdict = decided_with_go(&mut rt, &mut far, exec, key).await;
 
     assert!(
-        rt.apply_remote_result(&remote_result(&task, json!(7)))
+        !rt.apply_remote_result(&remote_result(&task, json!(7)))
             .await
-            .unwrap()
+            .unwrap(),
+        "the loser was cancelled before the body ran"
     );
     let state = settle_once_and_replay(
         &mut rt,
@@ -473,8 +487,10 @@ async fn a_remote_activity_result_while_a_local_decision_is_out_keeps_its_attemp
     );
 }
 
-// An operator fails the running remote activity while the decision is
-// out. The verdict settles after the failure.
+// An operator fails the remote activity while the decision is out. The
+// settle of the scheduling batch cancelled that race loser before the body
+// ran, as an inline cycle cancels it. So the failure is refused, and the
+// verdict of the body still settles once.
 #[tokio::test]
 async fn an_operator_activity_failure_while_a_local_decision_is_out_keeps_its_attempts() {
     let dir = tempfile::tempdir().unwrap();
@@ -487,7 +503,13 @@ async fn an_operator_activity_failure_while_a_local_decision_is_out_keeps_its_at
     let verdict = decided_with_go(&mut rt, &mut far, exec, key).await;
 
     let task_id: uuid::Uuid = task.task_id.parse().unwrap();
-    rt.fail_activity_now(exec, task_id, Some("oncall")).unwrap();
+    let refused = rt
+        .fail_activity_now(exec, task_id, Some("oncall"))
+        .unwrap_err();
+    assert!(
+        matches!(&refused, SqliteError::ActivityTaskConflict(message) if message.contains("CANCELLED")),
+        "{refused}"
+    );
     let state = settle_once_and_replay(
         &mut rt,
         &mut far,
@@ -534,8 +556,10 @@ async fn a_due_timer_while_a_local_decision_is_out_keeps_its_attempts() {
     );
 }
 
-// A child of the run ends while the decision is out. Its result lands in
-// the parent history, and the verdict settles after it.
+// The child of the run lost its race, and the decision of the body is
+// out. The settle of the scheduling batch cancelled the child before the
+// body ran, as an inline cycle cancels it. So the child takes no signal,
+// and the verdict of the body still settles once.
 #[tokio::test]
 async fn a_child_result_while_a_local_decision_is_out_keeps_its_attempts() {
     let dir = tempfile::tempdir().unwrap();
@@ -555,9 +579,11 @@ async fn a_child_result_while_a_local_decision_is_out_keeps_its_attempts() {
         .expect("the first decision starts the child");
     let verdict = decided_with_go(&mut rt, &mut far, exec, key).await;
 
-    rt.send_signal(child, "done", json!(3)).unwrap();
-    let ended = decide_to_the_end(&mut rt, &mut far, child).await;
-    assert!(matches!(ended, RunState::Completed(_)), "{ended:?}");
+    let refused = rt.send_signal(child, "done", json!(3)).unwrap_err();
+    assert!(
+        matches!(&refused, SqliteError::WorkflowNotRunning { state, .. } if state == "CANCELLED"),
+        "{refused}"
+    );
     let state = settle_once_and_replay(
         &mut rt,
         &mut far,
