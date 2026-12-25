@@ -2846,7 +2846,7 @@ async fn a_batch_signal_reaches_the_migrated_copy_not_the_sealed_source() {
 
 /// Mark `exec_id` `COMPLETED` on `conn`.
 async fn complete(conn: &mut AsyncPgConnection, exec_id: ExecutionId) {
-    diesel::sql_query(
+    let rows = diesel::sql_query(
         "UPDATE harvest_workflow_executions SET state = 'COMPLETED', completed_at = now() \
           WHERE id = $1",
     )
@@ -2854,17 +2854,20 @@ async fn complete(conn: &mut AsyncPgConnection, exec_id: ExecutionId) {
     .execute(conn)
     .await
     .expect("complete the run");
+    assert_eq!(rows, 1, "complete must update the row of {exec_id}");
 }
 
 /// Make `parent` the parent of the row of `child` on `conn`, as the relay
 /// creates a cross-shard child.
 async fn set_parent(conn: &mut AsyncPgConnection, child: ExecutionId, parent: ExecutionId) {
-    diesel::sql_query("UPDATE harvest_workflow_executions SET parent_id = $2 WHERE id = $1")
-        .bind::<diesel::sql_types::Uuid, _>(child.as_uuid())
-        .bind::<diesel::sql_types::Uuid, _>(parent.as_uuid())
-        .execute(conn)
-        .await
-        .expect("set the parent");
+    let rows =
+        diesel::sql_query("UPDATE harvest_workflow_executions SET parent_id = $2 WHERE id = $1")
+            .bind::<diesel::sql_types::Uuid, _>(child.as_uuid())
+            .bind::<diesel::sql_types::Uuid, _>(parent.as_uuid())
+            .execute(conn)
+            .await
+            .expect("set the parent");
+    assert_eq!(rows, 1, "set_parent must update the row of {child}");
 }
 
 /// The start event of `child` in the history of its parent.
@@ -2879,8 +2882,10 @@ fn child_started(child: ExecutionId) -> WorkflowEvent {
 /// A rebalance moved a cross-shard child off the shard that its id
 /// encodes. That shard keeps a sealed copy, which reads as terminal. The
 /// erasure of the parent lets the live copy answer the gate. It erases the
-/// live copy, then scrubs the sealed copy. SQLite has no rebalance, so this
-/// test has no twin.
+/// live copy, then scrubs the sealed copy. The rebalancer moves only root
+/// runs, so the test adds the parent link after the move. This exercises
+/// the defensive forward path. SQLite has no rebalance, so this test has no
+/// twin.
 #[tokio::test]
 async fn erasing_a_parent_reaches_the_live_copy_of_a_rebalanced_child() {
     let shards = setup_three_shards().await;
@@ -2896,7 +2901,6 @@ async fn erasing_a_parent_reaches_the_live_copy_of_a_rebalanced_child() {
     complete(&mut parent_conn, parent).await;
     let mut origin = connect(&shards.urls[1]).await;
     insert_execution_with_id(&mut origin, "entity_flow", "moved-child", child, TARGET).await;
-    set_parent(&mut origin, child, parent).await;
     append_history(
         &mut origin,
         child,
@@ -2910,10 +2914,16 @@ async fn erasing_a_parent_reaches_the_live_copy_of_a_rebalanced_child() {
     )
     .await;
     park_on_timer(&mut origin, child).await;
-    migrate_execution(&shards.pool, child, TARGET, THIRD, &codecs())
+    let moved = migrate_execution(&shards.pool, child, TARGET, THIRD, &codecs())
         .await
         .expect("migrate the child");
+    assert!(
+        matches!(moved, MigrationOutcome::Migrated { .. }),
+        "{moved:?}"
+    );
+    set_parent(&mut origin, child, parent).await;
     let mut live = connect(&shards.urls[2]).await;
+    set_parent(&mut live, child, parent).await;
     complete(&mut live, child).await;
 
     let outcome = autumn_harvest::erase::erase_workflow_payloads_all_residences(
@@ -2951,9 +2961,13 @@ async fn erasing_a_parent_reaches_the_live_copy_of_a_rebalanced_child() {
 async fn erasing_a_rebalanced_parent_reaches_its_child_on_the_shard_of_its_id() {
     let shards = setup_two_shards().await;
     let parent = quiescent_fixture(&shards, "moved-parent").await;
-    migrate_execution(&shards.pool, parent, SOURCE, TARGET, &codecs())
+    let moved = migrate_execution(&shards.pool, parent, SOURCE, TARGET, &codecs())
         .await
         .expect("migrate the parent");
+    assert!(
+        matches!(moved, MigrationOutcome::Migrated { .. }),
+        "{moved:?}"
+    );
     let child = ExecutionId::new_for_shard(SOURCE);
     let mut source = shards.source().await;
     insert_execution_with_id(&mut source, "entity_flow", "pinned-child", child, SOURCE).await;
