@@ -652,6 +652,9 @@ async fn ownership_without_a_harvest_replica_warns_at_boot() {
 #[path = "sqlite_plugin_fleet_takeover/gates.rs"]
 mod gates;
 
+#[path = "sqlite_plugin_fleet_takeover/host_writes.rs"]
+mod host_writes;
+
 #[path = "sqlite_plugin_fleet_takeover/retention.rs"]
 mod retention;
 
