@@ -32,6 +32,7 @@ use super::local_activity::record_local_attempts;
 use super::outcome::RunState;
 use super::schedule_activity::{ScheduleCall, frozen_activity};
 use super::support::drive_span_meta;
+use super::task_timeout::under_budget;
 
 /// What a decision read: the tail seq, the planned events and the cancel
 /// request. A verdict applies only while the run still shows all three.
@@ -97,9 +98,16 @@ impl Decisions {
             .find(|outstanding| outstanding.decision.decision_id == decision_id)
     }
 
+    /// The waiting decision with the id `decision_id`, to change.
+    pub(super) fn waiting_mut(&mut self, decision_id: &str) -> Option<&mut Outstanding> {
+        self.outstanding
+            .values_mut()
+            .find(|outstanding| outstanding.decision.decision_id == decision_id)
+    }
+
     /// Remove and return the waiting decision with the id `decision_id`.
     /// A decision that a fresh one replaced is no longer waiting.
-    fn take(&mut self, decision_id: &str) -> Option<Outstanding> {
+    pub(super) fn take(&mut self, decision_id: &str) -> Option<Outstanding> {
         let exec = self.waiting(decision_id)?.decision.exec_id;
         self.outstanding.remove(&exec)
     }
@@ -163,9 +171,22 @@ struct DecidedRemote<'a> {
 /// One published decision that waits for its verdict.
 pub(super) struct Outstanding {
     /// The published decision.
-    decision: RemoteDecision,
+    pub(super) decision: RemoteDecision,
     /// What the decision read.
     key: DecisionKey,
+    /// The last write of the claimant that the driver saw, and the clock of
+    /// the driver when it saw that write first.
+    pub(super) beat: Option<Beat>,
+}
+
+/// One sighting of the last write of a claimant to its decision claim.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Beat {
+    /// The last write of the claimant, as the market row holds it.
+    pub(super) beat: i64,
+    /// The clock of the driver at the first sighting of `beat`, in epoch
+    /// milliseconds.
+    pub(super) seen_at: i64,
 }
 
 /// The planned events and the cancel request that a settle applies.
@@ -381,12 +402,17 @@ impl SqliteRuntime {
             context_shard: self.id_mint().context_shard(),
             published_at,
             builds,
-            task_budget_ms: None,
+            task_budget_ms: Some(self.published_task_budget_ms()),
         };
         self.remote_decisions.outbox.push(decision.clone());
-        self.remote_decisions
-            .outstanding
-            .insert(exec, Outstanding { decision, key });
+        self.remote_decisions.outstanding.insert(
+            exec,
+            Outstanding {
+                decision,
+                key,
+                beat: None,
+            },
+        );
         Ok(RunState::WaitingDelivery)
     }
 
@@ -486,14 +512,22 @@ impl SqliteRuntime {
                     keep: false,
                     counted: None,
                 };
-                let cycle = boxed(|| self.cold_cycle(drive)).await;
-                let decided = DecidedRemote {
-                    decision,
-                    input: &plain_input,
-                    headers: &headers,
-                    fork,
-                };
-                boxed(|| self.record_remote_steps(decided, cycle)).await
+                // The budget bounds the poll of the body, on the clock of
+                // this process. So no time in the market or on the network
+                // counts, as a Postgres worker measures its own dispatch.
+                let budget = self.remote_task_budget(decision);
+                match under_budget(budget, boxed(|| self.cold_cycle(drive))).await {
+                    Ok(cycle) => {
+                        let decided = DecidedRemote {
+                            decision,
+                            input: &plain_input,
+                            headers: &headers,
+                            fork,
+                        };
+                        boxed(|| self.record_remote_steps(decided, cycle)).await
+                    }
+                    Err(cut) => WireCycle::cut(cut),
+                }
             }
             None => WireCycle::task_failed(format!(
                 "workflow type {} is not registered on this worker",
@@ -684,7 +718,7 @@ impl SqliteRuntime {
         };
         record_local_attempts(
             decision.exec_id,
-            &owner,
+            (&owner, &decision.queue),
             spec,
             &run,
             decision.attempt_deadline(),
@@ -711,6 +745,11 @@ impl SqliteRuntime {
         };
         // The decision names the run. A verdict field never does.
         let exec = outstanding.decision.exec_id;
+        if let Some(budget) = verdict.cycle.cut_budget() {
+            return self.settle_remote_cut(&outstanding.decision, budget);
+        }
+        // The body ended within its budget, so its run has no strike.
+        self.clear_task_timeout_strikes(exec);
         let now_fn = self.now_fn.clone();
         let failure_now = move || now_fn().as_millisecond();
         let cycle = remote_wire::open_cycle(&self.payload_codecs, verdict.cycle);
@@ -754,7 +793,7 @@ impl SqliteRuntime {
             self.remote_decisions.held.insert(exec, held);
             return Ok(None);
         }
-        let Outstanding { decision, key } = outstanding;
+        let Outstanding { decision, key, .. } = outstanding;
         if row.state != "RUNNING" || !self.decides_elsewhere(&row.config)? {
             return Ok(None);
         }
@@ -907,31 +946,14 @@ impl SqliteRuntime {
         if let Err(error) = self.forget_closed_decisions() {
             tracing::warn!(%error, "harvest-sqlite cannot read the runs of its decisions");
         }
-        let Some(outstanding) = self.remote_decisions.waiting(&key.task_id) else {
+        let Some(outstanding) = self.remote_decisions.waiting_mut(&key.task_id) else {
             return false;
         };
+        // The next claim of the decision starts its own window.
+        outstanding.beat = None;
         let decision = outstanding.decision.clone();
         self.remote_decisions.outbox.push(decision);
         true
-    }
-
-    /// Whether the claim of the decision of `key` shows no sign of life
-    /// for too long. `beat` is the last write of the claimant to its claim.
-    pub fn remote_decision_stalled(&mut self, key: &RemoteKey, beat: i64) -> bool {
-        let _ = (key, beat);
-        false
-    }
-
-    /// Cut the stalled decision of `key`, as the drive cuts a decision past
-    /// its budget.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SqliteError::WorkflowTaskTimedOut`](crate::SqliteError::WorkflowTaskTimedOut)
-    /// for a cut under the strike threshold, or a persistence error.
-    pub fn cut_stalled_remote_decision(&mut self, key: &RemoteKey) -> SqliteResult<bool> {
-        let _ = key;
-        Ok(false)
     }
 
     /// Fail the run of the decision of `key` as a poison pill, with its

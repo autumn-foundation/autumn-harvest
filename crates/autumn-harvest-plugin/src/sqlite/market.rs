@@ -68,7 +68,7 @@ use autumn_harvest::poison_pill::{OrphanClaim, OrphanWitness, ReclaimAction, qua
 use autumn_harvest_sqlite::remote_wire;
 use autumn_harvest_sqlite::{
     ContextFn, RemoteAdmission, RemoteAdmit, RemoteDecision, RemoteKey, RemoteResult,
-    RemoteRunning, RemoteTask, RemoteVerdict, SqliteRuntime,
+    RemoteRunning, RemoteTask, RemoteVerdict, SqliteError, SqliteRuntime,
 };
 use autumn_web::db::RuntimeConnection;
 use diesel::sql_types::{BigInt, Integer, Nullable, Text};
@@ -857,6 +857,9 @@ impl Market {
                     self.expire(row, own).await?;
                 }
                 Some(row) if row.state == "PENDING" => self.refresh_builds(row, remote).await?,
+                Some(row) if row.kind == DECISION && row.state == "RUNNING" => {
+                    self.watch_decision(row, own).await?;
+                }
                 Some(row) => self.settle(row, own).await?,
                 None if now.saturating_sub(remote.published_at) > grace => {
                     let key = remote.key.clone();
@@ -1027,6 +1030,43 @@ impl Market {
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    /// Cut the claimed decision `row` through the driver `own`, when its
+    /// claim shows no sign of life for twice its budget.
+    ///
+    /// The driver judges the beat of the row on its own clock. The withdraw
+    /// comes first, fenced on the beat that the driver saw. So a claim that
+    /// beat since then stays, and the late verdict of a withdrawn claim
+    /// finds no row. The cut then settles with the rule of an inline cut.
+    async fn watch_decision(
+        &self,
+        row: &Row,
+        own: &mpsc::WeakSender<Command>,
+    ) -> Result<(), String> {
+        let key = row.key();
+        let probe = key.clone();
+        let beat = row.updated_at;
+        let stalled = ask_on(own, move |runtime| {
+            Ok(runtime.remote_decision_stalled(&probe, beat))
+        })
+        .await;
+        if stalled != Some(true) || !self.withdraw_stalled(row).await? {
+            return Ok(());
+        }
+        tracing::warn!(
+            decision = %row.task_id,
+            claimant = row.claimant.as_deref().unwrap_or_default(),
+            "a remote decision claim stalled; the driver cut it"
+        );
+        run_on(own, move |runtime| {
+            match runtime.cut_stalled_remote_decision(&key) {
+                Err(SqliteError::WorkflowTaskTimedOut { .. }) => Ok(true),
+                other => other,
+            }
+        })
+        .await;
         Ok(())
     }
 
@@ -1408,15 +1448,37 @@ impl Market {
     /// Write a sign of life to the decision claim `claim`. Returns `false`
     /// when the claim is no longer current.
     async fn beat_decision(&self, claim: &DecisionClaim) -> Result<bool, String> {
-        let _ = claim;
-        Ok(false)
+        let sql = format!("UPDATE harvest_fleet_tasks SET updated_at = ? WHERE {FENCE}");
+        let query = diesel::sql_query(sql)
+            .into_boxed::<autumn_web::db::RuntimeBackend>()
+            .bind::<BigInt, _>(now_ms());
+        let mut conn = self.conn().await?;
+        let changed = fenced(query, &claim.fence())
+            .execute(&mut conn)
+            .await
+            .map_err(|error| format!("task market decision beat: {error}"))?;
+        Ok(changed > 0)
     }
 
     /// Delete the claimed decision `row` while its last write is still the
     /// write that the driver saw. Returns `false` when the claim moved.
     async fn withdraw_stalled(&self, row: &Row) -> Result<bool, String> {
-        let _ = row;
-        Ok(false)
+        let claimant = row.claimant.clone().unwrap_or_default();
+        let fence = ClaimFence {
+            target_key: &row.target_key,
+            key: row.key(),
+            claimant: &claimant,
+        };
+        let sql = format!("DELETE FROM harvest_fleet_tasks WHERE updated_at = ? AND {FENCE}");
+        let query = diesel::sql_query(sql)
+            .into_boxed::<autumn_web::db::RuntimeBackend>()
+            .bind::<BigInt, _>(row.updated_at);
+        let mut conn = self.conn().await?;
+        let changed = fenced(query, &fence)
+            .execute(&mut conn)
+            .await
+            .map_err(|error| format!("task market withdraw of a stalled claim: {error}"))?;
+        Ok(changed > 0)
     }
 
     /// Post `result` of `claim` as `DONE`, sealed with `codecs`. Returns
@@ -1772,6 +1834,8 @@ async fn apply_decision_on(
         .ok()?;
     match answer.await.ok()? {
         Ok(applied) => Some(applied),
+        // The cut settled: it counted one strike and changed no event.
+        Err(SqliteError::WorkflowTaskTimedOut { .. }) => Some(true),
         Err(error) => {
             tracing::warn!(%error, "harvest-sqlite cannot apply a remote decision");
             None
@@ -1841,14 +1905,7 @@ impl Serving {
             match self.market.claim_decision(&names, &self.worker_id).await {
                 Ok(Some(claim)) => {
                     let _held = InFlight::hold(&self.market.in_flight);
-                    let verdict = tokio::select! {
-                        () = stop.cancelled() => None,
-                        () = self.market.releasing.cancelled() => None,
-                        verdict = self.scoped_to(
-                            &claim.target_key,
-                            decider.decide_remote(&claim.decision),
-                        ) => Some(verdict),
-                    };
+                    let verdict = self.decide_beating(&mut decider, &claim, stop).await;
                     let posted = match &verdict {
                         Some(verdict) => {
                             self.post_until_settled(stop, || {
@@ -1876,6 +1933,43 @@ impl Serving {
                 () = self.market.draining.cancelled() => {}
                 () = tokio::time::sleep(POLL) => {}
                 () = wake.changed() => {}
+            }
+        }
+    }
+
+    /// Decide `claim` on `decider`, and beat the claim until the verdict.
+    ///
+    /// The beat runs in the task that polls the decision. So a body that
+    /// blocks its thread stops the beat too, and the driver cuts the claim.
+    /// `None` at a stop, at the drain deadline, or when the claim is gone.
+    async fn decide_beating(
+        &self,
+        decider: &mut SqliteRuntime,
+        claim: &DecisionClaim,
+        stop: &CancellationToken,
+    ) -> Option<RemoteVerdict> {
+        let decide = self.scoped_to(&claim.target_key, decider.decide_remote(&claim.decision));
+        tokio::pin!(decide);
+        let mut beat = tokio::time::interval(self.market.decision_beat);
+        beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The first tick ends at once, and the claim is fresh.
+        beat.tick().await;
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => return None,
+                () = self.market.releasing.cancelled() => return None,
+                verdict = &mut decide => return Some(verdict),
+                _ = beat.tick() => match self.market.beat_decision(claim).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::debug!(
+                            decision = %claim.decision.decision_id,
+                            "a remote decision lost its claim; its body stops"
+                        );
+                        return None;
+                    }
+                    Err(error) => tracing::warn!(%error, "harvest-sqlite decision beat failed"),
+                },
             }
         }
     }

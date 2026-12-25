@@ -2011,8 +2011,7 @@ or the run, as Postgres does. Both backends count
 panic, breaker and debounce rules moved to `autumn_harvest::telemetry`,
 and the boundary reserve moved to `WorkflowHistoryPolicy`. Both backends
 use them. The saga counters already matched, and their twins prove it.
-SQLite still records no `harvest.workflow.task_timeout`, because it has no
-decision wall budget. A task that the task market serves records no panic,
+A task that the task market serves records no panic,
 breaker or retry metric. Tests:
 `a_saga_unwind_records_its_compensated_counter_once`,
 `a_failed_compensation_records_the_failed_counter_once`,
@@ -2138,8 +2137,7 @@ recorded no terminal at all. Now each records it once, as the Postgres
 routes do. Postgres counted `harvest.workflow.debounced` only at its HTTP
 start route, so a direct engine admission counted nothing. The count now
 lives in `debounce::admit_debounced_start_recorded`, which the route
-calls, as SQLite counts it in `admit_start`. A local activity of a remote
-decision still names the queue `default` on SQLite. Tests: the
+calls, as SQLite counts it in `admit_start`. Tests: the
 `queue_labels` suite, `a_block_names_the_queue_of_its_run`,
 `a_gate_deadline_seal_records_no_duration`,
 `a_cancel_in_the_retry_backoff_records_no_duration`,
@@ -2157,9 +2155,8 @@ run stays `RUNNING` for the next drive. Each cut records the metric and
 adds one strike. The cut at the threshold fails the run with a
 `WorkflowTaskTimeout` dead letter, as a Postgres quarantine does. The
 rules now live in `autumn_harvest::workflow_task_timeout`, and the Postgres
-worker calls them too. The budget bounds the poll of the body only. A
-decision of the task market and the plugin wiring of the two settings are
-not ported yet. Tests: the `workflow_task_timeout` suite of the SQLite
+worker calls them too. The budget bounds the poll of the body only.
+Tests: the `workflow_task_timeout` suite of the SQLite
 crate and the unit tests of `workflow_task_timeout.rs`.
 
 **A SQLite task market claim never stays stranded on a live process.** At
@@ -2313,3 +2310,20 @@ than its read. The two `CancelOther` seal tests now also check the
 unfinished update report, as their Postgres twin does. Tests:
 `a_reconcile_keeps_the_hub_of_a_starting_driver` and
 `overlap_cancel_other_of_a_paused_run_records_the_cancelled_terminal`.
+
+**A remote decision gets the workflow task budget.** The SQLite plugin
+passed no `WorkerConfig::workflow_task_timeout` or `poison_pill_threshold`
+to its runtimes, and a decision of the task market had no budget. Each
+runtime of the plugin now takes both, the market decider included. A
+decision carries the effective budget of its driver. The decider bounds
+the body with it on its own clock, so a slow network strikes no run. The
+serving process beats each decision claim, and the driver cuts a claim
+with no beat for twice the budget. Each cut counts as an inline cut: one
+strike, `harvest.workflow.task_timeout` with the queue of the run, and a
+`WorkflowTaskTimeout` dead letter at the threshold. A remote local
+activity now names the queue of its run on its panic counter, so no
+engine metric of a remote path names `default`. Tests: the
+`remote_task_timeout` module of the SQLite `integration` suite, the
+plugin tests `the_open_sets_the_workflow_task_budget` and
+`the_open_keeps_a_zero_workflow_task_budget`, and the
+`market::decision_budget_tests` module.

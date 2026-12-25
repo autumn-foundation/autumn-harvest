@@ -46,6 +46,7 @@ mod queries;
 mod rate_limits;
 mod read;
 mod register;
+mod remote_budget;
 mod remote_decisions;
 mod remote_tasks;
 mod rerun;
@@ -96,7 +97,6 @@ pub use batch_start::{BatchStartReport, BatchStartRequest};
 pub use callback_delivery::{COMPLETION_DELIVERY_BATCH, DeliveryClaim, DeliveryReport};
 pub use completion::TerminalEffects;
 pub use completion::{Fire, fire_closed};
-pub use engine_metrics::QUEUE as METRICS_QUEUE;
 pub use erase::TriggerTargetElsewhere;
 pub use ledger_export::deliver_write_ledger_claim;
 pub use outcome::{

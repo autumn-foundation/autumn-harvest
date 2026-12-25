@@ -1746,9 +1746,9 @@ task that the task market serves for a remote worker records no
 `harvest.activity.panic`, no breaker transition and no
 `harvest.activity.retries` here. It records no attempt duration, no
 attempt count and no `harvest.activity.failed` either. A task of the
-inline drain records each of them. A local activity of a decision that the market runs for a remote
-worker records its panic with the queue `default`. Postgres names the
-queue of the run there.
+inline drain records each of them. A local activity of a decision that
+the market runs for a remote worker records its panic with the queue of
+its run, as an inline local activity does.
 
 A synthetic canary probe records only the `harvest.canary.*` metrics, as on
 Postgres. A completed probe records `harvest.canary.success` and its round
@@ -1861,10 +1861,33 @@ activity runs after its decision commits, under its own cap, so the budget
 does not bound it. The cap of a local activity is fixed at 60 seconds,
 because this runtime has no `max_local_activity_start_to_close` setting.
 
-A decision that the task market runs for another process gets no budget
-yet. The plugin also does not pass `WorkerConfig::workflow_task_timeout`
-or `poison_pill_threshold` to its runtimes yet. Each runtime of the plugin
-keeps the defaults.
+The SQLite plugin passes `WorkerConfig::workflow_task_timeout` and
+`poison_pill_threshold` to each runtime that it opens: each slot file,
+tenant file and control file, a front, and the decider of the task market.
+
+A decision that the task market runs for another process keeps the same
+rules. The budget runs in two places:
+
+- The driver publishes its effective budget with the decision. The decider
+  bounds the poll of the body with it, on its own clock. So one
+  configuration governs each decision of a run, and the time in the market
+  and on the network never counts. A decision of an older driver carries no
+  budget, and the decider applies its own. A cut verdict holds no command.
+- The serving process beats the claim of the decision every 5 seconds, in
+  the task that polls the decision. The driver cuts a claim that shows no
+  beat for twice the budget, on its own clock. So a decider whose thread
+  blocks cannot hold a run for ever, and a decider of an older build is
+  bounded too. Each beat starts the window again, so a slow verdict of a
+  live decider is never cut. The withdraw of the claim comes first, so a
+  late verdict of that claim changes nothing.
+
+The driver settles each cut with the rule of an inline cut. The cut adds
+one strike and records `harvest.workflow.task_timeout` with the name and
+the queue of the run. At the threshold the run fails with its dead letter,
+and the end records the terminal of the run and no duration. A verdict
+within the budget clears the strikes. `SqliteRuntime::apply_remote_decision`
+and `cut_stalled_remote_decision` return `SqliteError::WorkflowTaskTimedOut`
+for a cut under the threshold, as a drive does.
 
 ### Schedules, retention and the append-only guard (issue #2031)
 

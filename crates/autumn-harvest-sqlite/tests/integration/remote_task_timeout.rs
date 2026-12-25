@@ -2,11 +2,12 @@
 //!
 //! These tests mirror `workflow_task_timeout.rs` on the remote path. The
 //! driver publishes its effective budget with each decision. The decider
-//! bounds the poll of the body with it, on its own clock, so the time in
+//! bounds the poll of the body with it, on its own clock. So the time in
 //! the market and on the network never counts. A cut verdict holds no
-//! command. The driver settles it with the rule of an inline cut: one
-//! strike, `harvest.workflow.task_timeout` with the queue of the run, and
-//! a typed dead letter at the threshold.
+//! command. The driver settles it with the rule of an inline cut. The cut
+//! adds one strike and records `harvest.workflow.task_timeout` with the
+//! queue of the run. At the threshold the run fails with a typed dead
+//! letter.
 //!
 //! A driver also cuts a claim that shows no sign of life for twice the
 //! budget. A decider that blocks its thread then cannot hold a run for

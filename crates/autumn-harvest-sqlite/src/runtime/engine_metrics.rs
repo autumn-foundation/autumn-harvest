@@ -25,9 +25,9 @@ use crate::store;
 use super::SqliteRuntime;
 use super::outcome::RunState;
 
-/// The `queue` label of a call that knows no queue: the Postgres column
-/// default. Only the remote paths of the task market use it.
-pub const QUEUE: &str = "default";
+/// The `queue` label of a canary metric whose workflow name holds no probe
+/// queue: the Postgres column default.
+const CANARY_FALLBACK_QUEUE: &str = "default";
 
 /// The terminal outcome of `state`, or `None` when the run goes on.
 const fn terminal_status(state: &RunState) -> Option<WorkflowStatus> {
@@ -510,7 +510,7 @@ const CANARY_SHARD: u16 = 0;
 /// name. The writer drains every queue, so the label names the queue that
 /// the probe was configured for.
 fn canary_queue(workflow_name: &str) -> &str {
-    probe_queue(workflow_name).unwrap_or(QUEUE)
+    probe_queue(workflow_name).unwrap_or(CANARY_FALLBACK_QUEUE)
 }
 
 /// The clocks of a cycle that may end a run.

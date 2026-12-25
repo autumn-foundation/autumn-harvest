@@ -1444,11 +1444,8 @@ async fn start(
     };
     let queues = start_worker_config(&mut parts, &runtime_config, state, front)?;
     let path = start_path(state, sqlite_config.path.as_deref(), code_path.as_deref())?;
-    let choice = FileChoice {
-        per_tenant,
-        replica_set: tenant_replica.is_some(),
-        slots: slots::SlotSetup::resolve(&sqlite_config.slots, code_slots, &path),
-    };
+    let slot_setup = slots::SlotSetup::resolve(&sqlite_config.slots, code_slots, &path);
+    let choice = FileChoice::of(per_tenant, tenant_replica.is_some(), slot_setup);
     let tick = Duration::from_millis(sqlite_config.tick_ms);
     let effective_config = Arc::new(describe_queues(
         parts.effective_config(tick, choice.slots.as_ref()),
@@ -1887,6 +1884,18 @@ struct FileChoice {
     /// `HarvestPlugin::sqlite_tenant_replica` is set.
     replica_set: bool,
     slots: Option<slots::SlotSetup>,
+}
+
+impl FileChoice {
+    /// The choice of a boot: a file per tenant when `per_tenant` holds, and
+    /// a file per slot when `slots` holds.
+    const fn of(per_tenant: bool, replica_set: bool, slots: Option<slots::SlotSetup>) -> Self {
+        Self {
+            per_tenant,
+            replica_set,
+            slots,
+        }
+    }
 }
 
 /// The Harvest files of a boot, beside the control file.

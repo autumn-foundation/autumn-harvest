@@ -287,10 +287,11 @@ enum AttemptEnd {
 /// deadline, as an inline attempt reads it. An attempt never starts past
 /// it, and an attempt that ends past it records nothing. The driver then
 /// ends the run `TIMED_OUT`. The serving process holds no write ledger of the
-/// file, so an attempt stages no write.
+/// file, so an attempt stages no write. `queue` is the queue of the run. A
+/// panic counter names it, as the counter of an inline attempt does.
 pub(super) async fn record_local_attempts(
     exec: ExecutionId,
-    owner: &worker::RunOwner<'_>,
+    (owner, queue): (&worker::RunOwner<'_>, &str),
     spec: &ActivitySpec,
     run: &worker::LocalRun,
     deadline_at: Option<i64>,
@@ -314,8 +315,7 @@ pub(super) async fn record_local_attempts(
             attempt,
             previous_failure,
             left,
-            // A remote decision knows no queue of its run here.
-            (now(), super::METRICS_QUEUE),
+            (now(), queue),
         )
         .await;
         if deadline_at.is_some_and(|at| now() >= at) {

@@ -1260,6 +1260,8 @@ impl Driver {
         runtime.set_worker_id(registry.worker_id.clone());
         runtime.set_write_ledger(registry.write_ledger.clone());
         runtime.set_max_workflow_pause_duration(registry.max_workflow_pause_duration);
+        runtime.set_workflow_task_timeout(registry.workflow_task_timeout);
+        runtime.set_poison_pill_threshold(registry.poison_pill_threshold);
         runtime.set_run_ceilings(registry.run_ceilings);
         runtime.set_start_idempotency_window(registry.start_idempotency_window);
         runtime.set_run_defaults(Arc::clone(&registry.run_defaults));

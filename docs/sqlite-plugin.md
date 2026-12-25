@@ -1114,6 +1114,11 @@ flowchart LR
   signal holds every file. A held task stays `PENDING`. The driver wakes at
   `cost_hold_recheck` to read the signal again. A local activity in the
   hold fails the build. See [Cost-aware deferral](cost-deferral.md).
+- **Workflow task timeout.** `WorkerConfig::workflow_task_timeout` and
+  `poison_pill_threshold` reach each runtime of the process, the decider
+  of the task market included. A decision past the budget is cut off, and
+  the threshold cut fails the run, as on Postgres. See
+  [the backend guide](sqlite-backend.md#workflow-task-timeout-issue-494).
 - **Pause ceiling.** `WorkerConfig::max_workflow_pause_duration` is the
   longest pause of a run in each file. A longer pause resumes itself, as on
   Postgres. `HarvestSqlite::pause_workflow` and `resume_workflow` pause and
@@ -1954,7 +1959,8 @@ The engine records differ from Postgres in two ways:
 
 - A run records its duration once, when it ends. Postgres records one
   sample for each executor cycle, a suspended cycle included.
-- Each label `queue` is `default`, because the driver drains every queue.
+- Each label `queue` names the queue of the run or of the task, as on
+  Postgres. A remote local activity names the queue of its run too.
 
 A run records its start once, on its first drive, on every start path. A
 restart does not count it again. A fork or a reset whose carried history
@@ -2066,6 +2072,15 @@ reads merge the files and name the diverged queues and pairs.
 - A decision runs in the fleet scope of the file of its run. So a local
   activity of a remote cycle sees its tenant or slot through
   `HarvestTenant::current()`, as an inline one does.
+- A decision carries the workflow task budget of its driver. The decider
+  bounds the body with it, on its own clock, so a slow network strikes no
+  run. The serving process beats the claim every 5 seconds while it
+  decides. The driver cuts a claim with no beat for twice the budget, so a
+  decider that blocks its thread holds no run for ever. Each cut counts as
+  an inline cut: one strike, `harvest.workflow.task_timeout` with the queue
+  of the run, and a `WorkflowTaskTimeout` dead letter at
+  `poison_pill_threshold`. See
+  [the backend guide](sqlite-backend.md#workflow-task-timeout-issue-494).
 - Gaps: a child start of a remote cycle still reads the registry of the
   driver. A driver that does not register the child type fails the cycle.
   A session of a run that the driver may not run waits, because a session
@@ -3183,7 +3198,8 @@ that adds one. See
 
 These options do nothing on SQLite, because they tune Postgres machinery that
 this backend does not have: `worker(..)` other than
-`max_concurrent_sessions`, `labels`, `cost_hold`, `build_id` and
+`max_concurrent_sessions`, `labels`, `cost_hold`, `build_id`,
+`workflow_task_timeout`, `poison_pill_threshold` and
 `max_workflow_pause_duration`,
 `load_shed`, `ramp_guard`, the durable-route limits, the status
 thresholds and `harvest.outbox.claim_ttl_ms`.

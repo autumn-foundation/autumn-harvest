@@ -34,6 +34,16 @@ pub(super) async fn under_budget<F: std::future::Future>(
     }
 }
 
+/// The time with no sign of life after which a driver cuts a decision
+/// that another process holds: twice the budget.
+///
+/// The decider cuts its own body at the budget, so a live decider posts
+/// its verdict well within this window. Only a decider that cannot post,
+/// such as one whose thread blocks, stays silent past it.
+pub(super) const fn stall_window(budget: Duration) -> Duration {
+    budget.saturating_mul(2)
+}
+
 impl SqliteRuntime {
     /// Set the workflow task timeout, as `WorkerConfig::workflow_task_timeout`
     /// does on Postgres. `Duration::ZERO` turns the budget off.
