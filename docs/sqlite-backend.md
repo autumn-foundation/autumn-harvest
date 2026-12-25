@@ -3207,6 +3207,13 @@ of the Postgres `cross_shard_child` module:
   `ChildWorkflowCascadeApplied`.
 - A slot that no host serves keeps the row pending. The child never falls
   back to the parent file.
+- The file of the child resolves its quota key with its own policy of the
+  type. A full quota defers the start, and the row waits its backoff. A key
+  over its cap is final. The parent fails with the Postgres text, as a
+  refusal in the parent file does, and the row goes. A paused parent keeps
+  its row until it resumes. Postgres resolves the key and the caps on the
+  parent shard and carries them in the spec. So a Postgres target shard
+  never refuses a key.
 - A lineage read shows a child that the relay has not started yet. It is
   on its target shard, with the status `PendingStart` in the children read
   and the state `PENDING_START` in the tree read, as on Postgres. The

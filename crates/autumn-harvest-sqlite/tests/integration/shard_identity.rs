@@ -744,6 +744,207 @@ async fn a_cross_slot_child_with_an_oversized_quota_key_fails_the_parent() {
     );
 }
 
+/// The infos of [`infos`], with `slot_keyed` swapped for `keyed`.
+fn infos_with(keyed: &WorkflowInfo) -> Vec<WorkflowInfo> {
+    infos()
+        .into_iter()
+        .map(|info| {
+            if info.name == keyed.name {
+                keyed.clone()
+            } else {
+                info
+            }
+        })
+        .collect()
+}
+
+/// A runtime on the file at `path`, claimed as slot 0. Its `slot_keyed`
+/// is `keyed`, so its policy can differ from the policy of the parent file.
+fn target_with(path: &std::path::Path, keyed: &WorkflowInfo) -> SqliteRuntime {
+    let mut rt = SqliteRuntime::open(path).unwrap();
+    for info in infos_with(keyed) {
+        rt.register_workflow(&info);
+    }
+    rt.claim_shard(ShardId::new(0), "slot-00000").unwrap();
+    rt
+}
+
+/// `slot_keyed` with the quota key `key` and at most `max_active` open runs
+/// of a key.
+fn keyed_with(key: &'static str, max_active: u32) -> WorkflowInfo {
+    WorkflowInfo {
+        quota: Some(autumn_harvest::quota::QuotaPolicy {
+            max_active_executions: Some(max_active),
+            ..autumn_harvest::quota::QuotaPolicy::new(key)
+        }),
+        ..slot_keyed_info()
+    }
+}
+
+/// Start `slot_pinned_keyed` with `input` in a claimed parent file, and
+/// return the parent file, the parent, and the start op of its child.
+async fn pending_keyed_child(
+    path: &std::path::Path,
+    input: Value,
+) -> (SqliteRuntime, ExecutionId, ExecutionId, InboxOp) {
+    let mut rt = claimed(path);
+    rt.set_shard_router(Some(fleet_router()));
+    rt.set_fleet_occupancy(Some(Arc::new(NobodyElse(fleet_router()))));
+    let parent = rt.start_workflow("slot_pinned_keyed", input).unwrap();
+    let state = drive(&mut rt, parent).await;
+    assert!(matches!(state, RunState::WaitingDelivery), "{state:?}");
+    let child = child_of(&rt, parent).expect("the parent records its child");
+    let row = rt.next_cross_slot_children(8).unwrap().remove(0);
+    let start = InboxOp::StartChild {
+        target: row.child,
+        parent: row.parent,
+        workflow_name: row.workflow_name,
+        parent_close_policy: None,
+        spec: Box::new(row.spec.expect("a pending row holds its spec")),
+        cancel_reason: None,
+    };
+    (rt, parent, child, start)
+}
+
+/// A file whose policy for the type of a child gives a quota key over its
+/// cap refuses the start for good. The parent file passed the key, because
+/// its own policy resolves another field. The refusal is final: the parent
+/// fails with the Postgres text, as a refusal in its own file does, and the
+/// row goes. So the relay stops. Postgres twin:
+/// `a_cross_shard_child_with_an_oversized_quota_key_fails_the_parent`. A
+/// Postgres child takes the key that its parent shard resolved, so only the
+/// parent shard can refuse it.
+#[tokio::test]
+async fn a_cross_slot_child_that_its_file_refuses_for_good_fails_the_parent() {
+    let (_dir, path) = temp_db();
+    let cap = autumn_harvest::quota::MAX_QUOTA_KEY_BYTES;
+    let note = "k".repeat(usize::try_from(cap).unwrap() + 1);
+    let (mut rt, parent, child, start) =
+        pending_keyed_child(&path, json!({ "tenant": "acme", "note": note })).await;
+    let (_target_dir, target_path) = temp_db();
+    let mut target = target_with(&target_path, &keyed_with("input.note", 100));
+
+    let expected = autumn_harvest::HarvestError::PayloadTooLarge {
+        kind: autumn_harvest::error::PayloadKind::QuotaKey,
+        observed_bytes: cap + 1,
+        cap_bytes: cap,
+        workflow_type: "slot_keyed".to_owned(),
+        activity_name: None,
+    }
+    .to_string();
+    for _ in 0..2 {
+        let outcome = target.run_inbox_op(&start);
+        assert!(
+            matches!(&outcome, Ok(InboxOutcome::Child(ChildAnswer::Refused(text))) if *text == expected),
+            "the file refuses the child for good with {expected:?}: {outcome:?}"
+        );
+        assert!(outcome.unwrap().is_final(), "a refusal is final");
+    }
+    assert_eq!(run_rows(&target_path), 0, "the target file holds no child");
+
+    assert!(
+        rt.cross_slot_child_refused(child, parent, &expected)
+            .unwrap()
+    );
+    assert!(
+        !rt.cross_slot_child_refused(child, parent, &expected)
+            .unwrap(),
+        "a second record fails nothing"
+    );
+    assert_eq!(cross_slot_rows(&path), Vec::new(), "the row goes");
+    assert!(
+        rt.next_cross_slot_children(8).unwrap().is_empty(),
+        "the relay has nothing to retry"
+    );
+    let history = rt.load_history(parent).unwrap();
+    assert!(
+        matches!(history.last(), Some(WorkflowEvent::WorkflowFailed { error, .. }) if *error == expected),
+        "the parent fails with {expected:?}: {history:?}"
+    );
+    let state = drive(&mut rt, parent).await;
+    assert!(
+        matches!(&state, RunState::Failed(error) if *error == expected),
+        "{state:?}"
+    );
+}
+
+/// A refusal for good changes nothing on a paused parent. The row waits its
+/// backoff, and the next refusal after the resume fails the parent.
+#[tokio::test]
+async fn a_refused_cross_slot_child_fails_a_paused_parent_only_after_its_resume() {
+    let (_dir, path) = temp_db();
+    let (mut rt, parent, child, _start) =
+        pending_keyed_child(&path, json!({ "tenant": "acme" })).await;
+    let reason = "refused for good";
+    rt.pause_workflow(parent, None, "oncall").unwrap();
+
+    assert!(!rt.cross_slot_child_refused(child, parent, reason).unwrap());
+    assert_eq!(
+        cross_slot_rows(&path),
+        vec![(child.to_string(), 0, "PENDING_START".to_owned())],
+        "a paused parent keeps its row"
+    );
+    assert!(
+        !matches!(
+            rt.load_history(parent).unwrap().last(),
+            Some(WorkflowEvent::WorkflowFailed { .. })
+        ),
+        "a paused parent does not fail"
+    );
+
+    rt.resume_workflow(parent, "oncall").unwrap();
+    assert!(rt.cross_slot_child_refused(child, parent, reason).unwrap());
+    assert_eq!(cross_slot_rows(&path), Vec::new(), "the row goes");
+    let state = drive(&mut rt, parent).await;
+    assert!(
+        matches!(&state, RunState::Failed(error) if error == reason),
+        "{state:?}"
+    );
+}
+
+/// A file whose quota of the type is full now defers the start. The deferral
+/// is not final, so the parent waits and the row stays. The start then
+/// succeeds once the quota has room. Postgres twin:
+/// `a_cross_shard_child_over_its_quota_on_the_target_retries_with_a_backoff`.
+#[tokio::test]
+async fn a_cross_slot_child_over_the_quota_of_its_file_waits_and_starts_later() {
+    let (_dir, path) = temp_db();
+    let (mut rt, parent, child, start) =
+        pending_keyed_child(&path, json!({ "tenant": "acme" })).await;
+    let (_target_dir, target_path) = temp_db();
+    let mut target = target_with(&target_path, &keyed_with("input.tenant", 1));
+    let blocker = target
+        .start_workflow("slot_keyed", json!({ "tenant": "acme" }))
+        .unwrap();
+
+    let outcome = target.run_inbox_op(&start).unwrap();
+    let InboxOutcome::Child(ChildAnswer::Deferred(reason)) = &outcome else {
+        panic!("a full quota defers the start: {outcome:?}");
+    };
+    assert!(!outcome.is_final(), "a deferral is not final");
+    rt.cross_slot_child_failed(child, reason).unwrap();
+    assert_eq!(
+        cross_slot_rows(&path),
+        vec![(child.to_string(), 0, "PENDING_START".to_owned())],
+        "the row waits its backoff"
+    );
+    let state = drive(&mut rt, parent).await;
+    assert!(matches!(state, RunState::WaitingDelivery), "{state:?}");
+
+    let ended = drive(&mut target, blocker).await;
+    assert!(matches!(ended, RunState::Completed(_)), "{ended:?}");
+    let outcome = target.run_inbox_op(&start).unwrap();
+    assert!(
+        matches!(outcome, InboxOutcome::Child(ChildAnswer::Started)),
+        "the start succeeds once the quota has room: {outcome:?}"
+    );
+    rt.cross_slot_child_started(child).unwrap();
+    assert_eq!(
+        cross_slot_rows(&path),
+        vec![(child.to_string(), 0, "STARTED".to_owned())]
+    );
+}
+
 /// A child in another slot file, and its parent, after the relay brought
 /// the terminal of the child back.
 struct RoundTrip {

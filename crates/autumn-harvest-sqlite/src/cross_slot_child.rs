@@ -435,6 +435,11 @@ fn claim(conn: &Connection, child: ExecutionId) -> SqliteResult<bool> {
         > 0)
 }
 
+/// Delete the row of `child`, a child that its file refuses for good.
+pub(crate) fn drop_row(conn: &Connection, child: ExecutionId) -> SqliteResult<()> {
+    claim(conn, child).map(drop)
+}
+
 /// Count one failed relay step of `child`, at `now` epoch milliseconds.
 pub(crate) fn attempt_failed(
     conn: &Connection,
@@ -524,8 +529,14 @@ pub struct ChildStart<'a> {
 ///
 /// A child that this file holds already changes nothing. A child that its
 /// parent cancelled first gets its start and its cancel, and no task, as on
-/// Postgres. Any other child goes through the admission of its type. A
-/// quota that refuses it writes nothing, and the relay tries again later.
+/// Postgres. Any other child goes through the admission of its type.
+///
+/// A refusal writes nothing. A full quota gives [`ChildAnswer::Deferred`],
+/// and the relay tries again after its backoff. A quota key over its cap
+/// gives [`ChildAnswer::Refused`]. This file resolves the key with its own
+/// policy of the type, so it can refuse a key that the parent file passed.
+/// Each later start gives the same refusal, so the relay fails the parent.
+/// Any other error returns, and the relay tries again.
 pub(crate) fn start_on_target(
     conn: &Connection,
     effects: &TerminalEffects<'_>,
@@ -547,6 +558,7 @@ pub(crate) fn start_on_target(
             )?;
             match error {
                 SqliteError::QuotaExceeded { .. } => Ok(ChildAnswer::Deferred(error.to_string())),
+                SqliteError::QuotaKeyRefused { .. } => Ok(ChildAnswer::Refused(error.to_string())),
                 other => Err(other),
             }
         }

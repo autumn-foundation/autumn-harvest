@@ -2745,3 +2745,22 @@ all take this path. An admission error and a transient error keep their
 retry paths. SQLite fails the parent with the same error text. The tests are
 `a_child_with_an_oversized_quota_key_fails_the_parent` and
 `a_cross_shard_child_with_an_oversized_quota_key_fails_the_parent`.
+
+**A cross-slot child that its file refuses for good fails its SQLite
+parent.** The file of the child resolves the quota key with its own policy
+of the type. A host whose policy gives a key over its cap returned the
+refusal to the relay as an error. That error was not a deferral, so the
+relay tried the start again each pass with no end, and the parent waited
+forever. The refusal is now a final `ChildAnswer::Refused`, through the
+driver and through the inbox alike. The parent fails with the Postgres
+text, as a refusal in its own file does, and the relay row goes. A full
+quota still defers the start, and the row still waits its backoff. Postgres
+resolves the key on the parent shard, so its target shard never refuses
+one. The tests are
+`a_cross_slot_child_that_its_file_refuses_for_good_fails_the_parent`,
+`a_cross_slot_child_over_the_quota_of_its_file_waits_and_starts_later` and
+the slot test
+`a_child_that_the_host_of_its_slot_refuses_for_good_fails_the_parent`. The
+Postgres twins are
+`a_cross_shard_child_with_an_oversized_quota_key_fails_the_parent` and
+`a_cross_shard_child_over_its_quota_on_the_target_retries_with_a_backoff`.

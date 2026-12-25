@@ -102,6 +102,41 @@ impl SqliteRuntime {
         Ok(())
     }
 
+    /// Fail `parent` because the file of its child `child` refuses the
+    /// start for good with `reason`, and drop the row. Returns `true` when
+    /// this call failed the parent.
+    ///
+    /// A refusal on the parent file fails the parent with the same text
+    /// and writes no dead letter. A parent that ended only loses the row.
+    /// A paused parent changes no state. Its row waits its backoff, and a
+    /// later start fails the parent after the resume.
+    ///
+    /// The seal comes before the delete. After a crash between them, the
+    /// next start gives the same refusal, and the delete then follows.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error if a write fails.
+    pub fn cross_slot_child_refused(
+        &mut self,
+        child: ExecutionId,
+        parent: ExecutionId,
+        reason: &str,
+    ) -> SqliteResult<bool> {
+        let now = (self.now_fn)().as_millisecond();
+        let state = crate::composition::state_of(&self.conn, parent)?;
+        if state.as_deref() == Some(crate::pause::PAUSED_STATE) {
+            cross_slot_child::attempt_failed(&self.conn, child, reason, now)?;
+            return Ok(false);
+        }
+        let live = state.as_deref() == Some("RUNNING");
+        if live {
+            self.fail_for_admission_refusal(parent, reason.to_owned(), now, now)?;
+        }
+        cross_slot_child::drop_row(&self.conn, child)?;
+        Ok(live)
+    }
+
     /// Count one failed relay step of `child`. The row then waits its
     /// backoff.
     ///
