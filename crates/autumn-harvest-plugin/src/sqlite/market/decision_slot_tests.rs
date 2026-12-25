@@ -306,15 +306,15 @@ async fn a_restarted_driver_runs_no_cycle_of_the_key_before_it_adopts() {
     // The driver restarts. The plugin holds the keyed cycles of a driver
     // until its first sync.
     drop(sender);
-    let mut reopened = None;
+    let mut ended = false;
     for _ in 0..200 {
         if Arc::strong_count(&rt) == 1 {
-            reopened = Some(());
+            ended = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    reopened.expect("the driver task ends");
+    assert!(ended, "the driver task ends");
     drop(rt);
     let mut fresh = file_driver(&path);
     fresh.expect_decision_adoption();

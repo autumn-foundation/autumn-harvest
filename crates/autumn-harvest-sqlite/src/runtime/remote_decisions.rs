@@ -1788,6 +1788,11 @@ impl SqliteRuntime {
         let Some(waiting) = self.remote_decisions.waiting(&key.task_id) else {
             return Ok(DecisionAdmit::Gone);
         };
+        // A decision with no concurrency key needs no slot. So does one of
+        // an older driver, which never asks for an admission.
+        if !waiting.decision.slot_admission {
+            return Ok(DecisionAdmit::Admitted);
+        }
         let exec = waiting.decision.exec_id;
         let holds = waiting.slot;
         let workflow_name = waiting.decision.workflow_name.clone();

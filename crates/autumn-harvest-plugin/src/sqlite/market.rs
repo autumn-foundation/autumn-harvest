@@ -403,10 +403,12 @@ struct ClaimedDecisionRow {
 }
 
 impl ClaimedDecisionRow {
-    /// Whether the decision of this row holds a slot of its key: its claim
-    /// was admitted, or its verdict is posted.
-    fn holds_slot(&self) -> bool {
-        self.state == "DONE" || (self.state == "RUNNING" && self.admission.is_some())
+    /// Whether `decision` of this row holds a slot of its key: its verdict
+    /// is posted, or its claimant decides it. A claim of a decision that
+    /// waits for its admission holds no slot before the admission.
+    fn holds_slot(&self, decision: &RemoteDecision) -> bool {
+        let deciding = self.admission.is_some() || !decision.slot_admission;
+        self.state == "DONE" || (self.state == "RUNNING" && deciding)
     }
 }
 
@@ -1110,7 +1112,7 @@ impl Market {
                 .get(&decision.exec_id)
                 .is_none_or(|(_, seen, _)| decision.published_at > seen.published_at);
             if newer {
-                let holds = row.holds_slot();
+                let holds = row.holds_slot(&decision);
                 last.insert(decision.exec_id, (row.task_id, decision, holds));
             }
         }
