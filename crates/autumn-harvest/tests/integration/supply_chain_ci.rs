@@ -1357,10 +1357,9 @@ fn release_runs_every_tag_gate_before_signing() {
     }
     for name in ["sign", "sign-client"] {
         let needs = job_needs(&doc, RELEASE_WORKFLOW, name);
-        assert!(
-            needs.contains(&"validate"),
-            "{name} must need validate: {needs:?}"
-        );
+        for gate in ["validate", "tests"] {
+            assert!(needs.contains(&gate), "{name} must need {gate}: {needs:?}");
+        }
     }
     let release_runs = job_steps(&doc, RELEASE_WORKFLOW, "release")
         .iter()
@@ -1371,6 +1370,49 @@ fn release_runs_every_tag_gate_before_signing() {
         !release_runs.contains("CHANGELOG.md"),
         "the CHANGELOG gate must not wait until after signing"
     );
+}
+
+/// The release runs the suites through `ci.yml` (issue #3185). A plain
+/// `cargo test --workspace` runs the database tests in one process, and it
+/// failed on each tag from 0.9.0 to 0.12.0.
+#[test]
+fn release_runs_the_ci_suites_before_signing() {
+    let doc = parse_workflow(RELEASE_WORKFLOW);
+    let tests = job(&doc, RELEASE_WORKFLOW, "tests");
+    assert_eq!(text(tests, "uses"), Some("./.github/workflows/ci.yml"));
+    assert_eq!(
+        text(tests, "if"),
+        Some("github.event_name != 'pull_request'"),
+        "a tag push must run the suites"
+    );
+    assert!(
+        !job_runs(&doc, RELEASE_WORKFLOW, "validate").contains("cargo test --workspace"),
+        "the database tests cannot share one process"
+    );
+    let sign_if = text(job(&doc, RELEASE_WORKFLOW, "sign"), "if").unwrap_or_default();
+    assert!(
+        sign_if.contains("needs.tests.result == 'success'"),
+        "`sign` has its own condition, so it must check `tests`: {sign_if}"
+    );
+
+    let ci = parse_workflow(CI_WORKFLOW);
+    assert!(
+        ci.get("on")
+            .and_then(|on| on.get("workflow_call"))
+            .is_some(),
+        "{CI_WORKFLOW} must be callable"
+    );
+    // Group names ignore case. An equal group makes the call wait for its
+    // own caller.
+    let group = |doc: &Value| {
+        doc.get("concurrency")
+            .and_then(|c| text(c, "group"))
+            .unwrap_or_default()
+            .replace("${{ github.workflow }}", "Release")
+            .to_lowercase()
+    };
+    assert!(group(&ci).starts_with("ci-"), "{}", group(&ci));
+    assert!(group(&doc).starts_with("release-"), "{}", group(&doc));
 }
 
 // ── Release: worker container image (issue #1989) ───────────────────────────
