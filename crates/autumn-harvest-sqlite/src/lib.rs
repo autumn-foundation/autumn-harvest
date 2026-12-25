@@ -640,7 +640,9 @@
 //!   `CANCELLED` with `SUPERSEDE_CANCEL_REASON` at its next drive. An
 //!   attach, a child and a successor never supersede. An inline drive runs
 //!   one workflow task at a time. A remote decision holds a slot of its key
-//!   until it settles, and a full key waits. A paused run holds its slot
+//!   until it settles, and a full key waits. A pending decision and a
+//!   returned claim hold no slot. A claim takes one only through the
+//!   admission of the driver. A paused run holds its slot
 //!   only while a decider holds its decision. Each run stores the limit of
 //!   its type with its key, also for a child of a type that only the
 //!   decider registers. So a `defer` limit holds across the processes that
@@ -1213,7 +1215,7 @@ pub use crate::payload_scope::{PayloadRefScope, PayloadScopeError, PayloadScopeF
 pub use crate::query::{DEFAULT_QUERY_TIMEOUT, ReplayInput};
 pub use crate::rate_limit_admin::{RateLimitBucketRow, RatePacing};
 pub use crate::remote_decision::{
-    AdmittedLocal, DECISION_BEAT_INTERVAL, RemoteDecision, RemoteVerdict,
+    AdmittedLocal, DECISION_BEAT_INTERVAL, DecisionAdmit, RemoteDecision, RemoteVerdict,
 };
 pub use crate::remote_task::{
     RemoteAdmission, RemoteAdmit, RemoteKey, RemoteLlmBudget, RemoteLlmCall, RemoteResult,

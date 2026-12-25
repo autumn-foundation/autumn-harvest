@@ -8,7 +8,9 @@
 //! same time. The local activities inside those tasks never overlap either.
 //!
 //! SQLite twin: `remote_decision_concurrency.rs` of the SQLite crate. Its
-//! driver gives each published decision a slot of its key.
+//! driver gives each published decision a slot of its key. The decision
+//! gives the slot back while no decider claims it. A claim takes a slot
+//! again only through the admission of the driver.
 //!
 //! Execution: set `HARVEST_TEST_DATABASE_URL` to a migrated Postgres to run
 //! these against a shared local cluster. Otherwise each test starts a fresh
@@ -183,4 +185,33 @@ async fn a_paused_run_holds_no_slot_after_its_task() {
         .await
         .expect("the key is free");
     assert_eq!(second.workflow_exec_id, Some(other));
+}
+
+/// A pending task that no worker takes holds no slot. Its queue has no
+/// poller, and a claim on another queue takes the other task of the key.
+/// The limit still holds at the next claim of the first task. SQLite twin:
+/// `an_unclaimed_decision_blocks_no_other_run_of_its_key`.
+#[tokio::test]
+async fn a_pending_task_blocks_no_claim_of_its_key() {
+    let (url, _container) = setup_test_database_url_or_env().await;
+    let mut conn = connect(&url).await;
+    let far = unique("wtkg-far");
+    let near = unique("wtkg-near");
+    let key = unique("doc");
+    let a = enqueue(&mut conn, &far, &key, 1).await;
+    let b = enqueue(&mut conn, &near, &key, 1).await;
+
+    let first = claim(&mut conn, &near, "w1")
+        .await
+        .expect("the pending task holds no slot");
+    assert_eq!(first.workflow_exec_id, Some(b));
+    assert!(
+        claim(&mut conn, &far, "w2").await.is_none(),
+        "the key is full while the claimed task runs"
+    );
+    queue::complete_task(&mut conn, &claim_of(&first), json!(null))
+        .await
+        .expect("complete");
+    let second = claim(&mut conn, &far, "w2").await.expect("the key is free");
+    assert_eq!(second.workflow_exec_id, Some(a));
 }

@@ -13,7 +13,8 @@
 //! - No row, or a row of another attempt: the publish is on its way, or a
 //!   new publish replaces the row. The task waits.
 //!
-//! A decision row follows the same rules. It needs no admission.
+//! A claimed decision row reads as held, with or without its admission.
+//! Only the decision of a run with a concurrency key waits for one.
 //!
 //! Each read route maps a remote task through [`ClaimStates`]. So no route
 //! reads the driver of the file as the claimant of a remote task. A task

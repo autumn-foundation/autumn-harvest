@@ -4196,8 +4196,15 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   until the decision that runs its body settles. A run whose key is full
   publishes no decision and runs no inline cycle until a slot frees. A
   settle with no admitted body, a cut claim and a closed run free the
-  slot. A returned claim keeps it, because the same decision goes back to
-  the market. The driver reads the limit, with its override, from its own
+  slot. A Postgres task in `PENDING` holds no slot. So a decision gives
+  its slot back once the market reports its row unclaimed, and a returned
+  claim gives it back too. The claim of a decision of a keyed run waits
+  until the driver admits it. The driver admits a claim only while the key
+  has a free slot. At a full key, it drops the decision, and the run
+  publishes again once a slot frees. So a decision that no decider can
+  claim blocks no other run of its key. A restarted driver adopts the
+  claimed decisions of its file at its first market sync. Until then each
+  keyed run waits. The driver reads the limit, with its override, from its own
   registry. Each run also stores the limit of its type with its key. A
   remote verdict freezes that limit for a child of a type that only the
   decider registers. So a driver that does not register the type applies

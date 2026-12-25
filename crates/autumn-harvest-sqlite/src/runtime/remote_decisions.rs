@@ -18,8 +18,8 @@ use crate::error::{SqliteError, SqliteResult};
 use crate::history_cache::LoadedHistory;
 use crate::history_cap::CapCheck;
 use crate::remote_decision::{
-    AdmittedLocal, FrozenActivity, FrozenQuota, FrozenRun, FrozenRunQuota, FrozenTarget,
-    RecordedLocal, RemoteDecision, RemoteVerdict, WireCycle, WireOutcome,
+    AdmittedLocal, DecisionAdmit, FrozenActivity, FrozenQuota, FrozenRun, FrozenRunQuota,
+    FrozenTarget, RecordedLocal, RemoteDecision, RemoteVerdict, WireCycle, WireOutcome,
 };
 use crate::remote_task::{RemoteKey, RemoteRunning};
 use crate::remote_wire;
@@ -39,7 +39,8 @@ use super::task_timeout::under_budget;
 /// The runs that hold a concurrency slot, see
 /// [`slot_holders`](Decisions::slot_holders).
 pub(super) struct SlotHolders {
-    /// The runs with a decision in flight. They hold the slot while open.
+    /// The runs with a decision in flight that holds a slot. They hold it
+    /// while open.
     pub(super) in_flight: Vec<String>,
     /// The runs with a held verdict or an admitted local activity. They
     /// hold the slot while `RUNNING`.
@@ -106,6 +107,10 @@ pub(super) struct Decisions {
     /// runs that it starts. The settle installs them before its batch and
     /// takes them away after. `None` outside a remote settle.
     pub(super) frozen: Option<crate::frozen::FrozenRuns>,
+    /// Whether the first market sync did not adopt the claimed decisions
+    /// yet. Until then each run with a concurrency key waits, see
+    /// [`SqliteRuntime::expect_decision_adoption`].
+    pub(super) adopting: bool,
 }
 
 /// A local activity whose body the next decision of its run runs.
@@ -159,8 +164,16 @@ impl Decisions {
     /// a claimed Postgres workflow task does. A verdict that waits for the
     /// resume of its run and an admitted local activity hold it only while
     /// the run is `RUNNING`. A paused Postgres run holds no claimed task.
+    ///
+    /// A published decision holds its slot until the market reports its row
+    /// unclaimed, or until its claim goes back. It holds the slot again once
+    /// the driver admits a claim of it.
     pub(super) fn slot_holders(&self, exec: ExecutionId) -> Option<SlotHolders> {
-        if self.outstanding.contains_key(&exec) || self.admitted.contains_key(&exec) {
+        let holds = self
+            .outstanding
+            .get(&exec)
+            .is_some_and(|outstanding| outstanding.slot);
+        if holds || self.admitted.contains_key(&exec) {
             return None;
         }
         let ids = |runs: Vec<&ExecutionId>| {
@@ -171,6 +184,7 @@ impl Decisions {
         let (held, in_flight): (Vec<_>, Vec<_>) = self
             .outstanding
             .iter()
+            .filter(|(_, outstanding)| outstanding.slot || outstanding.held)
             .partition(|(_, outstanding)| outstanding.held);
         let running = held
             .into_iter()
@@ -260,6 +274,9 @@ pub(super) struct Outstanding {
     /// Whether the verdict came back and waits for the resume of its
     /// paused run. No decider then holds the decision.
     held: bool,
+    /// Whether the decision holds a slot of the concurrency key of its run,
+    /// see [`Decisions::slot_holders`].
+    slot: bool,
 }
 
 /// What the settle of a verdict read before its batch committed.
@@ -498,6 +515,9 @@ impl SqliteRuntime {
             .transpose()
             .map_err(user_error)?;
         let admitted_local = self.admitted_local(exec, &row.workflow_name, &loaded.events)?;
+        // A claim of a keyed decision waits for its admission, see
+        // `admit_remote_decision`.
+        let slot_admission = self.slot_limit(exec, &row.workflow_name)?.is_some();
         // The decider freezes the type of each target that a terminal
         // outcome fires, so it needs the triggers of the type.
         let triggers = crate::completion_trigger::load_by_source(&self.conn, &row.workflow_name)?;
@@ -526,6 +546,7 @@ impl SqliteRuntime {
             admits_locals: true,
             admitted_local,
             triggers,
+            slot_admission,
         };
         self.remote_decisions.outbox.push(decision.clone());
         self.remote_decisions.outstanding.insert(
@@ -536,6 +557,7 @@ impl SqliteRuntime {
                 beat: None,
                 resume: None,
                 held: false,
+                slot: true,
             },
         );
         Ok(RunState::WaitingDelivery)
@@ -1618,6 +1640,11 @@ impl SqliteRuntime {
     /// does. A verdict that ran a body keeps its attempts, and a verdict
     /// that ran no body is stale.
     ///
+    /// The adopted decision holds a slot of the concurrency key of its run.
+    /// The market adopts with
+    /// [`adopt_remote_decision_with_slot`](Self::adopt_remote_decision_with_slot),
+    /// which reads the claim state of the row.
+    ///
     /// # Errors
     ///
     /// Returns a persistence error. A decision whose planned events do not
@@ -1626,6 +1653,27 @@ impl SqliteRuntime {
         &mut self,
         decision: RemoteDecision,
         unpublished: Option<&str>,
+    ) -> SqliteResult<bool> {
+        self.adopt_remote_decision_with_slot(decision, unpublished, true)
+    }
+
+    /// Adopt `decision`, as [`adopt_remote_decision`](Self::adopt_remote_decision)
+    /// does. `holds_slot` says whether it holds a slot of the concurrency key
+    /// of its run.
+    ///
+    /// A decision whose claim the last driver admitted holds it. So does a
+    /// decision with a posted verdict. A pending decision and a claim that
+    /// waits for its admission hold none. The new driver then admits such
+    /// a claim only while the key has a free slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error, as `adopt_remote_decision` does.
+    pub fn adopt_remote_decision_with_slot(
+        &mut self,
+        decision: RemoteDecision,
+        unpublished: Option<&str>,
+        holds_slot: bool,
     ) -> SqliteResult<bool> {
         let exec = decision.exec_id;
         let live = match store::execution_state(&self.conn, exec) {
@@ -1672,6 +1720,7 @@ impl SqliteRuntime {
             beat: None,
             resume: None,
             held: false,
+            slot: holds_slot,
         });
         Ok(true)
     }
@@ -1703,11 +1752,113 @@ impl SqliteRuntime {
         let Some(outstanding) = self.remote_decisions.waiting_mut(&key.task_id) else {
             return false;
         };
-        // The next claim of the decision starts its own window.
+        // The next claim of the decision starts its own window. The decision
+        // holds no slot until the driver admits that claim, as a Postgres
+        // task back to `PENDING` no longer counts toward its key.
         outstanding.beat = None;
+        outstanding.slot = false;
         let decision = outstanding.decision.clone();
         self.remote_decisions.outbox.push(decision);
         true
+    }
+
+    /// Admit the claim of the decision of `key` to a slot of the
+    /// concurrency key of its run.
+    ///
+    /// A Postgres claim of a workflow task counts the claimed workflow
+    /// tasks of its key, so a pending task holds no slot. The claim of a
+    /// decision with [`RemoteDecision::slot_admission`] waits for this
+    /// answer, and its claimant decides only after `Admitted`.
+    ///
+    /// - A decision that holds a slot keeps it.
+    /// - Another decision takes a slot while its key has a free one. The
+    ///   slots of the other runs count, as they count for an inline cycle.
+    /// - At a full key, the driver drops the decision. No decider ran it.
+    ///   The run publishes a fresh decision on a later pass, once a slot
+    ///   frees.
+    ///
+    /// The driver admits each claim on its own thread, between its cycles.
+    /// So an inline cycle and an admission never overlap, and the limit
+    /// holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub fn admit_remote_decision(&mut self, key: &RemoteKey) -> SqliteResult<DecisionAdmit> {
+        let Some(waiting) = self.remote_decisions.waiting(&key.task_id) else {
+            return Ok(DecisionAdmit::Gone);
+        };
+        let exec = waiting.decision.exec_id;
+        let holds = waiting.slot;
+        let workflow_name = waiting.decision.workflow_name.clone();
+        let live = match store::execution_state(&self.conn, exec) {
+            Ok(state) => crate::pause::is_live(&state),
+            Err(crate::SqliteError::ExecutionNotFound(_)) => false,
+            Err(error) => return Err(error),
+        };
+        if !live {
+            self.remote_decisions.forget(exec);
+            return Ok(DecisionAdmit::Gone);
+        }
+        if !holds && self.workflow_slot_taken(exec, &workflow_name)? {
+            let decisions = &mut self.remote_decisions;
+            decisions.outstanding.remove(&exec);
+            decisions.outbox.retain(|queued| queued.exec_id != exec);
+            return Ok(DecisionAdmit::Full);
+        }
+        if let Some(waiting) = self.remote_decisions.waiting_mut(&key.task_id) {
+            waiting.slot = true;
+        }
+        Ok(DecisionAdmit::Admitted)
+    }
+
+    /// Hold each run with a concurrency key until the first market sync
+    /// ends, see [`decision_market_synced`](Self::decision_market_synced).
+    ///
+    /// A restarted driver holds no decision. A decider can still decide a
+    /// decision of its last open, and the market keeps that claim. The
+    /// first sync adopts it. Until then the driver knows no slot that the
+    /// claim holds. So it runs no inline cycle and publishes no decision of
+    /// a keyed run. A Postgres claim reads the claimed rows of the key, so
+    /// it never needs this wait.
+    pub const fn expect_decision_adoption(&mut self) {
+        self.remote_decisions.adopting = true;
+    }
+
+    /// Whether the driver waits for the first adoption of
+    /// [`expect_decision_adoption`](Self::expect_decision_adoption).
+    #[must_use]
+    pub const fn awaits_decision_adoption(&self) -> bool {
+        self.remote_decisions.adopting
+    }
+
+    /// Record a market sync of the file. Its adoption ended, and the rows
+    /// of `pending` wait for a claim.
+    ///
+    /// Each decision of `pending` gives back its slot. A Postgres task in
+    /// `PENDING` does not count toward its key. A decider that cannot claim
+    /// it then blocks no other run of the key. A claim of it takes a slot
+    /// again through [`admit_remote_decision`](Self::admit_remote_decision).
+    ///
+    /// Returns `true` when a run can move now: the sync ended the wait of
+    /// [`expect_decision_adoption`](Self::expect_decision_adoption), or a
+    /// decision gave back its slot.
+    pub fn decision_market_synced(&mut self, pending: &[RemoteKey]) -> bool {
+        let decisions = &mut self.remote_decisions;
+        let mut moved = std::mem::take(&mut decisions.adopting);
+        if pending.is_empty() {
+            return moved;
+        }
+        let pending: std::collections::HashSet<&str> =
+            pending.iter().map(|key| key.task_id.as_str()).collect();
+        for outstanding in decisions.outstanding.values_mut() {
+            let unclaimed = pending.contains(outstanding.decision.decision_id.as_str());
+            if unclaimed && outstanding.slot && !outstanding.held {
+                outstanding.slot = false;
+                moved = true;
+            }
+        }
+        moved
     }
 
     /// Fail the run of the decision of `key` as a poison pill, with its
