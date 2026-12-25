@@ -2792,3 +2792,10 @@ are `an_inline_target_start_takes_the_declared_values`,
 are `an_inline_target_start_takes_the_declared_values`,
 `test_trigger_evaluations_schema_validation` and
 `completion_trigger_defers_to_outbox_when_target_quota_exceeded`.
+
+**The drain handoff test waits until this process drives the slot file.**
+A sweep probe marks a file as the sibling's for one tick. A signal in that
+tick went through the inbox, and a background open applied it and closed
+the file again. So `a_drain_hands_its_slots_to_the_sibling` saw the run end
+with no driver here. The test now opens the file here and waits for its
+driver before the signal. No product code changes.

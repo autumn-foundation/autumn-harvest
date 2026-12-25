@@ -1583,6 +1583,29 @@ async fn worker_driving(client: &TestClient, slot: ShardId) -> Value {
     }
 }
 
+/// Wait until `client` drives the file of `slot` after its sibling let go.
+///
+/// A sweep probe marks the file as the sibling's for one tick. An open in
+/// that tick gets a front handle, so a signal then goes through the inbox.
+/// The inbox sweep and the wake sweep apply it through a background open,
+/// and close the file again. A request open counts as a use, so the fleet
+/// keeps the file open until its idle close.
+async fn takes_over(client: &TestClient, slot: ShardId) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let fleet = fleet_of(client);
+    loop {
+        let opened = fleet.open(&key_of(slot)).await.map(drop);
+        if driven(client).contains(&key_of(slot).name()) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "this process never drives {slot:?}: {opened:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Twin of `drain_release_tests::drain_joins_a_cooperative_activity_and_a_peer_retries_it`.
 /// A drained process closes its slot
 /// files at the deadline, so the sibling drives them. The run then ends on
@@ -1621,6 +1644,7 @@ async fn a_drain_hands_its_slots_to_the_sibling() {
         || !autumn_harvest_sqlite::held_by_another_process(&file).unwrap_or(true),
     )
     .await;
+    takes_over(&client, slot).await;
     let response = client
         .post(&format!("/harvest/workflows/{exec}/signal/go"))
         .json(&Value::Null)
