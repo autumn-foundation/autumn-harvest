@@ -270,6 +270,141 @@ pub struct WireCycle {
     /// the run. `None` for a body that ended within its budget.
     #[serde(default)]
     pub cut_ms: Option<u64>,
+    /// The type of each run that the cycle starts: a child, or the
+    /// successor of a cross-type continue-as-new. The serving process
+    /// froze each type that it registers. A verdict of an older process
+    /// has none.
+    #[serde(default)]
+    pub runs: Vec<FrozenRun>,
+}
+
+/// The type of a run that a remote cycle starts, as the deciding process
+/// registers it.
+///
+/// A child start and a cross-type continue-as-new read the type of the
+/// new run. The driver may not register that type, so the verdict carries
+/// it. The start then takes these values first, see `frozen_or`.
+///
+/// The admission keys come resolved, so the driver needs no key
+/// expression. A field that a later build adds takes `#[serde(default)]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FrozenRun {
+    /// The child of a child start. `None` for the successor of a
+    /// continue-as-new.
+    pub child_id: Option<ExecutionId>,
+    /// The workflow type of the new run.
+    pub workflow_name: String,
+    /// The run timeout, in milliseconds.
+    #[serde(default)]
+    pub execution_timeout_ms: Option<u64>,
+    /// The chain cap, in milliseconds.
+    #[serde(default)]
+    pub chain_execution_timeout_ms: Option<u64>,
+    /// The workflow retry policy.
+    #[serde(default)]
+    pub retry_policy: Option<RetryPolicy>,
+    /// The SLA, in milliseconds.
+    #[serde(default)]
+    pub sla_ms: Option<u64>,
+    /// The declared input cap.
+    #[serde(default)]
+    pub max_input_bytes: Option<u64>,
+    /// The resolved concurrency key of the input.
+    #[serde(default)]
+    pub concurrency_key: Option<String>,
+    /// The resolved quota key of the input.
+    #[serde(default)]
+    pub quota_key: Option<String>,
+    /// The caps of the quota of the type.
+    #[serde(default)]
+    pub quota: Option<FrozenQuota>,
+}
+
+impl FrozenRun {
+    /// The admission part of this type.
+    #[must_use]
+    pub fn admission(&self) -> FrozenAdmission {
+        FrozenAdmission {
+            max_input_bytes: self.max_input_bytes,
+            concurrency_key: self.concurrency_key.clone(),
+            quota_key: self.quota_key.clone(),
+            quota: self.quota,
+        }
+    }
+}
+
+/// The admission part of a [`FrozenRun`]: the input cap, the resolved keys
+/// and the quota caps. A cross-slot child carries it to its target file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrozenAdmission {
+    /// The declared input cap.
+    #[serde(default)]
+    pub max_input_bytes: Option<u64>,
+    /// The resolved concurrency key of the input.
+    #[serde(default)]
+    pub concurrency_key: Option<String>,
+    /// The resolved quota key of the input.
+    #[serde(default)]
+    pub quota_key: Option<String>,
+    /// The caps of the quota of the type.
+    #[serde(default)]
+    pub quota: Option<FrozenQuota>,
+}
+
+/// The caps of a quota policy, with no key expression. The key of the run
+/// comes resolved in [`FrozenRun::quota_key`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrozenQuota {
+    /// The cap of the open runs of the key.
+    pub max_active_executions: Option<u32>,
+    /// The cap of the history bytes of the key.
+    pub max_history_bytes: Option<u64>,
+    /// The cap of the dead letters of the key.
+    pub max_dead_letters: Option<u32>,
+    /// The cap of the LLM tokens of one run.
+    pub max_run_llm_tokens: Option<u64>,
+    /// The cap of the LLM cost of one run, in millionths.
+    pub max_run_llm_cost_usd_micros: Option<u64>,
+    /// The cap of the LLM tokens of the key in the window.
+    pub max_tenant_llm_tokens: Option<u64>,
+    /// The cap of the LLM cost of the key in the window, in millionths.
+    pub max_tenant_llm_cost_usd_micros: Option<u64>,
+    /// The window of the key caps, in seconds.
+    pub tenant_llm_window_secs: u32,
+}
+
+impl FrozenQuota {
+    /// The caps of `policy`.
+    #[must_use]
+    pub const fn of(policy: &autumn_harvest::quota::QuotaPolicy) -> Self {
+        Self {
+            max_active_executions: policy.max_active_executions,
+            max_history_bytes: policy.max_history_bytes,
+            max_dead_letters: policy.max_dead_letters,
+            max_run_llm_tokens: policy.max_run_llm_tokens,
+            max_run_llm_cost_usd_micros: policy.max_run_llm_cost_usd_micros,
+            max_tenant_llm_tokens: policy.max_tenant_llm_tokens,
+            max_tenant_llm_cost_usd_micros: policy.max_tenant_llm_cost_usd_micros,
+            tenant_llm_window_secs: policy.tenant_llm_window_secs,
+        }
+    }
+
+    /// A quota policy with these caps. Its key expression is empty: the
+    /// key of the run comes resolved.
+    #[must_use]
+    pub const fn thawed(self) -> autumn_harvest::quota::QuotaPolicy {
+        autumn_harvest::quota::QuotaPolicy {
+            key_expr: "",
+            max_active_executions: self.max_active_executions,
+            max_history_bytes: self.max_history_bytes,
+            max_dead_letters: self.max_dead_letters,
+            max_run_llm_tokens: self.max_run_llm_tokens,
+            max_run_llm_cost_usd_micros: self.max_run_llm_cost_usd_micros,
+            max_tenant_llm_tokens: self.max_tenant_llm_tokens,
+            max_tenant_llm_cost_usd_micros: self.max_tenant_llm_cost_usd_micros,
+            tenant_llm_window_secs: self.tenant_llm_window_secs,
+        }
+    }
 }
 
 /// The defaults that a schedule freezes onto the task row of an activity.
@@ -361,6 +496,7 @@ impl WireCycle {
             frozen: Vec::new(),
             local: None,
             cut_ms: None,
+            runs: Vec::new(),
         })
     }
 
@@ -374,6 +510,7 @@ impl WireCycle {
             frozen: Vec::new(),
             local: None,
             cut_ms: None,
+            runs: Vec::new(),
         }
     }
 
@@ -427,6 +564,13 @@ impl WireCycle {
     #[must_use]
     pub fn take_recorded(&mut self) -> (Vec<FrozenActivity>, Option<RecordedLocal>) {
         (std::mem::take(&mut self.frozen), self.local.take())
+    }
+
+    /// Take the frozen type of each run that this cycle starts.
+    /// [`into_core`](Self::into_core) drops them.
+    #[must_use]
+    pub fn take_runs(&mut self) -> Vec<FrozenRun> {
+        std::mem::take(&mut self.runs)
     }
 
     /// The core outcome and the pending commands.
@@ -709,6 +853,26 @@ pub enum WireCommand {
 }
 
 impl WireCommand {
+    /// The child, the type and the input of a child start, awaited or
+    /// detached. `None` for any other command.
+    #[must_use]
+    pub fn child_start(&self) -> Option<(ExecutionId, &str, &Value)> {
+        match self {
+            Self::StartChildWorkflow {
+                child_id,
+                workflow_name,
+                input,
+            }
+            | Self::SpawnDetachedChildWorkflow {
+                child_id,
+                workflow_name,
+                input,
+                ..
+            } => Some((*child_id, workflow_name, input)),
+            _ => None,
+        }
+    }
+
     /// Each payload of this command. See [`WireCycle::payloads_mut`].
     fn payloads_mut(&mut self) -> Vec<&mut Value> {
         match self {

@@ -1006,23 +1006,29 @@ fn repo_doc(path: &str) -> String {
 }
 
 // The verdict carries the rate of the decider, so the gap lists must not
-// say that only a registered activity adds its bucket. The real gap is a
-// verdict of an older decider, which carries no rate. Each SQLite page
-// states that gap.
+// say that only a registered activity adds its bucket. A verdict of an
+// older decider carries no rate, and its start fails closed. Each SQLite
+// page states that rule, and none says that the start takes no token.
 #[test]
-fn the_docs_state_the_rate_limit_gap_of_an_older_decider_only() {
+fn the_docs_state_that_a_start_of_an_older_decider_fails_closed() {
     for path in ["docs/sqlite-plugin.md", "docs/sqlite-backend.md"] {
-        let doc = repo_doc(path);
-        assert!(
-            !doc.contains("Only an activity that the driver registers adds its rate limit bucket"),
-            "{path} still says that only a registered activity adds its bucket"
-        );
+        let flat = repo_doc(path)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for stale in [
+            "Only an activity that the driver registers adds its rate limit bucket",
+            "so each remote start of it takes no token",
+            "a child start of a remote cycle still reads the registry",
+        ] {
+            assert!(!flat.contains(stale), "{path} still says: {stale}");
+        }
         for needle in [
             "A verdict of an older decider carries no rate.",
-            "A driver that does not register the activity then adds no bucket, so each \
-             remote start of it takes no token.",
+            "A start whose bucket is missing and whose rate is unknown fails closed, as on \
+             Postgres.",
         ] {
-            assert!(doc.contains(needle), "{path} does not say: {needle}");
+            assert!(flat.contains(needle), "{path} does not say: {needle}");
         }
     }
 }

@@ -291,6 +291,7 @@ impl SqliteRuntime {
                         fire: Fire::All(&effects),
                         metrics: effects.metrics,
                         delivery: super::delivery_of(self.shard_identity.as_ref(), self.fleet_occupancy.is_some()),
+                        frozen: self.remote_decisions.frozen.as_ref(),
                     };
                     if composition::apply_command(&tx, &registry, exec, history, cmd, at)? {
                         produced = true;

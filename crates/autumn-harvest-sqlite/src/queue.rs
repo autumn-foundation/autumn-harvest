@@ -1004,14 +1004,23 @@ pub fn has_pending_activity(conn: &Connection, exec_id: ExecutionId) -> SqliteRe
     Ok(exists)
 }
 
-/// List the PENDING tasks of `exec_id` in queue order, as
-/// `(activity_id, name, attempt)` (issue #2021).
-pub fn pending_tasks(
-    conn: &Connection,
-    exec_id: ExecutionId,
-) -> SqliteResult<Vec<(ActivityExecId, String, u32)>> {
+/// One `PENDING` task of a run, as [`pending_tasks`] lists it.
+pub struct PendingTask {
+    /// The activity id of the task.
+    pub activity_id: ActivityExecId,
+    /// The activity name.
+    pub name: String,
+    /// The count of the attempts that the task consumed.
+    pub attempt: u32,
+    /// `true` when the row froze its defaults. A remote verdict freezes
+    /// the defaults of the deciding process, so the activity is known.
+    pub defaults_frozen: bool,
+}
+
+/// List the PENDING tasks of `exec_id` in queue order (issue #2021).
+pub fn pending_tasks(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<Vec<PendingTask>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT activity_id, name, attempt FROM harvest_tasks \
+        "SELECT activity_id, name, attempt, defaults_frozen FROM harvest_tasks \
          WHERE exec_id = ?1 AND state = 'PENDING' ORDER BY seq",
     )?;
     let rows = stmt.query_map(params![exec_id.to_string()], |row| {
@@ -1019,18 +1028,45 @@ pub fn pending_tasks(
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, i64>(2)?,
+            row.get::<_, bool>(3)?,
         ))
     })?;
     let mut tasks = Vec::new();
     for row in rows {
-        let (activity_id, name, attempt) = row?;
+        let (activity_id, name, attempt, defaults_frozen) = row?;
         let activity_id = activity_id
             .parse()
             .map_err(|_| SqliteError::corrupt("activity_id"))?;
         let attempt = u32::try_from(attempt).map_err(|_| SqliteError::corrupt("attempt"))?;
-        tasks.push((activity_id, name, attempt));
+        tasks.push(PendingTask {
+            activity_id,
+            name,
+            attempt,
+            defaults_frozen,
+        });
     }
     Ok(tasks)
+}
+
+/// The result cap that the latest task row of `exec` for the activity
+/// `name` stores, or `None` when no row stores one.
+///
+/// A remote verdict froze the cap from the registry of the deciding
+/// process. A fork override of the activity reads it, see `frozen_or`.
+pub fn frozen_result_cap(
+    conn: &Connection,
+    exec_id: ExecutionId,
+    name: &str,
+) -> SqliteResult<Option<u64>> {
+    let cap: Option<i64> = conn
+        .prepare_cached(
+            "SELECT max_result_bytes FROM harvest_tasks \
+             WHERE exec_id = ?1 AND name = ?2 AND max_result_bytes IS NOT NULL \
+             ORDER BY seq DESC LIMIT 1",
+        )?
+        .query_row(params![exec_id.to_string(), name], |row| row.get(0))
+        .optional()?;
+    Ok(cap.and_then(|cap| u64::try_from(cap).ok()))
 }
 
 /// Requeue a task for another attempt at `run_at`, recording the consumed

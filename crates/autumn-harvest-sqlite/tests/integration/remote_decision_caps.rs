@@ -28,6 +28,7 @@ use autumn_harvest::policy::RetryPolicy;
 use autumn_harvest::prelude::*;
 use autumn_harvest::telemetry::{MetricsRecorder, WorkflowStatus};
 use autumn_harvest_sqlite::{ExecutionOutcome, RunState, SqliteRuntime, StartOptions};
+use jiff::Timestamp;
 use serde_json::{Value, json};
 
 use super::dispatch_support::assert_replays;
@@ -182,6 +183,14 @@ struct Case<'a> {
     caps: Caps,
 }
 
+/// The wall clock with each millisecond value ending in 1. A stored
+/// timestamp then always prints three fraction digits, so the byte count
+/// of a history does not depend on the time of the run.
+fn even_clock() -> Timestamp {
+    let ms = Timestamp::now().as_millisecond();
+    Timestamp::from_millisecond(ms - ms.rem_euclid(10) + 1).unwrap()
+}
+
 /// The drive of one run, inline or on the market.
 struct Drive {
     rt: SqliteRuntime,
@@ -194,6 +203,7 @@ impl Drive {
     fn inline() -> Self {
         let terminals = Arc::new(Terminals::default());
         let mut rt = SqliteRuntime::open_in_memory().unwrap();
+        rt.set_clock(even_clock);
         register_workflows(&mut rt);
         register_activities(&mut rt);
         rt.set_metrics(terminals.clone());
@@ -209,11 +219,13 @@ impl Drive {
     fn market() -> Self {
         let terminals = Arc::new(Terminals::default());
         let mut rt = SqliteRuntime::open_in_memory().unwrap();
+        rt.set_clock(even_clock);
         register_workflows(&mut rt);
         rt.set_served_queues(Some(vec!["default".to_owned()]));
         rt.set_decision_market(true);
         rt.set_metrics(terminals.clone());
         let mut far = SqliteRuntime::open_in_memory().unwrap();
+        far.set_clock(even_clock);
         register_workflows(&mut far);
         register_activities(&mut far);
         far.set_worker_id("decider");

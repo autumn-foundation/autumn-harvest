@@ -18,8 +18,8 @@ use crate::error::{SqliteError, SqliteResult};
 use crate::history_cache::LoadedHistory;
 use crate::history_cap::CapCheck;
 use crate::remote_decision::{
-    AdmittedLocal, FrozenActivity, RecordedLocal, RemoteDecision, RemoteVerdict, WireCycle,
-    WireOutcome,
+    AdmittedLocal, FrozenActivity, FrozenRun, RecordedLocal, RemoteDecision, RemoteVerdict,
+    WireCycle, WireOutcome,
 };
 use crate::remote_task::{RemoteKey, RemoteRunning};
 use crate::remote_wire;
@@ -85,6 +85,10 @@ pub(super) struct Decisions {
     /// The local activity of the batch that the settle in progress
     /// committed with no body. The settle then admits it.
     pub(super) admitting: Option<ActivityExecId>,
+    /// The types that the verdict of the settle in progress froze for the
+    /// runs that it starts. The settle installs them before its batch and
+    /// takes them away after. `None` outside a remote settle.
+    pub(super) frozen: Option<crate::frozen::FrozenRuns>,
 }
 
 /// A local activity whose body the next decision of its run runs.
@@ -676,10 +680,48 @@ impl SqliteRuntime {
             Err(error) => return WireCycle::task_failed(error),
         };
         wire.frozen = frozen;
+        wire.runs = self.frozen_runs(&wire);
         if let Some(run) = local {
             wire.local = Some(boxed(|| self.run_remote_local(decided, run)).await);
         }
         wire
+    }
+
+    /// The frozen type of each run that `cycle` starts, for each type that
+    /// this process registers. Each child of its commands counts, and so
+    /// does the successor of a cross-type continue-as-new.
+    ///
+    /// A run whose admission keys do not resolve gets none. The settle of
+    /// the driver then reads its own registry, and refuses the start as
+    /// this process would.
+    fn frozen_runs(&self, cycle: &WireCycle) -> Vec<FrozenRun> {
+        let mut starts: Vec<(Option<ExecutionId>, &str, &Value)> = Vec::new();
+        let commands = match &cycle.outcome {
+            WireOutcome::Suspended { commands } => commands.as_slice(),
+            _ => &[],
+        };
+        for command in commands.iter().chain(&cycle.pending) {
+            if let Some((child, name, input)) = command.child_start() {
+                starts.push((Some(child), name, input));
+            }
+        }
+        if let WireOutcome::ContinuedAsNew {
+            input,
+            new_workflow_type: Some(target),
+        } = &cycle.outcome
+        {
+            starts.push((None, target, input));
+        }
+        starts
+            .into_iter()
+            .filter_map(|(child, name, input)| {
+                let policy = self.workflow_policies.get(name)?;
+                if !self.workflows.contains_key(name) {
+                    return None;
+                }
+                policy.freeze(child, name, input).ok()
+            })
+            .collect()
     }
 
     /// The frozen defaults of each activity that `commands` schedule and
@@ -973,25 +1015,14 @@ impl SqliteRuntime {
         let mut loaded = self.history_cache.load(&self.conn, exec)?;
         loaded.residence = None;
         let base = loaded.mark();
-        // The same clock gives the same plan, so a match means that no
-        // signal, timer or cancel arrived since the decision.
-        let ingest = self.plan_ingest(exec, decision.now, loaded.events.len(), base.bytes)?;
-        let cancel_reason = row.cancel.as_ref().map(|(reason, _)| reason.clone());
-        let view = if DecisionKey::of(base, &ingest, cancel_reason.as_deref())? == *key {
-            Some((ingest, row.cancel.clone()))
-        } else if ran_local {
-            let read = ReadView {
-                decision,
-                key,
-                tail_seq: base.next_seq.saturating_sub(1),
-                events: &loaded.events,
-                cancel: row.cancel.as_ref(),
-            };
-            Self::moved_view(&read, ingest)?
-        } else {
-            None
+        let read = ReadView {
+            decision,
+            key,
+            tail_seq: base.next_seq.saturating_sub(1),
+            events: &loaded.events,
+            cancel: row.cancel.as_ref(),
         };
-        let Some((ingest, cancel)) = view else {
+        let Some((ingest, cancel)) = self.settle_view(&read, base, ran_local)? else {
             self.history_cache.keep(exec, loaded);
             return Ok(Settled::Stale);
         };
@@ -1016,6 +1047,7 @@ impl SqliteRuntime {
         let seen = loaded.events.len();
         let suspended = matches!(cycle.outcome, WireOutcome::Suspended { .. });
         let (frozen, local) = cycle.take_recorded();
+        let runs = cycle.take_runs();
         let (outcome, pending) = cycle.into_core();
         let lent = LentCycle {
             outcome,
@@ -1039,8 +1071,10 @@ impl SqliteRuntime {
         };
         let now = failure_now();
         self.remote_decisions.admitting = None;
+        self.remote_decisions.frozen = Some(crate::frozen::FrozenRuns::of(exec, runs));
         let result =
             boxed(|| self.settle_cycle(exec, now, failure_now, &mut loaded, decided, lent)).await;
+        self.remote_decisions.frozen = None;
         let admitting = self.remote_decisions.admitting.take();
         // A rolled-back settle, such as a child over its quota, waits for
         // its backoff and then runs again. So it parks no key.
@@ -1050,6 +1084,30 @@ impl SqliteRuntime {
             self.after_settle(outstanding, admitting, suspended, resume.as_ref())?;
         }
         Ok(Settled::Done(state))
+    }
+
+    /// The ingest and the cancel that a settle of `read` applies, or `None`
+    /// for a stale verdict. The same clock gives the same plan, so a match
+    /// means that no signal, timer or cancel arrived since the decision.
+    /// A verdict whose body ran settles also over a moved view, see
+    /// [`moved_view`](Self::moved_view).
+    fn settle_view(
+        &self,
+        read: &ReadView<'_>,
+        base: store::StoredMark,
+        ran_local: bool,
+    ) -> SqliteResult<Option<SettleView>> {
+        let exec = read.decision.exec_id;
+        let count = read.events.len();
+        let ingest = self.plan_ingest(exec, read.decision.now, count, base.bytes)?;
+        let cancel_reason = read.cancel.map(|(reason, _)| reason.as_str());
+        if DecisionKey::of(base, &ingest, cancel_reason)? == *read.key {
+            return Ok(Some((ingest, read.cancel.cloned())));
+        }
+        if ran_local {
+            return Self::moved_view(read, ingest);
+        }
+        Ok(None)
     }
 
     /// Admit the body of a committed batch, or park the run of a committed

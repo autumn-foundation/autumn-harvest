@@ -1045,11 +1045,29 @@ hold each option that the driver reads for a task: the attempt cap, the
 retry policy, each budget, the queue, the concurrency key and cap, the
 `requires` expression, the rate limit key with its rate and burst, and the
 result cap. The settle adds the bucket of the rate limit with the rate of
-the decider. A verdict of an older decider carries no rate. A driver that
-does not register the activity then adds no bucket, so each remote start of
-it takes no token. The task row stores the result cap, so a finalize after a
-reopen applies it. A driver that registers the activity reads its own result
-cap, as a Postgres worker reads its registry. The first deadline of
+the decider. Each step of a remote settle and of a remote task reads the
+frozen value first. Only a value that the verdict or the task row lacks
+falls back to the registry of the driver. So a driver of an older build
+that registers the activity with no cap or rate of its own keeps the cap
+and the rate of the decider. A verdict of an older decider carries no rate.
+A driver that does not register the activity then adds no bucket. A start
+whose bucket is missing and whose rate is unknown fails closed, as on
+Postgres. It takes no token, and the task waits until a bucket exists or a
+deadline ends it. The task row stores the result cap, so a finalize after a
+reopen applies it. An inline claim runs the body with the registration of
+its own process, so it reads its own result cap, as a Postgres worker reads
+its registry. The verdict also carries the type of each run that the cycle
+starts: an awaited or a detached child, and the successor of a cross-type
+continue-as-new. That type holds the run timeout, the chain cap, the retry
+policy, the SLA, the input cap, the resolved concurrency and quota keys and
+the quota caps. So a driver that does not register the type starts the run
+with the values of the decider. A cross-slot child carries the frozen
+admission to its target file. A type that neither the decider nor the
+driver registers fails the start, as on Postgres. A cancel seal counts a
+task row with frozen defaults as a registered activity, so it records
+`CancelSealed`. A fork override of an activity reads the result cap that
+the task rows of its source froze, then the registry. Postgres reads only
+the registry of the process that serves the fork. The first deadline of
 the run bounds each remote local attempt, as it bounds an inline attempt.
 That is the run deadline or the chain deadline. A recorded fork runs no
 local body that its record cannot serve. The decider applies the refusal

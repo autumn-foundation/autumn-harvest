@@ -218,6 +218,16 @@ pub(super) struct RunKeys {
     pub(super) quota: Option<String>,
 }
 
+impl RunKeys {
+    /// The keys that a remote verdict resolved for a new run.
+    pub(super) fn frozen(admission: &crate::remote_decision::FrozenAdmission) -> Self {
+        Self {
+            concurrency: admission.concurrency_key.clone(),
+            quota: admission.quota_key.clone(),
+        }
+    }
+}
+
 /// Apply the concurrency and quota options to the new run `exec`, after
 /// its insert and in the same transaction.
 ///
@@ -293,6 +303,10 @@ pub(super) fn record_keys(
 /// A child counts toward the quota and the concurrency limit of its key. It
 /// never supersedes a run. A quota refusal counts on `metrics`.
 ///
+/// A child of a remote verdict passes the type that the deciding process
+/// froze as `frozen`. Its resolved keys then apply, and `policy` holds the
+/// frozen caps, see `frozen_or`.
+///
 /// # Errors
 ///
 /// Returns [`SqliteError::QuotaExceeded`] or
@@ -302,6 +316,7 @@ pub fn admit_child(
     conn: &Connection,
     metrics: &dyn MetricsRecorder,
     policy: Option<&WorkflowPolicy>,
+    frozen: Option<&crate::remote_decision::FrozenAdmission>,
     exec: ExecutionId,
     workflow_name: &str,
     input: &Value,
@@ -309,7 +324,10 @@ pub fn admit_child(
     let Some(policy) = policy.map(crate::runtime::WorkflowPolicy::admission) else {
         return Ok(());
     };
-    let keys = policy.run_keys(input)?;
+    let keys = match frozen {
+        Some(run) => RunKeys::frozen(run),
+        None => policy.run_keys(input)?,
+    };
     admit_run(conn, metrics, exec, workflow_name, policy, &keys, None)
 }
 

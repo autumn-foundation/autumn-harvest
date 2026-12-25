@@ -117,6 +117,13 @@ tables = ["harvest_tasks"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/queue.md"
 
+["frozen_result_cap"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_tasks"]
+measured = "unmeasured"
+
 ["has_pending_activity"]
 driver = "per_task"
 backend = ["sqlite"]

@@ -869,3 +869,45 @@ async fn a_pacing_change_leaves_a_retry_in_its_backoff() {
         "no pacing change cuts the backoff short"
     );
 }
+
+/// A rate-limited activity that only a serving process of a newer build
+/// registers. The plugin of this test does not register it.
+#[activity(rate_limit_rps = 0.5, rate_limit_burst = 2.0)]
+async fn rl_far(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+#[workflow]
+async fn rl_far_wf(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_activity(&rl_far_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// An override of an activity that this process does not register reads
+/// the frozen data of the file. That data is the bucket key of its task
+/// rows and the declared rate of that bucket. Postgres reads the registry
+/// of the API process, so it refuses such an activity with `404`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_override_of_an_activity_that_only_another_build_registers_reads_its_frozen_bucket() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut runtime =
+            autumn_harvest_sqlite::SqliteRuntime::open(dir.path().join("app.harvest.db")).unwrap();
+        runtime.register_workflow(&rl_far_wf_info());
+        runtime.register_activity(&rl_far_info());
+        let exec = runtime.start_workflow("rl_far_wf", json!(1)).unwrap();
+        runtime.run_until_blocked(exec).await.unwrap();
+    }
+    let client = app(dir.path());
+    let set = post(
+        &client,
+        "/admin/rate-limits/rl_far/override",
+        &json!({ "refill_rate": 3.0, "ttl_secs": 60 }),
+    )
+    .await;
+    assert_eq!(set.status, 200, "{set:?}");
+    assert_eq!(set.body["override_refill_rate"], 3.0, "{set:?}");
+    let cleared = delete(&client, "/admin/rate-limits/rl_far/override").await;
+    assert_eq!(cleared.status, 200, "{cleared:?}");
+}
