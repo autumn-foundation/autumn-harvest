@@ -1,0 +1,310 @@
+//! The waits of a remotely decided run that resolve with no new event.
+//!
+//! A remote verdict that appends nothing parks its run on its decision
+//! key. The driver then publishes no decision until the key changes. Some
+//! waits resolve with no new event of the run: a mutex that another run
+//! releases, and a child start that a quota refused. An inline cycle tries
+//! such a wait again on each pass. A parked run must publish again when its
+//! wait can resolve, or it waits for ever.
+//!
+//! Each history replays with `ReplaySucceeded` on the core.
+#![allow(
+    clippy::used_underscore_binding,
+    reason = "the workflow macro reads the unused input of a body"
+)]
+// The `#[workflow]` macro needs an `async fn`.
+#![allow(clippy::unused_async)]
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+
+use autumn_harvest::prelude::*;
+use autumn_harvest_sqlite::{RunState, SqliteRuntime, StartOptions};
+use jiff::Timestamp;
+use serde_json::{Value, json};
+
+use super::dispatch_support::assert_replays;
+
+/// The queue that only the decider serves.
+const FAR: &str = "far";
+
+/// Takes the lock `k`, holds it until `release` arrives, and returns the
+/// fencing token of its grant.
+#[workflow]
+async fn holds_k(ctx: &WorkflowContext, _input: Value) -> Result<i64, String> {
+    let guard = ctx.mutex("k").acquire().await.map_err(|e| e.to_string())?;
+    let seq = guard.lock_seq();
+    let _: Value = ctx
+        .wait_for_signal("release")
+        .await
+        .map_err(|e| e.to_string())?;
+    guard.release();
+    Ok(seq)
+}
+
+/// The child type of [`quota_parent`]. One active run per tenant.
+#[workflow(quota(key = "input.tenant", max_active_executions = 1))]
+async fn quota_kid(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    if input["wait"] == json!(true) {
+        let _: Value = ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    }
+    Ok(input)
+}
+
+/// Starts one [`quota_kid`] and awaits it.
+#[workflow]
+async fn quota_parent(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    ctx.spawn_child_workflow_raw("quota_kid", json!({ "tenant": input["tenant"] }))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+fn register(rt: &mut SqliteRuntime) {
+    rt.register_workflow(&holds_k_info());
+    rt.register_workflow(&quota_kid_info());
+    rt.register_workflow(&quota_parent_info());
+}
+
+/// The driver of an in-memory file: it serves `default`, with the decision
+/// market. Its clock starts at `T0`.
+fn driver() -> (SqliteRuntime, Arc<AtomicI64>) {
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    register(&mut rt);
+    rt.set_served_queues(Some(vec!["default".to_owned()]));
+    rt.set_decision_market(true);
+    let clock = Arc::new(AtomicI64::new(T0));
+    let read = Arc::clone(&clock);
+    rt.set_clock(move || Timestamp::from_millisecond(read.load(Ordering::SeqCst)).unwrap());
+    (rt, clock)
+}
+
+/// The start of the driver clock, in epoch milliseconds.
+const T0: i64 = 1_700_000_000_000;
+
+/// A serving process of `far` with no file of its own.
+fn decider() -> SqliteRuntime {
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    register(&mut rt);
+    rt.set_worker_id("decider");
+    rt
+}
+
+/// Start `workflow` on `queue`.
+fn start_on(rt: &mut SqliteRuntime, workflow: &str, input: Value, queue: &str) -> ExecutionId {
+    rt.start_workflow_with_options(workflow, input, StartOptions::new().queue(queue))
+        .unwrap()
+        .exec_id
+}
+
+/// Drive `exec`, then decide each decision that the drive publishes, until
+/// a drive publishes none. Returns the state of the last drive.
+async fn settle(rt: &mut SqliteRuntime, far: &mut SqliteRuntime, exec: ExecutionId) -> RunState {
+    for _ in 0..16 {
+        let state = rt.run_until_blocked(exec).await.unwrap();
+        let decisions = rt.take_remote_decisions();
+        if decisions.is_empty() {
+            return state;
+        }
+        for decision in decisions {
+            let verdict = far.decide_remote(&decision).await;
+            assert!(rt.apply_remote_decision(verdict).await.unwrap());
+        }
+    }
+    panic!("the run never stopped publishing");
+}
+
+/// Run fleet passes and decide each published decision, until a pass
+/// publishes none.
+async fn settle_fleet(rt: &mut SqliteRuntime, far: &mut SqliteRuntime) {
+    for _ in 0..16 {
+        rt.poll_once().await.unwrap();
+        let decisions = rt.take_remote_decisions();
+        if decisions.is_empty() {
+            return;
+        }
+        for decision in decisions {
+            let verdict = far.decide_remote(&decision).await;
+            assert!(rt.apply_remote_decision(verdict).await.unwrap());
+        }
+    }
+    panic!("the fleet never stopped publishing");
+}
+
+/// Drive `exec` and assert that the drive publishes no decision.
+async fn publishes_nothing(rt: &mut SqliteRuntime, exec: ExecutionId, why: &str) {
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(state, RunState::WaitingDelivery),
+        "{why}: {state:?}"
+    );
+    assert!(rt.take_remote_decisions().is_empty(), "{why}");
+}
+
+/// Whether the history of `exec` holds a grant of the lock.
+fn granted(rt: &SqliteRuntime, exec: ExecutionId) -> bool {
+    rt.load_history(exec)
+        .unwrap()
+        .iter()
+        .any(|event| matches!(event, WorkflowEvent::MutexGranted { .. }))
+}
+
+/// The token of a completed [`holds_k`] run.
+fn token(state: &RunState) -> i64 {
+    match state {
+        RunState::Completed(value) => value.as_i64().unwrap(),
+        other => panic!("the run did not complete: {other:?}"),
+    }
+}
+
+/// Assert that the history of each run in `execs` replays on the core.
+async fn assert_all_replay(rt: &SqliteRuntime, name: &str, execs: &[ExecutionId]) {
+    let info = match name {
+        "holds_k" => holds_k_info(),
+        "quota_kid" => quota_kid_info(),
+        _ => quota_parent_info(),
+    };
+    for exec in execs {
+        assert_replays(name, info.handler, rt.load_history(*exec).unwrap()).await;
+    }
+}
+
+// An inline run holds the lock. A remote run asks for it, gets no grant,
+// and parks. The holder releases the lock. The remote run then publishes
+// again and gets the lock. A Postgres release wakes the next waiter too.
+#[tokio::test]
+async fn a_remote_waiter_gets_the_lock_after_the_holder_releases_it() {
+    let (mut rt, _clock) = driver();
+    let mut far = decider();
+    let holder = start_on(&mut rt, "holds_k", Value::Null, "default");
+    let state = rt.run_until_blocked(holder).await.unwrap();
+    assert!(matches!(state, RunState::WaitingSignal(_)), "{state:?}");
+
+    let waiter = start_on(&mut rt, "holds_k", Value::Null, FAR);
+    let state = settle(&mut rt, &mut far, waiter).await;
+    assert!(matches!(state, RunState::WaitingDelivery), "{state:?}");
+    publishes_nothing(&mut rt, waiter, "the lock is still held").await;
+
+    rt.send_signal(holder, "release", Value::Null).unwrap();
+    let first = rt.run_until_blocked(holder).await.unwrap();
+    let state = settle(&mut rt, &mut far, waiter).await;
+    assert!(matches!(state, RunState::WaitingDelivery), "{state:?}");
+    assert!(granted(&rt, waiter), "the release wakes the remote waiter");
+    rt.send_signal(waiter, "release", Value::Null).unwrap();
+    let second = settle(&mut rt, &mut far, waiter).await;
+    assert!(token(&second) > token(&first), "the waiter got the lock");
+    assert_all_replay(&rt, "holds_k", &[holder, waiter]).await;
+}
+
+// Two remote waiters and an inline waiter queue in the order remote,
+// inline, remote. Each one gets the lock in that order. A remote waiter
+// that is not first in the queue publishes no decision. The FIFO queue of
+// Postgres grants in arrival order too.
+#[tokio::test]
+async fn remote_and_inline_waiters_get_the_lock_in_arrival_order() {
+    let (mut rt, _clock) = driver();
+    let mut far = decider();
+    let holder = start_on(&mut rt, "holds_k", Value::Null, "default");
+    rt.run_until_blocked(holder).await.unwrap();
+
+    let first = start_on(&mut rt, "holds_k", Value::Null, FAR);
+    settle(&mut rt, &mut far, first).await;
+    let inline = start_on(&mut rt, "holds_k", Value::Null, "default");
+    let state = rt.run_until_blocked(inline).await.unwrap();
+    assert!(matches!(state, RunState::WaitingMutex(_)), "{state:?}");
+    let last = start_on(&mut rt, "holds_k", Value::Null, FAR);
+    settle(&mut rt, &mut far, last).await;
+
+    rt.send_signal(holder, "release", Value::Null).unwrap();
+    let held = token(&rt.run_until_blocked(holder).await.unwrap());
+    let state = rt.run_until_blocked(inline).await.unwrap();
+    assert!(
+        matches!(state, RunState::WaitingMutex(_)),
+        "the first remote waiter is ahead: {state:?}"
+    );
+    publishes_nothing(&mut rt, last, "the last waiter is not first").await;
+
+    settle(&mut rt, &mut far, first).await;
+    assert!(granted(&rt, first), "the first remote waiter gets the lock");
+    assert!(!granted(&rt, last));
+    let state = rt.run_until_blocked(inline).await.unwrap();
+    assert!(matches!(state, RunState::WaitingMutex(_)), "{state:?}");
+    rt.send_signal(first, "release", Value::Null).unwrap();
+    let first_seq = token(&settle(&mut rt, &mut far, first).await);
+
+    let state = rt.run_until_blocked(inline).await.unwrap();
+    assert!(
+        matches!(state, RunState::WaitingSignal(_)),
+        "the inline waiter is next: {state:?}"
+    );
+    publishes_nothing(&mut rt, last, "the inline waiter holds the lock").await;
+    rt.send_signal(inline, "release", Value::Null).unwrap();
+    let inline_seq = token(&rt.run_until_blocked(inline).await.unwrap());
+
+    settle(&mut rt, &mut far, last).await;
+    assert!(granted(&rt, last), "the last waiter gets the lock");
+    rt.send_signal(last, "release", Value::Null).unwrap();
+    let last_seq = token(&settle(&mut rt, &mut far, last).await);
+    assert!(
+        held < first_seq && first_seq < inline_seq && inline_seq < last_seq,
+        "arrival order: {held} {first_seq} {inline_seq} {last_seq}"
+    );
+    assert_all_replay(&rt, "holds_k", &[holder, first, inline, last]).await;
+}
+
+// The holder ends with a terminate while it holds the lock. The close
+// releases each lock of the run, and the remote waiter then gets the lock.
+// A Postgres close releases the locks of the run and wakes the next waiter.
+#[tokio::test]
+async fn a_release_all_on_a_run_close_wakes_the_remote_waiter() {
+    let (mut rt, _clock) = driver();
+    let mut far = decider();
+    let holder = start_on(&mut rt, "holds_k", Value::Null, "default");
+    rt.run_until_blocked(holder).await.unwrap();
+    let waiter = start_on(&mut rt, "holds_k", Value::Null, FAR);
+    settle(&mut rt, &mut far, waiter).await;
+    publishes_nothing(&mut rt, waiter, "the lock is still held").await;
+
+    rt.terminate(holder, "oncall").unwrap();
+    settle(&mut rt, &mut far, waiter).await;
+    assert!(granted(&rt, waiter), "the close wakes the remote waiter");
+    rt.send_signal(waiter, "release", Value::Null).unwrap();
+    let state = settle(&mut rt, &mut far, waiter).await;
+    assert!(token(&state) > 0, "the waiter got the lock");
+    assert_all_replay(&rt, "holds_k", &[waiter]).await;
+}
+
+// A remote parent starts a child over its quota. The settle rolls back,
+// and the parent waits for its backoff. After the backoff the parent must
+// publish again, as an inline parent runs its cycle again. A Postgres
+// parent retries the cycle after the same backoff.
+#[tokio::test]
+async fn a_remote_parent_whose_child_is_over_its_quota_retries_after_the_backoff() {
+    let (mut rt, clock) = driver();
+    let mut far = decider();
+    let occupant = start_on(
+        &mut rt,
+        "quota_kid",
+        json!({ "tenant": "acme", "wait": true }),
+        "default",
+    );
+    rt.run_until_blocked(occupant).await.unwrap();
+    let parent = start_on(&mut rt, "quota_parent", json!({ "tenant": "acme" }), FAR);
+    let state = settle(&mut rt, &mut far, parent).await;
+    assert!(
+        matches!(state, RunState::WaitingTimer),
+        "the parent waits for its backoff: {state:?}"
+    );
+
+    rt.send_signal(occupant, "go", Value::Null).unwrap();
+    let state = rt.run_until_blocked(occupant).await.unwrap();
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+    clock.fetch_add(60_000, Ordering::SeqCst);
+    settle_fleet(&mut rt, &mut far).await;
+    let state = rt.run_until_blocked(parent).await.unwrap();
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v["tenant"] == json!("acme")),
+        "the parent retries its child after the backoff: {state:?}"
+    );
+    assert_all_replay(&rt, "quota_parent", &[parent]).await;
+    assert_all_replay(&rt, "quota_kid", &[occupant]).await;
+}
