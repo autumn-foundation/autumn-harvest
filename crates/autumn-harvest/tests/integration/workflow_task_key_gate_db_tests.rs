@@ -1,0 +1,146 @@
+#![cfg(feature = "db")]
+//! The concurrency key gate of the workflow task claim.
+//!
+//! A workflow task of a run with a concurrency key carries the key and the
+//! limit of its type. A claim counts the claimed workflow tasks of the key,
+//! and takes a task only while that count is under its limit. So two runs
+//! of one key under a limit of one never run their workflow tasks at the
+//! same time. The local activities inside those tasks never overlap either.
+//!
+//! SQLite twin: `remote_decision_concurrency.rs` of the SQLite crate. Its
+//! driver gives each published decision a slot of its key.
+//!
+//! Execution: set `HARVEST_TEST_DATABASE_URL` to a migrated Postgres to run
+//! these against a shared local cluster. Otherwise each test starts a fresh
+//! testcontainers Postgres 16.
+
+use autumn_harvest::models::TaskQueueItem;
+use autumn_harvest::queue::{self, EnqueueParams, TaskClaim, TaskType};
+use diesel::sql_types::{Text, Uuid as SqlUuid};
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::integration_e2e::setup_test_database_url_or_env;
+
+async fn connect(url: &str) -> AsyncPgConnection {
+    AsyncPgConnection::establish(url).await.expect("connect")
+}
+
+/// A short, unique name. A queue name stays short, because its NOTIFY
+/// channel is a Postgres identifier of 63 bytes or fewer.
+fn unique(prefix: &str) -> String {
+    format!("{prefix}-{}", &Uuid::new_v4().simple().to_string()[..8])
+}
+
+/// Insert a bare run row, so a task row has an owner.
+async fn insert_execution(conn: &mut AsyncPgConnection) -> Uuid {
+    let id = Uuid::new_v4();
+    diesel::sql_query(
+        "INSERT INTO harvest_workflow_executions \
+         (id, workflow_name, workflow_id, shard_id, input) \
+         VALUES ($1, 'wtkg_owner', $2, 0, '{}'::jsonb)",
+    )
+    .bind::<SqlUuid, _>(id)
+    .bind::<Text, _>(id.to_string())
+    .execute(conn)
+    .await
+    .expect("insert execution");
+    id
+}
+
+/// Enqueue the workflow task of one new run with the key `key` and the
+/// limit `limit`, as a start does.
+async fn enqueue(conn: &mut AsyncPgConnection, queue: &str, key: &str, limit: u32) -> Uuid {
+    let exec_id = insert_execution(conn).await;
+    let mut params = EnqueueParams::new(queue, TaskType::Workflow, json!({ "doc": key }));
+    params.workflow_exec_id = Some(exec_id);
+    params.concurrency_key = Some(key.to_owned());
+    params.max_concurrent = Some(limit);
+    queue::enqueue(conn, &params).await.expect("enqueue");
+    exec_id
+}
+
+async fn claim(conn: &mut AsyncPgConnection, queue: &str, worker: &str) -> Option<TaskQueueItem> {
+    queue::claim_task(conn, &[queue.to_owned()], worker, "", None, &[], &[])
+        .await
+        .expect("claim")
+}
+
+fn claim_of(item: &TaskQueueItem) -> TaskClaim {
+    TaskClaim::new(
+        item.id,
+        item.worker_id.clone().expect("a worker"),
+        item.attempt,
+    )
+}
+
+/// Put a claimed row back to `PENDING`, as the reclaim of a lost lease does.
+async fn lose_lease(conn: &mut AsyncPgConnection, task_id: Uuid) {
+    diesel::sql_query(
+        "UPDATE harvest_task_queue SET state = 'PENDING', worker_id = NULL WHERE id = $1",
+    )
+    .bind::<SqlUuid, _>(task_id)
+    .execute(conn)
+    .await
+    .expect("lose the lease");
+}
+
+/// Two runs of one key under a limit of one, and two workers. The first
+/// claim takes one workflow task. The second worker claims nothing while
+/// it runs, and takes the other task once the first one completes. A run
+/// of another key is claimed at once.
+#[tokio::test]
+async fn two_workflow_tasks_of_one_key_never_run_at_once() {
+    let (url, _container) = setup_test_database_url_or_env().await;
+    let mut conn = connect(&url).await;
+    let queue = unique("wtkg-two");
+    let key = unique("doc");
+    let a = enqueue(&mut conn, &queue, &key, 1).await;
+    let b = enqueue(&mut conn, &queue, &key, 1).await;
+
+    let first = claim(&mut conn, &queue, "w1").await.expect("one task");
+    assert_eq!(first.task_type, "workflow");
+    assert!(
+        claim(&mut conn, &queue, "w2").await.is_none(),
+        "the key is full while the first task runs"
+    );
+    let other = enqueue(&mut conn, &queue, &unique("doc"), 1).await;
+    let free = claim(&mut conn, &queue, "w2").await.expect("another key");
+    assert_eq!(free.workflow_exec_id, Some(other));
+
+    queue::complete_task(&mut conn, &claim_of(&first), json!(null))
+        .await
+        .expect("complete");
+    let second = claim(&mut conn, &queue, "w2")
+        .await
+        .expect("the other task");
+    let pair = [first.workflow_exec_id, second.workflow_exec_id];
+    assert!(
+        pair.contains(&Some(a)) && pair.contains(&Some(b)),
+        "{pair:?}"
+    );
+}
+
+/// A claim whose lease ends no longer counts, so the key is free again.
+#[tokio::test]
+async fn a_lost_lease_frees_the_key() {
+    let (url, _container) = setup_test_database_url_or_env().await;
+    let mut conn = connect(&url).await;
+    let queue = unique("wtkg-lease");
+    let key = unique("doc");
+    enqueue(&mut conn, &queue, &key, 1).await;
+    enqueue(&mut conn, &queue, &key, 1).await;
+
+    let lost = claim(&mut conn, &queue, "w1").await.expect("one task");
+    assert!(claim(&mut conn, &queue, "w2").await.is_none());
+    lose_lease(&mut conn, lost.id).await;
+    let next = claim(&mut conn, &queue, "w2")
+        .await
+        .expect("the key is free");
+    assert!(
+        claim(&mut conn, &queue, "w3").await.is_none(),
+        "the new claim holds the one slot"
+    );
+    assert_eq!(next.concurrency_cap, Some(1));
+}

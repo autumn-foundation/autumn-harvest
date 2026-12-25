@@ -2840,3 +2840,13 @@ the backoff and the later start. A new Postgres test,
 `completion_trigger_owner_gate_matches_the_owner_of_the_target`, is the
 twin of the SQLite owner gate test of a frozen target. The guide now states
 that a market codec failure names only the kind of the codec error.
+
+A SQLite workflow concurrency limit now holds across remote decisions. A
+Postgres claim of a workflow task counts the claimed workflow tasks of its
+key. Before, two runs of one key on one file could each send a decision to
+a different decider, and their local activities ran at the same time. The
+driver now gives each published decision a slot of its key. An admitted
+local activity keeps the slot until its body settles. A full key publishes
+no decision and runs no inline cycle. A settle, a cut claim and a closed
+run free the slot. The SQLite tests are in `remote_decision_concurrency.rs`.
+The Postgres twins are in `workflow_task_key_gate_db_tests.rs`.
