@@ -864,7 +864,22 @@ async fn pending_keyed_child(
     path: &std::path::Path,
     input: Value,
 ) -> (SqliteRuntime, ExecutionId, ExecutionId, InboxOp) {
-    let mut rt = claimed(path);
+    pending_keyed_child_with(path, input, &slot_keyed_info()).await
+}
+
+/// As [`pending_keyed_child`], with `keyed` as the `slot_keyed` policy of
+/// the parent file.
+async fn pending_keyed_child_with(
+    path: &std::path::Path,
+    input: Value,
+    keyed: &WorkflowInfo,
+) -> (SqliteRuntime, ExecutionId, ExecutionId, InboxOp) {
+    let mut rt = SqliteRuntime::open(path).unwrap();
+    for info in infos_with(keyed) {
+        rt.register_workflow(&info);
+    }
+    rt.register_activity(&slot_ping_info());
+    rt.claim_shard(slot(), KEY).unwrap();
     rt.set_shard_router(Some(fleet_router()));
     rt.set_fleet_occupancy(Some(Arc::new(NobodyElse(fleet_router()))));
     let parent = rt.start_workflow("slot_pinned_keyed", input).unwrap();
@@ -883,21 +898,73 @@ async fn pending_keyed_child(
     (rt, parent, child, start)
 }
 
-/// A file whose policy for the type of a child gives a quota key over its
-/// cap refuses the start for good. The parent file passed the key, because
-/// its own policy resolves another field. The refusal is final: the parent
-/// fails with the Postgres text, as a refusal in its own file does, and the
-/// row goes. So the relay stops. Postgres twin:
-/// `a_cross_shard_child_with_an_oversized_quota_key_fails_the_parent`. A
-/// Postgres child takes the key that its parent shard resolved, so only the
-/// parent shard can refuse it.
+/// The parent file resolves the keys and the caps of a cross-slot child,
+/// as a Postgres parent shard does. The file of the child starts it with
+/// them, whatever its own policy of the type. So a file whose policy reads
+/// another field never refuses a key that the parent file passed. Postgres
+/// twin: `a_cross_shard_child_takes_the_key_and_caps_of_its_spec`.
 #[tokio::test]
-async fn a_cross_slot_child_that_its_file_refuses_for_good_fails_the_parent() {
+async fn a_cross_slot_child_takes_the_key_and_caps_that_its_parent_file_resolved() {
     let (_dir, path) = temp_db();
     let cap = autumn_harvest::quota::MAX_QUOTA_KEY_BYTES;
     let note = "k".repeat(usize::try_from(cap).unwrap() + 1);
     let (mut rt, parent, child, start) =
         pending_keyed_child(&path, json!({ "tenant": "acme", "note": note })).await;
+    let InboxOp::StartChild { spec, .. } = &start else {
+        unreachable!("the helper gives a start op");
+    };
+    let frozen = spec
+        .frozen
+        .as_ref()
+        .expect("the parent file freezes the admission");
+    assert_eq!(frozen.quota_key.as_deref(), Some("acme"));
+    assert_eq!(
+        frozen.quota.and_then(|quota| quota.max_active_executions),
+        Some(100),
+        "the caps of the parent file travel with the key"
+    );
+    let (_target_dir, target_path) = temp_db();
+    let mut target = target_with(&target_path, &keyed_with("input.note", 1));
+
+    let outcome = target.run_inbox_op(&start).unwrap();
+    assert!(
+        matches!(outcome, InboxOutcome::Child(ChildAnswer::Started)),
+        "the file of the child takes the key of the parent file: {outcome:?}"
+    );
+    let raw = rusqlite::Connection::open(&target_path).unwrap();
+    let key: Option<String> = raw
+        .query_row(
+            "SELECT quota_key FROM harvest_executions WHERE exec_id = ?1",
+            [child.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        key.as_deref(),
+        Some("acme"),
+        "the child stores the key of its parent file"
+    );
+    rt.cross_slot_child_started(child).unwrap();
+    let state = drive(&mut rt, parent).await;
+    assert!(matches!(state, RunState::WaitingDelivery), "{state:?}");
+}
+
+/// A row of an older build holds no frozen admission. The file of the child
+/// then resolves the quota key with its own policy of the type. A key over
+/// its cap refuses the start for good. The refusal is final: the parent
+/// fails with the Postgres text, as a refusal in its own file does, and the
+/// row goes. So the relay stops. Postgres twin:
+/// `a_cross_shard_child_with_an_oversized_quota_key_fails_the_parent`.
+#[tokio::test]
+async fn a_cross_slot_child_that_its_file_refuses_for_good_fails_the_parent() {
+    let (_dir, path) = temp_db();
+    let cap = autumn_harvest::quota::MAX_QUOTA_KEY_BYTES;
+    let note = "k".repeat(usize::try_from(cap).unwrap() + 1);
+    let (mut rt, parent, child, mut start) =
+        pending_keyed_child(&path, json!({ "tenant": "acme", "note": note })).await;
+    if let InboxOp::StartChild { spec, .. } = &mut start {
+        spec.frozen = None;
+    }
     let (_target_dir, target_path) = temp_db();
     let mut target = target_with(&target_path, &keyed_with("input.note", 100));
 
@@ -979,17 +1046,19 @@ async fn a_refused_cross_slot_child_fails_a_paused_parent_only_after_its_resume(
     );
 }
 
-/// A file whose quota of the type is full now defers the start. The deferral
-/// is not final, so the parent waits and the row stays. The start then
-/// succeeds once the quota has room. Postgres twin:
+/// A file whose open runs fill the quota of the child now defers the start.
+/// The caps come from the parent file. The deferral is not final, so the
+/// parent waits and the row stays. The start then succeeds once the quota
+/// has room. Postgres twin:
 /// `a_cross_shard_child_over_its_quota_on_the_target_retries_with_a_backoff`.
 #[tokio::test]
 async fn a_cross_slot_child_over_the_quota_of_its_file_waits_and_starts_later() {
     let (_dir, path) = temp_db();
+    let keyed = keyed_with("input.tenant", 1);
     let (mut rt, parent, child, start) =
-        pending_keyed_child(&path, json!({ "tenant": "acme" })).await;
+        pending_keyed_child_with(&path, json!({ "tenant": "acme" }), &keyed).await;
     let (_target_dir, target_path) = temp_db();
-    let mut target = target_with(&target_path, &keyed_with("input.tenant", 1));
+    let mut target = target_with(&target_path, &keyed);
     let blocker = target
         .start_workflow("slot_keyed", json!({ "tenant": "acme" }))
         .unwrap();

@@ -1091,8 +1091,10 @@ check, the gate owner, the input cap, the timeouts, the keys and the quota
 caps. A deferred fire keeps the frozen type on its outbox row, so the relay
 starts the target with it. A verdict of an older decider carries no target,
 so its fires read the registry of the driver. So does a cascade close of
-another run, and a close in a state that the decider did not plan, such as
-a history cap failure. A cancel seal counts a
+another run, and a close that the decider did not plan. Such a close has
+another state or another error, such as a history cap failure. Each target
+keeps the planned error, so a frozen key never applies to the input of
+another error. A cancel seal counts a
 task row with frozen defaults as a registered activity, so it records
 `CancelSealed`. A fork override of an activity reads the result cap from
 the registry of the process that serves the fork, as on Postgres. The
@@ -3219,13 +3221,17 @@ of the Postgres `cross_shard_child` module:
   `ChildWorkflowCascadeApplied`.
 - A slot that no host serves keeps the row pending. The child never falls
   back to the parent file.
-- The file of the child resolves its quota key with its own policy of the
-  type. A full quota defers the start, and the row waits its backoff. A key
-  over its cap is final. The parent fails with the Postgres text, as a
-  refusal in the parent file does, and the row goes. A paused parent keeps
-  its row until it resumes. Postgres resolves the key and the caps on the
-  parent shard and carries them in the spec. So a Postgres target shard
-  never refuses a key.
+- The file of the parent resolves the quota key, the concurrency key, the
+  quota caps and the concurrency limit of the child, as a Postgres parent
+  shard resolves them into the spec. The row carries them, so the file of
+  the child never reads its own policy of the type. It never refuses a key
+  that the parent file passed. A full quota in the file of the child defers
+  the start, and the row waits its backoff, as on Postgres.
+- A row of an older build holds no resolved admission. The file of the
+  child then resolves the keys with its own policy, and a key over its cap
+  is final. The parent fails with the Postgres text, as a refusal in the
+  parent file does, and the row goes. A paused parent keeps its row until
+  it resumes.
 - A lineage read shows a child that the relay has not started yet. It is
   on its target shard, with the status `PendingStart` in the children read
   and the state `PENDING_START` in the tree read, as on Postgres. The

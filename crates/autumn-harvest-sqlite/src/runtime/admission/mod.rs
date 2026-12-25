@@ -353,9 +353,9 @@ impl RunKeys {
         Ok(Self {
             concurrency: admission.concurrency_key.clone(),
             concurrency_limit: admission
-                .concurrency_key
-                .as_ref()
-                .and(admission.concurrency_limit),
+                .concurrency
+                .filter(|_| admission.concurrency_key.is_some())
+                .map(|concurrency| concurrency.limit),
             quota: admission.quota_key.clone(),
         })
     }

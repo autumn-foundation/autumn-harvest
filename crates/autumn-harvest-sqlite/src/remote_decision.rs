@@ -320,6 +320,11 @@ pub struct FrozenTarget {
     /// The terminal state that the decider planned the fire for. A close
     /// in another state reads no frozen target.
     pub state: autumn_harvest::completion_trigger::TerminalState,
+    /// The error that the decider planned the fire with. `None` for a
+    /// completed run. A close with another error reads no frozen target,
+    /// because the frozen keys come from the input of this error.
+    #[serde(default)]
+    pub error: Option<String>,
     /// The input schema of the target type. `None` for a type with no
     /// schema.
     #[serde(default)]
@@ -413,7 +418,7 @@ impl FrozenRun {
             quota_key: self.quota_key.clone(),
             quota: self.quota,
             quota_key_refusal: self.quota_key_refusal,
-            concurrency_limit: self.concurrency.map(|concurrency| concurrency.limit),
+            concurrency: self.concurrency,
         }
     }
 }
@@ -431,8 +436,12 @@ pub struct FrozenKeyRefusal {
     pub cap_bytes: u64,
 }
 
-/// The admission part of a [`FrozenRun`]: the input cap, the resolved keys
-/// and the quota caps. A cross-slot child carries it to its target file.
+/// The admission part of a [`FrozenRun`].
+///
+/// It holds the input cap, the resolved keys, the quota caps and the
+/// concurrency limit. A cross-slot child carries it to its target file. The
+/// file of the parent resolves it, as a Postgres parent shard resolves the
+/// spec of a cross-shard child.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrozenAdmission {
     /// The declared input cap.
@@ -450,10 +459,9 @@ pub struct FrozenAdmission {
     /// The refusal of a quota key over its cap, see [`FrozenRun`].
     #[serde(default)]
     pub quota_key_refusal: Option<FrozenKeyRefusal>,
-    /// The concurrency limit of the type. The run stores it with its key,
-    /// so a driver that does not register the type still applies it.
+    /// The concurrency limit of the type, see [`FrozenRun::concurrency`].
     #[serde(default)]
-    pub concurrency_limit: Option<u32>,
+    pub concurrency: Option<FrozenConcurrency>,
 }
 
 /// The caps of a quota policy, with no key expression. The key of the run

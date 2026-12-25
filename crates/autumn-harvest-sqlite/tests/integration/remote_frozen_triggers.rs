@@ -17,7 +17,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use autumn_harvest::admission_gate::GateScope;
-use autumn_harvest::completion_trigger::{CompletionTrigger, InputMapping};
+use autumn_harvest::completion_trigger::{CompletionTrigger, InputMapping, TerminalState};
 use autumn_harvest::prelude::*;
 use autumn_harvest_sqlite::{RemoteVerdict, SqliteRuntime, StartOptions};
 use serde_json::{Value, json};
@@ -50,6 +50,54 @@ async fn tf_source(_ctx: &WorkflowContext, input: Value) -> Result<Value, String
 async fn tf_target(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
     ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
     Ok(input)
+}
+
+/// A source type that fails with the `error` of its input, else `boom`.
+#[workflow]
+async fn tf_failing(_ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    Err(input
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or("boom")
+        .to_owned())
+}
+
+/// A target type whose quota key is the error of its source. It waits for
+/// `go`, so a target stays open.
+#[workflow(quota(key = "input.error", max_active_executions = 100))]
+async fn tf_error_target(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    Ok(input)
+}
+
+/// `tf_error_target` of an older build: no quota.
+fn older_error_target() -> WorkflowInfo {
+    let mut info = tf_error_target_info();
+    info.quota = None;
+    info
+}
+
+/// Store a trigger from `tf_failing` to `tf_error_target` on the driver.
+/// The input of the target is the outcome envelope of the source, so it
+/// holds the error.
+fn error_trigger(rt: &mut SqliteRuntime) -> Uuid {
+    let mut trigger = CompletionTrigger::new("tf_failing", "tf_error_target")
+        .with_terminal_states(vec![TerminalState::Failed]);
+    trigger.input_mapping = InputMapping::Outcome { projection: None };
+    trigger.queue_name = Some(FAR.to_owned());
+    rt.put_completion_trigger(&trigger).unwrap();
+    trigger.id
+}
+
+/// The stored error of `exec`.
+fn run_error(path: &Path, exec: ExecutionId) -> Option<String> {
+    let raw = rusqlite::Connection::open(path).unwrap();
+    raw.query_row(
+        "SELECT error FROM harvest_executions WHERE exec_id = ?1",
+        [exec.to_string()],
+        |r| r.get(0),
+    )
+    .unwrap()
 }
 
 /// The schema of [`tf_target`] on the decider: an input needs `tenant`.
@@ -311,9 +359,9 @@ async fn a_deferred_fire_keeps_the_frozen_target_through_the_outbox() {
 
 // An owner gate of the driver blocks a target whose type the decider owns.
 // The fires row records `admission_blocked`. Twin of the Postgres
-// `owner_scope_matches_specific_owner`, with the owner of the registry of
-// the worker that writes the terminal. The inline twins are in
-// `completion_trigger::admission`.
+// `admission_gate_authoritative_tests::completion_trigger_owner_gate_matches_the_owner_of_the_target`,
+// with the owner of the registry of the worker that writes the terminal.
+// The inline twins are in `completion_trigger::admission`.
 #[tokio::test]
 async fn an_owner_gate_blocks_a_target_that_the_decider_owns() {
     let dir = tempfile::tempdir().unwrap();
@@ -375,4 +423,64 @@ async fn an_older_decider_with_no_frozen_target_falls_back_to_the_driver() {
     let target = target_of(&path, id, source).expect("the driver has no schema");
     assert_eq!(target.timeout_ms, Some(DRIVER_TIMEOUT_MS), "{target:?}");
     assert_eq!(target.quota_key, None, "the driver has no quota");
+}
+
+// A remote cycle that fails starts its target with the keys that the
+// decider froze from the planned error. Twin of the Postgres
+// `an_inline_target_start_takes_the_declared_values`, which reads the
+// registry of the worker that writes the terminal.
+#[tokio::test]
+async fn a_failed_remote_cycle_starts_its_target_with_the_frozen_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("failed.db");
+    let (mut rt, _clock) = driver(&path);
+    rt.register_workflow(&tf_failing_info());
+    rt.register_workflow(&older_error_target());
+    let mut far = decider();
+    far.register_workflow(&tf_failing_info());
+    far.register_workflow(&tf_error_target_info());
+    let id = error_trigger(&mut rt);
+    let source = rt
+        .start_workflow_with_options("tf_failing", json!({}), StartOptions::new().queue(FAR))
+        .unwrap()
+        .exec_id;
+    drive_until_closed(&mut rt, &mut far, &path, source).await;
+
+    assert_eq!(run_state(&path, source), "FAILED");
+    let target = target_of(&path, id, source).expect("the target started");
+    assert_eq!(target.quota_key.as_deref(), Some("boom"), "{target:?}");
+}
+
+// A remote cycle that fails with `boom` reaches the history cap on the
+// driver. The run fails for the cap, so the fire plans another error. The
+// frozen keys of `boom` never apply to that input: the target takes the
+// key of the error that the run stores. Twin of the Postgres
+// `quota_enforcement_tests::a_failed_source_starts_its_target_with_the_key_of_its_stored_error`.
+#[tokio::test]
+async fn a_history_cap_failure_of_a_failed_remote_cycle_reads_no_frozen_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("capped.db");
+    let (mut rt, _clock) = driver(&path);
+    rt.register_workflow(&tf_failing_info());
+    rt.register_workflow(&tf_error_target_info());
+    let mut far = decider();
+    far.register_workflow(&tf_failing_info());
+    far.register_workflow(&tf_error_target_info());
+    let id = error_trigger(&mut rt);
+    let source = rt
+        .start_workflow_with_options("tf_failing", json!({}), StartOptions::new().queue(FAR))
+        .unwrap()
+        .exec_id;
+    rt.set_history_event_hard_cap(Some(1));
+    drive_until_closed(&mut rt, &mut far, &path, source).await;
+
+    assert_eq!(run_state(&path, source), "FAILED");
+    let error = run_error(&path, source).expect("the run stores its error");
+    assert!(error.contains("HistoryCapExceeded"), "{error}");
+    let target = target_of(&path, id, source).expect("the target started");
+    assert_eq!(
+        target.quota_key.as_deref(),
+        Some(error.as_str()),
+        "the key comes from the stored error, not from the frozen `boom`: {target:?}"
+    );
 }

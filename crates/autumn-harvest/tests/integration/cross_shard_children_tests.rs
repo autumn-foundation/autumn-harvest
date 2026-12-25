@@ -949,10 +949,86 @@ async fn a_cross_shard_child_cancelled_before_creation_bypasses_an_exceeded_quot
     );
 }
 
+/// The spec of a cross-shard child with the quota key `key` and at most
+/// `max_active` open runs of the key.
+fn quota_spec(
+    key: &str,
+    max_active: u32,
+) -> autumn_harvest::cross_shard_child::CrossShardChildSpec {
+    autumn_harvest::cross_shard_child::CrossShardChildSpec {
+        quota_key: Some(key.to_string()),
+        quota: Some(autumn_harvest::cross_shard_child::QuotaCaps {
+            max_active_executions: Some(max_active),
+            max_history_bytes: None,
+            max_dead_letters: None,
+        }),
+        ..relay_spec_of(json!({}))
+    }
+}
+
+/// Record `child` of `parent` with `spec` on the parent shard.
+async fn record_quota_child(
+    sharded: &ShardedDbPool,
+    (parent, child): (ExecutionId, ExecutionId),
+    spec: &autumn_harvest::cross_shard_child::CrossShardChildSpec,
+) {
+    let mut conn = shard_conn(sharded, PARENT_SHARD).await;
+    autumn_harvest::cross_shard_child::record_cross_shard_child(
+        &mut conn,
+        parent,
+        child,
+        "child_echo",
+        None,
+        spec,
+    )
+    .await
+    .expect("record cross-shard child");
+}
+
+/// Run one relay sweep from the parent shard.
+async fn sweep_relay(sharded: &ShardedDbPool) {
+    let mut conn = shard_conn(sharded, PARENT_SHARD).await;
+    autumn_harvest::cross_shard_child::enforce_cross_shard_children(
+        &mut conn,
+        &Some(sharded.clone()),
+        &autumn_harvest::payload_codec::PayloadCodecs::default(),
+        &autumn_harvest::telemetry::NoOpMetrics,
+    )
+    .await
+    .expect("an exceeded quota does not fail the sweep");
+}
+
+/// The status, the attempt count, the last error and whether an attempt is
+/// stamped, of the relay row of `child`.
+async fn relay_row(
+    sharded: &ShardedDbPool,
+    child: ExecutionId,
+) -> (String, i32, Option<String>, bool) {
+    let mut conn = shard_conn(sharded, PARENT_SHARD).await;
+    let (status, attempts, last_error, last_attempt_at): (
+        String,
+        i32,
+        Option<String>,
+        NullableTimestamp,
+    ) = harvest_cross_shard_children::table
+        .find(child.as_uuid())
+        .select((
+            harvest_cross_shard_children::status,
+            harvest_cross_shard_children::attempts,
+            harvest_cross_shard_children::last_error,
+            harvest_cross_shard_children::last_attempt_at,
+        ))
+        .first(&mut *conn)
+        .await
+        .expect("the row stays");
+    (status, attempts, last_error, last_attempt_at.0.is_some())
+}
+
 /// A cross-shard child over the quota of its spec waits on the parent shard.
-/// The target refuses it now, so the relay counts a failed attempt and keeps
-/// the row `PENDING_START`. The parent stays `RUNNING`, and the target shard
-/// holds no child. The next due sweep tries the start again. SQLite twin:
+/// The target refuses it now, so the relay counts a failed attempt, stamps
+/// it and keeps the row `PENDING_START`. A sweep before the backoff ends
+/// leaves the row alone, so no hot loop retries it. Once the quota has room
+/// and the backoff ends, the next sweep starts the child. SQLite twin:
 /// `shard_identity::a_cross_slot_child_over_the_quota_of_its_file_waits_and_starts_later`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cross_shard_child_over_its_quota_on_the_target_retries_with_a_backoff() {
@@ -962,56 +1038,29 @@ async fn a_cross_shard_child_over_its_quota_on_the_target_retries_with_a_backoff
 
     let parent = start_parent(&sharded, "child_echo", "over-quota-retry-1").await;
     let child_shard = ShardId::new(1);
-    let child_id = ExecutionId::new_for_shard(child_shard);
-    let spec = autumn_harvest::cross_shard_child::CrossShardChildSpec {
-        quota_key: Some("over-quota-retry-key".to_string()),
-        quota: Some(autumn_harvest::cross_shard_child::QuotaCaps {
-            max_active_executions: Some(0),
-            max_history_bytes: None,
-            max_dead_letters: None,
-        }),
-        ..relay_spec_of(json!({}))
-    };
-    let mut conn = shard_conn(&sharded, PARENT_SHARD).await;
-    autumn_harvest::cross_shard_child::record_cross_shard_child(
-        &mut conn,
-        parent,
-        child_id,
-        "child_echo",
-        None,
-        &spec,
-    )
-    .await
-    .expect("record cross-shard child");
-
-    let progressed = autumn_harvest::cross_shard_child::enforce_cross_shard_children(
-        &mut conn,
-        &Some(sharded.clone()),
-        &autumn_harvest::payload_codec::PayloadCodecs::default(),
-        &autumn_harvest::telemetry::NoOpMetrics,
-    )
-    .await
-    .expect("an exceeded quota does not fail the sweep");
-    assert_eq!(progressed, 0, "the refused start makes no progress");
-
-    let (status, attempts, last_error): (String, i32, Option<String>) =
-        harvest_cross_shard_children::table
-            .find(child_id.as_uuid())
-            .select((
-                harvest_cross_shard_children::status,
-                harvest_cross_shard_children::attempts,
-                harvest_cross_shard_children::last_error,
-            ))
-            .first(&mut conn)
+    let spec = quota_spec("over-quota-retry-key", 1);
+    let blocker = ExecutionId::new_for_shard(child_shard);
+    record_quota_child(&sharded, (parent, blocker), &spec).await;
+    sweep_relay(&sharded).await;
+    assert_eq!(
+        execution_state(&sharded, child_shard.as_i32(), blocker)
             .await
-            .expect("the row stays");
+            .as_deref(),
+        Some("RUNNING"),
+        "the first child takes the only room of the key"
+    );
+
+    let child_id = ExecutionId::new_for_shard(child_shard);
+    record_quota_child(&sharded, (parent, child_id), &spec).await;
+    sweep_relay(&sharded).await;
+    let (status, attempts, last_error, stamped) = relay_row(&sharded, child_id).await;
     assert_eq!(status, "PENDING_START");
     assert_eq!(attempts, 1, "the relay counts one failed attempt");
+    assert!(stamped, "the attempt is stamped, so the backoff runs");
     assert!(
         last_error.as_deref().is_some_and(|e| e.contains("quota")),
         "{last_error:?}"
     );
-    drop(conn);
     assert_eq!(
         execution_state(&sharded, child_shard.as_i32(), child_id).await,
         None,
@@ -1024,6 +1073,67 @@ async fn a_cross_shard_child_over_its_quota_on_the_target_retries_with_a_backoff
         Some("RUNNING"),
         "the parent waits"
     );
+
+    sweep_relay(&sharded).await;
+    let (_, attempts, _, _) = relay_row(&sharded, child_id).await;
+    assert_eq!(
+        attempts, 1,
+        "a sweep inside the backoff does not try the row"
+    );
+
+    let mut child_conn = shard_conn(&sharded, child_shard.as_i32()).await;
+    diesel::update(harvest_workflow_executions::table.find(blocker.as_uuid()))
+        .set(harvest_workflow_executions::state.eq("COMPLETED"))
+        .execute(&mut *child_conn)
+        .await
+        .expect("end the first child");
+    drop(child_conn);
+    let mut conn = shard_conn(&sharded, PARENT_SHARD).await;
+    diesel::sql_query(
+        "UPDATE harvest_cross_shard_children \
+         SET last_attempt_at = NOW() - INTERVAL '1 hour' WHERE child_exec_id = $1",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(child_id.as_uuid())
+    .execute(&mut *conn)
+    .await
+    .expect("end the backoff");
+    drop(conn);
+    sweep_relay(&sharded).await;
+    assert_eq!(
+        execution_state(&sharded, child_shard.as_i32(), child_id)
+            .await
+            .as_deref(),
+        Some("RUNNING"),
+        "the start succeeds once the quota has room"
+    );
+    let (status, ..) = relay_row(&sharded, child_id).await;
+    assert_eq!(status, "STARTED");
+}
+
+/// The target shard creates a cross-shard child with the quota key and the
+/// caps that its parent shard resolved into the spec. It reads no policy of
+/// its own, so it never refuses a key that the parent shard passed. SQLite
+/// twin: `shard_identity::a_cross_slot_child_takes_the_key_and_caps_that_its_parent_file_resolved`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cross_shard_child_takes_the_key_and_caps_of_its_spec() {
+    let (urls, _container) = setup_shard_databases(&SHARDS).await;
+    let sharded = build_sharded_pool(&urls);
+    install_globals(&router_for(&SHARDS), &sharded);
+
+    let parent = start_parent(&sharded, "child_echo", "spec-key-1").await;
+    let child_shard = ShardId::new(1);
+    let child_id = ExecutionId::new_for_shard(child_shard);
+    record_quota_child(&sharded, (parent, child_id), &quota_spec("acme", 100)).await;
+    sweep_relay(&sharded).await;
+
+    let mut child_conn = shard_conn(&sharded, child_shard.as_i32()).await;
+    let key: Option<String> = harvest_workflow_executions_ext::table
+        .find(child_id.as_uuid())
+        .select(harvest_workflow_executions_ext::quota_key)
+        .first(&mut *child_conn)
+        .await
+        .expect("the child row exists on its target shard");
+    assert_eq!(key.as_deref(), Some("acme"), "the key of the spec");
 }
 
 // ── Issue #2194: the cancel reason crosses the shard boundary ────────────────

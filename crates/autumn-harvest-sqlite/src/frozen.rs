@@ -99,25 +99,31 @@ impl FrozenRuns {
     }
 
     /// The frozen target of the trigger `trigger` that the close of `exec`
-    /// in `state` fires. `None` when the verdict froze no such target.
+    /// in `state` with `error` fires. `None` when the verdict froze no such
+    /// target.
     ///
-    /// A cascade close of another run reads none. So does a close in a
-    /// state that the decider did not plan, such as a history cap failure
-    /// of a completed cycle. A frozen target of another type reads none too.
+    /// A cascade close of another run reads none. So does a close that the
+    /// decider did not plan: another state, or another error. A history cap
+    /// failure of a cycle is such a close, whether the cycle completed or
+    /// failed. The frozen keys come from the planned input, so they never
+    /// apply to the input of another error. A frozen target of another type
+    /// reads none too.
     #[must_use]
     pub fn target(
         &self,
         exec: ExecutionId,
         trigger: Uuid,
         target_name: &str,
-        state: TerminalState,
+        (state, error): (TerminalState, Option<&str>),
     ) -> Option<&FrozenTarget> {
         if self.exec != Some(exec) {
             return None;
         }
-        self.targets
-            .get(&trigger)
-            .filter(|target| target.state == state && target.workflow_name == target_name)
+        self.targets.get(&trigger).filter(|target| {
+            target.state == state
+                && target.error.as_deref() == error
+                && target.workflow_name == target_name
+        })
     }
 }
 
