@@ -73,7 +73,8 @@ pub(super) struct Decisions {
     outbox: Vec<RemoteDecision>,
     /// The key of each run whose last settled verdict appended nothing.
     /// A drive publishes no decision of such a run while its key stays the
-    /// same. A signal, a due timer or a cancel changes the key.
+    /// same. A signal, a due timer or a cancel changes the key. A run whose
+    /// wait can end with no new event publishes with the same key.
     parked: HashMap<ExecutionId, DecisionKey>,
     /// The verdicts with local attempts that arrived while their run was
     /// paused, by run. The first drive after the resume settles each one.
@@ -327,9 +328,10 @@ impl SqliteRuntime {
         let cancel_reason = row.cancel.as_ref().map(|(reason, _)| reason.clone());
         let key = DecisionKey::of(base, &ingest, cancel_reason.as_deref())?;
         // A parked run waits for a new event, as a Postgres run that waits
-        // gets no workflow task until one arrives.
+        // gets no workflow task until one arrives. Some waits end with no
+        // new event, see `parked_wait_can_end`. Such a run publishes again.
         if let Some(parked) = self.remote_decisions.parked.get(&exec) {
-            if *parked == key {
+            if *parked == key && !self.parked_wait_can_end(exec, now, &loaded.events)? {
                 return Ok(RunState::WaitingDelivery);
             }
             self.remote_decisions.parked.remove(&exec);
@@ -385,6 +387,39 @@ impl SqliteRuntime {
             .outstanding
             .insert(exec, Outstanding { decision, key });
         Ok(RunState::WaitingDelivery)
+    }
+
+    /// True when a wait of the parked run `exec` can end now, with no new
+    /// event in its history `events`.
+    ///
+    /// An inline cycle tries each such wait again on each pass. Postgres
+    /// wakes the waiter instead. Three waits end with no new event:
+    ///
+    /// - A mutex release. Only the first waiter of a free key reads `true`,
+    ///   so the FIFO order holds.
+    /// - The close of a run that an open await names.
+    /// - A task that this driver can claim now. Its backoff ended, its rate
+    ///   limit has a token again, or an operator resumed it.
+    ///
+    /// Each check reads one run, so a pass reads only the runs that it
+    /// drives. A task that a concurrency cap or a cost hold skips stays
+    /// ready. Its run then publishes on each pass, as an inline run
+    /// replays on each pass.
+    fn parked_wait_can_end(
+        &self,
+        exec: ExecutionId,
+        now: i64,
+        events: &[WorkflowEvent],
+    ) -> SqliteResult<bool> {
+        Ok(crate::mutex::can_grant(&self.conn, exec)?
+            || crate::composition::has_ended_await(&self.conn, events)?
+            || crate::queue::has_ready_task(
+                &self.conn,
+                exec,
+                now,
+                self.served_queues.as_deref(),
+                &self.worker_build,
+            )?)
     }
 
     /// Run the cycle of `decision` with the core executor, as a serving
@@ -696,7 +731,9 @@ impl SqliteRuntime {
     /// the market still runs its full duration.
     ///
     /// A suspended verdict that appends nothing parks the run on its key.
-    /// The next drive then publishes no decision until the key changes.
+    /// The next drive then publishes no decision until the key changes, or
+    /// until a wait of the run can end with no new event. A settle that
+    /// rolls back parks nothing, because the run tries it again.
     ///
     /// A verdict with local attempts reports a body that ran. It settles
     /// also after staged input, a pause or an event of another writer, see
@@ -787,8 +824,12 @@ impl SqliteRuntime {
         let now = failure_now();
         let result =
             boxed(|| self.settle_cycle(exec, now, failure_now, &mut loaded, decided, lent)).await;
+        // A rolled-back settle, such as a child over its quota, waits for
+        // its backoff and then runs again. So it parks no key.
+        let committed = result.is_ok();
         let state = self.close_open_cycle(exec, now, result, loaded)?;
-        if suspended
+        if committed
+            && suspended
             && store::next_seq(&self.conn, exec)? == key.tail_seq.saturating_add(1)
             && store::execution_state(&self.conn, exec)? == "RUNNING"
         {

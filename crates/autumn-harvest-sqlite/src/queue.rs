@@ -712,6 +712,26 @@ pub fn next_ready_task(
     row.map(claimed_task).transpose()
 }
 
+/// True when `exec_id` has a task that a claim at `now` reads, as
+/// [`next_ready_task`] reads it.
+///
+/// A task that waits for a backoff, a rate limit token or a resume becomes
+/// ready with no new event of its run. So a parked remote decision reads
+/// this to see that a drain can run its task now.
+///
+/// # Errors
+///
+/// Returns a persistence error if the read fails.
+pub fn has_ready_task(
+    conn: &Connection,
+    exec_id: ExecutionId,
+    now: i64,
+    served: Option<&str>,
+    build: &str,
+) -> SqliteResult<bool> {
+    Ok(next_ready_task(conn, exec_id, now, -1, served, build)?.is_some())
+}
+
 /// The columns of a claim row, in `SELECT` order, before they parse.
 pub type ClaimRow = (
     (
