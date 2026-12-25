@@ -2147,6 +2147,150 @@ async fn erasing_a_parent_scrubs_a_started_childs_spec_after_target_side_retenti
     );
 }
 
+/// The relay spec of `input`, as a parent records it for a cross-shard
+/// child.
+fn relay_spec_of(input: Value) -> autumn_harvest::cross_shard_child::CrossShardChildSpec {
+    autumn_harvest::cross_shard_child::CrossShardChildSpec {
+        input,
+        queue_name: "default".to_string(),
+        assigned_build_id: None,
+        context_headers: Some(json!({ "trace": "relay-header" })),
+        owner: None,
+        runbook_url: None,
+        severity: None,
+        sla_secs: None,
+        execution_timeout_secs: None,
+        chain_execution_timeout_secs: None,
+        retry_policy: None,
+        quota_key: None,
+        quota: None,
+        concurrency_key: None,
+        max_concurrent: None,
+        trace_context: None,
+        fairness_key: None,
+        tenant: None,
+    }
+}
+
+/// Record `child` of `parent` on the shard `on` as a started relay row,
+/// and create the child as a completed run on its own shard.
+async fn started_relay_child(
+    sharded: &ShardedDbPool,
+    on: i32,
+    (parent, child): (ExecutionId, ExecutionId),
+    input: Value,
+) {
+    let mut conn = shard_conn(sharded, on).await;
+    autumn_harvest::cross_shard_child::record_cross_shard_child(
+        &mut conn,
+        parent,
+        child,
+        "child_echo",
+        None,
+        &relay_spec_of(input),
+    )
+    .await
+    .expect("record the relay row");
+    diesel::update(harvest_cross_shard_children::table.find(child.as_uuid()))
+        .set(harvest_cross_shard_children::status.eq("STARTED"))
+        .execute(&mut *conn)
+        .await
+        .expect("mark the relay row started");
+    let mut child_conn = shard_conn(sharded, child.shard().as_i32()).await;
+    let workflow_id = format!("relay-child-{child}");
+    start_or_load_workflow_execution(
+        &mut child_conn,
+        parent_start_params(child, "child_echo", &workflow_id),
+        None,
+    )
+    .await
+    .expect("child start");
+    diesel::update(harvest_workflow_executions::table.find(child.as_uuid()))
+        .set((
+            harvest_workflow_executions::state.eq("COMPLETED"),
+            harvest_workflow_executions::completed_at.eq(Some(Timestamp::now()).to_diesel()),
+        ))
+        .execute(&mut *child_conn)
+        .await
+        .expect("force the child terminal");
+}
+
+/// A grandchild on a third shard has its relay row on the shard of its
+/// parent, not on the shard of the erased root. The erasure tombstones
+/// that relay copy on the shard of the parent. Twin of the SQLite
+/// `an_erasure_scrubs_a_grandchild_relay_row_in_the_file_of_its_parent`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn erasing_a_parent_scrubs_a_grandchild_spec_on_the_shard_of_its_parent() {
+    let (urls, _container) = setup_shard_databases(&SHARDS).await;
+    let sharded = build_sharded_pool(&urls);
+    install_globals(&router_for(&SHARDS), &sharded);
+
+    let parent = start_parent(&sharded, "child_echo", "erase-grandchild-spec").await;
+    let child = ExecutionId::new_for_shard(ShardId::new(1));
+    let grandchild = ExecutionId::new_for_shard(ShardId::new(2));
+    let secret = json!({ "secret": "grandchild-relay-secret" });
+    {
+        let mut parent_conn = shard_conn(&sharded, PARENT_SHARD).await;
+        diesel::update(harvest_workflow_executions::table.find(parent.as_uuid()))
+            .set((
+                harvest_workflow_executions::state.eq("COMPLETED"),
+                harvest_workflow_executions::completed_at.eq(Some(Timestamp::now()).to_diesel()),
+            ))
+            .execute(&mut *parent_conn)
+            .await
+            .expect("force the parent terminal");
+    }
+    started_relay_child(&sharded, PARENT_SHARD, (parent, child), json!(1)).await;
+    started_relay_child(&sharded, 1, (child, grandchild), secret.clone()).await;
+
+    let outcome = {
+        let mut parent_conn = shard_conn(&sharded, PARENT_SHARD).await;
+        autumn_harvest::erase::erase_workflow_payloads_with_pool(
+            &mut parent_conn,
+            parent,
+            "gdpr",
+            Some(&sharded),
+        )
+        .await
+        .expect("erase must succeed")
+    };
+
+    assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+    let erased_child = outcome
+        .children
+        .iter()
+        .find(|node| node.execution_id == child.to_string())
+        .unwrap_or_else(|| panic!("the child is erased: {outcome:?}"));
+    assert_eq!(
+        erased_child
+            .children
+            .iter()
+            .map(|node| node.execution_id.clone())
+            .collect::<Vec<_>>(),
+        vec![grandchild.to_string()]
+    );
+    let mut child_conn = shard_conn(&sharded, 1).await;
+    let spec: Value = harvest_cross_shard_children::table
+        .find(grandchild.as_uuid())
+        .select(harvest_cross_shard_children::child_spec)
+        .first(&mut *child_conn)
+        .await
+        .expect("the relay row stays on the shard of the child");
+    assert!(
+        autumn_harvest::erase::is_erasure_tombstone(&spec["input"]),
+        "the relay copy on the shard of the child is a tombstone, got {spec}"
+    );
+    assert_eq!(spec["context_headers"], Value::Null, "{spec}");
+    let mut parent_conn = shard_conn(&sharded, PARENT_SHARD).await;
+    let on_root: i64 = harvest_cross_shard_children::table
+        .filter(harvest_cross_shard_children::child_exec_id.eq(grandchild.as_uuid()))
+        .count()
+        .get_result(&mut *parent_conn)
+        .await
+        .expect("count");
+    assert_eq!(on_root, 0, "the shard of the root holds no grandchild row");
+}
+
 /// **Regression (issue #956; re-grounded by issue #1263 item 11).** The
 /// child-terminal wake must be skipped when the parent lives on another
 /// shard.
