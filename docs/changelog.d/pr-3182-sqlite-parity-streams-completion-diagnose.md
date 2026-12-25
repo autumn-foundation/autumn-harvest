@@ -2567,3 +2567,16 @@ tree. Tests: `children_and_tree_gather_a_lineage_over_three_slot_files`,
 are `children_and_tree_read_a_lineage_over_three_shards`,
 `a_pending_cross_shard_start_shows_in_children_and_tree` and
 `an_unreachable_shard_degrades_children_and_tree_to_partial`.
+
+**A malformed keyed retry routes by its header key in slot mode.** The slot
+route read the `workflow_id` of a start body that the handler then refused.
+A retry with the `Idempotency-Key` header and such a body could then go to
+the file of that id and miss its claim. A body that does not parse as a
+start now routes by the header key only, as the Postgres malformed-body
+probe does. A front routes it in the same way. Tests:
+`a_header_key_replays_a_malformed_body_on_its_slot_file` and
+`a_front_header_key_replays_a_malformed_body`, with the Postgres twin
+`header_key_replay_survives_a_malformed_body`. The plugin test
+`a_key_past_its_window_meets_the_tightened_type` and the Postgres test
+`a_key_past_its_window_meets_the_lowered_input_cap` twin the runtime test of
+that name.
