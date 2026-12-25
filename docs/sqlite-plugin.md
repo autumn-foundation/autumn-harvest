@@ -1970,8 +1970,9 @@ scrape recorder renders the gauge on neither backend.
 A remote verdict records what an inline cycle records. Each signal that it
 delivers records `harvest.signal.received`, and each update result that it
 commits records the update counters and duration, with the labels of the
-run. A remote start or a market publish that finds no rate token records
-`harvest.rate_limit.throttled{activity}`. An idle pass counts each activity
+run. A remote start that finds no rate token records
+`harvest.rate_limit.throttled{activity}`. So does a market publish that
+defers a task for a missing bucket that no declared rate fills. An idle pass counts each activity
 with a due task that waits for a token, as an idle Postgres poll does. Each
 pass samples the rate-limit gauges once per gauge interval. The files of
 one process share one board, so a gauge sums the tokens of a key over the

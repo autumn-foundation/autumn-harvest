@@ -49,6 +49,21 @@ async fn cm_send(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n)
 }
 
+/// A rate-limited activity whose bucket key is not its name. So a throttle
+/// test can tell a label of the activity name from one of the bucket key.
+#[activity(rate_limit_rps = 1.0, rate_limit_key = "cm_relay_bucket")]
+async fn cm_relay(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+/// Runs `cm_relay` once.
+#[workflow]
+async fn cm_relayer(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_activity(&cm_relay_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Runs `cm_send` once.
 #[workflow]
 async fn cm_mailer(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
@@ -151,7 +166,9 @@ impl Fixture {
         rt.register_workflow(&cm_waiter_info());
         rt.register_workflow(&cm_paced_info());
         rt.register_workflow(&cm_mailer_info());
+        rt.register_workflow(&cm_relayer_info());
         rt.register_activity(&cm_send_info());
+        rt.register_activity(&cm_relay_info());
         let clock = Arc::new(AtomicI64::new(T0));
         let ticks = clock.clone();
         rt.set_clock(move || Timestamp::from_millisecond(ticks.load(Ordering::SeqCst)).unwrap());
@@ -376,7 +393,7 @@ async fn a_held_start_records_a_throttled_start() {
 #[tokio::test]
 async fn a_task_with_no_rate_token_records_a_throttle() {
     let mut f = Fixture::new();
-    let first = f.rt.start_workflow("cm_mailer", json!(1)).unwrap();
+    let first = f.rt.start_workflow("cm_relayer", json!(1)).unwrap();
     f.rt.run_until_blocked(first).await.unwrap();
     assert_eq!(
         f.spy.select(|c| matches!(c, Call::RateThrottled(..))),
@@ -384,12 +401,12 @@ async fn a_task_with_no_rate_token_records_a_throttle() {
         "the first task takes the token"
     );
 
-    let second = f.rt.start_workflow("cm_mailer", json!(2)).unwrap();
+    let second = f.rt.start_workflow("cm_relayer", json!(2)).unwrap();
     f.rt.run_until_blocked(second).await.unwrap();
     f.rt.run_until_blocked(second).await.unwrap();
     assert_eq!(
         f.spy.select(|c| matches!(c, Call::RateThrottled(..))),
-        vec![Call::RateThrottled("cm_send".into())],
+        vec![Call::RateThrottled("cm_relay".into())],
         "a deferred task is not due again before its token"
     );
 }
@@ -459,16 +476,16 @@ async fn a_pass_samples_the_rate_limit_gauges_once_per_interval() {
 #[tokio::test]
 async fn an_idle_pass_records_a_throttle_for_each_due_task_with_no_token() {
     let mut f = Fixture::new();
-    let first = f.rt.start_workflow("cm_mailer", json!(1)).unwrap();
+    let first = f.rt.start_workflow("cm_relayer", json!(1)).unwrap();
     f.rt.run_until_blocked(first).await.unwrap();
-    let second = f.rt.start_workflow("cm_mailer", json!(2)).unwrap();
+    let second = f.rt.start_workflow("cm_relayer", json!(2)).unwrap();
     f.rt.run_until_blocked(second).await.unwrap();
     f.rt.pause_workflow(second, None, "ops").unwrap();
     f.advance(2_000);
     let raw = rusqlite::Connection::open(f.dir.path().join("cm.db")).unwrap();
     raw.execute(
         "UPDATE harvest_rate_limit_buckets SET tokens = 0.0, last_refilled_at = ?1 \
-         WHERE bucket_key = 'cm_send'",
+         WHERE bucket_key = 'cm_relay_bucket'",
         [T0 + 2_000],
     )
     .unwrap();
@@ -478,6 +495,7 @@ async fn an_idle_pass_records_a_throttle_for_each_due_task_with_no_token() {
     assert!(!progressed, "the pass is idle");
     assert_eq!(
         f.spy.select(|c| matches!(c, Call::RateThrottled(..))),
-        vec![Call::RateThrottled("cm_send".into())]
+        vec![Call::RateThrottled("cm_relay".into())],
+        "the label is the activity name, never the bucket key"
     );
 }

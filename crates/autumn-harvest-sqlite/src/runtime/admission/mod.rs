@@ -216,15 +216,68 @@ impl AdmissionPolicy {
 /// The payload kind of a quota key over its cap.
 const QUOTA_KEY_KIND: &str = "quota_key";
 
-/// Whether `error` refuses a quota key over its cap.
-pub(in crate::runtime) fn is_quota_key_refusal(error: &SqliteError) -> bool {
-    matches!(
-        error,
+/// Whether `error` refuses the quota key of a run that a cycle starts.
+pub(in crate::runtime) const fn is_quota_key_refusal(error: &SqliteError) -> bool {
+    matches!(error, SqliteError::QuotaKeyRefused { .. })
+}
+
+/// `error`, as the refusal of the quota key of a new `workflow_name` run.
+///
+/// A cycle that starts the run fails with this error. Its text is the
+/// Postgres text, which names the type. Any other error stays as it is.
+pub(in crate::runtime) fn named_refusal(error: SqliteError, workflow_name: &str) -> SqliteError {
+    match error {
         SqliteError::PayloadTooLarge {
             kind: QUOTA_KEY_KIND,
-            ..
-        }
-    )
+            observed_bytes,
+            cap_bytes,
+        } => SqliteError::QuotaKeyRefused {
+            workflow_type: workflow_name.to_owned(),
+            observed_bytes,
+            cap_bytes,
+        },
+        other => other,
+    }
+}
+
+/// Refuse the new child run `workflow_name` when its quota key is over its
+/// cap.
+///
+/// The parent cycle calls it before it writes the child, in this file or in
+/// another slot file. The Postgres worker refuses the key on the parent
+/// shard in both cases. A child of a remote verdict passes the type that
+/// the decider froze as `frozen`, so the refusal of the decider applies.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::QuotaKeyRefused`] for a key over its cap.
+pub fn refuse_child_quota_key(
+    policy: Option<&WorkflowPolicy>,
+    frozen: Option<&crate::remote_decision::FrozenAdmission>,
+    workflow_name: &str,
+    input: &Value,
+) -> SqliteResult<()> {
+    let Some(policy) = policy.map(crate::runtime::WorkflowPolicy::admission) else {
+        return Ok(());
+    };
+    child_keys(policy, frozen, workflow_name, input).map(drop)
+}
+
+/// The keys of the new child run `workflow_name`: the frozen keys of a
+/// remote verdict, else the keys that `policy` resolves from `input`.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::QuotaKeyRefused`] for a quota key over its cap.
+fn child_keys(
+    policy: &AdmissionPolicy,
+    frozen: Option<&crate::remote_decision::FrozenAdmission>,
+    workflow_name: &str,
+    input: &Value,
+) -> SqliteResult<RunKeys> {
+    frozen
+        .map_or_else(|| policy.run_keys(input), RunKeys::frozen)
+        .map_err(|error| named_refusal(error, workflow_name))
 }
 
 /// The error of a start whose quota key is over its cap. An inline start
@@ -375,7 +428,7 @@ pub(super) fn record_keys(
 /// # Errors
 ///
 /// Returns [`SqliteError::QuotaExceeded`] or
-/// [`SqliteError::PayloadTooLarge`] for a refused child, or a persistence
+/// [`SqliteError::QuotaKeyRefused`] for a refused child, or a persistence
 /// error. The caller then drops the cycle transaction.
 pub fn admit_child(
     conn: &Connection,
@@ -389,10 +442,7 @@ pub fn admit_child(
     let Some(policy) = policy.map(crate::runtime::WorkflowPolicy::admission) else {
         return Ok(());
     };
-    let keys = match frozen {
-        Some(run) => RunKeys::frozen(run)?,
-        None => policy.run_keys(input)?,
-    };
+    let keys = child_keys(policy, frozen, workflow_name, input)?;
     admit_run(conn, metrics, exec, workflow_name, policy, &keys, None)
 }
 

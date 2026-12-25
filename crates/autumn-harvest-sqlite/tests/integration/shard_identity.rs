@@ -120,6 +120,25 @@ async fn slot_pinned_awaiter(ctx: &WorkflowContext, name: String) -> Result<Valu
     }
 }
 
+/// Completes with its input. Its quota key is the tenant of its input.
+#[workflow(quota(key = "input.tenant", max_active_executions = 100))]
+async fn slot_keyed(_ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    Ok(input)
+}
+
+/// Awaits a `slot_keyed` child with the input of the parent, pinned to the
+/// first slot of the fleet.
+#[workflow]
+async fn slot_pinned_keyed(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    ctx.spawn_child_workflow_raw_placed(
+        "slot_keyed",
+        input,
+        &ChildPlacement::Shard(ShardId::new(0)),
+    )
+    .await
+    .map_err(|error| error.to_string())
+}
+
 /// Spawns a detached `slot_waits` grandchild that its close cancels.
 fn spawn_grandchild(ctx: &WorkflowContext, n: i64) -> Result<(), String> {
     ctx.spawn_child_workflow_detached_raw("slot_waits", json!(n), ParentClosePolicy::RequestCancel)
@@ -219,6 +238,8 @@ fn infos() -> Vec<WorkflowInfo> {
         slot_detaching_echo_info(),
         slot_detaching_failure_info(),
         slot_detaching_waiter_info(),
+        slot_keyed_info(),
+        slot_pinned_keyed_info(),
     ]
 }
 
@@ -681,6 +702,46 @@ async fn a_child_of_another_slot_writes_only_its_row_to_the_parent_file() {
         "slot_echo",
     )
     .await;
+}
+
+/// A child pinned to another slot with a quota key over its cap fails its
+/// parent at once. The parent file writes no relay row and no child start,
+/// as the Postgres cross-shard spec refuses the key on the parent shard.
+/// The error is the Postgres text. Twin of the Postgres
+/// `a_cross_shard_child_with_an_oversized_quota_key_fails_the_parent`.
+#[tokio::test]
+async fn a_cross_slot_child_with_an_oversized_quota_key_fails_the_parent() {
+    let (_dir, path) = temp_db();
+    let mut rt = claimed(&path);
+    rt.set_shard_router(Some(fleet_router()));
+    rt.set_fleet_occupancy(Some(Arc::new(NobodyElse(fleet_router()))));
+    let cap = autumn_harvest::quota::MAX_QUOTA_KEY_BYTES;
+    let tenant = "k".repeat(usize::try_from(cap).unwrap() + 1);
+    let parent = rt
+        .start_workflow("slot_pinned_keyed", json!({ "tenant": tenant }))
+        .unwrap();
+
+    let state = drive(&mut rt, parent).await;
+
+    let expected = autumn_harvest::HarvestError::PayloadTooLarge {
+        kind: autumn_harvest::error::PayloadKind::QuotaKey,
+        observed_bytes: cap + 1,
+        cap_bytes: cap,
+        workflow_type: "slot_keyed".to_owned(),
+        activity_name: None,
+    }
+    .to_string();
+    assert!(
+        matches!(&state, RunState::Failed(error) if *error == expected),
+        "the parent fails with {expected:?}: {state:?}"
+    );
+    assert_eq!(child_of(&rt, parent), None, "no child start");
+    assert_eq!(cross_slot_rows(&path), Vec::new(), "no relay row");
+    let history = rt.load_history(parent).unwrap();
+    assert!(
+        matches!(history.last(), Some(WorkflowEvent::WorkflowFailed { error, .. }) if *error == expected),
+        "{history:?}"
+    );
 }
 
 /// A child in another slot file, and its parent, after the relay brought

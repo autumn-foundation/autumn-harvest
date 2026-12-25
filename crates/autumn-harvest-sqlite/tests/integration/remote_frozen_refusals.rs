@@ -5,15 +5,17 @@
 //! so the settle of a driver of another build refuses the start too. The
 //! driver never falls back to its own registry for a refused run.
 //!
-//! Each remote case has an inline twin on the decider. Both give the same
-//! error and the same events. The Postgres twins are named on each test.
+//! Each remote case has an inline twin. That twin runs on its own file,
+//! with a runtime that registers every type and decides each cycle itself.
+//! Both give the same error and the same events. The error is the text of
+//! the Postgres refusal. The Postgres twins are named on each test.
 // The `#[workflow]` macro needs an `async fn`.
 #![allow(clippy::unused_async)]
 
 use std::path::Path;
 
 use autumn_harvest::prelude::*;
-use autumn_harvest_sqlite::{RunState, SqliteError, SqliteRuntime, StartOptions};
+use autumn_harvest_sqlite::{RunState, SqliteRuntime, StartOptions};
 use serde_json::{Value, json};
 
 /// The queue that only the decider serves.
@@ -176,7 +178,7 @@ async fn an_inline_child_with_an_oversized_quota_key_fails_the_parent() {
     let state = rt.run_until_blocked(exec).await.unwrap();
     assert!(matches!(state, RunState::Failed(_)), "{state:?}");
     let history = rt.load_history(exec).unwrap();
-    assert_key_failure(&failure_of(&history));
+    assert_key_failure(&failure_of(&history), "fr_child");
     assert!(!starts_a_child(&history), "{history:?}");
     assert_eq!(runs_of(&path, "fr_child"), 0, "no child row");
 }
@@ -197,7 +199,7 @@ async fn a_child_of_a_decider_only_type_with_an_oversized_quota_key_fails_as_inl
     drive_until_closed(&mut rt, &mut far, &path, exec).await;
     assert_eq!(run_state(&path, exec), "FAILED");
     let history = rt.load_history(exec).unwrap();
-    assert_key_failure(&failure_of(&history));
+    assert_key_failure(&failure_of(&history), "fr_child");
     assert!(!starts_a_child(&history), "{history:?}");
     assert_eq!(runs_of(&path, "fr_child"), 0, "no child row");
 }
@@ -220,7 +222,7 @@ async fn an_older_driver_registration_with_no_quota_keeps_the_refusal_of_the_dec
     drive_until_closed(&mut rt, &mut far, &path, exec).await;
     assert_eq!(run_state(&path, exec), "FAILED");
     let history = rt.load_history(exec).unwrap();
-    assert_key_failure(&failure_of(&history));
+    assert_key_failure(&failure_of(&history), "fr_child");
     assert!(!starts_a_child(&history), "{history:?}");
     assert_eq!(runs_of(&path, "fr_child"), 0, "no child row");
 }
@@ -239,7 +241,7 @@ async fn an_inline_continue_as_new_with_an_oversized_quota_key_fails_the_run() {
     let state = rt.run_until_blocked(exec).await.unwrap();
     assert!(matches!(state, RunState::Failed(_)), "{state:?}");
     let history = rt.load_history(exec).unwrap();
-    assert_key_failure(&failure_of(&history));
+    assert_key_failure(&failure_of(&history), "fr_landing");
     assert_eq!(runs_of(&path, "fr_landing"), 0, "no successor row");
 }
 
@@ -258,18 +260,21 @@ async fn a_continue_as_new_into_a_decider_only_type_with_an_oversized_quota_key_
     drive_until_closed(&mut rt, &mut far, &path, exec).await;
     assert_eq!(run_state(&path, exec), "FAILED");
     let history = rt.load_history(exec).unwrap();
-    assert_key_failure(&failure_of(&history));
+    assert_key_failure(&failure_of(&history), "fr_landing");
     assert_eq!(runs_of(&path, "fr_landing"), 0, "no successor row");
 }
 
-/// The failure text of a quota key one byte over its cap, as the inline
-/// refusal renders it.
-fn assert_key_failure(error: &str) {
+/// Assert that `error` is the failure text of a `workflow_type` run whose
+/// quota key is one byte over its cap. The text is the Postgres one, so it
+/// names the type and the `QuotaKey` payload kind.
+fn assert_key_failure(error: &str, workflow_type: &str) {
     let cap = autumn_harvest::quota::MAX_QUOTA_KEY_BYTES;
-    let expected = SqliteError::PayloadTooLarge {
-        kind: "quota_key",
+    let expected = autumn_harvest::HarvestError::PayloadTooLarge {
+        kind: autumn_harvest::error::PayloadKind::QuotaKey,
         observed_bytes: cap + 1,
         cap_bytes: cap,
+        workflow_type: workflow_type.to_owned(),
+        activity_name: None,
     }
     .to_string();
     assert_eq!(error, expected);

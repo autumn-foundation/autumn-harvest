@@ -464,6 +464,24 @@ pub enum SqliteError {
         cap_bytes: u64,
     },
 
+    /// A run that a decision cycle starts has a quota key over its cap.
+    ///
+    /// A child, or the successor of a cross-type continue-as-new, gets this
+    /// error. The cycle rolls back, and the run of the cycle fails with its
+    /// text. The text is the Postgres
+    /// [`HarvestError::PayloadTooLarge`](autumn_harvest::HarvestError::PayloadTooLarge)
+    /// text of the `QuotaKey` kind, so it names the type of the refused run.
+    /// A start through the API still returns [`Self::PayloadTooLarge`].
+    #[error("{}", quota_key_text(workflow_type, *observed_bytes, *cap_bytes))]
+    QuotaKeyRefused {
+        /// The type of the refused run.
+        workflow_type: String,
+        /// The byte length of the resolved key.
+        observed_bytes: u64,
+        /// The cap of the key, in bytes.
+        cap_bytes: u64,
+    },
+
     /// A caller-supplied payload nests deeper than
     /// [`MAX_PAYLOAD_DEPTH`](crate::MAX_PAYLOAD_DEPTH) at an ingress boundary
     /// (issue #2157).
@@ -931,6 +949,18 @@ pub enum SqliteError {
     /// [`Stuck`](Self::Stuck).
     #[error("fleet driver made no progress within the iteration safety bound (runaway)")]
     Runaway,
+}
+
+/// The Postgres text of a refused quota key of a `workflow_type` run.
+fn quota_key_text(workflow_type: &str, observed_bytes: u64, cap_bytes: u64) -> String {
+    autumn_harvest::HarvestError::PayloadTooLarge {
+        kind: autumn_harvest::error::PayloadKind::QuotaKey,
+        observed_bytes,
+        cap_bytes,
+        workflow_type: workflow_type.to_owned(),
+        activity_name: None,
+    }
+    .to_string()
 }
 
 impl From<rusqlite::Error> for SqliteError {

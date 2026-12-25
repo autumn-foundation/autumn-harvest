@@ -34,7 +34,7 @@ use autumn_harvest::{ExecutionId, WorkflowCommand, WorkflowEvent, WorkflowHandle
 use serde_json::Value;
 
 use crate::error::{SqliteError, SqliteResult};
-use crate::runtime::{Fire, WorkflowPolicies};
+use crate::runtime::{Fire, WorkflowPolicies, refuse_child_quota_key};
 use crate::{queue, store, worker};
 use rusqlite::Connection;
 
@@ -224,6 +224,8 @@ pub fn apply_command(
 ///
 /// Returns [`SqliteError::UnknownWorkflow`] when no handler has the name. The
 /// caller drops its transaction, so the parent stays `RUNNING` and unchanged.
+/// Returns [`SqliteError::QuotaKeyRefused`] for a quota key over its cap. The
+/// cycle then fails the parent.
 #[allow(clippy::too_many_arguments)]
 pub fn start_child(
     conn: &Connection,
@@ -257,20 +259,11 @@ pub fn start_child(
             reason: "this runtime has no fleet to relay a child to another slot file".to_string(),
         });
     }
-    let parent_event = policy.map_or_else(
-        || WorkflowEvent::ChildWorkflowStarted {
-            child_id,
-            workflow_name: workflow_name.to_string(),
-            input: input.clone(),
-        },
-        |parent_close_policy| WorkflowEvent::ChildWorkflowSpawnedDetached {
-            child_id,
-            workflow_name: workflow_name.to_string(),
-            input: input.clone(),
-            parent_close_policy,
-        },
-    );
-    store::append_event(conn, parent, &parent_event)?;
+    store::append_event(
+        conn,
+        parent,
+        &child_start_event(child_id, workflow_name, input, policy),
+    )?;
     // A child keeps the timeout and the retry policy of its type (issue
     // #2029). An awaited child never retries, as on Postgres, so only a
     // detached child stores the retry policy. A detached child gets no run
@@ -279,6 +272,16 @@ pub fn start_child(
         || registry.policies.get(workflow_name),
         |run| Some(crate::runtime::WorkflowPolicy::thawed(run)),
     );
+    // A quota key over its cap fails the parent before the child is written.
+    // A child in another slot file gets the same check here, on the file of
+    // its parent. The Postgres worker checks the key on the parent shard.
+    let frozen_admission = frozen.map(crate::remote_decision::FrozenRun::admission);
+    refuse_child_quota_key(
+        type_policy.as_ref(),
+        frozen_admission.as_ref(),
+        workflow_name,
+        input,
+    )?;
     let mut config = crate::runtime::child_run_config(
         type_policy.as_ref(),
         registry.ceilings,
@@ -302,7 +305,7 @@ pub fn start_child(
             &config,
             store::context_headers(conn, parent)?,
         );
-        spec.frozen = frozen.map(crate::remote_decision::FrozenRun::admission);
+        spec.frozen.clone_from(&frozen_admission);
         crate::cross_slot_child::record(conn, parent, child_id, workflow_name, policy, &spec, now)?;
         return Ok(true);
     }
@@ -344,14 +347,35 @@ pub fn start_child(
         conn,
         registry.metrics,
         type_policy.as_ref(),
-        frozen
-            .map(crate::remote_decision::FrozenRun::admission)
-            .as_ref(),
+        frozen_admission.as_ref(),
         child_id,
         workflow_name,
         input,
     )?;
     Ok(true)
+}
+
+/// The parent event of a child start: `ChildWorkflowStarted` for an awaited
+/// child, or `ChildWorkflowSpawnedDetached` for a detached child.
+fn child_start_event(
+    child_id: ExecutionId,
+    workflow_name: &str,
+    input: &Value,
+    policy: Option<ParentClosePolicy>,
+) -> WorkflowEvent {
+    policy.map_or_else(
+        || WorkflowEvent::ChildWorkflowStarted {
+            child_id,
+            workflow_name: workflow_name.to_string(),
+            input: input.clone(),
+        },
+        |parent_close_policy| WorkflowEvent::ChildWorkflowSpawnedDetached {
+            child_id,
+            workflow_name: workflow_name.to_string(),
+            input: input.clone(),
+            parent_close_policy,
+        },
+    )
 }
 
 /// Record a child dispatch that a failing cycle dropped (issue #952).

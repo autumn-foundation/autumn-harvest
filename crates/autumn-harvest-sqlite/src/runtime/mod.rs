@@ -92,7 +92,7 @@ pub use admission::{
 pub use admission::{
     FLEET_GATES_DDL, FileGateStore, FleetGateStore, GateStore, UNREAD_GATE_REASON,
 };
-pub use admission::{admit_child, llm_budget};
+pub use admission::{admit_child, llm_budget, refuse_child_quota_key};
 pub use batch_reset::{BATCH_RESET_MAX_COHORT, BatchResetReport, BatchResetRequest};
 pub use batch_start::{BatchStartReport, BatchStartRequest};
 pub use callback_delivery::{COMPLETION_DELIVERY_BATCH, DeliveryClaim, DeliveryReport};

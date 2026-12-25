@@ -349,12 +349,14 @@ impl SqliteRuntime {
         {
             produced = true;
         }
-        // A remote batch keeps the quota of its decider on the run. Each
-        // remote start of the activities of the run reads its LLM caps.
-        if let Some(run_quota) = recorded.and_then(|recorded| recorded.run_quota)
-            && !scheduled.is_empty()
-        {
-            crate::remote_task::freeze_run_quota(&tx, exec, &run_quota)?;
+        // A batch that schedules an activity keeps the quota of its decider
+        // on the run. Each remote start of the run reads its LLM caps. An
+        // inline batch clears it, so a remote start then reads the registry
+        // of this driver, as an inline claim does. A verdict of an older
+        // decider carries no quota and clears it too.
+        if !scheduled.is_empty() {
+            let run_quota = recorded.and_then(|recorded| recorded.run_quota);
+            crate::remote_task::freeze_run_quota(&tx, exec, run_quota.as_ref())?;
         }
         // The durable chunks of this cycle share its transaction. A failed
         // write fails the cycle, as on Postgres. A rolled-back cycle stores

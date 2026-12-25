@@ -2658,3 +2658,21 @@ in `sqlite_plugin_processes`, and in the SQLite `integration` suite
 `a_pass_samples_the_rate_limit_gauges_once_per_interval`,
 `an_idle_pass_records_a_throttle_for_each_due_task_with_no_token` and
 `a_relayed_batch_hands_each_chunk_once_and_in_order`.
+
+**A cross-slot child with an oversized quota key fails its parent, with the
+Postgres text.** A child in another slot file with a quota key over its cap
+wrote its relay row, and the relay retried the start forever. The parent
+file now checks the key before it writes the row, as Postgres checks it on
+the parent shard. So the parent fails at once. The failure of a child or of
+a cross-type successor now has the Postgres text, which names the type and
+the `QuotaKey` kind. An inline batch that schedules an activity now clears
+the quota that an earlier remote decider stored on the run. So a remote
+start then reads the LLM caps of the driver, as an inline claim does. A
+market publish that defers a task records its throttle, and a test now
+proves it. Tests in the SQLite `integration` suite:
+`a_cross_slot_child_with_an_oversized_quota_key_fails_the_parent`, the
+`remote_frozen_refusals` module,
+`a_step_of_an_inline_cycle_reads_the_caps_of_the_driver_not_of_an_earlier_decider`
+and `a_market_publish_that_defers_a_task_records_a_throttle`. The runtime
+tests of `rate_gauges` cover the sum of the gauge board. The Postgres twin
+is `a_cross_shard_child_with_an_oversized_quota_key_fails_the_parent`.
