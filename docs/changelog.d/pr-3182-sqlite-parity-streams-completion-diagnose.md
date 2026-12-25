@@ -2869,3 +2869,18 @@ of their own, so a stop, a drain deadline or the end of the body lets the
 write end. The outbox relay stops between two rows, and a start runs in its
 own task. A bounded read of another host waits for a call that runs in its
 own task. The new tests stop each loop while a lock holds its write.
+
+A frozen SQLite trigger target now applies only to the input that the
+decider planned. An operator could change the mapping of a trigger between
+the publish and the settle, and keep its id and its target type. The fire
+then started the new input under the quota and concurrency keys of the old
+input. Each frozen run now keeps the SHA-256 digest of its input. The fire
+and the outbox relay take the frozen keys only when the digest of their
+input matches. Otherwise they resolve fresh keys from the registry of the
+driver, as for an older decider. The SQLite tests are
+`a_mapping_change_before_the_settle_resolves_the_keys_of_the_new_input`,
+`an_unchanged_mapping_keeps_the_frozen_target` and
+`a_relayed_input_that_differs_from_the_frozen_input_resolves_fresh_keys`.
+Postgres has no frozen path. Its fire resolves the keys of the planned
+input, as
+`a_failed_source_starts_its_target_with_the_key_of_its_stored_error` shows.

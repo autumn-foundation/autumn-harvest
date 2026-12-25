@@ -332,6 +332,7 @@ impl WorkflowPolicy {
                     on_conflict: policy.on_conflict,
                 }
             }),
+            input_digest: Some(crate::remote_decision::input_digest(input)),
         })
     }
 
