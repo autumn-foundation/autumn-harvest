@@ -3670,6 +3670,199 @@ async fn a_child_with_an_oversized_quota_key_fails_the_parent() {
     );
 }
 
+/// The child type and the oversized tenant of `input`.
+fn oversized_child_target(input: &serde_json::Value) -> (String, serde_json::Value) {
+    let child_type = input["child_type"]
+        .as_str()
+        .expect("input.child_type must be present")
+        .to_string();
+    let oversized_tenant_id = input["oversized_tenant_id"]
+        .as_str()
+        .expect("input.oversized_tenant_id must be present");
+    (
+        child_type,
+        serde_json::json!({ "tenant_id": oversized_tenant_id }),
+    )
+}
+
+/// Spawns a detached child with an oversized tenant, then waits on a long
+/// timer. The spawn persists through the suspended path.
+fn oversized_key_detached_parent<'a>(
+    ctx: &'a WorkflowContext,
+    input: serde_json::Value,
+) -> Pin<Box<dyn std::future::Future<Output = Result<serde_json::Value, String>> + Send + 'a>> {
+    Box::pin(async move {
+        let (child_type, child_input) = oversized_child_target(&input);
+        ctx.spawn_child_workflow_detached_raw(&child_type, child_input, ParentClosePolicy::Abandon)
+            .map_err(|e| e.to_string())?;
+        ctx.timer("after_spawn", 600)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(serde_json::json!("parent_done"))
+    })
+}
+
+/// Spawns a detached child with an oversized tenant, and completes in the
+/// same cycle. The spawn persists with the terminal outcome.
+fn oversized_key_detached_last_cycle_parent<'a>(
+    ctx: &'a WorkflowContext,
+    input: serde_json::Value,
+) -> Pin<Box<dyn std::future::Future<Output = Result<serde_json::Value, String>> + Send + 'a>> {
+    Box::pin(async move {
+        let (child_type, child_input) = oversized_child_target(&input);
+        ctx.spawn_child_workflow_detached_raw(&child_type, child_input, ParentClosePolicy::Abandon)
+            .map_err(|e| e.to_string())?;
+        Ok(serde_json::json!("parent_done"))
+    })
+}
+
+/// Races a child with an oversized tenant against a long timeout.
+fn oversized_key_race_parent<'a>(
+    ctx: &'a WorkflowContext,
+    input: serde_json::Value,
+) -> Pin<Box<dyn std::future::Future<Output = Result<serde_json::Value, String>> + Send + 'a>> {
+    Box::pin(async move {
+        let (child_type, child_input) = oversized_child_target(&input);
+        let outcome = ctx
+            .spawn_child_workflow_timeout(
+                &child_type,
+                child_input,
+                std::time::Duration::from_secs(600),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({ "value": outcome }))
+    })
+}
+
+/// Drive the parent handler `parent_handler` with an oversized child key.
+/// Assert that the parent fails once with the refusal of the key, and that
+/// no child start and no child row exist.
+async fn assert_an_oversized_child_key_fails_the_parent_once(
+    prefix: &str,
+    parent_handler: WorkflowHandlerFn,
+) {
+    let _serial = serial().await;
+    let (url, _c) = setup_test_database_url_or_env().await;
+    let mut conn = connect(&url).await;
+
+    let parent_wf_name = leaked(&format!("{prefix}_parent"));
+    let child_wf_name = leaked(&format!("{prefix}_child"));
+    let oversized_tenant_id = "x".repeat(usize::try_from(MAX_QUOTA_KEY_BYTES).expect("small") + 1);
+
+    let parent = start_root(
+        &mut conn,
+        parent_wf_name,
+        &format!("parent-{}", Uuid::new_v4().simple()),
+        serde_json::json!({
+            "child_type": child_wf_name,
+            "oversized_tenant_id": oversized_tenant_id,
+        }),
+    )
+    .await;
+
+    // A generous resource cap, so only the key length bound refuses.
+    let mut child_info = wf_info(child_wf_name, awaited_quota_child);
+    child_info.quota = Some(QuotaPolicy::new("tenant_id").with_max_active_executions(1000));
+    let reg = registry(vec![wf_info(parent_wf_name, parent_handler), child_info]);
+    let worker = build_runtime_worker(&format!("w-{prefix}"), 2, 1, reg);
+    let handle = spawn_test_worker(Arc::clone(&worker), build_test_pool(&url));
+    let failed = wait_for_execution_state(&url, parent, "FAILED").await;
+    // More poll cycles run here. A refusal that loops would reset the task
+    // and add events.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    worker.shutdown();
+    handle.await.expect("worker join");
+
+    let error = failed
+        .error
+        .expect("a terminal failure must carry an error");
+    let expected = HarvestError::PayloadTooLarge {
+        kind: PayloadKind::QuotaKey,
+        observed_bytes: MAX_QUOTA_KEY_BYTES + 1,
+        cap_bytes: MAX_QUOTA_KEY_BYTES,
+        workflow_type: child_wf_name.to_string(),
+        activity_name: None,
+    }
+    .to_string();
+    assert!(
+        error.contains(&expected),
+        "the failure must carry the core refusal {expected:?}, got {error}"
+    );
+    let history = load_history_from_url(&url, parent).await;
+    let failures = history
+        .events
+        .iter()
+        .filter(|e| matches!(e, WorkflowEvent::WorkflowFailed { .. }))
+        .count();
+    assert_eq!(failures, 1, "the parent fails once: {:?}", history.events);
+    assert!(
+        !history.events.iter().any(|e| matches!(
+            e,
+            WorkflowEvent::ChildWorkflowStarted { .. }
+                | WorkflowEvent::ChildWorkflowSpawnedDetached { .. }
+        )),
+        "a refused child start records no child event: {:?}",
+        history.events
+    );
+    assert_eq!(row_state(&mut conn, parent).await, "FAILED");
+    let child_count_sql =
+        "SELECT COUNT(*)::BIGINT AS n FROM harvest_workflow_executions WHERE workflow_name = $1";
+    assert_eq!(
+        count_rows(&mut conn, child_count_sql, &[child_wf_name]).await,
+        0,
+        "a refused child start creates no child row"
+    );
+}
+
+/// A detached child whose quota key is over its cap fails its parent once.
+///
+/// The parent waits on a timer after the spawn, so the spawn persists
+/// through `DetachedSpawnPersistence` in the suspended path. SQLite twins:
+/// `an_inline_detached_child_with_an_oversized_quota_key_fails_the_parent`
+/// and
+/// `a_detached_child_of_a_remote_verdict_with_an_oversized_quota_key_fails_as_inline`.
+#[tokio::test]
+async fn a_detached_child_with_an_oversized_quota_key_fails_the_parent() {
+    assert_an_oversized_child_key_fails_the_parent_once(
+        "quota_detached_oversized",
+        oversized_key_detached_parent,
+    )
+    .await;
+}
+
+/// A detached child whose quota key is over its cap fails its parent once,
+/// when the parent completes in the same cycle.
+///
+/// The spawn persists with the terminal outcome. SQLite twins:
+/// `an_inline_detached_child_in_the_last_cycle_with_an_oversized_quota_key_fails_the_parent`
+/// and
+/// `a_detached_child_in_the_last_cycle_of_a_remote_verdict_with_an_oversized_quota_key_fails_as_inline`.
+#[tokio::test]
+async fn a_detached_child_in_the_last_cycle_with_an_oversized_quota_key_fails_the_parent() {
+    assert_an_oversized_child_key_fails_the_parent_once(
+        "quota_detached_last_oversized",
+        oversized_key_detached_last_cycle_parent,
+    )
+    .await;
+}
+
+/// A child that races a timeout, with a quota key over its cap, fails its
+/// parent once.
+///
+/// The spawn persists through the child timeout race path. SQLite twins:
+/// `an_inline_timeout_race_child_with_an_oversized_quota_key_fails_the_parent`
+/// and
+/// `a_timeout_race_child_of_a_remote_verdict_with_an_oversized_quota_key_fails_as_inline`.
+#[tokio::test]
+async fn a_timeout_race_child_with_an_oversized_quota_key_fails_the_parent() {
+    assert_an_oversized_child_key_fails_the_parent_once(
+        "quota_race_oversized",
+        oversized_key_race_parent,
+    )
+    .await;
+}
+
 // ---------------------------------------------------------------------------
 // Issue #1409 — a continue-as-new redirected to a terminal failure by the
 // quota-key cap must still record the cycle's abandoned dispatches. That

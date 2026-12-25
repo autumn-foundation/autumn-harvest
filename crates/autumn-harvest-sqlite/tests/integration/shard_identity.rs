@@ -744,6 +744,83 @@ async fn a_cross_slot_child_with_an_oversized_quota_key_fails_the_parent() {
     );
 }
 
+/// A remote verdict pins a child to another slot with a quota key over its
+/// cap. Only the decider registers the child type. The frozen refusal fails
+/// the parent once, with the inline error, and no relay row. Inline twin:
+/// `a_cross_slot_child_with_an_oversized_quota_key_fails_the_parent`.
+#[tokio::test]
+async fn a_cross_slot_child_of_a_remote_verdict_with_an_oversized_quota_key_fails_as_inline() {
+    let (_dir, path) = temp_db();
+    let mut rt = SqliteRuntime::open(&path).unwrap();
+    for info in infos().into_iter().filter(|info| info.name != "slot_keyed") {
+        rt.register_workflow(&info);
+    }
+    rt.claim_shard(slot(), KEY).unwrap();
+    rt.set_shard_router(Some(fleet_router()));
+    rt.set_fleet_occupancy(Some(Arc::new(NobodyElse(fleet_router()))));
+    rt.set_served_queues(Some(vec!["default".to_owned()]));
+    rt.set_decision_market(true);
+    let mut far = SqliteRuntime::open_in_memory().unwrap();
+    for info in infos() {
+        far.register_workflow(&info);
+    }
+    // The decider places the child, so it needs the router of the fleet.
+    far.set_shard_router(Some(fleet_router()));
+    far.set_worker_id("decider");
+    let cap = autumn_harvest::quota::MAX_QUOTA_KEY_BYTES;
+    let tenant = "k".repeat(usize::try_from(cap).unwrap() + 1);
+    let parent = rt
+        .start_workflow_with_options(
+            "slot_pinned_keyed",
+            json!({ "tenant": tenant }),
+            StartOptions::new().queue("far"),
+        )
+        .unwrap()
+        .exec_id;
+
+    let failed = |history: &[WorkflowEvent]| {
+        matches!(history.last(), Some(WorkflowEvent::WorkflowFailed { .. }))
+    };
+    for _ in 0..32 {
+        rt.poll_once().await.unwrap();
+        for decision in rt.take_remote_decisions() {
+            let verdict = far.decide_remote(&decision).await;
+            rt.apply_remote_decision(verdict).await.unwrap();
+        }
+        if failed(&rt.load_history(parent).unwrap()) {
+            break;
+        }
+    }
+
+    let expected = autumn_harvest::HarvestError::PayloadTooLarge {
+        kind: autumn_harvest::error::PayloadKind::QuotaKey,
+        observed_bytes: cap + 1,
+        cap_bytes: cap,
+        workflow_type: "slot_keyed".to_owned(),
+        activity_name: None,
+    }
+    .to_string();
+    let history = rt.load_history(parent).unwrap();
+    assert!(
+        matches!(history.last(), Some(WorkflowEvent::WorkflowFailed { error, .. }) if *error == expected),
+        "the parent fails with {expected:?}: {history:?}"
+    );
+    assert_eq!(child_of(&rt, parent), None, "no child start");
+    assert_eq!(cross_slot_rows(&path), Vec::new(), "no relay row");
+    // More polls publish no decision and add no event, so no retry loops.
+    for _ in 0..4 {
+        rt.poll_once().await.unwrap();
+        assert_eq!(rt.take_remote_decisions().len(), 0, "no decision");
+    }
+    let after = rt.load_history(parent).unwrap();
+    let failures = after
+        .iter()
+        .filter(|event| matches!(event, WorkflowEvent::WorkflowFailed { .. }))
+        .count();
+    assert_eq!(failures, 1, "the parent fails once: {after:?}");
+    assert_eq!(after.len(), history.len(), "no retry adds events");
+}
+
 /// The infos of [`infos`], with `slot_keyed` swapped for `keyed`.
 fn infos_with(keyed: &WorkflowInfo) -> Vec<WorkflowInfo> {
     infos()

@@ -14,6 +14,7 @@
 
 use std::path::Path;
 
+use autumn_harvest::ParentClosePolicy;
 use autumn_harvest::prelude::*;
 use autumn_harvest_sqlite::{RunState, SqliteRuntime, StartOptions};
 use serde_json::{Value, json};
@@ -51,6 +52,49 @@ async fn fr_hop(ctx: &WorkflowContext, input: Value) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// Spawns a detached [`fr_child`] run with the input of the parent. It
+/// completes in the same cycle, so the spawn persists with the terminal
+/// event.
+#[workflow]
+async fn fr_detached_parent(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    ctx.spawn_child_workflow_detached(&fr_child_info(), input, ParentClosePolicy::Abandon)
+        .map_err(|e| e.to_string())?;
+    Ok(Value::Null)
+}
+
+/// Spawns a detached [`fr_child`] run with the input of the parent, then
+/// waits on a long timer. The spawn persists with a suspending cycle.
+#[workflow]
+async fn fr_detached_waiting_parent(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    ctx.spawn_child_workflow_detached(&fr_child_info(), input, ParentClosePolicy::Abandon)
+        .map_err(|e| e.to_string())?;
+    ctx.timer("after_spawn", 600)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(Value::Null)
+}
+
+/// Races a [`fr_child`] run with the input of the parent against a long
+/// timeout.
+#[workflow]
+async fn fr_race_parent(ctx: &WorkflowContext, input: Value) -> Result<Option<Value>, String> {
+    ctx.spawn_child_workflow_timeout("fr_child", input, std::time::Duration::from_secs(600))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Each parent type. The driver, the decider and the inline runtime all
+/// register them.
+fn parent_infos() -> [WorkflowInfo; 5] {
+    [
+        fr_parent_info(),
+        fr_hop_info(),
+        fr_detached_parent_info(),
+        fr_detached_waiting_parent_info(),
+        fr_race_parent_info(),
+    ]
+}
+
 /// An input with a tenant one byte over the quota key cap.
 fn oversized() -> Value {
     let cap = usize::try_from(autumn_harvest::quota::MAX_QUOTA_KEY_BYTES).unwrap();
@@ -61,7 +105,7 @@ fn oversized() -> Value {
 /// It registers each parent type, but no child type and no target type.
 fn driver(path: &Path) -> SqliteRuntime {
     let mut rt = SqliteRuntime::open(path).unwrap();
-    for info in [fr_parent_info(), fr_hop_info()] {
+    for info in parent_infos() {
         rt.register_workflow(&info);
     }
     rt.set_served_queues(Some(vec!["default".to_owned()]));
@@ -72,12 +116,10 @@ fn driver(path: &Path) -> SqliteRuntime {
 /// A serving process with no file of its own, of the newer build.
 fn decider() -> SqliteRuntime {
     let mut rt = SqliteRuntime::open_in_memory().unwrap();
-    for info in [
-        fr_child_info(),
-        fr_parent_info(),
-        fr_landing_info(),
-        fr_hop_info(),
-    ] {
+    for info in parent_infos()
+        .into_iter()
+        .chain([fr_child_info(), fr_landing_info()])
+    {
         rt.register_workflow(&info);
     }
     rt.set_worker_id("decider");
@@ -88,12 +130,10 @@ fn decider() -> SqliteRuntime {
 /// each cycle itself.
 fn inline(path: &Path) -> SqliteRuntime {
     let mut rt = SqliteRuntime::open(path).unwrap();
-    for info in [
-        fr_child_info(),
-        fr_parent_info(),
-        fr_landing_info(),
-        fr_hop_info(),
-    ] {
+    for info in parent_infos()
+        .into_iter()
+        .chain([fr_child_info(), fr_landing_info()])
+    {
         rt.register_workflow(&info);
     }
     rt
@@ -128,11 +168,15 @@ fn run_state(path: &Path, exec: ExecutionId) -> String {
     .unwrap()
 }
 
-/// Whether `history` records a child start.
+/// Whether `history` records a child start, awaited or detached.
 fn starts_a_child(history: &[WorkflowEvent]) -> bool {
-    history
-        .iter()
-        .any(|event| matches!(event, WorkflowEvent::ChildWorkflowStarted { .. }))
+    history.iter().any(|event| {
+        matches!(
+            event,
+            WorkflowEvent::ChildWorkflowStarted { .. }
+                | WorkflowEvent::ChildWorkflowSpawnedDetached { .. }
+        )
+    })
 }
 
 /// Drive each run of the file and decide each published decision on
@@ -278,4 +322,128 @@ fn assert_key_failure(error: &str, workflow_type: &str) {
     }
     .to_string();
     assert_eq!(error, expected);
+}
+
+/// The count of the `WorkflowFailed` events of `history`.
+fn failures_in(history: &[WorkflowEvent]) -> usize {
+    history
+        .iter()
+        .filter(|event| matches!(event, WorkflowEvent::WorkflowFailed { .. }))
+        .count()
+}
+
+/// Assert that the failed parent `exec` keeps its history through more
+/// polls. A refusal that the cycle repeats would add events or decisions.
+async fn assert_no_retry(
+    rt: &mut SqliteRuntime,
+    far: Option<&mut SqliteRuntime>,
+    path: &Path,
+    exec: ExecutionId,
+) {
+    let before = rt.load_history(exec).unwrap();
+    assert_eq!(failures_in(&before), 1, "the parent fails once: {before:?}");
+    let mut far = far;
+    for _ in 0..4 {
+        rt.poll_once().await.unwrap();
+        let decisions = rt.take_remote_decisions();
+        assert_eq!(decisions.len(), 0, "a failed parent publishes no decision");
+        if let Some(far) = far.as_deref_mut() {
+            for decision in decisions {
+                let verdict = far.decide_remote(&decision).await;
+                rt.apply_remote_decision(verdict).await.unwrap();
+            }
+        }
+    }
+    assert_eq!(run_state(path, exec), "FAILED");
+    let after = rt.load_history(exec).unwrap();
+    assert_eq!(
+        serde_json::to_value(&after).unwrap(),
+        serde_json::to_value(&before).unwrap(),
+        "no retry adds events"
+    );
+}
+
+/// Drive the inline parent `workflow` with an oversized child key, and
+/// assert that it fails once with the refusal of `fr_child`.
+async fn assert_inline_child_refusal(workflow: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(format!("inline_{workflow}.db"));
+    let mut rt = inline(&path);
+    let exec = rt.start_workflow(workflow, oversized()).unwrap();
+
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::Failed(_)), "{state:?}");
+    let history = rt.load_history(exec).unwrap();
+    assert_key_failure(&failure_of(&history), "fr_child");
+    assert!(!starts_a_child(&history), "{history:?}");
+    assert_eq!(runs_of(&path, "fr_child"), 0, "no child row");
+    assert_no_retry(&mut rt, None, &path, exec).await;
+}
+
+/// Drive the parent `workflow` on a driver that lacks `fr_child`, with a
+/// decider that registers it, and assert the inline outcome.
+async fn assert_remote_child_refusal(workflow: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(format!("remote_{workflow}.db"));
+    let mut rt = driver(&path);
+    let mut far = decider();
+    let exec = start_far(&mut rt, workflow, oversized());
+
+    drive_until_closed(&mut rt, &mut far, &path, exec).await;
+    assert_eq!(run_state(&path, exec), "FAILED");
+    let history = rt.load_history(exec).unwrap();
+    assert_key_failure(&failure_of(&history), "fr_child");
+    assert!(!starts_a_child(&history), "{history:?}");
+    assert_eq!(runs_of(&path, "fr_child"), 0, "no child row");
+    assert_no_retry(&mut rt, Some(&mut far), &path, exec).await;
+}
+
+// A parent spawns a detached child with a quota key over its cap, and
+// completes in the same cycle. The terminal cycle rolls back, and the
+// parent fails once with the refusal. Twin of the Postgres
+// `a_detached_child_in_the_last_cycle_with_an_oversized_quota_key_fails_the_parent`.
+#[tokio::test]
+async fn an_inline_detached_child_in_the_last_cycle_with_an_oversized_quota_key_fails_the_parent() {
+    assert_inline_child_refusal("fr_detached_parent").await;
+}
+
+// The remote twin of the test above. Only the decider registers the child
+// type, so the frozen refusal of the verdict fails the parent. Inline twin:
+// `an_inline_detached_child_in_the_last_cycle_with_an_oversized_quota_key_fails_the_parent`.
+#[tokio::test]
+async fn a_detached_child_in_the_last_cycle_of_a_remote_verdict_with_an_oversized_quota_key_fails_as_inline()
+ {
+    assert_remote_child_refusal("fr_detached_parent").await;
+}
+
+// A parent spawns a detached child with a quota key over its cap, then
+// waits on a timer. The suspending cycle rolls back, and the parent fails
+// once with the refusal. Twin of the Postgres
+// `a_detached_child_with_an_oversized_quota_key_fails_the_parent`.
+#[tokio::test]
+async fn an_inline_detached_child_with_an_oversized_quota_key_fails_the_parent() {
+    assert_inline_child_refusal("fr_detached_waiting_parent").await;
+}
+
+// The remote twin of the test above. Inline twin:
+// `an_inline_detached_child_with_an_oversized_quota_key_fails_the_parent`.
+#[tokio::test]
+async fn a_detached_child_of_a_remote_verdict_with_an_oversized_quota_key_fails_as_inline() {
+    assert_remote_child_refusal("fr_detached_waiting_parent").await;
+}
+
+// A parent races a child with a quota key over its cap against a timeout.
+// The cycle rolls back, and the parent fails once with the refusal. Twin
+// of the Postgres
+// `a_timeout_race_child_with_an_oversized_quota_key_fails_the_parent`.
+#[tokio::test]
+async fn an_inline_timeout_race_child_with_an_oversized_quota_key_fails_the_parent() {
+    assert_inline_child_refusal("fr_race_parent").await;
+}
+
+// The remote twin of the test above. Inline twin:
+// `an_inline_timeout_race_child_with_an_oversized_quota_key_fails_the_parent`.
+#[tokio::test]
+async fn a_timeout_race_child_of_a_remote_verdict_with_an_oversized_quota_key_fails_as_inline() {
+    assert_remote_child_refusal("fr_race_parent").await;
 }

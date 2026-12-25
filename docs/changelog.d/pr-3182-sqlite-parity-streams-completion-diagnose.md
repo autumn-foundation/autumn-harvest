@@ -2782,3 +2782,17 @@ tick went through the inbox, and a background open applied it and closed
 the file again. So `a_drain_hands_its_slots_to_the_sibling` saw the run end
 with no driver here. The test now opens the file here and waits for its
 driver before the signal. No product code changes.
+
+**Each child start with an oversized quota key fails the parent once.**
+New tests cover the detached child, in a suspending cycle and in the last
+cycle, and the child that races a timeout. Each case runs inline and
+through a remote decider. A child that a remote verdict pins to another
+slot gets the same test. The parent fails once with the core
+`PayloadTooLarge` text, and more polls add no event. SQLite already did
+this, so no product code changes. The SQLite tests are in
+`remote_frozen_refusals.rs` and
+`a_cross_slot_child_of_a_remote_verdict_with_an_oversized_quota_key_fails_as_inline`.
+The Postgres twins are
+`a_detached_child_with_an_oversized_quota_key_fails_the_parent`,
+`a_detached_child_in_the_last_cycle_with_an_oversized_quota_key_fails_the_parent`
+and `a_timeout_race_child_with_an_oversized_quota_key_fails_the_parent`.
