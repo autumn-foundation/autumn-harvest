@@ -61,6 +61,9 @@ fn cancel_and_seal_prior(
         reason: reason.to_string(),
     });
     if let Some(event) = &cancelled {
+        // The runtime counts the end of the prior after the commit, as the
+        // Postgres start counts its cancelled prior.
+        super::superseded_runs::record_replaced(conn, prior_exec)?;
         store::append_event(conn, prior_exec, event)?;
         crate::remote_task::close_running(conn, prior_exec)?;
         queue::delete_pending_tasks_for_execution(conn, prior_exec)?;

@@ -162,7 +162,7 @@ impl SqliteRuntime {
             let workflow_name = store::workflow_name_of(&self.conn, exec)?;
             self.record_first_cycle(exec, &workflow_name, true)?;
             self.seal_timed_out(exec, fired, now)?;
-            self.record_sealed_terminal(&workflow_name, config.queue());
+            self.record_sealed_terminal(exec, &workflow_name, config.queue());
         }
         Ok(())
     }

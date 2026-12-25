@@ -1928,6 +1928,18 @@ the SLA breaches. It also records the continue-as-new and workflow retry
 counters, and the metrics of each activity and child that loses a race, as
 on Postgres. A plugin with no scrape records on a no-op recorder.
 
+A run that a call ends outside a cycle records its terminal status at the
+call, with no duration, as the Postgres route or scan that ends it. Such
+calls are a terminate, a cancel of a paused run, a passed deadline and a
+schedule overlap cleanup. A write that reaches a history cap and a start
+that replaces its live prior are such calls too. Each one also reports the
+unfinished update handlers of the run, as on Postgres. A pending cancel
+that ends a run that no drive can advance records the `cancelled`
+terminal, as the Postgres cancel route does. A parent-close cascade
+reports none for the children that it closes. Postgres reports them. A
+session acquire with an input that is not a session id fails the run, and
+neither backend records its terminal status.
+
 The engine recorder also gets `harvest.admission.gates_active`. A create
 and a lift on `/admin/gates` record it, as the Postgres routes do. The gate
 store on the control database records the count of its own table. A file

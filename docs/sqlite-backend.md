@@ -1583,10 +1583,18 @@ catalogue, as the Postgres worker records it. A run records
 status when it ends. A decision that completes, fails or continues a run
 also records its duration. A timeout seal, a cancel seal and a terminate
 record the terminal status and no duration, as the Postgres timeout scan,
-cancel route and terminate route do. A terminate and a cancel of a paused
-run record their terminal status at the call, because no cycle ends the
-run. Each start path counts: a start, a delayed
-start, a signal-with-start, an update-with-start, a child, a successor, a
+cancel route and terminate route do. A call that ends a run outside a cycle
+records its terminal status at the call, because no cycle ends the run.
+Such calls are a terminate, a cancel of a paused run, a schedule overlap
+cleanup and a write that reaches a history cap. A pending cancel that ends
+a run that no drive can advance records the `cancelled` terminal too, as
+the Postgres cancel route does. A start that replaces a live prior records
+the `cancelled` terminal of the prior. None of them records a duration or
+a history size. The Postgres routes, the history ceiling scan and the
+Postgres start record none either. A session acquire with an input that
+is not a session id fails the run. Neither backend records a
+terminal status for that failure. Each start path counts: a start, a
+delayed start, a signal-with-start, an update-with-start, a child, a successor, a
 fork, a reset, a rerun, a schedule run and a DAG run. Each start writes a
 marker on the run row, and the first drive clears it before the body runs.
 So a reopen of the file does not count the run again. A cancel in the
@@ -1637,9 +1645,13 @@ A cycle that ends a run whose history holds an admitted update with no
 result records `harvest.workflow.unfinished_handlers{workflow, kind}` with
 the kind `update`, through the shared rule. An update here commits its
 result with its admission, so only a history that holds an admission
-without its result can end so. Postgres also checks a run that a cancel or
-a terminate outside a cycle, a timeout scan, a parent-close cascade or a
-replacing start closes. Here those closes check nothing. A cycle that the
+without its result can end so. A close outside a cycle checks the run too,
+as on Postgres. Such closes are a cancel, a terminate, a seal at a passed
+deadline, a schedule overlap cleanup, a close at a history cap and a
+replacing start. Postgres also checks each child that a parent-close
+cascade closes. Here a cascade checks nothing. A run that fails for a
+session input that is not a session id is checked here. Postgres checks
+no such run. A cycle that the
 decision market runs for a remote worker records no
 `harvest.signal.received` and no update result metric here. The scrape
 recorder of the plugin renders none of these metrics on either backend.

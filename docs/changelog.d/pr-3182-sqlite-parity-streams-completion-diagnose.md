@@ -2277,3 +2277,17 @@ open await names a run that ended, or when the driver can claim one of
 its tasks. So the FIFO order holds. A settle that rolls back parks
 nothing. Tests: the `remote_decision_waits` module and
 `only_the_first_waiter_of_a_free_key_can_get_it`.
+
+**SQLite records the metrics of each run that it closes outside a cycle.**
+A schedule overlap cleanup that terminated a run, or cancelled a paused
+run, recorded no terminal. A write that reached a history cap recorded
+none either. A `TerminateIfRunning` start that ended its live prior
+recorded none. A pending cancel that ended a run that no drive can advance
+recorded none. Postgres records the terminal of each, with the `workflow`
+and `queue` labels and no duration. Each such close on SQLite now records
+the same terminal after its commit. A terminate, a cancel of a paused run
+and a seal at a passed deadline now also report the unfinished update
+handlers of the run, as each Postgres close does. A parent-close cascade
+still reports none for its children, and the docs state that gap. Tests:
+the `seal_metrics` module of the SQLite `integration` suite and its
+Postgres twin `seal_metrics_tests`.

@@ -658,6 +658,11 @@ impl<'a> StartScope<'a> {
             .conn
             .execute_batch("RELEASE harvest_update_with_start")?;
         self.open = false;
+        // A kept start can replace a live prior. The end of the prior counts
+        // after the release commits it.
+        if keep {
+            self.runtime.forget_sealed_strikes()?;
+        }
         Ok(())
     }
 }

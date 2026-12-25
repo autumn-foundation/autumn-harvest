@@ -7,7 +7,7 @@ kind = ["read", "write"]
 tables = ["harvest_superseded_runs"]
 measured = "unmeasured"
 
-["record"]
+["insert"]
 driver = "per_task"
 backend = ["sqlite"]
 kind = ["read", "write"]

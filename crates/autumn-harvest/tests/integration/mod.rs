@@ -441,6 +441,8 @@ mod scheduler_overdue_tests;
 mod scheduler_registration_pass_perf;
 #[cfg(feature = "db")]
 mod scheduler_registration_tests;
+#[cfg(feature = "db")]
+mod seal_metrics_tests;
 mod security;
 #[cfg(feature = "db")]
 mod shard_database_sweep_tests;

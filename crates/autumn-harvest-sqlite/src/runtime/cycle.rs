@@ -1,6 +1,7 @@
 //! One decision cycle and its failure seals.
 
 use autumn_harvest::frame::boxed;
+use autumn_harvest::telemetry::WorkflowStatus;
 use autumn_harvest::timeout_rules::TimeoutKind;
 use autumn_harvest::{ExecutionId, WorkflowCommand, WorkflowEvent, WorkflowHistoryPolicy};
 use serde_json::Value;
@@ -99,7 +100,9 @@ impl SqliteRuntime {
             && let Some((reason, _)) = store::cancel_request(&self.conn, exec)?
         {
             tracing::warn!(%exec, ?error, "a pending cancel ends a run the drive cannot advance");
-            return self.seal_cancelled(exec, &reason, None, failure_now());
+            let sealed = self.seal_cancelled(exec, &reason, None, failure_now())?;
+            self.record_seal_after_error(exec, WorkflowStatus::Cancelled);
+            return Ok(sealed);
         }
         result
     }
@@ -239,17 +242,24 @@ impl SqliteRuntime {
     ///
     /// A pending cancel wins over the cap (issue #2021). The close can cascade,
     /// so the strikes of every sealed run go too (issue #2026).
+    ///
+    /// No cycle ends the run, so the call records its terminal after the
+    /// seal. It records no duration and no history size, as the Postgres
+    /// history ceiling scan records none.
     pub(super) fn end_run_at_cap(
         &mut self,
         exec: ExecutionId,
         reason: &HistoryCapReason,
         now: i64,
     ) -> SqliteResult<()> {
-        if let Some((cancel, _)) = store::cancel_request(&self.conn, exec)? {
+        let status = if let Some((cancel, _)) = store::cancel_request(&self.conn, exec)? {
             self.seal_cancelled(exec, &cancel, None, now)?;
+            WorkflowStatus::Cancelled
         } else {
             self.fail_for_history_cap(exec, reason, now, now)?;
-        }
+            WorkflowStatus::Failed
+        };
+        self.record_call_seal(exec, status);
         self.forget_sealed_strikes()
     }
 
@@ -284,25 +294,24 @@ impl SqliteRuntime {
         Ok(())
     }
 
-    /// Count each run that a committed start superseded, as the Postgres
-    /// `emit_start_cancel_metrics` does after its commit.
+    /// Count each run that a committed start superseded or replaced, as the
+    /// Postgres `emit_start_cancel_metrics` does after its commit.
     ///
-    /// A run that the supersede ended at once counts its cancelled end here.
-    /// A running run counts its end at its next cycle.
+    /// A run that the start ended at once counts its cancelled end here, as
+    /// [`Self::record_call_seal`] counts it. A running run that a supersede
+    /// asks to cancel counts its end at its next cycle. Only a supersede
+    /// counts `harvest.concurrency.superseded`, as on Postgres.
     fn count_superseded(&self) -> SqliteResult<()> {
         for run in super::superseded_runs::drain(&self.conn)? {
             if run.ended {
-                autumn_harvest::telemetry::emit_workflow_terminal(
+                self.record_call_seal(run.exec, WorkflowStatus::Cancelled);
+            }
+            if run.shed {
+                autumn_harvest::telemetry::emit_concurrency_superseded(
                     self.metrics.as_ref(),
-                    &run.workflow_name,
-                    &run.queue_name,
-                    autumn_harvest::telemetry::WorkflowStatus::Cancelled,
+                    std::slice::from_ref(&run.workflow_name),
                 );
             }
-            autumn_harvest::telemetry::emit_concurrency_superseded(
-                self.metrics.as_ref(),
-                std::slice::from_ref(&run.workflow_name),
-            );
         }
         Ok(())
     }

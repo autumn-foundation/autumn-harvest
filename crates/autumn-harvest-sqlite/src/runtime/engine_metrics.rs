@@ -110,17 +110,18 @@ impl SqliteRuntime {
     /// cycle ends that run, so [`Self::record_cycle_end`] never sees it. A
     /// later drive reads the stored outcome and records nothing. So the seal
     /// records `harvest.workflow.terminal` here, as the Postgres scan does.
-    /// The scan records no duration, so this call records none.
+    /// The scan records no duration, so this call records none. It reports
+    /// the unfinished update handlers of the run, as the scan does.
     ///
     /// A canary probe records no terminal, as on Postgres. Its seal records
     /// its failure in [`Self::record_timeout`].
-    pub(super) fn record_sealed_terminal(&self, workflow_name: &str, queue: &str) {
-        emit_workflow_terminal(
-            self.metrics.as_ref(),
-            workflow_name,
-            queue,
-            WorkflowStatus::TimedOut,
-        );
+    pub(super) fn record_sealed_terminal(
+        &self,
+        exec: ExecutionId,
+        workflow_name: &str,
+        queue: &str,
+    ) {
+        self.record_closed(exec, workflow_name, queue, WorkflowStatus::TimedOut);
     }
 
     /// Record the end of a run, when the cycle of an open run ends it.
@@ -192,11 +193,21 @@ impl SqliteRuntime {
     /// Record the terminal counter of a run that a call sealed outside a
     /// cycle with `status`, after its commit.
     ///
-    /// A terminate and a cancel of a paused run end the run at once. No
-    /// cycle ends it, and a later drive reads the stored outcome. So the
-    /// call records the terminal here, as the Postgres terminate and cancel
-    /// routes do. Neither route records a duration. A canary probe records
-    /// no terminal, as on Postgres.
+    /// No cycle ends such a run, and a later drive reads the stored outcome.
+    /// So the call records the terminal here. These calls seal a run:
+    ///
+    /// - A terminate, and a cancel of a paused run. The Postgres terminate
+    ///   and cancel routes record the same terminal.
+    /// - A schedule overlap cleanup. The Postgres tick cancels or terminates
+    ///   the run through the same routes.
+    /// - A write that reaches a history cap. The Postgres history ceiling
+    ///   scan ends such a run outside a decision.
+    /// - A start that replaces its live prior. The Postgres start records
+    ///   the prior `cancelled`.
+    ///
+    /// None of these Postgres closes records a duration or a history size.
+    /// Each one reports the unfinished update handlers of the run. A canary
+    /// probe records no terminal, as on Postgres.
     ///
     /// A run that no cycle drove still holds its start marker. The call
     /// clears it and records the start first, so each terminal has its
@@ -205,15 +216,75 @@ impl SqliteRuntime {
     /// A failed read logs a warning and records nothing, because a metric
     /// never fails a call that committed.
     pub(super) fn record_call_seal(&self, exec: ExecutionId, status: WorkflowStatus) {
+        if let Some((workflow_name, queue)) = self.record_seal_start(exec) {
+            self.record_closed(exec, &workflow_name, &queue, status);
+        }
+    }
+
+    /// Record the start and the terminal counter of a run that a seal after
+    /// a failed cycle ended with `status`.
+    ///
+    /// A pending cancel ends a run that no drive can advance. The failed
+    /// cycle records no terminal, so the seal records it here. The Postgres
+    /// cancel route records the same terminal and no duration. The watch of
+    /// the cycle reports the unfinished update handlers of the run, so this
+    /// call reports none.
+    pub(super) fn record_seal_after_error(&self, exec: ExecutionId, status: WorkflowStatus) {
+        if let Some((workflow_name, queue)) = self.record_seal_start(exec) {
+            emit_workflow_terminal(self.metrics.as_ref(), &workflow_name, &queue, status);
+        }
+    }
+
+    /// Clear the start marker of a sealed run, and record its start if no
+    /// cycle recorded it. Returns the type and the queue of the run.
+    ///
+    /// A failed read logs a warning and returns `None`.
+    fn record_seal_start(&self, exec: ExecutionId) -> Option<(String, String)> {
         match store::name_and_queue_of(&self.conn, exec) {
             Ok((workflow_name, queue)) => {
                 if let Err(error) = self.record_first_cycle(exec, &workflow_name, true) {
                     tracing::warn!(%exec, %error, "the start marker of a sealed run could not be cleared");
                 }
-                emit_workflow_terminal(self.metrics.as_ref(), &workflow_name, &queue, status);
+                Some((workflow_name, queue))
             }
             Err(error) => {
                 tracing::warn!(%exec, %error, "the run of a seal could not be read; terminal not recorded");
+                None
+            }
+        }
+    }
+
+    /// Record the terminal counter of a run that closed outside a cycle with
+    /// `status`, and report its unfinished update handlers.
+    ///
+    /// Each Postgres close outside a decision does both. It loads the closed
+    /// history and reports each admitted update that has no result. A canary
+    /// probe records neither, as in [`Self::record_cycle_watch`].
+    ///
+    /// A failed read of the history logs a warning, as a failed Postgres
+    /// check does.
+    fn record_closed(
+        &self,
+        exec: ExecutionId,
+        workflow_name: &str,
+        queue: &str,
+        status: WorkflowStatus,
+    ) {
+        emit_workflow_terminal(self.metrics.as_ref(), workflow_name, queue, status);
+        if is_canary_workflow(workflow_name) {
+            return;
+        }
+        match store::load_history(&self.conn, exec) {
+            Ok(history) => {
+                report_unfinished_update_handlers(
+                    Some(self.metrics.as_ref()),
+                    exec,
+                    workflow_name,
+                    history,
+                );
+            }
+            Err(error) => {
+                tracing::warn!(%exec, %error, "could not read the history of a closed run");
             }
         }
     }
