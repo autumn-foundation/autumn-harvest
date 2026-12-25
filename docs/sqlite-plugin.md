@@ -2122,8 +2122,9 @@ reads merge the files and name the diverged queues and pairs.
   not register it. Postgres reads only the registry of the process that
   serves the route, so it answers `404` for such an activity.
 - Gaps: a session of a run that the driver may not run waits, because a
-  session task never leaves its file. A remote local activity stages no
-  write ledger rows. The LLM budget of a remote start reads the quota of
+  session task never leaves its file. A live chunk of a remote attempt
+  does not reach the stream of its run. The stream hub is on the driver of
+  the file. The LLM budget of a remote start reads the quota of
   the run type from the registry of the driver. A completion trigger of a
   run reads the registry of the driver too.
 - `POST /admin/build-routing/retire` counts the open runs and the pending
@@ -2615,8 +2616,10 @@ Postgres copies at the start.
 ### Admission views
 
 Each view reads every file through `SqliteReader` and answers the
-Postgres body. Each row carries the shard of its file, and a held start
-names the queue `default`.
+Postgres body. Each row carries the shard of its file. A held start names
+the queue of its admission, as the Postgres `queue_name` column does. A
+row held before the queue was stored names `default`, the queue of its
+fire.
 
 - `GET /admin/concurrency` counts the open runs of each key, as a
   supersede counts them. A `defer` holds no task here, so `pending` is 0.

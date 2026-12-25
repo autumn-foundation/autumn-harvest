@@ -194,6 +194,11 @@ pub struct RemoteResult {
     /// result.
     #[serde(default)]
     pub deferred_until: Option<i64>,
+    /// The write ledger entries that a completed body staged. The driver
+    /// stores them with the completion, as an inline attempt does. A result
+    /// of an older process has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub staged_writes: Vec<autumn_harvest::write_ledger::WireStagedWrite>,
 }
 
 impl RemoteResult {
@@ -215,6 +220,7 @@ impl RemoteResult {
             llm_calls: Vec::new(),
             short_circuit: false,
             deferred_until: None,
+            staged_writes: Vec::new(),
         }
     }
 

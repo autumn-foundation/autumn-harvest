@@ -2295,9 +2295,7 @@ failure that the policy lists as non-retryable, such as a validation
 error, counted toward a trip of the serving breaker. The inline drain
 counts no such failure. `RemoteTask` now carries the frozen retry policy,
 and the breaker outcome reads it, as inline. The task of an older peer has
-no such field and still parses. A remote attempt still records no attempt
-metric, stores no write ledger row and has no progress sink, and the docs
-state those gaps. Tests:
+no such field and still parses. Tests:
 `a_policy_listed_failure_never_trips_the_breaker_of_a_serving_process`,
 `a_remote_task_carries_its_retry_policy_and_an_older_one_parses` and the
 inline twin `a_policy_listed_failure_never_trips_the_breaker`.
@@ -2411,3 +2409,23 @@ the plugin tests `an_erasure_reaches_a_delivered_child_in_another_slot_file`,
 `an_erasure_reports_a_child_in_a_slot_file_that_it_cannot_open`, and the
 Postgres tests `erasing_a_parent_reaches_a_delivered_cross_shard_child` and
 `erasing_a_parent_without_a_pool_names_a_delivered_cross_shard_child`.
+
+**A remote attempt records what an inline attempt records.** A serving
+process of the task market ran each body with a no-op recorder and no write
+ledger. So a remote attempt recorded no attempt, panic or breaker metric,
+and a remote completion stored no write ledger row. The serving process now
+records each attempt metric on its own recorder, with the queue of the
+task and its own build. A Postgres worker that runs the body does the same.
+The
+driver records the retry. A completed result carries the staged write
+ledger entries, sealed under the event rule. The driver checks them
+against the task and stores them with the completion. A result of an older
+peer carries none and still parses. A local activity of a remote cycle now
+stages its entries on the decider, and the settle stores them. The
+admission views of the plugin name the queue of each held start, not
+`default`. The plugin still passes no progress sink to a remote body, so
+its live chunks do not reach the stream of the run. The docs state that
+gap. Tests: the `remote_attempt_parity` module of the SQLite `integration`
+suite, `a_held_start_names_the_queue_of_its_admission` in the plugin
+`admission_parity` module, and the inline twins in `queue_labels`,
+`lifecycle_metrics`, `write_ledger_export` and `publish_progress`.

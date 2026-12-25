@@ -12,7 +12,8 @@
 //!   off, such a value stays in clear, as its column does.
 //! - A value that the file stores in an event uses the event rule. These
 //!   are the history and the planned events of a decision, the result of
-//!   an attempt and each payload of a command. The active codec always
+//!   an attempt and each payload of a command. A staged write value takes
+//!   this rule too. The active codec always
 //!   encodes it, as the insert of its event does.
 //!
 //! A text that the file keeps in clear stays in clear on the wire too. That
@@ -37,6 +38,7 @@ use autumn_harvest::failure::{
     ActivityFailure, ERROR_TYPE_PAYLOAD_DECODE_FAILED, IntoActivityErrorString as _,
 };
 use autumn_harvest::payload_codec::{PayloadCodecs, is_codec_envelope};
+use autumn_harvest::write_ledger::WireStagedWrite;
 use serde_json::Value;
 
 use crate::remote_decision::{RemoteVerdict, WireCycle};
@@ -75,20 +77,24 @@ pub fn open_task_headers(
     codecs.decode_headers_opt(task.context_headers.as_ref())
 }
 
-/// Seal the outcome and the last heartbeat of `result`.
+/// Seal the outcome, the last heartbeat and the staged write values of
+/// `result`.
 ///
-/// A result that does not seal becomes a retryable failure with the error
-/// type [`ERROR_TYPE_PAYLOAD_ENCODE_FAILED`]. So no value goes out in clear.
+/// A staged value takes the event rule, as the outcome does. A result that
+/// does not seal becomes a retryable failure with the error type
+/// [`ERROR_TYPE_PAYLOAD_ENCODE_FAILED`]. So no value goes out in clear.
 #[must_use]
-pub fn seal_result(codecs: &PayloadCodecs, result: RemoteResult) -> RemoteResult {
+pub fn seal_result(codecs: &PayloadCodecs, mut result: RemoteResult) -> RemoteResult {
     let sealed = seal_outcome(codecs, &result.outcome).and_then(|outcome| {
         let heartbeat = codecs.encode_column_opt(result.heartbeat.as_ref())?;
-        Ok((outcome, heartbeat))
+        let staged = seal_staged(codecs, std::mem::take(&mut result.staged_writes))?;
+        Ok((outcome, heartbeat, staged))
     });
     match sealed {
-        Ok((outcome, heartbeat)) => RemoteResult {
+        Ok((outcome, heartbeat, staged_writes)) => RemoteResult {
             outcome,
             heartbeat,
+            staged_writes,
             ..result
         },
         Err(error) => {
@@ -111,20 +117,23 @@ pub fn seal_result(codecs: &PayloadCodecs, result: RemoteResult) -> RemoteResult
     }
 }
 
-/// Open the outcome and the last heartbeat of a sealed `result`.
+/// Open the outcome, the last heartbeat and the staged write values of a
+/// sealed `result`.
 ///
 /// A result that does not open becomes a retryable failure with the error
-/// type `PayloadDecodeFailed`, and it keeps no heartbeat.
+/// type `PayloadDecodeFailed`. It keeps no heartbeat and no staged write.
 #[must_use]
-pub fn open_result(codecs: &PayloadCodecs, result: RemoteResult) -> RemoteResult {
+pub fn open_result(codecs: &PayloadCodecs, mut result: RemoteResult) -> RemoteResult {
     let opened = open_outcome(codecs, &result.outcome).and_then(|outcome| {
         let heartbeat = codecs.decode_column_opt(result.heartbeat.as_ref())?;
-        Ok((outcome, heartbeat))
+        let staged = open_staged(codecs, std::mem::take(&mut result.staged_writes))?;
+        Ok((outcome, heartbeat, staged))
     });
     match opened {
-        Ok((outcome, heartbeat)) => RemoteResult {
+        Ok((outcome, heartbeat, staged_writes)) => RemoteResult {
             outcome,
             heartbeat,
+            staged_writes,
             ..result
         },
         Err(error) => {
@@ -157,6 +166,28 @@ fn seal_outcome(
         Ok(value) => Ok(codecs.encode_payload(value)?),
         Err(text) => Err(seal_text(codecs, text)?),
     })
+}
+
+/// The staged write values of `writes`, each under the event rule.
+fn seal_staged(
+    codecs: &PayloadCodecs,
+    mut writes: Vec<WireStagedWrite>,
+) -> HarvestResult<Vec<WireStagedWrite>> {
+    for value in writes.iter_mut().flat_map(WireStagedWrite::values_mut) {
+        *value = codecs.encode_payload(value)?;
+    }
+    Ok(writes)
+}
+
+/// Undo [`seal_staged`].
+fn open_staged(
+    codecs: &PayloadCodecs,
+    mut writes: Vec<WireStagedWrite>,
+) -> HarvestResult<Vec<WireStagedWrite>> {
+    for value in writes.iter_mut().flat_map(WireStagedWrite::values_mut) {
+        *value = codecs.decode_payload(value)?;
+    }
+    Ok(writes)
 }
 
 /// Undo [`seal_outcome`].

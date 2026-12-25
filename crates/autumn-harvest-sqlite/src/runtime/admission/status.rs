@@ -20,6 +20,9 @@ pub struct HeldDebounce {
     pub debounce_key: String,
     /// The workflow id of the run that the fire starts.
     pub workflow_id: String,
+    /// The task queue of the start. A row held before the queue was stored
+    /// names `default`, the queue that its fire uses.
+    pub queue: String,
     /// When the start fires.
     pub effective_fire_at: Timestamp,
     /// The latest fire that `max_wait` allows.
@@ -41,6 +44,9 @@ pub struct HeldBatch {
     pub batch_key: String,
     /// The workflow id of the run that the fire starts.
     pub workflow_id: String,
+    /// The task queue of the start. A row held before the queue was stored
+    /// names `default`, the queue that its fire uses.
+    pub queue: String,
     /// The payloads in the batch.
     pub current_size: i64,
     /// The size that flushes the batch.
@@ -98,7 +104,8 @@ pub struct QuotaUsage {
 pub fn held_debounces(conn: &Connection) -> SqliteResult<Vec<HeldDebounce>> {
     conn.prepare_cached(
         "SELECT workflow_name, debounce_key, workflow_id, effective_fire_at, max_fire_at, \
-                pending_count, created_at, updated_at \
+                pending_count, created_at, updated_at, \
+                COALESCE(json_extract(start_options, '$.queue'), 'default') \
            FROM harvest_debounce ORDER BY workflow_name, debounce_key",
     )?
     .query_map([], |row| {
@@ -106,6 +113,7 @@ pub fn held_debounces(conn: &Connection) -> SqliteResult<Vec<HeldDebounce>> {
             workflow_name: row.get(0)?,
             debounce_key: row.get(1)?,
             workflow_id: row.get(2)?,
+            queue: row.get(8)?,
             effective_fire_at: millis(row.get(3)?),
             max_fire_at: millis(row.get(4)?),
             pending_count: row.get(5)?,
@@ -121,7 +129,8 @@ pub fn held_debounces(conn: &Connection) -> SqliteResult<Vec<HeldDebounce>> {
 pub fn held_batches(conn: &Connection) -> SqliteResult<Vec<HeldBatch>> {
     conn.prepare_cached(
         "SELECT workflow_name, batch_key, workflow_id, json_array_length(buffered_payloads), \
-                max_size, fire_at, created_at, updated_at \
+                max_size, fire_at, created_at, updated_at, \
+                COALESCE(json_extract(start_options, '$.queue'), 'default') \
            FROM harvest_event_batches ORDER BY workflow_name, batch_key",
     )?
     .query_map([], |row| {
@@ -129,6 +138,7 @@ pub fn held_batches(conn: &Connection) -> SqliteResult<Vec<HeldBatch>> {
             workflow_name: row.get(0)?,
             batch_key: row.get(1)?,
             workflow_id: row.get(2)?,
+            queue: row.get(8)?,
             current_size: row.get(3)?,
             max_size: row.get(4)?,
             fire_at: millis(row.get(5)?),

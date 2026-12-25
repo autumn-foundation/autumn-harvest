@@ -242,10 +242,16 @@ impl SqliteRuntime {
             offloader,
             codecs: &codecs,
         });
+        let metrics = Arc::clone(&self.metrics);
+        let write_ledger = self.write_ledger.clone();
+        let local = worker::RemoteApplyLocal {
+            metrics: metrics.as_ref(),
+            write_ledger: write_ledger.as_ref(),
+        };
         let applied = worker::apply_remote(
             &mut self.conn,
             &self.activities,
-            store,
+            (store, local),
             result,
             &failure_now,
         )

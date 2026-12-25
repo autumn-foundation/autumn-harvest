@@ -222,14 +222,14 @@ pub async fn drain_ready(
         };
         // A silent attempt times out with `Heartbeat`, as on Postgres. That
         // timeout retries per the retry policy. See
-        // [`finalize_heartbeat_timeout`].
+        // [`finalize_silent_attempt`].
         if silent {
             ticket.finish_and_record(AttemptOutcome::RetryableFailure, owner.metrics.as_ref());
-            record_timed_out_attempt(owner, &task, elapsed, TimeoutType::Heartbeat);
+            record_timed_out_attempt(owner.recorder(), &task, elapsed, TimeoutType::Heartbeat);
             let finalize_now = failure_now();
             let settled =
                 finalize_silent_attempt(conn, exec_id, &task, max_attempts, now, finalize_now)?;
-            record_retry(owner, &task, settled);
+            record_retry(owner.metrics.as_ref(), &task, settled);
             if settled.produced() {
                 produced = true;
                 if settle_after_first_terminal {
@@ -282,7 +282,7 @@ pub async fn drain_ready(
         // `StartToClose`, as before.
         if let Some(timeout) = post_body_timeout(elapsed, &task, finalize_now) {
             ticket.finish_and_record(AttemptOutcome::RetryableFailure, owner.metrics.as_ref());
-            record_timed_out_attempt(owner, &task, elapsed, timeout.clone());
+            record_timed_out_attempt(owner.recorder(), &task, elapsed, timeout.clone());
             finalize_activity_timeout(conn, exec_id, &task, timeout)?;
             produced = true;
             if settle_after_first_terminal {
@@ -291,7 +291,7 @@ pub async fn drain_ready(
             continue;
         }
 
-        record_attempt(owner, &task, elapsed, &result, before_body);
+        record_attempt(owner.recorder(), &task, elapsed, &result, before_body);
         ticket.finish_and_record(breaker_outcome(&task, &result), owner.metrics.as_ref());
         let settled = finalize_body_result(
             conn,
@@ -305,7 +305,7 @@ pub async fn drain_ready(
             staged_writes,
         )
         .await?;
-        record_retry(owner, &task, settled);
+        record_retry(owner.metrics.as_ref(), &task, settled);
         if settled.produced() {
             produced = true;
             // Under an unsettled race, stop at a terminal event so the workflow
@@ -365,6 +365,18 @@ pub struct RemoteServe<'a> {
     pub breakers: &'a CircuitBreakerRegistry,
     /// The start that the file of the run admitted.
     pub admission: &'a crate::remote_task::RemoteAdmission,
+    /// The recorder of the serving process. The attempt, the panic and the
+    /// breaker metrics of the attempt record on it, and so does
+    /// `ctx.metrics()` in the body.
+    pub metrics: &'a std::sync::Arc<dyn MetricsRecorder>,
+    /// The build id of the serving process. The attempt metrics name it.
+    pub worker_build: &'a str,
+    /// The write ledger switch of the serving process. `None` stages no
+    /// entry. The driver of the run stores the staged entries.
+    pub write_ledger: Option<&'a std::sync::Arc<autumn_harvest::write_ledger::WriteLedgerConfig>>,
+    /// Where the live chunks of the body go. `None` drops them.
+    pub progress:
+        Option<std::sync::Arc<dyn autumn_harvest::activity_progress::ActivityProgressSink>>,
 }
 
 /// Run one remote attempt of `task`, as a serving process, after the file
@@ -385,6 +397,15 @@ pub struct RemoteServe<'a> {
 ///    poll.
 /// 4. The breaker hears the outcome, as for an inline attempt.
 ///
+/// The serving process records the metrics of the attempt on its own
+/// recorder, with its build. These are the attempt, a contained panic, each
+/// breaker transition and each deferral. A short circuit of an open `FailFast`
+/// breaker and a cell that does not decode count as failed attempts, as
+/// inline. The driver records the retry when its finalize puts the task
+/// back. The body gets the write ledger switch and the progress sink of the
+/// serving process. The result carries the staged entries of a completed
+/// body, and the driver stores them with the completion.
+///
 /// The result holds plain values, the LLM calls of the body, the last
 /// heartbeat, the real runtime and whether the attempt broke its heartbeat
 /// timeout. The serving process seals it with
@@ -392,8 +413,7 @@ pub struct RemoteServe<'a> {
 /// driver of the file applies it with
 /// [`SqliteRuntime::apply_remote_result`](crate::SqliteRuntime::apply_remote_result).
 ///
-/// The remote attempt has no write ledger. A result past the depth cap
-/// fails here, as an inline result does.
+/// A result past the depth cap fails here, as an inline result does.
 pub async fn run_remote_task(
     task: &crate::remote_task::RemoteTask,
     serve: &RemoteServe<'_>,
@@ -402,21 +422,13 @@ pub async fn run_remote_task(
     use crate::remote_task::RemoteResult;
     let claim_now = Timestamp::now().as_millisecond();
     let stored = task.to_claimed();
-    let mut ticket = match breaker_gate(serve.breakers, &stored, claim_now) {
-        BreakerGate::Allow(ticket) => ticket,
-        BreakerGate::Defer { run_at, .. } => {
-            return RemoteResult {
-                short_circuit: true,
-                deferred_until: Some(run_at),
-                ..RemoteResult::without_body(task, serve.worker_id, Ok(Value::Null))
-            };
-        }
-        BreakerGate::Fail(error) => {
-            return RemoteResult {
-                short_circuit: true,
-                ..RemoteResult::without_body(task, serve.worker_id, Err(error))
-            };
-        }
+    let recorder = AttemptRecorder {
+        metrics: serve.metrics.as_ref(),
+        build: serve.worker_build,
+    };
+    let mut ticket = match remote_gate(task, &stored, serve, claim_now) {
+        Ok(ticket) => ticket,
+        Err(short_circuit) => return *short_circuit,
     };
     let (claimed, decode_failure) = decode_claimed(serve.codecs, stored);
     let headers = match crate::remote_wire::open_task_headers(serve.codecs, task) {
@@ -433,37 +445,13 @@ pub async fn run_remote_task(
     let (Some(context_headers), None) = (headers, decode_failure.as_ref()) else {
         // The downstream never got the call.
         ticket.cancel();
-        let failure = decode_failure.unwrap_or_else(payload_decode_failure);
-        return RemoteResult::without_body(task, serve.worker_id, Err(failure));
+        let failed = Err(decode_failure.unwrap_or_else(payload_decode_failure));
+        record_attempt(recorder, &claimed, std::time::Duration::ZERO, &failed, true);
+        return RemoteResult::without_body(task, serve.worker_id, failed);
     };
     let labels = HashMap::new();
-    let metrics: std::sync::Arc<dyn autumn_harvest::telemetry::MetricsRecorder> =
-        std::sync::Arc::new(autumn_harvest::telemetry::NoOpMetrics);
     let defaults = autumn_harvest::run_defaults::RunDefaultsCache::new();
-    let owner = RunOwner {
-        workflow_id: &task.workflow_id,
-        workflow_type: &task.workflow_type,
-        tenant: task.tenant.as_deref(),
-        context_headers: &context_headers,
-        state: serve.state,
-        codecs: serve.codecs,
-        sessions: session::SessionHost {
-            worker_id: serve.worker_id,
-            max_sessions: 0,
-        },
-        quota: None,
-        labels: &labels,
-        breakers: serve.breakers,
-        write_ledger: None,
-        cost_hold: None,
-        result_store: None,
-        metrics: &metrics,
-        activity_defaults: &defaults,
-        served_queues: None,
-        worker_build: "",
-        shard_label: 0,
-        progress: None,
-    };
+    let owner = remote_owner(task, serve, &context_headers, (&labels, &defaults));
     let (ctx, heartbeats) =
         activity_context(task.exec_id, &owner, &claimed, claim_now, task.max_attempts);
     // The file read the spend at the start, as the inline claim reads it.
@@ -481,15 +469,33 @@ pub async fn run_remote_task(
         run_handler(&mut sink, serve.handler, (ctx, heartbeats), &claimed).await
     };
     let elapsed = started.elapsed();
+    // Each attempt that ran counts a contained panic once, as inline.
+    emit_activity_panic(serve.metrics.as_ref(), &task.name, &task.queue, &run.result);
     let outcome = autumn_harvest::payload_depth::refuse_deep_result(&task.name, run.result);
     let timed_out = post_body_timeout(elapsed, &claimed, Timestamp::now().as_millisecond());
-    ticket.finish(if run.silent || timed_out.is_some() {
-        AttemptOutcome::RetryableFailure
+    if run.silent {
+        record_timed_out_attempt(recorder, &claimed, elapsed, TimeoutType::Heartbeat);
+    } else if let Some(timeout) = timed_out.clone() {
+        record_timed_out_attempt(recorder, &claimed, elapsed, timeout);
     } else {
-        breaker_outcome(&claimed, &outcome)
-    });
+        record_attempt(recorder, &claimed, elapsed, &outcome, false);
+    }
+    ticket.finish_and_record(
+        if run.silent || timed_out.is_some() {
+            AttemptOutcome::RetryableFailure
+        } else {
+            breaker_outcome(&claimed, &outcome)
+        },
+        serve.metrics.as_ref(),
+    );
     let llm_calls = crate::llm_ledger::fill_unset_latency(run.llm_calls, elapsed);
+    // Only a completion stores its entries, as inline.
+    let staged_writes = match (&outcome, run.staged_writes) {
+        (Ok(_), Some(staged)) => staged.to_wire(),
+        _ => Vec::new(),
+    };
     RemoteResult {
+        staged_writes,
         heartbeat: last,
         elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
         silent: run.silent,
@@ -548,10 +554,16 @@ fn start_remote(
 /// `store` is the payload store of the result writer. `failure_now` is the
 /// clock of the runtime. Returns the run of the task when the claim was
 /// current, else `None`.
+///
+/// `local` holds the recorder and the write ledger switch of the driver. A
+/// retry that the finalize writes records `harvest.activity.retries` on the
+/// recorder. The serving process recorded each other metric of the
+/// attempt. The staged entries of a completion are stored under the switch,
+/// after the check of [`crate::write_ledger::from_remote`].
 pub async fn apply_remote(
     conn: &mut Connection,
     activities: &HashMap<String, ActivitySpec>,
-    store: Option<ResultStore<'_>>,
+    (store, local): (Option<ResultStore<'_>>, RemoteApplyLocal<'_>),
     result: &crate::remote_task::RemoteResult,
     failure_now: &(dyn Fn() -> i64 + Send + Sync),
 ) -> SqliteResult<Option<ExecutionId>> {
@@ -577,7 +589,8 @@ pub async fn apply_remote(
     };
     let now = failure_now();
     if result.silent {
-        finalize_heartbeat_timeout(conn, exec_id, &task, max_attempts, now, now)?;
+        let settled = finalize_silent_attempt(conn, exec_id, &task, max_attempts, now, now)?;
+        record_retry(local.metrics, &task, settled);
         return Ok(Some(exec_id));
     }
     let elapsed = std::time::Duration::from_millis(result.elapsed_ms);
@@ -586,7 +599,17 @@ pub async fn apply_remote(
         return Ok(Some(exec_id));
     }
     let llm_calls: Vec<LlmCall> = result.llm_calls.iter().map(LlmCall::from).collect();
-    finalize_body_result(
+    let staged_writes = crate::write_ledger::from_remote(
+        local.write_ledger,
+        autumn_harvest::write_ledger::AttemptIdentity::new(
+            exec_id,
+            task.activity_id,
+            &task.name,
+            task.attempt.saturating_add(1),
+        ),
+        &result.staged_writes,
+    );
+    let settled = finalize_body_result(
         conn,
         exec_id,
         store,
@@ -595,10 +618,97 @@ pub async fn apply_remote(
         (now, now, elapsed, failure_now),
         result.outcome.clone(),
         &llm_calls,
-        None,
+        staged_writes,
     )
     .await?;
+    record_retry(local.metrics, &task, settled);
     Ok(Some(exec_id))
+}
+
+/// Ask the breakers of the serving process before a remote body.
+///
+/// An open `Defer` breaker sends the task back with no attempt spent, and
+/// counts the deferral. An open `FailFast` breaker fails the task and
+/// counts a failed attempt, as Postgres counts each short circuit.
+fn remote_gate<'s>(
+    task: &crate::remote_task::RemoteTask,
+    stored: &ClaimedTask,
+    serve: &RemoteServe<'s>,
+    claim_now: i64,
+) -> Result<BreakerTicket<'s>, Box<crate::remote_task::RemoteResult>> {
+    use crate::remote_task::RemoteResult;
+    match breaker_gate(serve.breakers, stored, claim_now) {
+        BreakerGate::Allow(ticket) => Ok(ticket),
+        BreakerGate::Defer { run_at, .. } => {
+            serve.metrics.record_circuit_deferred(&task.name);
+            Err(Box::new(RemoteResult {
+                short_circuit: true,
+                deferred_until: Some(run_at),
+                ..RemoteResult::without_body(task, serve.worker_id, Ok(Value::Null))
+            }))
+        }
+        BreakerGate::Fail(error) => {
+            let failed = Err(error);
+            let recorder = AttemptRecorder {
+                metrics: serve.metrics.as_ref(),
+                build: serve.worker_build,
+            };
+            record_attempt(recorder, stored, std::time::Duration::ZERO, &failed, true);
+            Err(Box::new(RemoteResult {
+                short_circuit: true,
+                ..RemoteResult::without_body(task, serve.worker_id, failed)
+            }))
+        }
+    }
+}
+
+/// The owner of a remote body: the run of `task` and the settings of the
+/// serving process.
+///
+/// It holds no session cap, quota, cost hold or result store, because the
+/// driver of the file applies each of them.
+fn remote_owner<'a>(
+    task: &'a crate::remote_task::RemoteTask,
+    serve: &'a RemoteServe<'a>,
+    context_headers: &'a HashMap<String, String>,
+    (labels, defaults): (
+        &'a HashMap<String, String>,
+        &'a autumn_harvest::run_defaults::RunDefaultsCache,
+    ),
+) -> RunOwner<'a> {
+    RunOwner {
+        workflow_id: &task.workflow_id,
+        workflow_type: &task.workflow_type,
+        tenant: task.tenant.as_deref(),
+        context_headers,
+        state: serve.state,
+        codecs: serve.codecs,
+        sessions: session::SessionHost {
+            worker_id: serve.worker_id,
+            max_sessions: 0,
+        },
+        quota: None,
+        labels,
+        breakers: serve.breakers,
+        write_ledger: serve.write_ledger,
+        cost_hold: None,
+        result_store: None,
+        metrics: serve.metrics,
+        activity_defaults: defaults,
+        served_queues: None,
+        worker_build: serve.worker_build,
+        shard_label: 0,
+        progress: serve.progress.clone(),
+    }
+}
+
+/// What the driver of a file brings to the apply of a remote result.
+#[derive(Clone, Copy)]
+pub struct RemoteApplyLocal<'a> {
+    /// The recorder of the driver. A retry records on it.
+    pub metrics: &'a dyn MetricsRecorder,
+    /// The write ledger switch of the driver. `None` stores no entry.
+    pub write_ledger: Option<&'a std::sync::Arc<autumn_harvest::write_ledger::WriteLedgerConfig>>,
 }
 
 /// Give back the rate token that the admission of the remote `task` took.
@@ -654,7 +764,7 @@ fn defer_remote(
 ///
 /// [`emit_activity_attempt`]: autumn_harvest::telemetry::emit_activity_attempt
 fn record_attempt(
-    owner: &RunOwner<'_>,
+    recorder: AttemptRecorder<'_>,
     task: &ClaimedTask,
     elapsed: std::time::Duration,
     result: &Result<Value, String>,
@@ -669,7 +779,7 @@ fn record_attempt(
         };
         (error_type, non_retryable)
     });
-    emit_attempt(owner, task, elapsed, failure.as_ref());
+    emit_attempt(recorder, task, elapsed, failure.as_ref());
 }
 
 /// Record an attempt whose body ran past a timeout as a failed attempt.
@@ -678,7 +788,7 @@ fn record_attempt(
 /// type of its timeout text. A worker that later reports the attempt
 /// records nothing.
 fn record_timed_out_attempt(
-    owner: &RunOwner<'_>,
+    recorder: AttemptRecorder<'_>,
     task: &ClaimedTask,
     elapsed: std::time::Duration,
     timeout_type: TimeoutType,
@@ -689,13 +799,36 @@ fn record_timed_out_attempt(
     }
     .to_string();
     let (error_type, non_retryable, _) = autumn_harvest::failure::parse_error_payload(&error);
-    emit_attempt(owner, task, elapsed, Some(&(error_type, non_retryable)));
+    emit_attempt(recorder, task, elapsed, Some(&(error_type, non_retryable)));
 }
 
-/// Record one attempt of `task` on the metrics of `owner`, with the build
-/// label of this worker and the queue of the task.
+/// Where the metrics of one attempt go: the recorder and the build of the
+/// process that runs the body.
+///
+/// The inline drain records on its own runtime. A serving process of the
+/// task market records on its own recorder, as the Postgres worker that
+/// runs a body does. The driver of the file records only the retry,
+/// because its finalize puts the task back.
+#[derive(Clone, Copy)]
+struct AttemptRecorder<'a> {
+    metrics: &'a dyn MetricsRecorder,
+    build: &'a str,
+}
+
+impl RunOwner<'_> {
+    /// The recorder of the attempts of this drain.
+    fn recorder(&self) -> AttemptRecorder<'_> {
+        AttemptRecorder {
+            metrics: self.metrics.as_ref(),
+            build: self.worker_build,
+        }
+    }
+}
+
+/// Record one attempt of `task` on `recorder`, with its build label and the
+/// queue of the task.
 fn emit_attempt(
-    owner: &RunOwner<'_>,
+    recorder: AttemptRecorder<'_>,
     task: &ClaimedTask,
     elapsed: std::time::Duration,
     failure: Option<&(String, bool)>,
@@ -706,9 +839,9 @@ fn emit_attempt(
     } else {
         ActivityStatus::Completed
     };
-    let build = autumn_harvest::telemetry::build_id_label(owner.worker_build);
+    let build = autumn_harvest::telemetry::build_id_label(recorder.build);
     autumn_harvest::telemetry::emit_activity_attempt(
-        owner.metrics.as_ref(),
+        recorder.metrics,
         &task.name,
         &task.queue,
         build.as_ref(),
@@ -1548,14 +1681,8 @@ struct BreakerTicket<'a> {
 }
 
 impl BreakerTicket<'_> {
-    /// Report the outcome of the attempt, and return the transition of
-    /// the breaker that it caused, if any.
-    fn finish(mut self, outcome: AttemptOutcome) -> Option<CircuitTransition> {
-        self.report(outcome)
-    }
-
-    /// [`finish`](Self::finish), and record the transition through the
-    /// shared rule, as the Postgres worker records it.
+    /// Report the outcome of the attempt, and record the transition of the
+    /// breaker through the shared rule, as the Postgres worker records it.
     fn finish_and_record(mut self, outcome: AttemptOutcome, metrics: &dyn MetricsRecorder) {
         let transition = self.report(outcome);
         emit_circuit_transition(metrics, &self.name, transition);
@@ -1677,7 +1804,13 @@ fn breaker_admit<'a>(
             )?;
             tx.commit()?;
             // Postgres records this short circuit as a failed attempt.
-            record_attempt(owner, task, std::time::Duration::ZERO, &Err(error), true);
+            record_attempt(
+                owner.recorder(),
+                task,
+                std::time::Duration::ZERO,
+                &Err(error),
+                true,
+            );
             Ok(BreakerAdmit::Failed)
         }
     }
@@ -2553,11 +2686,9 @@ impl Finalized {
 /// Postgres records it once for each requeue that it applies, on the queue
 /// of the task. A seal at the total deadline, a terminal failure and a lost
 /// claim record nothing.
-fn record_retry(owner: &RunOwner<'_>, task: &ClaimedTask, settled: Finalized) {
+fn record_retry(metrics: &dyn MetricsRecorder, task: &ClaimedTask, settled: Finalized) {
     if settled == Finalized::Retried {
-        owner
-            .metrics
-            .record_activity_retried(&task.name, &task.queue);
+        metrics.record_activity_retried(&task.name, &task.queue);
     }
 }
 
@@ -3295,21 +3426,7 @@ pub fn finalize_timeout_within_tx(
 ///   `ActivityTimedOut { ScheduleToClose }`, as any retry does.
 /// - Else it appends the terminal `ActivityTimedOut { Heartbeat }`.
 ///
-/// Returns `true` when it appended a terminal event.
-pub fn finalize_heartbeat_timeout(
-    conn: &mut Connection,
-    exec_id: ExecutionId,
-    task: &ClaimedTask,
-    max_attempts: u32,
-    now: i64,
-    failure_now: i64,
-) -> SqliteResult<bool> {
-    finalize_silent_attempt(conn, exec_id, task, max_attempts, now, failure_now)
-        .map(Finalized::produced)
-}
-
-/// [`finalize_heartbeat_timeout`], and say whether the task went back to the
-/// queue for a retry.
+/// Returns how the attempt settled, so a caller records a retry.
 fn finalize_silent_attempt(
     conn: &mut Connection,
     exec_id: ExecutionId,

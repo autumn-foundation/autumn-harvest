@@ -148,11 +148,21 @@ impl SqliteRuntime {
             .filter(|attempt| attempt.attempt <= run.max_attempts());
         for recorded in fresh {
             let llm_calls: Vec<LlmCall> = recorded.llm_calls.iter().map(LlmCall::from).collect();
+            let staged_writes = crate::write_ledger::from_remote(
+                self.write_ledger.as_ref(),
+                autumn_harvest::write_ledger::AttemptIdentity::new(
+                    exec,
+                    run.activity_id,
+                    &run.name,
+                    recorded.attempt,
+                ),
+                &recorded.staged_writes,
+            );
             let outcome = AttemptOutcome {
                 attempt: recorded.attempt,
                 result: recorded.result.clone(),
                 llm_calls: &llm_calls,
-                staged_writes: None,
+                staged_writes: staged_writes.as_ref(),
             };
             let (end, _) = self.commit_local_attempt(
                 exec,
@@ -286,8 +296,9 @@ enum AttemptEnd {
 /// is the first deadline of the decision: the run deadline or the chain
 /// deadline, as an inline attempt reads it. An attempt never starts past
 /// it, and an attempt that ends past it records nothing. The driver then
-/// ends the run `TIMED_OUT`. The serving process holds no write ledger of the
-/// file, so an attempt stages no write. `queue` is the queue of the run. A
+/// ends the run `TIMED_OUT`. A completed attempt carries the write ledger
+/// entries that it staged, and the settle stores them. `queue` is the queue
+/// of the run. A
 /// panic counter names it, as the counter of an inline attempt does.
 ///
 /// `room` is the room of the caps that the attempts commit under. The
@@ -313,7 +324,7 @@ pub(super) async fn record_local_attempts(
             )),
             None => None,
         };
-        let (result, llm_calls, _) = worker::run_local_attempt(
+        let (result, llm_calls, staged_writes) = worker::run_local_attempt(
             exec,
             owner,
             spec,
@@ -336,6 +347,10 @@ pub(super) async fn record_local_attempts(
             attempt,
             result,
             llm_calls: llm_calls.iter().map(RemoteLlmCall::from).collect(),
+            staged_writes: staged_writes
+                .as_ref()
+                .map(autumn_harvest::write_ledger::StagedWrites::to_wire)
+                .unwrap_or_default(),
         });
         // Only a failure with no backoff runs the next attempt at once.
         if !backoff.is_some_and(|delay| delay.is_zero()) {

@@ -52,9 +52,6 @@ use super::ops::{Audit, audit};
 use super::rate_limits::PacingReply;
 use crate::api::{HarvestApiState, PacingOverrideResponse};
 
-/// The queue of every held start. This backend has one queue.
-const QUEUE: &str = "default";
-
 /// The namespace of the ids of the held starts. A fixed value keeps an id
 /// stable across reads.
 const HELD_ID_NAMESPACE: uuid::Uuid =
@@ -136,7 +133,7 @@ async fn debounce(State(state): State<ApiState>) -> Result<Json<Value>, AutumnEr
             workflow_name: row.workflow_name,
             debounce_key: row.debounce_key,
             workflow_id: row.workflow_id,
-            queue_name: QUEUE.to_string(),
+            queue_name: row.queue,
             effective_fire_at: row.effective_fire_at,
             max_fire_at: row.max_fire_at,
             pending_count: narrow(row.pending_count),
@@ -163,7 +160,7 @@ async fn pending_batches(State(state): State<ApiState>) -> Result<Json<Value>, A
             workflow_name: row.workflow_name,
             batch_key: row.batch_key,
             workflow_id: row.workflow_id,
-            queue_name: QUEUE.to_string(),
+            queue_name: row.queue,
             current_size: narrow(row.current_size),
             max_size: narrow(row.max_size),
             fire_at: row.fire_at,

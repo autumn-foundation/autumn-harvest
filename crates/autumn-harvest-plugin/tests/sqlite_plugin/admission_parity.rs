@@ -193,6 +193,41 @@ async fn the_debounce_and_batch_views_list_each_held_start() {
     assert!(row["fire_at"].is_string(), "{row}");
 }
 
+/// A held start names the queue of its admission, as the Postgres
+/// `queue_name` column does. A start with no queue names `default`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_start_names_the_queue_of_its_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    for (name, key) in [("adm_debounced", "q"), ("adm_batched", "q")] {
+        let response = client
+            .post(&format!("/harvest/workflows/{name}/start"))
+            .json(&json!({ "input": { "k": key }, "queue": "bulk" }))
+            .send()
+            .await;
+        assert_eq!(response.status.as_u16(), 202, "{name}");
+    }
+    start(&client, "adm_debounced", json!({ "k": "plain" })).await;
+
+    let (_, debounces) = get(&client, "/admin/debounce").await;
+    let queues: Vec<(Value, Value)> = debounces
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row["debounce_key"].clone(), row["queue_name"].clone()))
+        .collect();
+    assert_eq!(
+        queues,
+        [
+            (json!("plain"), json!("default")),
+            (json!("q"), json!("bulk"))
+        ],
+        "{debounces}"
+    );
+    let (_, batches) = get(&client, "/batches/pending").await;
+    assert_eq!(batches[0]["queue_name"], "bulk", "{batches}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_override_paces_the_held_start_and_the_views_show_it() {
     let dir = tempfile::tempdir().unwrap();

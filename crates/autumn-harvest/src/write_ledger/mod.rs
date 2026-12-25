@@ -86,8 +86,11 @@ pub use row::{
     LedgerExport, LedgerRow, LedgerRowStamp, MAX_LEDGER_ENTRIES_PER_ATTEMPT, StoredLedgerEntry,
     StoredLedgerKey, rows_of_attempt, step_name,
 };
-pub(crate) use stage::{AttemptIdentity, WriteLedgerSlot};
-pub use stage::{LedgerKeyPlan, NoDigest, StagedWrites, WriteLedgerConfig, plan_key};
+pub(crate) use stage::WriteLedgerSlot;
+pub use stage::{
+    AttemptIdentity, LedgerKeyPlan, NoDigest, StagedWrites, WireStagedWrite, WriteLedgerConfig,
+    plan_key,
+};
 
 /// The digest role of the tool input of a call.
 pub const ROLE_TOOL_ARGS: &str = "tool_args";
