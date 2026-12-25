@@ -19,6 +19,23 @@
 //!    Otherwise it discards the verdict, and the next drive publishes a
 //!    fresh decision.
 //!
+//! A local activity runs its body only once the driver admits it. An
+//! inline cycle commits the batch of a local activity under the history
+//! caps, and only then runs the body. So the market splits the same steps
+//! over two decisions:
+//!
+//! 1. The decider runs no body of a fresh local activity. The driver
+//!    settles the batch with the caps, as an inline cycle does. A batch at
+//!    a cap fails the run, and no body runs.
+//! 2. The batch committed the schedule, so the driver admits the body. Its
+//!    next decision names the activity in
+//!    [`RemoteDecision::admitted_local`]. The decider runs the attempts of
+//!    that activity only. The settle appends the attempts under the caps
+//!    of the batch, as the attempts of an inline cycle commit.
+//!
+//! The admission also holds the room of those caps. So the decider stops
+//! at the attempt whose commit reaches a cap, and no next attempt runs.
+//!
 //! A run has one decision at a time. A drive never replaces a published
 //! decision, because its claimant can run a local activity. A verdict with
 //! local attempts settles also after later input or a pause. The later
@@ -129,6 +146,25 @@ pub struct RemoteDecision {
     /// from an older process has none, see [`Self::task_budget`].
     #[serde(default)]
     pub task_budget_ms: Option<u64>,
+    /// Whether the driver admits each local body, see
+    /// [`Self::admitted_local`]. A publish from an older process has
+    /// `false`. The decider then runs the first local activity of the
+    /// batch, as that process expects.
+    #[serde(default)]
+    pub admits_locals: bool,
+    /// The local activity whose schedule the driver committed, and whose
+    /// body this decision runs. `None` when no body is admitted.
+    #[serde(default)]
+    pub admitted_local: Option<AdmittedLocal>,
+}
+
+/// A local activity whose body a decision runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdmittedLocal {
+    /// The activity of the `RunLocalActivity` command.
+    pub activity_id: ActivityExecId,
+    /// The room of the caps that each attempt commits under.
+    pub room: crate::history_cap::CapRoom,
 }
 
 impl RemoteDecision {
@@ -164,6 +200,16 @@ impl RemoteDecision {
             Some(ms) => Some(Some(Duration::from_millis(ms))),
             None => None,
         }
+    }
+
+    /// Whether the decider may run the body of the local activity
+    /// `activity_id`. A publish from an older process admits each body.
+    #[must_use]
+    pub fn admits_local(&self, activity_id: ActivityExecId) -> bool {
+        !self.admits_locals
+            || self
+                .admitted_local
+                .is_some_and(|admitted| admitted.activity_id == activity_id)
     }
 
     /// Whether `task_id` names a decision.

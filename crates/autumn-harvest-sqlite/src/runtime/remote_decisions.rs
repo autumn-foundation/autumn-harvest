@@ -18,7 +18,8 @@ use crate::error::{SqliteError, SqliteResult};
 use crate::history_cache::LoadedHistory;
 use crate::history_cap::CapCheck;
 use crate::remote_decision::{
-    FrozenActivity, RecordedLocal, RemoteDecision, RemoteVerdict, WireCycle, WireOutcome,
+    AdmittedLocal, FrozenActivity, RecordedLocal, RemoteDecision, RemoteVerdict, WireCycle,
+    WireOutcome,
 };
 use crate::remote_task::{RemoteKey, RemoteRunning};
 use crate::remote_wire;
@@ -78,6 +79,25 @@ pub(super) struct Decisions {
     /// same. A signal, a due timer or a cancel changes the key. A run whose
     /// wait can end with no new event publishes with the same key.
     parked: HashMap<ExecutionId, DecisionKey>,
+    /// The local activity of each run whose batch committed its schedule
+    /// and ran no body. The next decision of the run admits that body.
+    admitted: HashMap<ExecutionId, Admission>,
+    /// The local activity of the batch that the settle in progress
+    /// committed with no body. The settle then admits it.
+    pub(super) admitting: Option<ActivityExecId>,
+}
+
+/// A local activity whose body the next decision of its run runs.
+///
+/// An inline cycle commits the schedule of a local activity, then runs its
+/// body. The attempts commit under the caps of that cycle. A remote settle
+/// commits the schedule in the same way. The body runs on the decider of
+/// the next decision, and its attempts commit under the same caps.
+struct Admission {
+    /// The activity of the `RunLocalActivity` command.
+    activity_id: ActivityExecId,
+    /// What the settle of the batch read: the caps of the attempts.
+    read: Resume,
 }
 
 impl Decisions {
@@ -107,6 +127,7 @@ impl Decisions {
     pub(super) fn forget(&mut self, exec: ExecutionId) {
         self.outstanding.remove(&exec);
         self.parked.remove(&exec);
+        self.admitted.remove(&exec);
         self.outbox.retain(|decision| decision.exec_id != exec);
     }
 
@@ -408,6 +429,7 @@ impl SqliteRuntime {
             .map(|headers| codecs.encode_headers(headers))
             .transpose()
             .map_err(user_error)?;
+        let admitted_local = self.admitted_local(exec, &row.workflow_name, &loaded.events)?;
         let decision = RemoteDecision {
             decision_id: RemoteDecision::id_of(exec, key.tail_seq),
             exec_id: exec,
@@ -430,6 +452,8 @@ impl SqliteRuntime {
             published_at,
             builds,
             task_budget_ms: Some(self.published_task_budget_ms()),
+            admits_locals: true,
+            admitted_local,
         };
         self.remote_decisions.outbox.push(decision.clone());
         self.remote_decisions.outstanding.insert(
@@ -442,6 +466,42 @@ impl SqliteRuntime {
             },
         );
         Ok(RunState::WaitingDelivery)
+    }
+
+    /// The local activity whose body the next decision of `exec` runs, with
+    /// the room of its caps. `events` is the stored history.
+    ///
+    /// An admission of an activity that history no longer shows as open
+    /// goes.
+    fn admitted_local(
+        &mut self,
+        exec: ExecutionId,
+        workflow_type: &str,
+        events: &[WorkflowEvent],
+    ) -> SqliteResult<Option<AdmittedLocal>> {
+        let Some(admission) = self.remote_decisions.admitted.get(&exec) else {
+            return Ok(None);
+        };
+        let activity_id = admission.activity_id;
+        if local_progress(events, activity_id).is_none() {
+            self.remote_decisions.admitted.remove(&exec);
+            return Ok(None);
+        }
+        let room = self
+            .attempt_caps(&admission.read, workflow_type)
+            .room(&self.conn, exec)?;
+        Ok(Some(AdmittedLocal { activity_id, room }))
+    }
+
+    /// The caps that the local attempts of a batch commit under. `read` is
+    /// what the settle of the batch read.
+    fn attempt_caps<'a>(&self, read: &Resume, workflow_type: &'a str) -> CapCheck<'a> {
+        CapCheck::decision(
+            self.cancel_policy(read.budget_end),
+            read.base,
+            read.ingested,
+            workflow_type,
+        )
     }
 
     /// True when a wait of the parked run `exec` can end now, with no new
@@ -606,7 +666,7 @@ impl SqliteRuntime {
         // The settle refuses this cycle before the batch applies. So no
         // body runs here, and no registration of the body is needed.
         let refused = fork_effects_refusal(decided.fork, &cycle.outcome, &cycle.pending).is_some();
-        let local = match self.first_local_activity(commands) {
+        let local = match self.first_local_activity(decided.decision, commands) {
             _ if refused => None,
             Ok(local) => local,
             Err(error) => return WireCycle::task_failed(error),
@@ -670,9 +730,12 @@ impl SqliteRuntime {
     ///
     /// A batch that fails its shape check runs none: the settle fails the
     /// run. An activity that this process does not register gives the
-    /// error of the task.
+    /// error of the task. An activity that `decision` does not admit runs
+    /// no body: the settle commits its batch under the caps first, as an
+    /// inline cycle does.
     fn first_local_activity(
         &self,
+        decision: &RemoteDecision,
         commands: &[WorkflowCommand],
     ) -> Result<Option<worker::LocalRun>, String> {
         let Some(run) = commands.iter().find_map(local_run_of) else {
@@ -687,7 +750,7 @@ impl SqliteRuntime {
                 run.name
             ));
         }
-        Ok(Some(run))
+        Ok(decision.admits_local(run.activity_id).then_some(run))
     }
 
     /// Run the attempts of the local activity `run` of a decision, as the
@@ -744,12 +807,13 @@ impl SqliteRuntime {
             shard_label: 0,
             progress: None,
         };
+        let room = decision.admitted_local.map(|admitted| admitted.room);
         record_local_attempts(
             decision.exec_id,
             (&owner, &decision.queue),
             spec,
             &run,
-            decision.attempt_deadline(),
+            (decision.attempt_deadline(), room.as_ref()),
             &now,
         )
         .await
@@ -795,9 +859,14 @@ impl SqliteRuntime {
         let now_fn = self.now_fn.clone();
         let failure_now = move || now_fn().as_millisecond();
         let cycle = remote_wire::open_cycle(&self.payload_codecs, verdict.cycle);
+        let decision = &outstanding.decision;
+        let run = (decision.workflow_name.clone(), decision.queue.clone());
+        let began = std::time::Instant::now();
         let result = boxed(|| self.settle_remote(outstanding, cycle, &failure_now)).await;
         let applied = matches!(result, Ok(Some(_)));
         let result = result.map(|state| state.unwrap_or(RunState::WaitingDelivery));
+        // A verdict that ends its run records the metrics of an inline end.
+        self.record_settle_end(exec, (&run.0, &run.1), began.elapsed(), &result);
         // The settle commits now, so a failure seal reads the clock now.
         self.seal_after_error(exec, result, failure_now(), &failure_now)?;
         self.forget_sealed_strikes()?;
@@ -890,6 +959,14 @@ impl SqliteRuntime {
         if let Some(rest) = &outstanding.resume {
             return self.settle_remote_rest(exec, &row, rest, cycle, failure_now);
         }
+        // The body of an admitted local activity ran. Its batch is stored,
+        // so the settle appends the attempts only, as an inline drive does
+        // after the commit of the batch.
+        if let Some(read) = self.admitted_read(decision, &cycle, &row)? {
+            let settled = self.settle_remote_rest(exec, &row, &read, cycle, failure_now)?;
+            self.remote_decisions.admitted.remove(&exec);
+            return Ok(settled);
+        }
         if self.open_cycle_gate(exec, failure_now(), &row)?.is_some() {
             return Ok(Settled::Stale);
         }
@@ -961,20 +1038,49 @@ impl SqliteRuntime {
             recorded: Some(Recorded::of(frozen, local)),
         };
         let now = failure_now();
+        self.remote_decisions.admitting = None;
         let result =
             boxed(|| self.settle_cycle(exec, now, failure_now, &mut loaded, decided, lent)).await;
+        let admitting = self.remote_decisions.admitting.take();
         // A rolled-back settle, such as a child over its quota, waits for
         // its backoff and then runs again. So it parks no key.
         let committed = result.is_ok();
         let state = self.close_open_cycle(exec, now, result, loaded)?;
-        if committed
-            && suspended
-            && store::next_seq(&self.conn, exec)? == key.tail_seq.saturating_add(1)
-            && store::execution_state(&self.conn, exec)? == "RUNNING"
+        if committed {
+            self.after_settle(outstanding, admitting, suspended, resume.as_ref())?;
+        }
+        Ok(Settled::Done(state))
+    }
+
+    /// Admit the body of a committed batch, or park the run of a committed
+    /// suspended verdict that appended nothing. `admitting` is the local
+    /// activity that the batch scheduled with no body. `read` is what the
+    /// settle read before its batch.
+    fn after_settle(
+        &mut self,
+        outstanding: &Outstanding,
+        admitting: Option<ActivityExecId>,
+        suspended: bool,
+        read: Option<&Resume>,
+    ) -> SqliteResult<()> {
+        let Outstanding { decision, key, .. } = outstanding;
+        let exec = decision.exec_id;
+        if store::execution_state(&self.conn, exec)? != "RUNNING" {
+            return Ok(());
+        }
+        // The batch committed the schedule of a local activity, and no body
+        // ran. The next decision runs the body, so the run never parks.
+        if let Some(activity_id) = admitting
+            && let Some(read) = read.cloned()
+        {
+            self.remote_decisions
+                .admitted
+                .insert(exec, Admission { activity_id, read });
+        } else if suspended && store::next_seq(&self.conn, exec)? == key.tail_seq.saturating_add(1)
         {
             self.remote_decisions.parked.insert(exec, key.clone());
         }
-        Ok(Settled::Done(state))
+        Ok(())
     }
 
     /// Append the local attempts of a verdict whose batch is stored, after a
@@ -1006,12 +1112,7 @@ impl SqliteRuntime {
             return Ok(Settled::Done(RunState::InProgress));
         };
         run.failed_attempts = run.failed_attempts.max(stored);
-        let caps = CapCheck::decision(
-            self.cancel_policy(resume.budget_end),
-            resume.base,
-            resume.ingested,
-            &row.workflow_name,
-        );
+        let caps = self.attempt_caps(resume, &row.workflow_name);
         let now = failure_now();
         let state = self.append_recorded_local(
             exec,
@@ -1023,6 +1124,44 @@ impl SqliteRuntime {
             resume.cancel_reason.as_deref(),
         )?;
         Ok(Settled::Done(state.unwrap_or(RunState::InProgress)))
+    }
+
+    /// What the settle of the batch of the admitted local activity read,
+    /// when `cycle` ran the body of that activity. `None` when `decision`
+    /// admitted no body that `cycle` ran.
+    ///
+    /// A restarted driver holds no admission. The settle then reads the
+    /// caps of the stored history, as an inline cycle after a restart does.
+    fn admitted_read(
+        &self,
+        decision: &RemoteDecision,
+        cycle: &WireCycle,
+        row: &store::CycleRow,
+    ) -> SqliteResult<Option<Resume>> {
+        let Some(admitted) = decision.admitted_local else {
+            return Ok(None);
+        };
+        let ran = cycle.ran_a_local_body()
+            && cycle
+                .local
+                .as_ref()
+                .is_some_and(|local| local.activity_id == admitted.activity_id);
+        if !ran {
+            return Ok(None);
+        }
+        let exec = decision.exec_id;
+        if let Some(admission) = self.remote_decisions.admitted.get(&exec)
+            && admission.activity_id == admitted.activity_id
+        {
+            return Ok(Some(admission.read.clone()));
+        }
+        let cancel = row.cancel.as_ref();
+        Ok(Some(Resume {
+            base: store::stored_mark(&self.conn, exec)?,
+            ingested: 0,
+            budget_end: cancel.map(|(_, from)| from.saturating_add(CANCEL_CLEANUP_EVENT_BUDGET)),
+            cancel_reason: cancel.map(|(reason, _)| reason.clone()),
+        }))
     }
 
     /// The plan and the cancel of the settle of a verdict whose body ran,

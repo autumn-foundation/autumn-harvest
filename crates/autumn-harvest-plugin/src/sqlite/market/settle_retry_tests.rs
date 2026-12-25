@@ -1,7 +1,7 @@
 //! The market keeps a posted verdict until its decision no longer waits.
 //!
-//! The decider runs the local activity of a batch, so its verdict reports
-//! a body that ran. A settle that fails, a verdict of a paused run and a
+//! The decider runs the local activity that its decision admits, so its
+//! verdict reports a body that ran. A settle that fails, a verdict of a paused run and a
 //! restart of the driver must not lose that verdict. A fresh decision of
 //! the same tail would run the body again.
 
@@ -157,14 +157,21 @@ async fn row(market: &Market) -> Option<Row> {
 }
 
 /// Start a run of [`settle_flow`] with `n` on `remote` on the driver of
-/// `path`, publish its first decision and start the driver loop.
+/// `path`, and start the driver loop. The first decision schedules the
+/// local activity and runs no body. Its settle admits the body, and the
+/// market gets the next decision, which runs it.
 async fn started(market: &Market, path: &Path, n: i64) -> (mpsc::Sender<Command>, ExecutionId) {
     let mut rt = file_driver(path);
     let exec = rt
         .start_workflow_with_options("settle_flow", json!(n), StartOptions::new().queue("remote"))
         .unwrap()
         .exec_id;
+    let scheduling = published(&mut rt, exec).await;
+    let verdict = decider().decide_remote(&scheduling).await;
+    assert!(!verdict.cycle.ran_a_local_body(), "{verdict:?}");
+    assert!(rt.apply_remote_decision(verdict).await.unwrap());
     let decision = published(&mut rt, exec).await;
+    assert!(decision.admitted_local.is_some(), "{decision:?}");
     let sender = drive(rt);
     pass_with(market, &sender, std::slice::from_ref(&decision)).await;
     (sender, exec)
@@ -184,20 +191,21 @@ async fn claim_and_post(market: &Market) -> RemoteVerdict {
     verdict
 }
 
-/// Make each insert of a `LocalActivityScheduled` event into `path` fail,
-/// until [`heal`] drops the trigger.
-fn fail_batches(path: &Path) {
+/// Make each insert of a `LocalActivityCompleted` event into `path` fail,
+/// until [`heal`] drops the trigger. So the settle of a verdict whose body
+/// ran fails at the commit of its attempt.
+fn fail_attempts(path: &Path) {
     rusqlite::Connection::open(path)
         .unwrap()
         .execute_batch(
             "CREATE TRIGGER transient_fault BEFORE INSERT ON harvest_events \
-             WHEN json_extract(NEW.event_json, '$.type') = 'LocalActivityScheduled' \
+             WHEN json_extract(NEW.event_json, '$.type') = 'LocalActivityCompleted' \
              BEGIN SELECT RAISE(ABORT, 'transient fault'); END;",
         )
         .unwrap();
 }
 
-/// End the failure of [`fail_batches`].
+/// End the failure of [`fail_attempts`].
 fn heal(path: &Path) {
     rusqlite::Connection::open(path)
         .unwrap()
@@ -228,7 +236,7 @@ async fn a_failed_settle_keeps_the_verdict_row() {
     let (sender, exec) = started(&market, &path, 10).await;
     claim_and_post(&market).await;
 
-    fail_batches(&path);
+    fail_attempts(&path);
     pass(&market, &sender).await;
     assert_eq!(row(&market).await.unwrap().state, "DONE", "the row stays");
     assert_eq!(local_results(&sender, exec).await, 0);

@@ -1207,6 +1207,9 @@ impl SqliteRuntime {
                 local: Some(run), ..
             } if recorded.is_some() => {
                 let attempts = recorded.and_then(|recorded| recorded.local.as_ref());
+                let ran = attempts.is_some_and(|attempts| {
+                    attempts.activity_id == run.activity_id && !attempts.attempts.is_empty()
+                });
                 let terminal = self.append_recorded_local(
                     exec,
                     &run,
@@ -1216,6 +1219,11 @@ impl SqliteRuntime {
                     failure_now,
                     cancel_reason,
                 )?;
+                // The batch committed, and no body ran. An inline drive runs
+                // the body now. The settle admits it for the next decision.
+                if !ran && terminal.is_none() {
+                    self.remote_decisions.admitting = Some(run.activity_id);
+                }
                 return Ok(terminal.unwrap_or(RunState::InProgress));
             }
             // Issue #2029: run the local activity now, then replay again.

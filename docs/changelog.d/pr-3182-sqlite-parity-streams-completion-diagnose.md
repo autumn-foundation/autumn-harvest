@@ -2355,3 +2355,18 @@ publishes no fresh decision of that tail. A Postgres worker leaves a
 failed completion to its lease, so the next claim runs the local body
 again. Tests: the `remote_decision_settle_retry` module of the SQLite
 `integration` suite and the plugin `market::settle_retry_tests` module.
+
+**A remote local body runs only after the driver admits it.** The decider
+of a remote decision ran a local body before the driver checked the
+history caps of its batch. A batch at a cap then failed the run, and the
+side effect of the body had no record. An inline cycle commits the batch
+under the caps first. The market now splits the same steps over two
+decisions. The decider of the first decision runs no body of a fresh local
+activity, and the driver settles the batch with the caps of an inline
+cycle. The next decision admits the body, with the room of those caps. So
+the decider also stops at the attempt whose commit reaches a cap. A remote
+verdict that ends its run now records the cycle metrics of an inline end.
+Postgres runs each local activity inline. Tests: the
+`remote_decision_caps` module of the SQLite `integration` suite, beside
+the Postgres `local_activity_retries_stop_when_hard_cap_is_reached` and
+`child_hard_cap_dlq_notifies_parent_and_stops_inline_growth`.

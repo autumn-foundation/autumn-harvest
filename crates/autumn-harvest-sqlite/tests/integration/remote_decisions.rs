@@ -284,6 +284,23 @@ async fn published(rt: &mut SqliteRuntime, exec: ExecutionId) -> RemoteDecision 
     decision
 }
 
+/// Settle the decision of `exec` that schedules its local activity, and
+/// take the next decision, which admits the body. The first decider runs
+/// no body: the driver commits the batch under the caps first.
+async fn admitted(
+    rt: &mut SqliteRuntime,
+    far: &mut SqliteRuntime,
+    exec: ExecutionId,
+) -> RemoteDecision {
+    let scheduling = published(rt, exec).await;
+    let verdict = far.decide_remote(&scheduling).await;
+    assert!(!verdict.cycle.ran_a_local_body(), "{verdict:?}");
+    assert!(rt.apply_remote_decision(verdict).await.unwrap());
+    let decision = published(rt, exec).await;
+    assert!(decision.admitted_local.is_some(), "{decision:?}");
+    decision
+}
+
 /// Decide each published decision of `exec` on `far`, until the run ends.
 async fn decide_to_the_end(
     rt: &mut SqliteRuntime,
@@ -633,7 +650,7 @@ async fn a_signal_while_a_local_decision_is_out_neither_supersedes_it_nor_runs_t
     let exec = start_far(&mut rt, "local_then_go_flow", json!(2));
     let before = QUADS_SIGNAL.load(Ordering::SeqCst);
 
-    let out = published(&mut rt, exec).await;
+    let out = admitted(&mut rt, &mut far, exec).await;
     rt.send_signal(exec, "go", json!(1)).unwrap();
     let state = rt.run_until_blocked(exec).await.unwrap();
     assert!(matches!(state, RunState::WaitingDelivery), "{state:?}");
@@ -681,7 +698,7 @@ async fn a_pause_while_a_local_decision_is_out_keeps_its_attempts() {
     let exec = start_far(&mut rt, "local_pause_flow", json!(2));
     let before = QUADS_PAUSE.load(Ordering::SeqCst);
 
-    let out = published(&mut rt, exec).await;
+    let out = admitted(&mut rt, &mut far, exec).await;
     let verdict = far.decide_remote(&out).await;
     rt.pause_workflow(exec, None, "oncall").unwrap();
     let paused = stored(&path, exec);
@@ -859,7 +876,7 @@ async fn assert_the_chain_deadline_bounds_the_remote_attempt(info: &WorkflowInfo
     far.register_activity(&hung_locally_info());
     let exec = start_far(&mut rt, info.name, json!(1));
 
-    let decision = published(&mut rt, exec).await;
+    let decision = admitted(&mut rt, &mut far, exec).await;
     let verdict = tokio::time::timeout(Duration::from_secs(10), far.decide_remote(&decision))
         .await
         .expect("the chain deadline must end the remote attempt");

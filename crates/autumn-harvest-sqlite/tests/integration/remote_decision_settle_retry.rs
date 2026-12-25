@@ -128,14 +128,32 @@ async fn published(rt: &mut SqliteRuntime, exec: ExecutionId) -> RemoteDecision 
     decisions.remove(0)
 }
 
-/// Publish the first decision of `exec` and decide it on `far`. The body
-/// runs there. The verdict carries its attempts.
+/// Publish the first decision of `exec` and decide it on `far`. The batch
+/// schedules the local activity, and no body runs: the driver commits the
+/// batch under the caps first.
+async fn scheduling(
+    rt: &mut SqliteRuntime,
+    far: &mut SqliteRuntime,
+    exec: ExecutionId,
+) -> RemoteVerdict {
+    let decision = published(rt, exec).await;
+    let verdict = far.decide_remote(&decision).await;
+    assert!(!verdict.cycle.ran_a_local_body(), "{verdict:?}");
+    verdict
+}
+
+/// Settle the scheduling decision of `exec`, then decide the next decision
+/// on `far`. That decision admits the body, and the body runs there. The
+/// verdict carries its attempts.
 async fn decided(
     rt: &mut SqliteRuntime,
     far: &mut SqliteRuntime,
     exec: ExecutionId,
 ) -> (RemoteDecision, RemoteVerdict) {
+    let verdict = scheduling(rt, far, exec).await;
+    assert!(rt.apply_remote_decision(verdict).await.unwrap());
     let decision = published(rt, exec).await;
+    assert!(decision.admitted_local.is_some(), "{decision:?}");
     let verdict = far.decide_remote(&decision).await;
     assert!(verdict.cycle.ran_a_local_body(), "{verdict:?}");
     (decision, verdict)
@@ -224,7 +242,8 @@ async fn ends_once(
 }
 
 // The commit of the batch fails. Nothing of the verdict is stored, and the
-// decision keeps waiting. The same verdict settles once the fault ends.
+// decision keeps waiting. The same verdict settles once the fault ends. The
+// batch commits before any body runs, so no body ran in the fault.
 #[tokio::test]
 async fn a_failed_batch_commit_keeps_the_verdict() {
     let dir = tempfile::tempdir().unwrap();
@@ -233,8 +252,8 @@ async fn a_failed_batch_commit_keeps_the_verdict() {
     let mut far = decider();
     let key = "batch";
     let exec = start_far(&mut rt, "once_flow", key);
-    let (_, verdict) = decided(&mut rt, &mut far, exec).await;
-    assert_eq!(bodies(key), 1);
+    let verdict = scheduling(&mut rt, &mut far, exec).await;
+    assert_eq!(bodies(key), 0);
 
     fail_inserts_of(&path, "LocalActivityScheduled");
     let error = rt.apply_remote_decision(verdict.clone()).await.unwrap_err();
@@ -245,6 +264,7 @@ async fn a_failed_batch_commit_keeps_the_verdict() {
 
     heal(&path);
     assert!(rt.apply_remote_decision(verdict).await.unwrap());
+    assert_eq!(bodies(key), 0, "the next decision runs the body");
     ends_once(&mut rt, &mut far, exec, (key, 1), once_flow_info()).await;
 }
 
@@ -307,7 +327,7 @@ async fn a_lasting_fault_waits_until_the_run_closes() {
     let mut rt = driver_at(&path);
     let mut far = decider();
     let exec = start_far(&mut rt, "once_flow", "lasting");
-    let (_, verdict) = decided(&mut rt, &mut far, exec).await;
+    let verdict = scheduling(&mut rt, &mut far, exec).await;
 
     fail_inserts_of(&path, "LocalActivityScheduled");
     for _ in 0..3 {

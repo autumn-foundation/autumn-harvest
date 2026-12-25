@@ -190,6 +190,35 @@ impl SqliteRuntime {
         emit_workflow_terminal(self.metrics.as_ref(), workflow_name, queue, status);
     }
 
+    /// Record the end of the settle of a remote verdict, as
+    /// [`Self::record_cycle_end`] records the end of an inline cycle.
+    ///
+    /// A verdict that ends its run records the same metrics as an inline
+    /// cycle that ends it. The duration is the wall time of the settle,
+    /// because the driver does not run the body. `run` is the workflow type
+    /// and the queue of the run.
+    pub(super) fn record_settle_end(
+        &self,
+        exec: ExecutionId,
+        run: (&str, &str),
+        elapsed: Duration,
+        result: &SqliteResult<RunState>,
+    ) {
+        if result.as_ref().ok().and_then(terminal_status).is_none() {
+            return;
+        }
+        let started_at = store::cycle_row(&self.conn, exec)
+            .ok()
+            .and_then(|row| row.started_at);
+        let end = CycleEnd {
+            elapsed,
+            started_at,
+            ended_at_ms: (self.now_fn)().as_millisecond(),
+            quarantined: false,
+        };
+        self.record_cycle_end(exec, run, &end, result);
+    }
+
     /// Record the terminal counter of a run that a call sealed outside a
     /// cycle with `status`, after its commit.
     ///
