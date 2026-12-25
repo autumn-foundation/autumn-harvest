@@ -2769,8 +2769,7 @@ impl AgentRun<'_> {
         if state.workspace != head {
             self.retain_workspace(&mut state).await;
         }
-        let mut outcome = None;
-        let mut kept = false;
+        let (mut outcome, mut kept) = (None, false);
         match result {
             Ok(stop) => {
                 let answer = progress.delivered_text(&progress.last_text).to_owned();
@@ -2808,6 +2807,8 @@ impl AgentRun<'_> {
             }
             Err(err) => fail(&mut state, &err),
         }
+        // The segment ends, so this moves its messages out of `progress`.
+        state.kept_window = progress.take_kept_window(state.sent.as_ref());
         if !kept {
             // The transcript dropped the steer text, so the steer op must
             // run as its own op later.
@@ -3212,7 +3213,6 @@ fn fold_segment(state: &mut AgentState, progress: &mut Progress, tree: Tree) -> 
     }
     state.steer = progress.steer.take().unwrap_or_default();
     state.sent = progress.sent.take();
-    state.kept_window = progress.kept_window.take();
     // A memory edit is part of the op, so it commits with the snapshot.
     if let Some(memory) = progress.memory.take() {
         state.memory = memory;

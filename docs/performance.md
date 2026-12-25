@@ -3242,6 +3242,8 @@ standalone note rather than part of the claim-path attribution table above:
   — the window copy of each agent delta turn. Each turn cloned the whole
   window, sent only its new messages, and dropped the clone of the turn
   before: 36.72% of an `agent_loop` replay at N=100, 65.52% at N=400.
+  A delta turn now copies the new messages only: -52.47% replay `Ir` at N=100
+  and -81.98% at N=400.
 * [`docs/performance-durable-agent-replay.md`](performance-durable-agent-replay.md)
   — the replay of a durable `agent` run, one op per user message (issue
   #2263), measured with a fixed hash seed. Past the 200-message window an op

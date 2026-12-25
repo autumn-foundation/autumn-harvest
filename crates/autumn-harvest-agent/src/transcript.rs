@@ -400,6 +400,12 @@ impl KeptWindow {
             messages,
         })
     }
+
+    /// Whether this is `messages` under the digest `sent`.
+    #[cfg(test)]
+    pub(crate) fn holds(&self, sent: &Sent, messages: &[ChatMessage]) -> bool {
+        self.sent == *sent && self.messages == messages
+    }
 }
 
 /// The state prints its transcript, so this leaves out the messages.

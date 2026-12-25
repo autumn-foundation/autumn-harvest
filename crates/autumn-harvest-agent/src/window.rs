@@ -45,6 +45,14 @@ impl Window {
         self.messages.append(&mut other.messages);
     }
 
+    /// The first `len` messages. It moves them and copies none.
+    #[must_use]
+    pub fn into_prefix(self, len: usize) -> Vec<ChatMessage> {
+        let mut messages = self.messages;
+        messages.truncate(len);
+        messages
+    }
+
     /// The size of the messages as one JSON array. It equals [`json_len`] of
     /// the list.
     pub const fn json_len(&self) -> u64 {
