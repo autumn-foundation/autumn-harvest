@@ -222,10 +222,9 @@ impl SqliteRuntime {
             .get(&source.workflow_name)
             .map(|policy| policy.admission().clone())
             .unwrap_or_default();
-        let caps = OverrideCaps::read(&tx, exec, &request, &self.activities)?;
         Self::check_overrides(
             &self.workflow_infos,
-            &caps,
+            &self.activities,
             self.payload_offloader.as_deref(),
             &source.workflow_name,
             &admission,
@@ -307,7 +306,7 @@ impl SqliteRuntime {
     /// the Postgres order.
     fn check_overrides(
         workflow_infos: &HashMap<String, WorkflowInfo>,
-        caps: &OverrideCaps<'_>,
+        activities: &HashMap<String, ActivitySpec>,
         offloader: Option<&autumn_harvest::payload_store::PayloadOffloader>,
         workflow_name: &str,
         admission: &AdmissionPolicy,
@@ -316,7 +315,7 @@ impl SqliteRuntime {
         if let Some(input) = &request.input {
             Self::check_input_override(workflow_infos, workflow_name, admission, input)?;
         }
-        Self::check_override_outputs(caps, offloader, &request.activity_overrides)
+        Self::check_override_outputs(activities, offloader, &request.activity_overrides)
     }
 
     /// Apply the start checks of `workflow_name` to an input override: the
@@ -359,16 +358,22 @@ impl SqliteRuntime {
     /// output, with the Postgres text. An output that the store of
     /// `offloader` takes out of line is exempt, as for a real result.
     ///
-    /// The cap is the shared Postgres rule `raised_payload_cap`. The frozen
-    /// cap of the source run wins over the registry of this process, see
-    /// `frozen_or`. Postgres reads its registry only.
+    /// The cap is the shared Postgres rule `raised_payload_cap` over the
+    /// registry of this process, as on Postgres. An activity that this
+    /// process does not register has the default cap.
     fn check_override_outputs(
-        caps: &OverrideCaps<'_>,
+        activities: &HashMap<String, ActivitySpec>,
         offloader: Option<&autumn_harvest::payload_store::PayloadOffloader>,
         overrides: &[ForkActivityOverride],
     ) -> Result<(), WorkflowForkError> {
         for item in overrides {
-            let cap = caps.of(&item.activity_name);
+            let declared = activities
+                .get(&item.activity_name)
+                .and_then(|spec| spec.dispatch.max_result_bytes);
+            let cap = autumn_harvest::builder::raised_payload_cap(
+                declared,
+                DEFAULT_MAX_ACTIVITY_RESULT_BYTES,
+            );
             let observed = serde_json::to_vec(&item.output).map_or(0, |bytes| bytes.len() as u64);
             let offload_applies =
                 offloader.is_some_and(|offloader| observed > offloader.threshold());
@@ -383,45 +388,6 @@ impl SqliteRuntime {
             }
         }
         Ok(())
-    }
-}
-
-/// The result caps that a fork override of an activity passes.
-struct OverrideCaps<'a> {
-    /// The frozen cap of the source run for each override name. `None`
-    /// for an activity whose task rows froze no cap.
-    frozen: HashMap<String, Option<u64>>,
-    /// The registry of this process.
-    activities: &'a HashMap<String, ActivitySpec>,
-}
-
-impl<'a> OverrideCaps<'a> {
-    /// Read the cap that the task rows of `exec` froze for each activity
-    /// that `request` overrides.
-    fn read(
-        conn: &Connection,
-        exec: ExecutionId,
-        request: &WorkflowForkRequest,
-        activities: &'a HashMap<String, ActivitySpec>,
-    ) -> SqliteResult<Self> {
-        let mut frozen = HashMap::new();
-        for item in &request.activity_overrides {
-            if !frozen.contains_key(&item.activity_name) {
-                let cap = queue::frozen_result_cap(conn, exec, &item.activity_name)?;
-                frozen.insert(item.activity_name.clone(), cap);
-            }
-        }
-        Ok(Self { frozen, activities })
-    }
-
-    /// The result cap of the activity `name`.
-    fn of(&self, name: &str) -> u64 {
-        let declared = crate::frozen::frozen_or(self.frozen.get(name).copied().flatten(), || {
-            self.activities
-                .get(name)
-                .and_then(|spec| spec.dispatch.max_result_bytes)
-        });
-        autumn_harvest::builder::raised_payload_cap(declared, DEFAULT_MAX_ACTIVITY_RESULT_BYTES)
     }
 }
 

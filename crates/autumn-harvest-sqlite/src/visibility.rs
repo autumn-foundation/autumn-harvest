@@ -1029,19 +1029,6 @@ impl SqliteReader {
         crate::rate_limit_admin::list_buckets(&self.conn)
     }
 
-    /// The rate limit that the task rows of this file froze for the
-    /// activity `name`, or `None` when no row of it has a bucket.
-    ///
-    /// The pacing routes read it for an activity that this process does
-    /// not register.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SqliteError::Sqlite`] if the query fails.
-    pub fn frozen_rate_limit(&self, name: &str) -> SqliteResult<Option<crate::FrozenRateLimit>> {
-        crate::rate_limit_admin::frozen_rate_limit(&self.conn, name)
-    }
-
     /// The open runs of each concurrency key, as a supersede counts them.
     ///
     /// # Errors

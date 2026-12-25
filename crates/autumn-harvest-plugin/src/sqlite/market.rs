@@ -197,9 +197,10 @@ const RUNNING_SQL: &str = "SELECT target_key, task_id, attempt, reclaims, kind, 
      claimed_at, crash_strikes, heartbeat, result, error, updated_at, builds, claimant_build, \
      admission FROM harvest_fleet_tasks WHERE state = 'RUNNING'";
 
-/// The claimed and the posted decision rows of one file.
+/// The decision rows of one file that a driver can adopt: pending, claimed
+/// or posted. A claim can take a pending row at any time.
 const CLAIMED_DECISIONS_SQL: &str = "SELECT task_id FROM harvest_fleet_tasks \
-     WHERE target_key = ? AND kind = 'decision' AND state IN ('RUNNING', 'DONE')";
+     WHERE target_key = ? AND kind = 'decision' AND state IN ('PENDING', 'RUNNING', 'DONE')";
 
 /// The published task of one decision row.
 const DECISION_TASK_SQL: &str = "SELECT task FROM harvest_fleet_tasks \
@@ -928,14 +929,19 @@ impl Market {
         Ok(())
     }
 
-    /// Hand each claimed or posted decision row of the file `key` that the
-    /// driver `own` does not hold to it, to adopt.
+    /// Hand each pending, claimed or posted decision row of the file `key`
+    /// that the driver `own` does not hold to it, to adopt.
     ///
     /// A restarted driver holds no decision. Its claimant can have run a
-    /// local activity, and a fresh decision would run that body again. So
-    /// the driver adopts the decision of the row. A fresh decision of the
-    /// same run in `fresh` is then not published: the driver adopts in its
-    /// place. A row that the driver refuses goes at the end of the sync.
+    /// local activity, and a fresh decision would run that body again. A
+    /// claim can also take a pending row during the sync. So the driver
+    /// adopts the decision of the row. A fresh decision of the same run in
+    /// `fresh` is then not published: the driver adopts in its place.
+    ///
+    /// A run publishes its next decision only after the last one settled or
+    /// went. So of the rows of one run, only the last published one can
+    /// wait. The older rows are not adopted. Each row that the driver does
+    /// not adopt goes at the end of the sync.
     async fn adopt_decisions<'f>(
         &self,
         key: &str,
@@ -948,6 +954,8 @@ impl Market {
             .iter()
             .map(|remote| remote.key.task_id.as_str())
             .collect();
+        let mut last: HashMap<autumn_harvest::ExecutionId, (String, RemoteDecision)> =
+            HashMap::new();
         for task_id in self.claimed_decisions(key).await? {
             if held.contains(task_id.as_str()) {
                 continue;
@@ -955,6 +963,14 @@ impl Market {
             let Some(decision) = self.decision_of(key, &task_id).await? else {
                 continue;
             };
+            let newer = last
+                .get(&decision.exec_id)
+                .is_none_or(|(_, seen)| decision.published_at > seen.published_at);
+            if newer {
+                last.insert(decision.exec_id, (task_id, decision));
+            }
+        }
+        for (task_id, decision) in last.into_values() {
             let unpublished = fresh
                 .decisions
                 .iter()
@@ -2042,6 +2058,10 @@ pub struct Serving {
     /// `HarvestBuilder::write_ledger`. A body stages its entries under it,
     /// and the driver stores them with the completion.
     pub write_ledger: Option<Arc<autumn_harvest::write_ledger::WriteLedgerConfig>>,
+    /// The declared result cap of each registered activity that declares
+    /// one, by name. A result carries the cap of its activity, and the
+    /// driver checks the result against it.
+    pub result_caps: HashMap<String, u64>,
 }
 
 impl Serving {
@@ -2357,6 +2377,7 @@ impl Serving {
             // The stream hub of a run lives on its driver, and no relay
             // carries a live chunk across processes yet.
             progress: None,
+            max_result_bytes: self.result_caps.get(&claim.task.name).copied(),
         };
         // The body goes on the heap, so the serving loop keeps a small future.
         let run = Box::pin(autumn_harvest_sqlite::run_remote_task(
@@ -2790,6 +2811,7 @@ mod tests {
             short_circuit: false,
             deferred_until: None,
             staged_writes: Vec::new(),
+            result_cap: None,
         };
         let codecs = PayloadCodecs::default();
         assert!(!market.post(&first, &result(&first), &codecs).await.unwrap());
@@ -3004,6 +3026,7 @@ mod tests {
             short_circuit: false,
             deferred_until: None,
             staged_writes: Vec::new(),
+            result_cap: None,
         };
         assert!(market.post(&claim, &result, &codecs).await.unwrap());
 

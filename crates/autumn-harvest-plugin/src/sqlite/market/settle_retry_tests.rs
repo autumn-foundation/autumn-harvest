@@ -44,6 +44,20 @@ async fn settle_body(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n + 1)
 }
 
+/// A child type that only the decider registers.
+#[workflow]
+async fn settle_child(_ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    Ok(n * 2)
+}
+
+/// Awaits a [`settle_child`] run.
+#[workflow]
+async fn settle_parent(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.spawn_child_workflow::<_, i64>(&settle_child_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Runs [`settle_body`] as a local activity.
 #[workflow]
 async fn settle_flow(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
@@ -74,15 +88,19 @@ async fn ready_market(dir: &Path) -> Market {
 fn file_driver(path: &Path) -> SqliteRuntime {
     let mut rt = SqliteRuntime::open(path).unwrap();
     rt.register_workflow(&settle_flow_info());
+    rt.register_workflow(&settle_parent_info());
     rt.set_served_queues(Some(vec!["default".to_owned()]));
     rt.set_decision_market(true);
     rt
 }
 
-/// A decider in memory. Only it registers [`settle_body`].
+/// A decider in memory. Only it registers [`settle_body`] and
+/// [`settle_child`].
 fn decider() -> SqliteRuntime {
     let mut rt = SqliteRuntime::open_in_memory().unwrap();
     rt.register_workflow(&settle_flow_info());
+    rt.register_workflow(&settle_parent_info());
+    rt.register_workflow(&settle_child_info());
     rt.register_activity(&settle_body_info());
     rt.set_worker_id("w-1");
     rt
@@ -289,19 +307,7 @@ async fn a_restarted_driver_adopts_the_posted_decision() {
     let market = ready_market(dir.path()).await;
     let (first, exec) = started(&market, &path, 30).await;
     let verdict = claim_and_post(&market).await;
-    drop(first);
-    // The first driver task ends once its sender is gone, and its runtime
-    // drops with the writer lock.
-    let mut reopened = None;
-    for _ in 0..200 {
-        if let Ok(rt) = SqliteRuntime::open(&path) {
-            reopened = Some(rt);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    drop(reopened.expect("the file opens again"));
-    let mut rt = file_driver(&path);
+    let mut rt = restart(first, &path).await;
     let fresh = published(&mut rt, exec).await;
     assert_ne!(fresh.decision_id, verdict.decision_id);
     let second = drive(rt);
@@ -316,4 +322,204 @@ async fn a_restarted_driver_adopts_the_posted_decision() {
     assert!(row(&market).await.is_none());
     assert_eq!(local_results(&second, exec).await, 1);
     assert_eq!(bodies(30), 1, "one body ran");
+}
+
+/// Wait for the writer lock of `path` to go with the driver `first`, and
+/// open the file again as a fresh driver.
+async fn restart(first: mpsc::Sender<Command>, path: &Path) -> SqliteRuntime {
+    drop(first);
+    // The first driver task ends once its sender is gone, and its runtime
+    // drops with the writer lock.
+    let mut reopened = None;
+    for _ in 0..200 {
+        if let Ok(rt) = SqliteRuntime::open(path) {
+            reopened = Some(rt);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    drop(reopened.expect("the file opens again"));
+    file_driver(path)
+}
+
+/// A foreign append moves the tail of the run after the post. A restarted
+/// driver then plans its fresh decision on a later tail. It still adopts the
+/// posted decision, so its verdict settles and the body runs once.
+#[tokio::test]
+async fn a_restarted_driver_adopts_the_posted_decision_over_a_moved_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("moved.db");
+    let market = ready_market(dir.path()).await;
+    let (first, exec) = started(&market, &path, 40).await;
+    let verdict = claim_and_post(&market).await;
+    // A pause and a resume are foreign appends. They move the tail.
+    on_driver(&first, move |rt| {
+        rt.pause_workflow(exec, None, "oncall").unwrap();
+        rt.resume_workflow(exec, "oncall").unwrap();
+    })
+    .await;
+    let mut rt = restart(first, &path).await;
+    let fresh = published(&mut rt, exec).await;
+    assert!(fresh.tail_seq > verdict.tail_seq, "{fresh:?}");
+    let second = drive(rt);
+    pass_with(&market, &second, std::slice::from_ref(&fresh)).await;
+    let rows = market.rows_of(KEY).await.unwrap();
+    assert_eq!(rows.len(), 1, "no fresh decision is published: {rows:?}");
+    assert_eq!(rows[0].task_id, verdict.decision_id);
+
+    pass(&market, &second).await;
+    assert!(row(&market).await.is_none());
+    assert_eq!(local_results(&second, exec).await, 1);
+    assert_eq!(bodies(40), 1, "one body ran");
+}
+
+/// A restarted driver adopts a decision row that no claimant took yet. A
+/// claim can take the row at any time during the sync, so the row stays.
+/// The claimant then runs the admitted body once.
+#[tokio::test]
+async fn a_restarted_driver_adopts_a_pending_decision() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pending.db");
+    let market = ready_market(dir.path()).await;
+    let (first, exec) = started(&market, &path, 50).await;
+    let pending = row(&market).await.unwrap();
+    assert_eq!(pending.state, "PENDING");
+    let mut rt = restart(first, &path).await;
+    let fresh = published(&mut rt, exec).await;
+    let second = drive(rt);
+    pass_with(&market, &second, std::slice::from_ref(&fresh)).await;
+    let rows = market.rows_of(KEY).await.unwrap();
+    assert_eq!(rows.len(), 1, "no fresh decision is published: {rows:?}");
+    assert_eq!(rows[0].task_id, pending.task_id);
+
+    claim_and_post(&market).await;
+    pass(&market, &second).await;
+    assert!(row(&market).await.is_none());
+    assert_eq!(local_results(&second, exec).await, 1);
+    assert_eq!(bodies(50), 1, "one body ran");
+}
+
+/// Two rows of one run wait for a restarted driver: an older row whose
+/// delete did not happen, and the last published decision. The driver
+/// adopts the last one, whatever the order of the rows.
+#[tokio::test]
+async fn a_restarted_driver_adopts_the_last_published_decision_of_a_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("newest.db");
+    let market = ready_market(dir.path()).await;
+    let (first, exec) = started(&market, &path, 60).await;
+    let last_id = row(&market).await.unwrap().task_id;
+    let last = market.decision_of(KEY, &last_id).await.unwrap().unwrap();
+    let mut older = last.clone();
+    older.decision_id = RemoteDecision::id_of(exec, older.tail_seq.saturating_sub(1));
+    older.published_at = older.published_at.saturating_sub(1_000);
+    older.admitted_local = None;
+    let mut rt = restart(first, &path).await;
+    // The older row comes first in the table.
+    rusqlite::Connection::open(dir.path().join("control.db"))
+        .unwrap()
+        .execute("DELETE FROM harvest_fleet_tasks", [])
+        .unwrap();
+    market.publish_decision(KEY, &older).await.unwrap();
+    market.publish_decision(KEY, &last).await.unwrap();
+    let fresh = published(&mut rt, exec).await;
+    let second = drive(rt);
+    pass_with(&market, &second, std::slice::from_ref(&fresh)).await;
+    let rows = market.rows_of(KEY).await.unwrap();
+    assert_eq!(rows.len(), 1, "only the last decision stays: {rows:?}");
+    assert_eq!(rows[0].task_id, last_id);
+}
+
+/// A posted verdict that reads a stale view settles nothing, and its
+/// decision goes. Its row goes in the same sync. So no later sync adopts the
+/// row again, in place of the fresh decision of the run.
+#[tokio::test]
+async fn a_stale_verdict_row_goes_with_its_decision() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stale.db");
+    let market = ready_market(dir.path()).await;
+    let mut rt = file_driver(&path);
+    let exec = rt
+        .start_workflow_with_options(
+            "settle_flow",
+            json!(70),
+            StartOptions::new().queue("remote"),
+        )
+        .unwrap()
+        .exec_id;
+    let scheduling = published(&mut rt, exec).await;
+    let sender = drive(rt);
+    pass_with(&market, &sender, std::slice::from_ref(&scheduling)).await;
+    let claim = market
+        .claim_decision(&["settle_flow".to_owned()], "w-1")
+        .await
+        .unwrap()
+        .expect("a pending decision");
+    let verdict = decider().decide_remote(&claim.decision).await;
+    assert!(!verdict.cycle.ran_a_local_body(), "{verdict:?}");
+    // A pause and a resume move the tail. The verdict ran no body, so it is
+    // stale.
+    on_driver(&sender, move |rt| {
+        rt.pause_workflow(exec, None, "oncall").unwrap();
+        rt.resume_workflow(exec, "oncall").unwrap();
+    })
+    .await;
+    assert!(market.post_verdict(&claim, &verdict).await.unwrap());
+
+    pass(&market, &sender).await;
+    assert!(row(&market).await.is_none(), "the stale verdict row goes");
+    let id = verdict.decision_id.clone();
+    assert!(!on_driver(&sender, move |rt| rt.remote_decision_waits(&id)).await);
+
+    pass(&market, &sender).await;
+    assert!(
+        row(&market).await.is_none(),
+        "the stale row never comes back"
+    );
+}
+
+/// A settle of a verdict that ran no body fails for good. An older decider
+/// froze no type for a child that only the decider registers. The verdict
+/// loses its decision, so its row goes in the same sync. The next drive
+/// then publishes a fresh decision, which a newer decider can decide. The
+/// SQLite `remote_frozen_wins` module drives that run to its end.
+#[tokio::test]
+async fn a_failed_settle_of_a_verdict_with_no_body_drops_its_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nobody.db");
+    let market = ready_market(dir.path()).await;
+    let mut rt = file_driver(&path);
+    let exec = rt
+        .start_workflow_with_options(
+            "settle_parent",
+            json!(80),
+            StartOptions::new().queue("remote"),
+        )
+        .unwrap()
+        .exec_id;
+    let decision = published(&mut rt, exec).await;
+    let sender = drive(rt);
+    pass_with(&market, &sender, std::slice::from_ref(&decision)).await;
+    let claim = market
+        .claim_decision(&["settle_parent".to_owned()], "w-1")
+        .await
+        .unwrap()
+        .expect("a pending decision");
+    let mut verdict = decider().decide_remote(&claim.decision).await;
+    assert!(!verdict.cycle.ran_a_local_body(), "{verdict:?}");
+    assert!(
+        !verdict.cycle.runs.is_empty(),
+        "the decider freezes the child"
+    );
+    // An older decider freezes no child type.
+    verdict.cycle.runs.clear();
+    assert!(market.post_verdict(&claim, &verdict).await.unwrap());
+
+    pass(&market, &sender).await;
+    assert!(
+        row(&market).await.is_none(),
+        "the row of the failed settle goes"
+    );
+    let id = verdict.decision_id.clone();
+    assert!(!on_driver(&sender, move |rt| rt.remote_decision_waits(&id)).await);
 }

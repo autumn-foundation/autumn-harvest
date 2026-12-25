@@ -1776,6 +1776,12 @@ impl WorkersBoot {
             metrics: Arc::clone(&self.registry.metrics),
             worker_build: self.registry.worker_build.clone(),
             write_ledger: self.registry.write_ledger.clone(),
+            result_caps: self
+                .registry
+                .activities
+                .iter()
+                .filter_map(|info| Some((info.name.to_owned(), info.max_result_bytes?)))
+                .collect(),
         };
         let stop = CancellationToken::new();
         let task = tokio::spawn(serving.run(stop.clone()));

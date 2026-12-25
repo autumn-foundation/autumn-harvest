@@ -1056,7 +1056,10 @@ Postgres. It takes no token, and the task waits until a bucket exists or a
 deadline ends it. The task row stores the result cap, so a finalize after a
 reopen applies it. An inline claim runs the body with the registration of
 its own process, so it reads its own result cap, as a Postgres worker reads
-its registry. The verdict also carries the type of each run that the cycle
+its registry. A remote result carries the result cap that the serving
+process registers, and that cap wins over the row in the same way. A
+result of an older serving process carries no cap, so the cap of the row
+applies. The verdict also carries the type of each run that the cycle
 starts: an awaited or a detached child, and the successor of a cross-type
 continue-as-new. That type holds the run timeout, the chain cap, the retry
 policy, the SLA, the input cap, the resolved concurrency and quota keys and
@@ -1065,9 +1068,9 @@ with the values of the decider. A cross-slot child carries the frozen
 admission to its target file. A type that neither the decider nor the
 driver registers fails the start, as on Postgres. A cancel seal counts a
 task row with frozen defaults as a registered activity, so it records
-`CancelSealed`. A fork override of an activity reads the result cap that
-the task rows of its source froze, then the registry. Postgres reads only
-the registry of the process that serves the fork. The first deadline of
+`CancelSealed`. A fork override of an activity reads the result cap from
+the registry of the process that serves the fork, as on Postgres. The
+first deadline of
 the run bounds each remote local attempt, as it bounds an inline attempt.
 That is the run deadline or the chain deadline. A recorded fork runs no
 local body that its record cannot serve. The decider applies the refusal
@@ -1771,14 +1774,15 @@ A decision that passes the workflow task budget records
 `harvest.workflow.task_timeout{workflow, queue}`, as on Postgres. The
 section on the workflow task timeout below gives the rule.
 
-One lifecycle record differs from Postgres. An activity
-task that the task market serves for a remote worker records no
-`harvest.activity.panic`, no breaker transition and no
-`harvest.activity.retries` here. It records no attempt duration, no
-attempt count and no `harvest.activity.failed` either. A task of the
-inline drain records each of them. A local activity of a decision that
-the market runs for a remote worker records its panic with the queue of
-its run, as an inline local activity does.
+An activity task that the task market serves for a remote worker records
+its metrics where its body runs, as a Postgres worker does. The serving
+process records the attempt, its duration, `harvest.activity.failed`, a
+contained `harvest.activity.panic`, each breaker transition and each
+deferral. The driver records `harvest.activity.retries`, because its
+finalize puts the task back. The section on the task market gives the
+rule. A local activity of a decision that the market runs for a remote
+worker records its panic with the queue of its run, as an inline local
+activity does.
 
 A synthetic canary probe records only the `harvest.canary.*` metrics, as on
 Postgres. A completed probe records `harvest.canary.success` and its round
@@ -3996,8 +4000,12 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   rule. The driver checks that each entry names the run, the activity and
   the attempt of the task. Then it stores the rows with the completion,
   under its own switch and root. A result of an older peer carries no entry and
-  still parses. A local activity of a remote cycle carries its entries in
-  the verdict, and the settle stores them.
+  still parses. The entry crosses the wire as plain JSON, so a field that a
+  later build adds never breaks the parse of a result or a verdict. A
+  driver that cannot read such an entry stores no row for the attempt, and
+  the completion still applies. So the body never runs a second time. A
+  local activity of a remote cycle carries its entries in the verdict, and
+  the settle stores them.
 - **A remote attempt has a progress sink only in the runtime API.**
   `RemoteServe::progress` takes a sink, and each live chunk of the body
   goes to it. The plugin passes none, because the stream hub of a run is
@@ -4124,9 +4132,13 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   of a later attempt makes the task re-drive, and the re-drive runs the
   body again. This is a Postgres gap. SQLite keeps the attempts.
 - **A verdict waits until its settle commits.** The driver keeps the
-  decision of a verdict whose settle fails, such as on a full disk. The
-  drive then publishes no fresh decision, and the same verdict settles on
-  the next try. A failure after the batch commits leaves the batch stored.
+  decision of a verdict whose local body ran and whose settle fails, such
+  as on a full disk. The drive then publishes no fresh decision, and the
+  same verdict settles on the next try. A verdict that ran no body keeps
+  its decision over a storage fault only. Any other error, such as an
+  unknown child type, drops it. The next drive publishes a fresh decision,
+  so a newer decider can decide it, as a failed Postgres workflow task is
+  decided again. A failure after the batch commits leaves the batch stored.
   The retry then appends only the local attempts that history lacks, with
   the caps of the first try. A fault that never ends keeps the run where
   it is, as an inline cycle with the same fault stays. Each try fails
@@ -4135,9 +4147,16 @@ driver pass ──► apply the result, fenced by attempt and reclaims
 - **A restart keeps a posted verdict.** The decisions of a driver live in
   its memory, but the market row of a claimed or posted decision outlives
   the process. A restarted driver adopts the decision of that row, see
-  `SqliteRuntime::adopt_remote_decision`. It publishes no fresh decision of
-  that tail, so no second claim runs the body. A row of an older tail, or
-  of a closed run, is not adopted and goes.
+  `SqliteRuntime::adopt_remote_decision`. It adopts a `PENDING` row too,
+  because a claim can take it at any time. It publishes no fresh decision
+  of the run, so no second claim runs the body. The tail can have moved
+  since the publish, by foreign appends only, such as a pause or a timer
+  that the restarted driver fired. The adopted verdict then settles as any
+  verdict on a moved tail does. A tail that a cycle moved, such as the
+  settle of the same verdict, refuses the adoption. A run with more than one row adopts the last one that its
+  driver published, and the older rows go. A row of a closed run is not
+  adopted and goes. A verdict that settles nothing, such as a stale one,
+  loses its decision, and its row goes in the same sync.
 - **Postgres differs on a failed commit.** A Postgres worker runs a local
   activity inline. A failed commit of its workflow task completion leaves
   the task to its lease, and the next claim runs the body again. SQLite

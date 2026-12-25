@@ -2454,3 +2454,38 @@ gap. Tests: the `remote_attempt_parity` module of the SQLite `integration`
 suite, `a_held_start_names_the_queue_of_its_admission` in the plugin
 `admission_parity` module, and the inline twins in `queue_labels`,
 `lifecycle_metrics`, `write_ledger_export` and `publish_progress`.
+
+**A restarted driver adopts each decision that a claim can hold.** A
+restarted driver refused a posted decision whose tail had moved, and it
+skipped a pending row. A due timer or a foreign append moves the tail. So
+the driver published a fresh decision, deleted the row of the old one, and
+an admitted local body ran twice. The driver now adopts each pending,
+claimed or posted row, over a tail that only foreign appends moved, and
+only the newest row of a run. The row of a verdict whose decision went,
+such as a stale one, goes in the same sync. A settle of a verdict that ran
+no body and fails for a reason other than a storage fault drops its
+decision. So the next drive decides again, as a failed Postgres workflow
+task does. Tests: the new tests of the plugin `settle_retry_tests` module
+and `a_failed_settle_of_a_verdict_with_no_body_decides_again` in the SQLite
+`remote_frozen_wins` module.
+
+**A remote result takes the cap of the process that ran the body.** The
+driver checked a remote result against the cap of its task row. The inline
+attempt and a Postgres worker check it against the registry of the worker
+that ran the body. A result now carries the cap of the serving process,
+and that cap wins. A result of an older peer carries none and keeps the
+row cap. A staged write ledger entry crosses the wire as plain JSON. So an
+entry of a later build with a new field no longer breaks the parse of its
+result, and only that entry stores no row. Tests:
+`the_result_cap_of_the_serving_process_wins_over_the_row` and
+`a_result_with_a_later_ledger_field_parses_and_completes`.
+
+**A fork override and a pacing override read this process only.** The
+SQLite fork override check read the frozen cap of the source run, and the
+plugin pacing override route read a frozen bucket for an activity that
+this process does not register. Postgres reads the registry of the API
+process in both. SQLite now does the same. So a pacing override of an
+unknown activity is a `404`, and a fork override uses the registered cap.
+Tests: `a_fork_override_takes_the_result_cap_of_this_process` and
+`an_override_of_an_activity_that_this_process_does_not_register_is_a_404`,
+twin of `override_undeclared_rate_limit_activity_returns_404`.

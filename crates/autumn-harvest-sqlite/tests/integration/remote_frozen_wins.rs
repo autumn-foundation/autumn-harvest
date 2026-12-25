@@ -219,6 +219,7 @@ fn remote_result(task: &autumn_harvest_sqlite::RemoteTask, outcome: Value) -> Re
         short_circuit: false,
         deferred_until: None,
         staged_writes: Vec::new(),
+        result_cap: None,
     }
 }
 
@@ -491,12 +492,13 @@ async fn a_cancel_seal_reads_a_frozen_task_as_registered() {
     assert_eq!(SLOW.load(Ordering::SeqCst), 0, "the dropped task never ran");
 }
 
-// A fork override of an activity that only the decider registers takes the
-// cap that the decider froze on the task rows of the source. So a 3 MiB
-// output passes the 8 MiB cap. Postgres reads the registry of the API
-// process instead, see the SQLite guides.
+// A fork override checks its output against the registry of the process
+// that serves the fork, as on Postgres. This process does not register
+// `fw_big`, so the 2 MiB default applies, and a 3 MiB output is refused.
+// The cap that the decider froze on the source rows does not apply. Twin
+// of the Postgres fork route, which reads only its own registry.
 #[tokio::test]
-async fn a_fork_override_takes_the_frozen_result_cap_of_the_source() {
+async fn a_fork_override_takes_the_result_cap_of_this_process() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fork.db");
     let mut rt = driver(&path);
@@ -528,5 +530,89 @@ async fn a_fork_override_takes_the_frozen_result_cap_of_the_source() {
         ..WorkflowForkRequest::default()
     };
     let forked = rt.fork(exec, request);
-    assert!(forked.is_ok(), "{forked:?}");
+    let refusal = forked.expect_err("the default cap of this process applies");
+    assert!(
+        refusal.to_string().contains("fw_big"),
+        "the refusal names the activity: {refusal}"
+    );
+}
+
+// A decider of an older build sends a verdict that starts a child. Only the
+// decider registers the type of that child, and it freezes none. The settle
+// fails closed with `UnknownWorkflow`, as on Postgres. The verdict ran no
+// body, so its decision goes, and the next drive publishes a fresh one. A
+// decider of the newer build freezes the child, and the run completes. Twin
+// of the Postgres workflow task, which fails and is decided again.
+#[tokio::test]
+async fn a_failed_settle_of_a_verdict_with_no_body_decides_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("again.db");
+    let mut rt = driver(&path);
+    let mut far = decider();
+    let exec = start_far(&mut rt, "fw_parent", json!(6));
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::WaitingDelivery), "{state:?}");
+    let decision = rt.take_remote_decisions().remove(0);
+    let mut verdict = far.decide_remote(&decision).await;
+    assert!(
+        !verdict.cycle.runs.is_empty(),
+        "the newer decider freezes the child"
+    );
+    // An older decider freezes no child type.
+    verdict.cycle.runs.clear();
+    let id = verdict.decision_id.clone();
+    let settled = rt.apply_remote_decision(verdict).await;
+    assert!(!matches!(settled, Ok(true)), "{settled:?}");
+    assert!(
+        !rt.remote_decision_waits(&id),
+        "a verdict that ran no body keeps no decision"
+    );
+    drive_until_closed(&mut rt, &mut far, &path, exec).await;
+    assert_eq!(run_state(&path, exec), "COMPLETED");
+    let history = rt.load_history(exec).unwrap();
+    assert_replays("fw_parent", fw_parent_info().handler, history).await;
+}
+
+// The task row froze the 4 MiB cap of the build that scheduled the task.
+// The serving process runs a newer build with an 8 MiB cap, and it sends
+// that cap with its result. The cap of the process that runs the body
+// wins, as the Postgres worker reads its registry when the result comes
+// back. So a 6 MiB result completes. Twin of the Postgres
+// `dispatch_payload_caps` result check.
+#[tokio::test]
+async fn the_result_cap_of_the_serving_process_wins_over_the_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("served.db");
+    let mut rt = driver(&path);
+    let mut far = decider();
+    let mut scheduled = fw_big_info();
+    scheduled.max_result_bytes = Some(4 * 1024 * 1024);
+    far.register_activity(&scheduled);
+    let exec = start_far(&mut rt, "fw_big_flow", json!(1));
+    schedule_on(&mut rt, &mut far, exec).await;
+
+    let tasks = rt.publish_remote_tasks(8).unwrap();
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    let row_cap: i64 = read_one(
+        &path,
+        "SELECT max_result_bytes FROM harvest_tasks WHERE exec_id = ?1",
+        exec,
+    );
+    assert_eq!(row_cap, 4 * 1024 * 1024, "the row froze the cap of build N");
+    assert!(matches!(
+        rt.admit_remote_start(&tasks[0].key(), "").unwrap(),
+        RemoteAdmit::Admitted(_)
+    ));
+    let big = "x".repeat(6 * 1024 * 1024);
+    let mut wire = serde_json::to_value(remote_result(&tasks[0], json!(big))).unwrap();
+    wire["result_cap"] = json!({ "max_result_bytes": 8 * 1024 * 1024 });
+    let served: RemoteResult = serde_json::from_value(wire).unwrap();
+    assert!(rt.apply_remote_result(&served).await.unwrap());
+    drive_until_closed(&mut rt, &mut far, &path, exec).await;
+    assert_eq!(
+        run_state(&path, exec),
+        "COMPLETED",
+        "the cap of the serving process admits the result: {:?}",
+        rt.load_history(exec).unwrap().last()
+    );
 }

@@ -199,6 +199,20 @@ pub struct RemoteResult {
     /// of an older process has none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub staged_writes: Vec<autumn_harvest::write_ledger::WireStagedWrite>,
+    /// The result cap of the activity in the registry of the serving
+    /// process. It wins over the cap of the task row, see
+    /// [`TaskDispatch::with_remote_cap`](crate::dispatch::TaskDispatch::with_remote_cap).
+    /// A result of an older process has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_cap: Option<ServedResultCap>,
+}
+
+/// The result cap that the process that ran a body registers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServedResultCap {
+    /// The declared cap of the activity. `None` declares no cap, so the
+    /// default cap applies.
+    pub max_result_bytes: Option<u64>,
 }
 
 impl RemoteResult {
@@ -221,6 +235,7 @@ impl RemoteResult {
             short_circuit: false,
             deferred_until: None,
             staged_writes: Vec::new(),
+            result_cap: None,
         }
     }
 
