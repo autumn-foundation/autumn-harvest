@@ -21,7 +21,13 @@
 //! ```text
 //!   for each child not seen yet
 //!     child file ── erase_cross_slot_child ──► cascade + more elsewhere
+//!     parent file ── scrub_cross_slot_child_spec ──► relay spec tombstone
 //! ```
+//!
+//! The relay row of a child lives in the file of its parent. Its spec holds
+//! the input of the child. The route tombstones that copy once the file of
+//! the child answers. Postgres does the same after the shard of the child
+//! answers.
 //!
 //! The id of a child encodes its slot, so the file of a child needs no
 //! fan-out. An `UNENCODED` id names the control file.
@@ -98,6 +104,12 @@ pub(super) async fn reach(state: &ApiState, outcome: &mut EraseOutcome, elsewher
             };
             match erase_child(state, fleet, &entry).await {
                 Ok((cascade, more)) => {
+                    if let Err(why) = scrub_child_spec(state, &entry, &cascade).await {
+                        entry.report_unreached(
+                            outcome,
+                            &format!("the relay copy of its input stays: {why}"),
+                        );
+                    }
                     entry.attach(outcome, cascade);
                     targets.extend(more.targets);
                     children.extend(more.children);
@@ -228,6 +240,35 @@ async fn erase_child(
     }))
 }
 
+/// Tombstone the relay copy of the spec of the child of `entry`. The file
+/// of the child gave `cascade`.
+///
+/// The relay row lives in the file of the parent. That file committed
+/// before the child file erased the child. So this second write reaches it
+/// through the routing of the parent id, as the erase route does.
+async fn scrub_child_spec(
+    state: &ApiState,
+    entry: &ChildElsewhere,
+    cascade: &ChildCascade,
+) -> Result<(), String> {
+    let (erased, gone) = cascade.relay_answer(&entry.child.child.to_string());
+    if !erased && !gone {
+        return Ok(());
+    }
+    let handle = state.handle().map_err(|error| error.to_string())?;
+    let write = ScrubCrossSlotChildSpec {
+        parent: entry.parent,
+        child: entry.child.child,
+        erased,
+        gone,
+    };
+    handle
+        .forward(write)
+        .await
+        .map_err(|error| error.to_string())?
+        .map(|_| ())
+}
+
 /// Run `write` on the driver of the slot file `key`. `None` for a slot with
 /// no file, which holds no run.
 ///
@@ -318,6 +359,41 @@ impl Forward for EraseCrossSlotChild {
         let Self { job } = self;
         let result = file
             .run(move |runtime| runtime.erase_cross_slot_child(&job))
+            .await?;
+        Ok(result.map_err(|error| error.to_string()))
+    }
+}
+
+/// The scrub of the relay copy of a child spec in the file of its parent.
+/// The driver of that file runs it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScrubCrossSlotChildSpec {
+    /// The parent, whose file holds the relay row.
+    pub parent: ExecutionId,
+    /// The child of the relay row.
+    pub child: ExecutionId,
+    /// `true` when the file of the child erased it.
+    pub erased: bool,
+    /// `true` when the file of the child held nothing of it.
+    pub gone: bool,
+}
+
+impl Forward for ScrubCrossSlotChildSpec {
+    type Output = Result<bool, String>;
+
+    fn exec(&self) -> Option<ExecutionId> {
+        Some(self.parent)
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self {
+            parent,
+            child,
+            erased,
+            gone,
+        } = self;
+        let result = file
+            .run(move |runtime| runtime.scrub_cross_slot_child_spec((parent, child), erased, gone))
             .await?;
         Ok(result.map_err(|error| error.to_string()))
     }

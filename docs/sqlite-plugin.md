@@ -2349,9 +2349,11 @@ drives is reached through the front of that host. A child that the relay
 has not created yet is in `skipped_children` with the state
 `PENDING_START`. A slot file that the route cannot open, or a host that
 does not answer, is a failure in `failures` that names the child. The
-relay row and its spec stay, as the
+relay row stays. After the file of the child answers, the route tombstones
+the input in the relay copy of the spec, in the file of the parent, as
+the
 [cross-slot child section](sqlite-backend.md#children-in-another-slot-file)
-says.
+says. A failure of that step is a failure that names the child.
 
 ### Codec key rotation
 

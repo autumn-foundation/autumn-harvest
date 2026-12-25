@@ -58,6 +58,12 @@
 //! [`SqliteRuntime::erase_cross_slot_child`]. A runtime with no fleet
 //! reports the child as a failure, so the erasure never omits it.
 //!
+//! The file of the child erases it only when its row names the parent. A
+//! reset and a fork copy the start events of their source, so a copy names
+//! the children of its source too. After the file of the child answers,
+//! [`SqliteRuntime::scrub_cross_slot_child_spec`] tombstones the relay copy
+//! of the input in the file of the parent, as Postgres does.
+//!
 //! One write transaction holds the gate reads and every scrub in the file.
 //! So a hold set after a list read is still seen, and a failure of the
 //! source changes nothing.
@@ -66,7 +72,8 @@ use std::collections::HashSet;
 
 use autumn_harvest::erase::{
     ChildCascade, EraseOutcome, RemoteChild, StartedFire, TargetKey, TargetResolution,
-    TargetTenant, TriggerTargetCascade, remote_children, target_shard_elsewhere,
+    TargetTenant, TriggerTargetCascade, named_child_belongs, remote_children,
+    target_shard_elsewhere,
 };
 use autumn_harvest::types::ShardId;
 use jiff::Timestamp;
@@ -339,11 +346,50 @@ impl SqliteRuntime {
         let child = entry.child.child;
         let mut visited = HashSet::from([entry.parent, child]);
         let mut scope = Scope::new(&tx, now, own_slot);
-        let resolution = resolve_node(&mut scope, child, &mut visited)?;
+        // A reset and a fork copy the start event of each child of their
+        // source. Such a child names the source as its parent, so the copy
+        // must not erase it.
+        let resolution = if named_child_belongs(stored::stored_parent(&tx, child)?, entry.parent) {
+            resolve_node(&mut scope, child, &mut visited)?
+        } else {
+            TargetResolution::Gone
+        };
         let elsewhere = scope.elsewhere;
         tx.commit()?;
         self.forget_erased(visited);
         Ok((entry.child.resolve(resolution), elsewhere))
+    }
+
+    /// Tombstone in this file the relay copy of the spec of `child`, in the
+    /// relay row of `parent`, once the file of the child answered. Returns
+    /// `true` when the copy changed.
+    ///
+    /// `erased` and `gone` are the answer of
+    /// [`ChildCascade::relay_answer`] for the cascade that
+    /// [`erase_cross_slot_child`](Self::erase_cross_slot_child) gave. The
+    /// file of the parent holds the relay row, so the caller runs this in
+    /// that file. Postgres scrubs the spec once the shard of the child
+    /// answers in the same way. The shared
+    /// [`relay_spec_scrub`](autumn_harvest::erase::relay_spec_scrub) rule
+    /// decides.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] when the read, the write or the
+    /// commit fails. A failure writes nothing.
+    pub fn scrub_cross_slot_child_spec(
+        &mut self,
+        (parent, child): (ExecutionId, ExecutionId),
+        erased: bool,
+        gone: bool,
+    ) -> SqliteResult<bool> {
+        if !erased && !gone {
+            return Ok(false);
+        }
+        let tx = self.conn.transaction()?;
+        let changed = stored::scrub_relay_spec(&tx, (parent, child), erased, gone)?;
+        tx.commit()?;
+        Ok(changed)
     }
 
     /// The slot of this file, or `None` for a file with no slot identity.

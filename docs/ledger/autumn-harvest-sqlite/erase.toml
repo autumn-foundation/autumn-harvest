@@ -158,3 +158,17 @@ backend = ["sqlite"]
 kind = ["read"]
 tables = ["harvest_events"]
 measured = "unmeasured"
+
+["stored_parent"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions", "harvest_execution_summaries"]
+measured = "unmeasured"
+
+["scrub_relay_spec"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_cross_shard_children"]
+measured = "unmeasured"

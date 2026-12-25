@@ -1383,6 +1383,16 @@ async fn delivered_cross_shard_pair(
     sharded: &ShardedDbPool,
     workflow_id: &str,
 ) -> (ExecutionId, ExecutionId) {
+    delivered_cross_shard_pair_of(sharded, workflow_id, None).await
+}
+
+/// As [`delivered_cross_shard_pair`]. The row of the child names
+/// `child_parent` as its parent, or the parent when it is `None`.
+async fn delivered_cross_shard_pair_of(
+    sharded: &ShardedDbPool,
+    workflow_id: &str,
+    child_parent: Option<ExecutionId>,
+) -> (ExecutionId, ExecutionId) {
     let parent = start_parent(sharded, "child_echo", workflow_id).await;
     let child_shard = ShardId::new(1);
     let child_id = ExecutionId::new_for_shard(child_shard);
@@ -1424,9 +1434,14 @@ async fn delivered_cross_shard_pair(
     }
     {
         let mut child_conn = shard_conn(sharded, child_shard.as_i32()).await;
+        // The relay creates the child with its parent, as `relay_one` does.
+        let child_workflow_id = format!("{workflow_id}-child");
         start_or_load_workflow_execution(
             &mut child_conn,
-            parent_start_params(child_id, "child_echo", &format!("{workflow_id}-child")),
+            StartWorkflowParams {
+                parent_id: Some(child_parent.unwrap_or(parent).as_uuid()),
+                ..parent_start_params(child_id, "child_echo", &child_workflow_id)
+            },
             None,
         )
         .await
@@ -1442,6 +1457,47 @@ async fn delivered_cross_shard_pair(
             .expect("force child terminal");
     }
     (parent, child_id)
+}
+
+/// An erasure reaches only a child that names the erased run as its
+/// parent. A reset or a fork copies the start event of each child of its
+/// source. Here the history names a child whose row names another run, as
+/// in the history of a reset run. Twin of the SQLite
+/// `an_erasure_of_a_copied_history_leaves_the_cross_slot_child_of_its_source`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn erasing_a_copied_history_leaves_the_child_of_its_source() {
+    let (urls, _container) = setup_shard_databases(&SHARDS).await;
+    let sharded = build_sharded_pool(&urls);
+    install_globals(&router_for(&SHARDS), &sharded);
+    let source = ExecutionId::new_for_shard(ShardId::new(PARENT_SHARD));
+    let (parent, child_id) =
+        delivered_cross_shard_pair_of(&sharded, "erase-copied", Some(source)).await;
+
+    let outcome = {
+        let mut parent_conn = shard_conn(&sharded, PARENT_SHARD).await;
+        autumn_harvest::erase::erase_workflow_payloads_with_pool(
+            &mut parent_conn,
+            parent,
+            "gdpr",
+            Some(&sharded),
+        )
+        .await
+        .expect("erase must succeed")
+    };
+
+    assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+    assert!(outcome.children.is_empty(), "{outcome:?}");
+    let mut child_conn = shard_conn(&sharded, 1).await;
+    let input: Value = harvest_workflow_executions::table
+        .find(child_id.as_uuid())
+        .select(harvest_workflow_executions::input)
+        .first(&mut *child_conn)
+        .await
+        .expect("the child row stays on its shard");
+    assert!(
+        !autumn_harvest::erase::execution_input_is_erased(&input),
+        "the child of another run keeps its input: {input}"
+    );
 }
 
 /// An erasure of a parent reaches a cross-shard child after the relay
@@ -1498,6 +1554,98 @@ async fn erasing_a_parent_reaches_a_delivered_cross_shard_child() {
             .is_some_and(autumn_harvest::erase::is_erasure_tombstone),
         "{output:?}"
     );
+}
+
+/// Start `parent` on [`PARENT_SHARD`], record a start of `child` in its
+/// history, and end it. No row of the child is written.
+async fn terminal_parent_naming(sharded: &ShardedDbPool, parent: ExecutionId, child: ExecutionId) {
+    let mut conn = shard_conn(sharded, PARENT_SHARD).await;
+    start_or_load_workflow_execution(
+        &mut conn,
+        parent_start_params(parent, "child_echo", &format!("named-{parent}")),
+        None,
+    )
+    .await
+    .expect("parent start");
+    let next: Option<i32> = harvest_events::table
+        .filter(harvest_events::workflow_exec_id.eq(parent.as_uuid()))
+        .select(diesel::dsl::max(harvest_events::event_id))
+        .first(&mut *conn)
+        .await
+        .expect("the last event id");
+    autumn_harvest::store::append_events(
+        &mut conn,
+        parent,
+        &[WorkflowEvent::ChildWorkflowStarted {
+            child_id: child,
+            workflow_name: "child_echo".to_string(),
+            input: json!({}),
+        }],
+        next.unwrap_or(0) + 1,
+    )
+    .await
+    .expect("record the child start");
+    diesel::update(harvest_workflow_executions::table.find(parent.as_uuid()))
+        .set((
+            harvest_workflow_executions::state.eq("COMPLETED"),
+            harvest_workflow_executions::completed_at.eq(Some(Timestamp::now()).to_diesel()),
+        ))
+        .execute(&mut *conn)
+        .await
+        .expect("force parent terminal");
+}
+
+/// An `UNENCODED` parent lives on shard 0, and so does its child. Retention
+/// collected the child first. With no pool, the erasure still completes,
+/// because the child was never on another shard. Twin of the SQLite
+/// `an_erasure_of_a_lone_file_needs_no_fleet_for_a_collected_child`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn erasing_an_unencoded_parent_needs_no_pool_for_a_collected_local_child() {
+    let (urls, _container) = setup_shard_databases(&SHARDS).await;
+    let sharded = build_sharded_pool(&urls);
+    install_globals(&router_for(&SHARDS), &sharded);
+    let parent = ExecutionId::new();
+    let child = ExecutionId::new_for_shard(ShardId::new(PARENT_SHARD));
+    terminal_parent_naming(&sharded, parent, child).await;
+
+    let outcome = {
+        let mut conn = shard_conn(&sharded, PARENT_SHARD).await;
+        autumn_harvest::erase::erase_workflow_payloads(&mut conn, parent, "gdpr")
+            .await
+            .expect("erase must succeed")
+    };
+
+    assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+}
+
+/// A legacy child id carries random high bytes, so it names no shard of
+/// the deployment. Such a child was never placed through the relay. The
+/// erasure with a pool completes, and reports no failure for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn erasing_a_parent_ignores_a_legacy_child_id_that_names_no_shard() {
+    let (urls, _container) = setup_shard_databases(&SHARDS).await;
+    let sharded = build_sharded_pool(&urls);
+    install_globals(&router_for(&SHARDS), &sharded);
+    let parent = ExecutionId::new_for_shard(ShardId::new(PARENT_SHARD));
+    let mut bytes = *uuid::Uuid::new_v4().as_bytes();
+    bytes[0] = 0x3a;
+    bytes[1] = 0x7f;
+    let child = ExecutionId::from_uuid(uuid::Uuid::from_bytes(bytes));
+    terminal_parent_naming(&sharded, parent, child).await;
+
+    let outcome = {
+        let mut conn = shard_conn(&sharded, PARENT_SHARD).await;
+        autumn_harvest::erase::erase_workflow_payloads_with_pool(
+            &mut conn,
+            parent,
+            "gdpr",
+            Some(&sharded),
+        )
+        .await
+        .expect("erase must succeed")
+    };
+
+    assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
 }
 
 /// Without a sharded pool, a delivered cross-shard child is a failure that

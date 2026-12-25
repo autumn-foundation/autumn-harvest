@@ -794,6 +794,66 @@ const NO_POOL: &str = "this erase call was given no ShardedDbPool to reach it, s
 /// The status of a relay row that waits for the creation of its child.
 pub const RELAY_PENDING_START: &str = "PENDING_START";
 
+/// The status of a relay row whose child its store holds.
+pub const RELAY_STARTED: &str = "STARTED";
+
+/// `true` when the relay copy of the spec of a child goes, after the store
+/// of the child answered.
+///
+/// The relay row lives in the store of the parent, and its spec holds the
+/// input of the child. The copy goes once the store of the child confirms
+/// the erasure. It goes too when that store holds no run of a started
+/// child. Retention purged that child, and no retry brings it back. A
+/// child that waits for its start keeps the copy, because the relay still
+/// needs that input. A skipped child keeps it, as its store keeps its
+/// payloads.
+#[must_use]
+pub fn relay_spec_scrub(erased: bool, gone: bool, status: &str) -> bool {
+    erased || (gone && status == RELAY_STARTED)
+}
+
+/// Tombstone the payload fields of the relay copy of the spec of a child.
+///
+/// An encoded spec is one opaque cell. Erasure needs no key, so the
+/// tombstone replaces the whole cell. A plain spec keeps its shape. Its
+/// input becomes the tombstone, and its context headers go.
+pub fn tombstone_child_spec(spec: &mut Value) {
+    if crate::payload_codec::is_codec_envelope(spec) {
+        *spec = erasure_tombstone();
+    } else if let Some(obj) = spec.as_object_mut() {
+        if let Some(input) = obj.get_mut("input")
+            && !is_tombstone(input)
+        {
+            *input = erasure_tombstone();
+        }
+        obj.insert("context_headers".to_string(), Value::Null);
+    }
+}
+
+/// The parent that the store of a child records for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoredParent {
+    /// The store holds no row and no summary of the child.
+    NoRow,
+    /// The row or the summary of the child names this parent, or none.
+    Row(Option<crate::types::ExecutionId>),
+}
+
+/// `true` when the cascade of `parent` may erase a child that its history
+/// names, given the stored parent of that child.
+///
+/// A reset and a fork copy a prefix of the history of their source, with
+/// the start event of each child. Such a child names the source as its
+/// parent, so the copy must not erase it. A child with no row holds
+/// nothing to erase, and its resolution decides the skip.
+#[must_use]
+pub fn named_child_belongs(stored: StoredParent, parent: crate::types::ExecutionId) -> bool {
+    match stored {
+        StoredParent::NoRow => true,
+        StoredParent::Row(named) => named == Some(parent),
+    }
+}
+
 /// A child of an erased run that another file or another shard holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RemoteChild {
@@ -918,6 +978,18 @@ impl ChildCascade {
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.children.is_empty() && self.skipped.is_empty() && self.failures.is_empty()
+    }
+
+    /// Whether this cascade erased `child`, and whether the store of the
+    /// child held nothing of it. [`relay_spec_scrub`] takes both answers.
+    #[must_use]
+    pub fn relay_answer(&self, child: &str) -> (bool, bool) {
+        (
+            self.children
+                .iter()
+                .any(|outcome| outcome.execution_id == child),
+            self.is_empty(),
+        )
     }
 
     /// Add the children, the skips and the failures to `outcome`.
@@ -1224,12 +1296,15 @@ mod db {
 
     use super::{
         CHILD_START_EVENT_TYPES, EraseFailure, EraseGate, EraseOutcome, ErasedResidence, KeyRun,
-        RemoteChild, SkippedChild, StartedFire, TargetKey, TargetResolution, TargetTenant,
-        TriggerTargetCascade, erasure_tombstone, is_tombstone, remote_children,
-        target_shard_elsewhere, tombstone_payload_fields,
+        RemoteChild, SkippedChild, StartedFire, StoredParent, TargetKey, TargetResolution,
+        TargetTenant, TriggerTargetCascade, erasure_tombstone, named_child_belongs,
+        relay_spec_scrub, remote_children, target_shard_elsewhere, tombstone_child_spec,
+        tombstone_payload_fields,
     };
 
     type EraseFuture<'a> = Pin<Box<dyn Future<Output = HarvestResult<EraseOutcome>> + Send + 'a>>;
+    type ResolveFuture<'a> =
+        Pin<Box<dyn Future<Output = HarvestResult<TargetResolution>> + Send + 'a>>;
 
     /// Erase the payload contents of a completed workflow execution and its
     /// terminal children on the same shard, within a single transaction.
@@ -1295,6 +1370,15 @@ mod db {
     /// child. So an erasure long after the delivery still routes to the
     /// child. A shard that the pool cannot reach is a failure that names the
     /// child.
+    ///
+    /// Three rules keep that route honest. The cascade compares a child with
+    /// the shard that the row of the parent lives on now, which a rebalance
+    /// can change. A child that only the history names must name the parent
+    /// in its own row. A reset or a fork copies the start events of its
+    /// source. And a sealed copy that a rebalance left forwards the
+    /// cascade to the live copy, which answers the gate. A legacy child id
+    /// that names no shard of the pool was never placed by the relay, so the
+    /// cascade passes over it. Without a pool, such an id is a failure.
     ///
     /// A purge removes the history of a parent. A summary-only parent then
     /// keeps its outbox rows only, so a delivered child of a purged parent
@@ -1557,11 +1641,11 @@ mod db {
             // key. So this path leaves no marker: no retention pass would
             // ever delete one.
             let key_destroyed = drop_write_ledger_keys(conn, exec_id).await?;
+            let own_shard = load_summary_shard(conn, exec_id).await?;
             let (children, skipped_children, mut failures) =
-                cascade_children(conn, exec_id, now, visited, pool).await?;
+                cascade_children(conn, exec_id, own_shard, now, visited, pool).await?;
             failures.splice(0..0, hooked);
             // The run row is gone, so a linked target run names the tenant.
-            let own_shard = load_summary_shard(conn, exec_id).await?;
             let targets = cascade_trigger_targets(
                 conn,
                 exec_id,
@@ -1768,18 +1852,9 @@ mod db {
         else {
             return Ok(());
         };
-        if crate::payload_codec::is_codec_envelope(&spec_json) {
-            // An encoded spec is one opaque cell. Erasure needs no key, so it
-            // replaces the whole cell (issue #2043).
-            spec_json = erasure_tombstone();
-        } else if let Some(obj) = spec_json.as_object_mut() {
-            if let Some(input) = obj.get_mut("input")
-                && !is_tombstone(input)
-            {
-                *input = erasure_tombstone();
-            }
-            obj.insert("context_headers".to_string(), serde_json::Value::Null);
-        }
+        // An encoded spec is one opaque cell (issue #2043). The shared rule
+        // replaces it whole.
+        tombstone_child_spec(&mut spec_json);
         diesel::update(harvest_cross_shard_children::table.find(child_exec_id))
             .set(harvest_cross_shard_children::child_spec.eq(spec_json))
             .execute(conn)
@@ -1855,6 +1930,13 @@ mod db {
     ) -> HarvestResult<TargetResolution> {
         match load_erase_gate_row(conn, exec_id).await {
             Ok(gate) => {
+                // A rebalance leaves a sealed copy that forwards to the live
+                // copy (issue #964). A sealed copy always reads as terminal,
+                // so it must not answer the gate.
+                if let Some(live) = crate::shard_rebalance::forward_of_held_row(conn, exec_id).await
+                {
+                    return resolve_moved_node(conn, exec_id, live, now, visited, pool).await;
+                }
                 if let Some(skip) = gate.child_skip(&exec_id, now) {
                     return Ok(TargetResolution::Skipped(skip));
                 }
@@ -1871,6 +1953,144 @@ mod db {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Resolve a node whose row on `conn` is a sealed copy that forwards to
+    /// the shard `live`.
+    ///
+    /// The live copy answers the gate, in a transaction of its own. Only an
+    /// erased or a gone live copy lets the cascade scrub the sealed copies.
+    /// A held or a running live copy keeps every copy intact. Each sealed
+    /// copy goes into [`EraseOutcome::prior_residences`] of the node, as
+    /// [`erase_workflow_payloads_all_residences`] reports one for a top
+    /// node. The live copy lists each earlier residence, so a collapsed
+    /// forward pointer skips none.
+    fn resolve_moved_node<'a>(
+        conn: &'a mut AsyncPgConnection,
+        exec_id: ExecutionId,
+        live: ShardId,
+        now: Timestamp,
+        visited: &'a mut HashSet<Uuid>,
+        pool: Option<&'a ShardedDbPool>,
+    ) -> ResolveFuture<'a> {
+        Box::pin(async move {
+            let held = crate::shard_rebalance::shard_of_held_row(conn, exec_id)
+                .await
+                .unwrap_or_else(|| exec_id.shard());
+            let Some(pool) = pool else {
+                return Err(HarvestError::ShardUnavailable {
+                    shard_id: live.as_i32(),
+                    reason: format!(
+                        "the copy on shard {held} is sealed, and this erase call was given \
+                         no ShardedDbPool to reach the live copy"
+                    ),
+                });
+            };
+            let mut live_conn = checkout_bounded(pool, live.as_i32()).await?;
+            let (resolution, priors) = Box::pin(live_conn.transaction::<_, HarvestError, _>(
+                async |live_conn| {
+                    let resolution =
+                        Box::pin(resolve_node(live_conn, exec_id, now, visited, Some(pool)))
+                            .await?;
+                    let priors = match resolution {
+                        TargetResolution::Skipped(_) => Vec::new(),
+                        _ => prior_residences_on(live_conn, exec_id).await?,
+                    };
+                    Ok((resolution, priors))
+                },
+            ))
+            .await?;
+            drop(live_conn);
+            let mut outcome = match resolution {
+                TargetResolution::Skipped(skip) => return Ok(TargetResolution::Skipped(skip)),
+                TargetResolution::Erased(outcome) => *outcome,
+                TargetResolution::Gone => {
+                    // Retention collected the live copy, so the sealed copy
+                    // holds the last payloads.
+                    let here =
+                        erase_child_execution_node(conn, exec_id, now, visited, Some(pool)).await?;
+                    return Ok(TargetResolution::Erased(Box::new(here)));
+                }
+            };
+            let here = erase_child_execution_node(conn, exec_id, now, visited, Some(pool)).await?;
+            outcome.prior_residences.push(ErasedResidence {
+                shard_id: held.as_i32(),
+                outcome: here,
+            });
+            for prior in priors {
+                if prior == held || prior == live {
+                    continue;
+                }
+                if ShardedDbPool::shard_is_retired(prior) {
+                    outcome.retired_residences.push(prior.as_i32());
+                    continue;
+                }
+                let mut prior_conn = checkout_bounded(pool, prior.as_i32()).await?;
+                let erased = Box::pin(prior_conn.transaction::<_, HarvestError, _>(
+                    async |prior_conn| {
+                        match load_erase_gate_row(prior_conn, exec_id).await {
+                            Ok(_) => erase_child_execution_node(
+                                prior_conn,
+                                exec_id,
+                                now,
+                                visited,
+                                Some(pool),
+                            )
+                            .await
+                            .map(Some),
+                            // Retention on that shard collected its sealed copy.
+                            Err(HarvestError::NotFound(_)) => Ok(None),
+                            Err(e) => Err(e),
+                        }
+                    },
+                ))
+                .await?;
+                drop(prior_conn);
+                if let Some(erased) = erased {
+                    outcome.prior_residences.push(ErasedResidence {
+                        shard_id: prior.as_i32(),
+                        outcome: erased,
+                    });
+                }
+            }
+            Ok(TargetResolution::Erased(Box::new(outcome)))
+        })
+    }
+
+    /// The residence history of one row.
+    #[derive(diesel::QueryableByName)]
+    struct PriorShardsRow {
+        #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Jsonb>)]
+        shards: Option<serde_json::Value>,
+    }
+
+    /// Each shard that `exec_id` lived on before the shard of `conn`, as its
+    /// row or its summary there records it. The array is the same one that
+    /// `residence_chain` reads.
+    async fn prior_residences_on(
+        conn: &mut AsyncPgConnection,
+        exec_id: ExecutionId,
+    ) -> HarvestResult<Vec<ShardId>> {
+        let row: Option<PriorShardsRow> = diesel::sql_query(
+            "SELECT COALESCE(e.migrated_from_shards, s.migrated_from_shards) AS shards \
+               FROM (SELECT $1::uuid AS id) k \
+               LEFT JOIN harvest_workflow_executions e ON e.id = k.id \
+               LEFT JOIN harvest_execution_summaries s ON s.execution_id = k.id",
+        )
+        .bind::<diesel::sql_types::Uuid, _>(exec_id.as_uuid())
+        .get_result(conn)
+        .await
+        .optional()
+        .map_err(database_error)?;
+        let Some(shards) = row.and_then(|row| row.shards) else {
+            return Ok(Vec::new());
+        };
+        let shards: Vec<i32> = serde_json::from_value(shards).map_err(|e| {
+            HarvestError::Database(format!(
+                "execution {exec_id} has an undecodable migrated_from_shards residence history: {e}"
+            ))
+        })?;
+        Ok(shards.into_iter().map(ShardId::new).collect())
     }
 
     /// Check out a connection to `shard` within a bound.
@@ -1948,6 +2168,7 @@ mod db {
     async fn cascade_children(
         conn: &mut AsyncPgConnection,
         exec_id: ExecutionId,
+        own_shard: Option<i32>,
         now: Timestamp,
         visited: &mut HashSet<Uuid>,
         pool: Option<&ShardedDbPool>,
@@ -2008,16 +2229,13 @@ mod db {
                 ));
                 continue;
             };
-            let outcome = erase_on_shard(
-                conn,
-                exec_id,
-                child_exec_id,
+            let target = ShardTarget {
+                own_shard,
                 target_shard,
-                now,
-                visited,
-                pool,
-            )
-            .await;
+                check_parent: false,
+            };
+            let outcome =
+                erase_on_shard(conn, exec_id, child_exec_id, target, now, visited, pool).await;
             match outcome {
                 // Nothing at all on the target shard. What this means
                 // depends on `status` (issue #1263 item 10 follow-up).
@@ -2039,7 +2257,7 @@ mod db {
                 // surviving `child_spec` copy, the one thing still
                 // reachable, and stop: there is nothing left to wait for.
                 Ok((None, None, None)) => {
-                    if status == crate::shard::CrossShardChildStatus::Started.as_db_str() {
+                    if relay_spec_scrub(false, true, &status) {
                         if let Err(e) = scrub_cross_shard_child_spec(conn, child_uuid).await {
                             failures.push(EraseFailure {
                                 execution_id: child_exec_id.to_string(),
@@ -2070,7 +2288,7 @@ mod db {
                     // gate. Scrubbing the outbox copy regardless would
                     // destroy PII for a child this erase just reported as
                     // skipped, not erased.
-                    if erased.is_some()
+                    if relay_spec_scrub(erased.is_some(), false, &status)
                         && let Err(e) = scrub_cross_shard_child_spec(conn, child_uuid).await
                     {
                         failures.push(EraseFailure {
@@ -2091,11 +2309,19 @@ mod db {
 
         // The relay deletes its row once it delivers the terminal of the
         // child. The history of the parent is append-only, so it still names
-        // that child. Each child that neither loop above reached is erased
-        // on the shard that its id encodes.
+        // that child. `own` is the shard that the row of this node lives on
+        // now, which a rebalance can change. A child id that names no shard
+        // of the pool is a legacy id. The relay never placed such a child.
+        let own = own_shard.map_or_else(|| exec_id.shard(), ShardId::new);
         let started = collect_started_child_ids(conn, exec_id).await?;
-        for remote in remote_children(&[], &started, exec_id.shard(), |child| {
-            visited.contains(&child.as_uuid())
+        let unplaced = |child: ExecutionId| {
+            pool.is_some_and(|pool| {
+                pool.exact_pool_for(pool.routed_shard_for_execution(child))
+                    .is_none()
+            })
+        };
+        for remote in remote_children(&[], &started, own, |child| {
+            visited.contains(&child.as_uuid()) || unplaced(child)
         }) {
             visited.insert(remote.child.as_uuid());
             let Some(pool) = pool else {
@@ -2105,17 +2331,16 @@ mod db {
                 ));
                 continue;
             };
-            match erase_on_shard(
-                conn,
-                exec_id,
-                remote.child,
-                remote.target_shard,
-                now,
-                visited,
-                pool,
-            )
-            .await
-            {
+            let target = ShardTarget {
+                own_shard: Some(own.as_i32()),
+                target_shard: pool.routed_shard_for_execution(remote.child).as_i32(),
+                check_parent: true,
+            };
+            // The local pass has read the database of an aliased shard.
+            if same_database(pool, target.own_shard, exec_id, target.target_shard) {
+                continue;
+            }
+            match erase_on_shard(conn, exec_id, remote.child, target, now, visited, pool).await {
                 Ok((erased, skipped, failed)) => {
                     children.extend(erased);
                     skipped_children.extend(skipped);
@@ -2128,7 +2353,21 @@ mod db {
         Ok((children, skipped_children, failures))
     }
 
-    /// Erase the child `child_exec_id` on the shard `target_shard`, in a
+    /// Where [`erase_on_shard`] erases a child.
+    #[derive(Debug, Clone, Copy)]
+    struct ShardTarget {
+        /// The shard that the row of the parent lives on now, if known.
+        own_shard: Option<i32>,
+        /// The shard that holds the child.
+        target_shard: i32,
+        /// `true` when only the history of the parent names the child. A
+        /// reset or a fork copies such a start event from its source. So
+        /// the row of the child must name this parent, as
+        /// [`named_child_belongs`] rules.
+        check_parent: bool,
+    }
+
+    /// Erase the child `child_exec_id` on the shard of `target`, in a
     /// transaction of its own.
     ///
     /// The checkout is bounded, and an aliased shard reuses `conn`. See
@@ -2137,7 +2376,7 @@ mod db {
         conn: &mut AsyncPgConnection,
         exec_id: ExecutionId,
         child_exec_id: ExecutionId,
-        target_shard: i32,
+        target: ShardTarget,
         now: Timestamp,
         visited: &mut HashSet<Uuid>,
         pool: &ShardedDbPool,
@@ -2146,16 +2385,52 @@ mod db {
         Option<SkippedChild>,
         Option<EraseFailure>,
     )> {
-        if same_database(pool, None, exec_id, target_shard) {
+        if same_database(pool, target.own_shard, exec_id, target.target_shard) {
             return Ok(erase_one_child(conn, child_exec_id, now, visited, Some(pool)).await);
         }
-        let mut target_conn = checkout_bounded(pool, target_shard).await?;
+        let mut target_conn = checkout_bounded(pool, target.target_shard).await?;
         Box::pin(
             target_conn.transaction::<_, HarvestError, _>(async |target_conn| {
+                if target.check_parent
+                    && !named_child_belongs(
+                        stored_parent_of(target_conn, child_exec_id).await?,
+                        exec_id,
+                    )
+                {
+                    return Ok((None, None, None));
+                }
                 Ok(erase_one_child(target_conn, child_exec_id, now, visited, Some(pool)).await)
             }),
         )
         .await
+    }
+
+    /// The parent that the row or the summary of `exec_id` names, as
+    /// [`StoredParent`] reads it.
+    async fn stored_parent_of(
+        conn: &mut AsyncPgConnection,
+        exec_id: ExecutionId,
+    ) -> HarvestResult<StoredParent> {
+        let run: Option<Option<Uuid>> = harvest_workflow_executions::table
+            .find(exec_id.as_uuid())
+            .select(harvest_workflow_executions::parent_id)
+            .first(conn)
+            .await
+            .optional()
+            .map_err(database_error)?;
+        let stored = match run {
+            Some(parent) => Some(parent),
+            None => harvest_execution_summaries::table
+                .find(exec_id.as_uuid())
+                .select(harvest_execution_summaries::parent_id)
+                .first(conn)
+                .await
+                .optional()
+                .map_err(database_error)?,
+        };
+        Ok(stored.map_or(StoredParent::NoRow, |parent| {
+            StoredParent::Row(parent.map(ExecutionId::from_uuid))
+        }))
     }
 
     /// The children that the history of `exec_id` names as started, in
@@ -2811,17 +3086,20 @@ mod db {
         // A waiting completion-trigger start copies the output of the run.
         let trigger_outbox_rows_deleted = drop_trigger_starts(conn, exec_id).await?;
 
-        // ── Cascade to child executions, child summaries, AND cross-shard children ──
-        let (children, skipped_children, mut failures) =
-            cascade_children(conn, exec_id, now, visited, pool).await?;
-        failures.splice(0..0, hooked);
-
-        // ── Cascade to the completion-trigger targets of the run ──────────────
+        // The shard of the row is where the run lives now. A rebalance moves
+        // it away from the shard that its id encodes.
         let (own_shard, tenant) = load_trigger_scope(conn, exec_id)
             .await?
             .map_or((None, TargetTenant::Unknown), |(shard, tenant)| {
                 (Some(shard), TargetTenant::Known(tenant))
             });
+
+        // ── Cascade to child executions, child summaries, AND cross-shard children ──
+        let (children, skipped_children, mut failures) =
+            cascade_children(conn, exec_id, own_shard, now, visited, pool).await?;
+        failures.splice(0..0, hooked);
+
+        // ── Cascade to the completion-trigger targets of the run ──────────────
         let targets =
             cascade_trigger_targets(conn, exec_id, tenant, own_shard, now, visited, pool).await?;
 
@@ -3430,6 +3708,72 @@ mod tests {
                 .reason
                 .starts_with("child is on shard 1; down")
         );
+    }
+
+    /// The relay copy of a spec goes after an erasure, and after a started
+    /// child that its store no longer holds. A waiting or skipped child
+    /// keeps it.
+    #[test]
+    fn the_relay_spec_goes_only_when_the_child_is_erased_or_purged() {
+        assert!(relay_spec_scrub(true, false, RELAY_PENDING_START));
+        assert!(relay_spec_scrub(true, false, RELAY_STARTED));
+        assert!(relay_spec_scrub(false, true, RELAY_STARTED));
+        assert!(!relay_spec_scrub(false, true, RELAY_PENDING_START));
+        assert!(!relay_spec_scrub(false, false, RELAY_STARTED));
+    }
+
+    /// A plain spec keeps its shape, and an encoded spec becomes the
+    /// tombstone whole.
+    #[test]
+    fn a_child_spec_loses_its_input_and_its_headers() {
+        let mut plain = json!({
+            "input": {"secret": 1},
+            "context_headers": {"x-user": "alice"},
+            "attempt": 1,
+        });
+        tombstone_child_spec(&mut plain);
+        assert_eq!(
+            plain,
+            json!({
+                "input": erasure_tombstone(),
+                "context_headers": null,
+                "attempt": 1,
+            })
+        );
+        let mut encoded = json!({
+            crate::payload_codec::CODEC_ENVELOPE_KEY: {"codec_id": "aes", "data": "c2VjcmV0"}
+        });
+        assert!(crate::payload_codec::is_codec_envelope(&encoded));
+        tombstone_child_spec(&mut encoded);
+        assert_eq!(encoded, erasure_tombstone());
+    }
+
+    /// A child that a history names belongs to the erased run only when its
+    /// row names that run, or when no row is left.
+    #[test]
+    fn a_named_child_belongs_only_to_the_parent_that_its_row_names() {
+        let parent = crate::types::ExecutionId::new();
+        let source = crate::types::ExecutionId::new();
+        assert!(named_child_belongs(StoredParent::NoRow, parent));
+        assert!(named_child_belongs(StoredParent::Row(Some(parent)), parent));
+        assert!(!named_child_belongs(
+            StoredParent::Row(Some(source)),
+            parent
+        ));
+        assert!(!named_child_belongs(StoredParent::Row(None), parent));
+    }
+
+    /// A child that its store erased answers `erased`. An empty cascade
+    /// answers `gone`.
+    #[test]
+    fn the_relay_answer_reads_the_cascade_of_the_child() {
+        let child = crate::types::ExecutionId::new().to_string();
+        assert_eq!(ChildCascade::default().relay_answer(&child), (false, true));
+        let erased = ChildCascade {
+            children: vec![empty_outcome(&child)],
+            ..ChildCascade::default()
+        };
+        assert_eq!(erased.relay_answer(&child), (true, false));
     }
 
     #[test]
