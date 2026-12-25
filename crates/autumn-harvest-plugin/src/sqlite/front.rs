@@ -612,6 +612,8 @@ front_writes! {
     EraseWorkflow(super::triage::EraseWorkflow),
     /// The erasure of one trigger target key in the file of its slot.
     EraseTriggerTarget(super::erase_fleet::EraseTriggerTarget),
+    /// The erasure of one child in the file of its slot.
+    EraseCrossSlotChild(super::erase_fleet::EraseCrossSlotChild),
     /// `POST /admin/schedules/workflow`.
     CreateSchedule(super::ops::CreateSchedule),
     /// `PATCH /admin/schedules/{id}`.

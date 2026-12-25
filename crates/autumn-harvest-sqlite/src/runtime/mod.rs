@@ -97,7 +97,7 @@ pub use batch_start::{BatchStartReport, BatchStartRequest};
 pub use callback_delivery::{COMPLETION_DELIVERY_BATCH, DeliveryClaim, DeliveryReport};
 pub use completion::TerminalEffects;
 pub use completion::{Fire, fire_closed};
-pub use erase::TriggerTargetElsewhere;
+pub use erase::{ChildElsewhere, EraseElsewhere, TriggerTargetElsewhere};
 pub use ledger_export::deliver_write_ledger_claim;
 pub use outcome::{
     AdmittedUpdate, ExecutionOutcome, PassReport, RunState, SignalDelivery, SignalWithStart,

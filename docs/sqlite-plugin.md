@@ -594,8 +594,8 @@ directory `app.harvest-slots`.
     with its dry run.
   - `PATCH /workflows/{id}/triage` and
     `POST /workflows/{id}/erase-payloads`. In slot mode the erasure of
-    each trigger target in another slot file runs on the driver of that
-    file.
+    each trigger target and each child in another slot file runs on the
+    driver of that file.
   - `POST /admin/schedules/workflow`, `PATCH /admin/schedules/{id}`,
     `/pause`, `/resume`, `DELETE /admin/schedules/{id}`, `/trigger` and
     `/backfill`.
@@ -2302,6 +2302,20 @@ target in another slot file, the route erases that target in its own file
 after the source file commits. A slot file that the route cannot open is
 a failure in `failures` that names the source, as an unreachable Postgres
 shard is.
+
+The erasure also reaches each child in another slot file, as a Postgres
+erasure with a pool reaches each shard. The relay row of the child names
+it until the relay delivers its result. The history of the parent names it
+after that. So a child whose result was delivered is erased too, and its
+outcome is in `children` under its parent. The route erases each child in
+its own file after the file of the parent commits. A file that another host
+drives is reached through the front of that host. A child that the relay
+has not created yet is in `skipped_children` with the state
+`PENDING_START`. A slot file that the route cannot open, or a host that
+does not answer, is a failure in `failures` that names the child. The
+relay row and its spec stay, as the
+[cross-slot child section](sqlite-backend.md#children-in-another-slot-file)
+says.
 
 ### Codec key rotation
 

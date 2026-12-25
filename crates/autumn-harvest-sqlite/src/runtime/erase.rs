@@ -50,6 +50,14 @@
 //! The plugin then erases it in its own file. A runtime with no fleet
 //! reports it as a failure that names the source.
 //!
+//! A child in another slot file is listed in the same way. Two sources
+//! name it. The relay row of the child names it until the relay delivers
+//! its result, and then deletes the row. The history of the parent names
+//! it after that too, because the history is append-only. The plugin
+//! erases each listed child in its own file, with
+//! [`SqliteRuntime::erase_cross_slot_child`]. A runtime with no fleet
+//! reports the child as a failure, so the erasure never omits it.
+//!
 //! One write transaction holds the gate reads and every scrub in the file.
 //! So a hold set after a list read is still seen, and a failure of the
 //! source changes nothing.
@@ -57,9 +65,10 @@
 use std::collections::HashSet;
 
 use autumn_harvest::erase::{
-    EraseFailure, EraseOutcome, SkippedChild, StartedFire, TargetKey, TargetResolution,
-    TargetTenant, TriggerTargetCascade, target_shard_elsewhere,
+    ChildCascade, EraseOutcome, RemoteChild, StartedFire, TargetKey, TargetResolution,
+    TargetTenant, TriggerTargetCascade, remote_children, target_shard_elsewhere,
 };
+use autumn_harvest::types::ShardId;
 use jiff::Timestamp;
 use rusqlite::Connection;
 
@@ -98,10 +107,7 @@ impl TriggerTargetElsewhere {
     /// Run `apply` on the node of `outcome` that erased the source of this
     /// target. The root is the fallback.
     fn at_source_node(&self, outcome: &mut EraseOutcome, apply: impl FnOnce(&mut EraseOutcome)) {
-        match outcome.node_mut(&self.source.to_string()) {
-            Some(node) => apply(node),
-            None => apply(outcome),
-        }
+        at_node(outcome, self.source, apply);
     }
 
     /// Add to `outcome` the failure of a target that `why` keeps out of
@@ -131,6 +137,90 @@ impl TriggerTargetElsewhere {
 /// runtime has no fleet.
 const NO_FLEET: &str = "this runtime has no fleet to reach that slot file";
 
+/// Run `apply` on the node of `outcome` whose execution id is `exec`. The
+/// root is the fallback.
+fn at_node(outcome: &mut EraseOutcome, exec: ExecutionId, apply: impl FnOnce(&mut EraseOutcome)) {
+    match outcome.node_mut(&exec.to_string()) {
+        Some(node) => apply(node),
+        None => apply(outcome),
+    }
+}
+
+/// A child of an erased run that another slot file holds.
+///
+/// No transaction spans two files. So the erasure of the parent lists such
+/// a child, and the caller erases it in its own file with
+/// [`SqliteRuntime::erase_cross_slot_child`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ChildElsewhere {
+    /// The parent run, in the file that lists the child.
+    pub parent: ExecutionId,
+    /// The child and the slot of its file.
+    pub child: RemoteChild,
+}
+
+impl ChildElsewhere {
+    /// Add to `outcome` the failure of a child that `why` keeps out of
+    /// reach. The failure goes under the node of the parent.
+    pub fn report_unreached(&self, outcome: &mut EraseOutcome, why: &str) {
+        let failure = self.child.unreached(why);
+        at_node(outcome, self.parent, |node| node.failures.push(failure));
+    }
+
+    /// Add to `outcome` the failure of a child with no fleet to reach its
+    /// file. A Postgres erasure with no pool for the shard of the child
+    /// reports the same failure.
+    pub fn report_no_fleet(&self, outcome: &mut EraseOutcome) {
+        self.report_unreached(outcome, CROSS_SLOT_CHILD);
+    }
+
+    /// Add to `outcome` the cascade that the file of the child gave. The
+    /// cascade goes under the node of the parent.
+    pub fn attach(&self, outcome: &mut EraseOutcome, cascade: ChildCascade) {
+        at_node(outcome, self.parent, |node| cascade.attach(node));
+    }
+}
+
+/// The trigger targets and the children that an erasure places in other
+/// slot files.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct EraseElsewhere {
+    /// Each trigger target in another slot file.
+    pub targets: Vec<TriggerTargetElsewhere>,
+    /// Each child in another slot file.
+    pub children: Vec<ChildElsewhere>,
+}
+
+impl EraseElsewhere {
+    /// `true` when the erasure places nothing in another file.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.targets.is_empty() && self.children.is_empty()
+    }
+
+    /// Add to `outcome` the failure of each entry, for a runtime with no
+    /// fleet.
+    pub fn report_no_fleet(&self, outcome: &mut EraseOutcome) {
+        for entry in &self.targets {
+            entry.report_no_fleet(outcome);
+        }
+        for entry in &self.children {
+            entry.report_no_fleet(outcome);
+        }
+    }
+
+    /// The number of entries of each list, as a mark for [`Self::truncate`].
+    const fn mark(&self) -> (usize, usize) {
+        (self.targets.len(), self.children.len())
+    }
+
+    /// Drop each entry after `mark`.
+    fn truncate(&mut self, (targets, children): (usize, usize)) {
+        self.targets.truncate(targets);
+        self.children.truncate(children);
+    }
+}
+
 impl SqliteRuntime {
     /// Erase the payloads of the terminal run `exec` and of its terminal
     /// children, as the Postgres `erase_workflow_payloads` does.
@@ -141,6 +231,7 @@ impl SqliteRuntime {
     /// A runtime has no fleet. So it cannot reach a trigger target that a
     /// fires row places in another slot file. That target is a failure that
     /// names the source. A key with a run or a summary in this file is not.
+    /// A child in another slot file is a failure that names the child.
     ///
     /// # Errors
     ///
@@ -154,18 +245,18 @@ impl SqliteRuntime {
         reason: &str,
     ) -> SqliteResult<EraseOutcome> {
         let (mut outcome, elsewhere) = self.erase_workflow_payloads_in_fleet(exec, reason)?;
-        for entry in &elsewhere {
-            entry.report_no_fleet(&mut outcome);
-        }
+        elsewhere.report_no_fleet(&mut outcome);
         Ok(outcome)
     }
 
     /// As [`erase_workflow_payloads`](Self::erase_workflow_payloads), and
-    /// each trigger target that a fires row places in another slot file.
+    /// each trigger target and each child in another slot file.
     ///
     /// The caller erases each listed target in the file of its slot, with
-    /// [`erase_trigger_target_key`](Self::erase_trigger_target_key). This
-    /// file commits first, so a failure there leaves this erasure in place.
+    /// [`erase_trigger_target_key`](Self::erase_trigger_target_key), and
+    /// each listed child with
+    /// [`erase_cross_slot_child`](Self::erase_cross_slot_child). This file
+    /// commits first, so a failure there leaves this erasure in place.
     ///
     /// # Errors
     ///
@@ -174,7 +265,7 @@ impl SqliteRuntime {
         &mut self,
         exec: ExecutionId,
         _reason: &str,
-    ) -> SqliteResult<(EraseOutcome, Vec<TriggerTargetElsewhere>)> {
+    ) -> SqliteResult<(EraseOutcome, EraseElsewhere)> {
         let now = (self.now_fn)();
         let own_slot = self.own_slot();
         let tx = self.conn.transaction()?;
@@ -202,7 +293,7 @@ impl SqliteRuntime {
     /// file of its source erases a target.
     ///
     /// Each run takes the gates and the cascade of a child. Returns the
-    /// cascade, and each target of a chain that a fires row of this file
+    /// cascade, and each target of a chain and each child that this file
     /// places in yet another slot file.
     ///
     /// # Errors
@@ -212,7 +303,7 @@ impl SqliteRuntime {
     pub fn erase_trigger_target_key(
         &mut self,
         entry: &TriggerTargetElsewhere,
-    ) -> SqliteResult<(TriggerTargetCascade, Vec<TriggerTargetElsewhere>)> {
+    ) -> SqliteResult<(TriggerTargetCascade, EraseElsewhere)> {
         let now = (self.now_fn)();
         let own_slot = self.own_slot();
         let tx = self.conn.transaction()?;
@@ -223,6 +314,36 @@ impl SqliteRuntime {
         tx.commit()?;
         self.forget_erased(visited);
         Ok((pass.cascade, elsewhere))
+    }
+
+    /// Erase in this file the child of `entry`, as the file of its parent
+    /// erases a child.
+    ///
+    /// The child takes the gates and the cascade of a child. So a child
+    /// that is not terminal, or held, is a skip. A child that this file does
+    /// not hold while its relay row waits to create it is a skip too. Returns
+    /// the cascade, and each target and each child that this file places in
+    /// yet another slot file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] when a read, a scrub or the commit
+    /// fails. A failure writes nothing.
+    pub fn erase_cross_slot_child(
+        &mut self,
+        entry: &ChildElsewhere,
+    ) -> SqliteResult<(ChildCascade, EraseElsewhere)> {
+        let now = (self.now_fn)();
+        let own_slot = self.own_slot();
+        let tx = self.conn.transaction()?;
+        let child = entry.child.child;
+        let mut visited = HashSet::from([entry.parent, child]);
+        let mut scope = Scope::new(&tx, now, own_slot);
+        let resolution = resolve_node(&mut scope, child, &mut visited)?;
+        let elsewhere = scope.elsewhere;
+        tx.commit()?;
+        self.forget_erased(visited);
+        Ok((entry.child.resolve(resolution), elsewhere))
     }
 
     /// The slot of this file, or `None` for a file with no slot identity.
@@ -251,8 +372,8 @@ struct Scope<'a> {
     now: Timestamp,
     /// The slot of this file. `None` for a file with no slot identity.
     own_slot: Option<i32>,
-    /// Each trigger target in another slot file.
-    elsewhere: Vec<TriggerTargetElsewhere>,
+    /// Each trigger target and each child in another slot file.
+    elsewhere: EraseElsewhere,
 }
 
 impl<'a> Scope<'a> {
@@ -261,7 +382,10 @@ impl<'a> Scope<'a> {
             conn,
             now,
             own_slot,
-            elsewhere: Vec::new(),
+            elsewhere: EraseElsewhere {
+                targets: Vec::new(),
+                children: Vec::new(),
+            },
         }
     }
 }
@@ -294,7 +418,7 @@ fn scrub_node(
     // A run and its summary do not exist together. The scrub is harmless and
     // idempotent, as on Postgres.
     let summary_scrubbed = stored::scrub_summary(conn, exec)?;
-    let (children, skipped_children, failures) = cascade(scope, exec, visited)?;
+    let children = cascade(scope, exec, visited)?;
     // The target of a fire takes the tenant of its source run.
     let tenant = TargetTenant::Known(stored::run_tenant(conn, exec)?);
     let targets = cascade_trigger_targets(scope, exec, &tenant, visited)?;
@@ -312,15 +436,16 @@ fn scrub_node(
         completion_deliveries_scrubbed,
         dead_letters_scrubbed,
         trigger_outbox_rows_deleted,
-        children,
-        skipped_children,
-        failures,
+        children: Vec::new(),
+        skipped_children: Vec::new(),
+        failures: Vec::new(),
         trigger_targets: Vec::new(),
         skipped_trigger_targets: Vec::new(),
         // A file has one residence.
         prior_residences: Vec::new(),
         retired_residences: Vec::new(),
     };
+    children.attach(&mut outcome);
     targets.attach(&mut outcome);
     Ok(outcome)
 }
@@ -363,7 +488,8 @@ fn summary_only_node(
     let trigger_outbox_rows_deleted = stored::drop_trigger_starts(conn, exec)?;
     let (completion_deliveries_scrubbed, dead_letters_scrubbed) = scrub_payload_copies(conn, exec)?;
     let inbox_outcomes_scrubbed = crate::outbox::erase_applied(conn, exec)?;
-    let (children, skipped_children, failures) = cascade(scope, exec, visited)?;
+    let listed = scope.elsewhere.mark();
+    let children = cascade(scope, exec, visited)?;
     // A summary keeps no tenant. A linked run of the key gives it.
     let targets = cascade_trigger_targets(scope, exec, &TargetTenant::Unknown, visited)?;
     if !summary_scrubbed
@@ -373,8 +499,8 @@ fn summary_only_node(
         && trigger_outbox_rows_deleted == 0
         && inbox_outcomes_scrubbed == 0
         && children.is_empty()
-        && skipped_children.is_empty()
         && targets.is_empty()
+        && scope.elsewhere.mark() == listed
     {
         return Ok(None);
     }
@@ -394,57 +520,65 @@ fn summary_only_node(
         completion_deliveries_scrubbed,
         dead_letters_scrubbed,
         trigger_outbox_rows_deleted,
-        children,
-        skipped_children,
-        failures,
+        children: Vec::new(),
+        skipped_children: Vec::new(),
+        failures: Vec::new(),
         trigger_targets: Vec::new(),
         skipped_trigger_targets: Vec::new(),
         prior_residences: Vec::new(),
         retired_residences: Vec::new(),
     };
+    children.attach(&mut outcome);
     targets.attach(&mut outcome);
     Ok(Some(outcome))
 }
-
-/// The cascade of one run: the erased children, the skipped children and
-/// the failures.
-type Cascade = (Vec<EraseOutcome>, Vec<SkippedChild>, Vec<EraseFailure>);
 
 /// Erase each child of `exec` that the gate passes.
 ///
 /// The gate of each child is read again here, so a hold placed on a child
 /// after a list read is still seen. The `visited` set guards against a
 /// cycle of `parent_exec_id` links.
+///
+/// A child in another slot file lives in no row of this file. Its relay
+/// row names it until the relay delivers its result. The history of the
+/// parent names it after that too. No transaction spans two files, so each
+/// such child goes to the `elsewhere` list of the scope.
 fn cascade(
     scope: &mut Scope<'_>,
     exec: ExecutionId,
     visited: &mut HashSet<ExecutionId>,
-) -> SqliteResult<Cascade> {
-    let mut children = Vec::new();
-    let mut skipped = Vec::new();
-    let mut failures = Vec::new();
-    for child in stored::child_ids(scope.conn, exec)? {
+) -> SqliteResult<ChildCascade> {
+    let mut cascade = ChildCascade::default();
+    let local = stored::child_ids(scope.conn, exec)?;
+    for &child in &local {
         if !visited.insert(child) {
             continue;
         }
         match resolve_node(scope, child, visited)? {
-            TargetResolution::Erased(outcome) => children.push(*outcome),
-            TargetResolution::Skipped(skip) => skipped.push(skip),
+            TargetResolution::Erased(outcome) => cascade.children.push(*outcome),
+            TargetResolution::Skipped(skip) => cascade.skipped.push(skip),
             TargetResolution::Gone => {}
         }
     }
-    // A child in another slot file lives in no row of this file. Its row
-    // of `harvest_cross_shard_children` is the only pointer to it here.
-    // No transaction spans two files, so each such child is a failure, as
-    // on a Postgres erasure with no pool for the target shard. The row and
-    // its spec stay, so the relay can still create the child.
+    let mut relay = Vec::new();
     for (child, target_shard) in crate::cross_slot_child::of_parent(scope.conn, exec)? {
-        failures.push(EraseFailure {
-            execution_id: child,
-            reason: format!("child is on shard {target_shard}; {CROSS_SLOT_CHILD}"),
-        });
+        let pending = stored::relay_pending_start(scope.conn, &child)?;
+        let child = child
+            .parse()
+            .map_err(|_| SqliteError::corrupt("harvest_cross_shard_children.child_exec_id"))?;
+        relay.push((child, target_shard, pending));
     }
-    Ok((children, skipped, failures))
+    let started = stored::started_child_ids(scope.conn, exec)?;
+    let own = scope.own_slot.map_or(ShardId::UNENCODED, ShardId::new);
+    for child in remote_children(&relay, &started, own, |child| local.contains(&child)) {
+        if visited.insert(child.child) {
+            scope.elsewhere.children.push(ChildElsewhere {
+                parent: exec,
+                child,
+            });
+        }
+    }
+    Ok(cascade)
 }
 
 /// The failure reason of a child in another slot file.
@@ -505,7 +639,7 @@ fn cascade_trigger_targets(
         let Some(target_shard) = target_shard_elsewhere(scope.own_slot, &fire) else {
             continue;
         };
-        scope.elsewhere.push(TriggerTargetElsewhere {
+        scope.elsewhere.targets.push(TriggerTargetElsewhere {
             source,
             fire,
             target_shard,
@@ -552,7 +686,7 @@ fn erase_key(
         if !visited.insert(target) {
             continue;
         }
-        let mark = scope.elsewhere.len();
+        let mark = scope.elsewhere.mark();
         let conn = scope.conn;
         let result = in_target_savepoint(conn, || resolve_node(scope, target, visited))?;
         if result.is_err() {

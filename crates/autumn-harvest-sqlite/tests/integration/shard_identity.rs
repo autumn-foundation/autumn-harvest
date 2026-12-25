@@ -910,6 +910,212 @@ async fn an_erasure_names_a_child_in_another_slot_file_as_a_failure() {
     );
 }
 
+/// A parent in the file of [`SLOT`], and its `slot_echo` child in the file
+/// of slot 0.
+struct CrossSlotPair {
+    _dirs: (tempfile::TempDir, tempfile::TempDir),
+    /// The path of the parent file.
+    path: std::path::PathBuf,
+    /// The runtime of the parent file.
+    parent_file: SqliteRuntime,
+    /// The runtime of the child file.
+    child_file: SqliteRuntime,
+    parent: ExecutionId,
+    child: ExecutionId,
+}
+
+/// Start `slot_pinned_parent`, create its child in the file of slot 0, and
+/// drive the child to its end.
+///
+/// With `deliver`, the result of the child reaches the parent, so the relay
+/// deletes its row. Without it, an operator terminates the parent, and the
+/// row stays.
+async fn cross_slot_pair(deliver: bool) -> CrossSlotPair {
+    let (dir, path) = temp_db();
+    let mut rt = claimed(&path);
+    rt.set_shard_router(Some(fleet_router()));
+    rt.set_fleet_occupancy(Some(Arc::new(NobodyElse(fleet_router()))));
+    let parent = rt.start_workflow("slot_pinned_parent", json!(7)).unwrap();
+    drive(&mut rt, parent).await;
+    let child = child_of(&rt, parent).expect("the parent records its child");
+    let row = rt.next_cross_slot_children(8).unwrap().remove(0);
+    let (target_dir, target_path) = temp_db();
+    let mut target = runtime(&target_path);
+    target.claim_shard(ShardId::new(0), "slot-00000").unwrap();
+    let start = InboxOp::StartChild {
+        target: row.child,
+        parent: row.parent,
+        workflow_name: row.workflow_name.clone(),
+        parent_close_policy: None,
+        spec: Box::new(row.spec.clone().expect("a pending row holds its spec")),
+        cancel_reason: None,
+    };
+    target.run_inbox_op(&start).unwrap();
+    rt.cross_slot_child_started(child).unwrap();
+    target.run_until_idle().await.unwrap();
+    if deliver {
+        let observed = target
+            .run_inbox_op(&InboxOp::ObserveChild { target: child })
+            .unwrap();
+        let InboxOutcome::Child(ChildAnswer::Settled { event, .. }) = observed else {
+            panic!("the child is terminal: {observed:?}");
+        };
+        assert!(rt.deliver_cross_slot_child(child, parent, &event).unwrap());
+        let state = drive(&mut rt, parent).await;
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        assert_eq!(
+            cross_slot_rows(&path),
+            Vec::new(),
+            "the claim deletes the row"
+        );
+    } else {
+        rt.terminate(parent, "operator stop").unwrap();
+        assert_eq!(cross_slot_rows(&path).len(), 1, "the row stays");
+    }
+    CrossSlotPair {
+        _dirs: (dir, target_dir),
+        path,
+        parent_file: rt,
+        child_file: target,
+        parent,
+        child,
+    }
+}
+
+/// The input of the start event of `exec` in the file of `rt`.
+fn started_input(rt: &SqliteRuntime, exec: ExecutionId) -> Value {
+    rt.load_history(exec)
+        .unwrap()
+        .iter()
+        .find_map(|event| match event {
+            WorkflowEvent::WorkflowStarted { input, .. } => Some(input.clone()),
+            _ => None,
+        })
+        .expect("the run has a start event")
+}
+
+/// Erase `pair.parent` in its file, then each listed child in the child
+/// file, as the erase route of a fleet does. Returns the merged outcome.
+fn erase_across_files(pair: &mut CrossSlotPair) -> autumn_harvest::erase::EraseOutcome {
+    let (mut outcome, elsewhere) = pair
+        .parent_file
+        .erase_workflow_payloads_in_fleet(pair.parent, "DSR-2")
+        .unwrap();
+    assert_eq!(
+        elsewhere
+            .children
+            .iter()
+            .map(|entry| (entry.child.child, entry.child.target_shard))
+            .collect::<Vec<_>>(),
+        vec![(pair.child, 0)],
+        "the erasure lists the child in the file of slot 0"
+    );
+    for entry in &elsewhere.children {
+        let (cascade, more) = pair.child_file.erase_cross_slot_child(entry).unwrap();
+        assert!(more.is_empty(), "{more:?}");
+        entry.attach(&mut outcome, cascade);
+    }
+    outcome
+}
+
+/// An erasure of a parent with no fleet cannot reach a child in another
+/// slot file. A child whose result reached the parent has no relay row
+/// left. The history of the parent still names it, so the erasure reports
+/// it as a failure and never omits it.
+#[tokio::test]
+async fn an_erasure_without_a_fleet_names_a_delivered_cross_slot_child() {
+    let mut pair = cross_slot_pair(true).await;
+    let outcome = pair
+        .parent_file
+        .erase_workflow_payloads(pair.parent, "DSR-1")
+        .unwrap();
+    let failure = outcome
+        .failures
+        .iter()
+        .find(|failure| failure.execution_id == pair.child.to_string())
+        .unwrap_or_else(|| panic!("the delivered child is a failure: {outcome:?}"));
+    assert!(
+        failure.reason.contains("child is on shard 0"),
+        "{}",
+        failure.reason
+    );
+    assert_eq!(started_input(&pair.child_file, pair.child), json!(7));
+}
+
+/// A child in another slot file whose result reached its parent is erased
+/// with its parent. The parent history is the durable link, so the delete
+/// of the relay row loses no child.
+#[tokio::test]
+async fn an_erasure_reaches_a_delivered_cross_slot_child() {
+    let mut pair = cross_slot_pair(true).await;
+    let outcome = erase_across_files(&mut pair);
+    assert!(outcome.failures.is_empty(), "{outcome:?}");
+    assert_eq!(
+        outcome
+            .children
+            .iter()
+            .map(|child| child.execution_id.clone())
+            .collect::<Vec<_>>(),
+        vec![pair.child.to_string()],
+        "{outcome:?}"
+    );
+    assert_eq!(
+        started_input(&pair.child_file, pair.child),
+        json!({ "_harvest_erased": true })
+    );
+}
+
+/// A child in another slot file whose result never reached its parent is
+/// erased with its parent too. Its relay row names it.
+#[tokio::test]
+async fn an_erasure_reaches_an_undelivered_cross_slot_child() {
+    let mut pair = cross_slot_pair(false).await;
+    let outcome = erase_across_files(&mut pair);
+    assert!(outcome.failures.is_empty(), "{outcome:?}");
+    assert_eq!(outcome.children.len(), 1, "{outcome:?}");
+    assert_eq!(
+        started_input(&pair.child_file, pair.child),
+        json!({ "_harvest_erased": true })
+    );
+    assert_eq!(
+        cross_slot_rows(&pair.path).len(),
+        1,
+        "the relay keeps its row"
+    );
+}
+
+/// A child that the relay has not created yet is not in its file. The
+/// erasure skips it, so the caller knows to erase again later.
+#[tokio::test]
+async fn an_erasure_skips_a_cross_slot_child_that_its_file_does_not_hold_yet() {
+    let (_dir, path) = temp_db();
+    let mut rt = claimed(&path);
+    rt.set_shard_router(Some(fleet_router()));
+    rt.set_fleet_occupancy(Some(Arc::new(NobodyElse(fleet_router()))));
+    let parent = rt.start_workflow("slot_pinned_parent", json!(1)).unwrap();
+    drive(&mut rt, parent).await;
+    let child = child_of(&rt, parent).expect("the parent records its child");
+    rt.terminate(parent, "operator stop").unwrap();
+    let (_target_dir, target_path) = temp_db();
+    let mut target = runtime(&target_path);
+    target.claim_shard(ShardId::new(0), "slot-00000").unwrap();
+
+    let (mut outcome, elsewhere) = rt
+        .erase_workflow_payloads_in_fleet(parent, "DSR-3")
+        .unwrap();
+    let entry = elsewhere.children.first().expect("the child is listed");
+    let (cascade, _) = target.erase_cross_slot_child(entry).unwrap();
+    entry.attach(&mut outcome, cascade);
+
+    assert!(outcome.children.is_empty(), "{outcome:?}");
+    let skip = outcome
+        .skipped_children
+        .iter()
+        .find(|skip| skip.execution_id == child.to_string())
+        .unwrap_or_else(|| panic!("the child is a skip: {outcome:?}"));
+    assert_eq!(skip.state, "PENDING_START");
+}
+
 /// With no fleet, a child of another slot fails its cycle closed. The
 /// parent records nothing and waits, as a Postgres worker with no pool for
 /// the target shard does. Its history holds only its start, so it has no

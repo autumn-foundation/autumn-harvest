@@ -93,6 +93,42 @@ pub fn child_ids(conn: &Connection, exec: ExecutionId) -> SqliteResult<Vec<Execu
         .collect()
 }
 
+/// The children that the history of `exec` names as started, in history
+/// order.
+///
+/// The relay deletes its row of a child in another file when it delivers
+/// the result. The history is append-only, so it still names that child.
+/// The id is not a payload field, so an erased history keeps it. The read
+/// takes the stored text, so no codec key is needed.
+pub fn started_child_ids(conn: &Connection, exec: ExecutionId) -> SqliteResult<Vec<ExecutionId>> {
+    let [started, detached] = autumn_harvest::erase::CHILD_START_EVENT_TYPES;
+    let mut stmt = conn.prepare_cached(
+        "SELECT json_extract(event_json, '$.data.child_id') FROM harvest_events \
+         WHERE exec_id = ?1 AND json_extract(event_json, '$.type') IN (?2, ?3) ORDER BY seq",
+    )?;
+    let ids = stmt.query_map(params![exec.to_string(), started, detached], |r| {
+        r.get::<_, Option<String>>(0)
+    })?;
+    let mut children = Vec::new();
+    for id in ids {
+        let id = id?.ok_or_else(|| SqliteError::corrupt("harvest_events.child_id"))?;
+        children.push(
+            id.parse()
+                .map_err(|_| SqliteError::corrupt("harvest_events.child_id"))?,
+        );
+    }
+    Ok(children)
+}
+
+/// `true` when the relay row of `child` still waits to create the child.
+pub fn relay_pending_start(conn: &Connection, child: &str) -> SqliteResult<bool> {
+    Ok(conn
+        .prepare_cached("SELECT status FROM harvest_cross_shard_children WHERE child_exec_id = ?1")?
+        .query_row(params![child], |r| r.get::<_, String>(0))
+        .optional()?
+        .is_some_and(|status| status == autumn_harvest::erase::RELAY_PENDING_START))
+}
+
 /// Tombstone the result and the search attributes of the summary of
 /// `exec`, as the Postgres `erase_execution_summary` does. The error text
 /// stays, as it does on the run row. Returns `false` when `exec` has no

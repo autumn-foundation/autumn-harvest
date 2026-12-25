@@ -2143,6 +2143,15 @@ starts in the file of its source. A fires row that names another slot is
 listed by `erase_workflow_payloads_in_fleet`, and the plugin erases that
 target in its own slot file. `erase_workflow_payloads` has no fleet, so it
 reports such a target as a failure that names the source.
+A child in another slot file is listed in the same way. Its relay row
+names it until the relay delivers its result and deletes the row. The
+history of the parent names it after that, because the history is
+append-only and the child id is not a payload field. The plugin erases each
+listed child in its own file with `erase_cross_slot_child`, through the
+front of another host when that host drives the file.
+`erase_workflow_payloads` reports such a child as a failure that names the
+child. So the erasure never omits a child, whether or not its result was
+delivered.
 A summarized run keeps no marker, as on Postgres. `list_external_handoffs` then serves the tombstone.
 The Postgres handoff row holds no input, so its event scrub covers it. A run
 that is not terminal, or that is under an active legal hold, is refused with
@@ -3140,11 +3149,21 @@ of the Postgres `cross_shard_child` module:
   relay pulls the terminal from the file of the child, so no wake is lost.
 - A failed step waits five seconds for each failure, up to thirty seconds,
   as on Postgres.
-- An erasure of the parent names each child that still has a row as a
-  failure, as a Postgres erasure with no pool for the target shard does.
-  The row and its spec stay. Postgres with a pool erases such a child on
-  its shard. Slot mode does not reach the file of the child yet, so erase
-  the child by its own id.
+- An erasure of the parent reaches each child in the file of its slot, as
+  a Postgres erasure with a pool reaches each shard. The relay row names a
+  child until the relay delivers its result. The history of the parent
+  names it after that. A child that the relay has not created yet is a
+  skip, so a retry reaches it. A file that the erasure cannot open, or a
+  host that does not answer, is a failure that names the child. A runtime
+  with no fleet reports each such child as a failure, as a Postgres erasure
+  with no pool does.
+- The relay row and its spec stay after the erasure. Postgres tombstones
+  the input of the spec once the shard of the child confirms the erasure.
+  This backend does not yet. The relay still needs the spec of a row that
+  waits for its start.
+- A purge removes the history of a parent. So an erasure of a purged parent
+  does not reach a child whose result was delivered, on either backend.
+  Erase that child by its own id.
 
 A runtime with no fleet cannot relay. The cycle of a child of another slot
 then fails closed with `SqliteError::ShardUnavailable`, and the run waits
