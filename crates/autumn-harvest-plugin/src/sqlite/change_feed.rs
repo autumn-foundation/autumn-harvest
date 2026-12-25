@@ -16,7 +16,8 @@
 //!   A fleet file closes when it is idle, so its end only detaches its hub.
 //! - A file that a driver of this process opens joins each stream before
 //!   the driver takes a command. A poll also joins each running file, so a
-//!   stream that starts during an open misses no file for long.
+//!   stream that starts during an open misses no file for long. A poll
+//!   keeps the hub of a file whose driver still starts.
 //! - A file that this process does not drive is polled. A poll reads the
 //!   size and the time of the file and its WAL. Only a change of these
 //!   reads the events table. The read counts the runs that gained an
@@ -123,19 +124,43 @@ impl FeedFiles {
         drop(hubs);
     }
 
-    /// Follow each driver of `running`, and leave each driver that ended.
-    pub(crate) fn reconcile(&self, running: &[(FleetDbKey, u64, HarvestSqlite)]) {
-        for (key, generation, handle) in running {
+    /// Follow each driver that runs in `live`, and leave each driver that
+    /// ended.
+    ///
+    /// A driver that starts joins its hub before its slot runs. So a hub of
+    /// a starting slot stays. A hub of a generation newer than the read
+    /// also stays: its start came after the read.
+    pub(crate) fn reconcile(&self, live: &LiveFiles) {
+        for (key, generation, handle) in &live.running {
             self.join(key, *generation, handle);
         }
-        let live: HashSet<(&FleetDbKey, u64)> = running
+        let alive: HashSet<(&FleetDbKey, u64)> = live
+            .running
             .iter()
             .map(|(key, generation, _)| (key, *generation))
+            .chain(
+                live.starting
+                    .iter()
+                    .map(|(key, generation)| (key, *generation)),
+            )
             .collect();
         let mut hubs = self.lock();
-        hubs.retain(|key, (generation, _)| live.contains(&(key, *generation)));
+        hubs.retain(|key, (generation, _)| {
+            *generation > live.newest || alive.contains(&(key, *generation))
+        });
         drop(hubs);
     }
+}
+
+/// The drivers of this process at one read of the fleet registry.
+pub struct LiveFiles {
+    /// Each file whose driver runs, with its start generation.
+    pub(crate) running: Vec<(FleetDbKey, u64, HarvestSqlite)>,
+    /// Each file whose driver starts now, with its start generation.
+    pub(crate) starting: Vec<(FleetDbKey, u64)>,
+    /// The newest start generation at the read. A later start takes a
+    /// higher one, and a generation never comes back.
+    pub(crate) newest: u64,
 }
 
 /// The size and the time of a file and of its WAL. A commit changes one
@@ -397,6 +422,7 @@ impl Watch {
         let mut ours_before: HashSet<PathBuf> = self
             .fleet
             .running_files()
+            .running
             .iter()
             .map(|(_, _, handle)| handle.path().to_path_buf())
             .collect();
@@ -405,9 +431,10 @@ impl Watch {
             let Some(files) = self.files.upgrade() else {
                 return;
             };
-            let running = self.fleet.running_files();
-            files.reconcile(&running);
+            let live = self.fleet.running_files();
+            files.reconcile(&live);
             drop(files);
+            let running = live.running;
             polls = polls.wrapping_add(1);
             if polls.is_multiple_of(LIST_EVERY) {
                 self.watched = self.fleet.change_watch_files().await;
@@ -455,5 +482,97 @@ impl Watch {
             self.take_control_over();
             self.signal.note_changes(changes.saturating_add(polled));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::driver::{Driver, Registry, Retention};
+    use super::super::handle::Catalog;
+    use super::*;
+
+    /// The generations of the hubs that `files` follows, by file.
+    fn joined(files: &FeedFiles) -> Vec<(FleetDbKey, u64)> {
+        let hubs = files.lock();
+        let mut joined: Vec<_> = hubs
+            .iter()
+            .map(|(key, (generation, _))| (key.clone(), *generation))
+            .collect();
+        drop(hubs);
+        joined.sort_by_key(|(_, generation)| *generation);
+        joined
+    }
+
+    /// A driver joins each stream before its slot runs. A poll in that
+    /// window keeps the hub, so no commit of the open goes unheard.
+    #[tokio::test]
+    async fn a_reconcile_keeps_the_hub_of_a_starting_driver() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let registry = Registry::empty();
+        let path = dir.path().join("t.harvest.db");
+        let runtime = Driver::open(&path, &registry).expect("open");
+        let retention = Arc::new(Retention::new(&registry.retention));
+        let driver = Driver::start(
+            runtime,
+            Duration::from_millis(20),
+            Arc::clone(&retention),
+            None,
+        );
+        let reader = SqliteReader::open(&path).expect("a reader");
+        let handle = HarvestSqlite::new(
+            driver.sender.clone(),
+            reader,
+            path,
+            Arc::new(Catalog::of(&registry)),
+            retention,
+            Arc::clone(&driver.hub),
+        );
+        let key = FleetDbKey::Slot(3);
+        let files = FeedFiles::new(Arc::new(WorkflowChangeSignal::default()));
+        files.join(&key, 4, &handle);
+
+        let starting = LiveFiles {
+            running: Vec::new(),
+            starting: vec![(key.clone(), 4)],
+            newest: 4,
+        };
+        files.reconcile(&starting);
+        assert_eq!(joined(&files), [(key.clone(), 4)], "the slot starts");
+
+        // The read came before the start took its generation.
+        let before = LiveFiles {
+            running: Vec::new(),
+            starting: Vec::new(),
+            newest: 3,
+        };
+        files.reconcile(&before);
+        assert_eq!(
+            joined(&files),
+            [(key.clone(), 4)],
+            "a read before the start"
+        );
+
+        let ended = LiveFiles {
+            running: Vec::new(),
+            starting: Vec::new(),
+            newest: 4,
+        };
+        files.reconcile(&ended);
+        assert_eq!(
+            joined(&files),
+            [] as [(FleetDbKey, u64); 0],
+            "the driver ended"
+        );
+
+        let running = LiveFiles {
+            running: vec![(key.clone(), 5, handle.clone())],
+            starting: Vec::new(),
+            newest: 5,
+        };
+        files.reconcile(&running);
+        assert_eq!(joined(&files), [(key, 5)], "the driver runs");
+        drop(files);
+        drop(handle);
+        driver.shutdown().await;
     }
 }
