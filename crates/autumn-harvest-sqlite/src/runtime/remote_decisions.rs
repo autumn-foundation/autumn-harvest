@@ -680,7 +680,14 @@ impl SqliteRuntime {
             Err(error) => return WireCycle::task_failed(error),
         };
         wire.frozen = frozen;
-        wire.runs = self.frozen_runs(&wire);
+        wire.runs = match self.frozen_runs(&wire) {
+            Ok(runs) => runs,
+            Err(error) => {
+                return WireCycle::task_failed(format!(
+                    "the remote decision could not resolve the types of its new runs: {error}"
+                ));
+            }
+        };
         if let Some(run) = local {
             wire.local = Some(boxed(|| self.run_remote_local(decided, run)).await);
         }
@@ -691,10 +698,16 @@ impl SqliteRuntime {
     /// this process registers. Each child of its commands counts, and so
     /// does the successor of a cross-type continue-as-new.
     ///
-    /// A run whose admission keys do not resolve gets none. The settle of
-    /// the driver then reads its own registry, and refuses the start as
-    /// this process would.
-    fn frozen_runs(&self, cycle: &WireCycle) -> Vec<FrozenRun> {
+    /// A run whose quota key is over its cap carries the refusal. The settle
+    /// of the driver then fails the start with the inline error. It never
+    /// reads its own registry for that run, which can lack the type or its
+    /// quota.
+    ///
+    /// # Errors
+    ///
+    /// Returns any other error of the key resolution. The decision then
+    /// fails, so no run starts with a type that this process did not freeze.
+    fn frozen_runs(&self, cycle: &WireCycle) -> SqliteResult<Vec<FrozenRun>> {
         let mut starts: Vec<(Option<ExecutionId>, &str, &Value)> = Vec::new();
         let commands = match &cycle.outcome {
             WireOutcome::Suspended { commands } => commands.as_slice(),
@@ -712,16 +725,17 @@ impl SqliteRuntime {
         {
             starts.push((None, target, input));
         }
-        starts
-            .into_iter()
-            .filter_map(|(child, name, input)| {
-                let policy = self.workflow_policies.get(name)?;
-                if !self.workflows.contains_key(name) {
-                    return None;
-                }
-                policy.freeze(child, name, input).ok()
-            })
-            .collect()
+        let mut runs = Vec::with_capacity(starts.len());
+        for (child, name, input) in starts {
+            // A type that this process does not register has nothing to freeze.
+            let Some(policy) = self.workflow_policies.get(name) else {
+                continue;
+            };
+            if self.workflows.contains_key(name) {
+                runs.push(policy.freeze(child, name, input)?);
+            }
+        }
+        Ok(runs)
     }
 
     /// The frozen defaults of each activity that `commands` schedule and

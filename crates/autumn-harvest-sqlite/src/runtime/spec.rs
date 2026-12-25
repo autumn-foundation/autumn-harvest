@@ -295,17 +295,19 @@ impl WorkflowPolicy {
     /// verdict carries it, so a driver of another build starts the run
     /// with these values.
     ///
+    /// A quota key over its cap gives a frozen refusal, not an error. The
+    /// start of the driver then fails with the inline error.
+    ///
     /// # Errors
     ///
-    /// Returns the error of [`AdmissionPolicy::run_keys`](super::admission::AdmissionPolicy)
-    /// for a key over its cap.
+    /// Returns any other error of the key resolution.
     pub(super) fn freeze(
         &self,
         child_id: Option<autumn_harvest::ExecutionId>,
         workflow_name: &str,
         input: &Value,
     ) -> SqliteResult<crate::remote_decision::FrozenRun> {
-        let keys = self.admission.run_keys(input)?;
+        let (keys, quota_key_refusal) = self.admission.frozen_keys(input)?;
         let millis = |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
         Ok(crate::remote_decision::FrozenRun {
             child_id,
@@ -322,6 +324,7 @@ impl WorkflowPolicy {
                 .quota
                 .as_ref()
                 .map(crate::remote_decision::FrozenQuota::of),
+            quota_key_refusal,
         })
     }
 

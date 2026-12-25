@@ -147,13 +147,16 @@ impl SqliteRuntime {
         {
             return Ok(Err(error.to_string()));
         }
+        // A frozen refusal of the quota key fails the run here, with the
+        // error of an inline refusal.
         let keys = match (&frozen, self.workflow_policies.get(target)) {
             (Some(run), _) => RunKeys::frozen(&run.admission()),
-            (None, Some(policy)) => match policy.admission().run_keys(input) {
-                Ok(keys) => keys,
-                Err(error) => return Ok(Err(error.to_string())),
-            },
-            (None, None) => RunKeys::default(),
+            (None, Some(policy)) => policy.admission().run_keys(input),
+            (None, None) => Ok(RunKeys::default()),
+        };
+        let keys = match keys {
+            Ok(keys) => keys,
+            Err(error) => return Ok(Err(error.to_string())),
         };
         Ok(Ok(Successor {
             workflow_name: target.to_owned(),
