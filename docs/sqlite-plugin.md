@@ -1972,8 +1972,9 @@ scrape recorder renders the gauge on neither backend.
 A remote verdict records what an inline cycle records. Each signal that it
 delivers records `harvest.signal.received`, and each update result that it
 commits records the update counters and duration, with the labels of the
-run. A remote start or a market publish that finds no rate token records
-`harvest.rate_limit.throttled{activity}`. An idle pass counts each activity
+run. A remote start that finds no rate token records
+`harvest.rate_limit.throttled{activity}`. So does a market publish that
+defers a task for a missing bucket that no declared rate fills. An idle pass counts each activity
 with a due task that waits for a token, as an idle Postgres poll does. Each
 pass samples the rate-limit gauges once per gauge interval. The files of
 one process share one board, so a gauge sums the tokens of a key over the
@@ -2159,6 +2160,11 @@ reads merge the files and name the diverged queues and pairs.
   worker reads its registry when the result comes back. A result of an
   older serving process carries no cap. The cap of the row then applies,
   and the registry of the driver fills a row with no cap.
+- The settle of a remote result commits the start of the attempt, the
+  refund of a short circuit and the last heartbeat in its finalize
+  transaction. A settle that fails writes none of them. The market keeps
+  the result and settles it again, so each one lands once. A Postgres
+  worker writes the start once, in the start transaction of its claim.
 - A live chunk of a remote activity reaches the stream of its run. Each
   heartbeat flush of the claim writes the waiting chunks to the market
   row. The driver of the file reads them at its next sync and hands each

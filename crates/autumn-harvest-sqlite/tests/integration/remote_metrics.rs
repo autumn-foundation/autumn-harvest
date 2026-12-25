@@ -4,9 +4,10 @@
 //! serving process. The driver settles each verdict, so it records what an
 //! inline cycle records. Each delivered signal records
 //! `harvest.signal.received`. Each committed update result records the
-//! update result counters and duration. A remote start that finds no rate token records
-//! `harvest.rate_limit.throttled{activity}`, as an inline claim does. The
-//! labels are those of the inline drive.
+//! update result counters and duration. A remote start that finds no rate
+//! token records `harvest.rate_limit.throttled{activity}`, as an inline
+//! claim does. So does a market publish that defers a task for a missing
+//! bucket. The labels are those of the inline drive.
 
 // The `#[workflow]` macro references its input param through expansion.
 #![allow(clippy::used_underscore_binding)]
@@ -52,8 +53,14 @@ async fn rm_pre_admitted(ctx: &WorkflowContext, _n: i64) -> Result<i64, String> 
 }
 
 /// A rate-limited activity of the `far` queue. Its bucket holds one token
-/// and refills one token in 4 s.
-#[activity(queue = "far", rate_limit_rps = 0.25, rate_limit_burst = 1.0)]
+/// and refills one token in 4 s. The bucket key is not the activity name,
+/// so a test can tell the two apart.
+#[activity(
+    queue = "far",
+    rate_limit_rps = 0.25,
+    rate_limit_burst = 1.0,
+    rate_limit_key = "rm_paced_bucket"
+)]
 async fn rm_paced(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n)
 }
@@ -151,6 +158,25 @@ fn decider() -> SqliteRuntime {
     let mut rt = SqliteRuntime::open_in_memory().unwrap();
     register(&mut rt);
     rt.set_worker_id("decider");
+    rt
+}
+
+/// The driver of the file at `path`, as [`driver_at`] makes it, but of a
+/// build that does not register [`rm_paced`].
+fn driver_without_paced(path: &Path, spy: &Arc<Spy>) -> SqliteRuntime {
+    let mut rt = SqliteRuntime::open(path).unwrap();
+    register(&mut rt);
+    rt.set_served_queues(Some(vec!["default".to_owned()]));
+    rt.set_decision_market(true);
+    rt.set_metrics(spy.clone());
+    rt
+}
+
+/// A serving process with no file of its own, which registers
+/// [`rm_paced`].
+fn decider_with_paced() -> SqliteRuntime {
+    let mut rt = decider();
+    rt.register_activity(&rm_paced_info());
     rt
 }
 
@@ -276,4 +302,40 @@ async fn a_remote_start_with_no_rate_token_records_a_throttle() {
         RemoteAdmit::Withdrawn
     );
     assert_eq!(spy.calls(), vec![Call::RateThrottled("rm_paced".into())]);
+}
+
+/// A market publish that defers a task records
+/// `harvest.rate_limit.throttled` once, with the activity name. The driver
+/// does not register the activity, so it knows no declared rate. The bucket
+/// of the frozen key is missing, so the task waits for a later check of the
+/// bucket. Inline twin:
+/// `control_metrics::a_task_with_no_rate_token_records_a_throttle`.
+#[tokio::test]
+async fn a_market_publish_that_defers_a_task_records_a_throttle() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p.db");
+    let spy = Arc::new(Spy::default());
+    let mut rt = driver_without_paced(&path, &spy);
+    let mut far = decider_with_paced();
+    let exec = rt
+        .start_workflow_with_options("rm_paced_flow", json!(1), StartOptions::new().queue(FAR))
+        .unwrap()
+        .exec_id;
+    decide_once(&mut rt, &mut far, exec).await;
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute("DELETE FROM harvest_rate_limit_buckets", [])
+        .unwrap();
+    spy.clear();
+
+    let tasks = rt.publish_remote_tasks(8).unwrap();
+    assert_eq!(tasks.len(), 0, "the task waits: {tasks:?}");
+    assert_eq!(spy.calls(), vec![Call::RateThrottled("rm_paced".into())]);
+
+    let tasks = rt.publish_remote_tasks(8).unwrap();
+    assert_eq!(tasks.len(), 0, "{tasks:?}");
+    assert_eq!(
+        spy.calls(),
+        vec![Call::RateThrottled("rm_paced".into())],
+        "a deferred task is not due again before its next check"
+    );
 }

@@ -2671,6 +2671,36 @@ in `sqlite_plugin_processes`, and in the SQLite `integration` suite
 `an_idle_pass_records_a_throttle_for_each_due_task_with_no_token` and
 `a_relayed_batch_hands_each_chunk_once_and_in_order`.
 
+**A cross-slot child with an oversized quota key fails its parent, with the
+Postgres text.** A child in another slot file with a quota key over its cap
+wrote its relay row, and the relay retried the start forever. The parent
+file now checks the key before it writes the row, as Postgres checks it on
+the parent shard. So the parent fails at once. The failure of a child or of
+a cross-type successor now has the Postgres text, which names the type and
+the `QuotaKey` kind. An inline batch that schedules an activity now clears
+the quota that an earlier remote decider stored on the run. So a remote
+start then reads the LLM caps of the driver, as an inline claim does. A
+market publish that defers a task records its throttle, and a test now
+proves it. Tests in the SQLite `integration` suite:
+`a_cross_slot_child_with_an_oversized_quota_key_fails_the_parent`, the
+`remote_frozen_refusals` module,
+`a_step_of_an_inline_cycle_reads_the_caps_of_the_driver_not_of_an_earlier_decider`
+and `a_market_publish_that_defers_a_task_records_a_throttle`. The runtime
+tests of `rate_gauges` cover the sum of the gauge board. The Postgres twin
+is `a_cross_shard_child_with_an_oversized_quota_key_fails_the_parent`.
+
+**A remote result that settles again starts and refunds once.** The
+settle of a remote activity result committed the start of the attempt
+before its finalize. A finalize that failed left the task `RUNNING`, and the
+market settled the same result again. Each try then added one more
+`ActivityStarted`, and a short circuit gave back its rate token once more.
+The start, the refund and the last heartbeat now commit in the finalize
+transaction. A Postgres worker writes the start once, in the start
+transaction of its claim, and never settles one claim twice. Tests in the
+SQLite `integration` suite:
+`a_short_circuit_settle_that_fails_twice_starts_and_refunds_once` and
+`a_completion_settle_that_fails_twice_starts_once`.
+
 **A direct children read on Postgres drops the relay row of a started
 child.** The relay creates a child on its target shard before it marks the
 relay row. A direct read applies the status filter, the cursor and the page

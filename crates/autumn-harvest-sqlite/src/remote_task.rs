@@ -805,11 +805,11 @@ pub(crate) fn run_facts(conn: &Connection, exec_id: ExecutionId) -> SqliteResult
 }
 
 /// Store the quota of the type of `exec`, as the decider of a remote batch
-/// registers it.
+/// registers it. `None` clears the stored quota.
 ///
 /// A remote start of the run then reads its LLM caps from it, see
-/// [`frozen_run_quota`]. A row that already holds the same quota is not
-/// written again.
+/// [`frozen_run_quota`]. With no stored quota it reads the registry of the
+/// driver. A row that already holds the same value is not written again.
 ///
 /// # Errors
 ///
@@ -817,9 +817,9 @@ pub(crate) fn run_facts(conn: &Connection, exec_id: ExecutionId) -> SqliteResult
 pub(crate) fn freeze_run_quota(
     conn: &Connection,
     exec_id: ExecutionId,
-    quota: &crate::remote_decision::FrozenRunQuota,
+    quota: Option<&crate::remote_decision::FrozenRunQuota>,
 ) -> SqliteResult<()> {
-    let json = serde_json::to_string(quota)?;
+    let json = quota.map(serde_json::to_string).transpose()?;
     conn.prepare_cached(
         "UPDATE harvest_executions SET frozen_quota_json = ?2 \
          WHERE exec_id = ?1 AND frozen_quota_json IS NOT ?2",

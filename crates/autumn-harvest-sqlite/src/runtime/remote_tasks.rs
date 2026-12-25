@@ -142,7 +142,9 @@ impl SqliteRuntime {
     /// publish hands it out again. An admitted task records its start time,
     /// and the admission carries the LLM budget of the run. The spend comes
     /// from the ledger of this file. The caps come from the quota that the
-    /// decider of the run froze, else from the registry of this process. A second call
+    /// decider of the run froze, else from the registry of this process. The
+    /// last batch of the run that scheduled an activity sets that quota. An
+    /// inline batch clears it. A second call
     /// for the same claim admits it again with the same start time, so a
     /// lost market write repeats nothing.
     ///

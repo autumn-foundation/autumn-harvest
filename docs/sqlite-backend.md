@@ -1074,8 +1074,12 @@ policy, the SLA, the input cap, the resolved concurrency and quota keys and
 the quota caps. So a driver that does not register the type starts the run
 with the values of the decider. A quota key over its cap travels as a
 refusal, so the settle fails the start with the error of an inline start.
-An inline child with such a key fails its parent, as on Postgres. A
-cross-slot child carries the frozen admission to its target file. A type that neither the decider nor the
+A child with such a key fails its parent, as on Postgres. That holds for a
+child in another slot file too. The file of the parent checks the key
+before it writes the relay row, as Postgres checks it on the parent shard.
+The failure text is the Postgres text, which names the type of the refused
+run and the `QuotaKey` kind. A cross-slot child carries the frozen
+admission to its target file. A type that neither the decider nor the
 driver registers fails the start, as on Postgres. A cancel seal counts a
 task row with frozen defaults as a registered activity, so it records
 `CancelSealed`. A fork override of an activity reads the result cap from
@@ -1733,7 +1737,9 @@ records `harvest.rate_limit.throttled{activity}` after the commit.
 
 A remote start that finds no rate token records
 `harvest.rate_limit.throttled{activity}` too, after the commit of its
-deferral. So does a publish of the task market that defers a task. An idle
+deferral. So does a publish of the task market that defers a task. A
+publish takes no token, so it defers a task only for a missing bucket that
+no declared rate fills. An idle
 pass counts `harvest.rate_limit.throttled` once for each activity with a due
 `PENDING` task of a served queue whose bucket holds no token, as an idle
 Postgres poll does. A deferral moves the run time of its task, so a pass
@@ -4007,10 +4013,12 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   `FailFast` breaker fails it with `CircuitOpen`. Either short circuit
   gives back the rate token. The body sees the LLM budget that the file
   read at the admission. The spend comes from the ledger of the file. The
-  caps come from the quota that the decider of the run froze on the run
-  with its last remote batch. A run with no frozen quota reads the
-  registry of the driver. So a child type that only the decider registers
-  keeps its LLM caps. Its LLM calls go to the ledger of the run with
+  caps come from the quota of the decider of the last batch of the run
+  that scheduled an activity. A remote batch stores the quota of its
+  decider on the run. An inline batch clears it, so the start reads the
+  registry of the driver, as an inline claim does. So a child type that
+  only the decider registers keeps its LLM caps, and a run that the driver
+  decides again keeps no caps of an earlier decider. Its LLM calls go to the ledger of the run with
   the completion. It runs in the scope of its file, so
   `HarvestTenant::current()` names the slot. A decision runs in the scope
   of the file of its run too, so a local activity of a remote cycle sees

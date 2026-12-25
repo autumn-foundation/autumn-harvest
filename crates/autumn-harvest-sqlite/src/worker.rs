@@ -227,8 +227,14 @@ pub async fn drain_ready(
             ticket.finish_and_record(AttemptOutcome::RetryableFailure, owner.metrics.as_ref());
             record_timed_out_attempt(owner.recorder(), &task, elapsed, TimeoutType::Heartbeat);
             let finalize_now = failure_now();
-            let settled =
-                finalize_silent_attempt(conn, exec_id, &task, max_attempts, now, finalize_now)?;
+            let settled = finalize_silent_attempt(
+                conn,
+                exec_id,
+                &task,
+                max_attempts,
+                (now, finalize_now),
+                Opening::Inline,
+            )?;
             record_retry(owner.metrics.as_ref(), &task, settled);
             if settled.produced() {
                 produced = true;
@@ -302,7 +308,7 @@ pub async fn drain_ready(
             (now, finalize_now, elapsed, failure_now),
             result,
             &llm_calls,
-            staged_writes,
+            (staged_writes, Opening::Inline),
         )
         .await?;
         record_retry(owner.metrics.as_ref(), &task, settled);
@@ -524,28 +530,44 @@ pub fn remote_task_bound(task: &crate::remote_task::RemoteTask, now: i64) -> Opt
     passed_bound(&task.to_claimed(), now)
 }
 
-/// Read the task of the remote claim of `result`, and commit its start and
-/// its last heartbeat. `None` when the claim is no longer current.
+/// How the finalize transaction of one attempt opens.
 ///
-/// A sync function, so no transaction lives across an await.
-fn start_remote(
-    conn: &mut Connection,
-    result: &crate::remote_task::RemoteResult,
-    now: i64,
-) -> SqliteResult<Option<(ExecutionId, ClaimedTask)>> {
-    let tx = conn.transaction()?;
-    let Some((exec_id, task)) = crate::remote_task::fenced(&tx, &result.key())? else {
-        return Ok(None);
-    };
-    if result.short_circuit {
-        refund_remote_token(&tx, &task, now)?;
+/// An inline attempt committed its start before its body. A remote attempt
+/// commits its start, the refund of a short circuit and its last heartbeat
+/// in the finalize transaction. So a settle that fails writes none of them,
+/// and a retry of the same result writes each one once.
+#[derive(Clone, Copy)]
+enum Opening<'a> {
+    /// The claim must still be current. Nothing else is written.
+    Inline,
+    /// The remote claim of `result` must still be current. `now` is the
+    /// clock of the refund.
+    Remote {
+        result: &'a crate::remote_task::RemoteResult,
+        now: i64,
+    },
+}
+
+impl Opening<'_> {
+    /// Check the claim of `task` in the transaction `tx`, and write the
+    /// first steps of the finalize. Returns `false` when the claim is no
+    /// longer current. Then nothing is written.
+    fn open(self, tx: &Connection, task: &ClaimedTask) -> SqliteResult<bool> {
+        let Self::Remote { result, now } = self else {
+            return queue::claim_is_current(tx, &task.task_id, task.attempt);
+        };
+        let Some((exec_id, stored)) = crate::remote_task::fenced(tx, &result.key())? else {
+            return Ok(false);
+        };
+        if result.short_circuit {
+            refund_remote_token(tx, &stored, now)?;
+        }
+        append_start(tx, exec_id, &stored, &result.worker_id)?;
+        if let Some(details) = &result.heartbeat {
+            queue::record_heartbeat(tx, &stored.task_id, details)?;
+        }
+        Ok(true)
     }
-    append_start(&tx, exec_id, &task, &result.worker_id)?;
-    if let Some(details) = &result.heartbeat {
-        queue::record_heartbeat(&tx, &task.task_id, details)?;
-    }
-    tx.commit()?;
-    Ok(Some((exec_id, task)))
 }
 
 /// Finalize the result of a remote attempt in the file of `conn`.
@@ -553,10 +575,12 @@ fn start_remote(
 /// The steps are those of an inline attempt after its body. The fence comes
 /// first: the task must be `RUNNING` as a remote task, at the attempt and
 /// the reclaim count of the result. A result of any other claim changes
-/// nothing. The start of the attempt, with the worker of the result, and
-/// its last heartbeat commit in one transaction. Then a silent attempt
-/// times out with `Heartbeat`, an overrun times out, and any other result
-/// takes the normal finalize. The finalize checks the claim again.
+/// nothing. A silent attempt times out with `Heartbeat`, an overrun times
+/// out, and any other result takes the normal finalize. The finalize checks
+/// the fence again. The start of the attempt, with the worker of the
+/// result, and its last heartbeat commit in the finalize transaction, see
+/// [`Opening`]. So the market can settle a result again after a failed
+/// settle, and the start and the refund land once.
 ///
 /// `store` is the payload store of the result writer. `failure_now` is the
 /// clock of the runtime. Returns the run of the task when the claim was
@@ -577,8 +601,12 @@ pub async fn apply_remote(
     if let Some(until) = result.deferred_until {
         return defer_remote(conn, result, until, failure_now());
     }
-    let Some((exec_id, mut task)) = start_remote(conn, result, failure_now())? else {
+    let Some((exec_id, mut task)) = crate::remote_task::fenced(conn, &result.key())? else {
         return Ok(None);
+    };
+    let opening = Opening::Remote {
+        result,
+        now: failure_now(),
     };
     // The serving process ran the body, so its cap wins, as inline.
     let registered = activities.get(&task.name).map(|spec| &spec.dispatch);
@@ -591,13 +619,14 @@ pub async fn apply_remote(
     };
     let now = failure_now();
     if result.silent {
-        let settled = finalize_silent_attempt(conn, exec_id, &task, max_attempts, now, now)?;
+        let settled =
+            finalize_silent_attempt(conn, exec_id, &task, max_attempts, (now, now), opening)?;
         record_retry(local.metrics, &task, settled);
         return Ok(Some(exec_id));
     }
     let elapsed = std::time::Duration::from_millis(result.elapsed_ms);
     if let Some(timeout) = post_body_timeout(elapsed, &task, now) {
-        finalize_activity_timeout(conn, exec_id, &task, timeout)?;
+        finalize_timeout_opened(conn, exec_id, &task, timeout, opening)?;
         return Ok(Some(exec_id));
     }
     let llm_calls: Vec<LlmCall> = result.llm_calls.iter().map(LlmCall::from).collect();
@@ -620,7 +649,7 @@ pub async fn apply_remote(
         (now, now, elapsed, failure_now),
         result.outcome.clone(),
         &llm_calls,
-        staged_writes,
+        (staged_writes, opening),
     )
     .await?;
     record_retry(local.metrics, &task, settled);
@@ -2594,11 +2623,10 @@ pub fn finalize_activity_result(
         exec_id,
         task,
         max_attempts,
-        now,
-        failure_now,
+        (now, failure_now),
         result,
         llm_calls,
-        staged_writes,
+        (staged_writes, Opening::Inline),
     )
     .map(Finalized::produced)
 }
@@ -2628,16 +2656,15 @@ fn finalize_attempt(
     exec_id: ExecutionId,
     task: &ClaimedTask,
     max_attempts: u32,
-    now: i64,
-    failure_now: i64,
+    (now, failure_now): (i64, i64),
     result: Result<serde_json::Value, String>,
     llm_calls: &[LlmCall],
-    staged_writes: Option<StagedWrites>,
+    (staged_writes, opening): (Option<StagedWrites>, Opening<'_>),
 ) -> SqliteResult<Finalized> {
     let tx = conn.transaction()?;
     // A result whose claim is lost writes nothing, not even its attempt row.
     // An operator fail-now has then recorded the one terminal event.
-    if !queue::claim_is_current(&tx, &task.task_id, task.attempt)? {
+    if !opening.open(&tx, task)? {
         return Ok(Finalized::Quiet);
     }
     let settled = finalize_within_tx_with_writes(
@@ -2740,7 +2767,7 @@ async fn finalize_body_result(
     clock: BodyClock<'_>,
     result: Result<Value, String>,
     llm_calls: &[LlmCall],
-    staged_writes: Option<StagedWrites>,
+    (staged_writes, opening): (Option<StagedWrites>, Opening<'_>),
 ) -> SqliteResult<Finalized> {
     let (now, mut finalize_now, elapsed, failure_now) = clock;
     let uploads = store.is_some() && task.result_writer && result.is_ok();
@@ -2750,7 +2777,7 @@ async fn finalize_body_result(
         finalize_now = failure_now();
         let attempt = elapsed.saturating_add(upload_started.elapsed());
         if let Some(timeout) = post_body_timeout(attempt, task, finalize_now) {
-            finalize_activity_timeout(conn, exec_id, task, timeout)?;
+            finalize_timeout_opened(conn, exec_id, task, timeout, opening)?;
             return Ok(Finalized::Terminal);
         }
     }
@@ -2762,7 +2789,7 @@ async fn finalize_body_result(
             finalize_now,
             &stored,
             llm_calls,
-            staged_writes,
+            (staged_writes, opening),
         )
         .map(Finalized::from_terminal),
         None => finalize_attempt(
@@ -2770,11 +2797,10 @@ async fn finalize_body_result(
             exec_id,
             task,
             max_attempts,
-            now,
-            finalize_now,
+            (now, finalize_now),
             result,
             llm_calls,
-            staged_writes,
+            (staged_writes, opening),
         ),
     }
 }
@@ -2854,10 +2880,10 @@ fn finalize_stored_result(
     failure_now: i64,
     stored: &StoredResult,
     llm_calls: &[LlmCall],
-    staged_writes: Option<StagedWrites>,
+    (staged_writes, opening): (Option<StagedWrites>, Opening<'_>),
 ) -> SqliteResult<bool> {
     let tx = conn.transaction()?;
-    if !queue::claim_is_current(&tx, &task.task_id, task.attempt)? {
+    if !opening.open(&tx, task)? {
         return Ok(false);
     }
     let output = stored.to_recorded_value();
@@ -3374,10 +3400,22 @@ pub fn finalize_activity_timeout(
     task: &ClaimedTask,
     timeout_type: TimeoutType,
 ) -> SqliteResult<()> {
+    finalize_timeout_opened(conn, exec_id, task, timeout_type, Opening::Inline)
+}
+
+/// [`finalize_activity_timeout`], with the first steps of `opening` in the
+/// same transaction.
+fn finalize_timeout_opened(
+    conn: &mut Connection,
+    exec_id: ExecutionId,
+    task: &ClaimedTask,
+    timeout_type: TimeoutType,
+    opening: Opening<'_>,
+) -> SqliteResult<()> {
     let tx = conn.transaction()?;
     // A timeout of a lost claim writes nothing, as in
     // [`finalize_attempt`].
-    if !queue::claim_is_current(&tx, &task.task_id, task.attempt)? {
+    if !opening.open(&tx, task)? {
         return Ok(());
     }
     finalize_timeout_within_tx(&tx, exec_id, task, timeout_type)?;
@@ -3434,13 +3472,13 @@ fn finalize_silent_attempt(
     exec_id: ExecutionId,
     task: &ClaimedTask,
     max_attempts: u32,
-    now: i64,
-    failure_now: i64,
+    (now, failure_now): (i64, i64),
+    opening: Opening<'_>,
 ) -> SqliteResult<Finalized> {
     let tx = conn.transaction()?;
     // A silent attempt of a lost claim writes nothing, as in
     // [`finalize_attempt`].
-    if !queue::claim_is_current(&tx, &task.task_id, task.attempt)? {
+    if !opening.open(&tx, task)? {
         return Ok(Finalized::Quiet);
     }
     let error = heartbeat_timeout_error(&task.name);

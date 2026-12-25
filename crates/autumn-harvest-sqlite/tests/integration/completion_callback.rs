@@ -370,6 +370,9 @@ impl Warnings {
             .with_ansi(false)
             .finish();
         let guard = tracing::subscriber::set_default(subscriber);
+        // Another test thread can cache a callsite interest that leaves this
+        // subscriber out. A rebuild after the set makes each callsite ask it.
+        tracing::callsite::rebuild_interest_cache();
         (warnings, guard)
     }
 

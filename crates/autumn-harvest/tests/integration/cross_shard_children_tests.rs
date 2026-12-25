@@ -298,6 +298,41 @@ fn detaching_echo_parent<'a>(
     })
 }
 
+/// A child whose quota key is the tenant of its input.
+fn keyed_child<'a>(
+    _ctx: &'a WorkflowContext,
+    input: Value,
+) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>> {
+    Box::pin(async move { Ok(input) })
+}
+
+/// Awaits one `keyed_child` pinned to a shard that is not the parent's. Its
+/// tenant is one byte over the quota key cap.
+fn oversized_key_parent<'a>(
+    ctx: &'a WorkflowContext,
+    _input: Value,
+) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>> {
+    Box::pin(async move {
+        let cap = usize::try_from(autumn_harvest::quota::MAX_QUOTA_KEY_BYTES).expect("small");
+        ctx.spawn_child_workflow_raw_placed(
+            "keyed_child",
+            json!({ "tenant": "k".repeat(cap + 1) }),
+            &ChildPlacement::Shard(ShardId::new(2)),
+        )
+        .await
+        .map_err(|e| e.to_string())
+    })
+}
+
+/// The info of [`keyed_child`], with a quota on the tenant of its input.
+fn keyed_child_info() -> WorkflowInfo {
+    let mut info = wf_info("keyed_child", keyed_child);
+    info.quota = Some(
+        autumn_harvest::quota::QuotaPolicy::new("input.tenant").with_max_active_executions(1000),
+    );
+    info
+}
+
 fn wf_info(name: &'static str, handler: autumn_harvest::info::WorkflowHandlerFn) -> WorkflowInfo {
     WorkflowInfo {
         mcp_hints: autumn_harvest::McpHints::DEFAULT,
@@ -337,6 +372,8 @@ fn all_workflows() -> Vec<WorkflowInfo> {
         wf_info("typed_failure_parent", typed_failure_parent),
         wf_info("child_detaching_echo", child_detaching_echo),
         wf_info("detaching_echo_parent", detaching_echo_parent),
+        keyed_child_info(),
+        wf_info("oversized_key_parent", oversized_key_parent),
     ]
 }
 
@@ -2525,6 +2562,75 @@ async fn the_parents_decision_transaction_never_touches_the_target_shard() {
     );
     worker.shutdown();
     let _ = handle.await;
+}
+
+/// A child pinned to another shard with a quota key over its cap fails its
+/// parent. The parent shard refuses the cross-shard spec, so it writes no
+/// outbox row and no `ChildWorkflowStarted`. The error names the child
+/// type and the `QuotaKey` payload kind. SQLite twin:
+/// `shard_identity::a_cross_slot_child_with_an_oversized_quota_key_fails_the_parent`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cross_shard_child_with_an_oversized_quota_key_fails_the_parent() {
+    let (urls, _container) = setup_shard_databases(&SHARDS).await;
+    let sharded = build_sharded_pool(&urls);
+    install_globals(&router_for(&SHARDS), &sharded);
+
+    let worker = build_worker(&sharded, "w-oversized-key");
+    let default_pool = sharded
+        .exact_pool_for(ShardId::new(PARENT_SHARD))
+        .expect("shard 0 pool")
+        .clone();
+    let runner = Arc::clone(&worker);
+    let handle = tokio::spawn(async move { runner.run(&default_pool).await });
+
+    let parent = start_parent(&sharded, "oversized_key_parent", "oversized-key-1").await;
+    assert!(
+        wait_for_state(
+            &sharded,
+            PARENT_SHARD,
+            parent,
+            "FAILED",
+            Duration::from_secs(60)
+        )
+        .await,
+        "the parent fails"
+    );
+    worker.shutdown();
+    let _ = handle.await;
+
+    let cap = autumn_harvest::quota::MAX_QUOTA_KEY_BYTES;
+    let expected = autumn_harvest::HarvestError::PayloadTooLarge {
+        kind: autumn_harvest::error::PayloadKind::QuotaKey,
+        observed_bytes: cap + 1,
+        cap_bytes: cap,
+        workflow_type: "keyed_child".to_owned(),
+        activity_name: None,
+    }
+    .to_string();
+    let mut conn = shard_conn(&sharded, PARENT_SHARD).await;
+    let history = autumn_harvest::store::load_history(&mut conn, parent)
+        .await
+        .expect("history load");
+    drop(conn);
+    assert!(
+        history.events.iter().any(
+            |e| matches!(e, WorkflowEvent::WorkflowFailed { error, .. } if error.contains(&expected))
+        ),
+        "the parent fails with {expected:?}: {:?}",
+        history.events
+    );
+    assert_eq!(
+        started_child_ids(&sharded, PARENT_SHARD, parent).await,
+        Vec::<ExecutionId>::new(),
+        "a refused child start records no ChildWorkflowStarted"
+    );
+    for shard in SHARDS {
+        assert_eq!(
+            outbox_count(&sharded, shard).await,
+            0,
+            "a refused child start writes no cross-shard row on shard {shard}"
+        );
+    }
 }
 
 // ── AC3: no lost wake across a crash ─────────────────────────────────────────

@@ -148,7 +148,8 @@ impl SqliteRuntime {
             return Ok(Err(error.to_string()));
         }
         // A frozen refusal of the quota key fails the run here, with the
-        // error of an inline refusal.
+        // error of an inline refusal. The text is the Postgres one, which
+        // names the target type.
         let keys = match (&frozen, self.workflow_policies.get(target)) {
             (Some(run), _) => RunKeys::frozen(&run.admission()),
             (None, Some(policy)) => policy.admission().run_keys(input),
@@ -156,7 +157,11 @@ impl SqliteRuntime {
         };
         let keys = match keys {
             Ok(keys) => keys,
-            Err(error) => return Ok(Err(error.to_string())),
+            Err(error) => {
+                return Ok(Err(
+                    super::admission::named_refusal(error, target).to_string()
+                ));
+            }
         };
         Ok(Ok(Successor {
             workflow_name: target.to_owned(),

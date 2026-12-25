@@ -161,3 +161,62 @@ impl SqliteRuntime {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::{FileReads, RateGaugeBoard};
+
+    /// The reads of one file, from `(key, tokens, refill rate)` rows.
+    fn reads(rows: &[(&str, f64, f64)]) -> FileReads {
+        rows.iter()
+            .map(|(key, tokens, rate)| ((*key).to_owned(), (*tokens, *rate)))
+            .collect()
+    }
+
+    /// The rows that a post returns, from `(key, tokens, refill rate)`.
+    fn rows(rows: &[(&str, f64, f64)]) -> Vec<(String, f64, f64)> {
+        rows.iter()
+            .map(|(key, tokens, rate)| ((*key).to_owned(), *tokens, *rate))
+            .collect()
+    }
+
+    /// A post sums the tokens of a key over the files of the board and
+    /// takes the largest refill rate. A new read of a file replaces its
+    /// old read, so a key that the file no longer reads leaves the board.
+    #[test]
+    fn a_board_sums_the_tokens_of_a_key_and_takes_the_largest_refill_rate() {
+        let board = Arc::new(RateGaugeBoard::default());
+        let first = board.seat();
+        let second = board.seat();
+        assert_eq!(
+            board.post(first.id, reads(&[("k", 1.5, 2.0), ("only", 1.0, 1.0)])),
+            rows(&[("k", 1.5, 2.0), ("only", 1.0, 1.0)])
+        );
+        assert_eq!(
+            board.post(second.id, reads(&[("k", 2.0, 0.5)])),
+            rows(&[("k", 3.5, 2.0), ("only", 1.0, 1.0)])
+        );
+        assert_eq!(
+            board.post(first.id, reads(&[("k", 0.5, 1.0)])),
+            rows(&[("k", 2.5, 1.0)])
+        );
+    }
+
+    /// A dropped seat takes the reads of its file off the board. So a
+    /// closed file adds no stale tokens and no stale refill rate.
+    #[test]
+    fn a_dropped_seat_takes_its_reads_off_the_board() {
+        let board = Arc::new(RateGaugeBoard::default());
+        let first = board.seat();
+        let second = board.seat();
+        board.post(first.id, reads(&[("k", 1.0, 3.0)]));
+        board.post(second.id, reads(&[("k", 2.0, 1.0)]));
+        drop(first);
+        assert_eq!(
+            board.post(second.id, reads(&[("k", 2.0, 1.0)])),
+            rows(&[("k", 2.0, 1.0)])
+        );
+    }
+}

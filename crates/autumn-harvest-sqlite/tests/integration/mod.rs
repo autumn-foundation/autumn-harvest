@@ -104,6 +104,7 @@ mod remote_frozen_wins;
 mod remote_llm_budget;
 mod remote_metrics;
 mod remote_progress;
+mod remote_settle_retry;
 mod remote_task_timeout;
 mod remote_tasks;
 mod reopen_consistency;
