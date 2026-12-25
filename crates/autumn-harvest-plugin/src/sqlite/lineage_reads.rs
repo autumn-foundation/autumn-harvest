@@ -31,7 +31,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use super::api::ApiState;
-use super::fanout::ShardFile;
+use super::fanout::{OwnerWatch, ShardFile};
 use super::front::Forward;
 use super::{HarvestSqlite, HarvestSqliteError};
 use crate::lineage::{
@@ -113,12 +113,18 @@ impl Forward for ProbeLineage {
 /// Send `op` to each file of the lineage fan-out, in ascending shard order.
 /// Each answer carries the shard of its file. A slot with no file gives the
 /// answer of a missing file.
+///
+/// `owners` is the watch of the whole walk. A host that stayed silent at an
+/// earlier level fails at once here, so a host that is down costs one
+/// deadline for the walk.
 async fn each_file<W: Forward + Clone + Sync>(
     state: &ApiState,
+    owners: &mut OwnerWatch,
     op: &W,
 ) -> Vec<(i32, Result<W::Output, String>)> {
     let mut answers = Vec::new();
-    let mut files = super::fanout::lineage_files(state);
+    let watch = std::mem::replace(owners, OwnerWatch::new());
+    let mut files = super::fanout::lineage_files(state, watch);
     while let Some(ShardFile { shard_id, file }) = files.next().await {
         let answer = match file {
             Ok(Some(handle)) => handle.forward(op.clone()).await,
@@ -127,6 +133,7 @@ async fn each_file<W: Forward + Clone + Sync>(
         };
         answers.push((shard_id, answer.map_err(|error| error.to_string())));
     }
+    *owners = files.into_owners();
     answers
 }
 
@@ -269,6 +276,7 @@ pub(super) struct Descendants {
 /// Walk the descendants of `root`. See [`Descendants`].
 pub(super) async fn descendants(state: &ApiState, root: ExecutionId, max_depth: u8) -> Descendants {
     let mut tally = Tally::default();
+    let mut owners = OwnerWatch::new();
     let mut rows = Vec::new();
     let mut seen = HashSet::from([root]);
     let mut frontier = vec![root];
@@ -282,7 +290,7 @@ pub(super) async fn descendants(state: &ApiState, root: ExecutionId, max_depth: 
         };
         let mut next = Vec::new();
         let mut pending = Vec::new();
-        for (shard_id, level) in tally.absorb(each_file(state, &op).await) {
+        for (shard_id, level) in tally.absorb(each_file(state, &mut owners, &op).await) {
             for child in level.children {
                 // A corrupt parent link can form a cycle. Each run counts once.
                 if seen.insert(child.exec_id) {
@@ -313,6 +321,7 @@ pub(super) async fn lineage_report(
     limits: LineageLimits,
 ) -> LineageTreeReport {
     let mut tally = Tally::default();
+    let mut owners = OwnerWatch::new();
     let mut walk = LineageWalk::new(root.exec_id, limits);
     let mut frontier = vec![root.exec_id.as_uuid()];
     for depth in 1..=limits.max_depth {
@@ -329,7 +338,7 @@ pub(super) async fn lineage_report(
         let mut rows = Vec::new();
         let mut pending = Vec::new();
         let mut saturated = false;
-        for (shard_id, level) in tally.absorb(each_file(state, &op).await) {
+        for (shard_id, level) in tally.absorb(each_file(state, &mut owners, &op).await) {
             saturated |= level.children.len() >= window;
             rows.extend(
                 level
@@ -356,7 +365,7 @@ pub(super) async fn lineage_report(
             parents: frontier.into_iter().map(ExecutionId::from_uuid).collect(),
         };
         let with_children: Vec<uuid::Uuid> = tally
-            .absorb(each_file(state, &op).await)
+            .absorb(each_file(state, &mut owners, &op).await)
             .into_iter()
             .flat_map(|(_, parents)| parents)
             .map(|parent| parent.as_uuid())

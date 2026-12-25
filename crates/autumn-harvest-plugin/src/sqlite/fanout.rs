@@ -11,10 +11,13 @@
 //! ```
 //!
 //! A request that a tenant route or a slot route scopes to one file reads
-//! that file only. A slot with no file holds no row, so a read counts it as
-//! read. A read never creates a slot file. A slot that this process cannot
-//! open, such as a slot of another host, is an unavailable shard. A fan-out
-//! read then answers `partial`, as on Postgres.
+//! that file only. On a standby process a sibling drives the control file.
+//! A fan-out that reaches the owner of each slot then reads the control
+//! file through that driver, with the front handle of the relay. A slot
+//! with no file holds no row, so a read counts it as read. A read never
+//! creates a slot file. A slot that this process cannot open, such as a
+//! slot of another host, is an unavailable shard. A fan-out read then
+//! answers `partial`, as on Postgres.
 //!
 //! An admin write with no shard scope, such as a queue pause, reaches each
 //! file. A write that leaves a hold or a setting, such as a pause or a
@@ -28,7 +31,9 @@
 //!
 //! A forward that no driver claims before its deadline marks its slot as
 //! silent. The fan-out then fails each later slot of the same owner host at
-//! once. So a host that is down costs one deadline, not one for each slot:
+//! once. So a host that is down costs one deadline, not one for each slot.
+//! A lineage read keeps one watch for all its levels, so a host that is
+//! down costs one deadline for the whole walk:
 //!
 //! ```text
 //! slot of host b ──► forward ──► no claim in 10 s ──► failed shard
@@ -242,6 +247,11 @@ pub(super) struct FanOut<'a> {
 }
 
 impl FanOut<'_> {
+    /// The owner watch of this fan-out, for the next fan-out of one read.
+    pub(super) fn into_owners(self) -> OwnerWatch {
+        self.owners
+    }
+
     /// The next file, or `None` after the last one.
     pub(super) async fn next(&mut self) -> Option<ShardFile> {
         for shard_id in self.shards.by_ref() {
@@ -253,7 +263,7 @@ impl FanOut<'_> {
                         if let Some(key) = opened {
                             self.own.push_back((shard_id, key));
                         }
-                        let file = self.or_owner(file).await;
+                        let file = self.or_owner(shard_id, file).await;
                         return Some(ShardFile { shard_id, file });
                     }
                     Some(Open::NoRoom(key)) => {
@@ -277,12 +287,25 @@ impl FanOut<'_> {
     /// The owner of the slot applies the write through the inbox, as it
     /// applies a start that the slot route forwards. A slot whose owner
     /// host stayed silent in this fan-out fails at once.
+    ///
+    /// The control file of a standby process has no handle here, because a
+    /// sibling process drives it. Such a fan-out reaches that driver with
+    /// the front handle that the relay of this process uses.
     async fn or_owner(
         &mut self,
+        shard_id: i32,
         file: Result<Option<HarvestSqlite>, HarvestSqliteError>,
     ) -> Result<Option<HarvestSqlite>, HarvestSqliteError> {
         let state = self.state;
         match (file, slot_fleet(state)) {
+            (Err(HarvestSqliteError::Stopped), Some(fleet))
+                if shard_id == CONTROL_SHARD && self.reach_owners =>
+            {
+                fleet
+                    .relay_control()
+                    .map(Some)
+                    .ok_or(HarvestSqliteError::Stopped)
+            }
             (
                 Err(refusal @ HarvestSqliteError::Fleet(FleetError::NotOwner { slot, .. })),
                 Some(fleet),
@@ -328,8 +351,10 @@ enum Leases {
 ///
 /// A silent slot of an earlier request does not count, so a retry sends
 /// its op again. The ops of the fan-out still go one at a time, so the
-/// shard order of the writes stays.
-struct OwnerWatch {
+/// shard order of the writes stays. A lineage read passes one watch from
+/// level to level. A host that went silent at one level then fails at once
+/// at each later level.
+pub(super) struct OwnerWatch {
     /// When the fan-out began.
     began: Instant,
     /// The rows of the slot owner store, read at the first forward.
@@ -339,7 +364,8 @@ struct OwnerWatch {
 }
 
 impl OwnerWatch {
-    fn new() -> Self {
+    /// A watch that begins now.
+    pub(super) fn new() -> Self {
         Self {
             began: Instant::now(),
             leases: Leases::Unread,
@@ -400,14 +426,17 @@ pub(super) fn files(state: &ApiState, create: bool) -> FanOut<'_> {
     }
 }
 
-/// Every file of a lineage read, in ascending shard order.
+/// Every file of one level of a lineage read, in ascending shard order.
 ///
 /// Slot mode can place a child in any slot file. So in slot mode the read
 /// reaches each slot file and the control file, whatever file the route of
 /// its root serves. A slot of another host answers through its owner, as
 /// for an admin write. Outside slot mode it is the file of the request, as
 /// for [`files`]. A read never creates a missing slot file.
-pub(super) fn lineage_files(state: &ApiState) -> FanOut<'_> {
+///
+/// `owners` is the watch of the earlier levels of the read. Take it back
+/// with [`FanOut::into_owners`] for the next level.
+pub(super) fn lineage_files(state: &ApiState, owners: OwnerWatch) -> FanOut<'_> {
     let fleet_wide = slot_mode(state);
     let mut targets = files(state, false);
     if fleet_wide {
@@ -415,6 +444,7 @@ pub(super) fn lineage_files(state: &ApiState) -> FanOut<'_> {
     }
     targets.reach_owners = true;
     targets.fleet_wide = fleet_wide;
+    targets.owners = owners;
     targets
 }
 

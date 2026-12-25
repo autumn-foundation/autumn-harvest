@@ -358,3 +358,91 @@ async fn an_unreadable_slot_file_gives_a_partial_lineage() {
     assert_eq!(middle[0]["execution_id"], child, "{tree}");
     host.close_all().await;
 }
+
+/// The child that a history records as started, if any.
+fn started_child(history: &Value) -> Option<String> {
+    history["events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|event| event["type"] == "ChildWorkflowStarted")
+        .and_then(|event| event["data"]["child_id"].as_str())
+        .map(str::to_owned)
+}
+
+/// The child that the history of `parent` records as started, once `done`
+/// holds for it.
+async fn started_child_when(
+    client: &TestClient,
+    parent: &str,
+    done: impl Fn(&str) -> bool,
+) -> String {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let history = read(client, &format!("/workflows/{parent}/history")).await;
+        if let Some(child) = started_child(&history).filter(|child| done(child)) {
+            return child;
+        }
+        assert!(Instant::now() < deadline, "{parent} recorded no such child");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The leaf probe of a tree read counts a relay row that waits for its
+/// start as a child. A tree cut at the child names that child as truncated.
+/// Its own child is only a relay row in the file of the child. Twin
+/// of the Postgres `the_leaf_probe_counts_a_pending_cross_shard_start`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_leaf_probe_counts_a_pending_cross_slot_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    // A run on the away slot creates its file.
+    let warm = id_on(4, "slot_flow", slot(SLOTS[2]), "warm");
+    start(&host.client, "slot_flow", &warm, json!(true)).await;
+    let away_file = host.slot_file(slot(SLOTS[2]));
+    open(&away_file)
+        .execute_batch(
+            "CREATE TRIGGER test_refuse_leaf BEFORE INSERT ON harvest_executions \
+             WHEN NEW.workflow_name = 'xlineage_leaf' \
+             BEGIN SELECT RAISE(ABORT, 'the test refuses the child'); END;",
+        )
+        .expect("create the refusal trigger");
+
+    let id = id_on(4, "xlineage_root", slot(SLOTS[0]), "probe");
+    let root = start(
+        &host.client,
+        "xlineage_root",
+        &id,
+        json!([SLOTS[1], SLOTS[2]]),
+    )
+    .await;
+    let middle_file = host.slot_file(slot(SLOTS[1]));
+    let middle = started_child_when(&host.client, &root, |middle| {
+        middle_file.exists() && holds(&middle_file, middle)
+    })
+    .await;
+    let leaf = started_child_when(&host.client, &middle, |leaf| {
+        relay_status(&middle_file, leaf).as_deref() == Some("PENDING_START")
+    })
+    .await;
+    assert!(!holds(&away_file, &leaf), "the target file holds no leaf");
+
+    let tree = read(&host.client, &format!("/workflows/{root}/tree?max_depth=1")).await;
+    wire_contract::tree_shape(&tree);
+    assert_eq!(tree["node_count"], 2, "{tree}");
+    assert_eq!(tree["status"], "complete", "{tree}");
+    assert_eq!(tree["truncated"], true, "{tree}");
+    assert_eq!(tree["truncation_reason"], "max_depth", "{tree}");
+    assert_eq!(tree["truncated_parent_ids"], json!([middle]), "{tree}");
+
+    open(&away_file)
+        .execute_batch("DROP TRIGGER test_refuse_leaf;")
+        .expect("drop the refusal trigger");
+    wait_for(
+        &host.client,
+        &format!("/harvest/workflows/{root}"),
+        |body| body["execution"]["state"] == "COMPLETED",
+    )
+    .await;
+    host.close_all().await;
+}

@@ -655,6 +655,9 @@ mod gates;
 #[path = "sqlite_plugin_fleet_takeover/host_writes.rs"]
 mod host_writes;
 
+#[path = "sqlite_plugin_fleet_takeover/lineage_reads.rs"]
+mod lineage_reads;
+
 #[path = "sqlite_plugin_fleet_takeover/retention.rs"]
 mod retention;
 

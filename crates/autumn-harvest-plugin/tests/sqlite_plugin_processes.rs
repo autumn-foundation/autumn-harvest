@@ -2804,6 +2804,45 @@ async fn a_standby_relays_by_id_requests_between_slot_files() {
     fleet_of(&client).database_fleet().close_all().await;
 }
 
+/// A standby reads the lineage of a slot run in full. The sibling drives
+/// the control file, so each level reads that file through its driver. The
+/// read stays complete. Twin of the Postgres
+/// `children_and_tree_read_a_lineage_over_three_shards`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_standby_reads_a_whole_lineage() {
+    let dir = tempfile::tempdir().unwrap();
+    let _sibling = Sibling::spawn(dir.path(), "drive", &[]);
+    let client = boot(dir.path(), false);
+    assert!(
+        client.state().extension::<HarvestSqlite>().is_none(),
+        "the sibling drives the control file, so this process stands by"
+    );
+    let slot = fleet_slot_shards(N).unwrap()[1];
+    let exec = start_with(
+        &client,
+        "placed_parent",
+        &id_on("placed_parent", slot, "lineage"),
+        json!(null),
+    )
+    .await;
+    completes(&slot_file(&client, slot), &exec, Duration::from_secs(30)).await;
+
+    for (path, rows) in [("children", "/items"), ("tree", "/root/children")] {
+        let response = client
+            .get(&format!("/harvest/workflows/{exec}/{path}"))
+            .send()
+            .await;
+        response.assert_ok();
+        let body: Value = response.json();
+        assert_eq!(body["status"], "complete", "{path}: {body}");
+        let unavailable = body["unavailable_shards"].as_array().map_or(0, Vec::len);
+        assert_eq!(unavailable, 0, "{path}: {body}");
+        let found = body.pointer(rows).and_then(Value::as_array).map(Vec::len);
+        assert_eq!(found, Some(2), "{path}: {body}");
+    }
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
 // ── Erasure of the inbox copies ──────────────────────────────────────────────
 
 /// The input and the signal payload that the front erasure test looks for.
