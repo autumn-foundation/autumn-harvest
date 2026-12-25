@@ -3606,9 +3606,9 @@ fn oversized_key_child_parent<'a>(
 /// A child whose quota key is over its cap fails its parent.
 ///
 /// The key resolves against the declared policy of the child type. The
-/// spawn returns the typed `PayloadTooLarge` refusal before any child row
-/// exists. The worker then fails the parent terminally with that error, and
-/// the parent history records no child start. SQLite twins:
+/// persist of the spawn refuses it with the typed `PayloadTooLarge` error
+/// before any child row exists. The worker then fails the parent terminally
+/// with that error, once, and the parent history records no child start. SQLite twins:
 /// `an_inline_child_with_an_oversized_quota_key_fails_the_parent` and
 /// `a_child_of_a_decider_only_type_with_an_oversized_quota_key_fails_as_inline`.
 #[tokio::test]

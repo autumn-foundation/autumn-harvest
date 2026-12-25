@@ -49,6 +49,11 @@ use std::time::Duration;
 /// the claim. A child-spawn admission error requeues the task with a backoff.
 /// Any other error goes through [`fail_execution_on_error`].
 ///
+/// The caller runs this inside its persist transaction. A returned error
+/// rolls that transaction back, the failure write included. So the caller
+/// fails the run again for each error that [`fails_the_run_after_rollback`]
+/// accepts.
+///
 /// # Errors
 ///
 /// Returns the errors that [`fail_execution_on_error`] passes through, the
@@ -520,6 +525,21 @@ pub async fn fail_execution_on_error<T>(
         return Err(fail_error);
     }
     Err(error)
+}
+
+/// True when a persist `error` is a permanent refusal that fails the run.
+///
+/// A payload over its cap is over that cap on each replay, because replay
+/// derives the same commands from the same history. A child start with a
+/// quota key over the key cap is the main case. The cross-shard child spec
+/// and the detached child path refuse the same key.
+///
+/// The persist transaction rolls back on this error, and that rollback also
+/// discards the failure write of [`fail_execution_on_error`]. So the caller
+/// fails the run again after the rollback. Without that, the dispatcher
+/// resets the task, and the same refusal repeats at poll cadence with no end.
+pub(super) const fn fails_the_run_after_rollback(error: &HarvestError) -> bool {
+    matches!(error, HarvestError::PayloadTooLarge { .. })
 }
 
 /// True when `error` is the reply to a statement in an aborted transaction

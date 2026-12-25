@@ -2717,3 +2717,16 @@ for the scrub of its relay row:
 `an_erasure_scrubs_a_grandchild_relay_row_in_the_control_file`. The
 Postgres twin of the first is
 `erasing_a_source_scrubs_a_relay_spec_of_a_child_of_its_trigger_target`.
+
+**A child start with an oversized quota key fails its Postgres parent
+once.** The persist of the child start refused the key, and the suspended
+path wrote the failure of the parent. The error then rolled back the whole
+persist transaction, and that failure write with it. The dispatcher reset
+the task, and replay repeated the same refusal at poll cadence with no
+end. The worker now fails the run again after the rollback, in its own
+transaction, for each payload over its cap. The refusal of an awaited
+child, a cross-shard child, a child of a timeout race and a detached child
+all take this path. An admission error and a transient error keep their
+retry paths. SQLite fails the parent with the same error text. The tests are
+`a_child_with_an_oversized_quota_key_fails_the_parent` and
+`a_cross_shard_child_with_an_oversized_quota_key_fails_the_parent`.
