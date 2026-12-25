@@ -1601,8 +1601,9 @@ So a reopen of the file does not count the run again. A cancel in the
 retry backoff and a passed deadline can end a run before its first drive.
 That end clears the marker and records the start, so each terminal has its
 start. A canary run clears its marker and records no start. Each activity
-attempt records its duration and its attempt, with the build label of the
-worker. Each failed attempt also records `harvest.activity.failed`, with
+attempt of the inline drain records its duration and its attempt, with the
+build label of the worker. A remote attempt records neither, as a later
+paragraph states. Each failed attempt also records `harvest.activity.failed`, with
 its error type and its `non_retryable` label. Each new timer records
 `harvest.timer.started`. A continue-as-new also records
 `harvest.workflow.continue_as_new`, and a failed run that schedules a retry
@@ -1743,8 +1744,9 @@ section on the workflow task timeout below gives the rule.
 One lifecycle record differs from Postgres. An activity
 task that the task market serves for a remote worker records no
 `harvest.activity.panic`, no breaker transition and no
-`harvest.activity.retries` here. A task of the inline drain records all
-three. A local activity of a decision that the market runs for a remote
+`harvest.activity.retries` here. It records no attempt duration, no
+attempt count and no `harvest.activity.failed` either. A task of the
+inline drain records each of them. A local activity of a decision that the market runs for a remote
 worker records its panic with the queue `default`. Postgres names the
 queue of the run there.
 
@@ -3884,7 +3886,11 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   changes no row, and the serving process reads the admission again. The
   admitted body runs, or goes back at a stop.
 - **A remote attempt is an inline attempt.** The serving process asks its
-  circuit breakers before the body and reports the outcome to them. In
+  circuit breakers before the body and reports the outcome to them. The
+  task carries its frozen retry policy. So a failure that the policy lists
+  as non-retryable never counts toward a trip, as on the inline drain. A
+  task of an older process has no policy, and each of its failures counts
+  as its typed payload says. In
   slot mode, each driver of the process shares the same breakers. An
   open `Defer` breaker sends the task back with no attempt spent. An open
   `FailFast` breaker fails it with `CircuitOpen`. Either short circuit
@@ -3896,6 +3902,10 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   its slot, as an inline local activity does. The force routes force the
   breakers of the serving loops of the process that gets the request, and
   the breakers of the driver of the file.
+- **A remote attempt has no write ledger and no progress sink.** The
+  serving process stages no write ledger entry, so a remote completion
+  stores no ledger row. Its progress chunks drop, as on a runtime with no
+  sink. An attempt of the inline drain has both, as on Postgres.
 - **A compat change applies to a waiting row.** Each sync writes the
   builds that may claim a `PENDING` row now over the snapshot of its
   publish.
@@ -4453,7 +4463,9 @@ on Postgres. They write nothing. SQLite has no `NOTIFY`, so a
   That is the wake of the durable stream.
 - An activity attempt gets the sink as its `ActivityProgressSink`. Its
   chunks carry the attempt number and an index from 0. A local activity
-  gets no sink, as on Postgres, so its chunks drop.
+  gets no sink, as on Postgres, so its chunks drop. An attempt that the
+  task market serves for another process gets no sink either, unlike on
+  Postgres, so its chunks drop too.
 
 The plugin installs a sink that feeds an in-process hub. The chunks and
 the wakes never leave the process. `GET /workflows/{id}/stream` and

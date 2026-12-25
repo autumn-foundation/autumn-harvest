@@ -473,6 +473,7 @@ impl Publisher<'_> {
             attempt: task.attempt,
             reclaims: task.reclaims,
             max_attempts,
+            retry_policy: task.retry_policy,
             start_to_close_ms: task.start_to_close_ms,
             schedule_to_close_at: task.schedule_to_close_at,
             schedule_to_start_at: task.schedule_to_start_at,

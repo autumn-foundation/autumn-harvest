@@ -23,6 +23,7 @@
 
 use autumn_harvest::llm_budget::{LlmBudgetSnapshot, LlmSpend};
 use autumn_harvest::llm_ledger::LlmCall;
+use autumn_harvest::policy::RetryPolicy;
 use autumn_harvest::quota::QuotaPolicy;
 use autumn_harvest::{ActivityExecId, ExecutionId};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -46,9 +47,10 @@ pub struct RemoteKey {
 
 /// One activity task that the market hands to a serving process.
 ///
-/// It holds what the body and its `ActivityContext` need. The serving
-/// process does not read the file of the run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// It holds what the body, its `ActivityContext` and the breaker of the
+/// serving process need. The serving process does not read the file of
+/// the run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RemoteTask {
     /// The id of the task row.
     pub task_id: String,
@@ -68,6 +70,11 @@ pub struct RemoteTask {
     pub reclaims: u32,
     /// The resolved retry cap.
     pub max_attempts: u32,
+    /// The frozen retry policy of the task, if any. The breaker outcome of
+    /// the serving process reads its non-retryable list, with the rule of
+    /// the inline drain. A publish from an older process has none.
+    #[serde(default)]
+    pub retry_policy: Option<RetryPolicy>,
     /// The start-to-close budget in milliseconds, if any.
     pub start_to_close_ms: Option<i64>,
     /// The total deadline in epoch milliseconds, if any.
@@ -116,7 +123,7 @@ impl RemoteTask {
             input: self.input.clone(),
             attempt: self.attempt,
             max_attempts: Some(self.max_attempts),
-            retry_policy: None,
+            retry_policy: self.retry_policy.clone(),
             start_to_close_ms: self.start_to_close_ms,
             scheduled_at: self.published_at,
             schedule_to_close_at: self.schedule_to_close_at,

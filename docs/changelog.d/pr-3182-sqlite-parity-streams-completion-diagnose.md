@@ -2291,3 +2291,16 @@ handlers of the run, as each Postgres close does. A parent-close cascade
 still reports none for its children, and the docs state that gap. Tests:
 the `seal_metrics` module of the SQLite `integration` suite and its
 Postgres twin `seal_metrics_tests`.
+
+**A remote attempt keeps the retry policy of its task.** A serving process
+of the task market rebuilt the claimed task without its retry policy. So a
+failure that the policy lists as non-retryable, such as a validation
+error, counted toward a trip of the serving breaker. The inline drain
+counts no such failure. `RemoteTask` now carries the frozen retry policy,
+and the breaker outcome reads it, as inline. The task of an older peer has
+no such field and still parses. A remote attempt still records no attempt
+metric, stores no write ledger row and has no progress sink, and the docs
+state those gaps. Tests:
+`a_policy_listed_failure_never_trips_the_breaker_of_a_serving_process`,
+`a_remote_task_carries_its_retry_policy_and_an_older_one_parses` and the
+inline twin `a_policy_listed_failure_never_trips_the_breaker`.

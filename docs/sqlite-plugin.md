@@ -530,7 +530,9 @@ directory `app.harvest-slots`.
   and the role pin narrow the declared queues, as on Postgres. An
   undeclared queue stops the boot. A remote attempt keeps the gates of an
   inline one. The serving process checks its labels, its cost hold and
-  its circuit breakers. Its claim reads past each row that these gates
+  its circuit breakers. The task carries its frozen retry policy, so a
+  failure that the policy lists never counts toward a trip of a breaker.
+  Its claim reads past each row that these gates
   refuse, so a held row never hides a later row that fits. The file of the task admits each start against
   its pauses, its compat pairs and its rate limit. The body sees the LLM
   budget of its run, writes its ledger rows and runs in the scope of its
@@ -1258,7 +1260,8 @@ Postgres:
   own digest keys.
 - With the switch on, each resolved write of the agent stores one row in
   the transaction that completes its attempt. A run that does not opt in
-  writes no ledger row.
+  writes no ledger row. An attempt that the task market serves for
+  another process stores no row yet, unlike on Postgres.
 - With `WriteLedgerConfig::with_export`, a pump streams the rows at the
   driver tick. The claim and the apply run on the driver, and the delivery
   on a task of its own. The control file streams as

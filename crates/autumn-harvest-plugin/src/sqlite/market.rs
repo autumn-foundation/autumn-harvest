@@ -2265,6 +2265,7 @@ mod tests {
             attempt: 0,
             reclaims: 0,
             max_attempts: 3,
+            retry_policy: None,
             start_to_close_ms: None,
             schedule_to_close_at: None,
             schedule_to_start_at: None,
