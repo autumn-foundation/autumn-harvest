@@ -171,6 +171,10 @@ async fn settle(rt: &mut SqliteRuntime, far: &mut SqliteRuntime, exec: Execution
 
 /// Run fleet passes and decide each published decision, until a pass
 /// publishes none.
+///
+/// A verdict of one pass can move the tail of another run of that pass.
+/// A child result moves the tail of its parent, for example. So a pass
+/// needs only one verdict that settles.
 async fn settle_fleet(rt: &mut SqliteRuntime, far: &mut SqliteRuntime) {
     for _ in 0..16 {
         rt.poll_once().await.unwrap();
@@ -178,10 +182,12 @@ async fn settle_fleet(rt: &mut SqliteRuntime, far: &mut SqliteRuntime) {
         if decisions.is_empty() {
             return;
         }
+        let mut settled = false;
         for decision in decisions {
             let verdict = far.decide_remote(&decision).await;
-            assert!(rt.apply_remote_decision(verdict).await.unwrap());
+            settled |= rt.apply_remote_decision(verdict).await.unwrap();
         }
+        assert!(settled, "each pass settles a verdict");
     }
     panic!("the fleet never stopped publishing");
 }
@@ -442,4 +448,29 @@ async fn a_remote_run_runs_its_rate_limited_activity_after_the_refill() {
         "the second task runs after the refill: {state:?}"
     );
     assert_all_replay(&rt, "paced_flow", &[first, second]).await;
+}
+
+// An operator pauses an activity, and a remote run calls it. The hold
+// keeps the task, and the run parks. The resume appends no event to the
+// run, so the driver must run the task after the resume. A Postgres worker
+// claims the task once the hold ends.
+#[tokio::test]
+async fn a_remote_run_runs_its_held_activity_after_the_resume() {
+    let (mut rt, _clock) = driver();
+    let mut far = decider();
+    rt.pause_activity("paced", "maintenance", "oncall").unwrap();
+    let exec = start_on(&mut rt, "paced_flow", json!(3), FAR);
+    let state = settle(&mut rt, &mut far, exec).await;
+    assert!(
+        !matches!(state, RunState::Completed(_)),
+        "the hold keeps the task: {state:?}"
+    );
+    publishes_nothing(&mut rt, exec, "the task is still held").await;
+    rt.resume_activity("paced").unwrap();
+    let state = settle(&mut rt, &mut far, exec).await;
+    assert!(
+        matches!(state, RunState::Completed(ref v) if *v == json!(3)),
+        "the task runs after the resume: {state:?}"
+    );
+    assert_all_replay(&rt, "paced_flow", &[exec]).await;
 }
