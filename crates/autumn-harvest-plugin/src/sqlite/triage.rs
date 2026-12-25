@@ -29,7 +29,7 @@ use autumn_harvest::erase::EraseOutcome;
 use autumn_harvest::{
     ExecutionId, LegalHoldOutcome, TriageFieldChange, TriageOutcome, TriagePatch,
 };
-use autumn_harvest_sqlite::{SqliteError, TriggerTargetElsewhere};
+use autumn_harvest_sqlite::{EraseElsewhere, SqliteError};
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
 use axum::Json;
@@ -260,9 +260,9 @@ async fn hold_reply(
 /// writes one audit row. A run that is not terminal, or that is under an
 /// active legal hold, is a `409`. An unknown run is a `404`.
 ///
-/// The erasure reaches each trigger target that the run started. A target
-/// that another slot file holds is erased there, by
-/// [`erase_fleet::reach`](super::erase_fleet::reach).
+/// The erasure reaches each trigger target that the run started, and each
+/// child. A target or a child that another slot file holds is erased
+/// there, by [`erase_fleet::reach`](super::erase_fleet::reach).
 async fn erase_payloads(
     State(state): State<ApiState>,
     Path(IdParams { id }): Path<IdParams>,
@@ -386,7 +386,7 @@ impl Forward for AnnotateWorkflow {
 }
 
 /// The erasure of the payloads of a run, in its file. The answer lists
-/// each trigger target that another slot file holds.
+/// each trigger target and each child that another slot file holds.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EraseWorkflow {
     pub exec: ExecutionId,
@@ -394,7 +394,7 @@ pub struct EraseWorkflow {
 }
 
 impl Forward for EraseWorkflow {
-    type Output = Result<(EraseOutcome, Vec<TriggerTargetElsewhere>), Refused>;
+    type Output = Result<(EraseOutcome, EraseElsewhere), Refused>;
 
     fn exec(&self) -> Option<ExecutionId> {
         Some(self.exec)

@@ -289,6 +289,9 @@
 //! the child in its own file. It pulls the terminal back, and moves a
 //! race-loser cancel and a parent-close cascade over the boundary. A
 //! runtime with no fleet cannot relay. Its cycle fails closed and waits.
+//! An erasure of the parent lists each such child from its row or from
+//! the history of the parent. [`SqliteRuntime::erase_cross_slot_child`]
+//! erases it in its own file.
 //!
 //! A run that waits on a `RUNNING` child or await target parks as
 //! [`RunState::WaitingWorkflow`]. [`SqliteRuntime::run_until_blocked`] then
@@ -1217,16 +1220,17 @@ pub use crate::retention_archive::{
 pub use crate::runtime::{
     AUTO_RESUME_ACTOR, ActivityBody, ActivitySpec, Admission, AdmittedUpdate,
     BATCH_RESET_MAX_COHORT, BatchAdmission, BatchResetReport, BatchResetRequest, BatchStartReport,
-    BatchStartRequest, COMPLETION_DELIVERY_BATCH, ConcurrencyUsage, ContextActivityBody, ContextFn,
-    DebounceAdmission, DeliveryClaim, DeliveryReport, ExecutionOutcome, FLEET_GATES_DDL,
-    FileGateStore, FleetGateStore, ForceFailActivityOutcome, GateStore, HeldBatch, HeldDebounce,
-    LedgerActivityBody, MAX_PAUSE_REASON_LEN, MAX_THROTTLE_OVERRIDE_TTL, PassReport,
-    PausedWorkflowExecution, PendingKind, PendingStart, ProgressSink, QuotaUsage,
-    ResumedWorkflowExecution, RetryActivityNowOutcome, RunCeilings, RunState, SignalDelivery,
-    SignalWithStart, SignalWithStartOutcome, SqliteRerunRequest, SqliteRuntime, StartOptions,
-    StartOutcome, ThrottleAdmission, ThrottleBacklog, ThrottleBucket, ThrottleOverride,
-    TriggerTargetElsewhere, UNREAD_GATE_REASON, UNSUPPORTED_FEATURE_ERROR_TYPE, UpdateWithStart,
-    UpdateWithStartOutcome, admission_producer_contract, deliver_write_ledger_claim,
+    BatchStartRequest, COMPLETION_DELIVERY_BATCH, ChildElsewhere, ConcurrencyUsage,
+    ContextActivityBody, ContextFn, DebounceAdmission, DeliveryClaim, DeliveryReport,
+    EraseElsewhere, ExecutionOutcome, FLEET_GATES_DDL, FileGateStore, FleetGateStore,
+    ForceFailActivityOutcome, GateStore, HeldBatch, HeldDebounce, LedgerActivityBody,
+    MAX_PAUSE_REASON_LEN, MAX_THROTTLE_OVERRIDE_TTL, PassReport, PausedWorkflowExecution,
+    PendingKind, PendingStart, ProgressSink, QuotaUsage, ResumedWorkflowExecution,
+    RetryActivityNowOutcome, RunCeilings, RunState, SignalDelivery, SignalWithStart,
+    SignalWithStartOutcome, SqliteRerunRequest, SqliteRuntime, StartOptions, StartOutcome,
+    ThrottleAdmission, ThrottleBacklog, ThrottleBucket, ThrottleOverride, TriggerTargetElsewhere,
+    UNREAD_GATE_REASON, UNSUPPORTED_FEATURE_ERROR_TYPE, UpdateWithStart, UpdateWithStartOutcome,
+    admission_producer_contract, deliver_write_ledger_claim,
 };
 pub use crate::schedule::{
     DecisionFilter, ScheduleDecision, ScheduleOverride, ScheduleSummary, ScheduleTrigger,

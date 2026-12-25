@@ -777,6 +777,157 @@ pub const fn target_shard_elsewhere(own: Option<i32>, fire: &StartedFire) -> Opt
     }
 }
 
+/// The event types that start a child, in the history of its parent.
+///
+/// Each one names its child in `data.child_id`. An erasure tombstones the
+/// payload fields of an event, and the id is not one. So a later erasure
+/// still reads each child from an erased history.
+pub const CHILD_START_EVENT_TYPES: [&str; 2] =
+    ["ChildWorkflowStarted", "ChildWorkflowSpawnedDetached"];
+
+/// The reason of the failure of a child on another shard when the erasure
+/// has no sharded pool.
+const NO_POOL: &str = "this erase call was given no ShardedDbPool to reach it, so it could not \
+     be scrubbed — retry through erase_workflow_payloads_with_pool or \
+     erase_workflow_payloads_all_residences";
+
+/// The status of a relay row that waits for the creation of its child.
+pub const RELAY_PENDING_START: &str = "PENDING_START";
+
+/// A child of an erased run that another file or another shard holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RemoteChild {
+    /// The child run.
+    pub child: crate::types::ExecutionId,
+    /// The shard or the slot of the store that holds the child.
+    pub target_shard: i32,
+    /// `true` when a relay row of the parent still waits to create the
+    /// child. Its store then holds no run of it yet.
+    pub pending_start: bool,
+}
+
+impl RemoteChild {
+    /// The failure of this child when `why` keeps its store out of reach.
+    /// Both backends use this text.
+    #[must_use]
+    pub fn unreached(&self, why: &str) -> EraseFailure {
+        EraseFailure {
+            execution_id: self.child.to_string(),
+            reason: format!("child is on shard {}; {why}", self.target_shard),
+        }
+    }
+
+    /// The failure of `child` on `target_shard` for an erasure with no
+    /// sharded pool.
+    #[must_use]
+    pub fn unreached_without_pool(
+        child: crate::types::ExecutionId,
+        target_shard: i32,
+    ) -> EraseFailure {
+        Self {
+            child,
+            target_shard,
+            pending_start: false,
+        }
+        .unreached(NO_POOL)
+    }
+
+    /// What the store of the child gave, as the outcome of the parent
+    /// takes it.
+    ///
+    /// A child that its store does not hold, while the relay row waits to
+    /// create it, is a skip. A retry of the erasure then reaches it. Any
+    /// other child that its store does not hold is gone, as a purged child
+    /// in the file of its parent is.
+    #[must_use]
+    pub fn resolve(&self, resolution: TargetResolution) -> ChildCascade {
+        let mut cascade = ChildCascade::default();
+        match resolution {
+            TargetResolution::Erased(outcome) => cascade.children.push(*outcome),
+            TargetResolution::Skipped(skip) => cascade.skipped.push(skip),
+            TargetResolution::Gone if self.pending_start => cascade.skipped.push(SkippedChild {
+                execution_id: self.child.to_string(),
+                state: RELAY_PENDING_START.to_owned(),
+                reason: Some(
+                    "cross-shard child not yet visible on its target shard; retry this \
+                     erasure once the relay creates it"
+                        .to_owned(),
+                ),
+            }),
+            TargetResolution::Gone => {}
+        }
+        cascade
+    }
+}
+
+/// The children of a run that another file or another shard holds.
+///
+/// Two sources name them. `relay` holds the rows of the cross-shard relay,
+/// as `(child, target_shard, pending_start)`. The relay deletes a row when
+/// it delivers the result of the child. So `started` holds the children
+/// that the history of the parent names, from [`CHILD_START_EVENT_TYPES`].
+/// The history is append-only, so it is the durable link.
+///
+/// A child that `is_local` accepts is in the store of the parent, and the
+/// local pass covers it. A started child whose id encodes `own` is local
+/// too. Each child comes once, relay rows first.
+#[must_use]
+pub fn remote_children(
+    relay: &[(crate::types::ExecutionId, i32, bool)],
+    started: &[crate::types::ExecutionId],
+    own: crate::types::ShardId,
+    is_local: impl Fn(crate::types::ExecutionId) -> bool,
+) -> Vec<RemoteChild> {
+    let mut found: Vec<RemoteChild> = Vec::new();
+    let relayed = relay
+        .iter()
+        .map(|&(child, target_shard, pending_start)| RemoteChild {
+            child,
+            target_shard,
+            pending_start,
+        });
+    let named = started
+        .iter()
+        .filter(|child| child.shard() != own)
+        .map(|&child| RemoteChild {
+            child,
+            target_shard: child.shard().as_i32(),
+            pending_start: false,
+        });
+    for entry in relayed.chain(named) {
+        if !is_local(entry.child) && !found.iter().any(|seen| seen.child == entry.child) {
+            found.push(entry);
+        }
+    }
+    found
+}
+
+/// The child part of the outcome of one node.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct ChildCascade {
+    /// The children that the cascade erased.
+    pub children: Vec<EraseOutcome>,
+    /// The children that the cascade skipped.
+    pub skipped: Vec<SkippedChild>,
+    /// The children that the cascade could not erase or reach.
+    pub failures: Vec<EraseFailure>,
+}
+
+impl ChildCascade {
+    /// `true` when the cascade erased, skipped and failed nothing.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.children.is_empty() && self.skipped.is_empty() && self.failures.is_empty()
+    }
+
+    /// Add the children, the skips and the failures to `outcome`.
+    pub fn attach(self, outcome: &mut EraseOutcome) {
+        outcome.children.extend(self.children);
+        outcome.skipped_children.extend(self.skipped);
+        outcome.failures.extend(self.failures);
+    }
+}
+
 /// The failure of a trigger target that the erasure could not reach.
 ///
 /// The failure names the source run, because the target id is not known
@@ -1072,9 +1223,10 @@ mod db {
     use crate::types::{ExecutionId, ShardId};
 
     use super::{
-        EraseFailure, EraseGate, EraseOutcome, ErasedResidence, KeyRun, SkippedChild, StartedFire,
-        TargetKey, TargetResolution, TargetTenant, TriggerTargetCascade, erasure_tombstone,
-        is_tombstone, target_shard_elsewhere, tombstone_payload_fields,
+        CHILD_START_EVENT_TYPES, EraseFailure, EraseGate, EraseOutcome, ErasedResidence, KeyRun,
+        RemoteChild, SkippedChild, StartedFire, TargetKey, TargetResolution, TargetTenant,
+        TriggerTargetCascade, erasure_tombstone, is_tombstone, remote_children,
+        target_shard_elsewhere, tombstone_payload_fields,
     };
 
     type EraseFuture<'a> = Pin<Box<dyn Future<Output = HarvestResult<EraseOutcome>> + Send + 'a>>;
@@ -1132,18 +1284,21 @@ mod db {
     /// target shard is reported as [`SkippedChild`] instead of passed over
     /// as a clean success.
     ///
-    /// # Scope boundary
+    /// # How a cross-shard child is found
     ///
-    /// A cross-shard child is discovered through its still-live
-    /// `harvest_cross_shard_children` outbox row on the parent's shard. That
-    /// row is deleted once the child is fully settled and its terminal
-    /// delivered, or its parent-close cascade applied — see
-    /// `docs/sharding.md`. A parent erased long after that point has no
-    /// local trace left to route from, once retention has also collected the
-    /// pointer. Reaching it needs a cluster-wide fan-out, the same gap issue
-    /// #1263 item 14 names for `GET /workflows/{id}/stack`. This fix covers
-    /// the common, realistic window instead: an erasure requested at or
-    /// shortly after both parent and child are terminal.
+    /// Two sources name a cross-shard child on the shard of its parent. The
+    /// `harvest_cross_shard_children` outbox row names it until the relay
+    /// delivers its terminal, or applies its parent-close cascade. The relay
+    /// then deletes the row. The history of the parent names the child too,
+    /// in its `ChildWorkflowStarted` or `ChildWorkflowSpawnedDetached`
+    /// event. The history is append-only, and the id encodes the shard of the
+    /// child. So an erasure long after the delivery still routes to the
+    /// child. A shard that the pool cannot reach is a failure that names the
+    /// child.
+    ///
+    /// A purge removes the history of a parent. A summary-only parent then
+    /// keeps its outbox rows only, so a delivered child of a purged parent
+    /// is not reached. Erase that child by its own id.
     ///
     /// # Errors
     ///
@@ -1556,14 +1711,12 @@ mod db {
     ///
     /// Neither of [`collect_child_ids`]'s two sources can ever hold a
     /// cross-shard child's id: that child's row lives entirely on its target
-    /// shard, never on the parent's. `harvest_cross_shard_children` is the
-    /// only pointer to it that this shard has.
+    /// shard, never on the parent's. `harvest_cross_shard_children` names
+    /// it until the relay retires the row. [`collect_started_child_ids`]
+    /// names it after that.
     ///
     /// Returns `(child_exec_id, target_shard, status)` triples so the caller
-    /// can route each to its own database. See
-    /// [`erase_workflow_payloads_with_pool`]'s scope-boundary note for the
-    /// one case this cannot see: a child whose outbox row has already been
-    /// retired.
+    /// can route each to its own database.
     async fn collect_cross_shard_child_ids(
         conn: &mut AsyncPgConnection,
         exec_id: ExecutionId,
@@ -1849,41 +2002,22 @@ mod db {
             }
             let child_exec_id = ExecutionId::from_uuid(child_uuid);
             let Some(pool) = pool else {
-                failures.push(EraseFailure {
-                    execution_id: child_exec_id.to_string(),
-                    reason: format!(
-                        "child is on shard {target_shard}; this erase call was given no \
-                         ShardedDbPool to reach it, so it could not be scrubbed — retry \
-                         through erase_workflow_payloads_with_pool or \
-                         erase_workflow_payloads_all_residences"
-                    ),
-                });
+                failures.push(RemoteChild::unreached_without_pool(
+                    child_exec_id,
+                    target_shard,
+                ));
                 continue;
             };
-            // The checkout is bounded, and an aliased shard reuses `conn`.
-            // See `checkout_bounded` and `same_database`.
-            let outcome = if same_database(pool, None, exec_id, target_shard) {
-                Ok(erase_one_child(conn, child_exec_id, now, visited, Some(pool)).await)
-            } else {
-                match checkout_bounded(pool, target_shard).await {
-                    Ok(mut target_conn) => {
-                        Box::pin(target_conn.transaction::<_, HarvestError, _>(
-                            async |target_conn| {
-                                Ok(erase_one_child(
-                                    target_conn,
-                                    child_exec_id,
-                                    now,
-                                    visited,
-                                    Some(pool),
-                                )
-                                .await)
-                            },
-                        ))
-                        .await
-                    }
-                    Err(e) => Err(e),
-                }
-            };
+            let outcome = erase_on_shard(
+                conn,
+                exec_id,
+                child_exec_id,
+                target_shard,
+                now,
+                visited,
+                pool,
+            )
+            .await;
             match outcome {
                 // Nothing at all on the target shard. What this means
                 // depends on `status` (issue #1263 item 10 follow-up).
@@ -1955,7 +2089,104 @@ mod db {
             }
         }
 
+        // The relay deletes its row once it delivers the terminal of the
+        // child. The history of the parent is append-only, so it still names
+        // that child. Each child that neither loop above reached is erased
+        // on the shard that its id encodes.
+        let started = collect_started_child_ids(conn, exec_id).await?;
+        for remote in remote_children(&[], &started, exec_id.shard(), |child| {
+            visited.contains(&child.as_uuid())
+        }) {
+            visited.insert(remote.child.as_uuid());
+            let Some(pool) = pool else {
+                failures.push(RemoteChild::unreached_without_pool(
+                    remote.child,
+                    remote.target_shard,
+                ));
+                continue;
+            };
+            match erase_on_shard(
+                conn,
+                exec_id,
+                remote.child,
+                remote.target_shard,
+                now,
+                visited,
+                pool,
+            )
+            .await
+            {
+                Ok((erased, skipped, failed)) => {
+                    children.extend(erased);
+                    skipped_children.extend(skipped);
+                    failures.extend(failed);
+                }
+                Err(e) => failures.push(remote.unreached(&e.to_string())),
+            }
+        }
+
         Ok((children, skipped_children, failures))
+    }
+
+    /// Erase the child `child_exec_id` on the shard `target_shard`, in a
+    /// transaction of its own.
+    ///
+    /// The checkout is bounded, and an aliased shard reuses `conn`. See
+    /// `checkout_bounded` and `same_database`.
+    async fn erase_on_shard(
+        conn: &mut AsyncPgConnection,
+        exec_id: ExecutionId,
+        child_exec_id: ExecutionId,
+        target_shard: i32,
+        now: Timestamp,
+        visited: &mut HashSet<Uuid>,
+        pool: &ShardedDbPool,
+    ) -> HarvestResult<(
+        Option<EraseOutcome>,
+        Option<SkippedChild>,
+        Option<EraseFailure>,
+    )> {
+        if same_database(pool, None, exec_id, target_shard) {
+            return Ok(erase_one_child(conn, child_exec_id, now, visited, Some(pool)).await);
+        }
+        let mut target_conn = checkout_bounded(pool, target_shard).await?;
+        Box::pin(
+            target_conn.transaction::<_, HarvestError, _>(async |target_conn| {
+                Ok(erase_one_child(target_conn, child_exec_id, now, visited, Some(pool)).await)
+            }),
+        )
+        .await
+    }
+
+    /// The children that the history of `exec_id` names as started, in
+    /// history order.
+    ///
+    /// The id is not a payload field, so an erased history keeps it.
+    async fn collect_started_child_ids(
+        conn: &mut AsyncPgConnection,
+        exec_id: ExecutionId,
+    ) -> HarvestResult<Vec<ExecutionId>> {
+        let events: Vec<serde_json::Value> = harvest_events::table
+            .filter(harvest_events::workflow_exec_id.eq(exec_id.as_uuid()))
+            .filter(harvest_events::event_type.eq_any(CHILD_START_EVENT_TYPES))
+            .order(harvest_events::event_id.asc())
+            .select(harvest_events::event_data)
+            .load(conn)
+            .await
+            .map_err(database_error)?;
+        events
+            .iter()
+            .map(|event| {
+                event["data"]["child_id"]
+                    .as_str()
+                    .and_then(|id| id.parse().ok())
+                    .ok_or_else(|| {
+                        HarvestError::Database(format!(
+                            "a child start event of {exec_id} names no valid child id"
+                        ))
+                    })
+            })
+            .collect()
     }
 
     /// Load the execution's `state` and legal-hold columns for the erase gates,
@@ -3129,6 +3360,76 @@ mod tests {
             &[run.execution_id, other],
         );
         assert_eq!(got, vec![run.execution_id, other]);
+    }
+
+    /// A child that the history names, with no relay row left, is a remote
+    /// child on the shard that its id encodes.
+    #[test]
+    fn remote_children_keep_a_delivered_child_from_the_history() {
+        let own = crate::types::ShardId::new(0);
+        let local = crate::types::ExecutionId::new_for_shard(own);
+        let delivered = crate::types::ExecutionId::new_for_shard(crate::types::ShardId::new(1));
+        let pending = crate::types::ExecutionId::new_for_shard(crate::types::ShardId::new(2));
+        let found = remote_children(
+            &[(pending, 2, true)],
+            &[local, delivered, pending],
+            own,
+            |child| child == local,
+        );
+        assert_eq!(
+            found,
+            vec![
+                RemoteChild {
+                    child: pending,
+                    target_shard: 2,
+                    pending_start: true,
+                },
+                RemoteChild {
+                    child: delivered,
+                    target_shard: 1,
+                    pending_start: false,
+                },
+            ]
+        );
+    }
+
+    /// A child that the store of the parent holds is never remote, even
+    /// when its id encodes another shard.
+    #[test]
+    fn remote_children_skip_each_local_child() {
+        let own = crate::types::ShardId::new(0);
+        let aliased = crate::types::ExecutionId::new_for_shard(crate::types::ShardId::new(1));
+        assert_eq!(
+            remote_children(&[(aliased, 1, false)], &[aliased], own, |child| child
+                == aliased),
+            Vec::new()
+        );
+    }
+
+    /// A remote child that its store does not hold is a skip only while
+    /// the relay waits to create it.
+    #[test]
+    fn a_missing_remote_child_is_a_skip_only_while_it_waits_for_its_start() {
+        let child = crate::types::ExecutionId::new_for_shard(crate::types::ShardId::new(1));
+        let waiting = RemoteChild {
+            child,
+            target_shard: 1,
+            pending_start: true,
+        };
+        let skipped = waiting.resolve(TargetResolution::Gone);
+        assert_eq!(skipped.skipped.len(), 1);
+        assert_eq!(skipped.skipped[0].state, RELAY_PENDING_START);
+        let delivered = RemoteChild {
+            pending_start: false,
+            ..waiting
+        };
+        assert!(delivered.resolve(TargetResolution::Gone).is_empty());
+        assert!(
+            waiting
+                .unreached("down")
+                .reason
+                .starts_with("child is on shard 1; down")
+        );
     }
 
     #[test]

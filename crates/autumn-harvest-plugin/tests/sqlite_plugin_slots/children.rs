@@ -590,3 +590,173 @@ async fn the_default_placement_writes_no_cross_slot_rows() {
     replays(&host, &children[0].to_string(), xchild_echo_info()).await;
     host.close_all().await;
 }
+
+/// Start an `xpinned_parent` on the home slot of `host` with its child in
+/// the away slot. Send `go` to the child through `child_host`, and wait
+/// until the result of the child reaches the parent. Returns the parent
+/// and the child.
+async fn delivered_pinned_child(
+    host: &Host,
+    child_host: &Host,
+    prefix: &str,
+) -> (String, ExecutionId) {
+    let parent_id = id_on(2, "xpinned_parent", slot(HOME), prefix);
+    let parent = start(&host.client, "xpinned_parent", &parent_id, json!(AWAY)).await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let child = loop {
+        if let Some(child) = started_children(&host.client, &parent)
+            .await
+            .first()
+            .copied()
+            && child_host
+                .client
+                .get(&format!("/harvest/workflows/{child}"))
+                .send()
+                .await
+                .status
+                .is_success()
+        {
+            break child;
+        }
+        assert!(Instant::now() < deadline, "the child never started");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let signal = child_host
+        .client
+        .post(&format!("/harvest/workflows/{child}/signal/go"))
+        .json(&json!({}))
+        .send()
+        .await;
+    assert!(signal.status.is_success(), "{}", signal.status);
+    assert_eq!(
+        completed(&host.client, &parent).await,
+        json!({ "waited": AWAY })
+    );
+    assert_eq!(
+        cross_slot_rows(&host.slot_file(slot(HOME))),
+        Vec::new(),
+        "the delivery deletes the relay row"
+    );
+    (parent, child)
+}
+
+/// Erase `exec` through the API of `client`. Returns the outcome.
+async fn erase(client: &TestClient, exec: &str) -> Value {
+    let response = client
+        .post(&format!("/harvest/workflows/{exec}/erase-payloads"))
+        .json(&json!({ "reason": "gdpr" }))
+        .send()
+        .await;
+    response.assert_ok();
+    response.json()
+}
+
+/// The stored input of `exec` in the file at `path`.
+fn input_in(path: &Path, exec: ExecutionId) -> Value {
+    let conn = rusqlite::Connection::open(path).expect("the Harvest file");
+    conn.busy_timeout(Duration::from_secs(5)).unwrap();
+    let input: String = conn
+        .query_row(
+            "SELECT input_json FROM harvest_executions WHERE exec_id = ?1",
+            [exec.to_string()],
+            |row| row.get(0),
+        )
+        .expect("the child row");
+    serde_json::from_str(&input).expect("JSON")
+}
+
+/// The failures of an erasure outcome. The answer leaves out an empty list.
+fn failures_of(body: &Value) -> Vec<Value> {
+    body["failures"].as_array().cloned().unwrap_or_default()
+}
+
+/// The ids of the children that an erasure outcome erased under its root.
+fn erased_children(body: &Value) -> Vec<String> {
+    body["children"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|child| child["execution_id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// An erasure of a parent reaches its child in another slot file after the
+/// relay delivered the result of the child and deleted its row. The history
+/// of the parent still names the child. Twin of the Postgres
+/// `erasing_a_parent_reaches_a_delivered_cross_shard_child`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_erasure_reaches_a_delivered_child_in_another_slot_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 2, None);
+    let (parent, child) = delivered_pinned_child(&host, &host, "erase-delivered").await;
+
+    let body = erase(&host.client, &parent).await;
+
+    assert_eq!(failures_of(&body), Vec::<Value>::new(), "{body}");
+    assert_eq!(erased_children(&body), vec![child.to_string()], "{body}");
+    assert_eq!(
+        input_in(&host.slot_file(slot(AWAY)), child),
+        json!({ "_harvest_erased": true }),
+        "the child in the away slot file is a tombstone"
+    );
+    host.close_all().await;
+}
+
+/// A child in a slot file that another host drives is erased there, through
+/// the front of that host.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_erasure_reaches_a_delivered_child_on_another_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = boot(dir.path(), "a", 2, Some(("host-a", "0-8191")));
+    let b = boot(dir.path(), "b", 2, Some(("host-b", "8192-16383")));
+    let (parent, child) = delivered_pinned_child(&a, &b, "erase-remote").await;
+
+    let body = erase(&a.client, &parent).await;
+
+    assert_eq!(failures_of(&body), Vec::<Value>::new(), "{body}");
+    assert_eq!(erased_children(&body), vec![child.to_string()], "{body}");
+    assert_eq!(
+        input_in(&b.slot_file(slot(AWAY)), child),
+        json!({ "_harvest_erased": true }),
+        "the host of the away slot erased the child"
+    );
+    a.close_all().await;
+    b.close_all().await;
+}
+
+/// A child in a slot file that the erasure cannot open is a failure that
+/// names the child. The erasure never omits it, so the caller knows that
+/// its payloads stay.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_erasure_reports_a_child_in_a_slot_file_that_it_cannot_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 2, None);
+    let (parent, child) = delivered_pinned_child(&host, &host, "erase-blocked").await;
+    host.close_open().await;
+    let file = host.slot_file(slot(AWAY));
+    let moved = file.with_extension("moved");
+    std::fs::rename(&file, &moved).unwrap();
+    std::fs::create_dir_all(&file).unwrap();
+
+    let body = erase(&host.client, &parent).await;
+
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::rename(&moved, &file).unwrap();
+    assert!(erased_children(&body).is_empty(), "{body}");
+    let failure = failures_of(&body)
+        .into_iter()
+        .find(|failure| failure["execution_id"] == json!(child.to_string()))
+        .unwrap_or_else(|| panic!("the child is a failure: {body}"));
+    assert!(
+        failure["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains(&format!("child is on shard {AWAY}"))),
+        "{failure}"
+    );
+    assert_eq!(
+        input_in(&file, child),
+        json!(AWAY),
+        "the child keeps its input"
+    );
+    host.close_all().await;
+}

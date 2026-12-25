@@ -1375,6 +1375,160 @@ async fn erasing_a_parent_reaches_a_terminal_cross_shard_childs_payloads() {
     );
 }
 
+/// A terminal parent on shard 0 whose history names a terminal child on
+/// shard 1. No `harvest_cross_shard_children` row is left, as after the
+/// relay delivered the terminal of the child. Returns the parent and the
+/// child.
+async fn delivered_cross_shard_pair(
+    sharded: &ShardedDbPool,
+    workflow_id: &str,
+) -> (ExecutionId, ExecutionId) {
+    let parent = start_parent(sharded, "child_echo", workflow_id).await;
+    let child_shard = ShardId::new(1);
+    let child_id = ExecutionId::new_for_shard(child_shard);
+    {
+        let mut parent_conn = shard_conn(sharded, PARENT_SHARD).await;
+        let next: Option<i32> = harvest_events::table
+            .filter(harvest_events::workflow_exec_id.eq(parent.as_uuid()))
+            .select(diesel::dsl::max(harvest_events::event_id))
+            .first(&mut *parent_conn)
+            .await
+            .expect("the last event id");
+        autumn_harvest::store::append_events(
+            &mut parent_conn,
+            parent,
+            &[WorkflowEvent::ChildWorkflowStarted {
+                child_id,
+                workflow_name: "child_echo".to_string(),
+                input: json!({ "secret": "child-input" }),
+            }],
+            next.unwrap_or(0) + 1,
+        )
+        .await
+        .expect("record the child start");
+        diesel::update(harvest_workflow_executions::table.find(parent.as_uuid()))
+            .set((
+                harvest_workflow_executions::state.eq("COMPLETED"),
+                harvest_workflow_executions::completed_at.eq(Some(Timestamp::now()).to_diesel()),
+            ))
+            .execute(&mut *parent_conn)
+            .await
+            .expect("force parent terminal");
+        let rows: i64 = harvest_cross_shard_children::table
+            .filter(harvest_cross_shard_children::parent_exec_id.eq(parent.as_uuid()))
+            .count()
+            .get_result(&mut *parent_conn)
+            .await
+            .expect("count relay rows");
+        assert_eq!(rows, 0, "the delivery left no relay row");
+    }
+    {
+        let mut child_conn = shard_conn(sharded, child_shard.as_i32()).await;
+        start_or_load_workflow_execution(
+            &mut child_conn,
+            parent_start_params(child_id, "child_echo", &format!("{workflow_id}-child")),
+            None,
+        )
+        .await
+        .expect("child start");
+        diesel::update(harvest_workflow_executions::table.find(child_id.as_uuid()))
+            .set((
+                harvest_workflow_executions::state.eq("COMPLETED"),
+                harvest_workflow_executions::output.eq(Some(json!({ "secret": "child-output" }))),
+                harvest_workflow_executions::completed_at.eq(Some(Timestamp::now()).to_diesel()),
+            ))
+            .execute(&mut *child_conn)
+            .await
+            .expect("force child terminal");
+    }
+    (parent, child_id)
+}
+
+/// An erasure of a parent reaches a cross-shard child after the relay
+/// delivered its terminal and deleted the outbox row. The history of the
+/// parent still names the child. Twin of the SQLite
+/// `an_erasure_reaches_a_delivered_cross_slot_child` and
+/// `an_erasure_reaches_a_delivered_child_in_another_slot_file`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn erasing_a_parent_reaches_a_delivered_cross_shard_child() {
+    let (urls, _container) = setup_shard_databases(&SHARDS).await;
+    let sharded = build_sharded_pool(&urls);
+    install_globals(&router_for(&SHARDS), &sharded);
+    let (parent, child_id) = delivered_cross_shard_pair(&sharded, "erase-delivered").await;
+
+    let outcome = {
+        let mut parent_conn = shard_conn(&sharded, PARENT_SHARD).await;
+        autumn_harvest::erase::erase_workflow_payloads_with_pool(
+            &mut parent_conn,
+            parent,
+            "gdpr",
+            Some(&sharded),
+        )
+        .await
+        .expect("erase must succeed")
+    };
+
+    assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+    assert_eq!(
+        outcome
+            .children
+            .iter()
+            .map(|child| child.execution_id.clone())
+            .collect::<Vec<_>>(),
+        vec![child_id.to_string()],
+        "{outcome:?}"
+    );
+    let mut child_conn = shard_conn(&sharded, 1).await;
+    let (input, output): (Value, Option<Value>) = harvest_workflow_executions::table
+        .find(child_id.as_uuid())
+        .select((
+            harvest_workflow_executions::input,
+            harvest_workflow_executions::output,
+        ))
+        .first(&mut *child_conn)
+        .await
+        .expect("the child row stays on its shard");
+    assert!(
+        autumn_harvest::erase::execution_input_is_erased(&input),
+        "{input}"
+    );
+    assert!(
+        output
+            .as_ref()
+            .is_some_and(autumn_harvest::erase::is_erasure_tombstone),
+        "{output:?}"
+    );
+}
+
+/// Without a sharded pool, a delivered cross-shard child is a failure that
+/// names it. The erasure never omits it. Twin of the SQLite
+/// `an_erasure_without_a_fleet_names_a_delivered_cross_slot_child`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn erasing_a_parent_without_a_pool_names_a_delivered_cross_shard_child() {
+    let (urls, _container) = setup_shard_databases(&SHARDS).await;
+    let sharded = build_sharded_pool(&urls);
+    install_globals(&router_for(&SHARDS), &sharded);
+    let (parent, child_id) = delivered_cross_shard_pair(&sharded, "erase-delivered-np").await;
+
+    let outcome = {
+        let mut parent_conn = shard_conn(&sharded, PARENT_SHARD).await;
+        autumn_harvest::erase::erase_workflow_payloads(&mut parent_conn, parent, "gdpr")
+            .await
+            .expect("erase must succeed")
+    };
+
+    let failure = outcome
+        .failures
+        .iter()
+        .find(|failure| failure.execution_id == child_id.to_string())
+        .unwrap_or_else(|| panic!("the child is a failure: {outcome:?}"));
+    assert!(
+        failure.reason.contains("child is on shard 1"),
+        "{}",
+        failure.reason
+    );
+}
+
 /// **Regression (issue #1263 item 10 follow-up, Finding A).** The outbox's
 /// own `child_spec` copy of a cross-shard child's input must be scrubbed
 /// too, not just the child's row on its target shard.

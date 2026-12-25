@@ -12,14 +12,32 @@
 //!     slot file ── erase_trigger_target_key ──► cascade + more elsewhere
 //! ```
 //!
+//! A child placed on another slot lives in the file of that slot. The
+//! file of the parent lists it from its relay row. After the relay
+//! delivers the result, the row is gone, and the history of the parent
+//! names the child.
+//! This module erases each listed child in its own file in the same way:
+//!
+//! ```text
+//!   for each child not seen yet
+//!     child file ── erase_cross_slot_child ──► cascade + more elsewhere
+//! ```
+//!
+//! The id of a child encodes its slot, so the file of a child needs no
+//! fan-out. An `UNENCODED` id names the control file.
+//!
 //! The files are visited one after the other, and no driver waits on
-//! another. So the reach cannot deadlock. A file that this process cannot
-//! open, or a shard that names no file of the deployment, is a failure
-//! that names the source. The source file has committed by then, as a
+//! another. So the reach cannot deadlock. Some files are out of reach: a
+//! file that this process cannot open, or a shard with no file in the
+//! deployment. Each one is a failure. It names the source of a target, or
+//! the child. A file that another host drives is reached through its
+//! front. A host that does not answer is a failure too, so the erasure
+//! never omits an entry. The source file has committed by then, as a
 //! Postgres target shard commits on its own.
 //!
 //! A tenant file and a lone file have no slot. They start each target in
-//! themselves, so their erasure lists no target elsewhere.
+//! themselves, so their erasure lists no target elsewhere. A child placed
+//! on a slot is listed all the same.
 //!
 //! The inbox of the control database keeps payload copies of a run. The op
 //! of a signal holds its payload, and the op of a front start or update
@@ -31,10 +49,11 @@
 use std::collections::HashSet;
 
 use autumn_harvest::ExecutionId;
-use autumn_harvest::erase::{EraseFailure, EraseOutcome, TriggerTargetCascade};
+use autumn_harvest::erase::{ChildCascade, EraseFailure, EraseOutcome, TriggerTargetCascade};
 use autumn_harvest::types::ShardId;
-use autumn_harvest_sqlite::TriggerTargetElsewhere;
+use autumn_harvest_sqlite::{ChildElsewhere, EraseElsewhere, TriggerTargetElsewhere};
 use autumn_web::db::fleet::FleetError;
+use autumn_web::fleet_layout::FleetDbKey;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -42,30 +61,54 @@ use super::api::ApiState;
 use super::front::Forward;
 use super::{HarvestFleet, HarvestSqlite, HarvestSqliteError};
 
-/// The cascade of one target key in a slot file, and the targets that the
+/// The cascade of one target key in a slot file, and the entries that the
 /// file lists elsewhere.
-type SlotErase = (TriggerTargetCascade, Vec<TriggerTargetElsewhere>);
+type SlotErase = (TriggerTargetCascade, EraseElsewhere);
+
+/// The cascade of one child in its file, and the entries that the file
+/// lists elsewhere.
+type ChildErase = (ChildCascade, EraseElsewhere);
 
 /// The failure reason of a target whose shard is not a slot of the set.
 const NO_SLOT: &str = "the shard names no Harvest file of this deployment";
 
-/// Erase each target of `elsewhere` in the file of its slot, and add the
-/// result to `outcome` under the node of its source.
+/// Erase each entry of `elsewhere` in its own file, and add the result to
+/// `outcome` under the node of its source or its parent.
 ///
-/// A target of a chain that a slot file lists in turn joins the work list.
-/// Each `(source, trigger)` pair is reached once, so a cycle of files ends.
-pub(super) async fn reach(
-    state: &ApiState,
-    outcome: &mut EraseOutcome,
-    elsewhere: Vec<TriggerTargetElsewhere>,
-) {
+/// An entry that a file lists in turn joins the work list. Each
+/// `(source, trigger)` pair and each child is reached once, so a cycle of
+/// files ends.
+pub(super) async fn reach(state: &ApiState, outcome: &mut EraseOutcome, elsewhere: EraseElsewhere) {
     let fleet = state
         .fleet
         .get()
         .filter(|fleet| fleet.slot_placement().is_some());
     let mut seen: HashSet<(ExecutionId, Uuid)> = HashSet::new();
-    let mut work = elsewhere;
-    while let Some(entry) = work.pop() {
+    let mut seen_children: HashSet<ExecutionId> = HashSet::new();
+    let mut targets = elsewhere.targets;
+    let mut children = elsewhere.children;
+    loop {
+        if let Some(entry) = children.pop() {
+            if !seen_children.insert(entry.child.child) {
+                continue;
+            }
+            let Some(fleet) = fleet else {
+                entry.report_no_fleet(outcome);
+                continue;
+            };
+            match erase_child(state, fleet, &entry).await {
+                Ok((cascade, more)) => {
+                    entry.attach(outcome, cascade);
+                    targets.extend(more.targets);
+                    children.extend(more.children);
+                }
+                Err(why) => entry.report_unreached(outcome, &why),
+            }
+            continue;
+        }
+        let Some(entry) = targets.pop() else {
+            break;
+        };
         if !seen.insert((entry.source, entry.fire.trigger_id)) {
             continue;
         }
@@ -76,7 +119,8 @@ pub(super) async fn reach(
         match erase_in_slot(fleet, &entry).await {
             Ok(Some((cascade, more))) => {
                 entry.attach(outcome, cascade);
-                work.extend(more);
+                targets.extend(more.targets);
+                children.extend(more.children);
             }
             Ok(None) => {}
             Err(why) => entry.report_unreached(outcome, &why),
@@ -146,25 +190,76 @@ async fn erase_in_slot(
         .slot_placement()
         .and_then(|(_, slots)| super::slots::key_of(slots, ShardId::new(entry.target_shard)))
         .ok_or_else(|| NO_SLOT.to_owned())?;
-    let (handle, opened): (HarvestSqlite, bool) = match fleet.open_existing_tracked(&key).await {
+    forward_in_slot(fleet, &key, EraseTriggerTarget { job: entry.clone() }).await
+}
+
+/// The cascade of one child in its file, and the entries that file lists
+/// elsewhere.
+///
+/// A slot with no file holds no run of the child. The file of the parent
+/// committed first, and it named the child, so that answer is an empty
+/// resolution of the child, not a failure.
+async fn erase_child(
+    state: &ApiState,
+    fleet: &HarvestFleet,
+    entry: &ChildElsewhere,
+) -> Result<ChildErase, String> {
+    let Some((_, slots)) = fleet.slot_placement() else {
+        return Err(NO_SLOT.to_owned());
+    };
+    let write = EraseCrossSlotChild { job: entry.clone() };
+    let found = match super::slots::exec_target(slots, entry.child.child) {
+        super::slots::ExecTarget::Control => {
+            let control = state.handle.get().ok_or_else(|| NO_CONTROL.to_owned())?;
+            control
+                .forward(write)
+                .await
+                .map_err(|error| error.to_string())?
+                .map(Some)?
+        }
+        super::slots::ExecTarget::Slot(key) => forward_in_slot(fleet, &key, write).await?,
+        super::slots::ExecTarget::Unknown(_) => return Err(NO_SLOT.to_owned()),
+    };
+    Ok(found.unwrap_or_else(|| {
+        let empty = entry
+            .child
+            .resolve(autumn_harvest::erase::TargetResolution::Gone);
+        (empty, EraseElsewhere::default())
+    }))
+}
+
+/// Run `write` on the driver of the slot file `key`. `None` for a slot with
+/// no file, which holds no run.
+///
+/// A file that a sibling process drives, or a slot that another host owns,
+/// gets a front handle. The driver of that file then runs the write through
+/// the inbox. A front with no answer by its deadline is a failure.
+async fn forward_in_slot<W, T>(
+    fleet: &HarvestFleet,
+    key: &FleetDbKey,
+    write: W,
+) -> Result<Option<T>, String>
+where
+    W: Forward<Output = Result<T, String>>,
+{
+    let (handle, opened): (HarvestSqlite, bool) = match open_or_front(fleet, key).await {
         Ok(Some(open)) => open,
         Ok(None) => {
             // Another background open holds the room. Free one file, and
             // try once more.
             fleet.close_any_background().await;
-            match fleet.open_existing_tracked(&key).await {
+            match open_or_front(fleet, key).await {
                 Ok(Some(open)) => open,
-                Ok(None) => return Err(super::fleet::no_room(&key).to_string()),
+                Ok(None) => return Err(super::fleet::no_room(key).to_string()),
                 Err(error) => return missing_or_failure(error),
             }
         }
         Err(error) => return missing_or_failure(error),
     };
-    let write = EraseTriggerTarget { job: entry.clone() };
     let result = handle.forward(write).await;
     drop(handle);
     if opened {
-        fleet.close_background(&key).await;
+        fleet.close_background(key).await;
     }
     match result {
         Ok(Ok(found)) => Ok(Some(found)),
@@ -183,6 +278,14 @@ pub struct EraseTriggerTarget {
 impl Forward for EraseTriggerTarget {
     type Output = Result<SlotErase, String>;
 
+    /// A slot with no file holds no run of the key.
+    fn absent(&self) -> Result<Self::Output, HarvestSqliteError> {
+        Ok(Ok((
+            TriggerTargetCascade::default(),
+            EraseElsewhere::default(),
+        )))
+    }
+
     async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
         let Self { job } = self;
         let result = file
@@ -191,6 +294,53 @@ impl Forward for EraseTriggerTarget {
         Ok(result.map_err(|error| error.to_string()))
     }
 }
+
+/// The cascade of one child in its own file. The driver of that file runs
+/// it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EraseCrossSlotChild {
+    pub job: ChildElsewhere,
+}
+
+impl Forward for EraseCrossSlotChild {
+    type Output = Result<ChildErase, String>;
+
+    /// A slot with no file holds no run of the child.
+    fn absent(&self) -> Result<Self::Output, HarvestSqliteError> {
+        let cascade = self
+            .job
+            .child
+            .resolve(autumn_harvest::erase::TargetResolution::Gone);
+        Ok(Ok((cascade, EraseElsewhere::default())))
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { job } = self;
+        let result = file
+            .run(move |runtime| runtime.erase_cross_slot_child(&job))
+            .await?;
+        Ok(result.map_err(|error| error.to_string()))
+    }
+}
+
+/// Open the slot file `key` for an erase write, as
+/// [`HarvestFleet::open_existing_served`] does. A slot that another host
+/// owns gets a front handle to that host.
+async fn open_or_front(
+    fleet: &HarvestFleet,
+    key: &FleetDbKey,
+) -> Result<Option<(HarvestSqlite, bool)>, HarvestSqliteError> {
+    match fleet.open_existing_served(key).await {
+        Err(refusal @ HarvestSqliteError::Fleet(FleetError::NotOwner { .. })) => fleet
+            .forward_to_owner(refusal)
+            .map(|handle| Some((handle, false))),
+        other => other,
+    }
+}
+
+/// The failure reason of a child in the control file when this process
+/// holds no handle of it.
+const NO_CONTROL: &str = "this process holds no handle of the control file";
 
 /// A slot with no file holds no run, so it is `None`. Another open error
 /// is the failure text.

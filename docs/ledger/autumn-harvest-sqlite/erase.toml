@@ -144,3 +144,17 @@ backend = ["sqlite"]
 kind = ["read"]
 tables = ["harvest_completion_trigger_fires", "harvest_completion_triggers"]
 measured = "unmeasured"
+
+["relay_pending_start"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_cross_shard_children"]
+measured = "unmeasured"
+
+["started_child_ids"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_events"]
+measured = "unmeasured"

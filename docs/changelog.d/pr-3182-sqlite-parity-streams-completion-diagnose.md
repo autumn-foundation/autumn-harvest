@@ -2386,3 +2386,28 @@ frozen bucket of an activity that this process does not register. Tests:
 the `remote_frozen_wins` module of the SQLite `integration` suite and
 `an_override_of_an_activity_that_only_another_build_registers_reads_its_frozen_bucket`
 in the plugin `circuit_rate_parity` module.
+
+**An erasure reaches a child whose result was delivered.** An erasure of
+a parent found a child in another slot file only through its relay row.
+The relay deletes that row when it delivers the result of the child. So
+an erasure after the delivery reported no failure, and the input, output
+and history of the child stayed in its file. The history of the parent is
+append-only, and it names each child that it started. Both backends now
+read the child ids from it, in the shared `erase::remote_children` rule.
+The SQLite runtime lists each child in another slot file, and the plugin
+erases it in its own file, through the front of another host where
+needed. A file that the erasure cannot open, or a runtime with no fleet,
+gives a failure that names the child, so the erasure never omits it. A
+child that the relay has not created yet is a skip. Postgres had the same
+gap after a relay retired its row, and now routes each such child to the
+shard that its id encodes. A purged parent keeps no history, so a
+delivered child of a purged parent is still not reached on either backend.
+Tests: `an_erasure_without_a_fleet_names_a_delivered_cross_slot_child`,
+`an_erasure_reaches_a_delivered_cross_slot_child`,
+`an_erasure_reaches_an_undelivered_cross_slot_child`,
+`an_erasure_skips_a_cross_slot_child_that_its_file_does_not_hold_yet`,
+the plugin tests `an_erasure_reaches_a_delivered_child_in_another_slot_file`,
+`an_erasure_reaches_a_delivered_child_on_another_host` and
+`an_erasure_reports_a_child_in_a_slot_file_that_it_cannot_open`, and the
+Postgres tests `erasing_a_parent_reaches_a_delivered_cross_shard_child` and
+`erasing_a_parent_without_a_pool_names_a_delivered_cross_shard_child`.
