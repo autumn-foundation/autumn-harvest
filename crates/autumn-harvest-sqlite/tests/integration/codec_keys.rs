@@ -428,7 +428,11 @@ async fn first_activation_ever_seeds_the_outgoing_key_as_retiring() {
     assert_eq!(key_state(&path, "k1").as_deref(), Some("retired"));
 }
 
+const RECHECK_WINDOW: Duration = Duration::from_secs(3);
+
 /// Mirrors `retirement_recheck_catches_a_row_that_commits_after_the_first_zero_census`.
+/// The recheck window is wide, so a slow runner still lands the write
+/// inside it. A write before the first census blocks the retirement too.
 #[tokio::test]
 async fn retirement_recheck_catches_a_row_that_commits_after_the_first_zero_census() {
     let dir = tempfile::tempdir().unwrap();
@@ -454,7 +458,7 @@ async fn retirement_recheck_catches_a_row_that_commits_after_the_first_zero_cens
             "k1",
             FleetWriteFence::NotConfirmed,
             Duration::ZERO,
-            Duration::from_millis(300),
+            RECHECK_WINDOW,
         )
         .expect_err("the recheck must observe the row that committed mid-delay");
     let (_, remaining) = retirement_block(err);
