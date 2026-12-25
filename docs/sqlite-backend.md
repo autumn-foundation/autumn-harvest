@@ -4198,7 +4198,13 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   settle with no admitted body, a cut claim and a closed run free the
   slot. A returned claim keeps it, because the same decision goes back to
   the market. The driver reads the limit, with its override, from its own
-  registry. A driver that does not register the type applies no limit.
+  registry. Each run also stores the limit of its type with its key. A
+  remote verdict freezes that limit for a child of a type that only the
+  decider registers. So a driver that does not register the type applies
+  the stored limit. A paused run holds its slot only while a decider holds
+  its decision. A verdict that waits for the resume and an admitted local
+  activity of a paused run hold no slot. A paused Postgres run holds no
+  claimed workflow task either.
 - **A verdict with local attempts keeps them.** Its body ran, so the
   apply does not discard it for input that arrived later. The driver
   appends the planned events that the decision read, then the batch. New

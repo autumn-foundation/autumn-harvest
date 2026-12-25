@@ -144,3 +144,43 @@ async fn a_lost_lease_frees_the_key() {
     );
     assert_eq!(next.concurrency_cap, Some(1));
 }
+
+/// Mark the run `exec_id` `PAUSED`, as a pause does.
+async fn pause(conn: &mut AsyncPgConnection, exec_id: Uuid) {
+    diesel::sql_query("UPDATE harvest_workflow_executions SET state = 'PAUSED' WHERE id = $1")
+        .bind::<SqlUuid, _>(exec_id)
+        .execute(conn)
+        .await
+        .expect("pause");
+}
+
+/// A run pauses while its workflow task runs. Once that task completes,
+/// the run holds no claimed task, so the other run of the key goes ahead.
+/// The next task of the paused run waits for the resume.
+#[tokio::test]
+async fn a_paused_run_holds_no_slot_after_its_task() {
+    let (url, _container) = setup_test_database_url_or_env().await;
+    let mut conn = connect(&url).await;
+    let queue = unique("wtkg-pause");
+    let key = unique("doc");
+    let a = enqueue(&mut conn, &queue, &key, 1).await;
+    let b = enqueue(&mut conn, &queue, &key, 1).await;
+
+    let first = claim(&mut conn, &queue, "w1").await.expect("one task");
+    let paused = first.workflow_exec_id.expect("a run");
+    let other = if paused == a { b } else { a };
+    pause(&mut conn, paused).await;
+    queue::complete_task(&mut conn, &claim_of(&first), json!(null))
+        .await
+        .expect("complete");
+    let mut next = EnqueueParams::new(&queue, TaskType::Workflow, json!({ "doc": key }));
+    next.workflow_exec_id = Some(paused);
+    next.concurrency_key = Some(key.clone());
+    next.max_concurrent = Some(1);
+    queue::enqueue(&mut conn, &next).await.expect("enqueue");
+
+    let second = claim(&mut conn, &queue, "w2")
+        .await
+        .expect("the key is free");
+    assert_eq!(second.workflow_exec_id, Some(other));
+}

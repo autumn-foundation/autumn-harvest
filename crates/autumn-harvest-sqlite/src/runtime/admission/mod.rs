@@ -178,7 +178,15 @@ impl AdmissionPolicy {
                 cap_bytes: autumn_harvest::quota::MAX_QUOTA_KEY_BYTES,
             }));
         }
-        Ok(RunKeys { concurrency, quota })
+        let concurrency_limit = self
+            .concurrency
+            .filter(|_| concurrency.is_some())
+            .map(|policy| policy.limit);
+        Ok(RunKeys {
+            concurrency,
+            concurrency_limit,
+            quota,
+        })
     }
 
     /// The keys of a run with `input`, or the refusal of its quota key, for
@@ -322,6 +330,9 @@ pub(super) struct RunKeys {
     /// The concurrency key. `None` when the type has no limit or the input
     /// does not resolve it.
     pub(super) concurrency: Option<String>,
+    /// The limit of the type for the concurrency key, with its override.
+    /// `None` with no key.
+    pub(super) concurrency_limit: Option<u32>,
     /// The quota key, with the same rule.
     pub(super) quota: Option<String>,
 }
@@ -341,6 +352,10 @@ impl RunKeys {
         }
         Ok(Self {
             concurrency: admission.concurrency_key.clone(),
+            concurrency_limit: admission
+                .concurrency
+                .filter(|_| admission.concurrency_key.is_some())
+                .map(|concurrency| concurrency.limit),
             quota: admission.quota_key.clone(),
         })
     }
@@ -397,6 +412,10 @@ pub(super) fn admit_run(
 
 /// Store `keys` on the run `exec`, with no admission check.
 ///
+/// The run keeps the concurrency limit with its key. A remote decision of
+/// the run then counts against it, also on a driver that does not register
+/// the type.
+///
 /// A cross-type continue-as-new uses it. Its successor counts toward the
 /// keys of its type, but it is exempt from the quota, as on Postgres.
 pub(super) fn record_keys(
@@ -405,12 +424,14 @@ pub(super) fn record_keys(
     keys: &RunKeys,
 ) -> SqliteResult<()> {
     conn.prepare_cached(
-        "UPDATE harvest_executions SET concurrency_key = ?2, quota_key = ?3 WHERE exec_id = ?1",
+        "UPDATE harvest_executions SET concurrency_key = ?2, quota_key = ?3, \
+         concurrency_limit = ?4 WHERE exec_id = ?1",
     )?
     .execute(params![
         exec.to_string(),
         keys.concurrency.as_deref(),
-        keys.quota.as_deref()
+        keys.quota.as_deref(),
+        keys.concurrency_limit
     ])?;
     Ok(())
 }

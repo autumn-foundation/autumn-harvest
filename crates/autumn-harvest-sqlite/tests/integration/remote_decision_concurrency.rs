@@ -21,6 +21,7 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use autumn_harvest::ParentClosePolicy;
 use autumn_harvest::prelude::*;
 use autumn_harvest_sqlite::{
     ExecutionOutcome, RemoteDecision, RunState, SqliteError, SqliteRuntime, StartOptions,
@@ -58,9 +59,31 @@ async fn keyed_inline(_ctx: &WorkflowContext, input: Value) -> Result<Value, Str
     Ok(input)
 }
 
+/// A child type that only the deciders register. One workflow task of
+/// each `doc` runs at a time.
+#[workflow(concurrency(key = "input.doc", limit = 1))]
+async fn keyed_child(ctx: &WorkflowContext, input: Value) -> Result<i64, String> {
+    let n = input["n"].as_i64().unwrap_or_default();
+    ctx.execute_local_activity(&keyed_body_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Spawns two detached [`keyed_child`] runs of the `doc` of its input.
+#[workflow]
+async fn keyed_parent(ctx: &WorkflowContext, input: Value) -> Result<(), String> {
+    for n in 0..2 {
+        let child = json!({ "doc": input["doc"], "n": n });
+        ctx.spawn_child_workflow_detached(&keyed_child_info(), child, ParentClosePolicy::Abandon)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 fn register(rt: &mut SqliteRuntime) {
     rt.register_workflow(&keyed_local_info());
     rt.register_workflow(&keyed_inline_info());
+    rt.register_workflow(&keyed_parent_info());
 }
 
 /// The driver of an in-memory file: it serves `default`, with the decision
@@ -77,6 +100,7 @@ fn driver() -> SqliteRuntime {
 fn decider(name: &str) -> SqliteRuntime {
     let mut rt = SqliteRuntime::open_in_memory().unwrap();
     register(&mut rt);
+    rt.register_workflow(&keyed_child_info());
     rt.register_activity(&keyed_body_info());
     rt.set_worker_id(name);
     rt
@@ -302,5 +326,118 @@ async fn a_cut_claim_and_a_closed_run_free_the_slot() {
         runs_of(&after_close),
         HashSet::from([waiter]),
         "the closed run freed the slot"
+    );
+}
+
+// Only the deciders register the child type. The verdict of the parent
+// freezes its key and its limit, and the run keeps both. So the driver
+// applies the limit of the decider. A Postgres workflow task carries its
+// limit in the row, so a claim needs no registration of the type. Twin:
+// `two_workflow_tasks_of_one_key_never_run_at_once`.
+#[tokio::test]
+async fn the_children_of_a_decider_only_type_keep_the_limit_of_the_decider() {
+    let mut rt = driver();
+    let mut far = decider("decider-1");
+    let parent = rt
+        .start_workflow_with_options(
+            "keyed_parent",
+            json!({ "doc": "p" }),
+            StartOptions::new().queue(FAR),
+        )
+        .unwrap()
+        .exec_id;
+    let mut children: Vec<ExecutionId> = Vec::new();
+    for _ in 0..32 {
+        let decisions = pass(&mut rt).await;
+        let of_children = decisions
+            .iter()
+            .filter(|decision| decision.workflow_name == "keyed_child")
+            .count();
+        assert!(
+            of_children <= 1,
+            "one decision of the key at a time: {:?}",
+            runs_of(&decisions)
+        );
+        for decision in &decisions {
+            if decision.workflow_name == "keyed_child" && !children.contains(&decision.exec_id) {
+                children.push(decision.exec_id);
+            }
+            let verdict = far.decide_remote(decision).await;
+            assert!(rt.apply_remote_decision(verdict).await.unwrap());
+        }
+        if children.len() == 2 && children.iter().all(|exec| !is_open(&rt, *exec)) {
+            break;
+        }
+    }
+    assert!(!is_open(&rt, parent), "the parent ended");
+    assert_eq!(children.len(), 2, "both children ran: {children:?}");
+    for exec in children {
+        assert!(!is_open(&rt, exec), "the child {exec} ended");
+        let history = rt.load_history(exec).unwrap();
+        assert_replays("keyed_child", keyed_child_info().handler, history).await;
+    }
+}
+
+// A paused run holds no slot once its decision is back. Its admitted
+// local activity waits for the resume, and another run of the key goes
+// ahead. A Postgres pause leaves no claimed workflow task once the task in
+// flight completes. Twin: `a_paused_run_holds_no_slot_after_its_task`.
+#[tokio::test]
+async fn a_paused_run_with_an_admitted_body_frees_the_slot() {
+    let mut rt = driver();
+    let mut far = decider("decider-1");
+    let a = start_far(&mut rt, "q", 1);
+    let b = start_far(&mut rt, "q", 2);
+    let first_pass = pass(&mut rt).await;
+    assert_eq!(first_pass.len(), 1, "{:?}", runs_of(&first_pass));
+    let first = first_pass[0].exec_id;
+    let second = if first == a { b } else { a };
+
+    // The verdict schedules the local activity and runs no body.
+    let scheduling = far.decide_remote(&first_pass[0]).await;
+    assert!(!scheduling.cycle.ran_a_local_body(), "{scheduling:?}");
+    assert!(rt.apply_remote_decision(scheduling).await.unwrap());
+    rt.pause_workflow(first, Some("hold"), "operator").unwrap();
+
+    let after_pause = pass(&mut rt).await;
+    assert_eq!(
+        runs_of(&after_pause),
+        HashSet::from([second]),
+        "the paused run frees the slot"
+    );
+}
+
+// A paused run whose body ran holds no slot while its verdict waits for
+// the resume.
+#[tokio::test]
+async fn a_held_verdict_of_a_paused_run_frees_the_slot() {
+    let mut rt = driver();
+    let mut far = decider("decider-1");
+    let a = start_far(&mut rt, "h", 1);
+    let b = start_far(&mut rt, "h", 2);
+    let first_pass = pass(&mut rt).await;
+    assert_eq!(first_pass.len(), 1, "{:?}", runs_of(&first_pass));
+    let first = first_pass[0].exec_id;
+    let second = if first == a { b } else { a };
+    let scheduling = far.decide_remote(&first_pass[0]).await;
+    assert!(rt.apply_remote_decision(scheduling).await.unwrap());
+
+    // The body runs on the decider. The run pauses before the verdict
+    // comes back, so the verdict waits for the resume.
+    let admitting = pass(&mut rt).await;
+    let body = decision_of(&admitting, first);
+    let ran = far.decide_remote(&body).await;
+    assert!(ran.cycle.ran_a_local_body(), "{ran:?}");
+    rt.pause_workflow(first, Some("hold"), "operator").unwrap();
+    assert!(
+        !rt.apply_remote_decision(ran).await.unwrap(),
+        "the verdict waits"
+    );
+
+    let after_pause = pass(&mut rt).await;
+    assert_eq!(
+        runs_of(&after_pause),
+        HashSet::from([second]),
+        "the held verdict frees the slot"
     );
 }

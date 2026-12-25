@@ -13,35 +13,50 @@
 //! the run closes. A returned claim keeps the slot, because the same
 //! decision goes back to the market. A run whose key is full publishes no
 //! decision and runs no inline cycle. It tries again on the next pass.
+//!
+//! A paused run holds its slot only while a decider holds its decision. A
+//! paused Postgres run holds no claimed workflow task once its task in
+//! flight completes. Each run stores the limit of its type with its key.
+//! So a driver that does not register the type applies the limit too.
 
 use autumn_harvest::ExecutionId;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 
 use crate::error::SqliteResult;
 
 use super::SqliteRuntime;
 
-/// The count of the open runs of `?2` that hold a slot of the concurrency
-/// key of the run `?1`. `?2` is a JSON array of run ids. A run with no key
+/// The count of the runs that hold a slot of the concurrency key of the
+/// run `?1`, and the limit of that key. `?2` is a JSON array of the runs
+/// that hold a slot while open. `?3` is a JSON array of the runs that hold
+/// one while `RUNNING`. `?4` is the limit of the registry of the driver.
+/// The limit that the run stored applies without it. A run with no key
 /// matches none.
 const HELD_SLOTS_SQL: &str = "\
-SELECT COUNT(*) FROM harvest_executions \
- WHERE exec_id IN (SELECT value FROM json_each(?2)) \
-   AND state IN ('RUNNING', 'PAUSED') \
-   AND concurrency_key = (SELECT concurrency_key FROM harvest_executions WHERE exec_id = ?1)";
+SELECT \
+  (SELECT COUNT(*) FROM harvest_executions \
+    WHERE ((exec_id IN (SELECT value FROM json_each(?2)) AND state IN ('RUNNING', 'PAUSED')) \
+        OR (exec_id IN (SELECT value FROM json_each(?3)) AND state = 'RUNNING')) \
+      AND concurrency_key = run.concurrency_key), \
+  COALESCE(?4, run.concurrency_limit) \
+FROM harvest_executions AS run WHERE run.exec_id = ?1";
 
 impl SqliteRuntime {
     /// True when the concurrency key of `exec` has no free slot for a
     /// workflow task now.
     ///
     /// The other runs with a published decision or an admitted local
-    /// activity hold the slots. Each type with the key counts, as a
-    /// Postgres claim counts each workflow task with the key. The limit is
-    /// the one of the type of `exec`, with its override. A run that holds a
-    /// slot keeps it. A runtime with no held slot sends no query.
+    /// activity hold the slots, see [`slot_holders`]. Each type with the
+    /// key counts, as a Postgres claim counts each workflow task with the
+    /// key. The limit is the one of the type of `exec`, with its override.
+    /// A run that holds a slot keeps it. A runtime with no held slot sends
+    /// no query.
     ///
-    /// A driver that does not register the type of `exec` knows no limit,
-    /// so it applies none.
+    /// A driver that does not register the type of `exec` reads the limit
+    /// that the run stored with its key. A remote verdict froze that limit
+    /// for a child of a type that only the decider registers.
+    ///
+    /// [`slot_holders`]: super::remote_decisions::Decisions::slot_holders
     ///
     /// # Errors
     ///
@@ -57,19 +72,21 @@ impl SqliteRuntime {
         if holders.is_empty() {
             return Ok(false);
         }
-        let Some(limit) = self
+        let limit = self
             .workflow_policies
             .get(workflow_name)
             .and_then(|policy| policy.admission().concurrency)
-            .map(|policy| policy.limit)
-        else {
-            return Ok(false);
-        };
-        let holders = serde_json::to_string(&holders)?;
-        let held: i64 = self
+            .map(|policy| policy.limit);
+        let in_flight = serde_json::to_string(&holders.in_flight)?;
+        let running = serde_json::to_string(&holders.running)?;
+        let held = self
             .conn
             .prepare_cached(HELD_SLOTS_SQL)?
-            .query_row(params![exec.to_string(), holders], |row| row.get(0))?;
-        Ok(held >= i64::from(limit))
+            .query_row(
+                params![exec.to_string(), in_flight, running, limit],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?)),
+            )
+            .optional()?;
+        Ok(matches!(held, Some((held, Some(limit))) if held >= limit))
     }
 }
