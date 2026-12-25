@@ -135,6 +135,20 @@ impl Decisions {
         self.outbox.retain(|decision| decision.exec_id != exec);
     }
 
+    /// The runs other than `exec` that hold a concurrency slot: a published
+    /// decision or an admitted local activity. `None` when `exec` holds
+    /// one itself.
+    pub(super) fn slot_holders(&self, exec: ExecutionId) -> Option<Vec<String>> {
+        let holders = self.outstanding.keys().chain(self.admitted.keys());
+        if holders.clone().any(|held| *held == exec) {
+            return None;
+        }
+        let mut ids: Vec<String> = holders.map(ToString::to_string).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        Some(ids)
+    }
+
     /// Put back the decision of a verdict that did not settle, so that the
     /// same verdict settles on the next try.
     fn keep(&mut self, outstanding: Outstanding) {
@@ -419,6 +433,11 @@ impl SqliteRuntime {
         }
         // With no market, no publish reaches a serving process.
         if !self.remote_decisions.market {
+            return Ok(RunState::WaitingDelivery);
+        }
+        // A run whose concurrency key is full publishes nothing. It tries
+        // again on the next pass, see `decision_slots`.
+        if self.workflow_slot_taken(exec, &row.workflow_name)? {
             return Ok(RunState::WaitingDelivery);
         }
         let (execution_timeout, deadline_at) = row.config.context_deadline();

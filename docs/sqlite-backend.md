@@ -4183,6 +4183,16 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   meanwhile waits for the verdict. Its claimant can run a local activity,
   so a second decision could run that body twice. A Postgres run also has
   one workflow task at a time.
+- **A concurrency key bounds the decisions of a file.** A Postgres claim
+  of a workflow task counts the claimed workflow tasks of its key, against
+  the limit of its type. The driver gives each run with a published
+  decision a slot of its key. An admitted local activity keeps the slot
+  until the decision that runs its body settles. A run whose key is full
+  publishes no decision and runs no inline cycle until a slot frees. A
+  settle with no admitted body, a cut claim and a closed run free the
+  slot. A returned claim keeps it, because the same decision goes back to
+  the market. The driver reads the limit, with its override, from its own
+  registry. A driver that does not register the type applies no limit.
 - **A verdict with local attempts keeps them.** Its body ran, so the
   apply does not discard it for input that arrived later. The driver
   appends the planned events that the decision read, then the batch. New

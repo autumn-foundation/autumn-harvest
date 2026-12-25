@@ -1,0 +1,306 @@
+//! The workflow concurrency limit across remote decisions.
+//!
+//! A Postgres claim of a workflow task counts the claimed workflow tasks of
+//! its concurrency key, and takes the task only under the limit of its
+//! type. An inline drive of this backend runs one workflow task at a time,
+//! so the limit holds. A remote decision runs on another process. So the
+//! driver of the file gives a published decision a slot of its key. The
+//! slot stays through an admitted local activity, until the verdict
+//! settles, the claim is cut or the run closes.
+//!
+//! Postgres twin: `workflow_task_key_gate_db_tests.rs` of the core crate.
+//!
+//! Each history replays with `ReplaySucceeded` on the core.
+#![allow(
+    clippy::used_underscore_binding,
+    reason = "the workflow macro reads the unused input of a body"
+)]
+// The `#[workflow]` and `#[activity]` macros need an `async fn`.
+#![allow(clippy::unused_async)]
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use autumn_harvest::prelude::*;
+use autumn_harvest_sqlite::{
+    ExecutionOutcome, RemoteDecision, RunState, SqliteError, SqliteRuntime, StartOptions,
+};
+use serde_json::{Value, json};
+
+use super::dispatch_support::assert_replays;
+
+/// The queue that only the deciders serve.
+const FAR: &str = "far";
+
+/// The count of the bodies of [`keyed_body`] that ran.
+static KEYED_BODIES: AtomicU32 = AtomicU32::new(0);
+
+/// A local activity that only the deciders register.
+#[activity(local = true)]
+async fn keyed_body(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    KEYED_BODIES.fetch_add(1, Ordering::SeqCst);
+    Ok(n + 1)
+}
+
+/// Runs [`keyed_body`] as a local activity. One workflow task of each
+/// `doc` runs at a time.
+#[workflow(concurrency(key = "input.doc", limit = 1))]
+async fn keyed_local(ctx: &WorkflowContext, input: Value) -> Result<i64, String> {
+    let n = input["n"].as_i64().unwrap_or_default();
+    ctx.execute_local_activity(&keyed_body_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Another type with the same key. It runs on the served queue.
+#[workflow(concurrency(key = "input.doc", limit = 1))]
+async fn keyed_inline(_ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    Ok(input)
+}
+
+fn register(rt: &mut SqliteRuntime) {
+    rt.register_workflow(&keyed_local_info());
+    rt.register_workflow(&keyed_inline_info());
+}
+
+/// The driver of an in-memory file: it serves `default`, with the decision
+/// market.
+fn driver() -> SqliteRuntime {
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    register(&mut rt);
+    rt.set_served_queues(Some(vec!["default".to_owned()]));
+    rt.set_decision_market(true);
+    rt
+}
+
+/// A serving process named `name`, with no file of its own.
+fn decider(name: &str) -> SqliteRuntime {
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    register(&mut rt);
+    rt.register_activity(&keyed_body_info());
+    rt.set_worker_id(name);
+    rt
+}
+
+/// Start `keyed_local` on the `far` queue, with the key `doc`.
+fn start_far(rt: &mut SqliteRuntime, doc: &str, n: i64) -> ExecutionId {
+    rt.start_workflow_with_options(
+        "keyed_local",
+        json!({ "doc": doc, "n": n }),
+        StartOptions::new().queue(FAR),
+    )
+    .unwrap()
+    .exec_id
+}
+
+/// Whether `exec` is not terminal yet.
+fn is_open(rt: &SqliteRuntime, exec: ExecutionId) -> bool {
+    matches!(rt.outcome(exec).unwrap(), ExecutionOutcome::Running)
+}
+
+/// One drive pass of the driver, and the decisions that it published.
+async fn pass(rt: &mut SqliteRuntime) -> Vec<RemoteDecision> {
+    rt.poll_once().await.unwrap();
+    rt.take_remote_decisions()
+}
+
+/// The runs of `decisions`.
+fn runs_of(decisions: &[RemoteDecision]) -> HashSet<ExecutionId> {
+    decisions.iter().map(|decision| decision.exec_id).collect()
+}
+
+/// The one decision of `exec` in `decisions`.
+fn decision_of(decisions: &[RemoteDecision], exec: ExecutionId) -> RemoteDecision {
+    let mut of_run = decisions.iter().filter(|decision| decision.exec_id == exec);
+    let decision = of_run.next().expect("a decision of the run").clone();
+    assert!(of_run.next().is_none(), "one decision per run");
+    decision
+}
+
+/// Decide each published decision of the key `runs` on `far`, until each
+/// of them ends. No pass may publish two of them at once.
+async fn one_at_a_time(rt: &mut SqliteRuntime, far: &mut SqliteRuntime, runs: &[ExecutionId]) {
+    for _ in 0..32 {
+        let open: Vec<ExecutionId> = runs
+            .iter()
+            .copied()
+            .filter(|exec| is_open(rt, *exec))
+            .collect();
+        if open.is_empty() {
+            return;
+        }
+        let decisions: Vec<RemoteDecision> = pass(rt)
+            .await
+            .into_iter()
+            .filter(|decision| runs.contains(&decision.exec_id))
+            .collect();
+        assert!(
+            decisions.len() <= 1,
+            "one decision of the key at a time: {:?}",
+            runs_of(&decisions)
+        );
+        for decision in decisions {
+            let verdict = far.decide_remote(&decision).await;
+            assert!(rt.apply_remote_decision(verdict).await.unwrap());
+        }
+    }
+    panic!("the runs did not end");
+}
+
+// Two runs of one key under a limit of one, and two deciders. The first
+// decision takes the slot. Its verdict admits a local activity, and the
+// slot stays through the decision that runs the body. The second run
+// publishes only after the first one settles. A run of another key takes
+// its own slot at once. Twin of a Postgres claim that skips a workflow
+// task of a full key.
+#[tokio::test]
+async fn two_runs_of_one_key_never_hold_remote_decisions_at_once() {
+    let mut rt = driver();
+    let mut far_one = decider("decider-1");
+    let mut far_two = decider("decider-2");
+    let a = start_far(&mut rt, "d", 1);
+    let b = start_far(&mut rt, "d", 2);
+    let other = start_far(&mut rt, "e", 3);
+    let before = KEYED_BODIES.load(Ordering::SeqCst);
+
+    let first_pass = pass(&mut rt).await;
+    let published = runs_of(&first_pass);
+    assert!(published.contains(&other), "another key has its own slot");
+    let keyed: Vec<ExecutionId> = [a, b]
+        .into_iter()
+        .filter(|exec| published.contains(exec))
+        .collect();
+    assert_eq!(keyed.len(), 1, "one decision of the key: {published:?}");
+    let first = keyed[0];
+    let second = if first == a { b } else { a };
+
+    // The first decider schedules the local activity and runs no body.
+    let scheduling = far_one
+        .decide_remote(&decision_of(&first_pass, first))
+        .await;
+    assert!(!scheduling.cycle.ran_a_local_body(), "{scheduling:?}");
+    assert!(rt.apply_remote_decision(scheduling).await.unwrap());
+
+    // The admitted body keeps the slot of the first run.
+    let admitting = pass(&mut rt).await;
+    assert!(
+        !runs_of(&admitting).contains(&second),
+        "the admitted local attempt keeps the slot"
+    );
+    let body = decision_of(&admitting, first);
+    assert!(body.admitted_local.is_some(), "{body:?}");
+    let ran = far_two.decide_remote(&body).await;
+    assert!(ran.cycle.ran_a_local_body(), "{ran:?}");
+    assert!(rt.apply_remote_decision(ran).await.unwrap());
+
+    // The first run holds the slot until it ends. The second run then
+    // publishes, and the deciders take turns.
+    let mut second_published = false;
+    for _ in 0..32 {
+        if !is_open(&rt, second) {
+            break;
+        }
+        let decisions: Vec<RemoteDecision> = pass(&mut rt)
+            .await
+            .into_iter()
+            .filter(|decision| decision.exec_id == first || decision.exec_id == second)
+            .collect();
+        assert!(decisions.len() <= 1, "{:?}", runs_of(&decisions));
+        for decision in decisions {
+            if decision.exec_id == second {
+                assert!(!is_open(&rt, first), "the second run waits for the first");
+                second_published = true;
+            }
+            let far = if second_published {
+                &mut far_one
+            } else {
+                &mut far_two
+            };
+            let verdict = far.decide_remote(&decision).await;
+            assert!(rt.apply_remote_decision(verdict).await.unwrap());
+        }
+    }
+    assert!(second_published, "the second run published");
+    assert!(
+        !is_open(&rt, first) && !is_open(&rt, second),
+        "both runs ended"
+    );
+    assert!(
+        KEYED_BODIES.load(Ordering::SeqCst) >= before + 2,
+        "each body of the key ran"
+    );
+    for exec in [a, b] {
+        let history = rt.load_history(exec).unwrap();
+        assert_replays("keyed_local", keyed_local_info().handler, history).await;
+    }
+}
+
+// An inline cycle of the same key waits while a remote decision holds the
+// slot. It runs once the verdict settles. A Postgres claim counts the
+// workflow tasks of each type with the key.
+#[tokio::test]
+async fn an_inline_cycle_of_the_key_waits_for_a_remote_decision() {
+    let mut rt = driver();
+    let mut far = decider("decider-1");
+    let remote = start_far(&mut rt, "k", 1);
+    let held = pass(&mut rt).await;
+    assert_eq!(runs_of(&held), HashSet::from([remote]));
+
+    let inline = rt
+        .start_workflow("keyed_inline", json!({ "doc": "k" }))
+        .unwrap();
+    let state = rt.run_until_blocked(inline).await.unwrap();
+    assert!(
+        matches!(state, RunState::WaitingDelivery),
+        "the inline cycle waits for the slot: {state:?}"
+    );
+    assert!(is_open(&rt, inline), "the inline run ran no cycle");
+
+    let verdict = far.decide_remote(&decision_of(&held, remote)).await;
+    assert!(rt.apply_remote_decision(verdict).await.unwrap());
+    one_at_a_time(&mut rt, &mut far, &[remote]).await;
+    let state = rt.run_until_blocked(inline).await.unwrap();
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == &json!({ "doc": "k" })),
+        "{state:?}"
+    );
+    let history = rt.load_history(inline).unwrap();
+    assert_replays("keyed_inline", keyed_inline_info().handler, history).await;
+}
+
+// A claim that the driver cuts for lost life hands its slot back, so the
+// key never stays held by a dead decider. A run that closes hands its slot
+// back too. A Postgres claim whose lease ends no longer counts.
+#[tokio::test]
+async fn a_cut_claim_and_a_closed_run_free_the_slot() {
+    let mut rt = driver();
+    let a = start_far(&mut rt, "c", 1);
+    let b = start_far(&mut rt, "c", 2);
+    let first_pass = pass(&mut rt).await;
+    assert_eq!(first_pass.len(), 1, "{:?}", runs_of(&first_pass));
+    let lost = first_pass[0].clone();
+
+    // The decider of `lost` died. The cut counts one strike, and the run
+    // stays open.
+    match rt.cut_stalled_remote_decision(&lost.key()) {
+        Ok(_) | Err(SqliteError::WorkflowTaskTimedOut { .. }) => {}
+        Err(error) => panic!("the cut failed: {error}"),
+    }
+    let after_cut = pass(&mut rt).await;
+    assert_eq!(
+        after_cut.len(),
+        1,
+        "the cut freed the slot, and one run took it: {:?}",
+        runs_of(&after_cut)
+    );
+    let holder = after_cut[0].exec_id;
+    let waiter = if holder == a { b } else { a };
+
+    rt.terminate(holder, "operator").unwrap();
+    let after_close = pass(&mut rt).await;
+    assert_eq!(
+        runs_of(&after_close),
+        HashSet::from([waiter]),
+        "the closed run freed the slot"
+    );
+}

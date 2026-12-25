@@ -220,6 +220,11 @@ impl SqliteRuntime {
         if self.decides_elsewhere(&row.config)? {
             return self.publish_remote_cycle(exec, now, row);
         }
+        // A remote decision of the same concurrency key can hold the last
+        // slot, see `decision_slots`. The cycle then waits for the next pass.
+        if self.workflow_slot_taken(exec, &row.workflow_name)? {
+            return Ok(RunState::WaitingDelivery);
+        }
 
         // The history comes from the warm cache when it holds the run. The
         // cycle gives it back, so the next cycle reads only the new events.

@@ -2813,3 +2813,13 @@ The Postgres twins are
 `a_detached_child_with_an_oversized_quota_key_fails_the_parent`,
 `a_detached_child_in_the_last_cycle_with_an_oversized_quota_key_fails_the_parent`
 and `a_timeout_race_child_with_an_oversized_quota_key_fails_the_parent`.
+
+A SQLite workflow concurrency limit now holds across remote decisions. A
+Postgres claim of a workflow task counts the claimed workflow tasks of its
+key. Before, two runs of one key on one file could each send a decision to
+a different decider, and their local activities ran at the same time. The
+driver now gives each published decision a slot of its key. An admitted
+local activity keeps the slot until its body settles. A full key publishes
+no decision and runs no inline cycle. A settle, a cut claim and a closed
+run free the slot. The SQLite tests are in `remote_decision_concurrency.rs`.
+The Postgres twins are in `workflow_task_key_gate_db_tests.rs`.

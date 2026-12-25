@@ -638,8 +638,10 @@
 //!   `cancel_running`, a start that creates a run asks the oldest open runs
 //!   of its type and key to cancel, until the limit holds. Each ends
 //!   `CANCELLED` with `SUPERSEDE_CANCEL_REASON` at its next drive. An
-//!   attach, a child and a successor never supersede. This backend runs one
-//!   workflow task at a time, so a `defer` limit always holds.
+//!   attach, a child and a successor never supersede. An inline drive runs
+//!   one workflow task at a time. A remote decision holds a slot of its key
+//!   until it settles, and a full key waits. So a `defer` limit holds across
+//!   the processes that decide the runs of one file.
 //! - **`quota`.** A run that a start or a child start creates counts toward
 //!   its key. A new run that reaches a cap returns
 //!   [`SqliteError::QuotaExceeded`], and its transaction writes nothing.

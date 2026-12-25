@@ -95,6 +95,7 @@ mod race_fairness;
 mod relay_docs;
 mod remote_attempt_parity;
 mod remote_decision_caps;
+mod remote_decision_concurrency;
 mod remote_decision_moved_tail;
 mod remote_decision_settle_retry;
 mod remote_decision_waits;

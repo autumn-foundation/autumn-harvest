@@ -23,6 +23,7 @@ mod cross_slot_children;
 mod cycle;
 mod dags;
 mod dead_letters;
+mod decision_slots;
 mod dispatch_pause;
 mod drive;
 mod engine_metrics;

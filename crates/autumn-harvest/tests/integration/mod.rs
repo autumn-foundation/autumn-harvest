@@ -564,6 +564,7 @@ mod workflow_schema_contract_tests;
 mod workflow_sim_ingest_tests;
 #[cfg(feature = "testing")]
 mod workflow_sim_tests;
+mod workflow_task_key_gate_db_tests;
 mod workflow_task_timeout_tests;
 #[cfg(feature = "testing")]
 mod workflow_test_env_mid_run_tests;
