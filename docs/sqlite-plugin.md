@@ -2044,7 +2044,14 @@ reads merge the files and name the diverged queues and pairs.
   verdict runs its full duration after a wait in the market, as a Postgres
   commit anchors at `NOW()`.
 - A verdict that appends nothing parks the run. The driver publishes no new
-  decision of it until a signal, a due timer or a cancel arrives.
+  decision of it until a signal, a due timer or a cancel arrives. A wait
+  that ends with no new event publishes again, as Postgres wakes the
+  waiter. That covers a mutex release for the first waiter of the key, the
+  close of an awaited run, and a task that the driver can claim again after
+  a backoff, a rate limit refill or an operator resume. A task that a
+  concurrency cap or a cost hold skips stays ready, so its run publishes on
+  each pass. A settle that rolls back, such as a child over its quota,
+  parks nothing, so the run tries again after its backoff.
 - A run has one decision at a time. Input that arrives while it is out
   waits for its verdict. A verdict whose local activity ran settles with
   its attempts, also after that input or a pause and resume. It also

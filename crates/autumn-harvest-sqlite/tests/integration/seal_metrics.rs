@@ -10,8 +10,8 @@
 //!   Postgres history ceiling scan ends such a run outside a decision.
 //! - A start under `TerminateIfRunning` ends its live prior. The Postgres
 //!   start records the prior `cancelled`.
-//! - A terminate, a cancel of a paused run and a seal at a passed deadline
-//!   end a run with an admitted update that has no result.
+//! - A terminate, a cancel of a paused run or a seal at a passed deadline
+//!   ends a run. That run has an admitted update with no result.
 //!
 //! Each close records the terminal counter, with the `workflow` and `queue`
 //! labels, and no `harvest.workflow.duration`. It also reports each update

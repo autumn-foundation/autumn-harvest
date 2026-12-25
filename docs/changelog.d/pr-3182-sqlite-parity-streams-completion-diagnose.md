@@ -2265,6 +2265,19 @@ in the control file of the serving host, by path, and the docs state that
 gap. Tests: the `host_writes` module of `sqlite_plugin_fleet_takeover` and
 `a_weight_write_reaches_the_slot_file_of_another_host`.
 
+**A parked remote decision publishes again when its wait can end.** A
+remote run that waited for a mutex parked on its decision key. A release
+appends no event, so the run never published again, and it blocked each
+later waiter of the key. An await of a run that then ended, an activity
+retry after its backoff, a rate limit refill and an operator resume
+stranded a parked run the same way. A remote parent whose child start a
+quota refused parked after the rollback, and never retried. Now a parked
+run publishes again when it is first in the queue of a free key, when an
+open await names a run that ended, or when the driver can claim one of
+its tasks. So the FIFO order holds. A settle that rolls back parks
+nothing. Tests: the `remote_decision_waits` module and
+`only_the_first_waiter_of_a_free_key_can_get_it`.
+
 **SQLite records the metrics of each run that it closes outside a cycle.**
 A schedule overlap cleanup that terminated a run, or cancelled a paused
 run, recorded no terminal. A write that reached a history cap recorded

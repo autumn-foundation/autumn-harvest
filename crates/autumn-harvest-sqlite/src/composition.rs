@@ -1064,6 +1064,40 @@ fn await_outcome(
     Ok(Some(event))
 }
 
+/// True when an open await in `history` has a target that ended in this
+/// file.
+///
+/// A target close appends no event to the runs that await it. Each later
+/// cycle of a waiter reads the target again instead. So a parked remote
+/// decision reads this to see that its await can resolve now. A target
+/// that this file does not hold waits for the relay, and the relay appends
+/// the outcome.
+///
+/// # Errors
+///
+/// Returns a persistence error if a read fails.
+pub fn has_ended_await(conn: &Connection, history: &[WorkflowEvent]) -> SqliteResult<bool> {
+    let mut open: Vec<(ExternalAwaitId, ExecutionId)> = Vec::new();
+    for event in history {
+        match event {
+            WorkflowEvent::ExternalAwaitRequested { await_id, target } => {
+                open.push((*await_id, *target));
+            }
+            WorkflowEvent::ExternalAwaitResolved { await_id, .. }
+            | WorkflowEvent::ExternalAwaitFailed { await_id, .. } => {
+                open.retain(|(id, _)| id != await_id);
+            }
+            _ => {}
+        }
+    }
+    for (_, target) in open {
+        if current_run(conn, target)?.is_some_and(|(_, state)| !crate::pause::is_live(&state)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The most recent run in the continue-as-new chain of `target`, and its state.
 ///
 /// A run that continued as new hands the await to its successor, as on

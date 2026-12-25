@@ -1062,8 +1062,17 @@ of either. The settle reads the clock of the driver, so a timer of the
 verdict counts from the settle. A suspended verdict that appends nothing
 parks the run. The next drive then publishes no decision until a signal, a
 due timer or a cancel arrives. A due timer of a parked run fires before the
-publish. A child type still needs a registration on the driver. A session
-of a run that the driver may not run waits in its file.
+publish. Some waits end with no new event, and a parked run then
+publishes again. A mutex release wakes the first waiter of the free key
+only, so the FIFO order holds. The close of a run that an open await
+names wakes the waiter. A task that the driver can claim again wakes its
+run: a retry after its backoff, a rate limit token, or an operator resume.
+A task that a concurrency cap or a cost hold skips stays ready, so its run
+publishes on each pass, as an inline run replays on each pass. A settle
+that rolls back, such as a child over its quota, parks nothing. The run
+publishes again after its backoff. A child type still needs a
+registration on the driver. A session of a run that the driver may not run
+waits in its file.
 
 `SqliteReader::pending_queue_demand` counts the `PENDING` activity tasks of
 each queue, with five sample task ids and run ids. The queue coverage report
