@@ -1,7 +1,7 @@
 //! The workflow concurrency limit across remote decisions.
 //!
 //! A Postgres claim of a workflow task counts the claimed workflow tasks of
-//! its concurrency key, and takes the task only under the limit of its
+//! its concurrency key. It takes the task only under the limit of its
 //! type. An inline drive of this backend runs one workflow task at a time,
 //! so the limit holds. A remote decision runs on another process. So the
 //! driver of the file gives a published decision a slot of its key. The

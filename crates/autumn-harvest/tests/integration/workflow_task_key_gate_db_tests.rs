@@ -4,8 +4,8 @@
 //! A workflow task of a run with a concurrency key carries the key and the
 //! limit of its type. A claim counts the claimed workflow tasks of the key,
 //! and takes a task only while that count is under its limit. So two runs
-//! of one key under a limit of one never run their workflow tasks, or the
-//! local activities inside them, at the same time.
+//! of one key under a limit of one never run their workflow tasks at the
+//! same time. The local activities inside those tasks never overlap either.
 //!
 //! SQLite twin: `remote_decision_concurrency.rs` of the SQLite crate. Its
 //! driver gives each published decision a slot of its key.
