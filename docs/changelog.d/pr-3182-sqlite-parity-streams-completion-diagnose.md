@@ -2304,3 +2304,12 @@ state those gaps. Tests:
 `a_policy_listed_failure_never_trips_the_breaker_of_a_serving_process`,
 `a_remote_task_carries_its_retry_policy_and_an_older_one_parses` and the
 inline twin `a_policy_listed_failure_never_trips_the_breaker`.
+
+**A fleet change stream keeps the hub of a file that starts.** A driver
+joins its hub to each stream before its slot runs. A poll in that window
+left the hub, so the commits of a new tenant file sent no `changed` frame.
+A poll now keeps the hub of a starting slot, and the hub of a start newer
+than its read. The two `CancelOther` seal tests now also check the
+unfinished update report, as their Postgres twin does. Tests:
+`a_reconcile_keeps_the_hub_of_a_starting_driver` and
+`overlap_cancel_other_of_a_paused_run_records_the_cancelled_terminal`.

@@ -380,21 +380,28 @@ impl HarvestFleet {
         self.shared.change_feeds.forget(id);
     }
 
-    /// Each file whose driver runs in this process now, with the start
-    /// generation of that driver.
-    pub(crate) fn running_files(&self) -> Vec<(FleetDbKey, u64, HarvestSqlite)> {
+    /// Each file whose driver runs or starts in this process now, with the
+    /// start generation of that driver. One lock covers the whole read.
+    pub(crate) fn running_files(&self) -> super::change_feed::LiveFiles {
         let tenants = self.shared.lock();
-        let running = tenants
-            .iter()
-            .filter_map(|(key, slot)| match slot {
+        let mut running = Vec::new();
+        let mut starting = Vec::new();
+        for (key, slot) in tenants.iter() {
+            match slot {
                 Slot::Running(generation, handle) => {
-                    Some((key.clone(), *generation, handle.clone()))
+                    running.push((key.clone(), *generation, handle.clone()));
                 }
-                Slot::Starting(_) => None,
-            })
-            .collect();
+                Slot::Starting(generation) => starting.push((key.clone(), *generation)),
+            }
+        }
+        // A start takes its generation under this lock.
+        let newest = self.shared.generation.load(Ordering::Relaxed);
         drop(tenants);
-        running
+        super::change_feed::LiveFiles {
+            running,
+            starting,
+            newest,
+        }
     }
 
     /// The Harvest file of each database that the change stream watches:

@@ -43,10 +43,10 @@ fn at(millis: i64) -> Timestamp {
     autumn_harvest::time::from_millisecond_clamped(millis)
 }
 
-/// What one fire or drain did.
 /// Each run that an overlap cleanup sealed, with its terminal outcome.
 type Closed = Vec<(ExecutionId, WorkflowStatus)>;
 
+/// What one fire or drain did.
 #[derive(Default)]
 struct Outcome {
     /// `true` when it created a run.

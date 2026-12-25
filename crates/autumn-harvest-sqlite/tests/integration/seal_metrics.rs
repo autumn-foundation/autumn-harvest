@@ -302,7 +302,8 @@ async fn overlap_terminate_other_records_the_terminated_terminal() {
 /// `overlap_cancel_other_records_the_cancelled_terminal`, for a paused run.
 ///
 /// A paused run runs no cycle, so `CancelOther` seals it `CANCELLED` at the
-/// fire. The fire records the `cancelled` terminal once and no duration.
+/// fire. The fire records the `cancelled` terminal once and no duration. It
+/// reports the update that the run left unfinished.
 #[tokio::test]
 async fn overlap_cancel_other_of_a_paused_run_records_the_cancelled_terminal() {
     let mut f = Fixture::new();
@@ -311,6 +312,7 @@ async fn overlap_cancel_other_of_a_paused_run_records_the_cancelled_terminal() {
     f.poll_at(T0 + MINUTE).await;
     let first = f.hold_runs()[0].execution_id().unwrap();
     f.rt.pause_workflow(first, None, "test").unwrap();
+    f.admit_unfinished_update(first);
     f.spy.clear();
 
     f.poll_at(T0 + 2 * MINUTE).await;
@@ -324,7 +326,10 @@ async fn overlap_cancel_other_of_a_paused_run_records_the_cancelled_terminal() {
         .collect();
     assert_eq!(
         closes,
-        vec![&terminal("sm_hold", WorkflowStatus::Cancelled)],
+        vec![
+            &terminal("sm_hold", WorkflowStatus::Cancelled),
+            &unfinished("sm_hold"),
+        ],
         "{calls:?}"
     );
 }
@@ -333,14 +338,17 @@ async fn overlap_cancel_other_of_a_paused_run_records_the_cancelled_terminal() {
 /// `overlap_cancel_other_records_the_cancelled_terminal`, for a running run.
 ///
 /// `CancelOther` asks a running run to cancel. Its next cycle ends it and
-/// records the `cancelled` terminal once and no duration. Postgres seals it
-/// at the fire, with the same metrics.
+/// records the `cancelled` terminal once and no duration. It reports the
+/// update that the run left unfinished. Postgres seals it at the fire, with
+/// the same metrics.
 #[tokio::test]
 async fn overlap_cancel_other_of_a_running_run_records_the_cancelled_terminal() {
     let mut f = Fixture::new();
     f.rt.upsert_schedule(&every_minute(OverlapPolicy::CancelOther))
         .unwrap();
     f.poll_at(T0 + MINUTE).await;
+    let first = f.hold_runs()[0].execution_id().unwrap();
+    f.admit_unfinished_update(first);
     f.spy.clear();
 
     f.poll_at(T0 + 2 * MINUTE).await;
@@ -355,7 +363,10 @@ async fn overlap_cancel_other_of_a_running_run_records_the_cancelled_terminal() 
         .collect();
     assert_eq!(
         closes,
-        vec![&terminal("sm_hold", WorkflowStatus::Cancelled)],
+        vec![
+            &terminal("sm_hold", WorkflowStatus::Cancelled),
+            &unfinished("sm_hold"),
+        ],
         "{calls:?}"
     );
 }
