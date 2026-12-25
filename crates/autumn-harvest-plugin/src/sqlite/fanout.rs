@@ -104,6 +104,12 @@ pub(super) fn expected(state: &ApiState) -> Vec<i32> {
     if let Some(handle) = super::api::request_file() {
         return vec![shard_of(state, &handle)];
     }
+    fleet_shards(state)
+}
+
+/// Every shard of the fleet of `state`, in ascending order: each slot and
+/// the control file in slot mode, else the one file.
+fn fleet_shards(state: &ApiState) -> Vec<i32> {
     slot_fleet(state)
         .and_then(HarvestFleet::slot_placement)
         .map_or_else(
@@ -140,8 +146,14 @@ enum Open {
 /// which creates a missing file. Otherwise a missing slot file is `None`.
 /// A slot of another host is a `NotOwner` refusal. The [`FanOut`] of a
 /// write sends its op to the owner of such a slot.
-async fn open(state: &ApiState, shard: i32, create: bool) -> Option<Open> {
-    if let Some(handle) = super::api::request_file() {
+///
+/// A request of a tenant route or a slot route reads its own file only.
+/// `fleet_wide` lifts that scope in slot mode, so a lineage read reaches
+/// each slot file from the slot route of its root.
+async fn open(state: &ApiState, shard: i32, create: bool, fleet_wide: bool) -> Option<Open> {
+    if let Some(handle) = super::api::request_file()
+        && !(fleet_wide && slot_mode(state))
+    {
         return (shard_of(state, &handle) == shard).then_some(Open::File(Ok(Some(handle)), None));
     }
     let Some(fleet) = slot_fleet(state) else {
@@ -220,6 +232,9 @@ pub(super) struct FanOut<'a> {
     /// owner applies the write. A write with `create` always does. A read
     /// keeps the refusal of that slot.
     reach_owners: bool,
+    /// Whether the fan-out reads every file of a slot fleet, whatever file
+    /// the route of the request serves. See [`lineage_files`].
+    fleet_wide: bool,
     /// The slot files that this fan-out opened, oldest first.
     own: VecDeque<(i32, FleetDbKey)>,
     /// The owner hosts that this fan-out sent an op to.
@@ -232,7 +247,7 @@ impl FanOut<'_> {
         for shard_id in self.shards.by_ref() {
             let mut tries = 0;
             loop {
-                match open(self.state, shard_id, self.create).await {
+                match open(self.state, shard_id, self.create, self.fleet_wide).await {
                     None => break,
                     Some(Open::File(file, opened)) => {
                         if let Some(key) = opened {
@@ -379,9 +394,28 @@ pub(super) fn files(state: &ApiState, create: bool) -> FanOut<'_> {
         shards: expected(state).into_iter(),
         create,
         reach_owners: false,
+        fleet_wide: false,
         own: VecDeque::new(),
         owners: OwnerWatch::new(),
     }
+}
+
+/// Every file of a lineage read, in ascending shard order.
+///
+/// Slot mode can place a child in any slot file. So in slot mode the read
+/// reaches each slot file and the control file, whatever file the route of
+/// its root serves. A slot of another host answers through its owner, as
+/// for an admin write. Outside slot mode it is the file of the request, as
+/// for [`files`]. A read never creates a missing slot file.
+pub(super) fn lineage_files(state: &ApiState) -> FanOut<'_> {
+    let fleet_wide = slot_mode(state);
+    let mut targets = files(state, false);
+    if fleet_wide {
+        targets.shards = fleet_shards(state).into_iter();
+    }
+    targets.reach_owners = true;
+    targets.fleet_wide = fleet_wide;
+    targets
 }
 
 /// The files of an admin write: the file of `scope`, or every file. A
@@ -575,7 +609,7 @@ async fn held_open(
     }
     let mut tries = 0;
     loop {
-        match open(state, shard, false).await {
+        match open(state, shard, false, false).await {
             None => return Err(format!("shard {shard} holds no Harvest file here")),
             Some(Open::File(Ok(Some(handle)), opened)) => {
                 held.files.insert(shard, handle.clone());

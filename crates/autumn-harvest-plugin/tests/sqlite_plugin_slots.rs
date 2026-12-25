@@ -93,6 +93,9 @@ mod trigger_fanout_parity;
 #[path = "sqlite_plugin_slots/change_stream_parity.rs"]
 mod change_stream_parity;
 
+#[path = "sqlite_plugin_slots/lineage_parity.rs"]
+mod lineage_parity;
+
 #[path = "support/wire_contract.rs"]
 mod wire_contract;
 
@@ -238,6 +241,7 @@ fn plugin(shard_count: u32, harvest_file: &Path) -> HarvestPlugin {
         .workflows(dlq_parity::workflows())
         .workflows(workers_parity::workflows())
         .workflows(children::workflows())
+        .workflows(lineage_parity::workflows())
         .workflows(external_token_parity::workflows())
         .workflows(admin_write_parity::workflows())
         .workflows(circuit_parity::workflows())

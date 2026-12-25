@@ -98,7 +98,7 @@ pub struct RemoteTaskRow {
 pub const QUEUE_DEMAND_SAMPLE_CAP: u32 = 5;
 
 /// One child run.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ChildRun {
     /// The child's execution id.
     pub exec_id: ExecutionId,
@@ -120,6 +120,28 @@ pub struct ChildRun {
     pub detached: bool,
     /// The parent-close policy of a detached child, such as `abandon`.
     pub parent_close_policy: Option<String>,
+}
+
+/// A child that a parent of this file placed in another file, whose start
+/// the relay has not run yet.
+///
+/// The file of the parent holds only the relay row of the child. No file
+/// holds a run of it until the relay creates the child in its target file.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PendingChildStart {
+    /// The id of the child. It names the file of the child.
+    pub child: ExecutionId,
+    /// The parent, in this file.
+    pub parent: ExecutionId,
+    /// The workflow type of the child.
+    pub workflow_name: String,
+    /// The shard of the file that the relay creates the child in.
+    pub target_shard: i32,
+    /// The close policy of a detached child, such as `abandon`. An awaited
+    /// child has none.
+    pub parent_close_policy: Option<String>,
+    /// When the parent recorded the child.
+    pub recorded_at: Timestamp,
 }
 
 /// One event with its append time.
@@ -448,6 +470,50 @@ pub fn children(
             error,
             detached: policy.is_some(),
             parent_close_policy: policy,
+        })
+    })
+    .collect()
+}
+
+/// See [`SqliteReader::pending_child_starts`](crate::SqliteReader::pending_child_starts).
+pub fn pending_child_starts(
+    conn: &Connection,
+    parents: &[ExecutionId],
+) -> SqliteResult<Vec<PendingChildStart>> {
+    if parents.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut statement = conn.prepare_cached(
+        "SELECT child_exec_id, parent_exec_id, workflow_name, target_shard, \
+                parent_close_policy, created_at \
+         FROM harvest_cross_shard_children \
+         WHERE status = 'PENDING_START' \
+           AND parent_exec_id IN (SELECT value FROM json_each(?1)) \
+         ORDER BY created_at, child_exec_id",
+    )?;
+    let rows = statement.query_map([id_array(parents)?], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i32>(3)?,
+            row.get::<_, Option<String>>(4)?,
+            row.get::<_, i64>(5)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (child, parent, workflow_name, target_shard, policy, created_at) = row?;
+        Ok(PendingChildStart {
+            child: child
+                .parse()
+                .map_err(|_| SqliteError::corrupt("harvest_cross_shard_children.child_exec_id"))?,
+            parent: parent
+                .parse()
+                .map_err(|_| SqliteError::corrupt("harvest_cross_shard_children.parent_exec_id"))?,
+            workflow_name,
+            target_shard,
+            parent_close_policy: policy,
+            recorded_at: autumn_harvest::time::from_millisecond_clamped(created_at),
         })
     })
     .collect()

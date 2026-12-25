@@ -22,8 +22,9 @@
 //!
 //! Each file is one shard, as `super::fanout` names it. The count, the
 //! summaries and the exports read every file, and a row carries the shard
-//! of its file. A child starts in the file of its parent, so a tree read is
-//! complete on one file.
+//! of its file. Slot mode can place a child in another slot file. So the
+//! children read and the tree read walk every file, level by level. See
+//! `super::lineage_reads`.
 
 use std::collections::{HashMap, HashSet};
 
@@ -55,8 +56,6 @@ use crate::history_bundle::{
     self, CandidateHistory, ExportCandidate, HistoryBundleSource, SampleCandidate, VANISHED_REASON,
     history_export_error_response,
 };
-use crate::lineage::{LineageWalk, lineage_root_node};
-use crate::shard_fanout::FanoutStatus;
 
 /// A stored time, or the Unix epoch when the row has none.
 ///
@@ -326,65 +325,7 @@ pub(super) async fn registered_interface(
 
 // ── Children and tree ───────────────────────────────────────────────────────
 
-const fn await_mode(child: &ChildRun) -> AwaitMode {
-    if child.detached {
-        AwaitMode::Detached
-    } else {
-        AwaitMode::Awaited
-    }
-}
-
-fn close_policy(child: &ChildRun) -> Option<autumn_harvest::ParentClosePolicy> {
-    child
-        .parent_close_policy
-        .as_deref()
-        .and_then(|policy| policy.parse().ok())
-}
-
-fn child_row(child: ChildRun, depth: u8, shard_id: i32) -> WorkflowChildRow {
-    WorkflowChildRow {
-        exec_id: child.exec_id,
-        await_mode: await_mode(&child),
-        parent_close_policy: close_policy(&child),
-        workflow_name: child.workflow_name,
-        status: child.state,
-        started_at: or_epoch(child.started_at),
-        completed_at: child.closed_at,
-        error_summary: autumn_harvest::store::summarize_error(child.error),
-        shard_id,
-        depth,
-    }
-}
-
-/// The descendants of `root` down to `max_depth`, as the Postgres page
-/// reads them. Depth 0 is the direct children.
-fn descendants(
-    reader: &SqliteReader,
-    root: ExecutionId,
-    max_depth: u8,
-    shard_id: i32,
-) -> autumn_harvest_sqlite::SqliteResult<Vec<WorkflowChildRow>> {
-    reader.describe(root)?;
-    let mut rows = Vec::new();
-    let mut seen = HashSet::from([root]);
-    let mut frontier = vec![root];
-    for depth in 0..=max_depth {
-        if frontier.is_empty() {
-            break;
-        }
-        let mut next = Vec::new();
-        for child in reader.children(&frontier, None)? {
-            // A corrupt parent link can form a cycle. Each run counts once.
-            if seen.insert(child.exec_id) {
-                next.push(child.exec_id);
-                rows.push(child_row(child, depth, shard_id));
-            }
-        }
-        frontier = next;
-    }
-    Ok(rows)
-}
-
+/// The children page of `exec`, read from every file of its lineage.
 async fn children_page(
     state: &ApiState,
     handle: &HarvestSqlite,
@@ -392,13 +333,13 @@ async fn children_page(
     pairs: &[(String, String)],
 ) -> Result<Json<api::WorkflowChildrenResponse>, AutumnError> {
     let filters = api::parse_workflow_children_filters(pairs)?;
-    let max_depth = filters.max_depth;
-    // A child keeps the slot of its parent, so each row is on this file.
-    let shard = super::fanout::shard_of(state, handle);
-    let mut rows: Vec<WorkflowChildRow> = handle
-        .read(move |reader| descendants(reader, exec, max_depth, shard))
+    handle
+        .read(move |reader| reader.describe(exec).map(drop))
         .await
-        .map_err(map_error)?
+        .map_err(map_error)?;
+    let walk = super::lineage_reads::descendants(state, exec, filters.max_depth).await;
+    let mut rows: Vec<WorkflowChildRow> = walk
+        .rows
         .into_iter()
         .filter(|row| {
             api::workflow_child_matches_filters(row, &filters)
@@ -417,10 +358,8 @@ async fn children_page(
             .map(api::WorkflowChildResponse::from)
             .collect(),
         next_cursor,
-        // A child starts in the file of its parent, so one file holds the
-        // whole tree and the read is complete.
-        status: FanoutStatus::Complete,
-        unavailable_shards: Vec::new(),
+        status: walk.status,
+        unavailable_shards: walk.unavailable_shards,
     }))
 }
 
@@ -453,84 +392,33 @@ pub(super) async fn children_by_id(
     ))
 }
 
-fn lineage_row(child: ChildRun, shard_id: i32) -> LineageChildRow {
-    LineageChildRow {
-        exec_id: child.exec_id,
-        parent_id: Some(child.parent),
-        await_mode: await_mode(&child),
-        parent_close_policy: close_policy(&child),
-        workflow_name: child.workflow_name,
-        workflow_id: child.workflow_id,
-        state: child.state,
-        started_at: or_epoch(child.started_at),
-        completed_at: child.closed_at,
-        shard_id,
-    }
-}
-
-/// The lineage report of `root`, by the walk of the Postgres route.
-fn lineage_report(
+/// The root row of a tree read: the run `root`, read from the file of its
+/// slot. A child as the root keeps its parent and its own mode, as on
+/// Postgres.
+fn tree_root(
     reader: &SqliteReader,
-    root: &Run,
-    limits: crate::lineage::LineageLimits,
+    exec: ExecutionId,
     shard_id: i32,
-) -> autumn_harvest_sqlite::SqliteResult<crate::lineage::LineageTreeReport> {
-    let mut walk = LineageWalk::new(root.exec, limits);
-    let mut frontier = vec![root.exec.as_uuid()];
-    for depth in 1..=limits.max_depth {
-        if frontier.is_empty() || walk.is_exhausted() {
-            break;
-        }
-        // One row past the budget, so the walk sees an overflow.
-        let fetch = u32::try_from(walk.remaining_budget().saturating_add(1)).unwrap_or(u32::MAX);
-        let parents: Vec<ExecutionId> = frontier
-            .iter()
-            .copied()
-            .map(ExecutionId::from_uuid)
-            .collect();
-        let rows: Vec<LineageChildRow> = reader
-            .children(&parents, Some(fetch))?
-            .into_iter()
-            .map(|child| lineage_row(child, shard_id))
-            .collect();
-        let saturated = rows.len() >= usize::try_from(fetch).unwrap_or(usize::MAX);
-        frontier = walk.admit_level(depth, rows);
-        if saturated {
-            walk.note_saturated_fetch_window();
-        }
-    }
-    // Name only the unexpanded leaves that have children.
-    if !frontier.is_empty() {
-        let parents: Vec<ExecutionId> = frontier.into_iter().map(ExecutionId::from_uuid).collect();
-        let with_children: Vec<uuid::Uuid> = reader
-            .parents_with_children(&parents)?
-            .iter()
-            .map(ExecutionId::as_uuid)
-            .collect();
-        walk.record_probe_result(&with_children);
-    }
-    let link = reader.parent_link(root.exec)?;
+) -> autumn_harvest_sqlite::SqliteResult<LineageChildRow> {
+    let root = Run::read(reader, exec)?;
+    let link = reader.parent_link(exec)?;
     let policy = link.as_ref().and_then(|(_, policy)| policy.clone());
-    let mut report = walk.finish(lineage_root_node(&LineageChildRow {
+    Ok(LineageChildRow {
         exec_id: root.exec,
         parent_id: link.map(|(parent, _)| parent),
-        workflow_name: root.workflow_name.clone(),
-        workflow_id: root.workflow_id.clone(),
-        state: root.state.clone(),
+        workflow_name: root.workflow_name,
+        workflow_id: root.workflow_id,
+        state: root.state,
         started_at: or_epoch(root.started_at),
         completed_at: root.closed_at,
         shard_id,
-        // A detached child as the root keeps its own mode, as on Postgres.
         await_mode: if policy.is_some() {
             AwaitMode::Detached
         } else {
             AwaitMode::Awaited
         },
         parent_close_policy: policy.and_then(|policy| policy.parse().ok()),
-    }));
-    // One file holds the whole tree, as for the children page.
-    report.status = FanoutStatus::Complete;
-    Ok(report)
+    })
 }
 
 /// `GET /workflows/{id}/tree` (issue #621).
@@ -542,13 +430,13 @@ pub(super) async fn tree(
     let pairs = decode(raw.as_deref())?;
     let exec = parse_exec(&id)?;
     let params = api::parse_lineage_query(&pairs)?;
-    let limits = params.limits;
     let handle = state.handle()?;
     let shard = super::fanout::shard_of(&state, &handle);
-    let report = handle
-        .read(move |reader| lineage_report(reader, &Run::read(reader, exec)?, limits, shard))
+    let root = handle
+        .read(move |reader| tree_root(reader, exec, shard))
         .await
         .map_err(map_error)?;
+    let report = super::lineage_reads::lineage_report(&state, &root, params.limits).await;
     Ok(if params.summary {
         Json(report.into_summary()).into_response()
     } else {

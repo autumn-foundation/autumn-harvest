@@ -2552,6 +2552,22 @@ twins `a_child_run_budget_stops_its_llm_steps` and
 `a_child_cost_budget_stops_its_llm_steps`, and the Postgres twin
 `llm_budget_tests::a_child_run_budget_stops_its_llm_steps`.
 
+**A lineage read reaches each slot file and each shard.** Slot mode can
+place a child in another slot file. The SQLite children read and tree read
+read only the file of the root, and still said `complete`. Each level of
+the walk now reads every slot file and the control file. A slot of another
+host answers through its owner. A file that fails makes the answer
+`partial`, and `unavailable_shards` names its shard. A child whose start
+the relay has not run yet is only a relay row in the file of its parent.
+Both backends now show it on its target shard, with the status
+`PendingStart` in the children read and the state `PENDING_START` in the
+tree. Tests: `children_and_tree_gather_a_lineage_over_three_slot_files`,
+`an_undelivered_cross_slot_start_shows_as_a_pending_start` and
+`an_unreadable_slot_file_gives_a_partial_lineage`. Their Postgres twins
+are `children_and_tree_read_a_lineage_over_three_shards`,
+`a_pending_cross_shard_start_shows_in_children_and_tree` and
+`an_unreachable_shard_degrades_children_and_tree_to_partial`.
+
 **A remote result that does not seal posts no staged value.** A remote
 attempt whose outcome or heartbeat did not encode became a failed attempt,
 but it kept its staged write values. The market then stored them in clear

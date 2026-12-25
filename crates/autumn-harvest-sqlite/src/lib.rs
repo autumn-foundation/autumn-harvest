@@ -1191,8 +1191,9 @@ pub use crate::history_page::{
 pub use crate::llm_ledger::LlmLedgerRow;
 pub use crate::lock::{FileWriterLock, held_by_another_process};
 pub use crate::operator::{
-    BufferedSignal, ChildRun, CountFilter, ExecutionCount, PendingTask, PendingTimer, PendingWork,
-    QUEUE_DEMAND_SAMPLE_CAP, QueueDemand, QueueTaskCounts, RemoteTaskRow, TimedEvent,
+    BufferedSignal, ChildRun, CountFilter, ExecutionCount, PendingChildStart, PendingTask,
+    PendingTimer, PendingWork, QUEUE_DEMAND_SAMPLE_CAP, QueueDemand, QueueTaskCounts,
+    RemoteTaskRow, TimedEvent,
 };
 pub use crate::outbox::{
     AwaitAnswer, CancelAnswer, ChildAnswer, ExternalRequest, ExternalRequestKind, InboxOp,
