@@ -9,8 +9,8 @@
 //! Only a value that the frozen data lacks falls back to the registry of
 //! this process. A verdict of an older decider lacks the fields of a later
 //! build. A value that neither source holds fails closed where Postgres
-//! fails closed: an unknown type refuses its start, and a rate limit key
-//! with no bucket takes no start.
+//! fails closed. So an unknown type refuses its start, and a rate limit
+//! key with no bucket takes no start.
 //!
 //! An inline claim runs the body with the registration of this process.
 //! So it keeps the Postgres rule: the registry of the worker that runs the

@@ -885,9 +885,9 @@ async fn rl_far_wf(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
 }
 
 /// An override of an activity that this process does not register reads
-/// the frozen data of the file: the bucket key of its task rows and the
-/// declared rate of that bucket. Postgres reads the registry of the API
-/// process, so it refuses such an activity with `404`.
+/// the frozen data of the file. That data is the bucket key of its task
+/// rows and the declared rate of that bucket. Postgres reads the registry
+/// of the API process, so it refuses such an activity with `404`.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_override_of_an_activity_that_only_another_build_registers_reads_its_frozen_bucket() {
     let dir = tempfile::tempdir().unwrap();
