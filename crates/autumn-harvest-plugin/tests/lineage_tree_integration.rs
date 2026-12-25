@@ -802,6 +802,112 @@ async fn a_pending_cross_shard_start_shows_in_children_and_tree() {
     assert_eq!(children_of(&tree["root"])[0]["state"], "RUNNING", "{tree}");
 }
 
+/// The child ids of a children answer, sorted.
+fn item_ids(body: &Value) -> Vec<String> {
+    let mut ids: Vec<String> = body["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter_map(|item| item["exec_id"].as_str().map(str::to_owned))
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// The ids `ids` as strings, sorted.
+fn sorted_ids(ids: &[ExecutionId]) -> Vec<String> {
+    let mut ids: Vec<String> = ids.iter().map(ToString::to_string).collect();
+    ids.sort();
+    ids
+}
+
+/// The children filter `?status=PendingStart` selects the pending starts
+/// only. Each other status leaves them out. A direct read and a deep read
+/// filter in the same way. Twin of the SQLite
+/// `a_status_filter_selects_the_pending_cross_slot_starts`.
+#[tokio::test]
+async fn a_status_filter_selects_the_pending_cross_shard_starts() {
+    let (admin, _guard) = setup_server().await;
+    let url0 = create_shard_db(&admin, &unique("lineage_f0")).await;
+    let url1 = create_shard_db(&admin, &unique("lineage_f1")).await;
+    let mut conn0 = AsyncPgConnection::establish(&url0).await.expect("shard 0");
+    let mut conn1 = AsyncPgConnection::establish(&url1).await.expect("shard 1");
+
+    let root = insert(&mut conn0, Spec::root("root")).await;
+    let done = insert(
+        &mut conn0,
+        Spec::child(root, "done", 1).in_state("COMPLETED"),
+    )
+    .await;
+    let pending = ExecutionId::new_for_shard(ShardId::new(1));
+    diesel::insert_into(autumn_harvest::schema::harvest_cross_shard_children::table)
+        .values(&autumn_harvest::models::NewCrossShardChildRow {
+            child_exec_id: pending.as_uuid(),
+            parent_exec_id: root.as_uuid(),
+            target_shard: 1,
+            status: "PENDING_START".to_owned(),
+            parent_close_policy: None,
+            workflow_name: "child_wf".to_owned(),
+            child_spec: json!({}),
+        })
+        .execute(&mut conn0)
+        .await
+        .expect("insert the relay row");
+
+    let mut pools = BTreeMap::new();
+    pools.insert(ShardId::new(0), build_pool(&url0));
+    pools.insert(ShardId::new(1), build_pool(&url1));
+    let app = build_app(
+        HarvestDbPool::sharded(ShardedDbPool::from_map(pools, ShardId::new(0))),
+        router_for(&[0, 1]),
+    );
+    let base = format!("/workflows/{root}/children");
+
+    let (status, all) = get_json(&app, &base).await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    wire_contract::children_shape(&all);
+    assert_eq!(item_ids(&all), sorted_ids(&[done, pending]), "{all}");
+    assert_eq!(item(&all, done)["status"], "Completed", "{all}");
+    assert_eq!(item(&all, pending)["status"], "PendingStart", "{all}");
+
+    for query in ["status=PendingStart", "status=PendingStart&depth=1"] {
+        let (status, only) = get_json(&app, &format!("{base}?{query}")).await;
+        assert_eq!(status, StatusCode::OK, "{query}: {only}");
+        wire_contract::children_shape(&only);
+        assert_eq!(item_ids(&only), sorted_ids(&[pending]), "{query}: {only}");
+        assert_eq!(only["status"], "complete", "{query}: {only}");
+    }
+    for query in ["status=Completed", "status=Completed&depth=1"] {
+        let (status, done_only) = get_json(&app, &format!("{base}?{query}")).await;
+        assert_eq!(status, StatusCode::OK, "{query}: {done_only}");
+        assert_eq!(
+            item_ids(&done_only),
+            sorted_ids(&[done]),
+            "{query}: {done_only}"
+        );
+    }
+    for query in ["status=Running", "status=Running&depth=1"] {
+        let (status, none) = get_json(&app, &format!("{base}?{query}")).await;
+        assert_eq!(status, StatusCode::OK, "{query}: {none}");
+        assert_eq!(item_ids(&none), [] as [String; 0], "{query}: {none}");
+    }
+    let (status, both) = get_json(&app, &format!("{base}?status=Completed,PendingStart")).await;
+    assert_eq!(status, StatusCode::OK, "{both}");
+    assert_eq!(item_ids(&both), sorted_ids(&[done, pending]), "{both}");
+
+    // Once the target shard holds the child, no row is a pending start.
+    insert_as(
+        &mut conn1,
+        pending,
+        Spec::child(root, "child", 2).on_shard(1),
+    )
+    .await;
+    let (_, after) = get_json(&app, &format!("{base}?status=PendingStart")).await;
+    assert_eq!(item_ids(&after), [] as [String; 0], "{after}");
+    let (_, running) = get_json(&app, &format!("{base}?status=Running")).await;
+    assert_eq!(item_ids(&running), sorted_ids(&[pending]), "{running}");
+}
+
 /// The leaf probe of a tree read counts a relay row that waits for its
 /// start as a child. A tree cut at the child names that child as truncated,
 /// though its own child is only a relay row. Twin of the SQLite

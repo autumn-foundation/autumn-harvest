@@ -58,6 +58,24 @@ async fn xlineage_pinned(ctx: &WorkflowContext, slot: i32) -> Result<Value, Stri
     .map_err(|error| error.to_string())
 }
 
+/// Awaits one `xlineage_leaf` child on `slots[0]`, then one on `slots[1]`.
+#[workflow]
+async fn xlineage_pair(ctx: &WorkflowContext, slots: Vec<i32>) -> Result<Value, String> {
+    let mut outputs = Vec::new();
+    for slot in slots {
+        let output = ctx
+            .spawn_child_workflow_raw_placed(
+                "xlineage_leaf",
+                json!(slot),
+                &ChildPlacement::Shard(ShardId::new(slot)),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        outputs.push(output);
+    }
+    Ok(json!(outputs))
+}
+
 /// The workflows of this module, for the plugin of the slot tests.
 pub fn workflows() -> Vec<WorkflowInfo> {
     vec![
@@ -65,6 +83,7 @@ pub fn workflows() -> Vec<WorkflowInfo> {
         xlineage_leaf_info(),
         xlineage_root_info(),
         xlineage_pinned_info(),
+        xlineage_pair_info(),
     ]
 }
 
@@ -312,6 +331,123 @@ async fn an_undelivered_cross_slot_start_shows_as_a_pending_start() {
         "{started}"
     );
     assert_eq!(item(&started, &child)["status"], "Completed", "{started}");
+    host.close_all().await;
+}
+
+/// The child ids of a children answer, sorted.
+fn item_ids(body: &Value) -> Vec<String> {
+    let mut ids: Vec<String> = body["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item["exec_id"].as_str().map(str::to_owned))
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// The ids `ids`, sorted.
+fn sorted(ids: &[&str]) -> Vec<String> {
+    let mut ids: Vec<String> = ids.iter().map(|id| (*id).to_owned()).collect();
+    ids.sort();
+    ids
+}
+
+/// The children filter `?status=PendingStart` selects the pending starts
+/// only. Each other status leaves them out. A direct read and a deep read
+/// filter in the same way. Twin of the Postgres
+/// `a_status_filter_selects_the_pending_cross_shard_starts`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_status_filter_selects_the_pending_cross_slot_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 2, None);
+    let away = 8192;
+    let warm = id_on(2, "slot_flow", slot(away), "warm");
+    start(&host.client, "slot_flow", &warm, json!(true)).await;
+    let away_file = host.slot_file(slot(away));
+    open(&away_file)
+        .execute_batch(
+            "CREATE TRIGGER test_refuse_leaf BEFORE INSERT ON harvest_executions \
+             WHEN NEW.workflow_name = 'xlineage_leaf' \
+             BEGIN SELECT RAISE(ABORT, 'the test refuses the child'); END;",
+        )
+        .expect("create the refusal trigger");
+
+    let id = id_on(2, "xlineage_pair", slot(0), "filter");
+    let parent = start(&host.client, "xlineage_pair", &id, json!([0, away])).await;
+    let home_file = host.slot_file(slot(0));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let (done, pending) = loop {
+        let history = read(&host.client, &format!("/workflows/{parent}/history")).await;
+        let started: Vec<String> = history["events"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|event| event["type"] == "ChildWorkflowStarted")
+            .filter_map(|event| event["data"]["child_id"].as_str().map(str::to_owned))
+            .collect();
+        if let [done, pending] = started.as_slice()
+            && relay_status(&home_file, pending).as_deref() == Some("PENDING_START")
+        {
+            break (done.clone(), pending.clone());
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the parent never recorded its second child"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let base = format!("/workflows/{parent}/children");
+
+    let all = read(&host.client, &base).await;
+    wire_contract::children_shape(&all);
+    assert_eq!(item_ids(&all), sorted(&[&done, &pending]), "{all}");
+    assert_eq!(item(&all, &done)["status"], "Completed", "{all}");
+    assert_eq!(item(&all, &pending)["status"], "PendingStart", "{all}");
+
+    for query in ["status=PendingStart", "status=PendingStart&depth=1"] {
+        let only = read(&host.client, &format!("{base}?{query}")).await;
+        wire_contract::children_shape(&only);
+        assert_eq!(item_ids(&only), sorted(&[&pending]), "{query}: {only}");
+        assert_eq!(only["status"], "complete", "{query}: {only}");
+    }
+    for query in ["status=Completed", "status=Completed&depth=1"] {
+        let done_only = read(&host.client, &format!("{base}?{query}")).await;
+        assert_eq!(
+            item_ids(&done_only),
+            sorted(&[&done]),
+            "{query}: {done_only}"
+        );
+    }
+    for query in ["status=Running", "status=Running&depth=1"] {
+        let none = read(&host.client, &format!("{base}?{query}")).await;
+        assert_eq!(item_ids(&none), [] as [String; 0], "{query}: {none}");
+    }
+    let both = read(
+        &host.client,
+        &format!("{base}?status=Completed,PendingStart"),
+    )
+    .await;
+    assert_eq!(item_ids(&both), sorted(&[&done, &pending]), "{both}");
+
+    // Once the relay starts the child, no row is a pending start.
+    open(&away_file)
+        .execute_batch("DROP TRIGGER test_refuse_leaf;")
+        .expect("drop the refusal trigger");
+    wait_for(
+        &host.client,
+        &format!("/harvest/workflows/{parent}"),
+        |body| body["execution"]["state"] == "COMPLETED",
+    )
+    .await;
+    let after = read(&host.client, &format!("{base}?status=PendingStart")).await;
+    assert_eq!(item_ids(&after), [] as [String; 0], "{after}");
+    let completed = read(&host.client, &format!("{base}?status=Completed")).await;
+    assert_eq!(
+        item_ids(&completed),
+        sorted(&[&done, &pending]),
+        "{completed}"
+    );
     host.close_all().await;
 }
 

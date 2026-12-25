@@ -11111,7 +11111,7 @@
             }
           },
           {
-            "description": "Filter by child status. May be repeated.",
+            "description": "Filter by child status: Running, Paused, Failed, Completed, Cancelled, Terminated, TimedOut, ContinuedAsNew or PendingStart. PendingStart selects a child whose start is still only a relay row. Each other value leaves those rows out. May be repeated.",
             "explode": true,
             "in": "query",
             "name": "status",
@@ -14154,7 +14154,7 @@
             }
           },
           {
-            "description": "Filter by child status (e.g. Running, Failed). May be repeated.",
+            "description": "Filter by child status: Running, Paused, Failed, Completed, Cancelled, Terminated, TimedOut, ContinuedAsNew or PendingStart. PendingStart selects a child whose start is still only a relay row. Each other value leaves those rows out. May be repeated.",
             "explode": true,
             "in": "query",
             "name": "status",

@@ -828,9 +828,12 @@ fn parse_workflow_child_status(raw: &str) -> Result<String, AutumnError> {
         "terminated" => "TERMINATED",
         "timedout" => "TIMED_OUT",
         "continuedasnew" => "CONTINUED_AS_NEW",
+        // A child whose start the relay has not run yet. No run row has this
+        // state, so the filter selects the relay rows only, on both backends.
+        "pendingstart" => crate::lineage::PENDING_START,
         _ => {
             return Err(AutumnError::bad_request_msg(format!(
-                "unknown workflow child status '{raw}'; expected one of Running, Paused, Failed, Completed, Cancelled, Terminated, TimedOut, ContinuedAsNew"
+                "unknown workflow child status '{raw}'; expected one of Running, Paused, Failed, Completed, Cancelled, Terminated, TimedOut, ContinuedAsNew, PendingStart"
             )));
         }
     };
