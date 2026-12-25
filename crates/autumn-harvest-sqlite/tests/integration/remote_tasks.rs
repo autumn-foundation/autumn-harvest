@@ -829,3 +829,122 @@ async fn a_deferred_remote_start_spends_no_attempt() {
     let again = rt.publish_remote_tasks(16).unwrap().remove(0);
     assert_eq!(again.attempt, task.attempt, "no attempt went");
 }
+
+/// A retry policy with `Validation` on its non-retryable list.
+fn validation_policy() -> RetryPolicy {
+    RetryPolicy {
+        non_retryable_errors: vec!["Validation".to_owned()],
+        ..RetryPolicy::fixed(3, Duration::ZERO)
+    }
+}
+
+/// Fails with the `Validation` error that its retry policy lists. Two
+/// retryable failures open its `FailFast` breaker.
+#[activity(
+    queue = "remote",
+    retry = validation_policy(),
+    circuit_breaker = CircuitBreakerPolicy::new(
+        2,
+        Duration::from_secs(30),
+        Duration::from_secs(60)
+    ).with_open_mode(CircuitOpenMode::FailFast)
+)]
+async fn validated(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    use autumn_harvest::failure::{ActivityFailure, IntoActivityErrorString as _};
+    Err(
+        ActivityFailure::retryable("Validation", format!("{n} is not a card number"))
+            .into_error_payload(),
+    )
+}
+
+/// Runs [`validated`] on the market and ends with its outcome.
+#[workflow]
+async fn validated_flow(ctx: &WorkflowContext, n: i64) -> Result<String, String> {
+    match ctx.execute_activity::<_, i64>(&validated_info(), n).await {
+        Ok(v) => Ok(format!("completed {v}")),
+        Err(e) => Ok(format!("failed: {e}")),
+    }
+}
+
+/// A runtime that serves only `default` and knows [`validated_flow`].
+fn validating(dir: &tempfile::TempDir) -> SqliteRuntime {
+    let (mut rt, _path) = served(dir);
+    rt.register_workflow(&validated_flow_info());
+    rt.register_activity(&validated_info());
+    rt
+}
+
+/// Start [`validated_flow`] with `n` and publish its task.
+async fn published_validation(rt: &mut SqliteRuntime, n: i64) -> (ExecutionId, RemoteTask) {
+    let exec = rt.start_workflow("validated_flow", json!(n)).unwrap();
+    rt.run_until_blocked(exec).await.unwrap();
+    let task = rt.publish_remote_tasks(16).unwrap().remove(0);
+    (exec, task)
+}
+
+/// A failure that the retry policy lists is not evidence of a sick
+/// downstream, so it never opens the breaker of a serving process. Twin of
+/// `dispatch_circuit_breaker::a_policy_listed_failure_never_trips_the_breaker`
+/// on the inline drain.
+#[tokio::test]
+async fn a_policy_listed_failure_never_trips_the_breaker_of_a_serving_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = validating(&dir);
+    let breakers = rt.circuit_breakers();
+    let handler = validated_info().handler;
+    let state = autumn_harvest::context::empty_shared_state();
+    let codecs = autumn_harvest::payload_codec::PayloadCodecs::default();
+    for n in 0..4 {
+        let (exec, task) = published_validation(&mut rt, n).await;
+        let serve = RemoteServe {
+            breakers: &breakers,
+            ..serve(&codecs, &handler, &state, "worker-a")
+        };
+        let result = run_remote_task(&task, &serve, &mut |_| {}).await;
+        assert!(
+            !result.short_circuit,
+            "attempt {n} ran its body: {result:?}"
+        );
+        assert!(rt.apply_remote_result(&result).await.unwrap());
+        let state = rt.run_until_blocked(exec).await.unwrap();
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        let history = rt.load_history(exec).unwrap();
+        assert!(
+            history.iter().any(|event| matches!(event,
+                WorkflowEvent::ActivityFailed { error_type, attempt: 1, .. }
+                    if error_type == "Validation")),
+            "the listed failure ends the activity at once: {history:?}"
+        );
+        assert_replays("validated_flow", validated_flow_info().handler, history).await;
+    }
+}
+
+/// A published task carries its frozen retry policy on the wire. The task
+/// of an older peer has no such field, and it still parses and runs.
+#[tokio::test]
+async fn a_remote_task_carries_its_retry_policy_and_an_older_one_parses() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = validating(&dir);
+    let (_exec, task) = published_validation(&mut rt, 1).await;
+    let mut wire = serde_json::to_value(&task).unwrap();
+    assert_eq!(
+        wire["retry_policy"]["non_retryable_errors"],
+        json!(["Validation"]),
+        "{wire}"
+    );
+
+    wire.as_object_mut().unwrap().remove("retry_policy");
+    let older: RemoteTask = serde_json::from_value(wire).unwrap();
+    assert_eq!(older.key(), task.key());
+    let handler = validated_info().handler;
+    let state = autumn_harvest::context::empty_shared_state();
+    let codecs = autumn_harvest::payload_codec::PayloadCodecs::default();
+    let result = run_remote_task(
+        &older,
+        &serve(&codecs, &handler, &state, "worker-a"),
+        &mut |_| {},
+    )
+    .await;
+    assert!(result.outcome.is_err(), "{result:?}");
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+}

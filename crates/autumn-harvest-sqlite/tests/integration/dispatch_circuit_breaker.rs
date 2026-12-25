@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use autumn_harvest::failure::{ActivityFailure, IntoActivityErrorString};
+use autumn_harvest::policy::RetryPolicy;
 use autumn_harvest::prelude::*;
 use autumn_harvest_sqlite::{RunState, SqliteRuntime};
 use serde_json::json;
@@ -264,6 +265,57 @@ async fn non_retryable_failures_never_trip_the_breaker() {
         assert!(matches!(state, RunState::Completed(_)), "{state:?}");
     }
     assert_eq!(calls.load(Ordering::SeqCst), 5, "every body ran");
+}
+
+/// A retry policy with `Validation` on its non-retryable list.
+fn validation_policy() -> RetryPolicy {
+    RetryPolicy {
+        non_retryable_errors: vec!["Validation".to_owned()],
+        ..RetryPolicy::fixed(3, Duration::ZERO)
+    }
+}
+
+#[activity(
+    retry = validation_policy(),
+    circuit_breaker = CircuitBreakerPolicy::new(
+        2,
+        Duration::from_secs(30),
+        Duration::from_secs(60)
+    )
+)]
+async fn validate(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+#[workflow]
+async fn validate_wf(ctx: &WorkflowContext, n: i64) -> Result<String, String> {
+    match ctx.execute_activity::<_, i64>(&validate_info(), n).await {
+        Ok(v) => Ok(format!("completed {v}")),
+        Err(e) => Ok(format!("failed: {e}")),
+    }
+}
+
+/// A failure that the retry policy lists ends the task, as a typed
+/// non-retryable failure does. So it never trips the breaker either.
+#[tokio::test]
+async fn a_policy_listed_failure_never_trips_the_breaker() {
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    rt.register_workflow(&validate_wf_info());
+    let calls = Arc::new(AtomicU32::new(0));
+    let seen = Arc::clone(&calls);
+    rt.register_activity_with_body(&validate_info(), move |_input| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        Err(
+            ActivityFailure::retryable("Validation", "the card number is wrong")
+                .into_error_payload(),
+        )
+    });
+    for n in 0..5 {
+        let exec = rt.start_workflow("validate_wf", json!(n)).unwrap();
+        let state = rt.run_until_blocked(exec).await.unwrap();
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 5, "every body ran once");
 }
 
 #[activity]
