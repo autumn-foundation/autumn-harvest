@@ -30,7 +30,7 @@ use super::cancel_seal::CANCEL_CLEANUP_EVENT_BUDGET;
 use super::commands::{check_batch_shape, local_run_of};
 use super::fork::fork_effects_refusal;
 use super::loaded_cycle::{ColdDrive, Decided};
-use super::local_activity::record_local_attempts;
+use super::local_activity::{AttemptEnd, record_local_attempt};
 use super::outcome::RunState;
 use super::schedule_activity::{ScheduleCall, frozen_activity};
 use super::support::drive_span_meta;
@@ -884,13 +884,12 @@ impl SqliteRuntime {
             shard_label: 0,
             progress: None,
         };
-        let room = decision.admitted_local.map(|admitted| admitted.room);
-        record_local_attempts(
+        record_local_attempt(
             decision.exec_id,
             (&owner, &decision.queue),
             spec,
             &run,
-            (decision.attempt_deadline(), room.as_ref()),
+            decision.attempt_deadline(),
             &now,
         )
         .await
@@ -1046,14 +1045,17 @@ impl SqliteRuntime {
             return Ok(Settled::Stale);
         }
         if let Some(rest) = &outstanding.resume {
-            return self.settle_remote_rest(exec, &row, rest, cycle, failure_now);
+            let (settled, next) = self.settle_remote_rest(exec, &row, rest, cycle, failure_now)?;
+            self.admit_next(exec, next, rest);
+            return Ok(settled);
         }
         // The body of an admitted local activity ran. Its batch is stored,
         // so the settle appends the attempts only, as an inline drive does
         // after the commit of the batch.
         if let Some(read) = self.admitted_read(decision, &cycle, &row)? {
-            let settled = self.settle_remote_rest(exec, &row, &read, cycle, failure_now)?;
+            let (settled, next) = self.settle_remote_rest(exec, &row, &read, cycle, failure_now)?;
             self.remote_decisions.admitted.remove(&exec);
+            self.admit_next(exec, next, &read);
             return Ok(settled);
         }
         if self.open_cycle_gate(exec, failure_now(), &row)?.is_some() {
@@ -1195,6 +1197,9 @@ impl SqliteRuntime {
     /// The attempts that history records are skipped, so each attempt lands
     /// once. The caps are those of the first try. An activity that history
     /// shows as ended needs no attempt. The next drive then replays the run.
+    ///
+    /// Also returns the local activity whose next attempt runs at once, see
+    /// [`admit_next`](Self::admit_next).
     fn settle_remote_rest(
         &mut self,
         exec: ExecutionId,
@@ -1202,25 +1207,25 @@ impl SqliteRuntime {
         resume: &Resume,
         mut cycle: WireCycle,
         failure_now: &(dyn Fn() -> i64 + Send + Sync),
-    ) -> SqliteResult<Settled> {
+    ) -> SqliteResult<(Settled, Option<ActivityExecId>)> {
         let (_, local) = cycle.take_recorded();
         let (outcome, _) = cycle.into_core();
         let WorkflowOutcome::Suspended { commands } = &outcome else {
-            return Ok(Settled::Stale);
+            return Ok((Settled::Stale, None));
         };
         let Some(mut run) = commands.iter().find_map(local_run_of) else {
-            return Ok(Settled::Stale);
+            return Ok((Settled::Stale, None));
         };
         // The stored history changes below, so the cache entry goes.
         self.history_cache.forget(exec);
         let events = store::load_history(&self.conn, exec)?;
         let Some(stored) = local_progress(&events, run.activity_id) else {
-            return Ok(Settled::Done(RunState::InProgress));
+            return Ok((Settled::Done(RunState::InProgress), None));
         };
         run.failed_attempts = run.failed_attempts.max(stored);
         let caps = self.attempt_caps(resume, &row.workflow_name);
         let now = failure_now();
-        let state = self.append_recorded_local(
+        let end = self.append_recorded_local(
             exec,
             &run,
             local.as_ref(),
@@ -1229,7 +1234,31 @@ impl SqliteRuntime {
             failure_now,
             resume.cancel_reason.as_deref(),
         )?;
-        Ok(Settled::Done(state.unwrap_or(RunState::InProgress)))
+        Ok(match end {
+            AttemptEnd::Closed(state) => (Settled::Done(state), None),
+            AttemptEnd::Done => (Settled::Done(RunState::InProgress), None),
+            AttemptEnd::Next => (Settled::Done(RunState::InProgress), Some(run.activity_id)),
+        })
+    }
+
+    /// Admit the next attempt of the local activity `next` of `exec`, under
+    /// the caps of `read`.
+    ///
+    /// An inline drive runs that attempt at once, under the same caps. The
+    /// market runs it in the next decision. Another writer can append to
+    /// the history while the body of an attempt runs. The settle of that
+    /// attempt counts those events, so no body runs after an attempt whose
+    /// commit reaches a cap.
+    fn admit_next(&mut self, exec: ExecutionId, next: Option<ActivityExecId>, read: &Resume) {
+        if let Some(activity_id) = next {
+            self.remote_decisions.admitted.insert(
+                exec,
+                Admission {
+                    activity_id,
+                    read: read.clone(),
+                },
+            );
+        }
     }
 
     /// What the settle of the batch of the admitted local activity read,

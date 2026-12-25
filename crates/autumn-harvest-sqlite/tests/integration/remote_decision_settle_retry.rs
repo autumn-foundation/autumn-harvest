@@ -292,9 +292,9 @@ async fn a_failed_attempt_commit_keeps_the_verdict() {
     ends_once(&mut rt, &mut far, exec, (key, 1), once_flow_info()).await;
 }
 
-// The first attempt fails and the second passes, in one verdict. The
-// failed attempt commits, then the commit of the second fails. The retry
-// appends only the second attempt.
+// The first attempt fails and the second passes, in one verdict. A decider
+// of an older build sends such a verdict. The failed attempt commits, then
+// the commit of the second fails. The retry appends only the second attempt.
 #[tokio::test]
 async fn a_retry_appends_only_the_attempts_that_are_not_stored() {
     let dir = tempfile::tempdir().unwrap();
@@ -303,8 +303,53 @@ async fn a_retry_appends_only_the_attempts_that_are_not_stored() {
     let mut far = decider();
     let key = "flaky";
     let exec = start_far(&mut rt, "flaky_flow", key);
+    let (_, mut verdict) = decided(&mut rt, &mut far, exec).await;
+    assert_eq!(bodies(key), 1, "a decision runs one attempt");
+    with_older_second_attempt(&mut verdict, key);
+
+    fail_inserts_of(&path, "LocalActivityCompleted");
+    assert!(rt.apply_remote_decision(verdict.clone()).await.is_err());
+    assert_eq!(stored_of(&rt, exec, "LocalActivityFailed"), 1);
+    publishes_nothing(&mut rt, exec).await;
+
+    heal(&path);
+    assert!(rt.apply_remote_decision(verdict).await.unwrap());
+    assert_eq!(stored_of(&rt, exec, "LocalActivityFailed"), 1);
+    ends_once(&mut rt, &mut far, exec, (key, 1), flaky_flow_info()).await;
+}
+
+/// Add a passed second attempt of `key` to the recorded local of `verdict`.
+/// A decider of an older build runs it in the same decision.
+fn with_older_second_attempt(verdict: &mut RemoteVerdict, key: &str) {
+    let local = verdict.cycle.local.as_mut().unwrap();
+    assert_eq!(local.attempts.len(), 1, "{local:?}");
+    let mut second = local.attempts[0].clone();
+    second.attempt = 2;
+    second.result = Ok(json!(format!("ran:{key}")));
+    local.attempts.push(second);
+}
+
+// The first attempt fails, and its verdict settles. The retry runs in the
+// next decision, under a fresh admission. The commit of its result fails,
+// and the retry of that settle appends only the second attempt.
+#[tokio::test]
+async fn a_retry_in_the_next_decision_keeps_its_verdict() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("next.db");
+    let mut rt = driver_at(&path);
+    let mut far = decider();
+    let key = "next";
+    let exec = start_far(&mut rt, "flaky_flow", key);
     let (_, verdict) = decided(&mut rt, &mut far, exec).await;
-    assert_eq!(bodies(key), 2, "the decider ran both attempts");
+    assert_eq!(bodies(key), 1, "a decision runs one attempt");
+    assert!(rt.apply_remote_decision(verdict).await.unwrap());
+    assert_eq!(stored_of(&rt, exec, "LocalActivityFailed"), 1);
+
+    let decision = published(&mut rt, exec).await;
+    assert!(decision.admitted_local.is_some(), "{decision:?}");
+    let verdict = far.decide_remote(&decision).await;
+    assert!(verdict.cycle.ran_a_local_body(), "{verdict:?}");
+    assert_eq!(bodies(key), 2, "the next decision runs the retry");
 
     fail_inserts_of(&path, "LocalActivityCompleted");
     assert!(rt.apply_remote_decision(verdict.clone()).await.is_err());

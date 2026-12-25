@@ -33,6 +33,7 @@ use super::cancel_seal::{
 use super::commands::{Applied, is_dispatch};
 use super::completion::Fire;
 use super::fork::recorded_fork_refusal;
+use super::local_activity::AttemptEnd;
 use super::outcome::RunState;
 use super::remote_decisions::Recorded;
 use super::run_rows::{FailedRun, retry_plan};
@@ -1211,7 +1212,7 @@ impl SqliteRuntime {
                 let ran = attempts.is_some_and(|attempts| {
                     attempts.activity_id == run.activity_id && !attempts.attempts.is_empty()
                 });
-                let terminal = self.append_recorded_local(
+                let end = self.append_recorded_local(
                     exec,
                     &run,
                     attempts,
@@ -1220,12 +1221,17 @@ impl SqliteRuntime {
                     failure_now,
                     cancel_reason,
                 )?;
-                // The batch committed, and no body ran. An inline drive runs
-                // the body now. The settle admits it for the next decision.
-                if !ran && terminal.is_none() {
-                    self.remote_decisions.admitting = Some(run.activity_id);
+                // The batch committed, and no body ran, or the next attempt
+                // runs at once. An inline drive runs that body now. The
+                // settle admits it for the next decision.
+                match end {
+                    AttemptEnd::Closed(state) => return Ok(state),
+                    AttemptEnd::Done if ran => {}
+                    AttemptEnd::Done | AttemptEnd::Next => {
+                        self.remote_decisions.admitting = Some(run.activity_id);
+                    }
                 }
-                return Ok(terminal.unwrap_or(RunState::InProgress));
+                return Ok(RunState::InProgress);
             }
             // Issue #2029: run the local activity now, then replay again.
             Applied::Committed {

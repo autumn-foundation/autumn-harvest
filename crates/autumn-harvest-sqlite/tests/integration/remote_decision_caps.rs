@@ -11,6 +11,10 @@
 //! market run runs no body that the inline run does not run. Each history
 //! replays on the core.
 //!
+//! An update can use the room of the caps while the decider runs an
+//! admitted body. The next attempt then runs no body, as the next inline
+//! attempt runs none.
+//!
 //! The Postgres twins are in
 //! `crates/autumn-harvest/tests/integration/metrics_integration.rs`:
 //! `child_hard_cap_dlq_notifies_parent_and_stops_inline_growth` for a
@@ -27,9 +31,12 @@ use std::time::Duration;
 use autumn_harvest::policy::RetryPolicy;
 use autumn_harvest::prelude::*;
 use autumn_harvest::telemetry::{MetricsRecorder, WorkflowStatus};
-use autumn_harvest_sqlite::{ExecutionOutcome, RunState, SqliteRuntime, StartOptions};
+use autumn_harvest_sqlite::{
+    ExecutionOutcome, RemoteDecision, RemoteVerdict, RunState, SqliteRuntime, StartOptions,
+};
 use jiff::Timestamp;
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
 
 use super::dispatch_support::assert_replays;
 
@@ -78,6 +85,33 @@ async fn caps_flaky_local(_ctx: &ActivityContext, key: String) -> Result<String,
     Ok(format!("ran:{key}"))
 }
 
+/// The gate of the first attempt of [`caps_gated_local`], once a test sets
+/// it. The attempt reports its start, then waits for the release.
+static GATE: Mutex<Option<Gate>> = Mutex::new(None);
+
+/// The two ends of [`GATE`] that the attempt holds.
+struct Gate {
+    /// The attempt sends on it when its body starts.
+    started: oneshot::Sender<()>,
+    /// The attempt waits on it before it ends.
+    release: oneshot::Receiver<()>,
+}
+
+/// As [`caps_flaky_local`]. The first attempt waits at [`GATE`] when a
+/// test sets it.
+#[activity(local = true, retry = RetryPolicy::fixed(3, Duration::ZERO))]
+async fn caps_gated_local(_ctx: &ActivityContext, key: String) -> Result<String, String> {
+    if count_body(&key) == 1 {
+        let gate = GATE.lock().unwrap().take();
+        if let Some(Gate { started, release }) = gate {
+            started.send(()).unwrap();
+            release.await.unwrap();
+        }
+        return Err("not yet".to_owned());
+    }
+    Ok(format!("ran:{key}"))
+}
+
 /// Runs [`caps_local`] for `key`.
 #[workflow]
 async fn caps_once_flow(ctx: &WorkflowContext, key: String) -> Result<String, String> {
@@ -99,6 +133,19 @@ async fn caps_signal_flow(ctx: &WorkflowContext, key: String) -> Result<String, 
 #[workflow]
 async fn caps_flaky_flow(ctx: &WorkflowContext, key: String) -> Result<String, String> {
     ctx.execute_local_activity(&caps_flaky_local_info(), key)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Takes the update `bump`, waits for the signal `go`, then runs
+/// [`caps_gated_local`] for `key`.
+#[workflow]
+async fn caps_update_flow(ctx: &WorkflowContext, key: String) -> Result<String, String> {
+    ctx.register_update_handler_no_validator("bump", |input: Value| async move {
+        Ok(json!({ "bumped": input }))
+    });
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    ctx.execute_local_activity(&caps_gated_local_info(), key)
         .await
         .map_err(|e| e.to_string())
 }
@@ -139,12 +186,14 @@ fn register_workflows(rt: &mut SqliteRuntime) {
     rt.register_workflow(&caps_once_flow_info());
     rt.register_workflow(&caps_signal_flow_info());
     rt.register_workflow(&caps_flaky_flow_info());
+    rt.register_workflow(&caps_update_flow_info());
 }
 
 /// Register the local activities of this suite on `rt`.
 fn register_activities(rt: &mut SqliteRuntime) {
     rt.register_activity(&caps_local_info());
     rt.register_activity(&caps_flaky_local_info());
+    rt.register_activity(&caps_gated_local_info());
 }
 
 /// What one run of a test shows once it ends.
@@ -176,11 +225,17 @@ enum Caps {
 
 /// One test run: the workflow, its key and the payload of an optional
 /// signal `go`.
+///
+/// With `update`, the run takes the update `bump`. An inline run takes it
+/// before the signal. A market run takes it while the decider runs the
+/// first attempt of the admitted body. Both histories then hold the same
+/// count of events at each attempt.
 struct Case<'a> {
     workflow: WorkflowInfo,
     key: &'a str,
     signal: Option<Value>,
     caps: Caps,
+    update: bool,
 }
 
 /// The wall clock with each millisecond value ending in 1. A stored
@@ -237,23 +292,55 @@ impl Drive {
     }
 
     /// Drive `exec` until it blocks or ends. A market run decides each
-    /// published decision on the decider.
-    async fn until_blocked(&mut self, exec: ExecutionId) -> RunState {
+    /// published decision on the decider. With `update`, the driver takes
+    /// the update `bump` while the decider runs an admitted body.
+    async fn until_blocked(&mut self, exec: ExecutionId, update: bool) -> RunState {
         for _ in 0..16 {
             let state = self.rt.run_until_blocked(exec).await.unwrap();
-            let Some(far) = self.far.as_mut() else {
+            if self.far.is_none() {
                 return state;
-            };
+            }
             let decisions = self.rt.take_remote_decisions();
             if !matches!(state, RunState::WaitingDelivery) || decisions.is_empty() {
                 return state;
             }
             for decision in decisions {
-                let verdict = far.decide_remote(&decision).await;
+                let verdict = if update && decision.admitted_local.is_some() {
+                    self.decide_with_update(exec, decision).await
+                } else {
+                    let far = self.far.as_mut().unwrap();
+                    far.decide_remote(&decision).await
+                };
                 self.rt.apply_remote_decision(verdict).await.unwrap();
             }
         }
         panic!("the run did not block");
+    }
+
+    /// Decide `decision` on the decider. The driver takes the update `bump`
+    /// while the first attempt of the admitted body waits at [`GATE`].
+    async fn decide_with_update(
+        &mut self,
+        exec: ExecutionId,
+        decision: RemoteDecision,
+    ) -> RemoteVerdict {
+        let (started_tx, started) = oneshot::channel();
+        let (release, release_rx) = oneshot::channel();
+        *GATE.lock().unwrap() = Some(Gate {
+            started: started_tx,
+            release: release_rx,
+        });
+        let mut far = self.far.take().unwrap();
+        let decide = tokio::spawn(async move {
+            let verdict = far.decide_remote(&decision).await;
+            (far, verdict)
+        });
+        started.await.unwrap();
+        self.rt.update(exec, "bump", json!(1)).await.unwrap();
+        release.send(()).unwrap();
+        let (far, verdict) = decide.await.unwrap();
+        self.far = Some(far);
+        verdict
     }
 
     /// Run `case` to its end, and return what the run shows.
@@ -273,7 +360,10 @@ impl Drive {
             }
             Caps::Bytes(cap) => self.rt.set_history_byte_hard_cap(Some(cap)),
         }
-        let mut state = self.until_blocked(exec).await;
+        let mut state = self.until_blocked(exec, false).await;
+        if case.update && self.far.is_none() {
+            self.rt.update(exec, "bump", json!(1)).await.unwrap();
+        }
         if let Some(payload) = &case.signal {
             assert!(
                 matches!(
@@ -283,7 +373,7 @@ impl Drive {
                 "{state:?}"
             );
             self.rt.send_signal(exec, "go", payload.clone()).unwrap();
-            state = self.until_blocked(exec).await;
+            state = self.until_blocked(exec, case.update).await;
         }
         let history = self.rt.load_history(exec).unwrap();
         assert_replays(case.workflow.name, case.workflow.handler, history.clone()).await;
@@ -311,6 +401,7 @@ async fn both(case: &Case<'_>, inline: &str, market: &str) -> (Ended, Ended) {
         key,
         signal: case.signal.clone(),
         caps: case.caps,
+        update: case.update,
     };
     let (inline_case, market_case) = (with_key(inline), with_key(market));
     let inline = Box::pin(Drive::inline().run(&inline_case)).await;
@@ -339,6 +430,7 @@ async fn a_local_schedule_at_the_event_cap_runs_no_body() {
         key: "",
         signal: None,
         caps: Caps::Events(1),
+        update: false,
     };
     let (inline, market) = Box::pin(both(&case, "event-inline", "event-market")).await;
     cap_failure(&inline, "HistoryCapExceeded");
@@ -363,6 +455,7 @@ async fn a_local_batch_at_the_byte_cap_runs_no_body() {
         key: "",
         signal: Some(json!("x".repeat(4_000))),
         caps: Caps::Bytes(3_000),
+        update: false,
     };
     let (inline, market) = Box::pin(both(&case, "bytes-inline", "bytes-market")).await;
     cap_failure(&inline, "HistoryBytesCapExceeded");
@@ -387,6 +480,7 @@ async fn an_attempt_at_the_event_cap_runs_no_next_attempt() {
         key: "",
         signal: None,
         caps: Caps::Events(2),
+        update: false,
     };
     let (inline, market) = Box::pin(both(&case, "attempt-inline", "attempt-market")).await;
     cap_failure(&inline, "HistoryCapExceeded");
@@ -410,6 +504,7 @@ async fn a_local_under_the_caps_runs_once_on_both_paths() {
         key: "",
         signal: None,
         caps: Caps::Events(64),
+        update: false,
     };
     let (inline, market) = Box::pin(both(&case, "room-inline", "room-market")).await;
     assert_eq!(
@@ -421,5 +516,35 @@ async fn a_local_under_the_caps_runs_once_on_both_paths() {
     assert_eq!(
         market.state,
         format!("{:?}", RunState::Completed(json!("ran:room-market")))
+    );
+}
+
+// An update uses the room of the caps while the decider runs the first
+// attempt of an admitted body. The failure of that attempt then reaches the
+// event cap. The inline run takes the same update before its batch, keeps
+// that failure and ends at the cap, so its second attempt never runs. The
+// decider runs no second attempt either, and no attempt that ran is lost.
+#[tokio::test]
+async fn an_update_that_uses_the_room_stops_the_next_attempt() {
+    let case = Case {
+        workflow: caps_update_flow_info(),
+        key: "",
+        signal: Some(json!("go")),
+        caps: Caps::Events(5),
+        update: true,
+    };
+    let (inline, market) = Box::pin(both(&case, "update-inline", "update-market")).await;
+    cap_failure(&inline, "HistoryCapExceeded");
+    assert_eq!(inline.bodies, 1, "{inline:?}");
+    assert_eq!(
+        market.bodies, 1,
+        "the decider runs no attempt past the room: {market:?}"
+    );
+    assert_eq!(
+        Ended {
+            bodies: inline.bodies,
+            ..market
+        },
+        inline
     );
 }

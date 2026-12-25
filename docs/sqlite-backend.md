@@ -1092,12 +1092,15 @@ first decision runs no body of a fresh local activity. The driver settles
 the batch with the caps of an inline cycle, so a batch at a cap fails the
 run before any body runs. The event, the error, the dead letter and the
 metrics are those of an inline cycle. A batch that commits admits the body,
-and the next decision names it. Its decider runs the attempts of that
-activity, and the settle appends them under the caps of the batch. The
-admission holds the room of those caps, so the decider stops at the attempt
-whose commit reaches a cap. No next attempt runs, as inline. Each local
-activity on the market costs one more decision than inline. Postgres runs
-each local activity inline, so it has no such step.
+and the next decision names it. Its decider runs the next attempt of that
+activity, and the settle appends it under the caps of the batch. A decision
+runs one attempt only. Another writer can append to the history while the
+body runs, such as an update, a child result or a timer that fires. The
+settle counts those events, and a retry runs in the next decision. So no
+body runs after an attempt whose commit reaches a cap, as inline, and each
+attempt that ran lands. Each local activity on the market costs one more
+decision than inline. Each retry with no backoff costs one more decision
+too. Postgres runs each local activity inline, so it has no such step.
 A verdict that ends its run records the duration, the history size and the
 terminal of an inline end. The duration is the wall time of the settle.
 `apply_remote_decision` appends them, so the driver needs no registration

@@ -203,10 +203,12 @@ impl<'a> CapCheck<'a> {
 /// What one [`CapCheck`] reads: its caps, the stored event count and the
 /// stored bytes that count toward the byte cap.
 ///
-/// The driver of a remote decision freezes it into the decision. The
-/// decider runs the attempts of a local activity, and it reads no file. It
-/// stops at the attempt whose commit reaches a cap, as an inline drive
-/// stops. Both use [`Self::reached_after`], so both apply one rule.
+/// The driver of a remote decision freezes it into the admission of a
+/// local body. Another writer can append to the history after the freeze,
+/// so the room can shrink. A decider of this build therefore runs one
+/// attempt for each decision, and the settle checks the stored history. A
+/// decider of an older build stops at the attempt that reaches this room,
+/// with [`Self::reached_after`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapRoom {
     /// The event cap. `None` is unlimited.
