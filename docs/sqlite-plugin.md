@@ -823,6 +823,8 @@ Each file is one shard, and each row names the shard of its file:
   of ten seconds for the whole walk. On a standby process a sibling
   drives the control file. The read reaches that file through the driver
   of the sibling, so the answer stays `complete`.
+  A child that the relay has not started yet shows as `PendingStart`. The
+  filter `?status=PendingStart` selects these rows only, as on Postgres.
 - **A slot-mode run list pages over every file.** Its cursor holds the
   position of each file, `shard:rowid,shard:rowid`. A single file keeps its
   rowid cursor.

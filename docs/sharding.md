@@ -671,6 +671,8 @@ There is **no dedicated metric** for the relay yet; the queries above and the `T
 
 > **Behaviour change for existing `/children` callers.** Before this, an unreachable shard produced a `500`. Now it produces a `200` whose `items` array is *incomplete*. A client that treated `200` as "this is the whole child list" must read `status` (or check `unavailable_shards` is empty) before drawing that conclusion. The fields are additive; the status code is the part that changed.
 
+A child whose start the relay has not run yet is only a relay row on the shard of its parent. Both reads show it on its target shard: `/children` gives the status `PendingStart`, and `/tree` gives the state `PENDING_START`. The `/children` filter `?status=PendingStart` selects these rows only. Each other status value leaves them out. The SQLite backend reads its slot files with the same rules, as [Children in another slot file](sqlite-backend.md#children-in-another-slot-file) says.
+
 The parent **detail** view (`GET /workflows/{id}`) resolves no children — it returns the execution row's own `parent_id` and nothing else — so there is nothing there to degrade.
 
 ## Shard rebalancing — migrating quiescent workflows (issue #964)

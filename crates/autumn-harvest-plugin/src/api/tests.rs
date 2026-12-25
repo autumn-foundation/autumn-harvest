@@ -2806,6 +2806,24 @@ fn parse_workflow_children_filters_accepts_paused() {
 }
 
 #[test]
+fn parse_workflow_children_filters_accepts_pending_start() {
+    // A child whose start the relay has not run yet shows as `PendingStart`.
+    // The filter takes the same label, and it maps to the state of that row.
+    let filters =
+        parse_workflow_children_filters(&pairs(&[("status", "PendingStart,pending_start")]))
+            .expect("PendingStart is a status of the children read");
+
+    assert_eq!(
+        filters.statuses,
+        vec![crate::lineage::PENDING_START.to_string()]
+    );
+    assert_eq!(
+        workflow_child_status_label(crate::lineage::PENDING_START),
+        "PendingStart"
+    );
+}
+
+#[test]
 fn parse_workflow_children_filters_rejects_depth_above_cap() {
     let err = parse_workflow_children_filters(&pairs(&[("depth", "6")]))
         .expect_err("depth above cap must error");

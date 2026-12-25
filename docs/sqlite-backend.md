@@ -3207,6 +3207,11 @@ of the Postgres `cross_shard_child` module:
   `ChildWorkflowCascadeApplied`.
 - A slot that no host serves keeps the row pending. The child never falls
   back to the parent file.
+- A lineage read shows a child that the relay has not started yet. It is
+  on its target shard, with the status `PendingStart` in the children read
+  and the state `PENDING_START` in the tree read, as on Postgres. The
+  children filter `?status=PendingStart` selects these rows only. Each
+  other status value leaves them out.
 - A child that ends while no relay runs leaves the row in place. The next
   relay pulls the terminal from the file of the child, so no wake is lost.
 - A failed step waits five seconds for each failure, up to thirty seconds,

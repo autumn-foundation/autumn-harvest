@@ -2636,6 +2636,18 @@ runtime test is `a_relay_scrub_in_a_file_without_the_parent_is_an_error`.
 Postgres already scrubs on the shard of the parent. Its twin is
 `erasing_a_parent_scrubs_a_grandchild_spec_on_the_shard_of_its_parent`.
 
+**The children filter takes `PendingStart`.** The children read lists a
+child whose start is still only a relay row, with the status
+`PendingStart`. The `?status=` filter refused that value with a `400`, so
+an operator could not select those rows. Both backends now accept
+`PendingStart` through the shared filter parser. It selects the pending
+rows only, and each other status value leaves them out, in a direct read
+and in a deep read. The contract and the OpenAPI document name the value.
+Tests: `a_status_filter_selects_the_pending_cross_slot_starts` in the
+SQLite slot suite, the Postgres twin
+`a_status_filter_selects_the_pending_cross_shard_starts`, and the unit test
+`parse_workflow_children_filters_accepts_pending_start`.
+
 **A remote activity streams its live chunks, and a remote cycle records
 its metrics.** A slot-fleet activity that ran through the task market
 dropped each `ctx.publish_progress()` chunk, because the market passed no
