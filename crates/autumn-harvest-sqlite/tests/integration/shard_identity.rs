@@ -1095,6 +1095,41 @@ async fn an_erasure_reaches_an_undelivered_cross_slot_child() {
     assert_eq!(spec["context_headers"], Value::Null, "{spec}");
 }
 
+/// A relay scrub reaches the file of the parent. A file that holds no run
+/// of the parent is the wrong file, so the scrub there is an error, not a
+/// silent `false`. The right file then tombstones the copy.
+#[tokio::test]
+async fn a_relay_scrub_in_a_file_without_the_parent_is_an_error() {
+    let mut pair = cross_slot_pair(false).await;
+    let (_, elsewhere) = pair
+        .parent_file
+        .erase_workflow_payloads_in_fleet(pair.parent, "DSR-9")
+        .unwrap();
+    let entry = &elsewhere.children[0];
+    let (cascade, _) = pair.child_file.erase_cross_slot_child(entry).unwrap();
+    let (erased, gone) = cascade.relay_answer(&pair.child.to_string());
+    assert!(erased, "{cascade:?}");
+
+    let wrong =
+        pair.child_file
+            .scrub_cross_slot_child_spec((pair.parent, pair.child), erased, gone);
+
+    assert!(
+        matches!(wrong, Err(SqliteError::ExecutionNotFound(exec)) if exec == pair.parent),
+        "{wrong:?}"
+    );
+    assert_eq!(relay_spec(&pair.path, pair.child)["input"], json!(7));
+    let right = pair
+        .parent_file
+        .scrub_cross_slot_child_spec((pair.parent, pair.child), erased, gone)
+        .unwrap();
+    assert!(right, "the file of the parent tombstones the copy");
+    assert_eq!(
+        relay_spec(&pair.path, pair.child)["input"],
+        json!({ "_harvest_erased": true })
+    );
+}
+
 /// The relay copy of the spec of `child` in the file at `path`, as stored.
 fn relay_spec(path: &std::path::Path, child: ExecutionId) -> Value {
     let raw = rusqlite::Connection::open(path).unwrap();

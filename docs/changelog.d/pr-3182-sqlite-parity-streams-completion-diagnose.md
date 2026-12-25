@@ -2619,3 +2619,19 @@ and a pause. Tests:
 `remote_decision_caps` module of the SQLite `integration` suite. Its inline
 twin runs in the same test. The Postgres twin is
 `local_activity_retries_stop_when_hard_cap_is_reached`.
+
+**An erasure scrubs a grandchild relay row in the file of its parent.**
+The erasure of a cross-slot child sent the scrub of each relay copy to the
+file of the request. The relay row of a grandchild lives in the file of
+its parent, which is another file. The scrub found no row there, and the
+erasure reported success while the input and the headers stayed. Each
+entry of the erase walk now keeps the file that listed it. The scrub goes
+to that file, through its owner host when another host owns the slot. A
+file that holds no run of the parent refuses the scrub, so a wrong route
+is a failure and not a silent success. Tests in the SQLite slot suite:
+`an_erasure_scrubs_a_grandchild_relay_row_in_the_file_of_its_parent`,
+`an_erasure_scrubs_a_grandchild_relay_row_on_the_host_of_its_parent` and
+`an_erasure_reaches_a_delivered_grandchild_in_a_third_slot_file`. The
+runtime test is `a_relay_scrub_in_a_file_without_the_parent_is_an_error`.
+Postgres already scrubs on the shard of the parent. Its twin is
+`erasing_a_parent_scrubs_a_grandchild_spec_on_the_shard_of_its_parent`.

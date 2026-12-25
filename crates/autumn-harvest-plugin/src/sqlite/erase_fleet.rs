@@ -19,7 +19,7 @@
 //! This module erases each listed child in its own file in the same way:
 //!
 //! ```text
-//!   for each child not seen yet
+//!   for each child not seen yet, with the file that listed it
 //!     child file ── erase_cross_slot_child ──► cascade + more elsewhere
 //!     parent file ── scrub_cross_slot_child_spec ──► relay spec tombstone
 //! ```
@@ -28,6 +28,13 @@
 //! the input of the child. The route tombstones that copy once the file of
 //! the child answers. Postgres does the same after the shard of the child
 //! answers.
+//!
+//! The parent of a grandchild is not the root, so its file is not the file
+//! of the request. Each entry of the work list keeps the file that listed
+//! it. A child that the root lists has the file of the request. A child
+//! that a child file or a slot file lists has that file. The scrub goes to
+//! that file. A file that holds no run of the parent refuses the scrub, so
+//! a wrong route is a failure and not a silent success.
 //!
 //! The id of a child encodes its slot, so the file of a child needs no
 //! fan-out. An `UNENCODED` id names the control file.
@@ -57,7 +64,7 @@ use std::collections::HashSet;
 use autumn_harvest::ExecutionId;
 use autumn_harvest::erase::{ChildCascade, EraseFailure, EraseOutcome, TriggerTargetCascade};
 use autumn_harvest::types::ShardId;
-use autumn_harvest_sqlite::{ChildElsewhere, EraseElsewhere, TriggerTargetElsewhere};
+use autumn_harvest_sqlite::{ChildElsewhere, EraseElsewhere, SqliteError, TriggerTargetElsewhere};
 use autumn_web::db::fleet::FleetError;
 use autumn_web::fleet_layout::FleetDbKey;
 use serde::{Deserialize, Serialize};
@@ -78,12 +85,27 @@ type ChildErase = (ChildCascade, EraseElsewhere);
 /// The failure reason of a target whose shard is not a slot of the set.
 const NO_SLOT: &str = "the shard names no Harvest file of this deployment";
 
+/// The failure reason of a scrub whose parent file is gone.
+const NO_PARENT_FILE: &str = "the slot file of its parent is gone";
+
+/// The file that holds a run of the walk, and so the relay rows of the
+/// children of that run.
+#[derive(Debug, Clone)]
+enum Home {
+    /// The file that the erase route gives the request. It holds the root.
+    Request,
+    /// The control file. It holds each run with an `UNENCODED` id.
+    Control,
+    /// The slot file of this key.
+    Slot(FleetDbKey),
+}
+
 /// Erase each entry of `elsewhere` in its own file, and add the result to
 /// `outcome` under the node of its source or its parent.
 ///
-/// An entry that a file lists in turn joins the work list. Each
-/// `(source, trigger)` pair and each child is reached once, so a cycle of
-/// files ends.
+/// An entry that a file lists in turn joins the work list, with that file
+/// as the file of its parent. Each `(source, trigger)` pair and each child
+/// is reached once, so a cycle of files ends.
 pub(super) async fn reach(state: &ApiState, outcome: &mut EraseOutcome, elsewhere: EraseElsewhere) {
     let fleet = state
         .fleet
@@ -92,9 +114,13 @@ pub(super) async fn reach(state: &ApiState, outcome: &mut EraseOutcome, elsewher
     let mut seen: HashSet<(ExecutionId, Uuid)> = HashSet::new();
     let mut seen_children: HashSet<ExecutionId> = HashSet::new();
     let mut targets = elsewhere.targets;
-    let mut children = elsewhere.children;
+    let mut children: Vec<(Home, ChildElsewhere)> = elsewhere
+        .children
+        .into_iter()
+        .map(|entry| (Home::Request, entry))
+        .collect();
     loop {
-        if let Some(entry) = children.pop() {
+        if let Some((parent_home, entry)) = children.pop() {
             if !seen_children.insert(entry.child.child) {
                 continue;
             }
@@ -103,8 +129,9 @@ pub(super) async fn reach(state: &ApiState, outcome: &mut EraseOutcome, elsewher
                 continue;
             };
             match erase_child(state, fleet, &entry).await {
-                Ok((cascade, more)) => {
-                    if let Err(why) = scrub_child_spec(state, &entry, &cascade).await {
+                Ok((home, (cascade, more))) => {
+                    let scrub = scrub_child_spec(state, fleet, &parent_home, &entry, &cascade);
+                    if let Err(why) = scrub.await {
                         entry.report_unreached(
                             outcome,
                             &format!("the relay copy of its input stays: {why}"),
@@ -112,7 +139,7 @@ pub(super) async fn reach(state: &ApiState, outcome: &mut EraseOutcome, elsewher
                     }
                     entry.attach(outcome, cascade);
                     targets.extend(more.targets);
-                    children.extend(more.children);
+                    children.extend(more.children.into_iter().map(|next| (home.clone(), next)));
                 }
                 Err(why) => entry.report_unreached(outcome, &why),
             }
@@ -129,10 +156,11 @@ pub(super) async fn reach(state: &ApiState, outcome: &mut EraseOutcome, elsewher
             continue;
         };
         match erase_in_slot(fleet, &entry).await {
-            Ok(Some((cascade, more))) => {
+            Ok(Some((key, (cascade, more)))) => {
                 entry.attach(outcome, cascade);
                 targets.extend(more.targets);
-                children.extend(more.children);
+                let home = Home::Slot(key);
+                children.extend(more.children.into_iter().map(|next| (home.clone(), next)));
             }
             Ok(None) => {}
             Err(why) => entry.report_unreached(outcome, &why),
@@ -192,21 +220,24 @@ fn erased_runs(outcome: &EraseOutcome, runs: &mut Vec<String>) {
 }
 
 /// The cascade of one target key in the file of its slot, and the targets
-/// that file lists elsewhere. `None` for a slot with no file, which holds
-/// no run.
+/// that file lists elsewhere. The key of that file comes first, because
+/// that file holds the relay rows of each child that it lists. `None` for a
+/// slot with no file, which holds no run.
 async fn erase_in_slot(
     fleet: &HarvestFleet,
     entry: &TriggerTargetElsewhere,
-) -> Result<Option<SlotErase>, String> {
+) -> Result<Option<(FleetDbKey, SlotErase)>, String> {
     let key = fleet
         .slot_placement()
         .and_then(|(_, slots)| super::slots::key_of(slots, ShardId::new(entry.target_shard)))
         .ok_or_else(|| NO_SLOT.to_owned())?;
-    forward_in_slot(fleet, &key, EraseTriggerTarget { job: entry.clone() }).await
+    let found = forward_in_slot(fleet, &key, EraseTriggerTarget { job: entry.clone() }).await?;
+    Ok(found.map(|erase| (key, erase)))
 }
 
 /// The cascade of one child in its file, and the entries that file lists
-/// elsewhere.
+/// elsewhere. The file of the child comes first, because it holds the
+/// relay rows of each grandchild that it lists.
 ///
 /// A slot with no file holds no run of the child. The file of the parent
 /// committed first, and it named the child, so that answer is an empty
@@ -215,39 +246,76 @@ async fn erase_child(
     state: &ApiState,
     fleet: &HarvestFleet,
     entry: &ChildElsewhere,
-) -> Result<ChildErase, String> {
-    let Some((_, slots)) = fleet.slot_placement() else {
-        return Err(NO_SLOT.to_owned());
-    };
+) -> Result<(Home, ChildErase), String> {
+    let home = home_of(fleet, entry.child.child)?;
     let write = EraseCrossSlotChild { job: entry.clone() };
-    let found = match super::slots::exec_target(slots, entry.child.child) {
-        super::slots::ExecTarget::Control => {
-            let control = state.handle.get().ok_or_else(|| NO_CONTROL.to_owned())?;
-            control
-                .forward(write)
-                .await
-                .map_err(|error| error.to_string())?
-                .map(Some)?
-        }
-        super::slots::ExecTarget::Slot(key) => forward_in_slot(fleet, &key, write).await?,
-        super::slots::ExecTarget::Unknown(_) => return Err(NO_SLOT.to_owned()),
-    };
-    Ok(found.unwrap_or_else(|| {
+    let found = forward_home(state, fleet, &home, write).await?;
+    let erase = found.unwrap_or_else(|| {
         let empty = entry
             .child
             .resolve(autumn_harvest::erase::TargetResolution::Gone);
         (empty, EraseElsewhere::default())
-    }))
+    });
+    Ok((home, erase))
+}
+
+/// The file of the run `exec`, from the slot that its id encodes.
+fn home_of(fleet: &HarvestFleet, exec: ExecutionId) -> Result<Home, String> {
+    let Some((_, slots)) = fleet.slot_placement() else {
+        return Err(NO_SLOT.to_owned());
+    };
+    match super::slots::exec_target(slots, exec) {
+        super::slots::ExecTarget::Control => Ok(Home::Control),
+        super::slots::ExecTarget::Slot(key) => Ok(Home::Slot(key)),
+        super::slots::ExecTarget::Unknown(_) => Err(NO_SLOT.to_owned()),
+    }
+}
+
+/// Run `write` on the driver of the file `home`. `None` for a slot with no
+/// file, which holds no run.
+///
+/// A slot file goes through [`forward_in_slot`], so a slot that another
+/// host owns gets a front to that host.
+async fn forward_home<W, T>(
+    state: &ApiState,
+    fleet: &HarvestFleet,
+    home: &Home,
+    write: W,
+) -> Result<Option<T>, String>
+where
+    W: Forward<Output = Result<T, String>>,
+{
+    let handle = match home {
+        Home::Request => state.handle().map_err(|error| error.to_string())?,
+        Home::Control => state
+            .handle
+            .get()
+            .cloned()
+            .ok_or_else(|| NO_CONTROL.to_owned())?,
+        Home::Slot(key) => return forward_in_slot(fleet, key, write).await,
+    };
+    handle
+        .forward(write)
+        .await
+        .map_err(|error| error.to_string())?
+        .map(Some)
 }
 
 /// Tombstone the relay copy of the spec of the child of `entry`. The file
 /// of the child gave `cascade`.
 ///
-/// The relay row lives in the file of the parent. That file committed
-/// before the child file erased the child. So this second write reaches it
-/// through the routing of the parent id, as the erase route does.
+/// The relay row lives in `parent_home`, the file that listed the child.
+/// That file committed before the child file erased the child. So this
+/// second write goes back to the same file.
+///
+/// That file refuses the scrub when it holds no run of the parent. So a
+/// scrub that reaches the wrong file is a failure. A missing relay row in
+/// the right file is no failure: the relay delivered the child and deleted
+/// the row.
 async fn scrub_child_spec(
     state: &ApiState,
+    fleet: &HarvestFleet,
+    parent_home: &Home,
     entry: &ChildElsewhere,
     cascade: &ChildCascade,
 ) -> Result<(), String> {
@@ -255,18 +323,16 @@ async fn scrub_child_spec(
     if !erased && !gone {
         return Ok(());
     }
-    let handle = state.handle().map_err(|error| error.to_string())?;
     let write = ScrubCrossSlotChildSpec {
         parent: entry.parent,
         child: entry.child.child,
         erased,
         gone,
     };
-    handle
-        .forward(write)
-        .await
-        .map_err(|error| error.to_string())?
-        .map(|_| ())
+    match forward_home(state, fleet, parent_home, write).await? {
+        Some(_) => Ok(()),
+        None => Err(NO_PARENT_FILE.to_owned()),
+    }
 }
 
 /// Run `write` on the driver of the slot file `key`. `None` for a slot with
@@ -365,7 +431,8 @@ impl Forward for EraseCrossSlotChild {
 }
 
 /// The scrub of the relay copy of a child spec in the file of its parent.
-/// The driver of that file runs it.
+/// The driver of that file runs it. A file that holds no run of the parent
+/// refuses it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScrubCrossSlotChildSpec {
     /// The parent, whose file holds the relay row.
@@ -395,7 +462,12 @@ impl Forward for ScrubCrossSlotChildSpec {
         let result = file
             .run(move |runtime| runtime.scrub_cross_slot_child_spec((parent, child), erased, gone))
             .await?;
-        Ok(result.map_err(|error| error.to_string()))
+        Ok(result.map_err(|error| match error {
+            SqliteError::ExecutionNotFound(_) => {
+                format!("the file of the scrub holds no run of the parent {parent}")
+            }
+            error => error.to_string(),
+        }))
     }
 }
 

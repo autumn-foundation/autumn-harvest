@@ -71,8 +71,8 @@
 use std::collections::HashSet;
 
 use autumn_harvest::erase::{
-    ChildCascade, EraseOutcome, RemoteChild, StartedFire, TargetKey, TargetResolution,
-    TargetTenant, TriggerTargetCascade, named_child_belongs, remote_children,
+    ChildCascade, EraseOutcome, RemoteChild, StartedFire, StoredParent, TargetKey,
+    TargetResolution, TargetTenant, TriggerTargetCascade, named_child_belongs, remote_children,
     target_shard_elsewhere,
 };
 use autumn_harvest::types::ShardId;
@@ -373,10 +373,15 @@ impl SqliteRuntime {
     /// [`relay_spec_scrub`](autumn_harvest::erase::relay_spec_scrub) rule
     /// decides.
     ///
+    /// A file that holds no row and no summary of `parent` is not the file
+    /// of the parent. There, a missing relay row proves nothing, so the
+    /// scrub refuses and the caller reports the copy as out of reach.
+    ///
     /// # Errors
     ///
-    /// Returns [`SqliteError::Sqlite`] when the read, the write or the
-    /// commit fails. A failure writes nothing.
+    /// Returns [`SqliteError::ExecutionNotFound`] when this file holds no
+    /// run of `parent`. Returns [`SqliteError::Sqlite`] when the read, the
+    /// write or the commit fails. A failure writes nothing.
     pub fn scrub_cross_slot_child_spec(
         &mut self,
         (parent, child): (ExecutionId, ExecutionId),
@@ -387,6 +392,9 @@ impl SqliteRuntime {
             return Ok(false);
         }
         let tx = self.conn.transaction()?;
+        if stored::stored_parent(&tx, parent)? == StoredParent::NoRow {
+            return Err(SqliteError::ExecutionNotFound(parent));
+        }
         let changed = stored::scrub_relay_spec(&tx, (parent, child), erased, gone)?;
         tx.commit()?;
         Ok(changed)

@@ -141,9 +141,41 @@ async fn xdetaching_parent(ctx: &WorkflowContext, slot: i32) -> Result<Value, St
     .map_err(|error| error.to_string())
 }
 
+/// The input of the grandchild of an erasure lineage. Only its copies
+/// hold this text.
+const GRANDCHILD_SECRET: &str = "grandchild-relay-secret";
+
+/// Awaits one `xerase_middle` child pinned to `slots[0]`. That child
+/// places its own child on `slots[1]`.
+#[workflow]
+async fn xerase_root(ctx: &WorkflowContext, slots: Vec<i32>) -> Result<Value, String> {
+    ctx.spawn_child_workflow_raw_placed(
+        "xerase_middle",
+        json!(slots[1]),
+        &ChildPlacement::Shard(ShardId::new(slots[0])),
+    )
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// Awaits one `xchild_echo` grandchild pinned to the slot `slot`, with the
+/// input [`GRANDCHILD_SECRET`].
+#[workflow]
+async fn xerase_middle(ctx: &WorkflowContext, slot: i32) -> Result<Value, String> {
+    ctx.spawn_child_workflow_raw_placed(
+        "xchild_echo",
+        json!({ "secret": GRANDCHILD_SECRET }),
+        &ChildPlacement::Shard(ShardId::new(slot)),
+    )
+    .await
+    .map_err(|error| error.to_string())
+}
+
 /// The workflows of this module, for the plugin of the slot tests.
 pub fn workflows() -> Vec<WorkflowInfo> {
     vec![
+        xerase_root_info(),
+        xerase_middle_info(),
         xchild_echo_info(),
         xchild_waits_info(),
         xchild_forever_info(),
@@ -759,4 +791,208 @@ async fn an_erasure_reports_a_child_in_a_slot_file_that_it_cannot_open() {
         "the child keeps its input"
     );
     host.close_all().await;
+}
+
+/// The slots of the erasure lineage of a four-slot deployment: the root,
+/// the child and the grandchild.
+const LINEAGE: [i32; 3] = [0, 4096, 8192];
+
+/// Start an `xerase_root` on `slots[0]`, with its child on `slots[1]` and
+/// its grandchild on `slots[2]`. `hosts[n]` serves `slots[n]`. Wait until
+/// the root completes and each relay row is gone. Returns the root, the
+/// child and the grandchild.
+async fn erase_lineage(
+    hosts: [&Host; 3],
+    slots: [i32; 3],
+    prefix: &str,
+) -> (String, ExecutionId, ExecutionId) {
+    let id = id_on(4, "xerase_root", slot(slots[0]), prefix);
+    let root = start(
+        &hosts[0].client,
+        "xerase_root",
+        &id,
+        json!([slots[1], slots[2]]),
+    )
+    .await;
+    completed(&hosts[0].client, &root).await;
+    let child = started_children(&hosts[0].client, &root).await[0];
+    let grandchild = started_children(&hosts[1].client, &child.to_string()).await[0];
+    assert_eq!(child.shard(), slot(slots[1]));
+    assert_eq!(grandchild.shard(), slot(slots[2]));
+    for (host, owner) in hosts.into_iter().zip(slots) {
+        let file = host.slot_file(slot(owner));
+        assert_eq!(cross_slot_rows(&file), Vec::new(), "slot {owner}");
+    }
+    (root, child, grandchild)
+}
+
+/// Put back the relay row of `grandchild` in the file of its parent
+/// `child`, as a row that the relay has not retired yet. Its spec holds
+/// the input of the grandchild.
+///
+/// The row failed its last steps just now, so its backoff keeps the relay
+/// off it while the test runs.
+fn keep_relay_row(path: &Path, child: ExecutionId, grandchild: ExecutionId) {
+    let conn = rusqlite::Connection::open(path).expect("the Harvest file");
+    conn.busy_timeout(Duration::from_secs(5)).unwrap();
+    let spec = json!({
+        "input": { "secret": GRANDCHILD_SECRET },
+        "context_headers": { "trace": GRANDCHILD_SECRET },
+        "attempt": 1,
+    });
+    let now = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO harvest_cross_shard_children \
+         (child_exec_id, parent_exec_id, target_shard, status, workflow_name, child_spec, \
+          created_at, attempts, last_error, last_attempt_at) \
+         VALUES (?1, ?2, ?3, 'STARTED', 'xchild_echo', ?4, ?5, 6, 'the slot file is busy', ?5)",
+        rusqlite::params![
+            grandchild.to_string(),
+            child.to_string(),
+            grandchild.shard().as_i32(),
+            spec.to_string(),
+            now,
+        ],
+    )
+    .expect("the relay row");
+}
+
+/// Whether a compact copy of the file at `path` holds `needle`.
+///
+/// A row that a write changed can leave its old bytes in the free space
+/// of a page. `VACUUM INTO` writes the live rows only, so the search reads
+/// what the file still serves.
+fn file_holds(path: &Path, needle: &str) -> bool {
+    let copy = path.with_extension("vacuumed");
+    let _ = std::fs::remove_file(&copy);
+    let conn = rusqlite::Connection::open(path).expect("the Harvest file");
+    conn.busy_timeout(Duration::from_secs(5)).unwrap();
+    conn.execute("VACUUM INTO ?1", [copy.display().to_string()])
+        .expect("a compact copy");
+    let bytes = std::fs::read(&copy).expect("the copy");
+    std::fs::remove_file(&copy).unwrap();
+    bytes
+        .windows(needle.len())
+        .any(|window| window == needle.as_bytes())
+}
+
+/// The ids of the children that the node of `child` erased, in an erasure
+/// outcome of its parent.
+fn erased_under(body: &Value, child: ExecutionId) -> Vec<String> {
+    body["children"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|node| node["execution_id"] == json!(child.to_string()))
+        .map(erased_children)
+        .unwrap_or_default()
+}
+
+/// A grandchild in a third slot file can still have its relay row in the
+/// file of its parent, which is not the file of the erased root. The
+/// erasure tombstones that relay copy in the file of the parent. Twin of
+/// the Postgres `erasing_a_parent_scrubs_a_grandchild_spec_on_the_shard_of_its_parent`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_erasure_scrubs_a_grandchild_relay_row_in_the_file_of_its_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    let (root, child, grandchild) = erase_lineage([&host; 3], LINEAGE, "erase-relay-kept").await;
+    let child_file = host.slot_file(slot(LINEAGE[1]));
+    keep_relay_row(&child_file, child, grandchild);
+
+    let body = erase(&host.client, &root).await;
+
+    assert_eq!(failures_of(&body), Vec::<Value>::new(), "{body}");
+    assert_eq!(erased_children(&body), vec![child.to_string()], "{body}");
+    assert_eq!(
+        erased_under(&body, child),
+        vec![grandchild.to_string()],
+        "{body}"
+    );
+    assert_eq!(
+        input_in(&host.slot_file(slot(LINEAGE[2])), grandchild),
+        json!({ "_harvest_erased": true }),
+        "the grandchild in the third slot file is a tombstone"
+    );
+    assert_eq!(
+        cross_slot_rows(&child_file),
+        vec![(grandchild.to_string(), "STARTED".to_owned())],
+        "the relay row stays, so the relay still retires it"
+    );
+    assert!(
+        !file_holds(&child_file, GRANDCHILD_SECRET),
+        "the file of the child keeps a copy of the grandchild input"
+    );
+    host.close_all().await;
+}
+
+/// The relay delivered the grandchild, so no relay row is left. The
+/// erasure still reaches the grandchild through the history of its parent,
+/// and the missing row is no failure.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_erasure_reaches_a_delivered_grandchild_in_a_third_slot_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    let (root, child, grandchild) = erase_lineage([&host; 3], LINEAGE, "erase-relay-gone").await;
+
+    let body = erase(&host.client, &root).await;
+
+    assert_eq!(failures_of(&body), Vec::<Value>::new(), "{body}");
+    assert_eq!(
+        erased_under(&body, child),
+        vec![grandchild.to_string()],
+        "{body}"
+    );
+    assert_eq!(
+        input_in(&host.slot_file(slot(LINEAGE[2])), grandchild),
+        json!({ "_harvest_erased": true }),
+        "the grandchild in the third slot file is a tombstone"
+    );
+    for owner in [LINEAGE[0], LINEAGE[1]] {
+        assert!(
+            !file_holds(&host.slot_file(slot(owner)), GRANDCHILD_SECRET),
+            "the file of slot {owner} keeps a copy of the grandchild input"
+        );
+    }
+    host.close_all().await;
+}
+
+/// The parent of the grandchild lives in a slot file that another host
+/// owns. The erasure reaches that file through the front of its owner, and
+/// tombstones the relay copy there.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_erasure_scrubs_a_grandchild_relay_row_on_the_host_of_its_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = boot(dir.path(), "a", 4, Some(("host-a", "0-8191")));
+    let b = boot(dir.path(), "b", 4, Some(("host-b", "8192-16383")));
+    let slots = [0, 8192, 4096];
+    let (root, child, grandchild) = erase_lineage([&a, &b, &a], slots, "erase-relay-host").await;
+    let child_file = b.slot_file(slot(slots[1]));
+    keep_relay_row(&child_file, child, grandchild);
+
+    let body = erase(&a.client, &root).await;
+
+    assert_eq!(failures_of(&body), Vec::<Value>::new(), "{body}");
+    assert_eq!(
+        erased_under(&body, child),
+        vec![grandchild.to_string()],
+        "{body}"
+    );
+    assert_eq!(
+        input_in(&a.slot_file(slot(slots[2])), grandchild),
+        json!({ "_harvest_erased": true }),
+        "the grandchild is a tombstone"
+    );
+    assert!(
+        !file_holds(&child_file, GRANDCHILD_SECRET),
+        "the file of the child keeps a copy of the grandchild input"
+    );
+    a.close_all().await;
+    b.close_all().await;
 }
