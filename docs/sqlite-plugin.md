@@ -2055,10 +2055,13 @@ reads merge the files and name the diverged queues and pairs.
   decision runs no body of a fresh local activity. The driver settles the
   batch under the history caps, so a batch at a cap fails the run before
   any body runs, with the event, error, dead letter and metrics of an
-  inline cycle. The next decision admits the body, with the room of the
-  caps of its batch. The decider stops at the attempt whose commit reaches
-  a cap. Each local activity on the market costs one more decision.
-  Postgres runs each local activity inline, so it has no such step.
+  inline cycle. The next decision admits the body under the caps of its
+  batch. A decision runs one attempt only, and a retry runs in the next
+  decision. An update or another append that lands while the body runs
+  then counts before the next body runs. So no body runs after an attempt
+  whose commit reaches a cap. Each local activity on the market costs one
+  more decision, and so does each retry with no backoff. Postgres runs
+  each local activity inline, so it has no such step.
 - The first deadline of the run, the run deadline or the chain deadline,
   bounds each remote local attempt, as it bounds an inline one. A recorded
   fork runs no remote local body that its record cannot serve. The decider

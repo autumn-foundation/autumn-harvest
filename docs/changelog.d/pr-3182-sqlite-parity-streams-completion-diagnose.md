@@ -2576,3 +2576,18 @@ a failed attempt stores none. A result that does not open keeps none too.
 Tests: the `sealed_staged_tests` module of the plugin library, with
 `the_staged_values_of_a_verdict_are_ciphertext_in_the_market` for the staged
 values of a local attempt in a verdict.
+
+**A remote local retry waits for a fresh admission.** The admission of a
+remote local body froze the room of the history caps. An update that landed
+while the body ran used that room, but the decider still ran the next
+attempt. The settle then failed the run at the first attempt and dropped
+the result of the second, so its side effect had no record. A decision now
+runs one attempt only. The settle commits it under the caps of the stored
+history, and a retry with no backoff runs in the next decision. Each other
+append that can land while the body runs follows the same rule: a remote
+activity result, a child result, a timer that fires, an external outcome
+and a pause. Tests:
+`an_update_that_uses_the_room_stops_the_next_attempt` in the
+`remote_decision_caps` module of the SQLite `integration` suite. Its inline
+twin runs in the same test. The Postgres twin is
+`local_activity_retries_stop_when_hard_cap_is_reached`.

@@ -7,7 +7,7 @@ use autumn_harvest::{ExecutionId, WorkflowEvent};
 use serde_json::Value;
 
 use crate::error::{SqliteError, SqliteResult};
-use crate::history_cap::{CapCheck, CapRoom};
+use crate::history_cap::CapCheck;
 use crate::remote_decision::{RecordedAttempt, RecordedLocal};
 use crate::remote_task::RemoteLlmCall;
 use crate::{store, worker};
@@ -115,7 +115,7 @@ impl SqliteRuntime {
     /// Each attempt commits as an inline attempt does, within the history
     /// caps. An attempt that history already records is skipped. With no
     /// recorded attempt the activity stays scheduled, and the next decision
-    /// runs it. Returns the run state if the run ended.
+    /// runs it. Returns how the attempts go on after the last commit.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn append_recorded_local(
         &mut self,
@@ -126,10 +126,10 @@ impl SqliteRuntime {
         now: i64,
         failure_now: &(dyn Fn() -> i64 + Send + Sync),
         cancel_reason: Option<&str>,
-    ) -> SqliteResult<Option<RunState>> {
+    ) -> SqliteResult<AttemptEnd> {
         let Some(recorded) = recorded.filter(|recorded| recorded.activity_id == run.activity_id)
         else {
-            return Ok(None);
+            return Ok(AttemptEnd::Done);
         };
         // A run past its first deadline ends `TIMED_OUT`, and no result of
         // the attempts lands.
@@ -139,13 +139,16 @@ impl SqliteRuntime {
         {
             let now = failure_now();
             let fired = config.fired_timeout(now).unwrap_or(first);
-            return self.seal_timed_out(exec, fired, now).map(Some);
+            return self
+                .seal_timed_out(exec, fired, now)
+                .map(AttemptEnd::Closed);
         }
         let fresh = recorded
             .attempts
             .iter()
             .filter(|attempt| attempt.attempt > run.failed_attempts)
             .filter(|attempt| attempt.attempt <= run.max_attempts());
+        let mut last = AttemptEnd::Done;
         for recorded in fresh {
             let llm_calls: Vec<LlmCall> = recorded.llm_calls.iter().map(LlmCall::from).collect();
             let staged_writes = crate::write_ledger::from_remote(
@@ -174,12 +177,11 @@ impl SqliteRuntime {
                 cancel_reason,
             )?;
             match end {
-                AttemptEnd::Closed(state) => return Ok(Some(state)),
-                AttemptEnd::Done => break,
-                AttemptEnd::Next => {}
+                AttemptEnd::Next => last = AttemptEnd::Next,
+                end => return Ok(end),
             }
         }
-        Ok(None)
+        Ok(last)
     }
 
     /// Commit the result of one local attempt in its own transaction.
@@ -279,92 +281,79 @@ struct AttemptOutcome<'a> {
 }
 
 /// How the attempts of a local activity go on after one commit.
-enum AttemptEnd {
+pub(super) enum AttemptEnd {
     /// The commit ended the run in this state.
     Closed(RunState),
-    /// The activity is done, or it waits for its backoff.
+    /// No next attempt runs at once. The activity is done, it waits for its
+    /// backoff, or no attempt committed.
     Done,
     /// The next attempt runs at once.
     Next,
 }
 
-/// Run the attempts of `run` as the deciding process of a remote cycle,
-/// and record each result.
+/// Run the next attempt of `run` as the deciding process of a remote
+/// cycle, and record its result.
 ///
-/// The attempts follow the rules of an inline drive: they start after the
-/// failures that history records, and a backoff ends them. `deadline_at`
-/// is the first deadline of the decision: the run deadline or the chain
-/// deadline, as an inline attempt reads it. An attempt never starts past
-/// it, and an attempt that ends past it records nothing. The driver then
-/// ends the run `TIMED_OUT`. A completed attempt carries the write ledger
-/// entries that it staged, and the settle stores them. `queue` is the queue
-/// of the run. A
-/// panic counter names it, as the counter of an inline attempt does.
+/// The attempt follows the rules of an inline drive: it starts after the
+/// failures that history records. `deadline_at` is the first deadline of
+/// the decision: the run deadline or the chain deadline, as an inline
+/// attempt reads it. An attempt never starts past it, and an attempt that
+/// ends past it records nothing. The driver then ends the run `TIMED_OUT`.
+/// A completed attempt carries the write ledger entries that it staged,
+/// and the settle stores them. `queue` is the queue of the run. A panic
+/// counter names it, as the counter of an inline attempt does.
 ///
-/// `room` is the room of the caps that the attempts commit under. The
-/// attempts stop at the attempt whose commit reaches a cap, because the
-/// settle ends the run there. An inline drive stops at the same attempt.
-pub(super) async fn record_local_attempts(
+/// A decision runs one attempt only. While the body runs, another writer
+/// can append to the history of the run, such as an update or a child
+/// result. The settle commits the attempt under the caps of the stored
+/// history, so the attempt lands. A retry then waits for the next
+/// decision, whose admission reads the room of the caps again. So no body
+/// runs after an attempt whose commit reaches a cap, as on an inline drive.
+pub(super) async fn record_local_attempt(
     exec: ExecutionId,
     (owner, queue): (&worker::RunOwner<'_>, &str),
     spec: &ActivitySpec,
     run: &worker::LocalRun,
-    (deadline_at, room): (Option<i64>, Option<&CapRoom>),
+    deadline_at: Option<i64>,
     now: &(dyn Fn() -> i64 + Send + Sync),
 ) -> RecordedLocal {
-    let mut previous_failure = run.last_error.clone();
-    let mut attempts = Vec::new();
-    // The events that the recorded attempts add to the history.
-    let mut added = 0_u64;
-    for attempt in run.failed_attempts.saturating_add(1)..=run.max_attempts() {
-        let left = match deadline_at {
-            Some(at) if now() >= at => break,
-            Some(at) => Some(std::time::Duration::from_millis(
-                at.saturating_sub(now()).max(0).unsigned_abs(),
-            )),
-            None => None,
-        };
-        let (result, llm_calls, staged_writes) = worker::run_local_attempt(
-            exec,
-            owner,
-            spec,
-            run,
-            attempt,
-            previous_failure,
-            left,
-            (now(), queue),
-        )
-        .await;
-        if deadline_at.is_some_and(|at| now() >= at) {
-            break;
-        }
-        let (events, backoff) = worker::local_attempt_events(exec, run, attempt, result.clone());
-        previous_failure = events.iter().find_map(|event| match event {
-            WorkflowEvent::LocalActivityFailed { error, .. } => Some(error.clone()),
-            _ => None,
-        });
-        attempts.push(RecordedAttempt {
-            attempt,
-            result,
-            llm_calls: llm_calls.iter().map(RemoteLlmCall::from).collect(),
-            staged_writes: staged_writes
-                .as_ref()
-                .map(autumn_harvest::write_ledger::StagedWrites::to_wire)
-                .unwrap_or_default(),
-        });
-        // Only a failure with no backoff runs the next attempt at once.
-        if !backoff.is_some_and(|delay| delay.is_zero()) {
-            break;
-        }
-        // The commit of this attempt reaches a cap, so the settle ends the
-        // run there. An inline drive runs no next attempt, so none runs here.
-        added = added.saturating_add(u64::try_from(events.len()).unwrap_or(u64::MAX));
-        if room.is_some_and(|room| room.reached_after(added, "").is_some()) {
-            break;
-        }
-    }
-    RecordedLocal {
+    let mut recorded = RecordedLocal {
         activity_id: run.activity_id,
-        attempts,
+        attempts: Vec::new(),
+    };
+    let attempt = run.failed_attempts.saturating_add(1);
+    if attempt > run.max_attempts() {
+        return recorded;
     }
+    let left = match deadline_at {
+        Some(at) if now() >= at => return recorded,
+        Some(at) => Some(std::time::Duration::from_millis(
+            at.saturating_sub(now()).max(0).unsigned_abs(),
+        )),
+        None => None,
+    };
+    let (result, llm_calls, staged_writes) = worker::run_local_attempt(
+        exec,
+        owner,
+        spec,
+        run,
+        attempt,
+        run.last_error.clone(),
+        left,
+        (now(), queue),
+    )
+    .await;
+    if deadline_at.is_some_and(|at| now() >= at) {
+        return recorded;
+    }
+    recorded.attempts.push(RecordedAttempt {
+        attempt,
+        result,
+        llm_calls: llm_calls.iter().map(RemoteLlmCall::from).collect(),
+        staged_writes: staged_writes
+            .as_ref()
+            .map(autumn_harvest::write_ledger::StagedWrites::to_wire)
+            .unwrap_or_default(),
+    });
+    recorded
 }

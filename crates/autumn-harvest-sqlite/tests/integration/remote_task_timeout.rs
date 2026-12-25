@@ -640,14 +640,16 @@ async fn a_remote_local_activity_panic_names_the_queue_of_its_run() {
     let exec = start_far(&mut rt, "rtt_local_flow");
 
     // The first verdict commits the schedule, and the driver admits the
-    // body. The next decision runs it.
+    // body. Each next decision runs one attempt of it.
     let decision = published(&mut rt, exec).await;
     let verdict = far.decide_remote(&decision).await;
     assert!(rt.apply_remote_decision(verdict).await.unwrap());
-    let decision = published(&mut rt, exec).await;
-    assert!(decision.admitted_local.is_some(), "{decision:?}");
-    let verdict = far.decide_remote(&decision).await;
-    assert!(rt.apply_remote_decision(verdict).await.unwrap());
+    for _ in 0..2 {
+        let decision = published(&mut rt, exec).await;
+        assert!(decision.admitted_local.is_some(), "{decision:?}");
+        let verdict = far.decide_remote(&decision).await;
+        assert!(rt.apply_remote_decision(verdict).await.unwrap());
+    }
 
     let panics: Vec<Call> = far_spy
         .calls()

@@ -163,7 +163,10 @@ pub struct RemoteDecision {
 pub struct AdmittedLocal {
     /// The activity of the `RunLocalActivity` command.
     pub activity_id: ActivityExecId,
-    /// The room of the caps that each attempt commits under.
+    /// The room of the caps at the publish. A decider of this build runs
+    /// one attempt for each decision and reads no room. The settle of the
+    /// attempt checks the caps of the stored history. A decider of an
+    /// older build stops at the attempt that reaches this room.
     pub room: crate::history_cap::CapRoom,
 }
 
