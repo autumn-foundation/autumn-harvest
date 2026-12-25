@@ -2,9 +2,9 @@
 //!
 //! A run of a queue that the driver does not serve gets its cycles from a
 //! serving process. The driver settles each verdict, so it records what an
-//! inline cycle records: `harvest.signal.received` for each delivered
-//! signal, and the update result counters and duration for each committed
-//! update result. A remote start that finds no rate token records
+//! inline cycle records. Each delivered signal records
+//! `harvest.signal.received`. Each committed update result records the
+//! update result counters and duration. A remote start that finds no rate token records
 //! `harvest.rate_limit.throttled{activity}`, as an inline claim does. The
 //! labels are those of the inline drive.
 
