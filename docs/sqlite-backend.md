@@ -1072,8 +1072,10 @@ starts: an awaited or a detached child, and the successor of a cross-type
 continue-as-new. That type holds the run timeout, the chain cap, the retry
 policy, the SLA, the input cap, the resolved concurrency and quota keys and
 the quota caps. So a driver that does not register the type starts the run
-with the values of the decider. A cross-slot child carries the frozen
-admission to its target file. A type that neither the decider nor the
+with the values of the decider. A quota key over its cap travels as a
+refusal, so the settle fails the start with the error of an inline start.
+An inline child with such a key fails its parent, as on Postgres. A
+cross-slot child carries the frozen admission to its target file. A type that neither the decider nor the
 driver registers fails the start, as on Postgres. A cancel seal counts a
 task row with frozen defaults as a registered activity, so it records
 `CancelSealed`. A fork override of an activity reads the result cap from

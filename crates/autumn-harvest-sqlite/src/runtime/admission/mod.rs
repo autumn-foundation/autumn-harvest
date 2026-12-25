@@ -30,6 +30,7 @@ use rusqlite::{Connection, params};
 use serde_json::Value;
 
 use crate::error::{SqliteError, SqliteResult};
+use crate::remote_decision::FrozenKeyRefusal;
 
 use super::completion::Fire;
 use super::outcome::StartOutcome;
@@ -172,13 +173,67 @@ impl AdmissionPolicy {
         if let Some(key) = &quota
             && let Some(observed) = autumn_harvest::quota::quota_key_over_cap(key)
         {
-            return Err(SqliteError::PayloadTooLarge {
-                kind: "quota_key",
+            return Err(quota_key_refusal(FrozenKeyRefusal {
                 observed_bytes: observed,
                 cap_bytes: autumn_harvest::quota::MAX_QUOTA_KEY_BYTES,
-            });
+            }));
         }
         Ok(RunKeys { concurrency, quota })
+    }
+
+    /// The keys of a run with `input`, or the refusal of its quota key, for
+    /// the frozen type of a remote verdict.
+    ///
+    /// A refused key gives no keys. The start of the driver then fails with
+    /// the refusal, as an inline start fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error of [`run_keys`](Self::run_keys) other than the
+    /// refusal of the quota key.
+    pub(super) fn frozen_keys(
+        &self,
+        input: &Value,
+    ) -> SqliteResult<(RunKeys, Option<FrozenKeyRefusal>)> {
+        match self.run_keys(input) {
+            Ok(keys) => Ok((keys, None)),
+            Err(SqliteError::PayloadTooLarge {
+                kind: QUOTA_KEY_KIND,
+                observed_bytes,
+                cap_bytes,
+            }) => Ok((
+                RunKeys::default(),
+                Some(FrozenKeyRefusal {
+                    observed_bytes,
+                    cap_bytes,
+                }),
+            )),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// The payload kind of a quota key over its cap.
+const QUOTA_KEY_KIND: &str = "quota_key";
+
+/// Whether `error` refuses a quota key over its cap.
+pub(in crate::runtime) fn is_quota_key_refusal(error: &SqliteError) -> bool {
+    matches!(
+        error,
+        SqliteError::PayloadTooLarge {
+            kind: QUOTA_KEY_KIND,
+            ..
+        }
+    )
+}
+
+/// The error of a start whose quota key is over its cap. An inline start
+/// and the start of a frozen type both return it, so they fail alike.
+const fn quota_key_refusal(refusal: FrozenKeyRefusal) -> SqliteError {
+    SqliteError::PayloadTooLarge {
+        kind: QUOTA_KEY_KIND,
+        observed_bytes: refusal.observed_bytes,
+        cap_bytes: refusal.cap_bytes,
     }
 }
 
@@ -220,11 +275,21 @@ pub(super) struct RunKeys {
 
 impl RunKeys {
     /// The keys that a remote verdict resolved for a new run.
-    pub(super) fn frozen(admission: &crate::remote_decision::FrozenAdmission) -> Self {
-        Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::PayloadTooLarge`] when the verdict refused the
+    /// quota key. An inline start returns the same error.
+    pub(super) fn frozen(
+        admission: &crate::remote_decision::FrozenAdmission,
+    ) -> SqliteResult<Self> {
+        if let Some(refusal) = admission.quota_key_refusal {
+            return Err(quota_key_refusal(refusal));
+        }
+        Ok(Self {
             concurrency: admission.concurrency_key.clone(),
             quota: admission.quota_key.clone(),
-        }
+        })
     }
 }
 
@@ -325,7 +390,7 @@ pub fn admit_child(
         return Ok(());
     };
     let keys = match frozen {
-        Some(run) => RunKeys::frozen(run),
+        Some(run) => RunKeys::frozen(run)?,
         None => policy.run_keys(input)?,
     };
     admit_run(conn, metrics, exec, workflow_name, policy, &keys, None)

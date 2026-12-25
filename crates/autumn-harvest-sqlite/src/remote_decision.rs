@@ -318,6 +318,10 @@ pub struct FrozenRun {
     /// The caps of the quota of the type.
     #[serde(default)]
     pub quota: Option<FrozenQuota>,
+    /// The refusal of a quota key over its cap. The start then fails with
+    /// it, as an inline start fails. `None` for a key that the cap admits.
+    #[serde(default)]
+    pub quota_key_refusal: Option<FrozenKeyRefusal>,
 }
 
 impl FrozenRun {
@@ -329,8 +333,22 @@ impl FrozenRun {
             concurrency_key: self.concurrency_key.clone(),
             quota_key: self.quota_key.clone(),
             quota: self.quota,
+            quota_key_refusal: self.quota_key_refusal,
         }
     }
+}
+
+/// The refusal of a resolved quota key over its cap.
+///
+/// The deciding process resolves the key from its own registry. The driver
+/// may lack the type, or hold an older policy with no quota. So the verdict
+/// carries the refusal, and the start fails with the error of the decider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrozenKeyRefusal {
+    /// The byte length of the resolved key.
+    pub observed_bytes: u64,
+    /// The cap of the key, in bytes.
+    pub cap_bytes: u64,
 }
 
 /// The admission part of a [`FrozenRun`]: the input cap, the resolved keys
@@ -349,6 +367,9 @@ pub struct FrozenAdmission {
     /// The caps of the quota of the type.
     #[serde(default)]
     pub quota: Option<FrozenQuota>,
+    /// The refusal of a quota key over its cap, see [`FrozenRun`].
+    #[serde(default)]
+    pub quota_key_refusal: Option<FrozenKeyRefusal>,
 }
 
 /// The caps of a quota policy, with no key expression. The key of the run

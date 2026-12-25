@@ -2515,3 +2515,15 @@ unknown activity is a `404`, and a fork override uses the registered cap.
 Tests: `a_fork_override_takes_the_result_cap_of_this_process` and
 `an_override_of_an_activity_that_this_process_does_not_register_is_a_404`,
 twin of `override_undeclared_rate_limit_activity_returns_404`.
+
+**A remote verdict keeps the quota key refusal of its decider.** A decider
+froze no type for a child or a cross-type successor whose quota key was over
+its cap. The driver then read its own registry. A driver that lacked the type
+or its quota started the run with no key, or failed with another error. The
+verdict now carries the refusal, and the settle fails with the inline error.
+Any other freeze error fails the decision. An inline SQLite child with an
+oversized quota key now fails its parent with that error, as on Postgres.
+Before, the run stayed `RUNNING` and each drive failed again. Tests: the
+`remote_frozen_refusals` module of the SQLite `integration` suite, twin of
+`a_child_with_an_oversized_quota_key_fails_the_parent` and
+`continue_as_new_cross_type_oversized_quota_key_is_rejected`.

@@ -81,6 +81,13 @@ impl SqliteRuntime {
         if let Err(SqliteError::InvalidSessionInput { reason, .. }) = &result {
             return self.fail_for_session_input(exec, reason.clone(), now, failure_now());
         }
+        // A child whose quota key is over its cap fails its parent. The
+        // Postgres worker fails the run with the same admission error.
+        if let Err(error) = &result
+            && super::admission::is_quota_key_refusal(error)
+        {
+            return self.fail_for_admission_refusal(exec, error.to_string(), now, failure_now());
+        }
         if let Err(SqliteError::Unsupported(message)) = &result
             && let Err(seal_error) = self.seal_unsupported(exec, message, now, failure_now())
         {
@@ -446,6 +453,25 @@ impl SqliteRuntime {
     ) -> SqliteResult<RunState> {
         tracing::warn!(%exec, error = %reason, "a session acquire input is not a session id");
         queue::reclaim_running_for_execution(&self.conn, exec)?;
+        let event = WorkflowEvent::workflow_failed(reason.clone());
+        self.seal_failed(exec, &event, &reason, now, closed_at)?;
+        Ok(RunState::Failed(reason))
+    }
+
+    /// Fail `exec` because a new run of its cycle has a quota key over its
+    /// cap.
+    ///
+    /// The cycle rolled back, so no child start persists. The Postgres
+    /// worker fails the task and the run with the admission error. It writes
+    /// no dead letter and starts no retry. This seal does the same.
+    fn fail_for_admission_refusal(
+        &mut self,
+        exec: ExecutionId,
+        reason: String,
+        now: i64,
+        closed_at: i64,
+    ) -> SqliteResult<RunState> {
+        tracing::warn!(%exec, error = %reason, "a new run of the cycle was refused; failing the run");
         let event = WorkflowEvent::workflow_failed(reason.clone());
         self.seal_failed(exec, &event, &reason, now, closed_at)?;
         Ok(RunState::Failed(reason))
