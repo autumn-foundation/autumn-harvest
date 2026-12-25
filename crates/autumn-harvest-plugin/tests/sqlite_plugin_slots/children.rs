@@ -895,7 +895,7 @@ fn erased_under(body: &Value, child: ExecutionId) -> Vec<String> {
 }
 
 /// A grandchild in a third slot file can still have its relay row in the
-/// file of its parent, which is not the file of the erased root. The
+/// file of its parent. That file is not the file of the erased root. The
 /// erasure tombstones that relay copy in the file of the parent. Twin of
 /// the Postgres `erasing_a_parent_scrubs_a_grandchild_spec_on_the_shard_of_its_parent`.
 #[tokio::test(flavor = "multi_thread")]
