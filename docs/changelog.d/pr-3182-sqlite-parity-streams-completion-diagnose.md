@@ -2745,3 +2745,10 @@ all take this path. An admission error and a transient error keep their
 retry paths. SQLite fails the parent with the same error text. The tests are
 `a_child_with_an_oversized_quota_key_fails_the_parent` and
 `a_cross_shard_child_with_an_oversized_quota_key_fails_the_parent`.
+
+**The drain handoff test waits until this process drives the slot file.**
+A sweep probe marks a file as the sibling's for one tick. A signal in that
+tick went through the inbox, and a background open applied it and closed
+the file again. So `a_drain_hands_its_slots_to_the_sibling` saw the run end
+with no driver here. The test now opens the file here and waits for its
+driver before the signal. No product code changes.
