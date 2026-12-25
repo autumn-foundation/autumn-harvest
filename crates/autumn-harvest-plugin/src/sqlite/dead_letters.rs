@@ -70,7 +70,7 @@ use serde_json::Value;
 
 use super::api::{ApiState, map_error};
 use super::fanout::ShardFile;
-use super::front::DeadLetterBulk;
+use super::front::{DeadLetterBulk, Forward, WireSelection};
 use super::ops::{Audit, AuditOutcome, audit_outcome};
 use super::{HarvestSqlite, HarvestSqliteError};
 use crate::api::{
@@ -330,18 +330,19 @@ async fn replay(
 }
 
 /// Replay `id` in the file that holds it, as the Postgres replay tries
-/// each shard. A file that fails to open or to read fails the replay.
+/// each shard. A file that fails to open or to read fails the replay. The
+/// owner of a slot of another host reads and replays its file.
 async fn replay_in_files(state: &ApiState, id: uuid::Uuid) -> Result<uuid::Uuid, AutumnError> {
-    let mut files = super::fanout::files(state, false);
+    let mut files = super::fanout::scoped_files(state, None);
     while let Some(ShardFile { file, .. }) = files.next().await {
         let Some(handle) = file.map_err(map_error)? else {
             continue;
         };
         let held = handle
-            .read(move |reader| reader.dead_letter(id))
+            .forward(HoldsDeadLetter { id })
             .await
             .map_err(map_error)?;
-        if held.is_none() {
+        if !held {
             continue;
         }
         return handle
@@ -599,9 +600,10 @@ async fn bulk_matches(
     handle: &HarvestSqlite,
     selection: &DeadLetterSelection,
 ) -> Result<usize, AutumnError> {
-    let selection = selection.clone();
     let count = handle
-        .read(move |reader| reader.count_bulk_filter_matches(&selection))
+        .forward(CountBulkMatches {
+            selection: selection.clone().into(),
+        })
         .await
         .map_err(map_error)?;
     Ok(usize::try_from(count).unwrap_or(0))
@@ -628,9 +630,10 @@ async fn redrive_matches(
     handle: &HarvestSqlite,
     filter: &RedriveFilter,
 ) -> Result<usize, AutumnError> {
-    let filter = filter.clone();
     let count = handle
-        .read(move |reader| reader.count_redrive_filter_matches(&filter))
+        .forward(CountRedriveMatches {
+            filter: filter.clone(),
+        })
         .await
         .map_err(map_error)?;
     Ok(usize::try_from(count).unwrap_or(0))
@@ -775,5 +778,72 @@ async fn redrive(
             audit(&state, &headers, labels, &outcome).await;
             error.into_response()
         }
+    }
+}
+
+/// Whether the file holds the dead letter `id`. A front asks the driver of
+/// the file, so a slot of another host answers too.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HoldsDeadLetter {
+    pub id: uuid::Uuid,
+}
+
+impl Forward for HoldsDeadLetter {
+    type Output = bool;
+    const READ: bool = true;
+
+    /// A missing slot file holds no dead letter.
+    fn absent(&self) -> Result<Self::Output, HarvestSqliteError> {
+        Ok(false)
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { id } = self;
+        let held = file.read(move |reader| reader.dead_letter(id)).await?;
+        Ok(held.is_some())
+    }
+}
+
+/// The rows of the file that a bulk selection matches, before its limit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CountBulkMatches {
+    pub selection: WireSelection,
+}
+
+impl Forward for CountBulkMatches {
+    type Output = i64;
+    const READ: bool = true;
+
+    /// A missing slot file holds no dead letter.
+    fn absent(&self) -> Result<Self::Output, HarvestSqliteError> {
+        Ok(0)
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let selection = DeadLetterSelection::from(self.selection);
+        file.read(move |reader| reader.count_bulk_filter_matches(&selection))
+            .await
+    }
+}
+
+/// The rows of the file that a redrive filter matches, before its cap.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CountRedriveMatches {
+    pub filter: RedriveFilter,
+}
+
+impl Forward for CountRedriveMatches {
+    type Output = i64;
+    const READ: bool = true;
+
+    /// A missing slot file holds no dead letter.
+    fn absent(&self) -> Result<Self::Output, HarvestSqliteError> {
+        Ok(0)
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { filter } = self;
+        file.read(move |reader| reader.count_redrive_filter_matches(&filter))
+            .await
     }
 }

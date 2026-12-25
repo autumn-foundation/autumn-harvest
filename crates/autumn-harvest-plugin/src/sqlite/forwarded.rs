@@ -8,6 +8,11 @@
 //! A hold of a queue or of an activity type reaches each file of its
 //! scope. A request open creates a missing slot file for it. So those
 //! writes can create their file, as a start can.
+//!
+//! A fan-out write that opens no missing file reaches a missing slot file
+//! of another host too. That file holds nothing to change, so its
+//! [`Forward::absent`] answer is the answer of a file with nothing to
+//! change.
 
 use std::collections::HashMap;
 
@@ -255,6 +260,18 @@ pub struct SetFairnessWeight {
 impl Forward for SetFairnessWeight {
     type Output = FairnessWeight;
 
+    /// A missing slot file holds no task of the key. The answer is the
+    /// row that the set stores.
+    fn absent(&self) -> Result<Self::Output, HarvestSqliteError> {
+        Ok(FairnessWeight {
+            queue_name: self.queue.clone(),
+            fairness_key: self.key.clone(),
+            weight: self.weight,
+            updated_by: self.actor.clone(),
+            updated_at: Timestamp::now(),
+        })
+    }
+
     async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
         let Self {
             queue,
@@ -279,6 +296,11 @@ pub struct ClearFairnessWeight {
 
 impl Forward for ClearFairnessWeight {
     type Output = bool;
+
+    /// A missing slot file holds no override, so no override goes.
+    fn absent(&self) -> Result<Self::Output, HarvestSqliteError> {
+        Ok(false)
+    }
 
     async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
         let Self { queue, key } = self;
@@ -629,6 +651,11 @@ pub struct ClearThrottleOverride {
 impl Forward for ClearThrottleOverride {
     type Output = Option<ThrottleBucket>;
 
+    /// A missing slot file holds no bucket.
+    fn absent(&self) -> Result<Self::Output, HarvestSqliteError> {
+        Ok(None)
+    }
+
     async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
         let Self { workflow_name } = self;
         on_driver(file, move |runtime| {
@@ -713,6 +740,11 @@ pub struct ClearRateLimitOverride {
 
 impl Forward for ClearRateLimitOverride {
     type Output = Option<(f64, f64)>;
+
+    /// A missing slot file holds no bucket.
+    fn absent(&self) -> Result<Self::Output, HarvestSqliteError> {
+        Ok(None)
+    }
 
     async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
         let Self { key } = self;
@@ -900,6 +932,11 @@ pub struct ReplaceCalendar {
 impl Forward for ReplaceCalendar {
     type Output = ();
 
+    /// A missing slot file holds no schedule that reads the dates.
+    fn absent(&self) -> Result<Self::Output, HarvestSqliteError> {
+        Ok(())
+    }
+
     async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
         let Self { name, dates } = self;
         on_driver(file, move |runtime| {
@@ -918,9 +955,41 @@ pub struct DeleteCalendar {
 impl Forward for DeleteCalendar {
     type Output = ();
 
+    /// A missing slot file holds no calendar. It answers as a file without
+    /// the calendar does, so the route still finds a calendar that no file
+    /// holds.
+    fn absent(&self) -> Result<Self::Output, HarvestSqliteError> {
+        Err(HarvestSqliteError::Sqlite(SqliteError::CalendarNotFound(
+            self.name.clone(),
+        )))
+    }
+
     async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
         let Self { name } = self;
         on_driver(file, move |runtime| runtime.delete_calendar(&name)).await
+    }
+}
+
+/// The check of a calendar replace: whether the file lacks the calendar.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LacksCalendar {
+    pub name: String,
+}
+
+impl Forward for LacksCalendar {
+    type Output = bool;
+    const READ: bool = true;
+
+    /// A missing slot file holds no schedule, so a replace skips it, as it
+    /// skips a missing slot file of this host.
+    fn absent(&self) -> Result<Self::Output, HarvestSqliteError> {
+        Ok(false)
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { name } = self;
+        let found = file.read(move |reader| reader.calendar(&name)).await?;
+        Ok(found.is_none())
     }
 }
 

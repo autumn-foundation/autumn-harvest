@@ -576,6 +576,14 @@ front_writes! {
     ReplaceCalendar(forwarded::ReplaceCalendar),
     /// `DELETE /calendars/{name}`.
     DeleteCalendar(forwarded::DeleteCalendar),
+    /// The check of `PUT /calendars/{name}` on each file.
+    LacksCalendar(forwarded::LacksCalendar),
+    /// The lookup of `POST /dead-letters/{id}/replay` on each file.
+    HoldsDeadLetter(super::dead_letters::HoldsDeadLetter),
+    /// The count of a bulk dead-letter call on each file.
+    CountBulkMatches(super::dead_letters::CountBulkMatches),
+    /// The count of `POST /dlq/redrive` on each file.
+    CountRedriveMatches(super::dead_letters::CountRedriveMatches),
     /// One batch of a run-defaults job on one file.
     TypeDefaultsBatch(super::type_defaults::TypeDefaultsBatch),
     /// `POST /workflows/batch_reset`.
@@ -1698,6 +1706,10 @@ impl Front {
             return Ok(answer);
         }
         if self.inbox.withdraw(id).await.map_err(inbox_error)? {
+            // No driver claimed the row. A fan-out skips the other slots of
+            // this owner, so it waits one deadline for that owner, not one
+            // for each slot.
+            self.inbox.note_silent(self.routing_slot);
             return Err(HarvestSqliteError::FrontTimeout {
                 key: self.key.clone(),
             });

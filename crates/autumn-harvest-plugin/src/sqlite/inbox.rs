@@ -317,6 +317,10 @@ pub struct Inbox {
     /// The front reads that a task of this process answers now. A later
     /// pass skips them, so one read runs one replay at a time.
     reading: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// When a front row of each routing slot last went unclaimed until its
+    /// deadline. A fan-out reads it to skip the other slots of a silent
+    /// owner host.
+    silent: std::sync::Mutex<HashMap<i64, std::time::Instant>>,
 }
 
 /// A position in the PENDING rows of a file: the post time and the id of
@@ -379,7 +383,27 @@ impl Inbox {
             paging,
             cursors: std::sync::Mutex::default(),
             reading: Arc::default(),
+            silent: std::sync::Mutex::default(),
         })
+    }
+
+    /// Note that no driver claimed a front row of the routing slot `slot`
+    /// before its deadline.
+    pub(crate) fn note_silent(&self, slot: i64) {
+        self.silent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(slot, std::time::Instant::now());
+    }
+
+    /// Whether a front row of the routing slot `slot` went unclaimed until
+    /// its deadline at `since` or later.
+    pub(crate) fn silent_since(&self, slot: i64, since: std::time::Instant) -> bool {
+        self.silent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&slot)
+            .is_some_and(|noted| *noted >= since)
     }
 
     /// A wake that fires at each commit on the control database after this
