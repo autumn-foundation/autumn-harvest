@@ -2075,7 +2075,8 @@ reads merge the files and name the diverged queues and pairs.
 - A decision carries the workflow task budget of its driver. The decider
   bounds the body with it, on its own clock, so a slow network strikes no
   run. The serving process beats the claim every 5 seconds while it
-  decides. The driver cuts a claim with no beat for twice the budget, so a
+  decides, beside the body. So a slow beat write takes no time from the
+  budget. The driver cuts a claim with no beat for twice the budget, so a
   decider that blocks its thread holds no run for ever. Each cut counts as
   an inline cut: one strike, `harvest.workflow.task_timeout` with the queue
   of the run, and a `WorkflowTaskTimeout` dead letter at

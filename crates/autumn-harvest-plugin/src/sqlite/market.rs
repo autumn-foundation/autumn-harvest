@@ -1843,6 +1843,39 @@ async fn apply_decision_on(
     }
 }
 
+/// Poll `work` to its end, and run `beat` every `every` beside it in the
+/// same task. `None` when a beat answers `false`, as a lost claim does.
+///
+/// The task polls `work` while a beat write waits for the market. So the
+/// time of a slow or hung write never counts against a budget of `work`.
+/// A thread that blocks still stops both, so the beat stays a sign of life.
+async fn beat_beside<T, B, BF>(
+    work: impl std::future::Future<Output = T>,
+    every: Duration,
+    mut beat: B,
+) -> Option<T>
+where
+    B: FnMut() -> BF,
+    BF: std::future::Future<Output = bool>,
+{
+    let beating = async {
+        let mut ticks = tokio::time::interval(every);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The first tick ends at once, and the claim is fresh.
+        ticks.tick().await;
+        loop {
+            ticks.tick().await;
+            if !beat().await {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        out = work => Some(out),
+        () = beating => None,
+    }
+}
+
 /// The serving loops of one process: the claims of its queues and the
 /// sweep of the market.
 pub struct Serving {
@@ -1949,28 +1982,26 @@ impl Serving {
         stop: &CancellationToken,
     ) -> Option<RemoteVerdict> {
         let decide = self.scoped_to(&claim.target_key, decider.decide_remote(&claim.decision));
-        tokio::pin!(decide);
-        let mut beat = tokio::time::interval(self.market.decision_beat);
-        beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // The first tick ends at once, and the claim is fresh.
-        beat.tick().await;
-        loop {
-            tokio::select! {
-                () = stop.cancelled() => return None,
-                () = self.market.releasing.cancelled() => return None,
-                verdict = &mut decide => return Some(verdict),
-                _ = beat.tick() => match self.market.beat_decision(claim).await {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        tracing::debug!(
-                            decision = %claim.decision.decision_id,
-                            "a remote decision lost its claim; its body stops"
-                        );
-                        return None;
-                    }
-                    Err(error) => tracing::warn!(%error, "harvest-sqlite decision beat failed"),
-                },
+        let beating = beat_beside(decide, self.market.decision_beat, move || async move {
+            match self.market.beat_decision(claim).await {
+                Ok(true) => true,
+                Ok(false) => {
+                    tracing::debug!(
+                        decision = %claim.decision.decision_id,
+                        "a remote decision lost its claim; its body stops"
+                    );
+                    false
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "harvest-sqlite decision beat failed");
+                    true
+                }
             }
+        });
+        tokio::select! {
+            () = stop.cancelled() => None,
+            () = self.market.releasing.cancelled() => None,
+            verdict = beating => verdict,
         }
     }
 
@@ -2183,28 +2214,42 @@ impl Serving {
             breakers: &self.breakers,
             admission,
         };
-        let run = autumn_harvest_sqlite::run_remote_task(&claim.task, &serve, &mut beat);
-        tokio::pin!(run);
-        let result = loop {
-            tokio::select! {
-                result = &mut run => break Some(result),
-                () = stop.cancelled() => break None,
-                () = self.market.releasing.cancelled() => break None,
-                () = tokio::time::sleep(self.market.flush) => {
-                    let details = latest.lock().unwrap_or_else(PoisonError::into_inner).take();
-                    if let Some(details) = details
-                        && let Err(error) = self.market.heartbeat(claim, &details, &self.codecs).await
-                    {
-                        tracing::warn!(%error, "harvest-sqlite task market heartbeat failed");
-                        // The details wait for the next flush or the give
-                        // back, unless the body beat again.
-                        latest
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .get_or_insert(details);
-                    }
+        // The body goes on the heap, so the serving loop keeps a small future.
+        let run = Box::pin(autumn_harvest_sqlite::run_remote_task(
+            &claim.task,
+            &serve,
+            &mut beat,
+        ));
+        let latest = &latest;
+        // A flush keeps its details until its write ends. A stop can drop a
+        // write in flight, and the give back then still carries the beat.
+        // A failed write leaves them for the next flush or the give back.
+        let flushing = beat_beside(run, self.market.flush, move || async move {
+            let details = latest
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            let Some(details) = details else {
+                return true;
+            };
+            match self.market.heartbeat(claim, &details, &self.codecs).await {
+                Ok(_) => {
+                    // A newer beat of the body waits for the next flush.
+                    let _written = latest
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take_if(|held| *held == details);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "harvest-sqlite task market heartbeat failed");
                 }
             }
+            true
+        });
+        let result = tokio::select! {
+            result = flushing => result,
+            () = stop.cancelled() => None,
+            () = self.market.releasing.cancelled() => None,
         };
         let Some(result) = result else {
             let details = latest.lock().unwrap_or_else(PoisonError::into_inner).take();

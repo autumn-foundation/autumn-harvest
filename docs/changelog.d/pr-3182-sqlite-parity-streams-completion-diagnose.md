@@ -2327,3 +2327,17 @@ engine metric of a remote path names `default`. Tests: the
 plugin tests `the_open_sets_the_workflow_task_budget` and
 `the_open_keeps_a_zero_workflow_task_budget`, and the
 `market::decision_budget_tests` module.
+
+**A market write never pauses the work that it beats.** A serving process
+waited for each decision beat and each heartbeat flush before it polled
+the body again. The budget of a decision and the timeout of an attempt
+run on the clock, so a slow market write took time from the body. A hung
+write stopped the body. The writes now run beside the body in the same
+task. A thread that blocks still stops both, so a beat stays a sign of
+life. A heartbeat flush keeps its details until its write ends, so a stop
+that drops a write in flight still gives them back. Postgres flushes each
+heartbeat in a task of its own, and its decisions have no remote claim to
+beat. So Postgres has no such pause. Tests:
+`a_slow_beat_write_does_not_pause_the_work`,
+`a_hung_beat_write_does_not_stop_the_work` and
+`a_lost_beat_ends_the_work`.

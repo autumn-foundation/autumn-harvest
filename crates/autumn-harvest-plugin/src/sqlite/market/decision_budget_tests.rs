@@ -282,3 +282,57 @@ async fn a_sync_cuts_a_stalled_decision_claim() {
     assert_eq!(state.as_deref(), Some("RUNNING"));
     assert_eq!((waiting, fresh), (0, 0), "the cut drops the decision");
 }
+
+/// Work that needs `steps` polls of 100 ms each. A step starts only when
+/// its task polls the work, as a decision body or a local attempt does.
+async fn polled_work(steps: u32) {
+    for _ in 0..steps {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A slow beat write does not pause the work beside it. So time in the
+/// market never counts against the budget of the work.
+#[tokio::test(start_paused = true)]
+async fn a_slow_beat_write_does_not_pause_the_work() {
+    let beats = AtomicI64::new(0);
+    let work = beat_beside(polled_work(100), Duration::from_secs(1), || async {
+        beats.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        true
+    });
+
+    let out = tokio::time::timeout(Duration::from_secs(11), work).await;
+
+    assert_eq!(out, Ok(Some(())), "the work ends within its own time");
+    assert!(
+        beats.load(Ordering::SeqCst) >= 9,
+        "the beats ran beside the work"
+    );
+}
+
+/// A beat write that never answers does not stop the work beside it.
+#[tokio::test(start_paused = true)]
+async fn a_hung_beat_write_does_not_stop_the_work() {
+    let work = beat_beside(polled_work(30), Duration::from_secs(1), || {
+        std::future::pending::<bool>()
+    });
+
+    let out = tokio::time::timeout(Duration::from_secs(4), work).await;
+
+    assert_eq!(out, Ok(Some(())));
+}
+
+/// A beat that finds its claim gone ends the work with no output.
+#[tokio::test(start_paused = true)]
+async fn a_lost_beat_ends_the_work() {
+    let work = beat_beside(
+        std::future::pending::<()>(),
+        Duration::from_secs(1),
+        || async { false },
+    );
+
+    let out = tokio::time::timeout(Duration::from_secs(2), work).await;
+
+    assert_eq!(out, Ok(None));
+}

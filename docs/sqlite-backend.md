@@ -1873,12 +1873,13 @@ rules. The budget runs in two places:
   configuration governs each decision of a run, and the time in the market
   and on the network never counts. A decision of an older driver carries no
   budget, and the decider applies its own. A cut verdict holds no command.
-- The serving process beats the claim of the decision every 5 seconds, in
-  the task that polls the decision. The driver cuts a claim that shows no
-  beat for twice the budget, on its own clock. So a decider whose thread
-  blocks cannot hold a run for ever, and a decider of an older build is
-  bounded too. Each beat starts the window again, so a slow verdict of a
-  live decider is never cut. The withdraw of the claim comes first, so a
+- The serving process beats the claim of the decision every 5 seconds.
+  The beat runs beside the poll of the decision, in the same task. So a
+  slow or hung beat write never pauses the body and takes no time from its
+  budget. The driver cuts a claim that shows no beat for twice the budget,
+  on its own clock. So a decider whose thread blocks cannot hold a run for
+  ever. Each beat starts the window again, so a slow verdict of a live
+  decider is never cut. The withdraw of the claim comes first, so a
   late verdict of that claim changes nothing.
 
 The driver settles each cut with the rule of an inline cut. The cut adds
