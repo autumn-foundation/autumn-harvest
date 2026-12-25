@@ -3,8 +3,9 @@
 //! A remote verdict that appends nothing parks its run on its decision
 //! key. The driver then publishes no decision until the key changes. Some
 //! waits resolve with no new event of the run: a mutex that another run
-//! releases, and a child start that a quota refused. An inline cycle tries
-//! such a wait again on each pass. A parked run must publish again when its
+//! releases, a child start that a quota refused, an await of a run that
+//! then ends, and an activity task that waits for its backoff or for a
+//! rate limit token. An inline cycle tries such a wait again on each pass. A parked run must publish again when its
 //! wait can resolve, or it waits for ever.
 //!
 //! Each history replays with `ReplaySucceeded` on the core.
@@ -17,6 +18,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::Duration;
 
 use autumn_harvest::prelude::*;
 use autumn_harvest_sqlite::{RunState, SqliteRuntime, StartOptions};
@@ -59,10 +61,64 @@ async fn quota_parent(ctx: &WorkflowContext, input: Value) -> Result<Value, Stri
         .map_err(|e| e.to_string())
 }
 
+/// Waits for `go`, then returns its input.
+#[workflow]
+async fn awaited(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    let _: Value = ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    Ok(input)
+}
+
+/// Awaits the result of the run `target`.
+#[workflow]
+async fn awaits_target(ctx: &WorkflowContext, target: ExecutionId) -> Result<Value, String> {
+    ctx.await_external_workflow_value(target)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Fails its first attempt. A retry comes after a backoff of 30 s. The
+/// activity runs on the `default` queue, so the driver runs it.
+#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(30)))]
+async fn flaky(ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    if ctx.attempt() == 1 {
+        return Err("the first attempt fails".to_owned());
+    }
+    Ok(n + 1)
+}
+
+/// Runs [`flaky`] once.
+#[workflow]
+async fn flaky_flow(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_activity::<_, i64>(&flaky_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// A rate-limited activity of the `default` queue. Its bucket holds one
+/// token and refills one token in 4 s.
+#[activity(rate_limit_rps = 0.25, rate_limit_burst = 1.0)]
+async fn paced(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+/// Runs [`paced`] once.
+#[workflow]
+async fn paced_flow(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_activity::<_, i64>(&paced_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 fn register(rt: &mut SqliteRuntime) {
     rt.register_workflow(&holds_k_info());
     rt.register_workflow(&quota_kid_info());
     rt.register_workflow(&quota_parent_info());
+    rt.register_workflow(&awaited_info());
+    rt.register_workflow(&awaits_target_info());
+    rt.register_workflow(&flaky_flow_info());
+    rt.register_workflow(&paced_flow_info());
+    rt.register_activity(&flaky_info());
+    rt.register_activity(&paced_info());
 }
 
 /// The driver of an in-memory file: it serves `default`, with the decision
@@ -161,6 +217,10 @@ async fn assert_all_replay(rt: &SqliteRuntime, name: &str, execs: &[ExecutionId]
     let info = match name {
         "holds_k" => holds_k_info(),
         "quota_kid" => quota_kid_info(),
+        "awaited" => awaited_info(),
+        "awaits_target" => awaits_target_info(),
+        "flaky_flow" => flaky_flow_info(),
+        "paced_flow" => paced_flow_info(),
         _ => quota_parent_info(),
     };
     for exec in execs {
@@ -307,4 +367,79 @@ async fn a_remote_parent_whose_child_is_over_its_quota_retries_after_the_backoff
     );
     assert_all_replay(&rt, "quota_parent", &[parent]).await;
     assert_all_replay(&rt, "quota_kid", &[occupant]).await;
+}
+
+// A remote run awaits an inline run that still runs. The await stays open,
+// and the remote run parks. The target then completes. Its close appends
+// no event to the waiter, so the waiter must publish again and read the
+// result. A Postgres target close wakes each run that awaits it.
+#[tokio::test]
+async fn a_remote_await_reads_the_result_after_its_target_completes() {
+    let (mut rt, _clock) = driver();
+    let mut far = decider();
+    let target = start_on(&mut rt, "awaited", json!("done"), "default");
+    rt.run_until_blocked(target).await.unwrap();
+    let waiter = start_on(&mut rt, "awaits_target", json!(target), FAR);
+    let state = settle(&mut rt, &mut far, waiter).await;
+    assert!(matches!(state, RunState::WaitingDelivery), "{state:?}");
+    publishes_nothing(&mut rt, waiter, "the target still runs").await;
+
+    rt.send_signal(target, "go", Value::Null).unwrap();
+    let state = rt.run_until_blocked(target).await.unwrap();
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+    let state = settle(&mut rt, &mut far, waiter).await;
+    assert!(
+        matches!(state, RunState::Completed(ref v) if *v == json!("done")),
+        "the waiter reads the result of its target: {state:?}"
+    );
+    assert_all_replay(&rt, "awaits_target", &[waiter]).await;
+}
+
+// A remote run calls an activity of a served queue. The first attempt
+// fails, and the retry waits for a backoff of 30 s. The run parks. After
+// the backoff the driver must run the retry, as an inline drain does. A
+// Postgres worker claims the retry once its backoff ends.
+#[tokio::test]
+async fn a_remote_run_retries_its_activity_after_the_backoff() {
+    let (mut rt, clock) = driver();
+    let mut far = decider();
+    let exec = start_on(&mut rt, "flaky_flow", json!(1), FAR);
+    let state = settle(&mut rt, &mut far, exec).await;
+    assert!(
+        matches!(state, RunState::WaitingDelivery | RunState::WaitingTimer),
+        "the retry waits for its backoff: {state:?}"
+    );
+    clock.fetch_add(31_000, Ordering::SeqCst);
+    let state = settle(&mut rt, &mut far, exec).await;
+    assert!(
+        matches!(state, RunState::Completed(ref v) if *v == json!(2)),
+        "the retry runs after the backoff: {state:?}"
+    );
+    assert_all_replay(&rt, "flaky_flow", &[exec]).await;
+}
+
+// Two remote runs call an activity whose bucket holds one token. The first
+// takes it. The second waits for the next token, and its run parks. After
+// the refill the driver must run the second task. A Postgres worker
+// claims it once the bucket has a token again.
+#[tokio::test]
+async fn a_remote_run_runs_its_rate_limited_activity_after_the_refill() {
+    let (mut rt, clock) = driver();
+    let mut far = decider();
+    let first = start_on(&mut rt, "paced_flow", json!(1), FAR);
+    let state = settle(&mut rt, &mut far, first).await;
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+    let second = start_on(&mut rt, "paced_flow", json!(2), FAR);
+    let state = settle(&mut rt, &mut far, second).await;
+    assert!(
+        !matches!(state, RunState::Completed(_)),
+        "the second task waits for a token: {state:?}"
+    );
+    clock.fetch_add(5_000, Ordering::SeqCst);
+    let state = settle(&mut rt, &mut far, second).await;
+    assert!(
+        matches!(state, RunState::Completed(ref v) if *v == json!(2)),
+        "the second task runs after the refill: {state:?}"
+    );
+    assert_all_replay(&rt, "paced_flow", &[first, second]).await;
 }
