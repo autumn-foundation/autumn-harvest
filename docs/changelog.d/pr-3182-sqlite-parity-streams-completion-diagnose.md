@@ -2481,6 +2481,18 @@ suite, `a_held_start_names_the_queue_of_its_admission` in the plugin
 `admission_parity` module, and the inline twins in `queue_labels`,
 `lifecycle_metrics`, `write_ledger_export` and `publish_progress`.
 
+The keyed replay now has a test for each rule that it states. New SQLite
+tests `keyed_replay_bypasses_a_raised_admission_gate`,
+`keyed_replay_bypasses_the_workflow_id_and_reuse_policy_checks` and
+`a_keyed_retry_reaches_its_slot_file_after_a_debounce_is_added` cover a
+raised gate, an empty id, a bad reuse policy and a new debounce in slot
+mode. The Postgres test
+`committed_replay_dedupes_despite_an_input_cap_lowered_since_the_original_delivery`
+now also refuses a fresh key under the lower cap, as its SQLite twin does.
+The SQLite plugin guide now states that, in slot mode, a retry with an
+empty `workflow_id` goes to the control file and misses a claim on a slot
+file.
+
 **A restarted driver adopts each decision that a claim can hold.** A
 restarted driver refused a posted decision whose tail had moved, and it
 skipped a pending row. A due timer or a foreign append moves the tail. So

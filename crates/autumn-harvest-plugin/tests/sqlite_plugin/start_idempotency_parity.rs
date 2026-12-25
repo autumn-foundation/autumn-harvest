@@ -357,6 +357,80 @@ async fn keyed_replay_bypasses_input_schema_validation() {
     assert_eq!(execution_count(&client, "si_doc_flow").await, 1);
 }
 
+/// Twin of `keyed_replay_bypasses_a_raised_admission_gate`. A raised gate
+/// refuses a fresh keyed start. A same-key retry of a committed start
+/// returns its run, also under a raised gate.
+#[tokio::test(flavor = "multi_thread")]
+async fn keyed_replay_bypasses_a_raised_admission_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let raise_gate = async || {
+        let response = client
+            .post("/harvest/admin/gates")
+            .json(&json!({
+                "scope_kind": "workflow_name",
+                "scope_value": "si_order_flow",
+                "reason": "incident",
+            }))
+            .send()
+            .await;
+        assert_eq!(response.status.as_u16(), 201, "the gate rises");
+        let body: Value = response.json();
+        body["id"].as_str().expect("a gate id").to_owned()
+    };
+    let lift_gate = async |id: &str| {
+        let response = client
+            .delete(&format!("/harvest/admin/gates/{id}"))
+            .send()
+            .await;
+        assert!(response.status.is_success(), "{}", response.status);
+    };
+    let body = json!({ "input": {} });
+
+    let gate = raise_gate().await;
+    let gated = post_start(&client, "si_order_flow", &body, Some("G")).await;
+    assert_eq!(
+        gated.status, 503,
+        "a fresh keyed start meets the gate: {gated:?}"
+    );
+
+    lift_gate(&gate).await;
+    let first = post_start(&client, "si_order_flow", &body, Some("G")).await;
+    assert_eq!(first.status, 201, "{first:?}");
+
+    raise_gate().await;
+    let second = post_start(&client, "si_order_flow", &body, Some("G")).await;
+    assert_eq!(second.status, 200, "the replay skips the gate: {second:?}");
+    assert_eq!(second.body["deduplicated"], json!(true), "{second:?}");
+    assert_eq!(second.body["execution_id"], first.body["execution_id"]);
+    assert_eq!(execution_count(&client, "si_order_flow").await, 1);
+}
+
+/// A same-key retry with an empty `workflow_id` or a bad reuse policy
+/// returns the first run, as on Postgres. Both checks govern a fresh start
+/// only, so a fresh key with either one is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn keyed_replay_bypasses_the_workflow_id_and_reuse_policy_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let empty_id = json!({ "input": {}, "workflow_id": "" });
+    let bad_policy = json!({ "input": {}, "reuse_policy": "sometimes" });
+
+    for body in [&empty_id, &bad_policy] {
+        let fresh = post_start(&client, "si_order_flow", body, Some("fresh-w")).await;
+        assert_eq!(fresh.status, 400, "a fresh key meets the check: {fresh:?}");
+    }
+    let first = post_start(&client, "si_order_flow", &json!({ "input": {} }), Some("W")).await;
+    assert_eq!(first.status, 201, "{first:?}");
+    for body in [&empty_id, &bad_policy] {
+        let retry = post_start(&client, "si_order_flow", body, Some("W")).await;
+        assert_eq!(retry.status, 200, "the replay skips the check: {retry:?}");
+        assert_eq!(retry.body["deduplicated"], json!(true), "{retry:?}");
+        assert_eq!(retry.body["execution_id"], first.body["execution_id"]);
+    }
+    assert_eq!(execution_count(&client, "si_order_flow").await, 1);
+}
+
 /// Twin of `keyed_replay_bypasses_callback_validation`. A same-key retry
 /// with a callback target that the policy refuses still returns the first
 /// run. A fresh key with that target is refused.
