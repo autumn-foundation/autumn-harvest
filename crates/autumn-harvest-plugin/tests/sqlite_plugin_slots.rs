@@ -63,6 +63,10 @@ mod status_parity;
 
 #[path = "sqlite_plugin_slots/children.rs"]
 mod children;
+
+#[path = "sqlite_plugin_slots/child_refusal.rs"]
+mod child_refusal;
+
 #[path = "sqlite_plugin_slots/external_token_parity.rs"]
 mod external_token_parity;
 

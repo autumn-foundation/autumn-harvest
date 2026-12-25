@@ -3207,6 +3207,13 @@ of the Postgres `cross_shard_child` module:
   `ChildWorkflowCascadeApplied`.
 - A slot that no host serves keeps the row pending. The child never falls
   back to the parent file.
+- The file of the child resolves its quota key with its own policy of the
+  type. A full quota defers the start, and the row waits its backoff. A key
+  over its cap is final. The parent fails with the Postgres text, as a
+  refusal in the parent file does, and the row goes. A paused parent keeps
+  its row until it resumes. Postgres resolves the key and the caps on the
+  parent shard and carries them in the spec. So a Postgres target shard
+  never refuses a key.
 - A lineage read shows a child that the relay has not started yet. It is
   on its target shard, with the status `PendingStart` in the children read
   and the state `PENDING_START` in the tree read, as on Postgres. The
@@ -4056,7 +4063,8 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   with `NOTIFY`, so a reader in any process gets it. Here, as for an inline
   chunk, only a reader on the driver of the file gets it. A chunk arrives up
   to one flush interval late. A local activity that a remote decider runs
-  passes no sink, so its live chunks drop.
+  gets no sink, as an inline local activity on either backend gets none.
+  So its live chunks drop.
 - **A compat change applies to a waiting row.** Each sync writes the
   builds that may claim a `PENDING` row now over the snapshot of its
   publish.
@@ -4644,9 +4652,11 @@ on Postgres. They write nothing. SQLite has no `NOTIFY`, so a
   That is the wake of the durable stream.
 - An activity attempt gets the sink as its `ActivityProgressSink`. Its
   chunks carry the attempt number and an index from 0. A local activity
-  gets no sink, as on Postgres, so its chunks drop. An attempt that the
-  task market serves for another process gets no sink either, unlike on
-  Postgres, so its chunks drop too.
+  gets no sink, as on Postgres, so its chunks drop. A remote decider runs
+  a local activity with no sink too. An attempt that the task market
+  serves for another process sends its chunks through the market row. The
+  driver of the file hands them to its sink, see
+  [the task market](#the-task-market-issue-2948).
 
 The plugin installs a sink that feeds an in-process hub. The chunks and
 the wakes never leave the process. `GET /workflows/{id}/stream` and

@@ -2746,6 +2746,36 @@ retry paths. SQLite fails the parent with the same error text. The tests are
 `a_child_with_an_oversized_quota_key_fails_the_parent` and
 `a_cross_shard_child_with_an_oversized_quota_key_fails_the_parent`.
 
+**A cross-slot child that its file refuses for good fails its SQLite
+parent.** The file of the child resolves the quota key with its own policy
+of the type. A host whose policy gives a key over its cap returned the
+refusal to the relay as an error. That error was not a deferral, so the
+relay tried the start again each pass with no end, and the parent waited
+forever. The refusal is now a final `ChildAnswer::Refused`, through the
+driver and through the inbox alike. The parent fails with the Postgres
+text, as a refusal in its own file does, and the relay row goes. A full
+quota still defers the start, and the row still waits its backoff. Postgres
+resolves the key on the parent shard, so its target shard never refuses
+one. The tests are
+`a_cross_slot_child_that_its_file_refuses_for_good_fails_the_parent`,
+`a_cross_slot_child_over_the_quota_of_its_file_waits_and_starts_later` and
+the slot test
+`a_child_that_the_host_of_its_slot_refuses_for_good_fails_the_parent`. The
+Postgres twins are
+`a_cross_shard_child_with_an_oversized_quota_key_fails_the_parent` and
+`a_cross_shard_child_over_its_quota_on_the_target_retries_with_a_backoff`.
+
+**A local activity sends no live chunk, inline or on a remote decider.**
+The plugin guide listed the dropped chunks of a local activity that a
+remote decider runs as a SQLite gap. It is not a gap. A Postgres local
+activity gets no progress sink either, and neither does an inline SQLite
+local activity. The guides now state the same rule for each path. The
+backend guide no longer says that a task market attempt drops its chunks,
+because the market now relays them. The tests are
+`a_remote_decided_local_activity_hands_no_chunk_to_a_sink`,
+`an_inline_local_activity_hands_no_chunk_to_its_sink` and the Postgres twin
+`a_local_activity_sends_no_live_chunk`.
+
 **The drain handoff test waits until this process drives the slot file.**
 A sweep probe marks a file as the sibling's for one tick. A signal in that
 tick went through the inbox, and a background open applied it and closed

@@ -464,7 +464,7 @@ impl SqliteRuntime {
     /// The cycle rolled back, so no child start persists. The Postgres
     /// worker fails the task and the run with the admission error. It writes
     /// no dead letter and starts no retry. This seal does the same.
-    fn fail_for_admission_refusal(
+    pub(super) fn fail_for_admission_refusal(
         &mut self,
         exec: ExecutionId,
         reason: String,

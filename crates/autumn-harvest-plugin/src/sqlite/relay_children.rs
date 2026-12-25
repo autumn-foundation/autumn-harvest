@@ -15,7 +15,10 @@
 //!   records it, and drops the row, in one transaction.
 //!
 //! A slot that no host serves keeps the row pending. The child never falls
-//! back to the parent file. A child that its file does not hold after a
+//! back to the parent file. A full quota of the child file defers the start,
+//! and the row waits its backoff. A quota key that the child file refuses
+//! fails the parent with the refusal text, and the row goes. A refusal in
+//! the parent file fails the parent the same way. A child that its file does not hold after a
 //! start is gone, so its parent gets a failure, as on Postgres.
 
 use std::sync::{Arc, PoisonError};
@@ -65,6 +68,9 @@ enum Record {
     Cascaded(ParentClosePolicy),
     /// The step failed. The row waits its backoff.
     Failed(String),
+    /// The file of the child refuses its start for good with this text.
+    /// The parent fails, and the row goes.
+    Refused(String),
 }
 
 impl Record {
@@ -84,6 +90,9 @@ impl Record {
                 .map(|_| ()),
             Self::Cascaded(policy) => runtime.cross_slot_cascade_applied(child, row.parent, policy),
             Self::Failed(error) => runtime.cross_slot_child_failed(child, &error),
+            Self::Refused(reason) => runtime
+                .cross_slot_child_refused(child, row.parent, &reason)
+                .map(|_| ()),
         }
     }
 }
@@ -268,6 +277,15 @@ impl Relay {
         match self.child_op(place, row.child, "start", op).await? {
             ChildAnswer::Started => Some(Record::Started),
             ChildAnswer::Deferred(reason) => Some(Record::Failed(reason)),
+            ChildAnswer::Refused(reason) => {
+                tracing::warn!(
+                    child = %row.child,
+                    parent = %row.parent,
+                    %reason,
+                    "the file of a cross-slot child refuses its start; its parent fails"
+                );
+                Some(Record::Refused(reason))
+            }
             _ => None,
         }
     }

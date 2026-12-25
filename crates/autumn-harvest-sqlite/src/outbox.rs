@@ -613,6 +613,10 @@ pub enum ChildAnswer {
     /// The admission of the type refused the start now. The file holds no
     /// child, and a later start tries again. Not final.
     Deferred(String),
+    /// The admission of the type refuses the start for good, with this
+    /// text. The file holds no child. Each later start gives the same
+    /// refusal, so the parent fails with the text. Final.
+    Refused(String),
     /// The child is still live. Not final.
     Live,
     /// The child is terminal.
