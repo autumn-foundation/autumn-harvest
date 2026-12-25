@@ -413,7 +413,7 @@ impl Workers {
 
     /// The rows of the slot owner store, or `None` when the app has no
     /// store or the read fails.
-    async fn leases(&self) -> Option<Vec<OwnershipRow>> {
+    pub(super) async fn leases(&self) -> Option<Vec<OwnershipRow>> {
         self.owners.as_ref()?.rows().await.ok()
     }
 

@@ -1150,7 +1150,7 @@ async fn run_now(
     State(state): State<ApiState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, AutumnError> {
-    let applied = super::fanout::write_every_host_file(&state, |_, handle| async move {
+    let applied = super::fanout::write_every_file(&state, false, |_, handle| async move {
         handle.forward(RetentionRunNow {}).await
     })
     .await;

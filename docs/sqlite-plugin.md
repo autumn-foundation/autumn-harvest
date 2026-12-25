@@ -803,10 +803,17 @@ Each file is one shard, and each row names the shard of its file:
   slot in `unavailable_shards`, never an empty list. A hard read, such as
   the summaries and the held starts, fails the request, as on Postgres.
 - **A fan-out write reaches a slot of another host through the inbox.**
-  This covers each write that creates a missing slot file: a hold, a
-  calendar, a pacing write, a build routing write and a completion
-  trigger. The owner of the slot applies the write. An owner that does not
-  answer in ten seconds makes the slot a failed shard.
+  This covers each admin write over the slot files: a hold, a calendar
+  write, a pacing write and its clear, a build routing write, a
+  completion trigger, a fairness weight, a type-defaults job, a
+  dead-letter call and a retention run-now. The owner of the slot applies
+  the write. A write that opens no missing file answers there as for a
+  file with nothing to change. So each route answers as it does on one
+  host. An owner that does not answer in ten seconds makes the slot a
+  failed shard. Each later slot of that owner host in the same call then
+  fails at once, with no forward. So a host that is down costs one wait
+  of ten seconds, not one for each of its slots. A retry sends each
+  forward again.
 - **A slot-mode run list pages over every file.** Its cursor holds the
   position of each file, `shard:rowid,shard:rowid`. A single file keeps its
   rowid cursor.
@@ -824,13 +831,22 @@ Each file is one shard, and each row names the shard of its file:
   as Postgres moves the rows of every shard. A slot with no file holds no
   row, so the job opens no missing slot file. A file that does not open,
   or a batch that fails, is in `unavailable_shards`. A front sends each
-  batch through the inbox to the driver of its file.
+  batch through the inbox to the driver of its file, and so does a host
+  for a slot of another host. Each batch checks the override in the
+  control file of the host that serves the request, by its path. The
+  owner of a slot on another volume cannot read that file. Its batch then
+  fails, or it reads its own control file and reports `superseded`. Each
+  host keeps its run-default overrides in its own control file, so a run
+  that starts on another host keeps the defaults of that host. Issue
+  #2948 tracks this gap.
 - **A rate-limit baseline and each pacing override reach every file.** The
   baseline, the activity rate-limit override and the start throttle
   override write the bucket of each slot file and of the control file, as
   Postgres writes every shard. A baseline and a set create a missing slot
   file, so a task or a start that lands there later reads the change. A
-  clear opens no missing slot file, which holds no override. A baseline
+  clear opens no missing slot file, which holds no override. A slot of
+  another host gets the clear through the inbox, and a missing file there
+  holds no override either. A baseline
   that misses a file answers `503`. An override that misses a file answers
   `207` with `shard_errors`, or `503` when no file takes it. The audit row
   is then `failed`. A baseline set before this change is in the control
@@ -842,6 +858,7 @@ Each file is one shard, and each row names the shard of its file:
   write each slot file and the control file, as Postgres writes every
   shard. A create opens a missing slot file. A replace reads each file
   first, and a file without the calendar is a `404` that changes no file.
+  The owner of a slot of another host answers that read and each write.
   A file that fails a write is a `503`, and a retry converges. A calendar
   made before this change is in the control file only. Create it again to
   copy it to each slot file, then replace its dates.
@@ -1972,8 +1989,8 @@ cannot drift on a field.
   `GET /admin/metrics`, but `GET /admin/metrics` still counts the driver as
   the one worker of each queue.
 - Each file keeps its own fairness weights, as each Postgres shard does. A
-  weight write reaches each file, and a write that misses a file is a
-  `207`. A new key on a queue at the cap of 1,000 overrides is a `409`.
+  weight write reaches each file, a slot of another host through the
+  inbox. A write that misses a file is a `207`. A new key on a queue at the cap of 1,000 overrides is a `409`.
 - A run on SQLite takes no fairness key, so the claim reads no weight.
   `state` in the answer of `GET /admin/queues/{queue_name}/fairness` is
   always empty. The fair claim of a key is a gap (#2948).
@@ -2491,6 +2508,9 @@ control file:
 - A write on a file that another process drives goes through the inbox
   to that driver, as a front start does. A replay refusal keeps its
   status and text across the inbox.
+- A bulk call, a redrive and a single replay reach a slot of another host
+  through the inbox too. The owner of the slot counts, finds and changes
+  its rows. A missing slot file there holds no row.
 
 A run here has no task row, and the drive pass drives each running run.
 So a replay of a `workflow` row deletes the row and enqueues nothing. The

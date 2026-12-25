@@ -611,6 +611,11 @@ pub struct TypeDefaultsBatch {
 impl Forward for TypeDefaultsBatch {
     type Output = Option<u64>;
 
+    /// A missing slot file holds no row, so the batch moves none.
+    fn absent(&self) -> Result<Self::Output, HarvestSqliteError> {
+        Ok(Some(0))
+    }
+
     async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
         let Self { name, job, control } = self;
         let batch = file

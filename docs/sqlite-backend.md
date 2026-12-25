@@ -3136,6 +3136,14 @@ a retry posts the same row.
   cursor over the files in the same way.
 - A slot that its owner holds no file for answers each row as a missing
   run. The request then fails `target_unknown` after the grace window.
+- An admin write of the plugin over the slot files posts one front row for
+  each slot of another host, as [the plugin guide](sqlite-plugin.md)
+  states. Its owner answers a missing file as a file with nothing to
+  change. A front row that no driver claims in ten seconds marks its slot
+  as silent. The same write then fails each later slot of that owner host
+  at once, with no post. So a host that is down costs one wait, not one
+  for each of its slots. The write reads the owner of each slot from the
+  lease rows of `[database.fleet.ownership]`.
 - DONE rows stay for `rpo_secs + lease_secs`, from `[replication]` and
   `[database.fleet.ownership]`. A takeover can restore a copy of a slot file
   that lacks the last applies. The first open of the file under a new epoch

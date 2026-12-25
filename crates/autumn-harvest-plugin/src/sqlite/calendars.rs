@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use super::HarvestSqliteError;
 use super::api::{ApiState, map_error};
 use super::fanout::{Applied, write_every_file};
-use super::forwarded::{CreateCalendar, DeleteCalendar, ReplaceCalendar};
+use super::forwarded::{CreateCalendar, DeleteCalendar, LacksCalendar, ReplaceCalendar};
 use crate::api::HarvestApiState;
 
 /// The calendar routes. A write needs harvest admin, as on Postgres.
@@ -221,18 +221,16 @@ async fn replace(
     Path(SqliteCalendarParams { name }): Path<SqliteCalendarParams>,
     Json(body): Json<SqliteUpdateCalendarRequest>,
 ) -> Result<StatusCode, AutumnError> {
-    let missing = super::fanout::gather(&state, |_, handle| {
-        let key = name.clone();
-        async move {
-            let found = handle
-                .read(move |reader| reader.calendar(&key))
-                .await
-                .map_err(map_error)?;
-            Ok(vec![found.is_none()])
-        }
+    let check = LacksCalendar { name: name.clone() };
+    let lacking = write_every_file(&state, false, |_, file| {
+        let check = check.clone();
+        async move { file.forward(check).await }
     })
-    .await?;
-    if missing.contains(&true) {
+    .await;
+    if let Some((_, error)) = lacking.failed.into_iter().next() {
+        return Err(map_error(error));
+    }
+    if lacking.per_shard.iter().any(|(_, lacks)| *lacks) {
         return Err(not_found(&name));
     }
     let write = ReplaceCalendar {

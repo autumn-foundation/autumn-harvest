@@ -2249,3 +2249,18 @@ file of its tenant. Tests:
 `the_change_stream_hears_a_slot_file_that_a_sibling_drives`,
 `a_standby_process_streams_the_changes_of_its_sibling` and
 `a_reader_counts_the_runs_with_events_after_its_cursor`.
+
+**Every SQLite fan-out write reaches the slots of another host.** In a
+slot fleet with several hosts, a fan-out write that opens no missing file
+opened each slot of another host as a local file. The fleet refused it as
+`NotOwner`. So a type-defaults recompute, a pacing override clear, a
+calendar replace and delete, a fairness weight write and the dead-letter
+calls failed or answered `207` on every host. Each such write now sends
+its op through the inbox, and the owner applies it. A missing slot file
+there answers as a file with nothing to change. A forward that no driver
+claims in ten seconds marks its owner host as silent, and the write fails
+each later slot of that host at once. So a host that is down costs one
+wait, not one for each slot. A recompute batch still checks the override
+in the control file of the serving host, by path, and the docs state that
+gap. Tests: the `host_writes` module of `sqlite_plugin_fleet_takeover` and
+`a_weight_write_reaches_the_slot_file_of_another_host`.

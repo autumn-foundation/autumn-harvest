@@ -20,19 +20,31 @@
 //! file. A write that leaves a hold or a setting, such as a pause or a
 //! rate-limit baseline, creates a missing slot file. So a run that lands on
 //! that slot later sees it. A write that moves stored rows, such as a
-//! type-defaults job, opens no missing slot file, which holds no row. A
-//! write that leaves a setting reaches a slot of another host through the
-//! inbox, and the owner of the slot applies it. A write that asks a driver
-//! for work, such as a retention run-now, reaches a slot of another host in
-//! the same way. A slot that a write cannot open is a failed shard.
+//! type-defaults job, opens no missing slot file, which holds no row. Each
+//! write reaches a slot of another host through the inbox, and the owner
+//! of the slot applies it. A write that opens no missing file answers there
+//! as for a file with nothing to change. A slot that a write cannot open
+//! is a failed shard.
+//!
+//! A forward that no driver claims before its deadline marks its slot as
+//! silent. The fan-out then fails each later slot of the same owner host at
+//! once. So a host that is down costs one deadline, not one for each slot:
+//!
+//! ```text
+//! slot of host b ──► forward ──► no claim in 10 s ──► failed shard
+//! next slot of b ──► failed shard at once, with no forward
+//! slot of host c ──► forward as usual
+//! ```
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Display;
 use std::future::Future;
+use std::time::Instant;
 
 use autumn_harvest::types::ShardId;
 use autumn_harvest_sqlite::{ExecutionPage, ExecutionSummary, ListCursor, ListOrder};
 use autumn_web::db::fleet::FleetError;
+use autumn_web::db::fleet_ownership::OwnershipRow;
 use autumn_web::error::AutumnError;
 use autumn_web::fleet_layout::FleetDbKey;
 
@@ -126,6 +138,8 @@ enum Open {
 
 /// Open the file of `shard`. `create` opens a slot with a request open,
 /// which creates a missing file. Otherwise a missing slot file is `None`.
+/// A slot of another host is a `NotOwner` refusal. The [`FanOut`] of a
+/// write sends its op to the owner of such a slot.
 async fn open(state: &ApiState, shard: i32, create: bool) -> Option<Open> {
     if let Some(handle) = super::api::request_file() {
         return (shard_of(state, &handle) == shard).then_some(Open::File(Ok(Some(handle)), None));
@@ -138,13 +152,7 @@ async fn open(state: &ApiState, shard: i32, create: bool) -> Option<Open> {
     }
     let key = slot_key(fleet, shard)?;
     if create {
-        // The owner of a slot of another host applies the write through
-        // the inbox, as it applies a start that the slot route forwards.
-        let opened = match fleet.open(&key).await {
-            Err(refusal) => fleet.forward_to_owner(refusal),
-            opened => opened,
-        };
-        return Some(Open::File(opened.map(Some), None));
+        return Some(Open::File(fleet.open(&key).await.map(Some), None));
     }
     Some(match fleet.open_existing_served(&key).await {
         Ok(Some((handle, opened))) => Open::File(Ok(Some(handle)), opened.then_some(key)),
@@ -209,10 +217,13 @@ pub(super) struct FanOut<'a> {
     shards: std::vec::IntoIter<i32>,
     create: bool,
     /// Whether a slot of another host gets a front handle, so that its
-    /// owner applies the write. A read keeps the refusal of that slot.
+    /// owner applies the write. A write with `create` always does. A read
+    /// keeps the refusal of that slot.
     reach_owners: bool,
     /// The slot files that this fan-out opened, oldest first.
     own: VecDeque<(i32, FleetDbKey)>,
+    /// The owner hosts that this fan-out sent an op to.
+    owners: OwnerWatch,
 }
 
 impl FanOut<'_> {
@@ -227,7 +238,7 @@ impl FanOut<'_> {
                         if let Some(key) = opened {
                             self.own.push_back((shard_id, key));
                         }
-                        let file = self.or_owner(file);
+                        let file = self.or_owner(file).await;
                         return Some(ShardFile { shard_id, file });
                     }
                     Some(Open::NoRoom(key)) => {
@@ -247,17 +258,116 @@ impl FanOut<'_> {
 
     /// The front handle of a slot of another host, when this fan-out
     /// reaches the owner of each slot. Any other file stays as it is.
-    fn or_owner(
-        &self,
+    ///
+    /// The owner of the slot applies the write through the inbox, as it
+    /// applies a start that the slot route forwards. A slot whose owner
+    /// host stayed silent in this fan-out fails at once.
+    async fn or_owner(
+        &mut self,
         file: Result<Option<HarvestSqlite>, HarvestSqliteError>,
     ) -> Result<Option<HarvestSqlite>, HarvestSqliteError> {
-        match (file, slot_fleet(self.state)) {
+        let state = self.state;
+        match (file, slot_fleet(state)) {
             (
-                Err(refusal @ HarvestSqliteError::Fleet(FleetError::NotOwner { .. })),
+                Err(refusal @ HarvestSqliteError::Fleet(FleetError::NotOwner { slot, .. })),
                 Some(fleet),
-            ) if self.reach_owners => fleet.forward_to_owner(refusal).map(Some),
+            ) if self.create || self.reach_owners => {
+                if let Some(silent) = self.owners.silent(state, slot).await {
+                    return Err(silent);
+                }
+                fleet.forward_to_owner(refusal).map(Some)
+            }
             (file, _) => file,
         }
+    }
+}
+
+/// The host that serves a slot of another host, as a fan-out groups it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OwnerHost {
+    /// The owner that the lease row of the slot names.
+    Named(String),
+    /// No lease row holds the slot, so no host serves it.
+    Unowned,
+    /// The owner store gave no rows. The slot is a group of its own.
+    Unknown(u16),
+}
+
+/// The lease rows of the slot owner store, as one fan-out read them.
+enum Leases {
+    /// The fan-out has not read the store yet.
+    Unread,
+    /// The app has no store, or the read failed.
+    Missing,
+    /// The rows of the store.
+    Rows(Vec<OwnershipRow>),
+}
+
+/// The owner hosts that one fan-out sent an op to.
+///
+/// A front marks the routing slot of an op that no driver claimed before
+/// its deadline as silent, in the inbox. A host that is down claims no op.
+/// So once one slot of a host is silent after the fan-out began, each later
+/// slot of that host fails at once. A fan-out over many slots of a host
+/// that is down then waits one deadline, not one for each slot.
+///
+/// A silent slot of an earlier request does not count, so a retry sends
+/// its op again. The ops of the fan-out still go one at a time, so the
+/// shard order of the writes stays.
+struct OwnerWatch {
+    /// When the fan-out began.
+    began: Instant,
+    /// The rows of the slot owner store, read at the first forward.
+    leases: Leases,
+    /// Each routing slot that the fan-out sent an op to, with its owner.
+    sent: Vec<(u16, OwnerHost)>,
+}
+
+impl OwnerWatch {
+    fn new() -> Self {
+        Self {
+            began: Instant::now(),
+            leases: Leases::Unread,
+            sent: Vec::new(),
+        }
+    }
+
+    /// The owner host of the routing slot `slot`.
+    async fn host_of(&mut self, state: &ApiState, slot: u16) -> OwnerHost {
+        if matches!(self.leases, Leases::Unread) {
+            let rows = match state.workers.get() {
+                Some(workers) => workers.leases().await,
+                None => None,
+            };
+            self.leases = rows.map_or(Leases::Missing, Leases::Rows);
+        }
+        let Leases::Rows(rows) = &self.leases else {
+            return OwnerHost::Unknown(slot);
+        };
+        rows.iter()
+            .find(|row| row.range.contains(slot))
+            .map_or(OwnerHost::Unowned, |row| {
+                OwnerHost::Named(row.owner.as_str().to_owned())
+            })
+    }
+
+    /// The refusal of an op to the routing slot `slot` whose owner host
+    /// stayed silent in this fan-out. `None` lets the op go, and records
+    /// it.
+    async fn silent(&mut self, state: &ApiState, slot: u16) -> Option<HarvestSqliteError> {
+        let host = self.host_of(state, slot).await;
+        let silent = state.inbox.get().is_some_and(|inbox| {
+            self.sent.iter().any(|(sent, owner)| {
+                *owner == host && inbox.silent_since(i64::from(*sent), self.began)
+            })
+        });
+        if silent {
+            let key =
+                FleetDbKey::slot(slot).map_or_else(|_| format!("slot {slot}"), |key| key.name());
+            return Some(HarvestSqliteError::FrontTimeout { key });
+        }
+        self.sent.push((slot, host));
+        None
     }
 }
 
@@ -270,6 +380,7 @@ pub(super) fn files(state: &ApiState, create: bool) -> FanOut<'_> {
         create,
         reach_owners: false,
         own: VecDeque::new(),
+        owners: OwnerWatch::new(),
     }
 }
 
@@ -298,10 +409,12 @@ pub(super) fn write_targets(
 /// The files of a fan-out write that `scope` selects: every file, or the
 /// file of the shard `scope`. A scope that no file serves selects no file,
 /// as a Postgres pool with no such shard does. A write never creates a
-/// missing slot file, which holds no row.
+/// missing slot file, which holds no row. A slot of another host gets a
+/// front handle, so its owner answers each call.
 pub(super) fn scoped_files(state: &ApiState, scope: Option<i32>) -> FanOut<'_> {
     let mut targets = files(state, false);
     targets.shards = scoped_shards(state, scope).into_iter();
+    targets.reach_owners = true;
     targets
 }
 
@@ -380,6 +493,11 @@ where
 /// route. In slot mode it is each slot file and the control file. `create`
 /// opens a missing slot file, so a run that lands there later sees the
 /// change. Without it, a slot with no file takes no write.
+///
+/// A slot of another host takes the write through the inbox. Its owner
+/// applies the write to the file. Without `create`, the owner gives the
+/// [`absent`](super::front::Forward::absent) answer of the write for a
+/// missing file.
 pub(super) async fn write_every_file<T, F, Fut>(
     state: &ApiState,
     create: bool,
@@ -389,22 +507,7 @@ where
     F: FnMut(i32, HarvestSqlite) -> Fut,
     Fut: Future<Output = Result<T, HarvestSqliteError>>,
 {
-    apply_each(files(state, create), write).await
-}
-
-/// Run `write` on every file of an admin write with no shard scope, and on
-/// each slot of another host.
-///
-/// A slot with no file here takes no write, as in [`write_every_file`]
-/// without `create`. A slot of another host takes the write through the
-/// inbox. Its owner applies the write to the file, or gives the answer of
-/// the write for a missing file.
-pub(super) async fn write_every_host_file<T, F, Fut>(state: &ApiState, write: F) -> Applied<T>
-where
-    F: FnMut(i32, HarvestSqlite) -> Fut,
-    Fut: Future<Output = Result<T, HarvestSqliteError>>,
-{
-    let mut targets = files(state, false);
+    let mut targets = files(state, create);
     targets.reach_owners = true;
     apply_each(targets, write).await
 }
