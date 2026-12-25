@@ -3989,7 +3989,11 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   open `Defer` breaker sends the task back with no attempt spent. An open
   `FailFast` breaker fails it with `CircuitOpen`. Either short circuit
   gives back the rate token. The body sees the LLM budget that the file
-  read at the admission. Its LLM calls go to the ledger of the run with
+  read at the admission. The spend comes from the ledger of the file. The
+  caps come from the quota that the decider of the run froze on the run
+  with its last remote batch. A run with no frozen quota reads the
+  registry of the driver. So a child type that only the decider registers
+  keeps its LLM caps. Its LLM calls go to the ledger of the run with
   the completion. It runs in the scope of its file, so
   `HarvestTenant::current()` names the slot. A decision runs in the scope
   of the file of its run too, so a local activity of a remote cycle sees

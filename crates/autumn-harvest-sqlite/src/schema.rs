@@ -617,11 +617,16 @@ CREATE TABLE IF NOT EXISTS harvest_executions (
     queue_name TEXT NOT NULL DEFAULT 'default', -- the task queue of the run, as on
                                            -- Postgres. A successor, a retry and a
                                            -- child copy it.
-    assigned_build_id TEXT                 -- the worker build of the run, as on
+    assigned_build_id TEXT,                -- the worker build of the run, as on
                                            -- Postgres. NULL = any build. A fresh
                                            -- start takes it from the build policy
                                            -- of its queue. A successor, a retry, a
                                            -- reset and a child copy it.
+    frozen_quota_json TEXT                 -- the quota of the type of the run, as
+                                           -- the decider of its last remote batch
+                                           -- registers it. A remote start reads its
+                                           -- LLM caps here first. NULL = no remote
+                                           -- batch froze one.
 );
 
 -- Non-unique lookup index for the (workflow_name, workflow_id) reuse-policy probe
@@ -2089,7 +2094,20 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
     add_assigned_build(conn)?;
     add_inbox_applied_target(conn)?;
     add_remote_tasks(conn)?;
+    add_frozen_quota(conn)?;
     widen_ledger_model_check(conn)
+}
+
+/// Add the frozen quota of a run to an older file. An old row has none, so
+/// its remote starts read the registry of the driver.
+fn add_frozen_quota(conn: &Connection) -> SqliteResult<()> {
+    add_column_if_absent(
+        conn,
+        "harvest_executions",
+        "frozen_quota_json",
+        "ALTER TABLE harvest_executions ADD COLUMN frozen_quota_json TEXT",
+    )?;
+    Ok(())
 }
 
 /// Add the remote mark, the remote start and the frozen result cap of a

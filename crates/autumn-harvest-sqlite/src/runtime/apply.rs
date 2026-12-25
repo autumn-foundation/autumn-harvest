@@ -349,6 +349,13 @@ impl SqliteRuntime {
         {
             produced = true;
         }
+        // A remote batch keeps the quota of its decider on the run. Each
+        // remote start of the activities of the run reads its LLM caps.
+        if let Some(run_quota) = recorded.and_then(|recorded| recorded.run_quota)
+            && !scheduled.is_empty()
+        {
+            crate::remote_task::freeze_run_quota(&tx, exec, &run_quota)?;
+        }
         // The durable chunks of this cycle share its transaction. A failed
         // write fails the cycle, as on Postgres. A rolled-back cycle stores
         // none, and its re-drive offers the same offsets again.

@@ -134,7 +134,9 @@ impl SqliteRuntime {
     ///
     /// A held task goes back to `PENDING` and spends no attempt, so the next
     /// publish hands it out again. An admitted task records its start time,
-    /// and the admission carries the LLM budget of the run. A second call
+    /// and the admission carries the LLM budget of the run. The spend comes
+    /// from the ledger of this file. The caps come from the quota that the
+    /// decider of the run froze, else from the registry of this process. A second call
     /// for the same claim admits it again with the same start time, so a
     /// lost market write repeats nothing.
     ///
@@ -151,7 +153,13 @@ impl SqliteRuntime {
         let Some((exec, task)) = remote_task::fenced(&tx, key)? else {
             return Ok(RemoteAdmit::Settled);
         };
-        let quota = {
+        // The quota that the decider of the run froze wins over the
+        // registry of this driver, which can lack the type, see `frozen_or`.
+        let quota = if let Some(frozen) = remote_task::frozen_run_quota(&tx, exec)? {
+            frozen
+                .quota
+                .map(crate::remote_decision::FrozenQuota::thawed)
+        } else {
             let (_, workflow_type, _, _) = remote_task::run_facts(&tx, exec)?;
             self.workflow_policies
                 .get(&workflow_type)

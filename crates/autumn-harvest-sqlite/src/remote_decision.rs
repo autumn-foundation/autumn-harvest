@@ -276,6 +276,23 @@ pub struct WireCycle {
     /// has none.
     #[serde(default)]
     pub runs: Vec<FrozenRun>,
+    /// The quota of the type of the run, as the serving process registers
+    /// it. The settle stores it on the run. Each remote start of the run then
+    /// reads its LLM budget under these caps. A verdict of an older process
+    /// has none.
+    #[serde(default)]
+    pub run_quota: Option<FrozenRunQuota>,
+}
+
+/// The quota of the type of a run, as the deciding process registers it.
+///
+/// The driver may not register the type, or it may hold an older policy.
+/// So the run keeps the quota of its decider, and a remote start reads the
+/// LLM caps from it, see `frozen_or`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrozenRunQuota {
+    /// The caps of the quota. `None` for a type with no quota.
+    pub quota: Option<FrozenQuota>,
 }
 
 /// The type of a run that a remote cycle starts, as the deciding process
@@ -523,6 +540,7 @@ impl WireCycle {
             local: None,
             cut_ms: None,
             runs: Vec::new(),
+            run_quota: None,
         })
     }
 
@@ -537,6 +555,7 @@ impl WireCycle {
             local: None,
             cut_ms: None,
             runs: Vec::new(),
+            run_quota: None,
         }
     }
 

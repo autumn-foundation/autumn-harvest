@@ -101,6 +101,7 @@ mod remote_decision_waits;
 mod remote_decisions;
 mod remote_frozen_refusals;
 mod remote_frozen_wins;
+mod remote_llm_budget;
 mod remote_task_timeout;
 mod remote_tasks;
 mod reopen_consistency;

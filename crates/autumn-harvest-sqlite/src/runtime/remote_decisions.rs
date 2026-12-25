@@ -18,8 +18,8 @@ use crate::error::{SqliteError, SqliteResult};
 use crate::history_cache::LoadedHistory;
 use crate::history_cap::CapCheck;
 use crate::remote_decision::{
-    AdmittedLocal, FrozenActivity, FrozenRun, RecordedLocal, RemoteDecision, RemoteVerdict,
-    WireCycle, WireOutcome,
+    AdmittedLocal, FrozenActivity, FrozenQuota, FrozenRun, FrozenRunQuota, RecordedLocal,
+    RemoteDecision, RemoteVerdict, WireCycle, WireOutcome,
 };
 use crate::remote_task::{RemoteKey, RemoteRunning};
 use crate::remote_wire;
@@ -152,17 +152,25 @@ pub(super) struct Recorded {
     frozen: HashMap<ActivityExecId, FrozenActivity>,
     /// The attempts of the local activity of the batch.
     pub(super) local: Option<RecordedLocal>,
+    /// The quota of the type of the run, as the decider registers it.
+    /// `None` for a verdict of an older process.
+    pub(super) run_quota: Option<FrozenRunQuota>,
 }
 
 impl Recorded {
     /// The recorded steps of a verdict.
-    fn of(frozen: Vec<FrozenActivity>, local: Option<RecordedLocal>) -> Self {
+    fn of(
+        frozen: Vec<FrozenActivity>,
+        local: Option<RecordedLocal>,
+        run_quota: Option<FrozenRunQuota>,
+    ) -> Self {
         Self {
             frozen: frozen
                 .into_iter()
                 .map(|frozen| (frozen.activity_id, frozen))
                 .collect(),
             local,
+            run_quota,
         }
     }
 
@@ -680,6 +688,7 @@ impl SqliteRuntime {
             Err(error) => return WireCycle::task_failed(error),
         };
         wire.frozen = frozen;
+        wire.run_quota = Some(self.frozen_run_quota(&decided.decision.workflow_name));
         wire.runs = match self.frozen_runs(&wire) {
             Ok(runs) => runs,
             Err(error) => {
@@ -692,6 +701,17 @@ impl SqliteRuntime {
             wire.local = Some(boxed(|| self.run_remote_local(decided, run)).await);
         }
         wire
+    }
+
+    /// The quota of the type `workflow_name`, as this process registers it.
+    /// The decider runs the cycle, so it registers the type.
+    fn frozen_run_quota(&self, workflow_name: &str) -> FrozenRunQuota {
+        FrozenRunQuota {
+            quota: self
+                .workflow_policies
+                .get(workflow_name)
+                .and_then(|policy| policy.admission().quota.as_ref().map(FrozenQuota::of)),
+        }
     }
 
     /// The frozen type of each run that `cycle` starts, for each type that
@@ -1075,6 +1095,7 @@ impl SqliteRuntime {
         let suspended = matches!(cycle.outcome, WireOutcome::Suspended { .. });
         let (frozen, local) = cycle.take_recorded();
         let runs = cycle.take_runs();
+        let run_quota = cycle.run_quota;
         let (outcome, pending) = cycle.into_core();
         let lent = LentCycle {
             outcome,
@@ -1094,7 +1115,7 @@ impl SqliteRuntime {
             base,
             ingest,
             seen,
-            recorded: Some(Recorded::of(frozen, local)),
+            recorded: Some(Recorded::of(frozen, local, run_quota)),
         };
         let now = failure_now();
         self.remote_decisions.admitting = None;
