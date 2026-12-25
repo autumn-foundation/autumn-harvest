@@ -882,6 +882,9 @@ impl SqliteRuntime {
             served_queues: None,
             worker_build: &self.worker_build,
             shard_label: 0,
+            // A local activity gets no progress sink on either backend, so
+            // its live chunks drop. The inline drive passes none to a local
+            // body either.
             progress: None,
         };
         record_local_attempt(

@@ -2175,10 +2175,12 @@ reads merge the files and name the diverged queues and pairs.
   one to its own stream hub once, before it applies the result. A write
   holds the chunks of the write before it too, so a sync that misses one
   flush loses no chunk. A chunk arrives up to one flush interval late.
+- A local activity gets no progress sink, inline or on a remote decider,
+  as a Postgres local activity gets none. So its live chunks drop on each
+  path.
 - Gaps: a session of a run that the driver may not run waits, because a
-  session task never leaves its file. A local activity that a remote
-  decider runs passes no progress sink, so its live chunks drop. A
-  completion trigger of a run reads the registry of the driver.
+  session task never leaves its file. A completion trigger of a run reads
+  the registry of the driver.
 - `POST /admin/build-routing/retire` counts the open runs and the pending
   activity tasks of the build in each file. The worker counts come from the
   registry. SQLite has no decision task rows, so a pending decision is not

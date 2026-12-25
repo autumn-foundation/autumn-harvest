@@ -2764,3 +2764,14 @@ the slot test
 Postgres twins are
 `a_cross_shard_child_with_an_oversized_quota_key_fails_the_parent` and
 `a_cross_shard_child_over_its_quota_on_the_target_retries_with_a_backoff`.
+
+**A local activity sends no live chunk, inline or on a remote decider.**
+The plugin guide listed the dropped chunks of a local activity that a
+remote decider runs as a SQLite gap. It is not a gap. A Postgres local
+activity gets no progress sink either, and neither does an inline SQLite
+local activity. The guides now state the same rule for each path. The
+backend guide no longer says that a task market attempt drops its chunks,
+because the market now relays them. The tests are
+`a_remote_decided_local_activity_hands_no_chunk_to_a_sink`,
+`an_inline_local_activity_hands_no_chunk_to_its_sink` and the Postgres twin
+`a_local_activity_sends_no_live_chunk`.
