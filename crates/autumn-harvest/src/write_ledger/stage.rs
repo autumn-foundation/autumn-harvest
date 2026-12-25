@@ -837,7 +837,7 @@ mod tests {
             StagedWrites::from_wire(Arc::new(config()), other, &wire),
             Err(WriteLedgerError::Row("attempt"))
         ));
-        let mut damaged = wire.clone();
+        let mut damaged = wire;
         damaged[0].input = Some(serde_json::json!(7));
         let same = AttemptIdentity::new(ctx.execution_id(), ctx.activity_id(), "test_activity", 1);
         assert!(matches!(
