@@ -37,6 +37,13 @@ kind = ["write"]
 tables = ["harvest_fleet_tasks"]
 measured = "unmeasured"
 
+["Market::relay_progress"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
 ["Market::beat_decision"]
 driver = "per_task"
 backend = ["postgres", "sqlite"]

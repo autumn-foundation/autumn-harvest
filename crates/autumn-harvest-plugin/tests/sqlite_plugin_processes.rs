@@ -444,6 +444,26 @@ async fn pid_step(ctx: &ActivityContext, _n: i64) -> Result<String, String> {
     Ok(format!("pid-{}", std::process::id()))
 }
 
+/// Sends two live chunks on the `remote` queue. It waits first, so that a
+/// stream subscriber is in place.
+#[activity(queue = "remote")]
+async fn remote_speak(ctx: &ActivityContext, _n: i64) -> Result<String, String> {
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    ctx.publish_progress(json!({ "text": "hel" }))
+        .map_err(|e| e.to_string())?;
+    ctx.publish_progress(json!({ "text": "lo" }))
+        .map_err(|e| e.to_string())?;
+    Ok(format!("pid-{}", std::process::id()))
+}
+
+/// Runs [`remote_speak`] and returns the process that ran it.
+#[workflow]
+async fn remote_speak_flow(ctx: &WorkflowContext, _input: Value) -> Result<String, String> {
+    ctx.execute_activity::<_, String>(&remote_speak_info(), 0)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Runs [`pid_step`] and returns the process that ran it.
 #[workflow]
 async fn remote_flow(ctx: &WorkflowContext, _input: Value) -> Result<String, String> {
@@ -819,6 +839,7 @@ fn plugin(dir: &Path, scheduled: bool, knobs: &Knobs) -> HarvestPlugin {
             approval_flow,
             capped_flow,
             remote_flow,
+            remote_speak_flow,
             session_remote_flow,
             tier_flow,
             tail_flow,
@@ -848,6 +869,7 @@ fn plugin(dir: &Path, scheduled: bool, knobs: &Knobs) -> HarvestPlugin {
             proc_step,
             fail_step,
             pid_step,
+            remote_speak,
             breaker_step,
             front_breaker_step,
             paced_step,
@@ -3684,6 +3706,76 @@ async fn a_task_of_an_unserved_queue_runs_on_the_serving_process() {
     assert_eq!(starts_in(&history), 1, "{history:?}");
     assert_replays(history, remote_flow_info()).await;
     fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// The data of each `activity` frame of the SSE body `body`.
+fn activity_frames(body: &str) -> Vec<Value> {
+    body.split("\n\n")
+        .filter(|frame| frame.lines().any(|line| line == "event: activity"))
+        .filter_map(|frame| {
+            let data: String = frame
+                .lines()
+                .filter_map(|line| line.strip_prefix("data:"))
+                .map(str::trim_start)
+                .collect();
+            serde_json::from_str(&data).ok()
+        })
+        .collect()
+}
+
+/// A remote activity runs on the sibling, and the driver of its file
+/// relays each live chunk through the task market. So a subscriber of
+/// `GET /workflows/{id}/stream` on the driver gets both chunks, in order,
+/// as `activity` frames. Inline twin:
+/// `stream_parity::progress_stream_sends_an_activity_chunk_as_an_activity_frame`.
+/// Postgres twin, where `NOTIFY` reaches each process:
+/// `activity_progress_db_tests::a_live_chunk_arrives_before_the_activity_completes_and_is_never_stored`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_activity_chunk_reaches_a_stream_of_its_driver() {
+    use autumn_web::reexports::axum;
+    use tower::ServiceExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let fleet = fleet_of(&client);
+    let sibling = Sibling::spawn_with(dir.path(), "drive", &[], &serving("1000", "0"));
+    let (exec, file) = start_remote(&client, "remote_speak_flow", 2).await;
+    let app = client.into_router();
+    let resp = app
+        .oneshot(
+            axum::http::Request::get(format!("/harvest/workflows/{exec}/stream"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    let body = tokio::time::timeout(
+        Duration::from_secs(30),
+        axum::body::to_bytes(resp.into_body(), usize::MAX),
+    )
+    .await
+    .expect("the stream ends with its run")
+    .unwrap();
+    let body = String::from_utf8_lossy(&body);
+
+    completes(&file, &exec, Duration::from_secs(30)).await;
+    assert_eq!(output_in(&file, &exec), ran_on(sibling.child.id()));
+    let frames = activity_frames(&body);
+    let texts: Vec<&Value> = frames.iter().map(|frame| &frame["data"]).collect();
+    assert_eq!(
+        texts,
+        [&json!({ "text": "hel" }), &json!({ "text": "lo" })],
+        "body: {body}"
+    );
+    assert_eq!(
+        frames[0]["_harvest_activity"]["activity_type"],
+        "remote_speak"
+    );
+    assert_eq!(frames[0]["_harvest_activity"]["attempt"], 1);
+    assert_eq!(frames[1]["_harvest_activity"]["index"], 1);
+    assert_replays(history_in(&file, &exec), remote_speak_flow_info()).await;
+    fleet.database_fleet().close_all().await;
 }
 
 /// A session member of the `remote` queue runs on the worker of its

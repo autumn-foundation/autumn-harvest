@@ -941,13 +941,19 @@ impl SqliteRuntime {
         let decision = &outstanding.decision;
         let run = (decision.workflow_name.clone(), decision.queue.clone());
         let began = std::time::Instant::now();
+        // A settle dropped mid-way can leave its watch. That settle
+        // committed nothing, so this settle starts with no watch.
+        self.cycle_watch = None;
         let result = boxed(|| self.settle_remote(outstanding, cycle, &failure_now)).await;
         let applied = matches!(result, Ok(Some(_)));
         let result = result.map(|state| state.unwrap_or(RunState::WaitingDelivery));
         // A verdict that ends its run records the metrics of an inline end.
         self.record_settle_end(exec, (&run.0, &run.1), began.elapsed(), &result);
         // The settle commits now, so a failure seal reads the clock now.
-        self.seal_after_error(exec, result, failure_now(), &failure_now)?;
+        let result = self.seal_after_error(exec, result, failure_now(), &failure_now);
+        // The settle records what it delivered, as an inline cycle does.
+        self.record_cycle_watch(&result, failure_now());
+        result?;
         self.forget_sealed_strikes()?;
         Ok(applied)
     }
@@ -1007,6 +1013,28 @@ impl SqliteRuntime {
         let resume = resume?;
         let next_seq = store::next_seq(&self.conn, exec).ok()?;
         (next_seq > resume.base.next_seq).then_some(resume)
+    }
+
+    /// Watch the settle of the new batch `ingest` of `exec`, over the
+    /// stored history `loaded` of the run `row`. The settle records what it
+    /// commits once it ends, as an inline cycle does. A settle of a stored
+    /// batch watches nothing, because the first try of that batch watched it.
+    fn watch_settle(
+        &mut self,
+        exec: ExecutionId,
+        row: &store::CycleRow,
+        loaded: &crate::history_cache::LoadedHistory,
+        ingest: &worker::SignalIngest,
+    ) {
+        let labels = (row.workflow_name.as_str(), row.config.queue());
+        let from_seq = loaded.mark().next_seq;
+        self.watch_cycle(super::engine_metrics::CycleWatch::new(
+            exec,
+            labels,
+            from_seq,
+            &loaded.events,
+        ));
+        self.watch_signals(ingest.has_signals());
     }
 
     /// Settle `cycle` against the read of `outstanding`.
@@ -1075,6 +1103,7 @@ impl SqliteRuntime {
             self.history_cache.keep(exec, loaded);
             return Ok(Settled::Stale);
         };
+        self.watch_settle(exec, &row, &loaded, &ingest);
         let cancel_reason = cancel.as_ref().map(|(reason, _)| reason.clone());
         let store::CycleRow {
             config,

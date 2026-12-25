@@ -43,6 +43,7 @@ mod payloads;
 mod progress;
 mod purge;
 mod queries;
+mod rate_gauges;
 mod rate_limits;
 mod read;
 mod register;
@@ -108,6 +109,7 @@ pub use pause::{
     AUTO_RESUME_ACTOR, MAX_PAUSE_REASON_LEN, PausedWorkflowExecution, ResumedWorkflowExecution,
 };
 pub use progress::ProgressSink;
+pub use rate_gauges::RateGaugeBoard;
 pub use rerun::SqliteRerunRequest;
 pub use spec::chain_deadline_at;
 pub use spec::child_run_config;
@@ -318,6 +320,12 @@ pub struct SqliteRuntime {
     /// The runtime clock, in epoch milliseconds, of the last pass that
     /// recorded `harvest.dlq.entries`. `None` before the first.
     dlq_gauge_at: Option<i64>,
+    /// The runtime clock, in epoch milliseconds, of the last pass that
+    /// recorded the rate-limit gauges. `None` before the first.
+    rate_gauge_at: Option<i64>,
+    /// The seat of this file on the rate-limit gauge board of its process.
+    /// See [`share_rate_gauges`](Self::share_rate_gauges).
+    rate_gauge_seat: rate_gauges::GaugeSeat,
     /// Where the live progress chunks go. `None` drops them. See
     /// [`set_progress_sink`](Self::set_progress_sink).
     progress_sink: Option<std::sync::Arc<dyn ProgressSink>>,

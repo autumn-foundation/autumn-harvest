@@ -546,6 +546,67 @@ pub fn stored_bucket(conn: &Connection, key: &str) -> SqliteResult<Option<Stored
     .map_err(Into::into)
 }
 
+/// Each bucket that the rate-limit gauges sample, with its key.
+///
+/// A `dyn-rate:` key holds caller input, so a label from it has no bound
+/// on its cardinality. The read skips it, as the Postgres sampler does. A
+/// start throttle bucket lives in its own table, so the second rule only
+/// keeps the two filters the same.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the
+/// read fails.
+pub fn gauge_buckets(conn: &Connection) -> SqliteResult<Vec<(String, StoredBucket)>> {
+    conn.prepare_cached(
+        "SELECT tokens, last_refilled_at, refill_rate, burst, override_refill_rate, \
+         override_burst, override_expires_at, bucket_key FROM harvest_rate_limit_buckets \
+         WHERE bucket_key NOT LIKE 'dyn-rate:%' AND bucket_key NOT LIKE 'start-throttle:%'",
+    )?
+    .query_map([], |row| Ok((row.get(7)?, stored_bucket_of(row)?)))?
+    .collect::<Result<_, _>>()
+    .map_err(Into::into)
+}
+
+/// The activity names of the due `PENDING` tasks whose bucket holds no
+/// token at `now`, each name once.
+///
+/// It is the rule of the Postgres `queue::check_throttled_keys`. `served`
+/// is the served queue list as a JSON array, and `None` reads each queue.
+/// A task with no bucket row is no throttle, as the Postgres join decides.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the
+/// read fails.
+pub fn throttled_activities(
+    conn: &Connection,
+    now: i64,
+    served: Option<&str>,
+) -> SqliteResult<Vec<String>> {
+    let rows = conn
+        .prepare_cached(
+            "SELECT DISTINCT b.tokens, b.last_refilled_at, b.refill_rate, b.burst, \
+             b.override_refill_rate, b.override_burst, b.override_expires_at, t.name \
+             FROM harvest_tasks t \
+             JOIN harvest_rate_limit_buckets b ON b.bucket_key = t.rate_limit_key \
+             WHERE t.state = 'PENDING' AND t.run_at <= ?1 \
+             AND (?2 IS NULL OR t.queue IN (SELECT value FROM json_each(?2)))",
+        )?
+        .query_map(params![now, served], |row| {
+            Ok((row.get::<_, String>(7)?, stored_bucket_of(row)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut names: Vec<String> = rows
+        .into_iter()
+        .filter(|(_, bucket)| !bucket.has_token(now))
+        .map(|(name, _)| name)
+        .collect();
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
 /// The wait of a task whose bucket is missing and whose rate is unknown.
 /// A claim checks the bucket again after it.
 pub const MISSING_BUCKET_RECHECK_MS: i64 = 1_000;

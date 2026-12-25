@@ -1643,7 +1643,9 @@ producer loops of `stream_core`. See
 - A stream holds the Harvest of its file. A tenant stream holds the lease
   of the tenant, so the tenant file stays open while the stream lives.
 - The hub reaches the readers of its own process only. See
-  [How it runs](#how-it-runs).
+  [How it runs](#how-it-runs). A chunk of a remote activity reaches the hub
+  of the driver through the task market, so a reader on the driver gets
+  it.
 
 ### Execution event stream
 
@@ -1967,6 +1969,16 @@ records the count of its own gates and of the gate store. Each driver pass
 records it at most once a second, as the Postgres gate refresh does. The
 scrape recorder renders the gauge on neither backend.
 
+A remote verdict records what an inline cycle records. Each signal that it
+delivers records `harvest.signal.received`, and each update result that it
+commits records the update counters and duration, with the labels of the
+run. A remote start or a market publish that finds no rate token records
+`harvest.rate_limit.throttled{activity}`. An idle pass counts each activity
+with a due task that waits for a token, as an idle Postgres poll does. Each
+pass samples the rate-limit gauges once per gauge interval. The files of
+one process share one board, so a gauge sums the tokens of a key over the
+files of the process, as the Postgres sampler sums the shards.
+
 The engine records differ from Postgres in two ways:
 
 - A run records its duration once, when it ends. Postgres records one
@@ -2147,11 +2159,16 @@ reads merge the files and name the diverged queues and pairs.
   worker reads its registry when the result comes back. A result of an
   older serving process carries no cap. The cap of the row then applies,
   and the registry of the driver fills a row with no cap.
+- A live chunk of a remote activity reaches the stream of its run. Each
+  heartbeat flush of the claim writes the waiting chunks to the market
+  row. The driver of the file reads them at its next sync and hands each
+  one to its own stream hub once, before it applies the result. A write
+  holds the chunks of the write before it too, so a sync that misses one
+  flush loses no chunk. A chunk arrives up to one flush interval late.
 - Gaps: a session of a run that the driver may not run waits, because a
-  session task never leaves its file. A live chunk of a remote attempt
-  does not reach the stream of its run. The stream hub is on the driver of
-  the file. A completion trigger of a run reads the registry of the
-  driver.
+  session task never leaves its file. A local activity that a remote
+  decider runs passes no progress sink, so its live chunks drop. A
+  completion trigger of a run reads the registry of the driver.
 - `POST /admin/build-routing/retire` counts the open runs and the pending
   activity tasks of the build in each file. The worker counts come from the
   registry. SQLite has no decision task rows, so a pending decision is not

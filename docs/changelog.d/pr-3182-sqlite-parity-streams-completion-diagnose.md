@@ -2647,3 +2647,26 @@ Tests: `a_status_filter_selects_the_pending_cross_slot_starts` in the
 SQLite slot suite, the Postgres twin
 `a_status_filter_selects_the_pending_cross_shard_starts`, and the unit test
 `parse_workflow_children_filters_accepts_pending_start`.
+
+**A remote activity streams its live chunks, and a remote cycle records
+its metrics.** A slot-fleet activity that ran through the task market
+dropped each `ctx.publish_progress()` chunk, because the market passed no
+progress sink. The serving process now writes the waiting chunks to the
+market row at each heartbeat flush. The driver of the file hands each one
+to its own stream hub once, before it applies the result. So a reader of
+`/workflows/{id}/stream` on the driver gets them as `activity` frames, as
+it gets an inline chunk. A remote verdict now records
+`harvest.signal.received` and the update result metrics, with the labels
+of the inline drive. A remote start or a market publish that finds no rate
+token records `harvest.rate_limit.throttled`. An idle pass counts each
+activity with a due task that waits for a token, as an idle Postgres poll
+does. Each pass samples `harvest.rate_limit.tokens_available` and
+`harvest.rate_limit.refill_rate` once per gauge interval, summed over the
+files of the process. Tests: `a_remote_activity_chunk_reaches_a_stream_of_its_driver`
+in `sqlite_plugin_processes`, and in the SQLite `integration` suite
+`a_remote_verdict_records_each_signal_that_it_delivers`,
+`a_remote_verdict_records_its_update_results`,
+`a_remote_start_with_no_rate_token_records_a_throttle`,
+`a_pass_samples_the_rate_limit_gauges_once_per_interval`,
+`an_idle_pass_records_a_throttle_for_each_due_task_with_no_token` and
+`a_relayed_batch_hands_each_chunk_once_and_in_order`.

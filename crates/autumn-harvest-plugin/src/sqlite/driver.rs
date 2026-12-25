@@ -252,6 +252,10 @@ pub struct Registry {
     /// holds the activity in each file that this process drives. `None`
     /// keeps one registry for each file.
     pub circuit_breakers: Option<Arc<SharedBreakers>>,
+    /// The rate-limit gauge board of this process. Each runtime of the
+    /// process posts its buckets to it. So a gauge sums the tokens of a key
+    /// over the files, as the Postgres sampler sums the shards.
+    pub rate_gauges: Arc<autumn_harvest_sqlite::RateGaugeBoard>,
     /// `WorkerConfig::codec_rotation_batch_size`. Each driver sweeps its own
     /// file with it. `0` or less turns the sweep off, as on Postgres.
     pub codec_rotation_batch_size: i64,
@@ -318,6 +322,7 @@ impl Registry {
             gate_store: None,
             fleet_gates: None,
             circuit_breakers: None,
+            rate_gauges: Arc::default(),
             codec_rotation_batch_size: autumn_harvest::codec_rotation::CODEC_ROTATION_DEFAULT_BATCH,
             metrics: Arc::new(autumn_harvest::telemetry::NoOpMetrics),
             completion_triggers: Vec::new(),
@@ -1242,6 +1247,7 @@ impl Driver {
                 path.display()
             ));
         }
+        runtime.share_rate_gauges(&registry.rate_gauges);
         runtime.set_schedules_enabled(registry.scheduler_enabled);
         runtime.set_max_concurrent_sessions(registry.max_sessions);
         // With a task market, the driver claims and decides only the served
