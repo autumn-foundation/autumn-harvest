@@ -3,7 +3,7 @@
 //! A Postgres admin write reaches every shard, whatever process serves it.
 //! Each host of a slot fleet keeps its slot files on its own volume. So a
 //! write on one host sends its op for each slot of another host through the
-//! inbox, and the owner of the slot applies it. A missing slot file there
+//! inbox. The owner of the slot applies it. A missing slot file there
 //! holds nothing to change, so it counts as done. Each route then answers
 //! as it does on one host.
 
@@ -97,7 +97,7 @@ async fn start_on_b(client: &TestClient, workflow: &str, prefix: &str, input: Va
 }
 
 /// A run-defaults recompute on host `a` moves a run in the slot file of
-/// host `b`, as a Postgres recompute moves the runs of every shard. Twin of
+/// host `b`. A Postgres recompute moves the runs of every shard too. Twin of
 /// `a_run_defaults_recompute_moves_a_run_in_every_slot_file` on one host.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recompute_of_one_host_moves_a_run_of_another() {
