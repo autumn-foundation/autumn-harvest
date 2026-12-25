@@ -2568,6 +2568,15 @@ are `children_and_tree_read_a_lineage_over_three_shards`,
 `a_pending_cross_shard_start_shows_in_children_and_tree` and
 `an_unreachable_shard_degrades_children_and_tree_to_partial`.
 
+**A remote result that does not seal posts no staged value.** A remote
+attempt whose outcome or heartbeat did not encode became a failed attempt,
+but it kept its staged write values. The market then stored them in clear
+in the control database. The failed result now carries no staged write, as
+a failed attempt stores none. A result that does not open keeps none too.
+Tests: the `sealed_staged_tests` module of the plugin library, with
+`the_staged_values_of_a_verdict_are_ciphertext_in_the_market` for the staged
+values of a local attempt in a verdict.
+
 **A malformed keyed retry routes by its header key in slot mode.** The slot
 route read the `workflow_id` of a start body that the handler then refused.
 A retry with the `Idempotency-Key` header and such a body could then go to

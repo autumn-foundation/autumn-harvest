@@ -2558,6 +2558,9 @@ mod serving_tests;
 mod decision_budget_tests;
 
 #[cfg(test)]
+mod sealed_staged_tests;
+
+#[cfg(test)]
 mod settle_retry_tests;
 
 #[cfg(test)]
