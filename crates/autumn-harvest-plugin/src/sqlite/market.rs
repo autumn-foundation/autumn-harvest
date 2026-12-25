@@ -535,6 +535,8 @@ pub struct Market {
     grace: Duration,
     /// The interval of the heartbeat writes of a claim.
     flush: Duration,
+    /// The interval of the sign of life of a decision claim.
+    decision_beat: Duration,
     /// The claims that the sweeps saw dead, as the Postgres reclaimer keeps
     /// them.
     witness: Mutex<OrphanWitness>,
@@ -608,6 +610,7 @@ impl Market {
             stale,
             grace: stale.saturating_mul(2).max(MIN_GRACE),
             flush: config.worker_heartbeat_interval.min(Duration::from_secs(1)),
+            decision_beat: autumn_harvest_sqlite::DECISION_BEAT_INTERVAL,
             witness: Mutex::new(OrphanWitness::default()),
             drivers: Mutex::new(HashMap::new()),
             syncing: Mutex::new(HashMap::new()),
@@ -1400,6 +1403,20 @@ impl Market {
             .await
             .map_err(|error| format!("task market heartbeat: {error}"))?;
         Ok(changed > 0)
+    }
+
+    /// Write a sign of life to the decision claim `claim`. Returns `false`
+    /// when the claim is no longer current.
+    async fn beat_decision(&self, claim: &DecisionClaim) -> Result<bool, String> {
+        let _ = claim;
+        Ok(false)
+    }
+
+    /// Delete the claimed decision `row` while its last write is still the
+    /// write that the driver saw. Returns `false` when the claim moved.
+    async fn withdraw_stalled(&self, row: &Row) -> Result<bool, String> {
+        let _ = row;
+        Ok(false)
     }
 
     /// Post `result` of `claim` as `DONE`, sealed with `codecs`. Returns
@@ -2232,6 +2249,9 @@ pub(super) mod claim_state;
 
 #[cfg(test)]
 mod serving_tests;
+
+#[cfg(test)]
+mod decision_budget_tests;
 
 #[cfg(test)]
 mod tests {

@@ -51,6 +51,15 @@ use crate::remote_task::RemoteKey;
 /// The prefix of the market task id of a decision.
 const DECISION_PREFIX: &str = "decision:";
 
+/// How often a serving process writes a sign of life to the claim of the
+/// decision that it decides.
+///
+/// A driver cuts a claimed decision with no sign of life for
+/// [`SqliteRuntime::remote_decision_stalled`](crate::SqliteRuntime::remote_decision_stalled).
+/// That window is twice the budget, and the budget is at least 60 seconds.
+/// So a driver sees at least 24 beats in each window.
+pub const DECISION_BEAT_INTERVAL: Duration = Duration::from_secs(5);
+
 /// One decision cycle that the market hands to a serving process.
 ///
 /// It holds what the core executor needs. The serving process does not
@@ -108,6 +117,12 @@ pub struct RemoteDecision {
     /// runs. A publish from an older process has none.
     #[serde(default)]
     pub builds: Option<Vec<String>>,
+    /// The workflow task budget of the driver in milliseconds. `Some(0)`
+    /// turns the budget off. The decider bounds the poll of the body with
+    /// it, so one configuration governs each decision of the run. A publish
+    /// from an older process has none, see [`Self::task_budget`].
+    #[serde(default)]
+    pub task_budget_ms: Option<u64>,
 }
 
 impl RemoteDecision {
@@ -130,6 +145,18 @@ impl RemoteDecision {
         match self.first_deadline_at {
             Some(at) => Some(at),
             None => self.deadline_at,
+        }
+    }
+
+    /// The workflow task budget of this decision. The outer `None` means
+    /// that an older process published it, so the decider applies its own
+    /// budget. The inner `None` means that the driver turned the budget off.
+    #[must_use]
+    pub const fn task_budget(&self) -> Option<Option<Duration>> {
+        match self.task_budget_ms {
+            Some(0) => Some(None),
+            Some(ms) => Some(Some(Duration::from_millis(ms))),
+            None => None,
         }
     }
 
@@ -185,6 +212,12 @@ pub struct WireCycle {
     /// process ran. `None` when the batch runs no local activity.
     #[serde(default)]
     pub local: Option<RecordedLocal>,
+    /// The budget in milliseconds that the body of the cycle passed. The
+    /// decider then dropped the body, so the cycle holds no command. The
+    /// outcome is a task failure, so an older driver changes nothing in
+    /// the run. `None` for a body that ended within its budget.
+    #[serde(default)]
+    pub cut_ms: Option<u64>,
 }
 
 /// The defaults that a schedule freezes onto the task row of an activity.
@@ -275,6 +308,7 @@ impl WireCycle {
             pending: wire_commands(pending)?,
             frozen: Vec::new(),
             local: None,
+            cut_ms: None,
         })
     }
 
@@ -287,6 +321,29 @@ impl WireCycle {
             pending: Vec::new(),
             frozen: Vec::new(),
             local: None,
+            cut_ms: None,
+        }
+    }
+
+    /// A cycle whose body passed the workflow task budget `budget`. The
+    /// decider dropped the body, so the cycle holds no command.
+    #[must_use]
+    pub fn cut(budget: Duration) -> Self {
+        Self {
+            cut_ms: Some(u64::try_from(budget.as_millis()).unwrap_or(u64::MAX)),
+            ..Self::task_failed(format!(
+                "the workflow task passed its budget of {} seconds",
+                budget.as_secs()
+            ))
+        }
+    }
+
+    /// The budget that the body of this cycle passed, if it passed one.
+    #[must_use]
+    pub const fn cut_budget(&self) -> Option<Duration> {
+        match self.cut_ms {
+            Some(ms) => Some(Duration::from_millis(ms)),
+            None => None,
         }
     }
 

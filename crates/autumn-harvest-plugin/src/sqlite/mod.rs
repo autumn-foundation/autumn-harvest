@@ -1477,6 +1477,8 @@ async fn start(
         write_ledger: parts.write_ledger,
         cost_hold: parts.worker_config.cost_hold.clone(),
         max_workflow_pause_duration: parts.max_workflow_pause_duration,
+        workflow_task_timeout: parts.worker_config.workflow_task_timeout,
+        poison_pill_threshold: parts.worker_config.poison_pill_threshold,
         run_ceilings: parts.run_ceilings,
         start_idempotency_window: parts.start_idempotency_window,
         run_defaults: Arc::default(),

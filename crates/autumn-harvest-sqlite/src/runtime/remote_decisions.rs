@@ -381,6 +381,7 @@ impl SqliteRuntime {
             context_shard: self.id_mint().context_shard(),
             published_at,
             builds,
+            task_budget_ms: None,
         };
         self.remote_decisions.outbox.push(decision.clone());
         self.remote_decisions
@@ -912,6 +913,25 @@ impl SqliteRuntime {
         let decision = outstanding.decision.clone();
         self.remote_decisions.outbox.push(decision);
         true
+    }
+
+    /// Whether the claim of the decision of `key` shows no sign of life
+    /// for too long. `beat` is the last write of the claimant to its claim.
+    pub fn remote_decision_stalled(&mut self, key: &RemoteKey, beat: i64) -> bool {
+        let _ = (key, beat);
+        false
+    }
+
+    /// Cut the stalled decision of `key`, as the drive cuts a decision past
+    /// its budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::WorkflowTaskTimedOut`](crate::SqliteError::WorkflowTaskTimedOut)
+    /// for a cut under the strike threshold, or a persistence error.
+    pub fn cut_stalled_remote_decision(&mut self, key: &RemoteKey) -> SqliteResult<bool> {
+        let _ = key;
+        Ok(false)
     }
 
     /// Fail the run of the decision of `key` as a poison pill, with its

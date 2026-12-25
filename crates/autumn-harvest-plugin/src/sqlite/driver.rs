@@ -194,6 +194,13 @@ pub struct Registry {
     /// `WorkerConfig::max_workflow_pause_duration`. A pause past it resumes
     /// itself, as on Postgres.
     pub max_workflow_pause_duration: Duration,
+    /// `WorkerConfig::workflow_task_timeout`. Each runtime bounds each
+    /// decision with it, as the Postgres worker does. `Duration::ZERO`
+    /// turns the budget off.
+    pub workflow_task_timeout: Duration,
+    /// `WorkerConfig::poison_pill_threshold`. The cut decisions in a row
+    /// that fail a run, as on Postgres.
+    pub poison_pill_threshold: i32,
     /// `HarvestBuilder::max_workflow_execution_timeout` and
     /// `max_workflow_chain_timeout`. Each runtime applies them to its
     /// starts, as the Postgres registry does.
@@ -293,6 +300,10 @@ impl Registry {
             cost_hold: None,
             max_workflow_pause_duration:
                 autumn_harvest::builder::DEFAULT_MAX_WORKFLOW_PAUSE_DURATION,
+            workflow_task_timeout:
+                autumn_harvest::workflow_task_timeout::DEFAULT_WORKFLOW_TASK_TIMEOUT,
+            poison_pill_threshold:
+                autumn_harvest::workflow_task_timeout::DEFAULT_POISON_PILL_THRESHOLD,
             run_ceilings: autumn_harvest_sqlite::RunCeilings::default(),
             start_idempotency_window:
                 autumn_harvest::start_idempotency::DEFAULT_START_IDEMPOTENCY_WINDOW,
@@ -2410,6 +2421,52 @@ mod tests {
             autumn_harvest::builder::DEFAULT_MAX_WORKFLOW_PAUSE_DURATION,
             "the default is the Postgres default"
         );
+    }
+
+    /// The open passes the workflow task timeout and the strike threshold
+    /// of the registry to the runtime. A decider in memory gets them too.
+    #[test]
+    fn the_open_sets_the_workflow_task_budget() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let registry = Registry {
+            workflow_task_timeout: Duration::from_secs(95),
+            poison_pill_threshold: 7,
+            ..Registry::empty()
+        };
+        let runtime = Driver::open(&path, &registry).expect("open");
+        assert_eq!(runtime.workflow_task_timeout(), Duration::from_secs(95));
+        assert_eq!(runtime.poison_pill_threshold(), 7);
+        drop(runtime);
+        let decider = Driver::decider(&registry).expect("decider");
+        assert_eq!(decider.workflow_task_timeout(), Duration::from_secs(95));
+        assert_eq!(decider.poison_pill_threshold(), 7);
+        let runtime = Driver::open(&path, &Registry::empty()).expect("reopen");
+        let config = autumn_harvest::builder::WorkerConfig::default();
+        assert_eq!(
+            runtime.workflow_task_timeout(),
+            config.workflow_task_timeout,
+            "the default is the Postgres default"
+        );
+        assert_eq!(
+            runtime.poison_pill_threshold(),
+            config.poison_pill_threshold
+        );
+    }
+
+    /// A zero timeout and a zero threshold reach the runtime as they are.
+    /// They turn the budget and the strike rule off, as on Postgres.
+    #[test]
+    fn the_open_keeps_a_zero_workflow_task_budget() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let registry = Registry {
+            workflow_task_timeout: Duration::ZERO,
+            poison_pill_threshold: 0,
+            ..Registry::empty()
+        };
+        let runtime = Driver::open(&dir.path().join("h.db"), &registry).expect("open");
+        assert_eq!(runtime.workflow_task_timeout(), Duration::ZERO);
+        assert_eq!(runtime.poison_pill_threshold(), 0);
     }
 
     /// The open passes the start key window of the registry to the runtime.
