@@ -2218,6 +2218,18 @@ driver runs. Tests:
 `a_retention_run_now_of_one_host_purges_a_run_of_another` and
 `a_front_route_trigger_reaches_a_tenant_file_that_a_driver_holds`.
 
+**A SQLite verdict that ran a local activity keeps its attempts after a
+foreign event.** Another writer can append to a run while a remote
+decision is out: an update and its result, a remote activity result, an
+operator activity failure, a child result or an outbox outcome. The settle
+discarded such a verdict, and the next decision ran the local body again.
+Now the settle appends the verdict after those events. Replay finds each of
+them by its id, or drains it, so the batch matches. A tail with an event of
+another cycle is still stale. Postgres re-drives a task whose local attempt
+loses its event id to a foreign append, so its body runs again. That gap is
+stated in both SQLite guides. Tests: the `remote_decision_moved_tail`
+module, one test for each foreign writer.
+
 **The SQLite change stream hears every file of a fleet.** In slot mode
 and with a Harvest per tenant, an unscoped
 `GET /workflows/changes/stream` followed the control file only. A run on

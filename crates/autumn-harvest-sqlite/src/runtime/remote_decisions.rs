@@ -699,7 +699,7 @@ impl SqliteRuntime {
     /// The next drive then publishes no decision until the key changes.
     ///
     /// A verdict with local attempts reports a body that ran. It settles
-    /// also after staged input or a pause, see
+    /// also after staged input, a pause or an event of another writer, see
     /// [`moved_view`](Self::moved_view). A verdict of a paused run waits
     /// for the resume.
     async fn settle_remote(
@@ -801,13 +801,15 @@ impl SqliteRuntime {
     /// on a run that moved since its decision. `None` when the verdict is
     /// stale.
     ///
-    /// The run may have moved only by input that waits for a cycle: new
-    /// signals, a due timer or a cancel request. Pause and resume events
-    /// may follow the tail too, and replay skips them. The settle then
-    /// appends the planned events that the decision read, and the rest
-    /// waits for the next decision. The cancel counts only when the
-    /// decision read it. A Postgres task that ran a local activity also
-    /// commits, and later input goes to the next task.
+    /// Input that waits for a cycle does not move the tail: new signals, a
+    /// due timer or a cancel request. The settle appends the planned events
+    /// that the decision read, and the rest waits for the next decision.
+    /// The cancel counts only when the decision read it.
+    ///
+    /// The stored tail may also hold events that another writer appended,
+    /// see [`is_foreign_append`]. The settle then appends the verdict after
+    /// them, so the attempts of the body are kept. A tail with any other
+    /// event, such as a command event of another cycle, is stale.
     fn moved_view(
         read: &ReadView<'_>,
         mut ingest: worker::SignalIngest,
@@ -823,14 +825,7 @@ impl SqliteRuntime {
             return Ok(None);
         };
         let moved = i64::try_from(since.len()).unwrap_or(i64::MAX);
-        let lifecycle_only = since.iter().all(|event| {
-            matches!(
-                event,
-                WorkflowEvent::WorkflowExecutionPaused { .. }
-                    | WorkflowEvent::WorkflowExecutionResumed { .. }
-            )
-        });
-        if tail_seq.saturating_sub(moved) != key.tail_seq || !lifecycle_only {
+        if tail_seq.saturating_sub(moved) != key.tail_seq || !since.iter().all(is_foreign_append) {
             return Ok(None);
         }
         // Signals plan in arrival order, so the events that the decision
@@ -902,4 +897,52 @@ impl SqliteRuntime {
         self.history_cache.forget(exec);
         Ok(true)
     }
+}
+
+/// Whether a writer outside a decision cycle appends `event` to a live run.
+///
+/// The settle of a verdict whose local body ran may follow these events.
+/// Replay finds each of them by its id, or drains it at the cursor. The
+/// commands of the verdict then match as they matched on the tail that the
+/// decision read. Each writer is named below:
+///
+/// - A pause and a resume of an operator. Replay skips them.
+/// - An update and its result, which the driver admits. Replay drains them
+///   and returns the stored result. It does not run the handler again.
+/// - A remote activity result, an operator activity failure and an activity
+///   timeout. Replay finds them by the activity id.
+/// - A child result and a child timeout. Replay finds them by the child id
+///   or the timer id.
+/// - An external outcome that the outbox relay records. Replay drains it.
+///
+/// A result can land before the planned signal that won a race. The race
+/// winner marker of the verdict fixes the winner, so replay keeps it.
+///
+/// A command event belongs to a decision cycle, so it is not in the list.
+/// Each signal and each due timer of a decision is a planned event, and
+/// the settle appends it. An external activity must be alone in its batch,
+/// and a local activity never shares a batch with a durable await.
+const fn is_foreign_append(event: &WorkflowEvent) -> bool {
+    matches!(
+        event,
+        WorkflowEvent::WorkflowExecutionPaused { .. }
+            | WorkflowEvent::WorkflowExecutionResumed { .. }
+            | WorkflowEvent::UpdateAdmitted { .. }
+            | WorkflowEvent::UpdateCompleted { .. }
+            | WorkflowEvent::UpdateFailed { .. }
+            | WorkflowEvent::ActivityStarted { .. }
+            | WorkflowEvent::ActivityHeartbeat { .. }
+            | WorkflowEvent::ActivityCompleted { .. }
+            | WorkflowEvent::ActivityFailed { .. }
+            | WorkflowEvent::ActivityTimedOut { .. }
+            | WorkflowEvent::TimerFired { .. }
+            | WorkflowEvent::ChildWorkflowCompleted { .. }
+            | WorkflowEvent::ChildWorkflowFailed { .. }
+            | WorkflowEvent::ExternalSignalDelivered { .. }
+            | WorkflowEvent::ExternalSignalFailed { .. }
+            | WorkflowEvent::ExternalCancelDelivered { .. }
+            | WorkflowEvent::ExternalCancelFailed { .. }
+            | WorkflowEvent::ExternalAwaitResolved { .. }
+            | WorkflowEvent::ExternalAwaitFailed { .. }
+    )
 }

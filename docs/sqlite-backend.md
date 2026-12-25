@@ -3982,9 +3982,17 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   appends the planned events that the decision read, then the batch. New
   signals, a due timer and a cancel request wait for the next decision. A
   verdict for a paused run waits for the resume, and replay skips the
-  pause events. Only a tail that moved for another reason discards it. A
-  Postgres task that ran a local activity also commits, and later input
-  goes to the next task.
+  pause events. Another writer can append to the run while the decision is
+  out: an update and its result, a remote activity result, an operator
+  activity failure, a child result or an outbox outcome. The driver then
+  appends the verdict after those events. Replay finds each of them by its
+  id, or drains it at the cursor, so the batch matches as it did on the
+  tail that the decision read. A tail with an event of another cycle is
+  stale. So no foreign event runs a local body twice.
+- **Postgres differs here.** Postgres commits the schedule of a local
+  activity before its body runs. A foreign append that takes the event id
+  of a later attempt makes the task re-drive, and the re-drive runs the
+  body again. This is a Postgres gap. SQLite keeps the attempts.
 - **A decision of a dead claimant returns.** The sweep returns it as it
   returns an activity claim. At the poison-pill threshold the driver fails
   the run as a poison pill, with a dead letter, as the Postgres reclaimer
