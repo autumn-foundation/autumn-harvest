@@ -477,6 +477,26 @@ impl SqliteRuntime {
         Ok(RunState::Failed(reason))
     }
 
+    /// Fail `exec` because the result of a local body that ran did not
+    /// encode. `reason` is the codec error.
+    ///
+    /// The Postgres worker fails the task and the run with the codec error.
+    /// It writes no dead letter and starts no retry. This seal does the
+    /// same. So the run holds no result of the body, and no later cycle runs
+    /// the body again.
+    pub(super) fn fail_for_unsealed_local(
+        &mut self,
+        exec: ExecutionId,
+        reason: &str,
+        now: i64,
+        closed_at: i64,
+    ) -> SqliteResult<RunState> {
+        tracing::warn!(%exec, error = %reason, "a local result did not encode; failing the run");
+        let event = WorkflowEvent::workflow_failed(reason.to_owned());
+        self.seal_failed(exec, &event, reason, now, closed_at)?;
+        Ok(RunState::Failed(reason.to_owned()))
+    }
+
     /// Fail `exec` as a poison pill with `error`, and write its dead letter
     /// in the same transaction. The Postgres reclaimer fails the run of a
     /// quarantined workflow task the same way.

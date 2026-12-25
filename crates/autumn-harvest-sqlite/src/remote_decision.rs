@@ -285,6 +285,11 @@ pub struct WireCycle {
     /// has none.
     #[serde(default)]
     pub run_quota: Option<FrozenRunQuota>,
+    /// Whether a local body of this cycle ran and the cycle did not seal or
+    /// open. See [`Self::unsealed`]. A verdict of an older process has
+    /// `false`.
+    #[serde(default)]
+    pub seal_failed: bool,
 }
 
 /// The quota of the type of a run, as the deciding process registers it.
@@ -544,6 +549,7 @@ impl WireCycle {
             cut_ms: None,
             runs: Vec::new(),
             run_quota: None,
+            seal_failed: false,
         })
     }
 
@@ -559,6 +565,46 @@ impl WireCycle {
             cut_ms: None,
             runs: Vec::new(),
             run_quota: None,
+            seal_failed: false,
+        }
+    }
+
+    /// The cycle of a decision whose local body ran, when a payload of the
+    /// cycle does not seal or does not open. `error` names the failure.
+    ///
+    /// Each attempt keeps its number. Its output, its LLM calls and its
+    /// staged writes go, so the cycle holds no payload. The settle fails the
+    /// run with `error`. The Postgres worker fails the run when a local
+    /// result does not encode. So no later decision runs the body again.
+    #[must_use]
+    pub fn unsealed(error: String, local: Option<RecordedLocal>) -> Self {
+        let local = local.map(|local| RecordedLocal {
+            activity_id: local.activity_id,
+            attempts: local
+                .attempts
+                .into_iter()
+                .map(|attempt| RecordedAttempt {
+                    attempt: attempt.attempt,
+                    result: Err(error.clone()),
+                    llm_calls: Vec::new(),
+                    staged_writes: Vec::new(),
+                })
+                .collect(),
+        });
+        Self {
+            local,
+            seal_failed: true,
+            ..Self::task_failed(error)
+        }
+    }
+
+    /// The error of a cycle that [`unsealed`](Self::unsealed) gives. `None`
+    /// for each other cycle.
+    #[must_use]
+    pub fn unsealed_error(&self) -> Option<&str> {
+        match &self.outcome {
+            WireOutcome::TaskFailed { error } if self.seal_failed => Some(error),
+            _ => None,
         }
     }
 

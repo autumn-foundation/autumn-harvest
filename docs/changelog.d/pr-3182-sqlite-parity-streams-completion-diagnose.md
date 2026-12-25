@@ -2700,3 +2700,18 @@ transaction of its claim, and never settles one claim twice. Tests in the
 SQLite `integration` suite:
 `a_short_circuit_settle_that_fails_twice_starts_and_refunds_once` and
 `a_completion_settle_that_fails_twice_starts_once`.
+
+**A local result that does not encode fails the run, and its body runs
+once.** A market verdict that did not seal became a failed workflow task.
+It dropped the attempts of the local body that ran, so the next decision
+ran the body again. An inline `SQLite` attempt whose result did not encode
+also stayed `RUNNING`, and each drive ran the body again. The Postgres
+worker fails the run with the codec error. Both `SQLite` paths now do the
+same. A verdict that does not seal or open keeps each attempt with no
+output, so no plaintext reaches the market. Tests in the SQLite
+`integration` suite:
+`an_unsealed_verdict_never_runs_its_local_body_again` and
+`an_inline_attempt_that_does_not_encode_never_runs_its_body_again`. The
+plugin test is
+`a_verdict_that_does_not_seal_keeps_the_record_of_its_local_body`. The
+Postgres twin is `a_local_result_that_does_not_encode_fails_the_run`.

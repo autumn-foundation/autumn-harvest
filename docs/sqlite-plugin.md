@@ -2089,6 +2089,10 @@ reads merge the files and name the diverged queues and pairs.
   fork runs no remote local body that its record cannot serve. The decider
   refuses the cycle with the rule of the settle, so the run fails before
   any side effect, as on Postgres.
+- A local result that does not encode fails the run with the codec error,
+  as on Postgres. So the body never runs again. A verdict that does not
+  seal or open keeps each attempt with no output. Its settle fails the run
+  the same way, and no plaintext reaches the control database.
 - In slot mode, the decider of each process takes the router and the
   occupancy probe of the fleet, as each slot driver does. So a child of a
   remote cycle gets its slot.

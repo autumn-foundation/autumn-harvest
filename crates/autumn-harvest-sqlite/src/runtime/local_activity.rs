@@ -219,7 +219,7 @@ impl SqliteRuntime {
         // A completion writes its LLM calls in this transaction (issue
         // #2275).
         let tx = self.conn.transaction()?;
-        worker::append_local_events(
+        let appended = worker::append_local_events(
             &tx,
             exec,
             &events,
@@ -227,7 +227,12 @@ impl SqliteRuntime {
             llm_calls,
             staged_writes,
             failure_now(),
-        )?;
+        );
+        if let Err(error) = appended {
+            drop(tx);
+            let state = self.fail_unencoded_attempt(exec, error, now, failure_now)?;
+            return Ok((AttemptEnd::Closed(state), failure));
+        }
         if let Some(at) = retry_at {
             store::set_local_retry_at(&tx, exec, at)?;
         }
@@ -238,7 +243,7 @@ impl SqliteRuntime {
             // the cap. A pending cancel wins over a cap, as on the drive.
             if let Some(first) = events.first() {
                 let tx = self.conn.transaction()?;
-                worker::append_local_events(
+                let appended = worker::append_local_events(
                     &tx,
                     exec,
                     std::slice::from_ref(first),
@@ -246,7 +251,12 @@ impl SqliteRuntime {
                     llm_calls,
                     staged_writes,
                     failure_now(),
-                )?;
+                );
+                if let Err(error) = appended {
+                    drop(tx);
+                    let state = self.fail_unencoded_attempt(exec, error, now, failure_now)?;
+                    return Ok((AttemptEnd::Closed(state), failure));
+                }
                 tx.commit()?;
             }
             // The attempt ran, so the close reads the clock again (issue
@@ -265,6 +275,27 @@ impl SqliteRuntime {
             AttemptEnd::Next
         };
         Ok((end, failure))
+    }
+}
+
+impl SqliteRuntime {
+    /// Fail `exec` when `error` is the codec failure of the append of a
+    /// local attempt. Each other error comes back as it is.
+    ///
+    /// The body ran, and its result did not encode. Nothing of the attempt
+    /// is stored, so a later drive would run the body again. The Postgres
+    /// worker fails the run instead, and this does the same.
+    fn fail_unencoded_attempt(
+        &mut self,
+        exec: ExecutionId,
+        error: SqliteError,
+        now: i64,
+        failure_now: &(dyn Fn() -> i64 + Send + Sync),
+    ) -> SqliteResult<RunState> {
+        let Some(reason) = crate::codec::codec_failure(&error).map(str::to_owned) else {
+            return Err(error);
+        };
+        self.fail_for_unsealed_local(exec, &reason, now, failure_now())
     }
 }
 

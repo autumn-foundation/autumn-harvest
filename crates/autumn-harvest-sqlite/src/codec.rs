@@ -309,6 +309,28 @@ pub fn user_error(error: autumn_harvest::error::HarvestError) -> rusqlite::Error
     rusqlite::Error::UserFunctionError(Box::new(error))
 }
 
+/// The text of the codec failure of a codec function in a statement.
+/// `None` for each other error.
+///
+/// `SQLite` reports the error of a function as a plain `SQLITE_ERROR`. Its
+/// text is the text of the codec error. So the text tells a codec failure
+/// apart: it starts as the text of a codec [`HarvestError`] does.
+///
+/// [`HarvestError`]: autumn_harvest::error::HarvestError
+#[must_use]
+pub fn codec_failure(error: &crate::SqliteError) -> Option<&str> {
+    use autumn_harvest::error::HarvestError;
+
+    let crate::SqliteError::Sqlite(rusqlite::Error::SqliteFailure(_, Some(text))) = error else {
+        return None;
+    };
+    let codec = HarvestError::Codec(String::new()).to_string();
+    // Both unknown codec errors start with this text.
+    let unknown = HarvestError::UnknownPayloadCodec { id: String::new() }.to_string();
+    let unknown = unknown.trim_end_matches([':', ' ']);
+    (text.starts_with(&codec) || text.starts_with(unknown)).then_some(text.as_str())
+}
+
 /// Does `text` hold the envelope key at any depth?
 ///
 /// The serializer writes the key verbatim, because it holds no character

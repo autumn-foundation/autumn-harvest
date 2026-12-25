@@ -1916,7 +1916,9 @@ deletes the market rows of each erased run. The rotation sweep does not
 reach a market row, as it does not reach a Postgres `staged_task`. Do not
 retire a key while the market holds a row sealed under it. A row that does
 not open fails its attempt, and the next publish seals the work again under
-the active key. The inbox of the control database is not sealed yet. It
+the active key. A verdict whose local body ran and that does not seal or
+open fails its run instead, as a Postgres local result that does not encode
+fails it. The inbox of the control database is not sealed yet. It
 holds the payload of a cross-file signal, the body of a front op and the
 outcome of an awaited run in clear while its row lives. An erasure
 tombstones them.

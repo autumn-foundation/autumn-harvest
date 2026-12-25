@@ -315,3 +315,39 @@ async fn the_staged_values_of_a_verdict_are_ciphertext_in_the_market() {
     let opened = remote_wire::open_cycle(&flip, posted.cycle);
     assert_eq!(opened, plain.cycle);
 }
+
+/// A verdict whose local attempt does not seal keeps the record that the
+/// body ran. The record holds no output and no staged value, so the control
+/// database holds no plaintext. Postgres has no market. The twin of the
+/// outcome is `payload_depth_tests::a_local_result_that_does_not_encode_fails_the_run`.
+#[tokio::test]
+async fn a_verdict_that_does_not_seal_keeps_the_record_of_its_local_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let market = market(dir.path()).await;
+    let decision = publish(&mut driver()).await;
+    market.publish_decision(KEY, &decision).await.unwrap();
+    let claim = market
+        .claim_decision(&["sealed_staged_flow".to_owned()], "w-1")
+        .await
+        .unwrap()
+        .expect("a pending decision");
+    let down = codecs_of(Arc::new(DownEncoder));
+    let mut plain = staged_verdict(&claim.decision);
+    if let Some(local) = plain.cycle.local.as_mut() {
+        local.attempts[0].result = Ok(json!({ "local": format!("{SECRET}-output") }));
+    }
+
+    let sealed = remote_wire::seal_verdict(&down, plain);
+    assert!(market.post_verdict(&claim, &sealed).await.unwrap());
+
+    let cell = result_cell(&market).await;
+    assert_no_secret(dir.path(), &cell);
+    let posted: RemoteVerdict = serde_json::from_str(&cell).unwrap();
+    let opened = remote_wire::open_cycle(&down, posted.cycle);
+    assert!(opened.ran_a_local_body(), "{opened:?}");
+    let attempts = opened.local.map(|local| local.attempts).unwrap_or_default();
+    assert_eq!(attempts.len(), 1, "{attempts:?}");
+    assert_eq!(attempts[0].attempt, 1);
+    assert!(attempts[0].result.is_err(), "{attempts:?}");
+    assert_eq!(attempts[0].staged_writes, [] as [WireStagedWrite; 0]);
+}

@@ -938,6 +938,10 @@ impl SqliteRuntime {
         let now_fn = self.now_fn.clone();
         let failure_now = move || now_fn().as_millisecond();
         let cycle = remote_wire::open_cycle(&self.payload_codecs, verdict.cycle);
+        if let Some(error) = cycle.unsealed_error() {
+            let error = error.to_owned();
+            return self.settle_remote_unsealed(outstanding, &error, &failure_now);
+        }
         let decision = &outstanding.decision;
         let run = (decision.workflow_name.clone(), decision.queue.clone());
         let began = std::time::Instant::now();
@@ -956,6 +960,54 @@ impl SqliteRuntime {
         result?;
         self.forget_sealed_strikes()?;
         Ok(applied)
+    }
+
+    /// Fail the run of a verdict whose local body ran and whose cycle did
+    /// not seal or open, see [`WireCycle::unsealed`]. Returns whether the
+    /// verdict settled.
+    ///
+    /// An inline attempt whose result does not encode fails its run in the
+    /// same way, as on Postgres. So no later decision runs the body again.
+    /// A paused run keeps the decision until its resume. A failed seal keeps
+    /// it too, so the same verdict comes again.
+    fn settle_remote_unsealed(
+        &mut self,
+        outstanding: Outstanding,
+        error: &str,
+        failure_now: &(dyn Fn() -> i64 + Send + Sync),
+    ) -> SqliteResult<bool> {
+        let exec = outstanding.decision.exec_id;
+        let run = (
+            outstanding.decision.workflow_name.clone(),
+            outstanding.decision.queue.clone(),
+        );
+        let state = match store::execution_state(&self.conn, exec) {
+            Ok(state) => state,
+            Err(read) => {
+                self.remote_decisions.keep(outstanding);
+                return Err(read);
+            }
+        };
+        if state == crate::pause::PAUSED_STATE {
+            self.remote_decisions.keep(outstanding);
+            return Ok(false);
+        }
+        if state != "RUNNING" {
+            return Ok(false);
+        }
+        let began = std::time::Instant::now();
+        let now = failure_now();
+        let result = self.fail_for_unsealed_local(exec, error, now, failure_now());
+        if result.is_err() {
+            self.remote_decisions.keep(outstanding);
+        } else {
+            self.remote_decisions.admitted.remove(&exec);
+            self.history_cache.forget(exec);
+        }
+        self.record_settle_end(exec, (&run.0, &run.1), began.elapsed(), &result);
+        result?;
+        self.forget_sealed_strikes()?;
+        Ok(true)
     }
 
     /// The settle of [`apply_remote_decision`](Self::apply_remote_decision).

@@ -24,6 +24,11 @@
 //! a result fails its attempt with `PayloadDecodeFailed`, as an inline
 //! claim does. A decision or a verdict gives a failed workflow task.
 //!
+//! A verdict whose local body ran is the exception. A cycle that does not
+//! seal or open then keeps the record of each attempt with no output, see
+//! [`WireCycle::unsealed`]. The driver fails the run, as the Postgres worker
+//! fails a run whose local result does not encode.
+//!
 //! A market row lives only until its driver applies it. The file rotation
 //! sweep does not reach it. So do not retire a codec key while the market
 //! holds a row that names it, as for a Postgres `staged_task`. A row that
@@ -34,7 +39,7 @@ use std::collections::HashMap;
 
 use autumn_harvest::WorkflowEvent;
 use autumn_harvest::activity_progress::ActivityProgress;
-use autumn_harvest::error::HarvestResult;
+use autumn_harvest::error::{HarvestError, HarvestResult};
 use autumn_harvest::failure::{
     ActivityFailure, ERROR_TYPE_PAYLOAD_DECODE_FAILED, IntoActivityErrorString as _,
 };
@@ -314,7 +319,8 @@ pub fn open_decision(
 /// rule.
 ///
 /// A cycle that does not seal becomes a failed workflow task. So no
-/// payload goes out in clear.
+/// payload goes out in clear. A cycle whose local body ran keeps the record
+/// of each attempt, see [`WireCycle::unsealed`].
 #[must_use]
 pub fn seal_verdict(codecs: &PayloadCodecs, verdict: RemoteVerdict) -> RemoteVerdict {
     let RemoteVerdict { mut cycle, .. } = verdict;
@@ -324,10 +330,7 @@ pub fn seal_verdict(codecs: &PayloadCodecs, verdict: RemoteVerdict) -> RemoteVer
     });
     let cycle = match sealed {
         Ok(()) => cycle,
-        Err(error) => WireCycle::task_failed(format!(
-            "the remote decision could not be encoded: {}",
-            autumn_harvest::codec_rotation::sweep_error_kind(&error)
-        )),
+        Err(error) => failed_cycle(cycle, "encoded", &error),
     };
     RemoteVerdict { cycle, ..verdict }
 }
@@ -335,7 +338,8 @@ pub fn seal_verdict(codecs: &PayloadCodecs, verdict: RemoteVerdict) -> RemoteVer
 /// Open each command payload of a sealed cycle.
 ///
 /// A cycle that does not open becomes a failed workflow task, so no cycle
-/// settles on a payload that it could not read.
+/// settles on a payload that it could not read. A cycle whose local body
+/// ran keeps the record of each attempt, see [`WireCycle::unsealed`].
 #[must_use]
 pub fn open_cycle(codecs: &PayloadCodecs, mut cycle: WireCycle) -> WireCycle {
     let opened: HarvestResult<()> = cycle.payloads_mut().into_iter().try_for_each(|payload| {
@@ -344,9 +348,25 @@ pub fn open_cycle(codecs: &PayloadCodecs, mut cycle: WireCycle) -> WireCycle {
     });
     match opened {
         Ok(()) => cycle,
-        Err(error) => WireCycle::task_failed(format!(
-            "the remote decision could not be decoded: {}",
-            autumn_harvest::codec_rotation::sweep_error_kind(&error)
-        )),
+        Err(error) => failed_cycle(cycle, "decoded", &error),
     }
+}
+
+/// The cycle that replaces `cycle` when a payload of it could not be
+/// `step`, such as `encoded`.
+///
+/// The text names the kind of `error` only. A codec message can hold any
+/// text, so it never goes on the wire.
+fn failed_cycle(mut cycle: WireCycle, step: &str, error: &HarvestError) -> WireCycle {
+    let kind = autumn_harvest::codec_rotation::sweep_error_kind(error);
+    if !cycle.ran_a_local_body() {
+        return WireCycle::task_failed(format!("the remote decision could not be {step}: {kind}"));
+    }
+    // The prefix is the text of the Postgres codec error, so the failed run
+    // reads as it reads on Postgres.
+    let (_, local) = cycle.take_recorded();
+    WireCycle::unsealed(
+        format!("payload codec failure: the remote decision could not be {step}: {kind}"),
+        local,
+    )
 }
