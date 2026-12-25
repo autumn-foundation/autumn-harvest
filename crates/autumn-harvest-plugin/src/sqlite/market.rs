@@ -2104,36 +2104,84 @@ async fn apply_decision_on(
     }
 }
 
-/// Poll `work` to its end, and run `beat` every `every` beside it in the
-/// same task. `None` when a beat answers `false`, as a lost claim does.
+/// Write the waiting live chunks of `claim` to its row on `market`, if any
+/// came since the last write. A failed write keeps them for the next flush.
+async fn flush_progress(
+    market: &Market,
+    claim: &Claim,
+    relay: &ProgressRelay,
+    codecs: &PayloadCodecs,
+) {
+    let Some(batch) = relay.pending() else {
+        return;
+    };
+    match market.relay_progress(claim, &batch, codecs).await {
+        Ok(_) => relay.sent(&batch),
+        Err(error) => {
+            tracing::warn!(%error, "harvest-sqlite task market progress write failed");
+        }
+    }
+}
+
+/// How [`beat_beside`] ends.
+struct Beside<T> {
+    /// The output of the work. `None` at a halt, or when a beat answers
+    /// `false`, as a lost claim does.
+    out: Option<T>,
+    /// The beat write in flight at the end, if any. It runs on in its task.
+    writing: Option<tokio::task::JoinHandle<bool>>,
+}
+
+/// Poll `work` to its end, and run `beat` every `every` beside it, until
+/// `halt`.
 ///
-/// The task polls `work` while a beat write waits for the market. So the
-/// time of a slow or hung write never counts against a budget of `work`.
-/// A thread that blocks still stops both, so the beat stays a sign of life.
+/// The ticks run in the task that polls `work`. So a thread that blocks
+/// stops the beat too, and the beat stays a sign of life.
+///
+/// Each beat write runs in its own task, and the next tick waits for it.
+/// The time of a slow or hung write never counts against a budget of
+/// `work`. The end of `work` or a `halt` never drops a write in flight. The
+/// write ends in its task. A dropped `SyncConnectionWrapper` call blocks its
+/// thread until the statement ends. On a current-thread runtime, the drop
+/// panics.
 async fn beat_beside<T, B, BF>(
     work: impl std::future::Future<Output = T>,
+    halt: impl std::future::Future<Output = ()>,
     every: Duration,
     mut beat: B,
-) -> Option<T>
+) -> Beside<T>
 where
     B: FnMut() -> BF,
-    BF: std::future::Future<Output = bool>,
+    BF: std::future::Future<Output = bool> + Send + 'static,
 {
-    let beating = async {
-        let mut ticks = tokio::time::interval(every);
-        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // The first tick ends at once, and the claim is fresh.
-        ticks.tick().await;
-        loop {
-            ticks.tick().await;
-            if !beat().await {
-                return;
+    let mut ticks = tokio::time::interval(every);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first tick ends at once, and the claim is fresh.
+    ticks.tick().await;
+    let mut work = std::pin::pin!(work);
+    let mut halt = std::pin::pin!(halt);
+    let mut writing: Option<tokio::task::JoinHandle<bool>> = None;
+    loop {
+        let out = tokio::select! {
+            out = &mut work => Some(out),
+            () = &mut halt => None,
+            alive = async { writing.as_mut()?.await.ok() }, if writing.is_some() => {
+                writing = None;
+                match alive {
+                    Some(false) => None,
+                    Some(true) => continue,
+                    None => {
+                        tracing::warn!("harvest-sqlite beat write task failed");
+                        continue;
+                    }
+                }
             }
-        }
-    };
-    tokio::select! {
-        out = work => Some(out),
-        () = beating => None,
+            _ = ticks.tick(), if writing.is_none() => {
+                writing = Some(tokio::spawn(beat()));
+                continue;
+            }
+        };
+        return Beside { out, writing };
     }
 }
 
@@ -2212,6 +2260,7 @@ impl Serving {
             match self.market.claim_decision(&names, &self.worker_id).await {
                 Ok(Some(claim)) => {
                     let _held = InFlight::hold(&self.market.in_flight);
+                    let claim = Arc::new(claim);
                     let verdict = self.decide_beating(&mut decider, &claim, stop).await;
                     let posted = match &verdict {
                         Some(verdict) => {
@@ -2252,30 +2301,40 @@ impl Serving {
     async fn decide_beating(
         &self,
         decider: &mut SqliteRuntime,
-        claim: &DecisionClaim,
+        claim: &Arc<DecisionClaim>,
         stop: &CancellationToken,
     ) -> Option<RemoteVerdict> {
         let decide = self.scoped_to(&claim.target_key, decider.decide_remote(&claim.decision));
-        let beating = beat_beside(decide, self.market.decision_beat, move || async move {
-            match self.market.beat_decision(claim).await {
-                Ok(true) => true,
-                Ok(false) => {
-                    tracing::debug!(
-                        decision = %claim.decision.decision_id,
-                        "a remote decision lost its claim; its body stops"
-                    );
-                    false
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "harvest-sqlite decision beat failed");
-                    true
+        let halt = self.halted(stop);
+        beat_beside(decide, halt, self.market.decision_beat, || {
+            let market = Arc::clone(&self.market);
+            let claim = Arc::clone(claim);
+            async move {
+                match market.beat_decision(&claim).await {
+                    Ok(true) => true,
+                    Ok(false) => {
+                        tracing::debug!(
+                            decision = %claim.decision.decision_id,
+                            "a remote decision lost its claim; its body stops"
+                        );
+                        false
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "harvest-sqlite decision beat failed");
+                        true
+                    }
                 }
             }
-        });
+        })
+        .await
+        .out
+    }
+
+    /// End at `stop` or at the drain deadline.
+    async fn halted(&self, stop: &CancellationToken) {
         tokio::select! {
-            () = stop.cancelled() => None,
-            () = self.market.releasing.cancelled() => None,
-            verdict = beating => verdict,
+            () = stop.cancelled() => {}
+            () = self.market.releasing.cancelled() => {}
         }
     }
 
@@ -2344,6 +2403,7 @@ impl Serving {
         let Some(admission) = self.admission(&claim, stop).await else {
             return;
         };
+        let claim = Arc::new(claim);
         let run = self.run_admitted(&claim, handler, &admission, stop);
         self.scoped_to(&claim.target_key, run).await;
     }
@@ -2467,7 +2527,7 @@ impl Serving {
     /// heartbeats, and post its result.
     async fn run_admitted(
         &self,
-        claim: &Claim,
+        claim: &Arc<Claim>,
         handler: ActivityHandlerFn,
         admission: &RemoteAdmission,
         stop: &CancellationToken,
@@ -2502,40 +2562,43 @@ impl Serving {
             &serve,
             &mut beat,
         ));
-        let latest = &latest;
-        let chunks = &relay;
-        // A flush keeps its details until its write ends. A stop can drop a
-        // write in flight, and the give back then still carries the beat.
+        // A flush keeps its details until its write ends. A stop lets a
+        // write in flight end, and the give back then still carries the beat.
         // A failed write leaves them for the next flush or the give back.
-        let flushing = beat_beside(run, self.market.flush, move || async move {
-            self.flush_progress(claim, chunks).await;
-            let details = latest
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
-            let Some(details) = details else {
-                return true;
-            };
-            match self.market.heartbeat(claim, &details, &self.codecs).await {
-                Ok(_) => {
-                    // A newer beat of the body waits for the next flush.
-                    let _written = latest
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .take_if(|held| *held == details);
+        let halt = self.halted(stop);
+        let codecs = Arc::new(self.codecs.clone());
+        let flushing = beat_beside(run, halt, self.market.flush, || {
+            let market = Arc::clone(&self.market);
+            let claim = Arc::clone(claim);
+            let relay = Arc::clone(&relay);
+            let latest = Arc::clone(&latest);
+            let codecs = Arc::clone(&codecs);
+            async move {
+                flush_progress(&market, &claim, &relay, &codecs).await;
+                let details = latest
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                let Some(details) = details else {
+                    return true;
+                };
+                match market.heartbeat(&claim, &details, &codecs).await {
+                    Ok(_) => {
+                        // A newer beat of the body waits for the next flush.
+                        let _written = latest
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .take_if(|held| *held == details);
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "harvest-sqlite task market heartbeat failed");
+                    }
                 }
-                Err(error) => {
-                    tracing::warn!(%error, "harvest-sqlite task market heartbeat failed");
-                }
+                true
             }
-            true
-        });
-        let result = tokio::select! {
-            result = flushing => result,
-            () = stop.cancelled() => None,
-            () = self.market.releasing.cancelled() => None,
-        };
-        let Some(result) = result else {
+        })
+        .await;
+        let Some(result) = flushing.out else {
             let details = latest.lock().unwrap_or_else(PoisonError::into_inner).take();
             let sealed = details
                 .and_then(|details| remote_wire::seal_heartbeat(&self.codecs, &details).ok())
@@ -2543,9 +2606,14 @@ impl Serving {
             self.give_back(&claim.fence(), sealed, stop).await;
             return;
         };
+        // A flush in flight ends first. Its older chunks then never land
+        // after the last chunks.
+        if let Some(write) = flushing.writing {
+            let _ = write.await;
+        }
         // The last chunks go before the result, so the driver relays them
         // before it applies the result.
-        self.flush_progress(claim, &relay).await;
+        flush_progress(&self.market, claim, &relay, &self.codecs).await;
         let posted = self
             .post_until_settled(stop, || self.market.post(claim, &result, &self.codecs))
             .await;
@@ -2556,24 +2624,6 @@ impl Serving {
                 "a remote result lost its claim and changes nothing"
             ),
             None => self.give_back(&claim.fence(), None, stop).await,
-        }
-    }
-
-    /// Write the waiting live chunks of `claim` to its row, if any came
-    /// since the last write. A failed write keeps them for the next flush.
-    async fn flush_progress(&self, claim: &Claim, relay: &ProgressRelay) {
-        let Some(batch) = relay.pending() else {
-            return;
-        };
-        match self
-            .market
-            .relay_progress(claim, &batch, &self.codecs)
-            .await
-        {
-            Ok(_) => relay.sent(&batch),
-            Err(error) => {
-                tracing::warn!(%error, "harvest-sqlite task market progress write failed");
-            }
         }
     }
 

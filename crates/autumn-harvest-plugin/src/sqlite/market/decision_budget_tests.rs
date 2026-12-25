@@ -191,6 +191,42 @@ async fn a_serving_decider_beats_its_decision_claim() {
     run.await.unwrap();
 }
 
+/// A stop while a beat write waits for the database lets the write end.
+/// The serving loop then exits cleanly, also on a current-thread runtime.
+/// The loop never drops a database call in flight, so the claim goes back.
+#[tokio::test]
+async fn a_stop_during_a_decision_beat_write_exits_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut bare = ready_market(dir.path()).await;
+    bare.decision_beat = Duration::from_millis(40);
+    let market = Arc::new(bare);
+    let (mut rt, _clock) = driver();
+    let decision = publish(&mut rt).await;
+    market.publish_decision(KEY, &decision).await.unwrap();
+    let stop = CancellationToken::new();
+    let serving = serving(&market, dir.path(), decider()).await;
+    let run = tokio::spawn(serving.run(stop.clone()));
+    let start = Instant::now();
+    while row(&market).await.is_none_or(|row| row.state != "RUNNING") {
+        assert!(start.elapsed() < Duration::from_secs(5), "no claim");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // The lock holds each write of the market, so the next beat waits.
+    let lock = rusqlite::Connection::open(dir.path().join("control.db")).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    stop.cancel();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    lock.execute_batch("COMMIT").unwrap();
+
+    let exit = tokio::time::timeout(Duration::from_secs(10), run).await;
+    exit.expect("the serving loop exits")
+        .expect("the serving loop exits with no panic");
+    let back = row(&market).await.expect("the row stays");
+    assert_ne!(back.state, "RUNNING", "the stopped claim goes back");
+}
+
 /// A beat moves only a current claim.
 #[tokio::test]
 async fn a_decision_beat_moves_only_a_current_claim() {
@@ -300,14 +336,25 @@ async fn polled_work(steps: u32) {
 /// market never counts against the budget of the work.
 #[tokio::test(start_paused = true)]
 async fn a_slow_beat_write_does_not_pause_the_work() {
-    let beats = AtomicI64::new(0);
-    let work = beat_beside(polled_work(100), Duration::from_secs(1), || async {
-        beats.fetch_add(1, Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(900)).await;
-        true
-    });
+    let beats = Arc::new(AtomicI64::new(0));
+    let counted = Arc::clone(&beats);
+    let work = beat_beside(
+        polled_work(100),
+        std::future::pending(),
+        Duration::from_secs(1),
+        move || {
+            let counted = Arc::clone(&counted);
+            async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(900)).await;
+                true
+            }
+        },
+    );
 
-    let out = tokio::time::timeout(Duration::from_secs(11), work).await;
+    let out = tokio::time::timeout(Duration::from_secs(11), work)
+        .await
+        .map(|ended| ended.out);
 
     assert_eq!(out, Ok(Some(())), "the work ends within its own time");
     assert!(
@@ -319,11 +366,16 @@ async fn a_slow_beat_write_does_not_pause_the_work() {
 /// A beat write that never answers does not stop the work beside it.
 #[tokio::test(start_paused = true)]
 async fn a_hung_beat_write_does_not_stop_the_work() {
-    let work = beat_beside(polled_work(30), Duration::from_secs(1), || {
-        std::future::pending::<bool>()
-    });
+    let work = beat_beside(
+        polled_work(30),
+        std::future::pending(),
+        Duration::from_secs(1),
+        std::future::pending::<bool>,
+    );
 
-    let out = tokio::time::timeout(Duration::from_secs(4), work).await;
+    let out = tokio::time::timeout(Duration::from_secs(4), work)
+        .await
+        .map(|ended| ended.out);
 
     assert_eq!(out, Ok(Some(())));
 }
@@ -333,11 +385,45 @@ async fn a_hung_beat_write_does_not_stop_the_work() {
 async fn a_lost_beat_ends_the_work() {
     let work = beat_beside(
         std::future::pending::<()>(),
+        std::future::pending(),
         Duration::from_secs(1),
         || async { false },
     );
 
-    let out = tokio::time::timeout(Duration::from_secs(2), work).await;
+    let out = tokio::time::timeout(Duration::from_secs(2), work)
+        .await
+        .map(|ended| ended.out);
 
     assert_eq!(out, Ok(None));
+}
+
+/// A halt while a beat write runs ends the work at once. The write still
+/// runs to its end in its own task, so no database call drops in flight.
+#[tokio::test(start_paused = true)]
+async fn a_halt_during_a_beat_write_lets_the_write_end() {
+    let ended = Arc::new(AtomicI64::new(0));
+    let mark = Arc::clone(&ended);
+    let halt = tokio::time::sleep(Duration::from_millis(1_500));
+    let work = beat_beside(
+        std::future::pending::<()>(),
+        halt,
+        Duration::from_secs(1),
+        move || {
+            let mark = Arc::clone(&mark);
+            async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                mark.fetch_add(1, Ordering::SeqCst);
+                true
+            }
+        },
+    );
+
+    let out = tokio::time::timeout(Duration::from_secs(2), work)
+        .await
+        .expect("the halt ends the work");
+    assert_eq!(out.out, None);
+    let write = out.writing.expect("the write is still in flight");
+    assert_eq!(ended.load(Ordering::SeqCst), 0, "the write has not ended");
+    assert!(write.await.unwrap(), "the write runs to its end");
+    assert_eq!(ended.load(Ordering::SeqCst), 1);
 }

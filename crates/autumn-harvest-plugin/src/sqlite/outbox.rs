@@ -377,7 +377,7 @@ impl SqliteOutbox {
     /// refused: the start would wait for that task.
     pub async fn flush(&self) -> Result<usize, AutumnError> {
         refuse_on_driver()?;
-        Ok(self.flush_inner().await?)
+        Ok(self.flush_inner(None).await?)
     }
 
     /// Drain one batch of at most `limit` due rows. Return the number
@@ -392,10 +392,12 @@ impl SqliteOutbox {
             return Ok(0);
         }
         let _drain = self.inner.drain.lock().await;
-        Ok(self.drain_batch(limit.max(1)).await?.delivered)
+        Ok(self.drain_batch(limit.max(1), None).await?.delivered)
     }
 
-    async fn flush_inner(&self) -> Result<usize, DrainError> {
+    /// Drain every due row, as [`flush`](Self::flush) does. With `stop`,
+    /// the drain ends at the stop, but each database call runs to its end.
+    async fn flush_inner(&self, stop: Option<&CancellationToken>) -> Result<usize, DrainError> {
         if !self.inner.config.enabled {
             return Ok(0);
         }
@@ -404,7 +406,7 @@ impl SqliteOutbox {
         let _drain = self.inner.drain.lock().await;
         let mut delivered = 0;
         loop {
-            let batch = self.drain_batch(limit).await?;
+            let batch = self.drain_batch(limit, stop).await?;
             delivered += batch.delivered;
             if batch.read < full {
                 return Ok(delivered);
@@ -416,14 +418,31 @@ impl SqliteOutbox {
     ///
     /// The batch holds no app connection while a start runs. A start waits
     /// for the driver, and the driver can be in a long activity.
-    async fn drain_batch(&self, limit: i64) -> Result<Batch, DrainError> {
+    ///
+    /// With `stop`, the batch ends at the stop between two rows. A start
+    /// runs in its own task, so a stop never drops it in flight. A dropped
+    /// `SyncConnectionWrapper` call blocks its thread until the statement
+    /// ends. On a current-thread runtime, the drop panics.
+    async fn drain_batch(
+        &self,
+        limit: i64,
+        stop: Option<&CancellationToken>,
+    ) -> Result<Batch, DrainError> {
+        if stop.is_some_and(CancellationToken::is_cancelled) {
+            return Err(DrainError::Stopped);
+        }
         let rows = self.due_rows(limit).await?;
         let mut batch = Batch {
             read: rows.len(),
             delivered: 0,
         };
         for row in rows {
-            match self.dispatch(&row).await {
+            let row = Arc::new(row);
+            let started = match stop {
+                None => self.dispatch(&row).await,
+                Some(stop) => self.dispatch_until(&row, stop).await?,
+            };
+            match started {
                 Ok(exec) => batch.delivered += self.mark_delivered(row.id, &exec).await?,
                 Err(HarvestSqliteError::Stopped) => return Err(DrainError::Stopped),
                 Err(error) => self.mark_failed(&row, &error.to_string()).await?,
@@ -451,6 +470,29 @@ impl SqliteOutbox {
             .load(&mut *conn)
             .await
             .map_err(|error| database(&error))
+    }
+
+    /// Start the run of `row` once in its own task, or stop first. A start
+    /// that the stop leaves runs on in its task, and its row stays due.
+    async fn dispatch_until(
+        &self,
+        row: &Arc<DueRow>,
+        stop: &CancellationToken,
+    ) -> Result<Result<String, HarvestSqliteError>, DrainError> {
+        if stop.is_cancelled() {
+            return Err(DrainError::Stopped);
+        }
+        let outbox = self.clone();
+        let held = Arc::clone(row);
+        let start = tokio::spawn(async move { outbox.dispatch(&held).await });
+        tokio::select! {
+            () = stop.cancelled() => Err(DrainError::Stopped),
+            joined = start => match joined {
+                Ok(started) => Ok(started),
+                Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+                Err(_) => Err(DrainError::Stopped),
+            },
+        }
     }
 
     /// Start the run of `row` once.
@@ -518,10 +560,7 @@ impl SqliteOutbox {
                     () = stop.cancelled() => return,
                     _ = interval.tick() => {}
                 }
-                let outcome = tokio::select! {
-                    () = stop.cancelled() => return,
-                    outcome = self.flush_inner() => outcome,
-                };
+                let outcome = self.flush_inner(Some(&stop)).await;
                 match outcome {
                     Ok(delivered) => {
                         last_error = None;
@@ -845,7 +884,7 @@ mod tests {
 
     /// A relay on a fresh app database and Harvest file.
     struct Relay {
-        _dir: tempfile::TempDir,
+        dir: tempfile::TempDir,
         outbox: SqliteOutbox,
         harvest: HarvestSqlite,
         driver: Driver,
@@ -885,7 +924,7 @@ mod tests {
         };
         let outbox = SqliteOutbox::new(pool.clone(), harvest.clone(), config);
         Relay {
-            _dir: dir,
+            dir,
             outbox,
             harvest,
             driver,
@@ -1022,6 +1061,38 @@ mod tests {
             relay.outbox.flush().await,
             Err(error) if error.to_string().contains("stopped")
         ));
+    }
+
+    /// A stop while a mark waits for the app database lets the mark end.
+    /// The relay then exits cleanly, also on a current-thread runtime, and
+    /// the row keeps its delivery.
+    #[tokio::test]
+    async fn a_stop_during_a_mark_exits_the_relay_cleanly() {
+        let relay = relay(true).await;
+        relay.enqueue("o-held").await;
+        let lock = rusqlite::Connection::open(relay.dir.path().join("app.db")).unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let stop = CancellationToken::new();
+        let task = relay.outbox.clone().spawn(stop.clone());
+        let start = std::time::Instant::now();
+        while relay.runs("o-held").await.is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(10), "no start");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // The start went out, and its mark waits for the lock.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        stop.cancel();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        lock.execute_batch("COMMIT").unwrap();
+
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("the relay ends")
+            .expect("the relay does not panic");
+        let runs = relay.runs("o-held").await;
+        assert_eq!(relay.row("o-held").await, (1, Some(runs[0].clone())));
+        relay.driver.shutdown().await;
     }
 
     /// An activity or a workflow runs on the driver task. A flush there

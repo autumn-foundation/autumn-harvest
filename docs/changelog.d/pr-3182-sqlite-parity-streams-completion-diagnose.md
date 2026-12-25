@@ -2850,3 +2850,12 @@ local activity keeps the slot until its body settles. A full key publishes
 no decision and runs no inline cycle. A settle, a cut claim and a closed
 run free the slot. The SQLite tests are in `remote_decision_concurrency.rs`.
 The Postgres twins are in `workflow_task_key_gate_db_tests.rs`.
+
+A stop of a SQLite serving process no longer drops a database call in
+flight. A dropped `SyncConnectionWrapper` call panics on a current-thread
+runtime, and on a multi-thread runtime it blocks a worker thread. The
+decision beat and the activity heartbeat flush now run each write in a task
+of their own, so a stop, a drain deadline or the end of the body lets the
+write end. The outbox relay stops between two rows, and a start runs in its
+own task. A bounded read of another host waits for a call that runs in its
+own task. The new tests stop each loop while a lock holds its write.

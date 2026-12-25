@@ -63,6 +63,18 @@ async fn beat_once(ctx: &ActivityContext, _input: Value) -> Result<Value, String
     Ok(Value::Null)
 }
 
+/// Beats each 10 ms, and never answers.
+#[activity(queue = "remote")]
+async fn beat_on(ctx: &ActivityContext, _input: Value) -> Result<Value, String> {
+    for step in 0u64.. {
+        ctx.heartbeat(serde_json::json!({ "step": step }))
+            .await
+            .map_err(|error| error.to_string())?;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Ok(Value::Null)
+}
+
 /// Never answers.
 #[activity(queue = "remote")]
 async fn stall(_ctx: &ActivityContext, _input: Value) -> Result<Value, String> {
@@ -143,6 +155,7 @@ async fn serving(market: &Arc<Market>, dir: &std::path::Path) -> Serving {
             ("unadmitted".to_owned(), unadmitted_info().handler),
             ("raced".to_owned(), raced_info().handler),
             ("beat_once".to_owned(), beat_once_info().handler),
+            ("beat_on".to_owned(), beat_on_info().handler),
         ]),
         state: autumn_harvest::context::empty_shared_state(),
         codecs: PayloadCodecs::default(),
@@ -481,5 +494,48 @@ async fn a_failed_heartbeat_write_keeps_its_details() {
     );
     stop.cancel();
     loops.await.unwrap();
+    admit.abort();
+}
+
+/// A stop while a heartbeat write waits for the database lets the write
+/// end. The serving loop then exits cleanly, also on a current-thread
+/// runtime. The claim goes back with its last beat.
+#[tokio::test]
+async fn a_stop_during_a_heartbeat_write_exits_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut bare = bare_market(dir.path());
+    bare.flush = Duration::from_millis(40);
+    let market = Arc::new(bare);
+    market.ready().await.unwrap();
+    market.publish("slot-0", &task("beat_on")).await.unwrap();
+    let admit = admit_claims(&market);
+    let stop = CancellationToken::new();
+    let loops = tokio::spawn(serving(&market, dir.path()).await.run(stop.clone()));
+    let start = Instant::now();
+    while market.rows_of("slot-0").await.unwrap()[0]
+        .heartbeat
+        .is_none()
+    {
+        assert!(start.elapsed() < Duration::from_secs(10), "no heartbeat");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // The lock holds each write of the market, so the next flush waits.
+    let lock = rusqlite::Connection::open(dir.path().join("control.db")).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    stop.cancel();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    lock.execute_batch("COMMIT").unwrap();
+
+    let exit = tokio::time::timeout(Duration::from_secs(10), loops).await;
+    exit.expect("the serving loops exit")
+        .expect("the serving loops exit with no panic");
+    let row = market.rows_of("slot-0").await.unwrap().remove(0);
+    assert_eq!(row.state, "RETURNED");
+    assert!(
+        row.heartbeat.is_some(),
+        "the give back carries the last beat"
+    );
     admit.abort();
 }
