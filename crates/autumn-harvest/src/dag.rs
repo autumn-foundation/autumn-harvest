@@ -1220,6 +1220,52 @@ fn bind_activity_input(binding: &DagInputBinding, outputs: &[Value]) -> Value {
     }
 }
 
+/// The forward input of node `task_idx`, from the DAG input `conf` and the
+/// outputs of its upstreams.
+///
+/// The outputs of a level do not change after it ends. So this gives the same
+/// input at the dispatch of the node and at the compensation unwind.
+fn resolve_node_input(
+    tasks: &[DagTask],
+    task_idx: usize,
+    conf: &Value,
+    outputs: &[Value],
+) -> Value {
+    let task = &tasks[task_idx];
+    // A mapped node is compensated at NODE granularity (issue #780). So its
+    // input is the whole mapped upstream array, not one cell's item.
+    if let Some(upstream_idx) = task.map_upstream {
+        return outputs[upstream_idx].clone();
+    }
+    // Highest priority (issue #702): an explicit input binding draws the
+    // activity input directly from upstream output(s). It takes the RAW
+    // output, with NO `dag_task` injection and NO `conf` wrapping.
+    if let Some(binding) = &task.input_from {
+        return bind_activity_input(binding, outputs);
+    }
+    let mapped_up = task
+        .upstreams
+        .iter()
+        .copied()
+        .find(|&i| tasks[i].map_upstream.is_some());
+    if let Some(mapped_up_idx) = mapped_up {
+        return outputs[mapped_up_idx].clone();
+    }
+    let mut object = match conf.clone() {
+        Value::Object(object) => object,
+        conf => {
+            let mut object = serde_json::Map::new();
+            object.insert("conf".to_owned(), conf);
+            object
+        }
+    };
+    object.insert(
+        "dag_task".to_owned(),
+        Value::String(task.activity_name.clone()),
+    );
+    Value::Object(object)
+}
+
 fn short_activity_name(type_name: &str) -> String {
     type_name
         .rsplit("::")
@@ -1281,10 +1327,6 @@ pub async fn run_unified_dag(
     let n = tasks.len();
     let mut statuses: Vec<TaskStatus> = vec![TaskStatus::Skipped; n];
     let mut outputs: Vec<Value> = vec![Value::Null; n];
-    // Resolved forward inputs, retained ONLY for nodes that declare a
-    // compensator (issue #780) so the unwind envelope can carry them. Every
-    // other slot stays `Value::Null` and costs nothing.
-    let mut inputs: Vec<Value> = vec![Value::Null; n];
     // Whether each node actually dispatched forward work. A mapped node over an
     // EMPTY upstream array reaches `Succeeded` without dispatching an instance.
     // So it has NO side effect to undo. A compensation would issue a refund for
@@ -1380,20 +1422,14 @@ pub async fn run_unified_dag(
             }
 
             if let Some(upstream_idx) = tasks[task_idx].map_upstream {
-                let upstream_val = outputs[upstream_idx].clone();
-                // A mapped node is compensated at NODE granularity (issue
-                // #780). So its "resolved forward input" is the whole mapped
-                // upstream array, not one cell's item.
-                if tasks[task_idx].compensate.is_some() {
-                    inputs[task_idx] = upstream_val.clone();
-                }
+                let upstream_val = &outputs[upstream_idx];
                 let policy = tasks[task_idx].map_failure_policy;
                 let activity_name_clone = activity_name.clone();
                 let queue_str_clone = queue_str.clone();
                 let retry_override_clone = retry_override.clone();
                 let stc_override_clone = stc_override;
                 activity_futs.push(Box::pin(async move {
-                    let Value::Array(array) = &upstream_val else {
+                    let Value::Array(array) = upstream_val else {
                         // A deterministic, pre-dispatch input-shape rejection,
                         // NOT an engine error (issue #780). It used to
                         // `return Err`, and `activity_result?` propagated it past
@@ -1429,16 +1465,15 @@ pub async fn run_unified_dag(
 
                     let mut instance_futs = Vec::new();
                     for (i, item) in array.iter().enumerate() {
-                        let item_input = item.clone();
                         let act_name = activity_name_clone.clone();
                         let q_str = queue_str_clone.clone();
                         let ret_override = retry_override_clone.clone();
                         let stc_over = stc_override_clone;
                         instance_futs.push(async move {
                             let res = ctx
-                                .execute_activity_raw_with_opts(
+                                .execute_activity_deferred(
                                     &act_name,
-                                    item_input,
+                                    || item.clone(),
                                     &q_str,
                                     ret_override,
                                     stc_over,
@@ -1567,53 +1602,14 @@ pub async fn run_unified_dag(
                     Ok::<_, String>((task_idx, status, final_val, true, shape_reason))
                 }));
             } else {
-                // Highest priority (issue #702): an explicit input binding
-                // draws the activity input directly from upstream output(s).
-                // It takes the RAW output, with NO `dag_task` injection and NO
-                // `conf` wrapping. The unbound `||` branch stays byte-identical.
-                let activity_input = tasks[task_idx].input_from.as_ref().map_or_else(
-                    || {
-                        let mapped_up = upstreams
-                            .iter()
-                            .copied()
-                            .find(|&i| tasks[i].map_upstream.is_some());
-                        mapped_up.map_or_else(
-                            || match input.clone() {
-                                Value::Object(mut object) => {
-                                    object.insert(
-                                        "dag_task".to_owned(),
-                                        Value::String(activity_name.clone()),
-                                    );
-                                    Value::Object(object)
-                                }
-                                conf => {
-                                    let mut object = serde_json::Map::new();
-                                    object.insert("conf".to_owned(), conf);
-                                    object.insert(
-                                        "dag_task".to_owned(),
-                                        Value::String(activity_name.clone()),
-                                    );
-                                    Value::Object(object)
-                                }
-                            },
-                            |mapped_up_idx| outputs[mapped_up_idx].clone(),
-                        )
-                    },
-                    |binding| bind_activity_input(binding, &outputs),
-                );
-
-                // Retain the resolved forward input for the compensation
-                // envelope (issue #780) before it is moved into the dispatch
-                // future. Uncompensated nodes clone nothing.
-                if tasks[task_idx].compensate.is_some() {
-                    inputs[task_idx] = activity_input.clone();
-                }
-
+                // A replayed node reads no input, so it copies no output.
+                let (graph, conf, done) = (&tasks, &input, &outputs);
+                let build_input = move || resolve_node_input(graph, task_idx, conf, done);
                 activity_futs.push(Box::pin(async move {
                     let (status, val, dispatched, reason) = match ctx
-                        .execute_activity_raw_with_opts(
+                        .execute_activity_deferred(
                             &activity_name,
-                            activity_input,
+                            build_input,
                             &queue_str,
                             retry_override,
                             stc_override,
@@ -1642,7 +1638,8 @@ pub async fn run_unified_dag(
             }
         }
 
-        for activity_result in futures::future::join_all(activity_futs).await {
+        let results = futures::future::join_all(activity_futs).await;
+        for activity_result in results {
             let (task_idx, status, val, dispatched, reason) = activity_result?;
             statuses[task_idx] = status;
             outputs[task_idx] = val;
@@ -1673,7 +1670,7 @@ pub async fn run_unified_dag(
             &NodeUnwindState {
                 statuses: &statuses,
                 dispatched_forward: &dispatched_forward,
-                inputs: &inputs,
+                conf: &input,
                 outputs: &outputs,
             },
             original,
@@ -1747,8 +1744,9 @@ struct NodeUnwindState<'a> {
     /// empty upstream array succeeds *vacuously* — nothing ran, so nothing is
     /// compensated.
     dispatched_forward: &'a [bool],
-    /// Resolved forward input of each node, echoed to its compensator.
-    inputs: &'a [Value],
+    /// The DAG input. With `outputs` it gives the forward input of each node,
+    /// which its compensator receives.
+    conf: &'a Value,
     /// Recorded output of each node, echoed to its compensator.
     outputs: &'a [Value],
 }
@@ -1801,7 +1799,7 @@ async fn unwind_dag_compensations(
             let queue = tasks[i].queue.clone().unwrap_or_default();
             let envelope = serde_json::json!({
                 "dag_compensate": tasks[i].activity_name,
-                "input": state.inputs[i],
+                "input": resolve_node_input(tasks, i, state.conf, state.outputs),
                 "output": state.outputs[i],
             });
             saga.push_compensation(move || async move {

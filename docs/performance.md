@@ -3191,6 +3191,12 @@ standalone note rather than part of the claim-path attribution table above:
   2.28x the cold replay at N=800. Two lists of waits grew one push at a
   time: 59.3% of the heap bytes at N=400. They are now sized once: -30.69%
   heap bytes at N=400, -7.35% `Ir` at N=800. Issue #3166 tracks the rest.
+* [`docs/performance-dag-drive.md`](performance-dag-drive.md)
+  — a `#[dag]` run from its trigger to its end, on `SqliteRuntime`. The
+  walker copied the input of each node before it matched the node, and a
+  replayed node dropped the copy unread: 45.9% of the heap blocks of a cold
+  24-layer graph. Only a dispatch builds the input now: -24.39% `Ir` and
+  -42.42% heap blocks for that graph.
 * [`docs/performance-agent-model-turn.md`](performance-agent-model-turn.md)
   — `AgentHarness::model_turn`, the activity side of one agent model turn
   (issues #1973, #2264); baseline only. The delta form re-hashes the whole
