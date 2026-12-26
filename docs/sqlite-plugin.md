@@ -3447,10 +3447,15 @@ this backend does not have: `worker(..)` other than
 thresholds and `harvest.outbox.claim_ttl_ms`.
 
 `load_shed` does nothing on SQLite yet. This is a gap, not a design
-choice: the backend has named queues, but no sampler reads their backlog
-and no start answers `429`. An app that needs load shedding runs on
-Postgres. See
+choice: the plugin accepts the option, but no sampler reads the backlog of
+a queue, so no start answers `429` for load. An app that needs load
+shedding runs on Postgres. Issue #3195 ports the sampler. See
 [Automatic load shedding](operations/load-shedding.md#sqlite).
+
+A dispatched activity retries with no jitter on SQLite. A `RetryPolicy`
+with a `JitterPolicy` waits the base delay of the policy, and Postgres
+applies the seeded jitter. Issue #3195 ports it too. See
+[Retry jitter](retry-jitter.md#sqlite).
 
 `ramp_guard` runs on SQLite. The guard reads and clears each Harvest file,
 and writes its audit row to the control store. A slot of another host

@@ -102,7 +102,7 @@
 //!   needs the jitter too. A local activity and a workflow retry already take the seeded
 //!   jitter of Postgres. Retry timing (`run_at`) is not recorded in
 //!   `harvest_events`, so the gap has no replay or byte-identity impact
-//!   (issue #1069).
+//!   (issue #1069). Issue #3195 ports the jitter.
 //! - **Activity `start_to_close` timeouts are honored.** The declared or per-call
 //!   `start_to_close` comes from `#[activity(start_to_close = "…")]` or
 //!   `execute_activity_with_opts`. It flows through the scheduling command's

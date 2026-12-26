@@ -9,8 +9,8 @@ a caller can tell overload from an operator halt.
 Load shedding is opt-in per queue. A deployment with no policy runs no
 sampler and no extra SQL.
 
-Load shedding runs on Postgres only. On SQLite it is a gap: the option
-sheds no start. See [SQLite](#sqlite).
+Load shedding runs on Postgres only. On SQLite it is a gap (#3195): the
+option sheds no start. See [SQLite](#sqlite).
 
 Shedding acts at admission. Inside the queue, the claim order also favors
 running workflows over new starts. See [`claim-order.md`](claim-order.md).
@@ -193,4 +193,5 @@ Load shedding does nothing on the SQLite backend yet. This is a gap.
 `HarvestPlugin::load_shed` and `HarvestBuilder::load_shed` store the
 config, but no sampler reads the backlog of a SQLite queue, and no start
 answers `429`. A SQLite app accepts each start that the manual gate admits.
-An app that needs load shedding runs on Postgres.
+An app that needs load shedding runs on Postgres. Issue #3195 ports the
+sampler. See [the SQLite gaps](../sqlite-backend.md#12-gaps-and-follow-ups).

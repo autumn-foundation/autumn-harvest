@@ -77,8 +77,16 @@ The two re-dispatch loops use `Equal`, not `Full`. Each delay is at least
 half the base. This floor prevents a hot loop when many executions block or
 panic together.
 
-The SQLite backend ignores `JitterPolicy` and retries at the base delay. It
-has a single writer, so no fleet retries together.
+## SQLite
+
+The retry jitter of a dispatched activity is a gap of the SQLite backend.
+A `RetryPolicy` with `JitterPolicy::Full`, `Equal` or `Decorrelated` waits
+the base delay of the policy there. Postgres applies the seeded jitter. A
+local activity and a workflow retry take the seeded jitter on both
+backends. Several plugin processes can share the tasks of one SQLite
+queue, so many failed tasks can retry at one time. Issue #3195 ports the
+jitter. See
+[the SQLite gaps](sqlite-backend.md#12-gaps-and-follow-ups).
 
 ## Cron schedule fire jitter
 
