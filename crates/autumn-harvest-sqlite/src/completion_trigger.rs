@@ -579,6 +579,9 @@ pub(crate) struct OutboxRow {
     /// The target type that a remote verdict froze. `None` makes the relay
     /// read the registry of this process.
     pub(crate) frozen: Option<FrozenRun>,
+    /// Whether the start waits until this process registers the target
+    /// type. The fire had no frozen type and no registration of the type.
+    pub(crate) awaits_type: bool,
 }
 
 /// The values of a new outbox row.
@@ -609,6 +612,8 @@ pub(crate) struct NewOutboxRow<'a> {
     pub(crate) queue_name: Option<&'a str>,
     /// The target type that a remote verdict froze, if any.
     pub(crate) frozen: Option<&'a FrozenRun>,
+    /// Whether the start waits until the relay registers the target type.
+    pub(crate) awaits_type: bool,
 }
 
 /// Write one outbox row. The row is due at once.
@@ -625,8 +630,8 @@ pub(crate) fn insert_outbox(
         "INSERT INTO harvest_completion_trigger_outbox (id, source_exec_id, trigger_id, \
            target_shard, target_workflow_name, target_workflow_id, target_input, queue_name, \
            concurrency_key, concurrency_limit, priority, max_workflow_input_bytes, \
-           created_at_us, tenant, frozen_target_json) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?14, ?8, ?9, ?10, ?11, ?12, ?13, ?15)",
+           created_at_us, tenant, frozen_target_json, awaits_type) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?14, ?8, ?9, ?10, ?11, ?12, ?13, ?15, ?16)",
     )?
     .execute(params![
         Uuid::new_v4().to_string(),
@@ -644,6 +649,7 @@ pub(crate) fn insert_outbox(
         row.tenant,
         row.queue_name,
         row.frozen.map(serde_json::to_string).transpose()?,
+        row.awaits_type,
     ])?;
     Ok(())
 }
@@ -651,7 +657,7 @@ pub(crate) fn insert_outbox(
 /// The columns of an outbox row, in the order of [`RawOutbox::read`].
 const OUTBOX_COLUMNS: &str = "id, source_exec_id, trigger_id, target_workflow_name, \
      target_workflow_id, target_input, max_workflow_input_bytes, tenant, queue_name, \
-     frozen_target_json FROM harvest_completion_trigger_outbox";
+     frozen_target_json, awaits_type FROM harvest_completion_trigger_outbox";
 
 /// The text columns of one outbox row, before the parse.
 struct RawOutbox {
@@ -665,6 +671,7 @@ struct RawOutbox {
     tenant: Option<String>,
     queue_name: Option<String>,
     frozen_target: Option<String>,
+    awaits_type: bool,
 }
 
 impl RawOutbox {
@@ -680,6 +687,7 @@ impl RawOutbox {
             tenant: row.get(7)?,
             queue_name: row.get(8)?,
             frozen_target: row.get(9)?,
+            awaits_type: row.get(10)?,
         })
     }
 
@@ -703,6 +711,7 @@ impl RawOutbox {
                 .map(|text| serde_json::from_str(&text))
                 .transpose()
                 .map_err(|_| SqliteError::corrupt("outbox frozen_target_json"))?,
+            awaits_type: self.awaits_type,
         })
     }
 }

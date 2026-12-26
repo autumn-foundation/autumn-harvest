@@ -1138,7 +1138,23 @@ the keys depend on the input, so the fire resolves them with the key
 expressions of the registry of the driver. A driver with no key expression
 for a keyed target defers the start to the outbox. The relay backs off
 until the driver registers the type, and never starts the target unkeyed.
-The relay checks the input of its row the same way. A target that a
+The relay checks the input of its row the same way. The settle reads the
+triggers again, so an operator can add a trigger or change its target type
+after the publish. The decider then froze nothing for that target. A fire
+with no frozen type, on a driver that does not register the type, has no
+quota key, no concurrency limit and no run timeout. It never starts so when
+the decider could have frozen them. That is so when the decision did not
+hold the pair of the trigger and its target type. It is also so when the
+decider froze a target of that type for another close. Such a fire resolves
+its pair once, and its start waits in the outbox with the `awaits_type`
+mark. The relay backs off until a restart of the driver registers the type.
+It then starts the target with the limits and the input cap of that
+registration. A pair that the decision held, with no frozen target of its
+type, has no limits on the decider either. It starts at once, as a Postgres
+worker starts a type that it does not register. The decider also freezes
+nothing for a trigger whose state no planned close reaches. Such a fire
+reads the registry of the driver. An inline cycle and a cascade close read
+the registry of the driver too, as on Postgres. A target that a
 decider of an older build froze has no digest. Its frozen keys apply as
 they did on that build, also to the input of a changed mapping. A cancel seal counts a
 task row with frozen defaults as a registered activity, so it records

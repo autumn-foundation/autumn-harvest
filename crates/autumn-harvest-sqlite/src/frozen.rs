@@ -20,7 +20,7 @@
 //! An operator route reads the registry of this process only, as on
 //! Postgres. A fork override and a pacing override are such routes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use autumn_harvest::ExecutionId;
 use autumn_harvest::completion_trigger::TerminalState;
@@ -55,15 +55,24 @@ pub struct FrozenRuns {
     /// trigger id. A trigger can hold one target for each close that the
     /// settle can seal, such as a completion and a timeout.
     targets: HashMap<Uuid, Vec<FrozenTarget>>,
+    /// Each pair of a trigger id and a target type that the decision held.
+    /// The decider froze a target only for such a pair.
+    held: HashSet<(Uuid, String)>,
 }
 
 impl FrozenRuns {
     /// The frozen runs and the frozen trigger targets of a verdict of the
-    /// run `exec`.
+    /// run `exec`. `held` gives each pair of a trigger id and a target type
+    /// that the decision held.
     #[must_use]
-    pub fn of(exec: ExecutionId, runs: Vec<FrozenRun>, targets: Vec<FrozenTarget>) -> Self {
+    pub fn of(
+        exec: ExecutionId,
+        (runs, targets): (Vec<FrozenRun>, Vec<FrozenTarget>),
+        held: impl IntoIterator<Item = (Uuid, String)>,
+    ) -> Self {
         let mut frozen = Self {
             exec: Some(exec),
+            held: held.into_iter().collect(),
             ..Self::default()
         };
         for target in targets {
@@ -136,6 +145,41 @@ impl FrozenRuns {
                 && target.error.as_deref() == error
                 && target.workflow_name == target_name
         })
+    }
+
+    /// Whether the start of `target_name` by the trigger `trigger` of the
+    /// run `exec` waits for a registration of its type.
+    ///
+    /// The caller asks only for a start with no frozen type, on a process
+    /// that does not register the type. The start then has no quota key, no
+    /// concurrency limit and no run timeout. It waits when the decider could
+    /// have frozen them. That is so in two cases:
+    ///
+    /// - The decision did not hold the pair. An operator added the trigger
+    ///   or changed its target type after the publish, so the decider never
+    ///   saw it.
+    /// - The decider froze a target of the type for another close or
+    ///   another trigger. So it registers the type, and this close is one
+    ///   that it did not plan.
+    ///
+    /// The decider freezes nothing for a type that it does not register. So
+    /// a held pair with no frozen target of its type has no limits on the
+    /// decider either, and it starts at once, as on Postgres. The decider
+    /// also freezes nothing for a trigger whose state no planned close
+    /// reaches. Such a pair reads the registry of this process. A cascade
+    /// close of another run never waits here.
+    #[must_use]
+    pub fn awaits_type(&self, exec: ExecutionId, trigger: Uuid, target_name: &str) -> bool {
+        if self.exec != Some(exec) {
+            return false;
+        }
+        let held = self.held.contains(&(trigger, target_name.to_owned()));
+        let registered = self
+            .targets
+            .values()
+            .flatten()
+            .any(|target| target.workflow_name == target_name);
+        !held || registered
     }
 }
 

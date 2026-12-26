@@ -25,6 +25,9 @@
 //!   with no key expression for its input backs off. The row holds the
 //!   digest of the frozen input under the column rule, and a digest that
 //!   does not decode keeps the row.
+//! - A row that waits for its target type backs off until this process
+//!   registers the type, see `awaits_type`. Its start then takes the limits
+//!   and the input cap of the registration.
 //!
 //! One writer holds the file, so a relay needs no claim lock. Each row
 //! commits in its own transaction, and the counters follow the commit.
@@ -116,6 +119,62 @@ fn open_frozen(
         })
 }
 
+/// The input cap of the relayed start of `row`. `None` when the row waits
+/// for a target type that this process does not register, see
+/// `awaits_type`. The row then backs off.
+///
+/// The fire of a row that waits for its type knew no cap of the type. So
+/// the cap of the registration applies to it.
+fn relay_cap(effects: &TerminalEffects<'_>, row: &OutboxRow) -> Option<u64> {
+    if !row.awaits_type {
+        return Some(row.max_workflow_input_bytes);
+    }
+    let Some(policy) = effects.policies.get(&row.target_workflow_name) else {
+        tracing::debug!(
+            outbox_id = %row.id,
+            target_workflow = %row.target_workflow_name,
+            "completion trigger outbox: this process does not register the target type; \
+             the row backs off"
+        );
+        return None;
+    };
+    Some(policy.admission().input_cap())
+}
+
+/// Drop the row `row` when its input is over `cap`. Its fires row records
+/// `payload_too_large`. Returns `None` for an input that fits.
+///
+/// # Errors
+///
+/// Returns a persistence error, or a cap check error other than an
+/// oversized input.
+fn drop_oversized(
+    conn: &Connection,
+    row: &OutboxRow,
+    input: &serde_json::Value,
+    cap: u64,
+) -> SqliteResult<Option<Relayed>> {
+    let Err(error) = check_input_cap(input, cap) else {
+        return Ok(None);
+    };
+    if !matches!(error, SqliteError::PayloadTooLarge { .. }) {
+        return Err(error);
+    }
+    tracing::error!(
+        target_workflow = %row.target_workflow_name,
+        error = %error,
+        "completion trigger outbox: oversized input payload; deleting outbox row"
+    );
+    stored::delete_outbox(conn, &row.id)?;
+    stored::set_fire_outcome(
+        conn,
+        row.source_exec_id,
+        row.trigger_id,
+        OUTCOME_PAYLOAD_TOO_LARGE,
+    )?;
+    Ok(Some(Relayed::TooLarge))
+}
+
 /// Relay one outbox row in the open transaction `conn`.
 fn relay_row(
     conn: &Connection,
@@ -148,6 +207,9 @@ fn relay_row(
         stored::delete_outbox(conn, &row.id)?;
         return Ok(Relayed::Delivered);
     }
+    let Some(cap) = relay_cap(effects, row) else {
+        return backoff(conn);
+    };
     // The relay resolves the queue of the target run again, as the Postgres
     // relay does. A row with no queue takes the queue of a schedule.
     let queue = target_queue(conn, effects, row.queue_name.as_deref(), name);
@@ -164,23 +226,8 @@ fn relay_row(
             reason: gate.reason,
         });
     }
-    if let Err(error) = check_input_cap(&input, row.max_workflow_input_bytes) {
-        if !matches!(error, SqliteError::PayloadTooLarge { .. }) {
-            return Err(error);
-        }
-        tracing::error!(
-            target_workflow = %name,
-            error = %error,
-            "completion trigger outbox: oversized input payload; deleting outbox row"
-        );
-        stored::delete_outbox(conn, &row.id)?;
-        stored::set_fire_outcome(
-            conn,
-            row.source_exec_id,
-            row.trigger_id,
-            OUTCOME_PAYLOAD_TOO_LARGE,
-        )?;
-        return Ok(Relayed::TooLarge);
+    if let Some(relayed) = drop_oversized(conn, row, &input, cap)? {
+        return Ok(relayed);
     }
     let started = start_target_run(
         conn,

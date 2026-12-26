@@ -277,11 +277,13 @@ fn evaluate(
             } => {
                 // The frozen type applies to each input. Only its keys
                 // depend on the planned input, see `target_keys`.
+                let frozen = frozen.and_then(|target| target.run.as_ref());
                 let target = Target {
                     trigger,
                     workflow_id: &target_workflow_id,
                     input,
-                    frozen: frozen.and_then(|target| target.run.as_ref()),
+                    frozen,
+                    awaits_type: awaits_type(effects, exec, trigger, frozen),
                 };
                 start_target(conn, effects, exec, source, &target, now)?;
             }
@@ -362,6 +364,33 @@ struct Target<'a> {
     /// The type of the target that a remote verdict froze. `None` reads
     /// the registry of this process.
     frozen: Option<&'a FrozenRun>,
+    /// Whether the start waits in the outbox until this process registers
+    /// the target type, see [`awaits_type`].
+    awaits_type: bool,
+}
+
+/// Whether the start of `trigger` in the remote settle of `exec` waits for
+/// a registration of its target type.
+///
+/// A start with no frozen type on a process that does not register the
+/// type has no quota key, no concurrency limit and no run timeout. It never
+/// starts so when the decider could have frozen them, see
+/// `FrozenRuns::awaits_type`. The start then waits in the outbox. The relay
+/// starts it once a restart of this process registers the type. An inline
+/// cycle and a cascade close never wait: the registry of this process
+/// applies to them, as on Postgres.
+fn awaits_type(
+    effects: &TerminalEffects<'_>,
+    exec: ExecutionId,
+    trigger: &CompletionTriggerView,
+    frozen: Option<&FrozenRun>,
+) -> bool {
+    let name = trigger.target_workflow_name.as_str();
+    frozen.is_none()
+        && effects
+            .frozen
+            .is_some_and(|runs| runs.awaits_type(exec, trigger.id, name))
+        && effects.policies.get(name).is_none()
 }
 
 /// The policy of a target run of `name`: the type that a remote verdict
@@ -662,12 +691,14 @@ fn gate_blocks(
     Ok(true)
 }
 
-/// Defer a target start that the quota of its target refused.
+/// Defer a target start that the quota of its target refused, or a start
+/// that waits for its target type, see [`awaits_type`].
 ///
 /// The outbox row keeps the column form of the input, the tenant of the
 /// source and the start limits of the fire. It also keeps the type that a
-/// remote verdict froze, so the relay starts the target with it. The fire
-/// counts `started`, as on Postgres.
+/// remote verdict froze, so the relay starts the target with it. A row
+/// that waits for its type says so, and the relay keeps it until this
+/// process registers the type. The fire counts `started`, as on Postgres.
 fn defer_to_outbox(
     conn: &Connection,
     effects: &TerminalEffects<'_>,
@@ -714,6 +745,7 @@ fn defer_to_outbox(
             tenant: source.tenant.as_deref(),
             queue_name: target.trigger.queue_name.as_deref(),
             frozen: frozen.as_ref(),
+            awaits_type: target.awaits_type,
         },
         now * 1000,
     )?;
@@ -756,6 +788,15 @@ fn start_target(
     if !inserted {
         record_resolution(effects, trigger.id, false, |_, _| {});
         return Ok(());
+    }
+    if target.awaits_type {
+        tracing::warn!(
+            trigger_id = %trigger.id,
+            target_workflow_name = %target_name,
+            "the decider froze no admission for the target, and this process does not \
+             register its type; the start waits in the outbox until it does"
+        );
+        return defer_to_outbox(conn, effects, exec, source, target, now);
     }
     let cap = target_policy(effects, target_name, target.frozen).map_or_else(
         || AdmissionPolicy::default().input_cap(),
