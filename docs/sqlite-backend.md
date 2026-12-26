@@ -1001,8 +1001,9 @@ deadline. The resume returns the count of the credited tasks
 and the reason and actor of the hold that it ended.
 
 **The read.** `list_paused_activities` and `list_paused_queues` list each
-hold, oldest first, with the count of the tasks that it holds. A hold that
-holds no task is listed with `0`.
+hold, oldest first, with the count of the tasks that it holds. A queue hold
+also counts its held decision cycles, see below. A hold that holds no task
+is listed with `0`.
 
 **Validation.** A blank name, a name with surrounding whitespace and a name
 over 255 bytes return `InvalidPause`, as Postgres refuses them. A name is
@@ -1016,15 +1017,36 @@ waited.
 a queue hold holds the decision cycles of each run on the queue. A Postgres
 hold holds the workflow tasks of the queue in the same way. A drive of a
 held run runs no cycle and returns `RunState::QueueHeld`, so its timers and
-its inline activities wait too. A run deadline still ends a held run. The
-wake read skips the timers, the tasks and the backoffs of a held run. A
-decision that the task market published before the hold can still run on
-a decider. Its verdict waits for the resume, as the verdict of a paused run
-waits.
+its local activities wait too. A run deadline still ends a held run. The
+wake read skips the timers and the backoffs of a held run.
 
-**Two differences from Postgres.** This backend has one shard, so every
-hold is fleet-wide and `scope_shard_id` is `None`. A run has no workflow
-task row, so the held count of a queue hold counts its activity tasks only.
+A Postgres hold holds only the rows of its own queue. So the drive of a
+held run still runs its ready activity tasks of a queue with no hold, and
+each such task keeps its start budget. Their close deadlines still apply.
+Each branch of an activity race can run in the hold, as each branch is a
+Postgres row that a worker claims while no workflow task runs. A run whose
+remote decision is out runs no task, so its verdict reads the tail that it
+decided.
+
+A held verdict and an admitted local activity of a held run hold no slot
+of the concurrency key of the run. A held Postgres workflow task is
+`PENDING`, so it holds none either. After the resume, the admitted body
+passes the slot gate again.
+
+A decision that the task market published before the hold can still run on
+a decider. Its verdict waits for the resume, as the verdict of a paused run
+waits. A Postgres claim takes no workflow task of a held queue, so this is
+a gap of this backend.
+
+**The held count.** A held Postgres workflow task is a `PENDING` row of the
+queue, so the held count, the paused-queue list and the resume count it. A
+run here has no such row. So a queue hold counts a run when its next drive
+has work: a first drive, which a retry in its backoff also waits for, or a
+staged signal. The diagnosis reports the same drive as a `PENDING` workflow
+task. A run that only waits for a timer or an activity counts no task.
+
+**One difference from Postgres.** This backend has one shard, so every hold
+is fleet-wide and `scope_shard_id` is `None`.
 
 ### Fairness weights and queue demand
 

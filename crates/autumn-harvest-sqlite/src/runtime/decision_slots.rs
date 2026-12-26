@@ -35,6 +35,10 @@
 //! the gate again before its body runs. A Postgres task of a resumed run
 //! passes the key gate of its claim again too.
 //!
+//! A run on a held queue follows the same rules. Its held verdict holds no
+//! slot. The hold takes the slot from its admitted local activity, so the
+//! body passes the gate again after the resume.
+//!
 //! Each run stores the limit of its type with its key, as a Postgres task
 //! row stores its cap at the start. That stored limit is the base limit of
 //! the run. A registration of the driver never replaces it. A remote
@@ -60,19 +64,28 @@ use super::SqliteRuntime;
 /// The count of the runs that hold a slot of the concurrency key of the
 /// run `?1`, and the limit of that key. `?2` is a JSON array of the runs
 /// that hold a slot while open. `?3` is a JSON array of the runs that hold
-/// one while `RUNNING`. A run with no key matches none.
+/// one while `RUNNING` on a queue with no hold. A run with no key matches
+/// none.
+///
+/// A queue hold holds the decision cycles of its runs. So a held verdict
+/// and an admitted body of a held queue hold no slot. A held Postgres
+/// workflow task stays `PENDING` and holds none either.
 ///
 /// The limit is the stored limit of the run, raised to the override `?5`.
 /// The multi-argument `MAX` of `SQLite` is `NULL` when an argument is
 /// `NULL`. So a run with no stored limit reads the registry limit `?4`.
-const HELD_SLOTS_SQL: &str = "\
+const HELD_SLOTS_SQL: &str = concat!(
+    "\
 SELECT \
   (SELECT COUNT(*) FROM harvest_executions \
     WHERE ((exec_id IN (SELECT value FROM json_each(?2)) AND state IN ('RUNNING', 'PAUSED')) \
-        OR (exec_id IN (SELECT value FROM json_each(?3)) AND state = 'RUNNING')) \
+        OR (exec_id IN (SELECT value FROM json_each(?3)) AND state = 'RUNNING' AND NOT ",
+    crate::dispatch_pause::held_run_sql!("harvest_executions"),
+    ")) \
       AND concurrency_key = run.concurrency_key), \
   COALESCE(MAX(run.concurrency_limit, COALESCE(?5, run.concurrency_limit)), ?4) \
-FROM harvest_executions AS run WHERE run.exec_id = ?1";
+FROM harvest_executions AS run WHERE run.exec_id = ?1"
+);
 
 /// The concurrency limit of the run `?1`, as [`HELD_SLOTS_SQL`] reads it.
 /// `?2` is the registry limit and `?3` is the override. A run with no key

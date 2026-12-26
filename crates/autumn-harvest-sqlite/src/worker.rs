@@ -100,7 +100,7 @@ use crate::{session, store};
 /// terminal event, so it does not stop the pass. `false` keeps the drain-all
 /// default. Fan-out (wait-all) and single or sequential activities never set
 /// the flag, so their behavior does not change.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub async fn drain_ready(
     conn: &mut Connection,
     exec_id: ExecutionId,
@@ -109,6 +109,43 @@ pub async fn drain_ready(
     // `+ Send + Sync` keeps the async `drive_one_cycle` future `Send` (clippy
     // `future_not_send`). The driver closures capture only a `Send + Sync`
     // `NowFn` `Arc` (wall clock) or a `Copy` `i64` (`_as_of`).
+    failure_now: &(dyn Fn() -> i64 + Send + Sync),
+    activities: &HashMap<String, ActivitySpec>,
+    settle_after_first_terminal: bool,
+    claim_sync: ClaimSync,
+) -> SqliteResult<bool> {
+    let produced = drain_ready_tasks(
+        conn,
+        exec_id,
+        owner,
+        now,
+        failure_now,
+        activities,
+        settle_after_first_terminal,
+        claim_sync,
+    )
+    .await?;
+    Ok(fire_due_timers(conn, exec_id, now)? || produced)
+}
+
+/// Run each ready activity task of `exec_id` at logical time `now`, with
+/// the rules of [`drain_ready`]. It fires no timer.
+///
+/// A drive of a run on a held queue calls it. That run runs no cycle, so
+/// its timers wait for the resume. Its activity tasks of another queue run,
+/// as a Postgres worker of that queue claims them in the hold.
+///
+/// Returns `true` if any terminal event was appended.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub async fn drain_ready_tasks(
+    conn: &mut Connection,
+    exec_id: ExecutionId,
+    owner: &RunOwner<'_>,
+    now: i64,
     failure_now: &(dyn Fn() -> i64 + Send + Sync),
     activities: &HashMap<String, ActivitySpec>,
     settle_after_first_terminal: bool,
@@ -323,7 +360,7 @@ pub async fn drain_ready(
         }
     }
 
-    Ok(fire_due_timers(conn, exec_id, now)? || produced)
+    Ok(produced)
 }
 
 /// Fire each due timer of `exec_id`, oldest deadline first. Returns

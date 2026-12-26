@@ -72,8 +72,10 @@ pub enum RunState {
     ///
     /// A Postgres queue hold holds the workflow tasks of the queue. So this
     /// hold holds the decision cycles of each run on the queue.
-    /// The activities and timers of the run wait, because they run inside
-    /// the cycle. A run deadline still ends the run. Call
+    /// The timers and the local activities of the run wait, because they
+    /// run inside the cycle. The drive still runs the ready activity tasks
+    /// of the run on a queue with no hold. A Postgres worker of that queue
+    /// claims them too. A run deadline still ends the run. Call
     /// [`SqliteRuntime::resume_queue`](crate::SqliteRuntime::resume_queue),
     /// then drive the run again.
     QueueHeld(String),

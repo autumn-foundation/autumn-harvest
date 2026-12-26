@@ -79,6 +79,31 @@ async fn renders(ctx: &WorkflowContext, n: i64) -> Result<String, String> {
     }
 }
 
+/// The count of the bodies of [`upscale`] that ran.
+static UPSCALES: AtomicUsize = AtomicUsize::new(0);
+
+/// A job with a 3 s start budget that any worker runs.
+#[activity(schedule_to_start = "3s")]
+async fn upscale(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    UPSCALES.fetch_add(1, Ordering::SeqCst);
+    Ok(n)
+}
+
+/// Runs `upscale` on the `gpu` queue and reports a timeout as a value.
+#[workflow]
+async fn upscales(ctx: &WorkflowContext, n: i64) -> Result<String, String> {
+    match ctx
+        .execute_activity_with_opts::<_, i64>(&upscale_info(), n, Some("gpu"), None, None)
+        .await
+    {
+        Ok(v) => Ok(format!("completed {v}")),
+        Err(autumn_harvest::HarvestError::Timeout { timeout_type, .. }) => {
+            Ok(format!("timed out {timeout_type}"))
+        }
+        Err(other) => Err(other.to_string()),
+    }
+}
+
 struct Fixture {
     rt: SqliteRuntime,
     clock: TestClock,
@@ -99,10 +124,12 @@ impl Fixture {
             waits_info(),
             naps_info(),
             renders_info(),
+            upscales_info(),
         ] {
             rt.register_workflow(&info);
         }
         rt.register_activity(&render_info());
+        rt.register_activity(&upscale_info());
         let calls = Arc::clone(&charges);
         rt.register_activity_raw(
             "charge",
@@ -285,6 +312,87 @@ async fn a_queue_pause_holds_the_timers_of_its_runs() {
         &json!("rested"),
         "the resume fires the timer",
     );
+}
+
+/// A hold of the workflow queue of a run holds its decision cycles, not
+/// its activity tasks of another queue. So that task runs in the hold, and
+/// its start budget does not run out. A Postgres worker of the other queue
+/// claims it in the hold. Twin:
+/// `a_queue_pause_does_not_hold_the_activity_tasks_of_another_queue`.
+#[tokio::test]
+async fn a_queue_hold_runs_the_activity_tasks_of_another_queue() {
+    let mut f = Fixture::new();
+    let exec = f.rt.start_workflow("upscales", json!(4)).unwrap();
+    // A hold of `gpu` keeps the task `PENDING` until `default` is held too.
+    f.rt.pause_queue("gpu", "driver update", "oncall").unwrap();
+    assert_waiting(&f.rt.run_until_blocked(exec).await.unwrap(), "held");
+    assert_eq!(task_states(&f.path, exec), ["PENDING"]);
+    f.rt.pause_queue("default", "decider outage", "oncall")
+        .unwrap();
+    f.rt.resume_queue("gpu", "oncall").unwrap();
+    assert!(
+        f.rt.next_wake_at().unwrap().is_some(),
+        "the ready task of a held run is a wake"
+    );
+
+    let before = UPSCALES.load(Ordering::SeqCst);
+    let state = f.rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(&state, RunState::QueueHeld(queue) if queue == "default"),
+        "{state:?}"
+    );
+    assert_eq!(
+        UPSCALES.load(Ordering::SeqCst),
+        before + 1,
+        "the task of another queue runs in the hold"
+    );
+
+    f.clock.advance(10_000);
+    f.rt.resume_queue("default", "oncall").unwrap();
+    assert_completed(
+        &f.rt.run_until_blocked(exec).await.unwrap(),
+        &json!("completed 4"),
+        "the task ran before its start budget ran out",
+    );
+    assert_replays(
+        "upscales",
+        upscales_info().handler,
+        f.rt.load_history(exec).unwrap(),
+    )
+    .await;
+}
+
+/// A queue hold counts the held decision cycles, as a Postgres hold counts
+/// its held workflow tasks. A run counts when its next drive has work: a
+/// first drive or a staged signal. A run that only waits counts no task.
+/// Twin: `a_queue_pause_holds_the_workflow_tasks_of_the_queue`.
+#[tokio::test]
+async fn a_queue_pause_counts_the_held_decision_cycles() {
+    let mut f = Fixture::new();
+    let waiting = f.rt.start_workflow("waits", json!(0)).unwrap();
+    assert!(matches!(
+        f.rt.run_until_blocked(waiting).await.unwrap(),
+        RunState::WaitingSignal(_)
+    ));
+    let fresh = f.rt.start_workflow("waits", json!(1)).unwrap();
+
+    let paused = f.rt.pause_queue("default", "hold", "oncall").unwrap();
+    assert_eq!(paused.held_task_count, 1, "the first drive is held");
+    f.rt.send_signal(waiting, "go", json!("late")).unwrap();
+    let listed = f.rt.list_paused_queues().unwrap();
+    assert_eq!(listed[0].held_task_count, 2, "a staged signal is held too");
+
+    let resumed = f.rt.resume_queue("default", "oncall").unwrap();
+    assert_eq!(resumed.released_task_count, 2);
+    assert_completed(
+        &f.rt.run_until_blocked(waiting).await.unwrap(),
+        &json!("late"),
+        "the resume releases the signal",
+    );
+    assert!(matches!(
+        f.rt.run_until_blocked(fresh).await.unwrap(),
+        RunState::WaitingSignal(_)
+    ));
 }
 
 // ── Idempotency, provenance, validation and the read ─────────────────────────

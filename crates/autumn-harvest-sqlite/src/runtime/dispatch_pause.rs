@@ -8,6 +8,7 @@
 //! A queue hold holds the decision cycles of each run on the queue too, as a
 //! Postgres hold holds the workflow tasks of the queue. A drive of a held
 //! run runs no cycle and returns [`RunState::QueueHeld`](crate::RunState::QueueHeld).
+//! It still runs the activity tasks of the run on a queue with no hold.
 //!
 //! One rule differs, because this backend has one shard: every hold is
 //! fleet-wide, so `scope_shard_id` is always `None`.
@@ -16,14 +17,16 @@ use autumn_harvest::activity_pause::{
     ActivityPauseOutcome, ActivityResumeOutcome, PausedActivity, validate_activity_name,
 };
 use autumn_harvest::queue_pause::{PauseOutcome, PausedQueue, ResumeOutcome, validate_queue_name};
-use autumn_harvest::{HarvestError, HarvestResult};
+use autumn_harvest::{ExecutionId, HarvestError, HarvestResult};
 use jiff::Timestamp;
 
 use crate::dispatch_pause::{self as stored, Hold, HoldRow};
 use crate::error::{SqliteError, SqliteResult};
 use crate::remote_task::{self, PauseScope};
+use crate::worker;
 
 use super::SqliteRuntime;
+use super::outcome::RunState;
 
 /// The name that `validate` accepts, or the Postgres refusal as
 /// [`SqliteError::InvalidPause`].
@@ -150,8 +153,12 @@ impl SqliteRuntime {
     /// The hold applies to each `PENDING` activity task of the queue, with
     /// the rules of [`pause_activity`](Self::pause_activity). It also holds
     /// the decision cycles of each run on the queue. A held run runs no
-    /// cycle until the resume, so its timers and its inline activities wait
-    /// too. A run deadline still ends a held run.
+    /// cycle until the resume, so its timers and its local activities wait
+    /// too. Its activity tasks of another queue still run. A run deadline
+    /// still ends a held run.
+    ///
+    /// The held count also counts the held decision cycles, as the
+    /// Postgres count includes the `PENDING` workflow tasks of the queue.
     ///
     /// # Errors
     ///
@@ -172,6 +179,7 @@ impl SqliteRuntime {
         }
         let (row, held_task_count, newly_paused) =
             self.place_hold(Hold::Queue, &name, reason, actor)?;
+        self.release_queue_slots(&name)?;
         Ok(PauseOutcome {
             queue_name: row.name,
             newly_paused,
@@ -254,6 +262,126 @@ impl SqliteRuntime {
         let (row, added) = stored::place(&tx, hold, name, reason, paused_by, paused_at)?;
         tx.commit()?;
         Ok((row, backlog, added))
+    }
+
+    /// Run the ready activity tasks of `exec`, a run on a held queue, then
+    /// return `held`.
+    ///
+    /// A Postgres hold holds the rows of its own queue only. A worker of
+    /// another queue claims an activity task of a held run, so that task
+    /// keeps its start budget. Here a held run runs no cycle, so its drive
+    /// runs those tasks. The claim skips each task of a held queue, as in a
+    /// cycle. The drain fires no timer, because a timer wakes the cycle.
+    ///
+    /// A run whose decision is out runs nothing, so its verdict reads the
+    /// tail that it decided. Each branch of an activity race can run in the
+    /// hold. Each branch is a Postgres row that a worker claims while no
+    /// workflow task runs. The first deadline of the run bounds the drain,
+    /// as in a cycle.
+    pub(super) async fn drain_held_run(
+        &mut self,
+        exec: ExecutionId,
+        now: i64,
+        failure_now: &(dyn Fn() -> i64 + Send + Sync),
+        row: crate::store::CycleRow,
+        held: RunState,
+    ) -> SqliteResult<RunState> {
+        if self.remote_decisions.waits_for_verdict(exec) {
+            return Ok(held);
+        }
+        let crate::store::CycleRow {
+            config,
+            workflow_name,
+            workflow_id,
+            context_headers,
+            ..
+        } = row;
+        let context_headers = context_headers.unwrap_or_default();
+        let shard_label = self.shard_label();
+        let activity_defaults = std::sync::Arc::clone(self.run_defaults());
+        let progress = self.activity_progress_sink();
+        let deadline = config.earliest_deadline();
+        let finished = {
+            let owner = worker::RunOwner {
+                workflow_id: &workflow_id,
+                workflow_type: &workflow_name,
+                tenant: config.tenant.as_deref(),
+                context_headers: &context_headers,
+                state: &self.shared_state,
+                codecs: &self.payload_codecs,
+                sessions: crate::session::SessionHost {
+                    worker_id: &self.worker_id,
+                    max_sessions: self.max_sessions,
+                },
+                quota: self
+                    .workflow_policies
+                    .get(&workflow_name)
+                    .and_then(|policy| policy.admission().quota),
+                labels: &self.worker_labels,
+                breakers: &self.breakers,
+                cost_hold: self.cost_hold.as_ref(),
+                result_store: self.payload_offloader.as_deref().map(|offloader| {
+                    worker::ResultStore {
+                        offloader,
+                        codecs: &self.payload_codecs,
+                    }
+                }),
+                metrics: &self.metrics,
+                activity_defaults: &activity_defaults,
+                served_queues: self.served_queues.as_deref(),
+                worker_build: &self.worker_build,
+                shard_label,
+                write_ledger: self.write_ledger.as_ref(),
+                progress,
+            };
+            let drain = worker::drain_ready_tasks(
+                &mut self.conn,
+                exec,
+                &owner,
+                now,
+                failure_now,
+                &self.activities,
+                false,
+                self.claim_sync,
+            );
+            match deadline {
+                Some((at, _)) => {
+                    let left = at.saturating_sub(failure_now()).max(0).unsigned_abs();
+                    worker::within_budget(drain, std::time::Duration::from_millis(left)).await
+                }
+                None => Some(drain.await),
+            }
+        };
+        match (finished, deadline) {
+            (Some(drained), _) => drained.map(|_| held),
+            // A body past the bound is dropped, as in a cycle. The seal then
+            // removes its `RUNNING` task.
+            (None, Some((at, kind))) => {
+                let now = failure_now().max(at);
+                let fired = config.fired_timeout(now).unwrap_or((at, kind));
+                self.seal_timed_out(exec, fired, now)
+            }
+            (None, None) => Ok(held),
+        }
+    }
+
+    /// Take the slot from each admitted local activity of a run on `queue`,
+    /// as a pause of the run takes it.
+    ///
+    /// A held Postgres workflow task stays `PENDING`, so it holds no slot
+    /// of its key. Here the body passes the slot gate again after the
+    /// resume. So a run of the key that took the slot in the hold keeps it.
+    fn release_queue_slots(&mut self, queue: &str) -> SqliteResult<()> {
+        for exec in self.remote_decisions.slot_admissions() {
+            match crate::store::name_and_queue_of(&self.conn, exec) {
+                Ok((_, run_queue)) if run_queue == queue => {
+                    self.remote_decisions.release_admitted_slot(exec);
+                }
+                Ok(_) | Err(SqliteError::Sqlite(rusqlite::Error::QueryReturnedNoRows)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
     }
 
     /// Delete the hold and credit its held time in one transaction. Returns

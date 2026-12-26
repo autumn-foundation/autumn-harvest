@@ -210,6 +210,11 @@ impl SqliteRuntime {
         row: store::CycleRow,
     ) -> SqliteResult<RunState> {
         if let Some(state) = self.open_cycle_gate(exec, now, &row)? {
+            // A queue hold holds the cycles of the run, not its activity
+            // tasks of another queue. The drive runs those tasks now.
+            if matches!(state, RunState::QueueHeld(_)) {
+                return boxed(|| self.drain_held_run(exec, now, failure_now, row, state)).await;
+            }
             return Ok(state);
         }
         // A run whose decision waits for its verdict runs no other cycle,

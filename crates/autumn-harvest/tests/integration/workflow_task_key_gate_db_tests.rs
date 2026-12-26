@@ -240,6 +240,47 @@ async fn a_resumed_run_waits_for_its_key() {
     assert_eq!(resumed.workflow_exec_id, Some(paused));
 }
 
+/// A queue hold leaves no claimed workflow task once the task in flight
+/// completes. So a run of the key on another queue takes the slot. After
+/// the resume, the next task of the held queue waits for the key. SQLite
+/// twins: `a_held_verdict_of_a_held_queue_frees_the_slot` and
+/// `a_held_queue_with_an_admitted_body_frees_the_slot`.
+#[tokio::test]
+async fn a_held_queue_holds_no_slot_after_its_task() {
+    let (url, _container) = setup_test_database_url_or_env().await;
+    let mut conn = connect(&url).await;
+    let held_queue = unique("wtkg-held");
+    let live_queue = unique("wtkg-live");
+    let key = unique("doc");
+    let held = enqueue(&mut conn, &held_queue, &key, 1).await;
+    let first = claim(&mut conn, &held_queue, "w1").await.expect("one task");
+    assert_eq!(first.workflow_exec_id, Some(held));
+    let live = enqueue(&mut conn, &live_queue, &key, 1).await;
+    autumn_harvest::queue_pause::pause_queue(&mut conn, &held_queue, "outage", "alice", None)
+        .await
+        .expect("pause");
+    queue::complete_task(&mut conn, &claim_of(&first), json!(null))
+        .await
+        .expect("complete");
+    let mut next = EnqueueParams::new(&held_queue, TaskType::Workflow, json!({ "doc": key }));
+    next.workflow_exec_id = Some(held);
+    next.concurrency_key = Some(key.clone());
+    next.max_concurrent = Some(1);
+    queue::enqueue(&mut conn, &next).await.expect("enqueue");
+
+    let second = claim(&mut conn, &live_queue, "w2")
+        .await
+        .expect("the held queue holds no slot");
+    assert_eq!(second.workflow_exec_id, Some(live));
+    autumn_harvest::queue_pause::resume_queue(&mut conn, &held_queue, "alice")
+        .await
+        .expect("resume");
+    assert!(
+        claim(&mut conn, &held_queue, "w3").await.is_none(),
+        "the released task waits for its key"
+    );
+}
+
 /// A task row keeps the cap of the start that wrote it. A later start of a
 /// newer registration writes a cap of two. That task runs beside the first
 /// one, but the older task of a cap of one still waits. SQLite twin:

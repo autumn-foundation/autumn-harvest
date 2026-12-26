@@ -6,7 +6,7 @@
 driver = "per_request"
 backend = ["sqlite"]
 kind = ["read"]
-tables = ["harvest_tasks"]
+tables = ["harvest_executions", "harvest_signals", "harvest_tasks"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/dispatch_pause.md"
 
@@ -14,7 +14,7 @@ plan = "docs/ledger/plans/autumn-harvest-sqlite/dispatch_pause.md"
 driver = "per_request"
 backend = ["sqlite"]
 kind = ["read"]
-tables = ["harvest_activity_pauses", "harvest_queue_pauses", "harvest_tasks"]
+tables = ["harvest_activity_pauses", "harvest_executions", "harvest_queue_pauses", "harvest_signals", "harvest_tasks"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/dispatch_pause.md"
 
@@ -38,6 +38,6 @@ plan = "docs/ledger/plans/autumn-harvest-sqlite/dispatch_pause.md"
 driver = "per_request"
 backend = ["sqlite"]
 kind = ["read", "write"]
-tables = ["harvest_activity_pauses", "harvest_queue_pauses", "harvest_tasks"]
+tables = ["harvest_activity_pauses", "harvest_executions", "harvest_queue_pauses", "harvest_signals", "harvest_tasks"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/dispatch_pause.md"

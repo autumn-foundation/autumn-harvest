@@ -79,10 +79,11 @@ use crate::error::SqliteResult;
 /// task with none is no deadline. Its due time is in the past, so a read
 /// that counted it would wake a host again at once, with no work to do.
 ///
-/// A run on a held queue runs no cycle, so its timers, its tasks and its
-/// backoffs are no deadline either. Its run deadline, its chain deadline and
-/// its SLA deadline still count, because a drive enforces each of them in
-/// the hold.
+/// A run on a held queue runs no cycle, so its timers and its backoffs are
+/// no deadline either. Its activity tasks still count, because a drive of
+/// the held run runs each task of a queue with no hold. Its run deadline,
+/// its chain deadline and its SLA deadline still count, because a drive
+/// enforces each of them in the hold.
 const NEXT_WAKE_AT_SQL: &str = concat!(
     "\
 WITH running AS MATERIALIZED (
@@ -107,7 +108,7 @@ SELECT MIN(at) FROM (
                 ELSE MIN(COALESCE(k.schedule_to_start_at, k.schedule_to_close_at),
                          COALESCE(k.schedule_to_close_at, k.schedule_to_start_at)) END)
       FROM running r CROSS JOIN harvest_tasks k ON k.exec_id = r.exec_id
-     WHERE k.state = 'PENDING' AND r.held = 0
+     WHERE k.state = 'PENDING'
     UNION ALL
     SELECT deadline_at FROM running
     UNION ALL
@@ -212,8 +213,8 @@ fn names_json(names: &[String]) -> String {
 /// Whether a running run has a ready task of one of `names` at `now`.
 ///
 /// A ready task is `PENDING`, due, not parked and not held by an operator.
-/// A hold on the queue of its run holds it too, because that run runs no
-/// cycle.
+/// A hold on the queue of its run does not hold it, because a drive of the
+/// held run runs it.
 /// A cost hold skips such a task, so the host must come back for it. A task
 /// that is due later has its own wake in [`next_wake_after`].
 ///
@@ -241,8 +242,6 @@ SELECT EXISTS (
        AND k.name IN (SELECT value FROM json_each(?1))
        AND NOT ",
     crate::dispatch_pause::held_task_sql!("k"),
-    " AND NOT ",
-    crate::dispatch_pause::held_run_sql!("r"),
     ")"
 );
 

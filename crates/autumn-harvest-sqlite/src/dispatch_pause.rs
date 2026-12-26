@@ -22,7 +22,8 @@
 //! Postgres hold holds the workflow tasks of the queue, because its claim
 //! gate has no task-type guard. Here a drive reads [`queue_held`] before it
 //! runs a cycle, and the wake read skips the timers of a held run. A run
-//! deadline still ends a held run, as the Postgres scan ends it.
+//! deadline still ends a held run, as the Postgres scan ends it. The drive
+//! still runs the activity tasks of the run on a queue with no hold.
 
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -141,15 +142,42 @@ const fn delete_sql(hold: Hold) -> &'static str {
     }
 }
 
-/// The count of the `PENDING` tasks of one name.
+/// The count of the held decision cycles of the runs on the queue `$q`.
+///
+/// A held Postgres workflow task is a `PENDING` row of the queue. A run of
+/// this backend has no such row. So a run counts when its next drive has
+/// work: a first drive or a staged signal. A retry in its backoff waits for
+/// its first drive too. The diagnosis reports the same drive as a `PENDING`
+/// workflow task. A run that only waits for a timer or an activity counts
+/// no task, as a Postgres run with no workflow task counts none.
+macro_rules! held_runs_sql {
+    ($q:literal) => {
+        concat!(
+            "(SELECT COUNT(*) FROM harvest_executions e WHERE e.queue_name = ",
+            $q,
+            " AND e.state = 'RUNNING' AND (e.start_pending = 1 OR EXISTS (SELECT 1 \
+             FROM harvest_signals s WHERE s.exec_id = e.exec_id AND s.delivered = 0)))"
+        )
+    };
+}
+
+/// The count of what a hold of one name holds. That is the `PENDING` tasks
+/// of the name. A queue hold also counts the held decision cycles of its
+/// runs.
 const fn held_count_sql(hold: Hold) -> &'static str {
     match hold {
         Hold::Activity => {
             "SELECT COUNT(*) FROM harvest_tasks WHERE name = ?1 AND state = 'PENDING'"
         }
-        Hold::Queue => "SELECT COUNT(*) FROM harvest_tasks WHERE queue = ?1 AND state = 'PENDING'",
+        Hold::Queue => concat!(
+            "SELECT (SELECT COUNT(*) FROM harvest_tasks WHERE queue = ?1 AND state = 'PENDING') + ",
+            held_runs_sql!("?1")
+        ),
     }
 }
+
+/// The count of the held decision cycles of the runs on the queue `?1`.
+const HELD_RUNS_SQL: &str = concat!("SELECT ", held_runs_sql!("?1"));
 
 /// Every hold with its held backlog, oldest first, as on Postgres.
 ///
@@ -164,12 +192,13 @@ const fn list_sql(hold: Hold) -> &'static str {
                       WHERE t.name = p.activity_name AND t.state = 'PENDING') \
              FROM harvest_activity_pauses p ORDER BY p.paused_at, p.activity_name"
         }
-        Hold::Queue => {
+        Hold::Queue => concat!(
             "SELECT p.queue_name, p.reason, p.paused_by, p.paused_at, \
                     (SELECT COUNT(*) FROM harvest_tasks t \
-                      WHERE t.queue = p.queue_name AND t.state = 'PENDING') \
-             FROM harvest_queue_pauses p ORDER BY p.paused_at, p.queue_name"
-        }
+                      WHERE t.queue = p.queue_name AND t.state = 'PENDING') + ",
+            held_runs_sql!("p.queue_name"),
+            " FROM harvest_queue_pauses p ORDER BY p.paused_at, p.queue_name"
+        ),
     }
 }
 
@@ -243,7 +272,9 @@ fn hold_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HoldRow> {
     })
 }
 
-/// The count of the `PENDING` tasks that a hold on `name` holds.
+/// The count of the `PENDING` tasks that a hold on `name` holds. A queue
+/// hold also counts the held decision cycles of its runs, as a Postgres
+/// hold counts its `PENDING` workflow tasks.
 pub fn held_count(conn: &Connection, hold: Hold, name: &str) -> SqliteResult<i64> {
     Ok(conn
         .prepare_cached(held_count_sql(hold))?
@@ -273,7 +304,11 @@ pub fn place(
 
 /// End the hold on `name` at `now` epoch milliseconds, and credit the held
 /// time of its due tasks. Returns the deleted row and the count of the
-/// credited tasks, or `None` when `name` has no hold.
+/// released work, or `None` when `name` has no hold.
+///
+/// The count is the credited tasks. A queue hold also counts the held
+/// decision cycles of its runs, as a Postgres resume counts each workflow
+/// task that it releases.
 pub fn release(
     conn: &Connection,
     hold: Hold,
@@ -290,10 +325,17 @@ pub fn release(
     // Floor the hold time to the millisecond. An earlier hold time credits a
     // little more, which is the safe side, as on Postgres.
     let paused_ms = row.paused_at.div_euclid(1000);
-    let released = conn
+    let credited = conn
         .prepare_cached(credit_sql(hold))?
         .execute(params![name, paused_ms, now])?;
-    Ok(Some((row, i64::try_from(released).unwrap_or(i64::MAX))))
+    let credited = i64::try_from(credited).unwrap_or(i64::MAX);
+    let runs: i64 = match hold {
+        Hold::Activity => 0,
+        Hold::Queue => conn
+            .prepare_cached(HELD_RUNS_SQL)?
+            .query_row(params![name], |row| row.get(0))?,
+    };
+    Ok(Some((row, credited.saturating_add(runs))))
 }
 
 /// Every hold with its held backlog, oldest first.
