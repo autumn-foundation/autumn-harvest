@@ -582,6 +582,8 @@ pub(crate) struct OutboxRow {
     /// Whether the start waits until this process registers the target
     /// type. The fire had no frozen type and no registration of the type.
     pub(crate) awaits_type: bool,
+    /// When the fire wrote the row, in epoch microseconds.
+    pub(crate) created_at_us: i64,
 }
 
 /// The values of a new outbox row.
@@ -657,7 +659,7 @@ pub(crate) fn insert_outbox(
 /// The columns of an outbox row, in the order of [`RawOutbox::read`].
 const OUTBOX_COLUMNS: &str = "id, source_exec_id, trigger_id, target_workflow_name, \
      target_workflow_id, target_input, max_workflow_input_bytes, tenant, queue_name, \
-     frozen_target_json, awaits_type FROM harvest_completion_trigger_outbox";
+     frozen_target_json, awaits_type, created_at_us FROM harvest_completion_trigger_outbox";
 
 /// The text columns of one outbox row, before the parse.
 struct RawOutbox {
@@ -672,6 +674,7 @@ struct RawOutbox {
     queue_name: Option<String>,
     frozen_target: Option<String>,
     awaits_type: bool,
+    created_at_us: i64,
 }
 
 impl RawOutbox {
@@ -688,6 +691,7 @@ impl RawOutbox {
             queue_name: row.get(8)?,
             frozen_target: row.get(9)?,
             awaits_type: row.get(10)?,
+            created_at_us: row.get(11)?,
         })
     }
 
@@ -712,6 +716,7 @@ impl RawOutbox {
                 .transpose()
                 .map_err(|_| SqliteError::corrupt("outbox frozen_target_json"))?,
             awaits_type: self.awaits_type,
+            created_at_us: self.created_at_us,
         })
     }
 }

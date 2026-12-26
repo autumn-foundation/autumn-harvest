@@ -374,11 +374,12 @@ struct Target<'a> {
 ///
 /// A start can have no frozen type, on a process that does not register
 /// the type. It then has no quota key, no concurrency limit and no run
-/// timeout. It never starts so when the decider could have frozen them, see
-/// `FrozenRuns::awaits_type`. The start then waits in the outbox. The relay
-/// starts it once a restart of this process registers the type. An inline
-/// cycle and a cascade close never wait: the registry of this process
-/// applies to them, as on Postgres.
+/// timeout. When the decider could have frozen them, the start waits in
+/// the outbox, see `FrozenRuns::awaits_type`. The relay starts it once a
+/// restart of this process registers the type. The wait has a bound. After
+/// it, the relay starts the target with no declared values, as on Postgres.
+/// An inline cycle and a cascade close never wait: the registry of this
+/// process applies to them, as on Postgres.
 fn awaits_type(
     effects: &TerminalEffects<'_>,
     exec: ExecutionId,
@@ -698,7 +699,8 @@ fn gate_blocks(
 /// source and the start limits of the fire. It also keeps the type that a
 /// remote verdict froze, so the relay starts the target with it. A row
 /// that waits for its type says so, and the relay keeps it until this
-/// process registers the type. The fire counts `started`, as on Postgres.
+/// process registers the type or the wait ends. The fire counts `started`,
+/// as on Postgres.
 fn defer_to_outbox(
     conn: &Connection,
     effects: &TerminalEffects<'_>,

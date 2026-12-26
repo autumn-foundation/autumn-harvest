@@ -162,12 +162,14 @@ impl FrozenRuns {
     ///   another trigger. So it registers the type, and this close is one
     ///   that it did not plan.
     ///
-    /// The decider freezes nothing for a type that it does not register. So
-    /// a held pair with no frozen target of its type has no limits on the
-    /// decider either. It starts at once, as on Postgres. The decider
+    /// The decider freezes nothing for a type that it does not register. It
     /// also freezes nothing for a trigger whose state no planned close
-    /// reaches. Such a pair reads the registry of this process. A cascade
-    /// close of another run never waits here.
+    /// reaches, whether or not it registers the type. The verdict does not name
+    /// the registered types of the decider. So a held pair with no frozen
+    /// target of its type cannot tell the two cases apart. It starts at once
+    /// with the registry of this process, as on Postgres. The relay ends
+    /// each wait after a grace. A cascade close of another run never waits
+    /// here.
     #[must_use]
     pub fn awaits_type(&self, exec: ExecutionId, trigger: Uuid, target_name: &str) -> bool {
         if self.exec != Some(exec) {
