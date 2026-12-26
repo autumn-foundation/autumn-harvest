@@ -345,6 +345,14 @@ name = "sqlite_mesh"
 required-features = ["sqlite"]
 test = true
 
+# Undo of an agent write: a live undo, the point of no return, an undo
+# after the run and a conflict. `test = true` runs its tests in the crate
+# test step. CI also runs `main`.
+[[example]]
+name = "undo_agent_write"
+required-features = ["sqlite"]
+test = true
+
 # The same story on Postgres, with a worker in the process.
 [[example]]
 name = "postgres_agent"

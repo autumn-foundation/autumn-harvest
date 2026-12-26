@@ -4549,6 +4549,9 @@ The plan is in [`DESIGN-2450.md`](design/DESIGN-2450.md).
 
 ## 29. Reversibility of agent writes (issue #2972)
 
+This section is the reference. Start with the
+[reversibility guide](reversibility.md), which has a runnable example.
+
 `ToolEffect` says who can see a change. A second axis, `Reversibility`,
 says whether the harness can take the change back. A call has a class
 on each axis, and the two axes form a product order with the top cell

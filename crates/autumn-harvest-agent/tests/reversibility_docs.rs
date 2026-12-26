@@ -20,6 +20,9 @@ use autumn_harvest_agent::{Reversibility, UNKNOWN_OUTCOME_ATTR};
 /// The guide that holds the section.
 const GUIDE: &str = "docs/agent-adapter.md";
 
+/// The how-to guide. It links the section, the ADR and the upgrade guide.
+const HOW_TO: &str = "docs/reversibility.md";
+
 const SECTION: &str = "## 29. Reversibility of agent writes (issue #2972)";
 
 /// The GitHub anchor of [`SECTION`].
@@ -357,6 +360,7 @@ fn each_cross_link_names_a_real_file_and_heading() {
     let mut sources: Vec<(PathBuf, String)> = vec![
         (repo_root().join(GUIDE), section(&guide, SECTION).to_owned()),
         (repo_root().join(ADR), read(ADR)),
+        (repo_root().join(HOW_TO), read(HOW_TO)),
     ];
     for name in std::iter::once(HUB_FILE.to_owned()).chain(records()) {
         sources.push((repo_root().join("docs/design").join(&name), design(&name)));

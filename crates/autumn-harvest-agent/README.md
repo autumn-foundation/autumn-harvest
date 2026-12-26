@@ -61,13 +61,16 @@ vLLM and a LiteLLM proxy. See
 cargo run -p autumn-harvest-agent --features sqlite --example sqlite_agent
 cargo run -p autumn-harvest-agent --features sqlite --example sqlite_mesh
 cargo run -p autumn-harvest-agent --features sqlite --example agent_session_entity
+cargo run -p autumn-harvest-agent --features sqlite --example undo_agent_write
 DATABASE_URL=postgres://localhost/harvest \
   cargo run -p autumn-harvest-agent --features postgres --example postgres_agent
 ```
 
 `sqlite_agent` runs the agent loop once. `sqlite_mesh` runs a small mesh: a
 delegation, a refused delegation and a restart. `agent_session_entity` runs
-a chat session as a durable `Agent`. `postgres_agent` runs the loop and a
+a chat session as a durable `Agent`. `undo_agent_write` takes back the write
+of an agent, and shows when it cannot. The guide is
+[`docs/reversibility.md`](../../docs/reversibility.md). `postgres_agent` runs the loop and a
 durable agent on Postgres, with a worker in the process.
 
 | Feature | Contents |

@@ -1252,6 +1252,11 @@ jobs:
       - name: Run the agent mesh example
         if: needs.changes.outputs.code == 'true' && matrix.shard == 3
         run: cargo run -p autumn-harvest-agent --features sqlite,eval,sandbox,anthropic,openai --example sqlite_mesh
+      # The undo example runs offline too. It exits non-zero when an act ends
+      # at another price or undo status.
+      - name: Run the agent undo example
+        if: needs.changes.outputs.code == 'true' && matrix.shard == 3
+        run: cargo run -p autumn-harvest-agent --features sqlite,eval,sandbox,anthropic,openai --example undo_agent_write
       # Issue #2741. AppArmor on Ubuntu can refuse a mount in a user
       # namespace. The gate then fails the isolation tests. This step allows
       # the namespace. It prints the old value as evidence.

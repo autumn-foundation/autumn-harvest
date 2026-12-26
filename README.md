@@ -359,7 +359,7 @@ for a compile-checked polling loop that works with and without the `db` feature.
 | [`autumn-harvest-cli`](crates/autumn-harvest-cli/) | `harvest` CLI: thin operator client for the management API |
 | [`autumn-harvest-redis`](crates/autumn-harvest-redis/) | Optional Redis Streams dispatch channel — carries references to claimable rows; Postgres stays the source of truth |
 | [`autumn-harvest-sqlite`](crates/autumn-harvest-sqlite/) | Optional SQLite storage backend for single-process and embedded deployments |
-| [`autumn-harvest-agent`](crates/autumn-harvest-agent/) | Optional durable agent loop: model and tool calls as activities, approvals as durable waits ([guide](docs/agent-adapter.md)) |
+| [`autumn-harvest-agent`](crates/autumn-harvest-agent/) | Optional durable agent loop: model and tool calls as activities, approvals as durable waits ([guide](docs/agent-adapter.md), [undo a write](docs/reversibility.md)) |
 | [`autumn-harvest-verify`](crates/autumn-harvest-verify/) | `cargo-harvest-verify`: opt-in semantic (MIR-level) determinism verifier for `#[workflow]` functions. R&D prototype, not published ([guide](docs/harvest-verify.md)) |
 | [`autumn-harvest-wasm`](crates/autumn-harvest-wasm/) | The wasmtime sandbox: deny-all guests with fuel, memory and wall-clock bounds, and journaled host calls. No database ([ADR 0024](docs/adr/0024-wasm-sandbox-crate.md)) |
 | [`autumn-harvest-sandbox-guest`](crates/autumn-harvest-sandbox-guest/) | `harvest-guest-agent`: process 1 of each Firecracker microVM for sandboxed code activities ([guide](docs/sandbox-activities.md)) |

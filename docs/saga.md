@@ -5,6 +5,9 @@ transactions with explicit LIFO compensation.  This document specifies the
 interaction between `Saga` and the workflow cancellation primitive, and the
 idempotency invariants that compensation activities must satisfy.
 
+For an agent whose model picks the steps, read the
+[reversibility guide](reversibility.md).
+
 ---
 
 ## Cancellation interaction

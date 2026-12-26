@@ -506,6 +506,8 @@ Temporal-style Schedule object.
 - **[Durable agents](agent-adapter.md)** and the **[agent mesh](agent-mesh.md)**
   ([#2262](https://github.com/autumn-foundation/autumn-harvest/issues/2262)):
   the agent, its wakes, peers, mandates, flow rules and budgets.
+- **[Reversibility](reversibility.md)**: how to undo a write of a workflow or
+  an agent, and how to gate a write that nobody can undo.
 - **[Safety report](safety-report.md)**
   ([#2004](https://github.com/autumn-foundation/autumn-harvest/issues/2004)):
   the claim, tests, results and known limits for leases, fencing,
