@@ -29,7 +29,10 @@
 //! A run that a remote verdict closes fires with the target types of the
 //! decider. The schema check, the gate owner, the input cap, the start and
 //! the outbox row read the frozen target first, see `frozen_or`. A fire
-//! with no frozen target reads the registry of this process.
+//! with no frozen target reads the registry of this process. The frozen
+//! keys apply only to the input that the decider planned, see
+//! [`target_keys`]. A fire of another input waits in the outbox when this
+//! process has no key expression for it.
 //!
 //! [`composition::close_execution`]: crate::composition::close_execution
 
@@ -272,15 +275,13 @@ fn evaluate(
                 target_workflow_id,
                 input,
             } => {
-                // The frozen keys apply only to the input that the decider
-                // planned. A changed mapping plans another input, and its
-                // start resolves fresh keys.
-                let frozen = frozen.and_then(|target| target.run_for(&input));
+                // The frozen type applies to each input. Only its keys
+                // depend on the planned input, see `target_keys`.
                 let target = Target {
                     trigger,
                     workflow_id: &target_workflow_id,
                     input,
-                    frozen,
+                    frozen: frozen.and_then(|target| target.run.as_ref()),
                 };
                 start_target(conn, effects, exec, source, &target, now)?;
             }
@@ -375,6 +376,65 @@ pub(super) fn target_policy(
         || effects.policies.get(name),
         |run| Some(WorkflowPolicy::thawed(run)),
     )
+}
+
+/// The admission keys of a target start.
+pub(super) enum TargetKeys {
+    /// No type is frozen. The start resolves the keys with the registry
+    /// of this process.
+    Registry,
+    /// The keys of the frozen type for the input of the start.
+    Frozen(RunKeys),
+    /// The frozen type is keyed, and this process has no key expression
+    /// for the input of the start. The start waits in the outbox.
+    Unresolved,
+}
+
+/// The admission keys of a start of the target type `name` with `input`.
+///
+/// The frozen keys apply to the input that the decider planned. An
+/// operator can change the mapping of a trigger before the settle. The
+/// driver then plans another input, and the old keys must never admit it.
+/// The other frozen values do not depend on the input, so they still
+/// apply. Only the key expressions come from the registry of this process.
+///
+/// A run of a decider of an older build has no input digest. Its keys
+/// apply, as they did on that build.
+///
+/// # Errors
+///
+/// Returns the refusal of a quota key over its cap, as an inline start
+/// does.
+pub(super) fn target_keys(
+    effects: &TerminalEffects<'_>,
+    name: &str,
+    frozen: Option<&FrozenRun>,
+    input: &Value,
+) -> SqliteResult<TargetKeys> {
+    frozen.map_or(Ok(TargetKeys::Registry), |run| {
+        frozen_target_keys(effects, name, run, input)
+    })
+}
+
+/// The admission keys of a start of the frozen type `run` with `input`,
+/// see [`target_keys`].
+fn frozen_target_keys(
+    effects: &TerminalEffects<'_>,
+    name: &str,
+    run: &FrozenRun,
+    input: &Value,
+) -> SqliteResult<TargetKeys> {
+    if run.input_digest.is_none() || run.planned_for(input) {
+        return RunKeys::frozen(&run.admission()).map(TargetKeys::Frozen);
+    }
+    let registry = effects.policies.get(name);
+    let thawed = WorkflowPolicy::thawed(run);
+    thawed
+        .admission()
+        .rekeyed(registry.as_ref().map(WorkflowPolicy::admission))
+        .map_or(Ok(TargetKeys::Unresolved), |policy| {
+            policy.run_keys(input).map(TargetKeys::Frozen)
+        })
 }
 
 /// The owner of the target type `name`: the owner that a remote verdict
@@ -487,7 +547,9 @@ pub(super) struct TargetStart<'a> {
 /// ceilings and the tenant of its source.
 ///
 /// A refusal rolls back each write of the start, so the caller can defer
-/// it. The caller checks the input cap and the gate first.
+/// it. The caller checks the input cap and the gate first. `None` when the
+/// keys of the frozen type do not resolve, see [`target_keys`]. The start
+/// then writes nothing, and the caller defers it.
 ///
 /// # Errors
 ///
@@ -497,16 +559,16 @@ pub(super) fn start_target_run(
     effects: &TerminalEffects<'_>,
     target: TargetStart<'_>,
     now: i64,
-) -> SqliteResult<super::StartOutcome> {
+) -> SqliteResult<Option<super::StartOutcome>> {
+    let frozen_keys = match target_keys(effects, target.name, target.frozen, &target.input)? {
+        TargetKeys::Registry => None,
+        TargetKeys::Frozen(keys) => Some(keys),
+        TargetKeys::Unresolved => return Ok(None),
+    };
     let policy = target_policy(effects, target.name, target.frozen);
     let admission = policy.as_ref().map(WorkflowPolicy::admission);
     let config = fresh_run_config(policy.as_ref(), effects.ceilings, now)?
         .of_caller(target.tenant, Some(target.queue));
-    // A frozen type holds the keys of the input, resolved by the decider.
-    let frozen_keys = target
-        .frozen
-        .map(|run| RunKeys::frozen(&run.admission()))
-        .transpose()?;
     in_savepoint(conn, || {
         let outcome = start_in_tx(
             conn,
@@ -540,7 +602,7 @@ pub(super) fn start_target_run(
                 Some(&target.source.to_string()),
             )?;
         }
-        Ok(outcome)
+        Ok(Some(outcome))
     })
 }
 
@@ -618,9 +680,12 @@ fn defer_to_outbox(
     let admission = target_policy(effects, target_name, target.frozen)
         .map(|policy| policy.admission().clone())
         .unwrap_or_default();
-    let keys = match target.frozen {
-        Some(run) => RunKeys::frozen(&run.admission())?,
-        None => admission.run_keys(&target.input)?,
+    // A key that does not resolve stays empty. The relay resolves it
+    // again before it starts the target.
+    let keys = match target_keys(effects, target_name, target.frozen, &target.input)? {
+        TargetKeys::Registry => admission.run_keys(&target.input)?,
+        TargetKeys::Frozen(keys) => keys,
+        TargetKeys::Unresolved => RunKeys::default(),
     };
     let encoded = effects
         .codecs
@@ -708,10 +773,19 @@ fn start_target(
     });
     let name = trigger.id.to_string();
     match started {
-        Ok(outcome) if outcome.created => effects
+        Ok(Some(outcome)) if outcome.created => effects
             .metrics
             .record_completion_trigger_fired(&name, "started"),
-        Ok(_) => effects
+        Ok(None) => {
+            tracing::warn!(
+                trigger_id = %trigger.id,
+                target_workflow_name = %target_name,
+                "no key expression of this process resolves the keys of the frozen target; \
+                 the start waits in the outbox"
+            );
+            defer_to_outbox(conn, effects, exec, source, target, now)?;
+        }
+        Ok(Some(_)) => effects
             .metrics
             .record_completion_trigger_fired(&name, "skipped"),
         Err(SqliteError::PayloadTooLarge { .. }) => {

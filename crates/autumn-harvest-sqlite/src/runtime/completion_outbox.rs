@@ -20,7 +20,9 @@
 //!   concurrency policy that hold at relay time, and the tenant of the row.
 //! - A row of a remote verdict keeps the target type that the decider
 //!   froze. Its gate and its start read that type first, see `frozen_or`.
-//!   A row whose input differs from the frozen input reads the registry.
+//!   A row whose input differs from the frozen input resolves its keys
+//!   with the key expressions of the registry, see `target_keys`. A row
+//!   with no key expression for its input backs off.
 //!
 //! One writer holds the file, so a relay needs no claim lock. Each row
 //! commits in its own transaction, and the counters follow the commit.
@@ -111,9 +113,9 @@ fn relay_row(
             return backoff(conn);
         }
     };
-    // The frozen keys apply only to the input that the decider planned. A
-    // row with another input resolves fresh keys from the registry.
-    let frozen = row.frozen.as_ref().filter(|run| run.planned_for(&input));
+    // The frozen type applies to each input. Only its keys depend on the
+    // planned input, see `target_keys`.
+    let frozen = row.frozen.as_ref();
     let name = row.target_workflow_name.as_str();
     if store::newest_execution_by_key(conn, name, &row.target_workflow_id)?.is_some() {
         stored::delete_outbox(conn, &row.id)?;
@@ -168,9 +170,17 @@ fn relay_row(
         now,
     );
     match started {
-        Ok(_) => {
+        Ok(Some(_)) => {
             stored::delete_outbox(conn, &row.id)?;
             Ok(Relayed::Delivered)
+        }
+        Ok(None) => {
+            tracing::debug!(
+                outbox_id = %row.id,
+                "completion trigger outbox: no key expression resolves the keys of the target; \
+                 the row backs off"
+            );
+            backoff(conn)
         }
         Err(SqliteError::QuotaExceeded { key, .. }) => {
             tracing::debug!(

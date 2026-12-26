@@ -1096,8 +1096,14 @@ another state or another error, such as a history cap failure. Each target
 keeps the planned error, so a frozen key never applies to the input of
 another error. Each target also keeps the digest of the planned input. A
 trigger whose mapping changed before the settle plans another input. Its
-fire then resolves the keys of that input from the registry of the driver.
-The relay checks the input of its row the same way. A cancel seal counts a
+fire keeps the frozen owner, timeouts, retry policy, caps and limits. Only
+the keys depend on the input, so the fire resolves them with the key
+expressions of the registry of the driver. A driver with no key expression
+for a keyed target defers the start to the outbox. The relay backs off
+until the driver registers the type, and never starts the target unkeyed.
+The relay checks the input of its row the same way. A target that a
+decider of an older build froze has no digest. Its frozen keys apply as
+they did on that build, also to the input of a changed mapping. A cancel seal counts a
 task row with frozen defaults as a registered activity, so it records
 `CancelSealed`. A fork override of an activity reads the result cap from
 the registry of the process that serves the fork, as on Postgres. The

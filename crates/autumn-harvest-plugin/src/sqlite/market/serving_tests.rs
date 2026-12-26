@@ -10,7 +10,7 @@
 // underscore-named input.
 #![allow(clippy::unused_async, clippy::used_underscore_binding)]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use autumn_harvest::prelude::*;
 
@@ -63,16 +63,23 @@ async fn beat_once(ctx: &ActivityContext, _input: Value) -> Result<Value, String
     Ok(Value::Null)
 }
 
-/// Beats each 10 ms, and never answers.
+/// The step that [`beat_to`] beats next. Only one test runs it.
+static BEAT_TO: AtomicU64 = AtomicU64::new(0);
+
+/// Beats each step that [`BEAT_TO`] names, once, and never answers.
 #[activity(queue = "remote")]
-async fn beat_on(ctx: &ActivityContext, _input: Value) -> Result<Value, String> {
-    for step in 0u64.. {
-        ctx.heartbeat(serde_json::json!({ "step": step }))
-            .await
-            .map_err(|error| error.to_string())?;
-        tokio::time::sleep(Duration::from_millis(10)).await;
+async fn beat_to(ctx: &ActivityContext, _input: Value) -> Result<Value, String> {
+    let mut sent = 0;
+    loop {
+        let step = BEAT_TO.load(Ordering::SeqCst);
+        if step != sent {
+            ctx.heartbeat(serde_json::json!({ "step": step }))
+                .await
+                .map_err(|error| error.to_string())?;
+            sent = step;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    Ok(Value::Null)
 }
 
 /// Never answers.
@@ -155,7 +162,7 @@ async fn serving(market: &Arc<Market>, dir: &std::path::Path) -> Serving {
             ("unadmitted".to_owned(), unadmitted_info().handler),
             ("raced".to_owned(), raced_info().handler),
             ("beat_once".to_owned(), beat_once_info().handler),
-            ("beat_on".to_owned(), beat_on_info().handler),
+            ("beat_to".to_owned(), beat_to_info().handler),
         ]),
         state: autumn_harvest::context::empty_shared_state(),
         codecs: PayloadCodecs::default(),
@@ -497,9 +504,20 @@ async fn a_failed_heartbeat_write_keeps_its_details() {
     admit.abort();
 }
 
+/// The step of the stored heartbeat of the one row of `slot-0`.
+async fn stored_step(market: &Market) -> Option<u64> {
+    let row = market.rows_of("slot-0").await.unwrap().remove(0);
+    let sealed: Value = serde_json::from_str(row.heartbeat.as_deref()?).unwrap();
+    let details = remote_wire::open_heartbeat(&PayloadCodecs::default(), &sealed).unwrap();
+    details["step"].as_u64()
+}
+
 /// A stop while a heartbeat write waits for the database lets the write
 /// end. The serving loop then exits cleanly, also on a current-thread
 /// runtime. The claim goes back with its last beat.
+///
+/// The write in flight holds step 2. The body beats step 3 while that write
+/// waits. So only a give back that carries the last beat stores step 3.
 #[tokio::test]
 async fn a_stop_during_a_heartbeat_write_exits_cleanly() {
     let dir = tempfile::tempdir().unwrap();
@@ -507,23 +525,25 @@ async fn a_stop_during_a_heartbeat_write_exits_cleanly() {
     bare.flush = Duration::from_millis(40);
     let market = Arc::new(bare);
     market.ready().await.unwrap();
-    market.publish("slot-0", &task("beat_on")).await.unwrap();
+    BEAT_TO.store(1, Ordering::SeqCst);
+    market.publish("slot-0", &task("beat_to")).await.unwrap();
     let admit = admit_claims(&market);
     let stop = CancellationToken::new();
     let loops = tokio::spawn(serving(&market, dir.path()).await.run(stop.clone()));
     let start = Instant::now();
-    while market.rows_of("slot-0").await.unwrap()[0]
-        .heartbeat
-        .is_none()
-    {
+    while stored_step(&market).await != Some(1) {
         assert!(start.elapsed() < Duration::from_secs(10), "no heartbeat");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    // The lock holds each write of the market, so the next flush waits.
+    // The lock holds each write of the market. The flush of step 2 waits
+    // on it, and step 3 comes while that write waits.
     let lock = rusqlite::Connection::open(dir.path().join("control.db")).unwrap();
     lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    BEAT_TO.store(2, Ordering::SeqCst);
     tokio::time::sleep(Duration::from_millis(200)).await;
+    BEAT_TO.store(3, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(100)).await;
     stop.cancel();
     tokio::time::sleep(Duration::from_millis(100)).await;
     lock.execute_batch("COMMIT").unwrap();
@@ -533,9 +553,10 @@ async fn a_stop_during_a_heartbeat_write_exits_cleanly() {
         .expect("the serving loops exit with no panic");
     let row = market.rows_of("slot-0").await.unwrap().remove(0);
     assert_eq!(row.state, "RETURNED");
-    assert!(
-        row.heartbeat.is_some(),
-        "the give back carries the last beat"
+    assert_eq!(
+        stored_step(&market).await,
+        Some(3),
+        "the give back carries the last beat, not the step of the write in flight"
     );
     admit.abort();
 }

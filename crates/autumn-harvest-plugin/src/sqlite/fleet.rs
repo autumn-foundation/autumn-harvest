@@ -61,42 +61,6 @@ const REMOTE_READ: Duration = Duration::from_secs(2);
 
 mod bounded;
 
-/// Run `read` to its end on this synchronous thread.
-///
-/// On a worker thread of a multi-thread runtime, the runtime first moves
-/// its other tasks to other threads, and the read runs here. Elsewhere,
-/// such as on a current-thread runtime, this thread drives the other tasks
-/// of the app. So the read runs on a scoped thread with a runtime of its
-/// own, and this thread waits for it.
-///
-/// # Errors
-///
-/// Returns a message when the scoped runtime cannot start or its thread
-/// panics.
-fn block_on_bounded<F>(read: F) -> Result<F::Output, String>
-where
-    F: std::future::Future + Send,
-    F::Output: Send,
-{
-    if let Ok(tokio) = tokio::runtime::Handle::try_current()
-        && tokio.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-    {
-        return Ok(tokio::task::block_in_place(|| tokio.block_on(read)));
-    }
-    std::thread::scope(|scope| {
-        scope
-            .spawn(|| {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map(|own| own.block_on(read))
-                    .map_err(|error| format!("a runtime for a read of another host: {error}"))
-            })
-            .join()
-            .map_err(|_| "the read of another host panicked".to_owned())?
-    })
-}
-
 /// The files that a delete removes with a Harvest file: the SQLite
 /// sidecars and the replica records.
 ///
@@ -632,12 +596,10 @@ impl HarvestFleet {
         let read = super::forwarded::ScheduleQueue {
             workflow_name: workflow_name.to_owned(),
         };
-        block_on_bounded(bounded::within(REMOTE_READ, async move {
-            file.forward(read).await
-        }))?
-        .ok_or_else(|| format!("the owner of {key} did not answer in time"))?
-        .map_err(|error| format!("the read of the owner of {key} failed: {error}"))?
-        .map_err(|error| error.to_string())
+        bounded::wait_at_most(REMOTE_READ, async move { file.forward(read).await })
+            .map_err(|error| format!("the read of the owner of {key} failed: {error}"))?
+            .ok_or_else(|| format!("the owner of {key} did not answer in time"))?
+            .map_err(|error| error.to_string())
     }
 
     /// `opened`, or a front handle when another process drives the file.

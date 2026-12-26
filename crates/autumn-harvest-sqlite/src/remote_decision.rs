@@ -357,16 +357,6 @@ pub struct FrozenTarget {
     pub run: Option<FrozenRun>,
 }
 
-impl FrozenTarget {
-    /// The frozen type of the target run when the driver plans the same
-    /// `input` as the decider, see [`FrozenRun::planned_for`]. `None`
-    /// otherwise, so the start resolves the keys of `input` again.
-    #[must_use]
-    pub fn run_for(&self, input: &Value) -> Option<&FrozenRun> {
-        self.run.as_ref().filter(|run| run.planned_for(input))
-    }
-}
-
 /// The quota of the type of a run, as the deciding process registers it.
 ///
 /// The driver may not register the type, or it may hold an older policy.
@@ -481,9 +471,9 @@ impl FrozenRun {
     /// The keys come resolved from the input that the decider planned. An
     /// operator can change the mapping of a trigger before the settle, and
     /// the driver then plans another input. The keys of the old input must
-    /// never admit the new one. So the caller reads its own registry, and
-    /// resolves the keys of `input` again. A type with no digest matches no
-    /// input.
+    /// never admit the new one. So the caller resolves the keys of `input`
+    /// again, with the key expressions of its own registry. The other
+    /// frozen values still apply. A type with no digest matches no input.
     #[must_use]
     pub fn planned_for(&self, input: &Value) -> bool {
         self.input_digest.as_deref() == Some(input_digest(input).as_str())
