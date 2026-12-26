@@ -2115,12 +2115,13 @@ driver refused the cycle. The decider now applies the same refusal rule to
 the history of the decision, so no body runs and the run fails with the
 Postgres text. A remote local attempt read only the run deadline. A run
 with a chain cap kept a hung body for the whole local budget. The decision
-now carries the first deadline of the run, and that deadline bounds each
-remote attempt, as inline. A remote local body still runs before the driver
+now carries the first deadline of the run. No remote attempt starts past
+it, and the driver ends a run past it at the settle. A remote local body
+still runs before the driver
 checks the history caps of its batch. The SQLite docs name that gap. Tests:
 `a_remote_recorded_fork_fails_before_its_local_activity_runs`,
-`the_chain_deadline_bounds_a_remote_local_attempt` and
-`an_earlier_chain_deadline_bounds_a_remote_local_attempt`.
+`the_chain_deadline_ends_a_run_past_a_remote_local_attempt` and
+`an_earlier_chain_deadline_ends_a_run_past_a_remote_local_attempt`.
 
 **SQLite metrics name the real queue, and a seal records no duration.**
 SQLite labelled each engine metric with the queue `default`, whatever the
@@ -3475,11 +3476,10 @@ nothing for such an attempt, and the result says so. A total deadline
 timeout of a started body counts one failure at the driver, as the Postgres
 timeout enforcer counts a timeout of a started handler. A run that never
 paused now trips the breaker again. Second, a remote local body that the
-frozen run deadline cuts has no result. When a pause moved the deadline in
-force past the cut, the settle commits no attempt for it, and the next
-decision runs the body again. Before, the cut landed as a failed attempt.
-A Postgres worker keeps such a body, so a gap stays until the decider can
-read the deadline in force. Third, a queue hold now keeps the claim of a
+frozen deadline of its decision cut has no result. When a pause moved the
+deadline in force past the cut, the settle commits no attempt for it, and
+the next decision runs the body again. Before, the cut landed as a failed
+attempt. The decider now cuts no body at that deadline, see below. Third, a queue hold now keeps the claim of a
 decision that waits for a body admission only, with no admission. A
 decider of an older build reads no body admission and can run that body,
 so its verdict now waits for the release and settles. The new SQLite tests are
@@ -3487,7 +3487,6 @@ so its verdict now waits for the release and settles. The new SQLite tests are
 `remote_close_pause::an_expired_running_claim_trips_the_driver_breaker`,
 `remote_close_pause::a_shared_registry_counts_one_failure_for_an_overrun`,
 `remote_close_pause::a_failure_in_a_pause_past_the_publish_deadline_counts_at_the_driver`,
-`remote_decision_settle_retry::a_local_attempt_cut_at_the_frozen_deadline_in_a_pause_spends_no_attempt`,
 `remote_decisions::a_queue_hold_keeps_the_body_claim_of_an_older_decider`
 and `decision_hold_tests::a_hold_keeps_the_body_claim_of_an_older_decider`.
 
@@ -3502,3 +3501,20 @@ SQLite decider keeps such an attempt too. The test is
 `pause_tests::a_local_attempt_in_a_pause_past_the_run_deadline_is_kept`. The
 test now pauses the run from the test thread while the body waits, so the
 pause and the deadline no longer race the claim.
+
+A SQLite remote local body now runs on its own attempt budget. Before, the
+decider also bounded the body by the first deadline of the decision. That
+deadline is frozen at the publish, and the decider cannot see a pause. So
+a pause in the body let the stale deadline cut the body too early, also
+within its own attempt timeout. The decider still starts no attempt past
+that deadline. The driver applies the deadline in force at the settle: a
+run past it ends `TIMED_OUT`, and no result lands. A Postgres local attempt
+is bounded by its own budget too, and the timeout scan ends the run. An
+inline SQLite attempt still stops at the run deadline, because no pause
+lands in an inline body. The SQLite tests are
+`remote_decision_settle_retry::a_local_body_that_outlives_the_frozen_deadline_in_a_pause_completes`,
+`remote_decision_settle_retry::a_local_body_past_the_run_deadline_with_no_pause_ends_timed_out`,
+`remote_decisions::the_chain_deadline_ends_a_run_past_a_remote_local_attempt`
+and `remote_decisions::an_earlier_chain_deadline_ends_a_run_past_a_remote_local_attempt`.
+The Postgres twin is
+`pause_tests::a_local_attempt_in_a_pause_past_the_run_deadline_is_kept`.

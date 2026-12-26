@@ -1225,20 +1225,18 @@ task row with frozen defaults as a registered activity, so it records
 `CancelSealed`. A fork override of an activity reads the result cap from
 the registry of the process that serves the fork, as on Postgres. The
 first deadline of
-the run bounds each remote local attempt, as it bounds an inline attempt.
-That is the run deadline or the chain deadline. The decider keeps each
-attempt that ran, also past that deadline. The deadline is frozen at the
-publish, and a pause in the body suspends it. So the driver applies the
-deadline in force at the settle. A run past it ends `TIMED_OUT`, and no
-result lands. A paused run holds the verdict, and after the resume the
-moved deadline applies. The local activity keeps its own attempt budget.
-A body that ends by itself in a pause past the frozen deadline is kept,
-so it runs once. The decider still cuts a body at the frozen deadline,
-because it cannot see a pause. A cut body has no result. When a pause
-moved the deadline past the cut, the cut spends no attempt, and the next
-decision runs the body again. A Postgres worker does not bound a local
-body by the run deadline, so it keeps such a body. That gap stays until
-the decider can read the deadline in force. A recorded fork runs no
+the run is frozen into each decision. That is the run deadline or the chain
+deadline. No remote local attempt starts past it, as no inline attempt
+does. The frozen deadline does not bound the body: the decider cannot see
+a pause, and a pause in the body suspends the real deadline. So the body
+runs on its own attempt budget, as a Postgres local attempt does. The
+decider keeps each attempt that ran, also past the frozen deadline. The
+driver applies the deadline in force at the settle. A run past it ends
+`TIMED_OUT`, and no result lands. A paused run holds the verdict, and after
+the resume the moved deadline applies. So a body that outlives the frozen
+deadline in a pause is kept, and it runs once. An inline attempt still
+stops at the run deadline, because no pause lands in an inline body. A
+recorded fork runs no
 local body that its record cannot serve. The decider applies the refusal
 rule of the settle to the history of the decision, before the body runs.
 A local body runs only after the driver admits it. An inline cycle commits
@@ -4476,9 +4474,9 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   verdict for a paused run waits for the resume, and replay skips the
   pause events. A local attempt that ends in a pause past the frozen run
   deadline is kept too. After the resume, the settle reads the moved
-  deadline, as Postgres times out only a `RUNNING` run. A body that the
-  frozen deadline cut spends no attempt then, and the next decision runs
-  it again. Another writer can append to the run while the decision is
+  deadline, as Postgres times out only a `RUNNING` run. The frozen
+  deadline does not cut the body, so the body runs on its own attempt
+  budget. Another writer can append to the run while the decision is
   out: an update and its result, a remote activity result, an operator
   activity failure, a child result or an outbox outcome. The driver then
   appends the verdict after those events. Replay finds each of them by its

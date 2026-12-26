@@ -2135,8 +2135,11 @@ reads merge the files and name the diverged queues and pairs.
   whose commit reaches a cap. Each local activity on the market costs one
   more decision, and so does each retry with no backoff. Postgres runs
   each local activity inline, so it has no such step.
-- The first deadline of the run, the run deadline or the chain deadline,
-  bounds each remote local attempt, as it bounds an inline one. A recorded
+- No remote local attempt starts past the first deadline of the run, the
+  run deadline or the chain deadline, as no inline attempt does. The body
+  then runs on its own attempt budget, as on Postgres: the decision froze
+  that deadline, and a pause can move it. The driver applies the deadline
+  in force at the settle, so a run past it ends `TIMED_OUT`. A recorded
   fork runs no remote local body that its record cannot serve. The decider
   refuses the cycle with the rule of the settle, so the run fails before
   any side effect, as on Postgres.

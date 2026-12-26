@@ -124,8 +124,8 @@ pub struct RemoteDecision {
     /// cycle reports it.
     pub deadline_at: Option<i64>,
     /// The first deadline of the run in epoch milliseconds, if any. That is
-    /// the run deadline or the chain deadline. It bounds each local attempt
-    /// of the decision, as it bounds an inline attempt. A publish from an
+    /// the run deadline or the chain deadline. No local attempt of the
+    /// decision starts past it, as no inline attempt does. A publish from an
     /// older process has none, see [`Self::attempt_deadline`].
     #[serde(default)]
     pub first_deadline_at: Option<i64>,
@@ -221,11 +221,12 @@ impl RemoteDecision {
         )
     }
 
-    /// The deadline that bounds each local attempt of this decision, in
+    /// The deadline past which no local attempt of this decision starts, in
     /// epoch milliseconds.
     ///
     /// It is the first deadline of the run. A publish from an older process
-    /// carries only the run deadline, so that deadline bounds the attempts.
+    /// carries only the run deadline, so that deadline applies. It does not
+    /// bound a body that started: a pause can move the deadline in force.
     #[must_use]
     pub const fn attempt_deadline(&self) -> Option<i64> {
         match self.first_deadline_at {
@@ -751,7 +752,9 @@ pub struct RecordedAttempt {
     /// own attempt budget of the activity. That deadline is frozen at the
     /// publish, and a pause can move the deadline in force past it. The
     /// settle then commits no attempt for the cut, and the next decision
-    /// runs the body again. A verdict of an older process has `false`.
+    /// runs the body again. The decider of this crate runs the body on its
+    /// own attempt budget, so it sends `false`. A verdict with no such key
+    /// reads `false` too.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deadline_cut: bool,
 }
