@@ -1033,10 +1033,23 @@ of the concurrency key of the run. A held Postgres workflow task is
 `PENDING`, so it holds none either. After the resume, the admitted body
 passes the slot gate again.
 
-A decision that the task market published before the hold can still run on
-a decider. Its verdict waits for the resume, as the verdict of a paused run
-waits. A Postgres claim takes no workflow task of a held queue, so this is
-a gap of this backend.
+A Postgres claim takes no workflow task of a held queue. The task market
+does not read the holds of a file, so the driver enforces the hold:
+
+- The hold withdraws each decision of the queue that the market has not
+  taken yet. The market sync withdraws each pending decision row of a held
+  queue, and the driver drops its decision.
+- The driver refuses the admission of each claim of a held queue. The
+  market then deletes the row, so the claimant decides nothing.
+- A claim of a decision that carries an admitted local body waits for its
+  admission, as a claim of a keyed run waits. So no body runs in the hold.
+- A claim with no admission runs no body. The driver reads its verdict as
+  stale in the hold.
+
+After the resume, the next drive of the run publishes again. A decision
+that a decider took before the hold runs on. A verdict whose body ran waits
+for the resume, as the verdict of a paused run waits. A Postgres workflow
+task claimed before the hold also completes.
 
 **The held count.** A held Postgres workflow task is a `PENDING` row of the
 queue, so the held count, the paused-queue list and the resume count it. A
@@ -4398,8 +4411,9 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   slot. A Postgres task in `PENDING` holds no slot. So a decision gives
   its slot back once the market reports its row unclaimed, and a returned
   claim gives it back too. The claim of a decision of a keyed run waits
-  until the driver admits it. The driver admits a claim only while the key
-  has a free slot. At a full key, it drops the decision, and the run
+  until the driver admits it. So does the claim of a decision that carries
+  an admitted local body, so that a queue hold can refuse it. The driver
+  admits a claim only while the key has a free slot. At a full key, it drops the decision, and the run
   publishes again once a slot frees. So a decision that no decider can
   claim blocks no other run of its key. A restarted driver adopts the
   claimed decisions of its file at its first market sync. Until then each

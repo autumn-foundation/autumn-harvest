@@ -180,6 +180,7 @@ impl SqliteRuntime {
         let (row, held_task_count, newly_paused) =
             self.place_hold(Hold::Queue, &name, reason, actor)?;
         self.release_queue_slots(&name)?;
+        self.withdraw_unpublished_decisions(&name);
         Ok(PauseOutcome {
             queue_name: row.name,
             newly_paused,

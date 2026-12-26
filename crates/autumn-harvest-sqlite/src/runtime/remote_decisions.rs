@@ -3,6 +3,7 @@
 //! See [`remote_decision`](crate::remote_decision) for the flow.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use autumn_harvest::event::ForkEffects;
 use autumn_harvest::executor::LentCycle;
@@ -467,8 +468,16 @@ impl SqliteRuntime {
     pub fn remote_decisions_running(&mut self) -> SqliteResult<Vec<RemoteRunning>> {
         self.forget_closed_decisions()?;
         let mut running = Vec::new();
+        let mut held_queues: HashMap<&str, bool> = HashMap::new();
         for outstanding in self.remote_decisions.outstanding.values() {
             let exec = outstanding.decision.exec_id;
+            let queue = outstanding.decision.queue.as_str();
+            let held = match held_queues.entry(queue) {
+                Entry::Occupied(seen) => *seen.get(),
+                Entry::Vacant(slot) => {
+                    *slot.insert(crate::dispatch_pause::queue_held(&self.conn, queue)?)
+                }
+            };
             running.push(RemoteRunning {
                 key: outstanding.decision.key(),
                 published_at: outstanding.decision.published_at,
@@ -476,6 +485,7 @@ impl SqliteRuntime {
                 schedule_to_close_at: None,
                 builds: crate::build_routing::allowed_builds_of_run(&self.conn, exec)?,
                 admitted: false,
+                held,
             });
         }
         Ok(running)
@@ -505,6 +515,42 @@ impl SqliteRuntime {
             self.remote_decisions.forget(exec);
         }
         Ok(())
+    }
+
+    /// Drop each unpublished decision of a run on `queue`. A queue hold
+    /// calls it. No decider can hold such a decision, so the run publishes
+    /// again after the release, as a Postgres task of a held queue waits.
+    pub(super) fn withdraw_unpublished_decisions(&mut self, queue: &str) {
+        let decisions = &mut self.remote_decisions;
+        let held: Vec<ExecutionId> = decisions
+            .outbox
+            .iter()
+            .filter(|decision| decision.queue == queue)
+            .map(|decision| decision.exec_id)
+            .collect();
+        for exec in held {
+            decisions.drop_waiting(exec);
+        }
+    }
+
+    /// Drop the decision of `key`, whose pending row the market withdrew
+    /// because a hold holds the queue of its run. Returns `false` when it
+    /// no longer waits.
+    ///
+    /// A Postgres claim takes no workflow task of a held queue. The market
+    /// does not read the holds of a file, so its sync takes the row away
+    /// and calls this. No decider holds the decision, so no body runs. The
+    /// next drive after the release publishes again.
+    pub fn withdraw_held_decision(&mut self, key: &RemoteKey) -> bool {
+        let Some(exec) = self
+            .remote_decisions
+            .waiting(&key.task_id)
+            .map(|outstanding| outstanding.decision.exec_id)
+        else {
+            return false;
+        };
+        self.remote_decisions.drop_waiting(exec);
+        true
     }
 
     /// Drop the waiting decision of `exec`. A close or an erasure of the
@@ -2014,14 +2060,21 @@ impl SqliteRuntime {
         true
     }
 
-    /// Admit the claim of the decision of `key` to a slot of the
-    /// concurrency key of its run.
+    /// Admit the claim of the decision of `key`: check the hold of its
+    /// queue, then take a slot of the concurrency key of its run.
     ///
-    /// A Postgres claim of a workflow task counts the claimed workflow
-    /// tasks of its key, so a pending task holds no slot. The claim of a
-    /// decision with [`RemoteDecision::slot_admission`] waits for this
+    /// A Postgres claim takes no workflow task of a held queue. It counts
+    /// the claimed workflow tasks of its key, so a pending task holds no
+    /// slot. The claim of a decision that
+    /// [needs an admission](RemoteDecision::needs_admission) waits for this
     /// answer, and its claimant decides only after `Admitted`.
     ///
+    /// - A decision that needs no admission is admitted at once. Its claim
+    ///   decides with no wait, as the claim of an older driver does.
+    /// - A hold of the queue of the run drops the decision, and the answer
+    ///   is `Gone`. No decider ran it. The next drive after the release
+    ///   publishes again, and an admitted body keeps its admission.
+    /// - A decision with no concurrency key needs no slot.
     /// - A decision that holds a slot keeps it.
     /// - Another decision takes a slot while its key has a free one. The
     ///   slots of the other runs count, as they count for an inline cycle.
@@ -2040,15 +2093,12 @@ impl SqliteRuntime {
         let Some(waiting) = self.remote_decisions.waiting(&key.task_id) else {
             return Ok(DecisionAdmit::Gone);
         };
-        // A decision with no concurrency key needs no slot. One of an older
-        // driver never asks for an admission, and it holds its slot until it
-        // settles.
-        if !waiting.decision.slot_admission {
-            return Ok(DecisionAdmit::Admitted);
-        }
         let exec = waiting.decision.exec_id;
         let holds = waiting.slot;
+        let waits = waiting.decision.needs_admission();
+        let gated = waiting.decision.slot_admission;
         let workflow_name = waiting.decision.workflow_name.clone();
+        let queue = waiting.decision.queue.clone();
         let live = match store::execution_state(&self.conn, exec) {
             Ok(state) => crate::pause::is_live(&state),
             Err(crate::SqliteError::ExecutionNotFound(_)) => false,
@@ -2057,6 +2107,23 @@ impl SqliteRuntime {
         if !live {
             self.remote_decisions.forget(exec);
             return Ok(DecisionAdmit::Gone);
+        }
+        // A claim that needs no admission decides at once, as a claim of an
+        // older driver does. Its decider can run now. Only a claim that
+        // waits for this answer ran nothing, so only such a claim of a held
+        // queue goes. The run publishes again after the release.
+        if !waits {
+            return Ok(DecisionAdmit::Admitted);
+        }
+        if crate::dispatch_pause::queue_held(&self.conn, &queue)? {
+            self.remote_decisions.drop_waiting(exec);
+            return Ok(DecisionAdmit::Gone);
+        }
+        // A decision with no concurrency key needs no slot. One of an older
+        // driver never asks for an admission, and it holds its slot until it
+        // settles.
+        if !gated {
+            return Ok(DecisionAdmit::Admitted);
         }
         if !holds && self.workflow_slot_taken(exec, &workflow_name)? {
             self.remote_decisions.drop_waiting(exec);
