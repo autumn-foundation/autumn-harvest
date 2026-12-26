@@ -5109,9 +5109,13 @@ of one tree.
   at the close.
 - After 64 compensations the run continues as new and carries its fold.
 
-A compensate that fails for good fails the run. Restart it with a new
-request. The new admission reads the failed compensate as `InDoubt`, so
-its inverse never runs twice. The input, the history and the report of the
+A compensate that fails or times out for good gives `InDoubt`, because its
+inverse may have landed. The same holds for a run that ends with no
+recorded result, for example when its worker dies and an operator
+terminates it. The next request starts a fresh run, and its admission
+gives that token `InDoubt` and runs nothing. A person must then check the
+target. An inverse built with `UndoToken::with_idempotent_inverse` runs
+again after such a lost result. The input, the history and the report of the
 run hold refs, statuses and timestamps only.
 
 ### Connect waits of a compensation (phase 3)

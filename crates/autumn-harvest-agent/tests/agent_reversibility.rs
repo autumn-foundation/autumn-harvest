@@ -9225,6 +9225,37 @@ mod compensate {
             "a status of a newer binary settles"
         );
     }
+
+    /// V20 for an attempt with no recorded result (issue #2975). After one,
+    /// admission takes only an open token whose inverse is idempotent and
+    /// whose bound is open. A finished attempt changes nothing.
+    #[test]
+    fn an_unfinished_attempt_admits_only_an_idempotent_inverse() {
+        assert_eq!(kernel::count_attempt(0, true), 0);
+        assert_eq!(kernel::count_attempt(0, false), 1);
+        assert_eq!(kernel::count_attempt(1, true), 1);
+        assert_eq!(kernel::count_attempt(u32::MAX, false), u32::MAX);
+        let admits = |state, unfinished, idempotent, until| {
+            kernel::token_undoable(true, state, unfinished, idempotent, until, 10)
+        };
+        for unfinished in [0, 1, u32::MAX] {
+            for idempotent in [false, true] {
+                assert_eq!(
+                    admits(TokenState::Open, unfinished, idempotent, Some(11)),
+                    unfinished == 0 || idempotent,
+                    "{unfinished} {idempotent}"
+                );
+                assert!(!admits(TokenState::Open, unfinished, idempotent, Some(10)));
+                assert!(!admits(TokenState::Open, unfinished, idempotent, None));
+                assert!(!admits(
+                    TokenState::Settled,
+                    unfinished,
+                    idempotent,
+                    Some(11)
+                ));
+            }
+        }
+    }
 }
 
 /// Issue #3039. The remote fences `VersionCas` and `KeyedCreate` (O16).
