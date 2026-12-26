@@ -1,0 +1,281 @@
+//! A remote result that comes back while its workflow is paused.
+//!
+//! A workflow pause stops the total (`schedule_to_close`) clock of each open
+//! activity. The resume moves the deadline by the pause span. So the
+//! finalize of a remote result in a pause times out nothing on the total
+//! deadline, and keeps the result. The start-to-close and the heartbeat
+//! timeouts still apply in a pause, as on Postgres. Dispatched work runs to
+//! its end, so a hung attempt must still time out.
+//!
+//! The Postgres timeout scanner skips each task of a `PAUSED` run on its
+//! total deadline, and its completion write reads no total deadline. Each
+//! test names its twin. Each history replays with `ReplaySucceeded` on the
+//! core.
+
+// The `#[workflow]` and `#[activity]` macros need an `async fn`.
+#![allow(clippy::unused_async)]
+
+use std::time::Duration;
+
+use autumn_harvest::policy::RetryPolicy;
+use autumn_harvest::prelude::*;
+use autumn_harvest::{HarvestError, TimeoutType, WorkflowEvent};
+use autumn_harvest_sqlite::{RemoteAdmit, RemoteResult, RemoteTask, RunState, SqliteRuntime};
+use serde_json::{Value, json};
+
+use super::dispatch_support::{T0, TestClock, assert_replays, file_runtime};
+
+/// Answers on the `remote` queue, with a one second total budget.
+#[activity(queue = "remote", schedule_to_close = "1s")]
+async fn paused_close(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+/// Retries at once on the `remote` queue, with a one second total budget.
+#[activity(
+    queue = "remote",
+    schedule_to_close = "1s",
+    retry = RetryPolicy::fixed(3, Duration::ZERO)
+)]
+async fn paused_retry(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+/// Answers on the `remote` queue, with a one second attempt budget.
+#[activity(queue = "remote", start_to_close = "1s")]
+async fn paused_attempt(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+/// Answers on the `remote` queue, with a one second heartbeat timeout.
+#[activity(queue = "remote", heartbeat_timeout = "1s")]
+async fn paused_beat(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+/// Runs the activity that `name` names, and reports how it ended.
+#[workflow]
+async fn paused_flow(ctx: &WorkflowContext, name: String) -> Result<String, String> {
+    let info = match name.as_str() {
+        "paused_retry" => paused_retry_info(),
+        "paused_attempt" => paused_attempt_info(),
+        "paused_beat" => paused_beat_info(),
+        _ => paused_close_info(),
+    };
+    match ctx.execute_activity::<_, i64>(&info, 1).await {
+        Ok(n) => Ok(format!("ran {n}")),
+        Err(HarvestError::Timeout { timeout_type, .. }) => Ok(format!("timed out {timeout_type}")),
+        Err(other) => Err(other.to_string()),
+    }
+}
+
+/// A driver that serves only `default`, on a clock at [`T0`].
+fn clocked(dir: &tempfile::TempDir) -> (SqliteRuntime, TestClock) {
+    let (mut rt, _path) = file_runtime(dir);
+    rt.register_workflow(&paused_flow_info());
+    rt.register_activity(&paused_close_info());
+    rt.register_activity(&paused_retry_info());
+    rt.register_activity(&paused_attempt_info());
+    rt.register_activity(&paused_beat_info());
+    rt.set_served_queues(Some(vec!["default".to_owned()]));
+    let clock = TestClock::install(&mut rt, T0);
+    (rt, clock)
+}
+
+/// Start `paused_flow` on `name`, publish its one remote task and admit
+/// its start.
+async fn admitted(rt: &mut SqliteRuntime, name: &str) -> (ExecutionId, RemoteTask) {
+    let exec = rt.start_workflow("paused_flow", json!(name)).unwrap();
+    rt.run_until_blocked(exec).await.unwrap();
+    let mut tasks = rt.publish_remote_tasks(16).unwrap();
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    let task = tasks.remove(0);
+    let admit = rt.admit_remote_start(&task.key(), "").unwrap();
+    assert!(matches!(admit, RemoteAdmit::Admitted(_)), "{admit:?}");
+    (exec, task)
+}
+
+/// A result of `task` from `worker-a` with `outcome`, after a body of
+/// `elapsed_ms`.
+fn result_of(task: &RemoteTask, outcome: Result<Value, String>, elapsed_ms: u64) -> RemoteResult {
+    RemoteResult {
+        task_id: task.task_id.clone(),
+        attempt: task.attempt,
+        reclaims: task.reclaims,
+        worker_id: "worker-a".to_owned(),
+        outcome,
+        heartbeat: None,
+        elapsed_ms,
+        silent: false,
+        llm_calls: Vec::new(),
+        short_circuit: false,
+        deferred_until: None,
+        staged_writes: Vec::new(),
+        result_cap: None,
+    }
+}
+
+/// The timeouts of the history of `exec`, and its completions.
+fn outcomes(rt: &SqliteRuntime, exec: ExecutionId) -> (Vec<TimeoutType>, usize) {
+    let history = rt.load_history(exec).unwrap();
+    let timeouts = history
+        .iter()
+        .filter_map(|event| match event {
+            WorkflowEvent::ActivityTimedOut { timeout_type, .. } => Some(timeout_type.clone()),
+            _ => None,
+        })
+        .collect();
+    let completions = history
+        .iter()
+        .filter(|event| matches!(event, WorkflowEvent::ActivityCompleted { .. }))
+        .count();
+    (timeouts, completions)
+}
+
+/// Pause `exec` as an operator does.
+fn pause(rt: &mut SqliteRuntime, exec: ExecutionId) {
+    assert!(rt.pause_workflow(exec, None, "ops").unwrap().newly_paused);
+}
+
+/// Resume `exec` as an operator does.
+fn resume(rt: &mut SqliteRuntime, exec: ExecutionId) {
+    assert!(rt.resume_workflow(exec, "ops").unwrap().newly_resumed);
+}
+
+/// Drive `exec` to its end, and assert its output and its replay.
+async fn ends_with(rt: &mut SqliteRuntime, exec: ExecutionId, output: &str) {
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == &json!(output)),
+        "{state:?}"
+    );
+    assert_replays(
+        "paused_flow",
+        paused_flow_info().handler,
+        rt.load_history(exec).unwrap(),
+    )
+    .await;
+}
+
+/// A one second task paused after 200 ms returns a result two seconds into
+/// the pause. The total deadline does not apply in the pause, so the
+/// result is kept. The run completes with it after the resume. Twin of
+/// `pause_tests::a_result_in_a_pause_past_the_total_deadline_is_kept`.
+#[tokio::test]
+async fn a_remote_result_in_a_pause_past_the_total_deadline_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let (exec, task) = admitted(&mut rt, "paused_close").await;
+    assert_eq!(task.schedule_to_close_at, Some(T0 + 1_000));
+
+    clock.advance(200);
+    pause(&mut rt, exec);
+    clock.advance(2_000);
+    let result = result_of(&task, Ok(json!(1)), 2_200);
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+    assert_eq!(
+        outcomes(&rt, exec),
+        (Vec::new(), 1),
+        "a paused run keeps the result of its activity"
+    );
+
+    clock.advance(100);
+    resume(&mut rt, exec);
+    ends_with(&mut rt, exec, "ran 1").await;
+}
+
+/// The resume moves the total deadline by the pause span, and the moved
+/// deadline applies again. The pause from `T0 + 200` to `T0 + 2200` moves
+/// it from `T0 + 1000` to `T0 + 3000`. Twin of
+/// `pause_tests::schedule_to_close_scanner_skips_running_tasks_of_paused_executions`.
+#[tokio::test]
+async fn a_remote_result_after_the_resume_meets_the_moved_total_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let (exec, task) = admitted(&mut rt, "paused_close").await;
+
+    clock.advance(200);
+    pause(&mut rt, exec);
+    clock.advance(2_000);
+    resume(&mut rt, exec);
+    clock.advance(800);
+    let result = result_of(&task, Ok(json!(1)), 3_000);
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+    assert_eq!(outcomes(&rt, exec), (vec![TimeoutType::ScheduleToClose], 0));
+    ends_with(&mut rt, exec, "timed out ScheduleToClose").await;
+}
+
+/// A failed attempt in a pause retries past the total deadline, as the
+/// Postgres retry path skips that deadline for a `PAUSED` run. The resume
+/// moves the deadline, and the next attempt completes the run. Twin of
+/// `activity_timeout_retry_tests::paused_execution_retries_past_the_deadline`.
+#[tokio::test]
+async fn a_failed_remote_attempt_in_a_pause_retries_past_the_total_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let (exec, task) = admitted(&mut rt, "paused_retry").await;
+
+    clock.advance(200);
+    pause(&mut rt, exec);
+    clock.advance(2_000);
+    let failed = result_of(&task, Err("boom".to_owned()), 2_200);
+    assert!(rt.apply_remote_result(&failed).await.unwrap());
+    assert_eq!(outcomes(&rt, exec), (Vec::new(), 0), "the attempt retries");
+    assert_eq!(rt.publish_remote_tasks(16).unwrap(), [] as [RemoteTask; 0]);
+
+    resume(&mut rt, exec);
+    let mut again = rt.publish_remote_tasks(16).unwrap();
+    assert_eq!(again.len(), 1, "{again:?}");
+    let again = again.remove(0);
+    assert_eq!(
+        (again.attempt, again.schedule_to_close_at),
+        (1, Some(T0 + 3_000)),
+        "the resume moves the total deadline by the pause span"
+    );
+    let admit = rt.admit_remote_start(&again.key(), "").unwrap();
+    assert!(matches!(admit, RemoteAdmit::Admitted(_)), "{admit:?}");
+    let result = result_of(&again, Ok(json!(1)), 10);
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+    ends_with(&mut rt, exec, "ran 1").await;
+}
+
+/// The start-to-close timeout still applies in a pause. Twin of
+/// `timeout::tests::schedule_to_close_timeout_query_excludes_paused_executions`,
+/// which keeps the start-to-close scan blind to a pause.
+#[tokio::test]
+async fn a_remote_overrun_in_a_pause_times_out_on_start_to_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let (exec, task) = admitted(&mut rt, "paused_attempt").await;
+
+    clock.advance(200);
+    pause(&mut rt, exec);
+    clock.advance(1_300);
+    let result = result_of(&task, Ok(json!(1)), 1_500);
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+    assert_eq!(outcomes(&rt, exec), (vec![TimeoutType::StartToClose], 0));
+
+    resume(&mut rt, exec);
+    ends_with(&mut rt, exec, "timed out StartToClose").await;
+}
+
+/// The heartbeat timeout still applies in a pause. Twin of
+/// `timeout::tests::schedule_to_close_timeout_query_excludes_paused_executions`,
+/// which keeps the heartbeat scan blind to a pause.
+#[tokio::test]
+async fn a_silent_remote_attempt_in_a_pause_times_out_on_its_heartbeat() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let (exec, task) = admitted(&mut rt, "paused_beat").await;
+
+    clock.advance(200);
+    pause(&mut rt, exec);
+    clock.advance(1_300);
+    let mut result = result_of(&task, Ok(Value::Null), 1_500);
+    result.silent = true;
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+    assert_eq!(outcomes(&rt, exec), (vec![TimeoutType::Heartbeat], 0));
+
+    resume(&mut rt, exec);
+    ends_with(&mut rt, exec, "timed out Heartbeat").await;
+}

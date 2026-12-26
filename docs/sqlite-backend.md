@@ -4136,7 +4136,15 @@ driver pass ──► apply the result, fenced by attempt and reclaims
 - **A run pause holds the total deadline of an admitted task.** The market
   sync times out no task of a `PAUSED` run, as the Postgres scanner skips
   each task of a paused execution. The resume moves the total deadline of
-  the admitted task by the pause span.
+  the admitted task by the pause span. Each total deadline check of the
+  remote path follows the same rule. A result that comes back in a pause is
+  kept, past the deadline of the claim too. A failed attempt in a pause
+  retries, as the Postgres retry path skips a `PAUSED` run. A claim that
+  goes back unrun in a pause waits for the resume. After the resume, the
+  moved deadline applies. The start-to-close and the heartbeat timeouts
+  still apply in a pause, as on Postgres. The driver holds the writer lock
+  of its file while an inline body runs, so no pause lands in an inline
+  body.
 - **A remote attempt is an inline attempt.** The serving process asks its
   circuit breakers before the body and reports the outcome to them. The
   task carries its frozen retry policy. So a failure that the policy lists

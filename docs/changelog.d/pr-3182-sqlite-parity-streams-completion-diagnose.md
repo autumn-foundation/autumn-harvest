@@ -3286,3 +3286,16 @@ seal after an error. The new SQLite tests are in
 `remote_frozen_triggers::closes`. The Postgres twin is
 `a_cancel_trigger_target_start_takes_the_declared_values`: the worker that
 seals the run fires each trigger with its own registry.
+
+A SQLite remote result that comes back while its run is paused is now kept,
+past the total deadline of its claim too. Before, the driver compared the
+result with the deadline that the pause had not moved yet, and timed the
+activity out. A resume could not bring the result back. A failed remote
+attempt in a pause now retries, as the Postgres retry path skips a `PAUSED`
+run. Each total deadline check of the remote path reads one rule in
+`crates/autumn-harvest-sqlite/src/pause.rs`: a paused run has no total
+deadline in force, and after the resume the moved deadline applies. The
+start-to-close and the heartbeat timeouts still apply in a pause. The new
+SQLite tests are in `remote_close_pause` and `inline_close_pause`, and two
+unit tests in `worker`. The Postgres twin is
+`pause_tests::a_result_in_a_pause_past_the_total_deadline_is_kept`.

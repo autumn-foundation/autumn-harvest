@@ -395,11 +395,13 @@ impl SqliteRuntime {
     /// Its claimant gives it back unrun when it reads the admission past
     /// that deadline. The task then times out with `ScheduleToClose`, as
     /// the Postgres scanner times out a `RUNNING` row. A `PAUSED` run times
-    /// out no task here, as in [`Self::expire_remote_task`].
+    /// out no task here, as in [`Self::expire_remote_task`]. The rule is
+    /// that of each finalize on the remote path, see
+    /// [`worker::refresh_close_deadline`].
     ///
     /// The claimant reads its own clock and the deadline of the publish. A
-    /// clock skew or a resume that moved the deadline can make it refuse a
-    /// live admission. This clock and the stored deadline decide. An
+    /// clock skew, a pause or a resume that moved the deadline can make it
+    /// refuse a live admission. This clock and the stored deadline decide. An
     /// admitted task that goes back here keeps no start deadline. So the
     /// next publish hands it out again, and no `ScheduleToStart` timeout
     /// comes for a task that started.
@@ -415,8 +417,9 @@ impl SqliteRuntime {
         };
         let admitted = remote_task::started_at(&tx, &task.task_id)?.is_some();
         worker::refund_remote_token(&tx, &task, now)?;
-        if admitted && store::execution_state(&tx, exec)? != crate::pause::PAUSED_STATE {
+        if admitted {
             task.schedule_to_start_at = None;
+            worker::refresh_close_deadline(&tx, &mut task)?;
             if let Some(bound) = worker::passed_bound(&task, now) {
                 worker::finalize_timeout_within_tx(&tx, exec, &task, bound)?;
                 tx.commit()?;

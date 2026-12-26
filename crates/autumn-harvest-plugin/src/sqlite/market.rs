@@ -2603,7 +2603,8 @@ impl Serving {
     /// after the wait. The start deadline does not apply then, because the
     /// admission started the task. The driver reads the deadline again
     /// with its own clock. If that clock reads it as not passed, the task
-    /// goes out again with no start deadline. The body runs in the scope of
+    /// goes out again with no start deadline. A paused run times out
+    /// nothing there, so its task waits for the resume. The body runs in the scope of
     /// that file, as an inline attempt of the file runs. A `stop` or a
     /// drain deadline stops the body, and the claim goes back with its last
     /// heartbeat. A post that fails runs again until the claim settles.
