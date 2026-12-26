@@ -391,6 +391,22 @@ pub fn set_fire_outcome(
     Ok(())
 }
 
+/// Delete the fires row of the pair `(source, trigger)`. The pair is then
+/// unresolved again, as a fire plan that skips leaves it.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub(crate) fn delete_fire(
+    conn: &Connection,
+    source: ExecutionId,
+    trigger: Uuid,
+) -> SqliteResult<()> {
+    conn.prepare_cached(DELETE_FIRE)?
+        .execute(params![source.to_string(), trigger.to_string()])?;
+    Ok(())
+}
+
 /// The fires row of the pair `(source, trigger)`, if the pair resolved.
 ///
 /// # Errors

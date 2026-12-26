@@ -70,6 +70,13 @@ tables = ["harvest_completion_trigger_fires"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/completion_trigger.md"
 
+["delete_fire"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_completion_trigger_fires"]
+measured = "unmeasured"
+
 ["load_fire"]
 driver = "per_request"
 backend = ["sqlite"]

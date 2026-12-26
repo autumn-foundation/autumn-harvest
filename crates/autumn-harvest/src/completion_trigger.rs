@@ -854,6 +854,37 @@ pub fn target_workflow_id(trigger_id: Uuid, source: crate::types::ExecutionId) -
     format!("completion-trigger-{trigger_id}-{source}")
 }
 
+/// Check the input `input` of a target run against `schema`, the input
+/// schema of the target type `target_workflow_name`.
+///
+/// Step 4 of [`plan_trigger_fire`] applies this rule. A backend that starts
+/// a deferred target applies it again when the target type has a schema
+/// only at that time. No schema passes.
+///
+/// # Errors
+///
+/// Returns [`FireSkipReason::ValidationFailed`] when `input` breaks
+/// `schema`. The check then logs a warning that names `trigger_id`.
+pub fn check_target_input(
+    trigger_id: Uuid,
+    target_workflow_name: &str,
+    schema: Option<&Value>,
+    input: &Value,
+) -> Result<(), FireSkipReason> {
+    let Some(schema) = schema else {
+        return Ok(());
+    };
+    crate::info::validate_against_schema(schema, input).map_err(|violations| {
+        tracing::warn!(
+            trigger_id = %trigger_id,
+            target_workflow_name = %target_workflow_name,
+            violations = ?violations,
+            "Completion trigger input validation failed; skipping trigger execution."
+        );
+        FireSkipReason::ValidationFailed
+    })
+}
+
 /// Plan the fire of one trigger at the terminal of its source run.
 ///
 /// The steps run in the order of the Postgres terminal commit:
@@ -934,18 +965,14 @@ pub fn plan_trigger_fire(
     let input = map_target_input(mapping, state, source_output, source);
     let target_workflow_id = target_workflow_id(trigger.id, source.exec_id);
 
-    if let Some(schema) = target_schema()
-        && let Err(violations) = crate::info::validate_against_schema(&schema, &input)
-    {
-        tracing::warn!(
-            trigger_id = %trigger.id,
-            target_workflow_name = %trigger.target_workflow_name,
-            violations = ?violations,
-            "Completion trigger input validation failed; skipping trigger execution."
-        );
-        return FirePlan::Skip {
-            reason: FireSkipReason::ValidationFailed,
-        };
+    let checked = check_target_input(
+        trigger.id,
+        &trigger.target_workflow_name,
+        target_schema().as_ref(),
+        &input,
+    );
+    if let Err(reason) = checked {
+        return FirePlan::Skip { reason };
     }
 
     FirePlan::Start {
@@ -4828,6 +4855,26 @@ mod plan_tests {
             FirePlan::Skip {
                 reason: FireSkipReason::ValidationFailed
             }
+        );
+    }
+
+    /// A deferred start applies the same rule as the fire plan. No schema
+    /// passes each input.
+    #[test]
+    fn the_target_input_check_passes_with_no_schema_and_refuses_a_violation() {
+        let id = Uuid::from_u128(7);
+        let schema = json!({"type": "object"});
+        assert_eq!(
+            check_target_input(id, "t", None, &json!("a string")),
+            Ok(())
+        );
+        assert_eq!(
+            check_target_input(id, "t", Some(&schema), &json!({"ok": true})),
+            Ok(())
+        );
+        assert_eq!(
+            check_target_input(id, "t", Some(&schema), &json!("a string")),
+            Err(FireSkipReason::ValidationFailed)
         );
     }
 

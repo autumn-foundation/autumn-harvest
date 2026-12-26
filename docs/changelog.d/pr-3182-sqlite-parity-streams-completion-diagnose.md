@@ -3389,6 +3389,19 @@ in `remote_frozen_triggers::late`. The Postgres
 twin is
 `run_defaults_start_paths_tests::an_inline_target_of_a_type_the_worker_does_not_register_takes_no_declared_values`.
 
+A trigger target that waits in the outbox for its type now meets the input
+schema of that type. The fire had no schema of the type, so it passed each
+input. Once the driver registers the type, the relay checks the input with
+the shared fire plan rule `check_target_input`. An input that breaks the
+schema starts nothing. The pair keeps no fires row, and the fire counts
+`validation_failed`, as a fire that the schema refuses at the terminal. A
+wait that ends with no registration has no schema, so the target starts
+with no check, as a Postgres worker starts a type that it does not
+register. The tests are in `remote_frozen_triggers::late`. The Postgres
+twins are `completion_triggers_integration::test_trigger_evaluations_schema_validation`
+and
+`run_defaults_start_paths_tests::an_inline_target_of_a_type_the_worker_does_not_register_takes_no_declared_values`.
+
 A SQLite remote local attempt that ends in a workflow pause past the run
 deadline is now kept. Before, the decider compared the end of the body
 with the run deadline of the publish, and dropped the attempt. That
