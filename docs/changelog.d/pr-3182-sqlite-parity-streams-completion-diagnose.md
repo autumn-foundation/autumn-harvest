@@ -3355,3 +3355,16 @@ test `a_remote_result_inside_the_moved_total_deadline_is_kept` sends a
 remote result inside the total deadline that a resume moved. A resume that
 moves no deadline of an admitted task fails it. Its Postgres twin is
 `pause_tests::resume_shifts_schedule_to_close_at_by_pause_span`.
+
+A SQLite remote success that comes back in a workflow pause no longer
+trips the circuit breaker of its serving process. Before, the serving
+process compared the result with the total deadline of the publish. A
+pause or a resume moves that deadline, and the serving process cannot see
+either one. So it counted a retryable failure for a result that the driver
+kept, and an open breaker could defer or fail other valid calls. The
+serving breaker now counts no total deadline overrun. It hears the result
+of the body, and a silent attempt and a start-to-close overrun still count
+as failures. The driver of the file alone decides a total deadline
+timeout. The new SQLite tests are in `remote_close_pause`. The Postgres
+twin `pause_tests::a_result_in_a_pause_past_the_total_deadline_is_kept`
+now asserts that the worker breaker counts no failure.

@@ -1514,10 +1514,16 @@ fn pausing_success_activity<'a>(
 /// task of a `PAUSED` run, and the completion write reads no total
 /// deadline. The SQLite twin is
 /// `remote_close_pause::a_remote_result_in_a_pause_past_the_total_deadline_is_kept`.
+///
+/// The worker breaker hears the success of the body, and it reads no total
+/// deadline. The SQLite twins of that check are
+/// `remote_close_pause::a_remote_success_in_a_pause_counts_no_breaker_failure`
+/// and `a_remote_success_inside_the_moved_deadline_counts_no_breaker_failure`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::too_many_lines)]
 async fn a_result_in_a_pause_past_the_total_deadline_is_kept() {
     use autumn_harvest::info::ActivityInfo;
+    use autumn_harvest::policy::CircuitBreakerPolicy;
     use autumn_harvest::queue::{EnqueueParams, TaskType};
     use autumn_harvest::timeout::{TimeoutReason, find_timed_out_tasks};
     use autumn_harvest::types::ActivityExecId;
@@ -1588,7 +1594,11 @@ async fn a_result_in_a_pause_past_the_total_deadline_is_kept() {
             rate_limit_burst: None,
             rate_limit_key: None,
             rate_limit_key_expr: None,
-            circuit_breaker: None,
+            circuit_breaker: Some(CircuitBreakerPolicy::new(
+                1,
+                Duration::from_secs(60),
+                Duration::from_secs(60),
+            )),
             is_local: false,
             max_input_bytes: None,
             max_result_bytes: None,
@@ -1598,6 +1608,7 @@ async fn a_result_in_a_pause_past_the_total_deadline_is_kept() {
             output_schema: None,
         }],
     ));
+    let breakers = registry.circuit_breakers();
     let worker = Arc::new(make_worker(registry));
     let pool = build_pool(&url);
     let runner = Arc::clone(&worker);
@@ -1624,6 +1635,14 @@ async fn a_result_in_a_pause_past_the_total_deadline_is_kept() {
     handle.await.expect("worker task should join");
 
     assert_eq!(state, "COMPLETED", "a result in a pause is kept");
+    let snapshot = breakers
+        .snapshot("pausing_success_activity", std::time::Instant::now())
+        .expect("the breaker tracks the activity");
+    assert_eq!(
+        (snapshot.state, snapshot.rolling_failure_count),
+        ("closed", 0),
+        "the worker breaker counts no total deadline overrun: {snapshot:?}"
+    );
     let events = history(&mut conn, exec_id).await;
     assert!(
         events.iter().any(|e| matches!(

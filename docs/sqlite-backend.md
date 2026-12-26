@@ -4173,7 +4173,12 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   task carries its frozen retry policy. So a failure that the policy lists
   as non-retryable never counts toward a trip, as on the inline drain. A
   task of an older process has no policy, and each of its failures counts
-  as its typed payload says. In
+  as its typed payload says. A silent attempt and a start-to-close overrun
+  count as retryable failures. A total deadline overrun never counts. The
+  serving process reads the deadline of the publish, and it cannot see a
+  workflow pause or the move of a resume. The driver of the file applies
+  the deadline in force. A Postgres worker breaker also hears the result
+  of a finished body, and it reads no total deadline. In
   slot mode, each driver of the process shares the same breakers. An
   open `Defer` breaker sends the task back with no attempt spent. An open
   `FailFast` breaker fails it with `CircuitOpen`. Either short circuit
