@@ -213,6 +213,13 @@ tables = ["harvest_workflow_executions"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest/store.md"
 
+["load_parents_with_pending_cross_shard_starts"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_cross_shard_children"]
+measured = "unmeasured"
+
 ["load_parents_with_summary_children"]
 driver = "per_request"
 backend = ["postgres"]

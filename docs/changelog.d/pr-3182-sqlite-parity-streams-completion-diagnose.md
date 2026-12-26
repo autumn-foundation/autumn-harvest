@@ -3490,3 +3490,19 @@ so its verdict now waits for the release and settles. The new SQLite tests are
 `remote_decision_settle_retry::a_local_attempt_cut_at_the_frozen_deadline_in_a_pause_spends_no_attempt`,
 `remote_decisions::a_queue_hold_keeps_the_body_claim_of_an_older_decider`
 and `decision_hold_tests::a_hold_keeps_the_body_claim_of_an_older_decider`.
+
+The tree read now bounds the relay rows of a child that waits for its
+start. Before, each level loaded every such row of its frontier, so one
+parent with a large relay backlog made a small `max_nodes` read load and
+sort that whole backlog. Each level now reads at most one row past the
+remaining budget of these rows from each shard or slot file, in a stable
+order. A full window marks the tree as truncated with the reason
+`max_nodes`, as a full window of child runs does. The leaf probe now
+reads only the parents of these rows. One rule, `FetchWindow` in
+`crates/autumn-harvest-plugin/src/lineage.rs`, sets the window for both
+backends. The tests are
+`a_pending_backlog_past_max_nodes_truncates_the_tree` on each backend,
+`the_pending_start_read_stops_at_its_window` on each backend,
+`the_pending_start_read_carries_its_window_as_a_limit`,
+`the_fetch_window_is_one_row_past_the_remaining_budget` and
+`a_full_window_of_pending_starts_truncates_within_the_budget`.

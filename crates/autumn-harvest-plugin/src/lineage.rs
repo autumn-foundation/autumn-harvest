@@ -340,6 +340,47 @@ pub fn root_row_from_execution(execution: &WorkflowExecution) -> LineageChildRow
     }
 }
 
+/// The most rows that one level of a walk reads from one shard, for each
+/// kind of child row.
+///
+/// The window is one row past the remaining budget. So an overflow row
+/// reaches [`LineageWalk::admit_level`], which names its parent. Each backend
+/// passes the window as the SQL `LIMIT` of the child runs and of the relay
+/// rows that wait for their start. A full window may hide cut rows, so the
+/// caller then calls [`LineageWalk::note_saturated_fetch_window`].
+///
+/// Without the window, one parent with a large relay backlog makes a small
+/// tree read load and sort that whole backlog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FetchWindow(usize);
+
+impl FetchWindow {
+    /// The most rows of one kind that one shard gives at one level.
+    #[must_use]
+    pub const fn rows(self) -> usize {
+        self.0
+    }
+
+    /// The window as a Postgres `LIMIT` bind.
+    #[must_use]
+    pub fn sql_limit(self) -> i64 {
+        i64::try_from(self.0).unwrap_or(i64::MAX)
+    }
+
+    /// The window as a SQLite `LIMIT` bind.
+    #[must_use]
+    pub fn sqlite_limit(self) -> u32 {
+        u32::try_from(self.0).unwrap_or(u32::MAX)
+    }
+
+    /// Whether `read` rows fill the window. The SQL `LIMIT` may then have
+    /// cut rows that the walk never saw.
+    #[must_use]
+    pub const fn is_full(self, read: usize) -> bool {
+        read >= self.0
+    }
+}
+
 /// Bounded, cycle-safe frontier walk over `parent_id` edges.
 ///
 /// The caller drives it level by level. Fetch the current frontier's children
@@ -414,6 +455,12 @@ impl LineageWalk {
     #[must_use]
     pub const fn remaining_budget(&self) -> usize {
         self.limits.max_nodes.saturating_sub(self.node_count())
+    }
+
+    /// The read window of the next level. See [`FetchWindow`].
+    #[must_use]
+    pub const fn fetch_window(&self) -> FetchWindow {
+        FetchWindow(self.remaining_budget().saturating_add(1))
     }
 
     /// `true` when no further node may be admitted.
@@ -1002,6 +1049,63 @@ mod tests {
             "a full window means rows may have been cut"
         );
         assert_eq!(walk.truncation_reason(), Some(TruncationReason::MaxNodes));
+    }
+
+    /// The window is one row past the remaining budget, for each backend.
+    /// A window of relay rows uses the same rule as a window of child runs.
+    #[test]
+    fn the_fetch_window_is_one_row_past_the_remaining_budget() {
+        let root = id(1);
+        let mut walk = LineageWalk::new(
+            root,
+            LineageLimits {
+                max_depth: 20,
+                max_nodes: 4,
+            },
+        );
+        let window = walk.fetch_window();
+        assert_eq!(window.rows(), 4, "three nodes remain past the root");
+        assert_eq!(window.sql_limit(), 4);
+        assert_eq!(window.sqlite_limit(), 4);
+        assert!(!window.is_full(3));
+        assert!(window.is_full(4));
+        walk.admit_level(1, vec![row(id(2), root, "RUNNING", 1)]);
+        assert_eq!(walk.fetch_window().rows(), 3);
+    }
+
+    /// A backlog of relay rows larger than the budget comes back as one
+    /// full window. The walk admits the budget and reports the cut.
+    #[test]
+    fn a_full_window_of_pending_starts_truncates_within_the_budget() {
+        let root = id(1);
+        let mut walk = LineageWalk::new(
+            root,
+            LineageLimits {
+                max_depth: 20,
+                max_nodes: 3,
+            },
+        );
+        let window = walk.fetch_window();
+        let backlog: Vec<LineageChildRow> = (0..window.rows())
+            .map(|n| {
+                let child = id(10 + u128::try_from(n).unwrap());
+                PendingStart {
+                    child,
+                    parent: root,
+                    workflow_name: "child".to_owned(),
+                    target_shard: 1,
+                    parent_close_policy: None,
+                    recorded_at: t(i64::try_from(n).unwrap()),
+                }
+                .lineage_row()
+            })
+            .collect();
+        assert!(window.is_full(backlog.len()));
+        walk.admit_level(1, backlog);
+        walk.note_saturated_fetch_window();
+        assert_eq!(walk.node_count(), 3, "the root and two pending starts");
+        assert_eq!(walk.truncation_reason(), Some(TruncationReason::MaxNodes));
+        assert_eq!(walk.dropped_parent_ids(), [root.as_uuid()]);
     }
 
     #[test]

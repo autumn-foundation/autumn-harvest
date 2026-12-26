@@ -21,7 +21,10 @@
 //! the full migration bundle.
 
 use autumn_harvest::models::NewWorkflowExecution;
-use autumn_harvest::store::{AwaitMode, load_parents_with_children, load_workflow_children_batch};
+use autumn_harvest::store::{
+    AwaitMode, load_parents_with_children, load_parents_with_pending_cross_shard_starts,
+    load_pending_cross_shard_starts, load_workflow_children_batch,
+};
 use autumn_harvest::types::{ExecutionId, ShardId};
 use diesel::{ExpressionMethods, QueryDsl};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
@@ -328,4 +331,73 @@ async fn existence_probe_returns_empty_for_empty_input() {
         .await
         .expect("probe");
     assert_eq!(parents, [] as [uuid::Uuid; 0]);
+}
+
+/// Add one relay row of `parent` that waits for its start, recorded
+/// `offset_secs` from now.
+async fn relay_row(
+    conn: &mut AsyncPgConnection,
+    parent: ExecutionId,
+    offset_secs: i64,
+) -> uuid::Uuid {
+    use autumn_harvest::schema::harvest_cross_shard_children as x;
+
+    let child = ExecutionId::new_for_shard(ShardId::new(1)).as_uuid();
+    let created_at = Timestamp::now() + SignedDuration::from_secs(offset_secs);
+    diesel::insert_into(x::table)
+        .values((
+            x::child_exec_id.eq(child),
+            x::parent_exec_id.eq(parent.as_uuid()),
+            x::target_shard.eq(1),
+            x::status.eq("PENDING_START"),
+            x::workflow_name.eq("child_wf"),
+            x::child_spec.eq(json!({})),
+            x::created_at.eq(created_at.to_diesel()),
+        ))
+        .execute(conn)
+        .await
+        .expect("insert the relay row");
+    child
+}
+
+/// A tree read passes its fetch window. The read gives the oldest rows of
+/// the window, in a stable order, and no more. The leaf probe names each
+/// parent once, however long its backlog. Twin of the SQLite
+/// `the_pending_start_read_stops_at_its_window`.
+#[tokio::test]
+async fn the_pending_start_read_stops_at_its_window() {
+    let (url, _guard) = setup_db().await;
+    let mut conn = AsyncPgConnection::establish(&url).await.expect("connect");
+
+    let suffix = uuid::Uuid::new_v4();
+    let parent = insert(&mut conn, root_spec(&format!("rp-{suffix}"))).await;
+    let other = insert(&mut conn, root_spec(&format!("ro-{suffix}"))).await;
+    let mut backlog = Vec::new();
+    for offset in 0..6 {
+        backlog.push(relay_row(&mut conn, parent, offset).await);
+    }
+    backlog.push(relay_row(&mut conn, other, 100).await);
+    let parents = [parent.as_uuid(), other.as_uuid()];
+
+    let window = load_pending_cross_shard_starts(&mut conn, &parents, Some(3))
+        .await
+        .expect("window");
+    let read: Vec<uuid::Uuid> = window.iter().map(|start| start.child_exec_id).collect();
+    assert_eq!(read, backlog[..3], "the oldest three rows, in record order");
+    let empty = load_pending_cross_shard_starts(&mut conn, &parents, Some(0))
+        .await
+        .expect("empty window");
+    assert_eq!(empty.len(), 0);
+    let all = load_pending_cross_shard_starts(&mut conn, &parents, None)
+        .await
+        .expect("all");
+    assert_eq!(all.len(), 7);
+
+    let mut named = load_parents_with_pending_cross_shard_starts(&mut conn, &parents)
+        .await
+        .expect("probe");
+    named.sort();
+    let mut expected = parents.to_vec();
+    expected.sort();
+    assert_eq!(named, expected, "each parent once");
 }

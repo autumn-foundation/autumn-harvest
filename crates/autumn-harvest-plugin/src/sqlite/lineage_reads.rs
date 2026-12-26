@@ -44,7 +44,8 @@ use crate::shard_fanout::{FanoutStatus, UnavailableShard};
 pub struct ReadLineageLevel {
     /// The parents of the level.
     pub parents: Vec<ExecutionId>,
-    /// The most child runs that the file gives, over all parents.
+    /// The most child runs that the file gives, over all parents. The relay
+    /// rows that wait for their start have the same cap.
     pub limit: Option<u32>,
 }
 
@@ -71,7 +72,7 @@ impl Forward for ReadLineageLevel {
         file.read(move |reader| {
             Ok(LineageLevel {
                 children: reader.children(&parents, limit)?,
-                pending: reader.pending_child_starts(&parents)?,
+                pending: reader.pending_child_starts(&parents, limit)?,
             })
         })
         .await
@@ -99,9 +100,11 @@ impl Forward for ProbeLineage {
         let Self { parents } = self;
         file.read(move |reader| {
             let mut found = reader.parents_with_children(&parents)?;
-            for start in reader.pending_child_starts(&parents)? {
-                if !found.contains(&start.parent) {
-                    found.push(start.parent);
+            // The probe reads the parents only, so a relay backlog costs no
+            // rows.
+            for parent in reader.parents_with_pending_child_starts(&parents)? {
+                if !found.contains(&parent) {
+                    found.push(parent);
                 }
             }
             Ok(found)
@@ -328,18 +331,19 @@ pub(super) async fn lineage_report(
         if frontier.is_empty() || walk.is_exhausted() {
             break;
         }
-        // One row past the budget, so the walk sees an overflow.
-        let fetch = u32::try_from(walk.remaining_budget().saturating_add(1)).unwrap_or(u32::MAX);
-        let window = usize::try_from(fetch).unwrap_or(usize::MAX);
+        // One row past the budget, so the walk sees an overflow. The relay
+        // rows use the same window, so a relay backlog costs one window too.
+        let window = walk.fetch_window();
         let op = ReadLineageLevel {
             parents: frontier.into_iter().map(ExecutionId::from_uuid).collect(),
-            limit: Some(fetch),
+            limit: Some(window.sqlite_limit()),
         };
         let mut rows = Vec::new();
         let mut pending = Vec::new();
         let mut saturated = false;
         for (shard_id, level) in tally.absorb(each_file(state, &mut owners, &op).await) {
-            saturated |= level.children.len() >= window;
+            saturated |=
+                window.is_full(level.children.len()) || window.is_full(level.pending.len());
             rows.extend(
                 level
                     .children
