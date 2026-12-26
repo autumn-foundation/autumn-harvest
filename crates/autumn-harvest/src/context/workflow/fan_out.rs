@@ -1041,19 +1041,11 @@ impl WorkflowContext {
             self.match_history(|m| m.pending_scheduled_activity_ids(dispatched_before_stop));
 
         let dispatch = |(name, input, queue): (String, Value, String)| {
-            let retry = retry.clone();
+            let (input, retry) = (ActivityInput::ready(input), retry.clone());
             async move {
                 classify_fan_out_slot(
                     self.execute_activity_raw_full(
-                        &name,
-                        ActivityInput::ready(input),
-                        &queue,
-                        retry,
-                        timeout,
-                        None,
-                        None,
-                        None,
-                        writer,
+                        &name, input, &queue, retry, timeout, None, None, None, writer,
                     )
                     .await,
                 )
