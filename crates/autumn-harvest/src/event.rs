@@ -1254,6 +1254,19 @@ impl WorkflowEvent {
         self.is_terminal_lifecycle() && !matches!(self, Self::ChildWorkflowCascadeApplied { .. })
     }
 
+    /// Whether this event is an operator pause or resume marker (issue
+    /// #383).
+    ///
+    /// Command-dispatch replay passes over each marker. So an event that
+    /// follows a marker in history replays as if the marker were absent.
+    #[must_use]
+    pub const fn is_pause_lifecycle(&self) -> bool {
+        matches!(
+            self,
+            Self::WorkflowExecutionPaused { .. } | Self::WorkflowExecutionResumed { .. }
+        )
+    }
+
     /// Whether this event changes the state of the run, so the owner drops
     /// its cache entry (issue #2253).
     ///
