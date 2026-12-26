@@ -693,6 +693,41 @@ async fn a_run_due_for_a_drive_is_not_reported_as_no_pending_work() {
     assert_eq!(body["health"], "stalled", "{body}");
 }
 
+/// Twin of `pending_workflow_task_with_no_live_worker_reports_workflow_no_worker`.
+/// The run takes its decisions on its own queue, so the verdict names it.
+/// No app registers its workflow after the restart, so no worker drives it.
+#[tokio::test(flavor = "multi_thread")]
+async fn pending_workflow_task_with_no_live_worker_reports_workflow_no_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let exec = {
+        let client = app(dir.path());
+        let answer = post(
+            &client,
+            "/workflows/waiter/start",
+            &json!({ "input": 1, "queue": "orphan-queue" }),
+        )
+        .await;
+        assert_eq!(answer.status, 201, "{answer:?}");
+        let exec = answer.body["execution_id"].as_str().unwrap().to_owned();
+        diagnose_kind(&client, &exec, "awaiting_signal").await;
+        stop_driver(&client).await;
+        exec
+    };
+    raw(dir.path())
+        .execute(
+            "INSERT INTO harvest_signals (exec_id, name, payload_json, received_at) \
+             VALUES (?1, 'approval', 'true', ?2)",
+            rusqlite::params![exec, now_ms()],
+        )
+        .unwrap();
+    let client = app_of(dir.path(), "dev", HarvestPlugin::new().api("/harvest"));
+
+    let body = diagnose(&client, &exec).await;
+    assert_eq!(kind(&body), "workflow_no_worker", "{body}");
+    assert_eq!(body["blocked_on"]["queue"], "orphan-queue", "{body}");
+    assert_eq!(body["health"], "stalled", "{body}");
+}
+
 // ── AC7: terminal, 404, and zero writes ─────────────────────────────────────
 
 /// Twin of `ac7_terminal_execution_reports_terminal_outcome_and_no_blocked_on`.

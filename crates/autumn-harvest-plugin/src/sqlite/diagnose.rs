@@ -31,10 +31,6 @@ use crate::diagnose_core::{
     WorkflowTaskLiveness,
 };
 
-/// The queue that the shared verdict names for the decision cycles of a run.
-/// A run on this backend has no task queue, so the name is the default one.
-pub const WORKFLOW_QUEUE: &str = "default";
-
 /// The worker model of one `SQLite` file.
 ///
 /// The driver of the file is its one worker. It runs each decision cycle and
@@ -260,6 +256,7 @@ pub(super) fn snapshot_in_market(
         report_started_at,
         last_event_at,
     );
+    let run_queue = run.queue;
     snapshot.now = now;
     snapshot.tasks = tasks
         .into_iter()
@@ -275,7 +272,7 @@ pub(super) fn snapshot_in_market(
         .claims
         .decision()
         .map(market_workflow_task)
-        .or_else(|| drive_due_at.map(workflow_task));
+        .or_else(|| drive_due_at.map(|due| workflow_task(due, run_queue)));
     snapshot.external_handoffs = external_handoffs;
     snapshot.children = children;
     snapshot.timers = timers;
@@ -365,13 +362,14 @@ fn market_workflow_task(decision: MarketDecision) -> DiagnoseWorkflowTask {
 
 /// The `PENDING` workflow task that stands in for the next drive of a run.
 ///
-/// A drive has no row, so no timer owns it, no repend stamped it and no queue
-/// hold holds it.
-fn workflow_task(due: Timestamp) -> DiagnoseWorkflowTask {
+/// The drive takes the decisions of the run on `queue`, the task queue of
+/// the run. A drive has no row, so no timer owns it, no repend stamped it and
+/// no queue hold holds it.
+fn workflow_task(due: Timestamp, queue: String) -> DiagnoseWorkflowTask {
     DiagnoseWorkflowTask {
         state: "PENDING".to_owned(),
         worker_id: None,
-        queue_name: WORKFLOW_QUEUE.to_owned(),
+        queue_name: queue,
         scheduled_at: due,
         required_build_id: None,
         required_capabilities: None,

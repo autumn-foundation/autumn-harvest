@@ -10,7 +10,7 @@ use autumn_harvest::stall_diagnosis::{
 use autumn_harvest_sqlite::{DiagnoseFacts, DiagnoseRunRow, DiagnoseTaskRow};
 use jiff::{SignedDuration, Timestamp};
 
-use super::{MarketLiveness, SqliteLiveness, WORKFLOW_QUEUE, snapshot};
+use super::{MarketLiveness, SqliteLiveness, snapshot};
 use crate::diagnose_core::{DiagnoseTask, DiagnoseWorkflowTask, Liveness};
 
 const WORKER: &str = "worker-a";
@@ -57,7 +57,7 @@ fn workflow_task() -> DiagnoseWorkflowTask {
     DiagnoseWorkflowTask {
         state: "PENDING".to_owned(),
         worker_id: None,
-        queue_name: WORKFLOW_QUEUE.to_owned(),
+        queue_name: "default".to_owned(),
         scheduled_at: t0(),
         required_build_id: None,
         required_capabilities: None,
@@ -331,13 +331,25 @@ fn a_run_due_for_a_drive_gets_a_pending_workflow_task() {
     let task = snap.workflow_task.expect("a due run has a workflow task");
     assert_eq!(task.state, "PENDING");
     assert_eq!(task.worker_id, None);
-    assert_eq!(task.queue_name, WORKFLOW_QUEUE);
+    assert_eq!(task.queue_name, "default");
     assert_eq!(task.scheduled_at, due);
     assert_eq!(task.timer_fires_at, None, "no timer owns a drive");
     assert!(
         !task.held_by_queue_pause,
         "a queue hold holds only the activity tasks of the queue"
     );
+}
+
+/// The drive of a run takes its decisions on the task queue of the run. So
+/// the workflow task names that queue, not `default`.
+#[test]
+fn the_workflow_task_of_a_due_run_names_the_queue_of_the_run() {
+    let mut read = facts();
+    read.run.queue = "fast".to_owned();
+    read.drive_due_at = Some(t0());
+    let snap = snapshot(ExecutionId::new(), read, t0(), t0(), &HashMap::new());
+    let task = snap.workflow_task.expect("a due run has a workflow task");
+    assert_eq!(task.queue_name, "fast");
 }
 
 #[test]
