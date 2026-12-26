@@ -4,6 +4,7 @@ use crate::context::WorkflowContext;
 use crate::context::activity::{
     FailureLimit, classify_fan_out_slot, fan_out_item, join_fan_out_wave,
 };
+use crate::context::activity_input::ActivityInput;
 use crate::context::command::{LoserCancelReason, WorkflowCommand};
 use crate::error::{HarvestError, HarvestResult, PayloadKind};
 use crate::replay::HistoryMatch;
@@ -1040,7 +1041,7 @@ impl WorkflowContext {
             self.match_history(|m| m.pending_scheduled_activity_ids(dispatched_before_stop));
 
         let dispatch = |(name, input, queue): (String, Value, String)| {
-            let retry = retry.clone();
+            let (input, retry) = (ActivityInput::ready(input), retry.clone());
             async move {
                 classify_fan_out_slot(
                     self.execute_activity_raw_full(

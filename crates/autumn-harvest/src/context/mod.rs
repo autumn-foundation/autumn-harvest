@@ -7,6 +7,7 @@
 //! to activities.
 
 mod activity;
+mod activity_input;
 mod await_futures;
 mod business_day;
 mod command;

@@ -1,6 +1,7 @@
 //! Worker sessions: reserved activity names, options and the session handle.
 
 use super::WorkflowContext;
+use super::activity_input::ActivityInput;
 use crate::error::{HarvestError, HarvestResult};
 use crate::types::SessionId;
 use serde_json::Value;
@@ -206,7 +207,7 @@ impl Session<'_> {
             .ctx
             .execute_activity_raw_full(
                 info.name,
-                json_input,
+                ActivityInput::ready(json_input),
                 queue,
                 retry,
                 start_to_close,
@@ -237,7 +238,7 @@ impl Session<'_> {
         self.ctx
             .execute_activity_raw_full(
                 name,
-                input,
+                ActivityInput::ready(input),
                 queue,
                 None,
                 None,
@@ -303,7 +304,7 @@ impl Session<'_> {
             .ctx
             .execute_activity_raw_full(
                 SESSION_RELEASE_ACTIVITY_NAME,
-                Value::from(self.id.to_string()),
+                ActivityInput::ready(Value::from(self.id.to_string())),
                 &self.queue,
                 None,
                 None,
