@@ -857,14 +857,13 @@ async fn schedule_runs_name_the_shard_of_the_schedule() {
 
     let (status, body) = get_json(&app, &format!("/admin/schedules/{id}/runs")).await;
     assert_eq!(status, StatusCode::OK, "got {body}");
-    let inspected: Vec<i64> = body["shards"]
+    let inspected_one = body["shards"]
         .as_array()
         .expect("shards")
         .iter()
         .filter(|shard| shard["status"] == "inspected")
-        .filter_map(|shard| shard["shard_id"].as_i64())
-        .collect();
-    assert!(inspected.contains(&1), "got {body}");
+        .any(|shard| shard["shard_id"].as_i64() == Some(1));
+    assert!(inspected_one, "got {body}");
 }
 
 /// The run count reads every shard, so it is complete. Twin of the SQLite
