@@ -40,8 +40,6 @@ type FileSchedules = (
     HashMap<uuid::Uuid, Vec<ScheduleDecision>>,
 );
 
-/// The schedules of the file of `handle` in the Postgres row shape, and the
-/// recent decisions of each.
 /// The stored schedule `row` as the Postgres row of the Vantage pages.
 ///
 /// A Postgres DAG schedule has no workflow name. This backend keeps the DAG
@@ -58,7 +56,9 @@ pub(super) fn ui_row(
     stored
 }
 
-async fn file_schedules(handle: &HarvestSqlite) -> Result<FileSchedules, String> {
+/// The schedules of the file of `handle` in the Postgres row shape, and the
+/// recent decisions of each. `shard` is the shard of the file.
+async fn file_schedules(handle: &HarvestSqlite, shard: i32) -> Result<FileSchedules, String> {
     let slot = handle.schedule_slot();
     let read = handle
         .read(move |reader| {
@@ -81,7 +81,7 @@ async fn file_schedules(handle: &HarvestSqlite) -> Result<FileSchedules, String>
         let id = handle.schedule_id(&row.workflow_name);
         let recent = recent
             .into_iter()
-            .map(|decision| super::super::schedule_history::decision_of(decision, slot))
+            .map(|decision| super::super::schedule_history::decision_of(decision, slot, shard))
             .collect::<Vec<_>>();
         decisions.insert(id, recent);
         harvest_rows.push(ui_row(row, id));
@@ -94,8 +94,8 @@ pub(super) async fn list(
     State(state): State<ApiState>,
     Query(params): Query<ScheduleListParams>,
 ) -> Markup {
-    let observations = fanout::observe(&state, |_, handle| async move {
-        file_schedules(&handle).await.map(|rows| vec![rows])
+    let observations = fanout::observe(&state, |shard, handle| async move {
+        file_schedules(&handle, shard).await.map(|rows| vec![rows])
     })
     .await;
     let mut decisions = HashMap::new();
@@ -367,7 +367,7 @@ async fn bulk(
             if filters.shard_id.is_some_and(|wanted| wanted != shard) {
                 return Ok::<_, String>(Vec::new());
             }
-            let (rows, _) = file_schedules(&handle).await?;
+            let (rows, _) = file_schedules(&handle, shard).await?;
             let mut changed = Vec::new();
             for row in rows {
                 let candidate = if paused {

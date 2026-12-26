@@ -677,3 +677,109 @@ async fn by_id_read_still_503s_when_a_shard_is_down() {
         "the #805 by-id resolver must keep 503-to-avoid-false-404 semantics"
     );
 }
+
+// ── The schedule herd and the schedule decisions read each shard ────────────
+
+/// Register an hourly interval schedule of `workflow_name` on the shard at
+/// `url`, and return its row id.
+async fn seed_interval_schedule(url: &str, workflow_name: &str) -> Uuid {
+    use autumn_harvest::policy::{Schedule, WorkflowSchedule};
+    use autumn_harvest::scheduler::register_workflow_schedules;
+    use autumn_harvest::schema::harvest_schedules;
+
+    let mut conn = <AsyncPgConnection as AsyncConnection>::establish(url)
+        .await
+        .expect("connect");
+    let schedule = WorkflowSchedule::new(
+        workflow_name,
+        Schedule::Interval(std::time::Duration::from_secs(3600)),
+    );
+    register_workflow_schedules(&mut conn, std::slice::from_ref(&schedule))
+        .await
+        .expect("register the schedule");
+    harvest_schedules::table
+        .filter(harvest_schedules::workflow_name.eq(workflow_name))
+        .select(harvest_schedules::id)
+        .first::<Uuid>(&mut conn)
+        .await
+        .expect("the schedule row")
+}
+
+/// The herd report reads the schedule rows of every shard. Twin of the
+/// SQLite `the_herd_report_reads_the_schedule_of_a_slot_file`.
+#[tokio::test]
+async fn get_schedule_herd_reads_each_shard() {
+    let ((url0, url1), _guard) = setup_two_shards().await;
+    let id = seed_interval_schedule(&url1, "herd_on_one").await;
+    let app = build_app(&url0, &url1, false);
+
+    let (status, body) = get_json(&app, "/admin/schedules/herd?hours=2").await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    assert_eq!(body["status"], "complete", "got {body}");
+    let unanchored: Vec<&str> = body["unanchored"]
+        .as_array()
+        .expect("unanchored array")
+        .iter()
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+    assert_eq!(unanchored, vec![id.to_string().as_str()], "got {body}");
+}
+
+/// A down shard makes the herd report `partial` and names the shard. Twin
+/// of the SQLite `a_slot_of_another_host_makes_the_schedule_reads_partial`.
+#[tokio::test]
+async fn get_schedule_herd_partial_names_down_shard() {
+    let ((url0, url1), _guard) = setup_two_shards().await;
+    let app = build_app(&url0, &url1, true);
+
+    let (status, body) = get_json(&app, "/admin/schedules/herd").await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    assert_names_down_shard(&body);
+}
+
+/// The fleet decision list reads every shard, and each row names its shard.
+/// Twin of the SQLite
+/// `the_decision_list_reads_each_slot_file_and_names_its_shard`.
+#[tokio::test]
+async fn fleet_decisions_name_the_shard_of_each_row() {
+    let ((url0, url1), _guard) = setup_two_shards().await;
+    let id = seed_interval_schedule(&url1, "decided_on_one").await;
+    let mut conn = <AsyncPgConnection as AsyncConnection>::establish(&url1)
+        .await
+        .expect("connect");
+    let occurred_at = jiff::Timestamp::now();
+    autumn_harvest::schedule_decision::record_decision_graceful(
+        &mut conn,
+        None,
+        Some(id),
+        "decided_on_one",
+        "workflow",
+        "fired",
+        "fired_ok",
+        None,
+        occurred_at,
+        occurred_at + jiff::SignedDuration::from_hours(1),
+        1,
+    )
+    .await;
+    let app = build_app(&url0, &url1, false);
+
+    let (status, body) = get_json(&app, "/admin/schedules/decisions").await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    let rows = body.as_array().expect("a bare array");
+    assert_eq!(rows.len(), 1, "got {body}");
+    assert_eq!(rows[0]["shard_id"], 1, "got {body}");
+    assert_eq!(rows[0]["schedule_id"], id.to_string(), "got {body}");
+}
+
+/// The fleet decision list fails on a down shard. It has no partial
+/// envelope. Twin of the SQLite
+/// `a_slot_of_another_host_makes_the_schedule_reads_partial`.
+#[tokio::test]
+async fn fleet_decisions_fail_when_a_shard_is_down() {
+    let ((url0, url1), _guard) = setup_two_shards().await;
+    let app = build_app(&url0, &url1, true);
+
+    let (status, body) = get_json(&app, "/admin/schedules/decisions").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "got {body}");
+}

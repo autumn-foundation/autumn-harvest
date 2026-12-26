@@ -17,6 +17,7 @@
 //! dead-letter pages. Each route passes the same-origin check, and the API
 //! router adds the #1802 mutation gate. `maud` escapes every stored value.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use autumn_harvest::ExecutionId;
@@ -34,6 +35,7 @@ use serde_json::Value;
 use super::api::{ApiState, map_error, parse_exec};
 use super::{HarvestSqlite, HarvestSqliteError};
 use crate::api::HarvestApiState;
+use crate::shard_fanout::UnavailableShard;
 use crate::tenant::VerifiedTenant;
 use crate::ui::{STYLE, format_timestamp, json_card, kv, short_id, state_badge, url_encode};
 use autumn_harvest::audit::SOURCE_UI;
@@ -136,11 +138,6 @@ fn error_page(status: StatusCode, up: &str, message: &str) -> Response {
     page(status, layout("Error · Vantage", up, &body))
 }
 
-fn error_response(error: HarvestSqliteError, up: &str) -> Response {
-    let error = map_error(error);
-    error_page(error.status(), up, &error.to_string())
-}
-
 // ── The run list ────────────────────────────────────────────────────────────
 
 /// The filters of the list page. A bad value shows inline and is not
@@ -150,7 +147,9 @@ struct ListParams {
     state: Option<String>,
     workflow_name: Option<String>,
     workflow_id_prefix: Option<String>,
-    cursor: Option<i64>,
+    /// The raw cursor. One file reads a row position, and a fan-out reads
+    /// a position for each file.
+    cursor: Option<String>,
     errors: Vec<String>,
 }
 
@@ -179,10 +178,7 @@ impl ListParams {
                 },
                 "workflow_name" => params.workflow_name = blank(&value),
                 "workflow_id_prefix" => params.workflow_id_prefix = blank(&value),
-                "cursor" => match value.trim().parse() {
-                    Ok(cursor) => params.cursor = Some(cursor),
-                    Err(_) => params.errors.push(format!("invalid cursor '{value}'")),
-                },
+                "cursor" => params.cursor = blank(&value),
                 // Other keys are ignored, as on the Postgres page.
                 _ => {}
             }
@@ -190,6 +186,7 @@ impl ListParams {
         params
     }
 
+    /// The filter of the page, with no cursor.
     fn filter(&self) -> ExecutionFilter {
         let mut filter = ExecutionFilter::new().limit(LIST_PAGE);
         filter.workflow_name.clone_from(&self.workflow_name);
@@ -197,13 +194,35 @@ impl ListParams {
             .workflow_id_prefix
             .clone_from(&self.workflow_id_prefix);
         filter.states.extend(self.state.clone());
-        filter.before = self.cursor.map(ListCursor::from_raw);
         filter
     }
 
+    /// The cursor of one file. A bad cursor shows inline and is not
+    /// applied.
+    fn file_cursor(&mut self) -> Option<ListCursor> {
+        let raw = self.cursor.clone()?;
+        let parsed = raw.parse().ok().map(ListCursor::from_raw);
+        if parsed.is_none() {
+            self.errors.push(format!("invalid cursor '{raw}'"));
+        }
+        parsed
+    }
+
+    /// The cursor of a fan-out: a position for each file. A bad cursor
+    /// shows inline and is not applied.
+    fn file_positions(&mut self) -> BTreeMap<i32, ListCursor> {
+        let Some(raw) = self.cursor.clone() else {
+            return BTreeMap::new();
+        };
+        super::fanout::parse_positions(&raw).unwrap_or_else(|| {
+            self.errors.push(format!("invalid cursor '{raw}'"));
+            BTreeMap::new()
+        })
+    }
+
     /// The query string of the next page.
-    fn next(&self, cursor: ListCursor) -> String {
-        let mut query = format!("cursor={}", cursor.raw());
+    fn next(&self, cursor: &str) -> String {
+        let mut query = format!("cursor={}", url_encode(cursor));
         for (key, value) in [
             ("state", &self.state),
             ("workflow_name", &self.workflow_name),
@@ -283,25 +302,74 @@ fn list_rows(rows: &[ExecutionSummary]) -> Markup {
     }
 }
 
-/// `GET ui/workflows`.
+/// One page of the run list.
+struct Listing {
+    rows: Vec<ExecutionSummary>,
+    /// The cursor of the next page.
+    next: Option<String>,
+    /// The files that a fan-out could not read.
+    unavailable: Vec<UnavailableShard>,
+}
+
+/// The page of the one file of the request.
+async fn file_listing(
+    state: &ApiState,
+    params: &mut ListParams,
+) -> Result<Listing, autumn_web::error::AutumnError> {
+    let mut filter = params.filter();
+    filter.before = params.file_cursor();
+    let listing = state.handle()?.list(filter).await.map_err(map_error)?;
+    Ok(Listing {
+        rows: listing.executions,
+        next: listing.next.map(|cursor| cursor.raw().to_string()),
+        unavailable: Vec::new(),
+    })
+}
+
+/// The page of every file of a slot fleet, merged as the JSON list merges
+/// it. A file that cannot be read makes the page partial, as a Postgres
+/// shard does.
+async fn fanout_listing(state: &ApiState, params: &mut ListParams) -> Listing {
+    let positions = params.file_positions();
+    let base = params.filter();
+    let order = base.order;
+    let observations = super::fanout::observe(state, |shard, handle| {
+        let mut filter = base.clone();
+        filter.before = positions.get(&shard).copied();
+        async move { handle.list(filter).await.map(|page| vec![(shard, page)]) }
+    })
+    .await;
+    let collected = crate::shard_fanout::collect_fanout_rows(observations);
+    let size = usize::try_from(LIST_PAGE).unwrap_or(usize::MAX);
+    let (rows, next) = super::fanout::merge_pages(collected.rows, positions, size, order);
+    Listing {
+        rows,
+        next,
+        unavailable: collected.unavailable_shards,
+    }
+}
+
+/// `GET ui/workflows`. In slot mode it reads each slot file and the
+/// control file, as the Postgres page reads each shard.
 async fn list(State(state): State<ApiState>, RawQuery(raw): RawQuery) -> Response {
-    let params = ListParams::parse(raw.as_deref());
-    let handle = match state.handle() {
-        Ok(handle) => handle,
-        Err(error) => return error_page(error.status(), "", &error.to_string()),
-    };
-    let listing = match handle.list(params.filter()).await {
-        Ok(listing) => listing,
-        Err(error) => return error_response(error, ""),
+    let mut params = ListParams::parse(raw.as_deref());
+    let listing = if super::fanout::expected(&state).len() > 1 {
+        fanout_listing(&state, &mut params).await
+    } else {
+        match file_listing(&state, &mut params).await {
+            Ok(listing) => listing,
+            Err(error) => return error_page(error.status(), "", &error.to_string()),
+        }
     };
     let body = html! {
         h2 { "Workflows" }
+        (crate::ui::partial_list_banner(&listing.unavailable))
         @for error in &params.errors {
             div.banner.Warning { "Not applied: " (error) }
         }
         (filters(&params))
-        (list_rows(&listing.executions))
-        @if let Some(next) = listing.next {
+        (list_rows(&listing.rows))
+        @if let Some(next) = &listing.next {
             nav.pagination {
                 a href={ "workflows?" (params.next(next)) } { "Next page →" }
             }

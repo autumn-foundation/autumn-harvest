@@ -764,9 +764,15 @@ its slot:
   reads that file. See [Synthetic liveness canary](#synthetic-liveness-canary).
 - **The build refuses `all_writable_shards` on a workflow schedule.** Only a
   DAG schedule takes it, as on Postgres.
-- **The list routes read the control file.** `GET {api}/admin/schedules`,
-  the herd forecast and the fleet decision log do not show the code
-  schedules of the slot files yet.
+- **The list routes read every file.** `GET {api}/admin/schedules`, the
+  herd forecast `GET {api}/admin/schedules/herd` and the fleet decision log
+  `GET {api}/admin/schedules/decisions` read each slot file and the control
+  file, as Postgres reads each shard. A slot that this process cannot read
+  makes the schedule list and the herd forecast `partial`. It fails the
+  decision log with `421`, as an unreachable shard fails it with `503` on
+  Postgres. Each decision
+  names the shard of its file. The control file holds shard `0xFFFF`,
+  which the `i16` field shows as `-1`.
 
 **The first boot in slot mode moves each code schedule off the control
 file.** One transaction on the control file keeps the pause and the
@@ -3050,12 +3056,14 @@ HarvestPlugin::new()
   [Shard ids in slot mode](#shard-ids-in-slot-mode).
 - **Decisions.** `/admin/schedules/decisions` and
   `/admin/schedules/{id}/decisions` read the tick decision log, newest
-  first, with the Postgres filters. Each row names shard `0`.
+  first, with the Postgres filters. Each row names the shard of its file.
+  A single file is shard `0`. In slot mode the fleet log reads every file.
 - **Preview and herd.** `/admin/schedules/{id}/preview`,
   `POST /admin/schedules/preview` and the
   [herd forecast](management-api.md#schedule-herd-forecast) (`/herd`) run
   the Postgres projection over the stored rows. The tick seeds its jitter
   with the schedule `{id}`, so a preview shows the times at which it fires.
+  In slot mode the herd forecast reads every file.
 - **Run history.** `/admin/schedules/{id}/runs` lists the runs of a
   schedule with their origin and slot, with the Postgres filters, cursor
   and merge. It needs harvest admin. The summary counts the `scheduled`
@@ -3180,7 +3188,9 @@ it under `{path}/tenants/{key}/ui`:
 
 - `ui/workflows`: the runs, newest first, with the state, workflow and
   workflow id prefix filters, and a next-page link. A bad filter shows
-  inline and is not applied.
+  inline and is not applied. In slot mode the page merges the runs of each
+  slot file and the control file. A file that it cannot read shows the
+  partial banner of the Postgres page, with the shard of that file.
 - `ui/workflows/{id}`: the run, its input, output and error, its first 50
   children, and its history in pages of 100 events. It links to the JSON
   routes and to the timeline. When an archiver is set, the `404` page of a

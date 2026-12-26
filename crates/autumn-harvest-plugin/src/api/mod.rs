@@ -295,6 +295,8 @@ pub(crate) use schedule_preview::SchedulePreview;
 pub(crate) use schedule_preview::{
     CandidateSchedulePreviewRequest, SchedulePreviewQuery, parse_from_param,
 };
+#[cfg(feature = "sqlite")]
+pub(crate) use schedules::build_schedule_fanout;
 #[cfg(any(test, feature = "sqlite"))]
 pub(crate) use schedules::schedule_remaining_runs;
 #[cfg(feature = "sqlite")]

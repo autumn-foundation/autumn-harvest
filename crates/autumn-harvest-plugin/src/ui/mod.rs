@@ -107,6 +107,8 @@ pub(crate) use workflow_actions::{
 pub(crate) use workflow_detail_render::render_operator_actions;
 #[cfg(feature = "sqlite")]
 pub(crate) use workflow_list::live_script;
+#[cfg(feature = "sqlite")]
+pub(crate) use workflow_list_render::partial_list_banner;
 
 const DEFAULT_PAGE_SIZE: i64 = 25;
 

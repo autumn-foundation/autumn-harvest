@@ -3044,3 +3044,19 @@ moves that deadline by the pause span, as on Postgres. The SQLite tests are
 Postgres twins are
 `a_held_task_past_both_deadlines_times_out_with_schedule_to_close` and
 `schedule_to_close_scanner_skips_running_tasks_of_paused_executions`.
+
+In slot mode the schedule herd forecast, the fleet schedule decision log
+and the Vantage run list now read every slot file and the control file.
+Before, they read the control file only, so they missed the code schedules
+and the runs of the slot files. A slot that the process cannot read makes
+the herd forecast `partial` and names its shard, and the run list shows
+the Postgres partial banner. The decision log fails on that slot with
+`421`, as Postgres fails on a down shard. Each decision names the shard of
+its file, not shard `0`. The SQLite tests are in
+`schedule_fanout_parity.rs`. The Postgres twins are
+`get_schedule_herd_reads_each_shard`,
+`get_schedule_herd_partial_names_down_shard`,
+`fleet_decisions_name_the_shard_of_each_row`,
+`fleet_decisions_fail_when_a_shard_is_down`,
+`ui_lists_workflows_across_shards` and
+`ui_workflows_partial_shard_banner`.

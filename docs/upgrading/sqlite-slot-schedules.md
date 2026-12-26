@@ -16,8 +16,9 @@ files, as each Postgres shard holds its own schedule rows. See
   `GET {api}/admin/canary` reads it.
 - A schedule id off the default slot names its slot. Read the id from a
   route of the slot file. Do not compute it with `schedule_id(name)`.
-- `GET {api}/admin/schedules` reads the control file. It does not list the
-  code schedules of the slot files yet.
+- `GET {api}/admin/schedules`, `GET {api}/admin/schedules/herd` and
+  `GET {api}/admin/schedules/decisions` read every slot file and the control
+  file. So they show the code schedules of the slot files.
 
 ## The first boot in slot mode
 

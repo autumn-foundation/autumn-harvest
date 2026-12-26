@@ -100,6 +100,9 @@ mod change_stream_parity;
 #[path = "sqlite_plugin_slots/lineage_parity.rs"]
 mod lineage_parity;
 
+#[path = "sqlite_plugin_slots/schedule_fanout_parity.rs"]
+mod schedule_fanout_parity;
+
 #[path = "support/wire_contract.rs"]
 mod wire_contract;
 
