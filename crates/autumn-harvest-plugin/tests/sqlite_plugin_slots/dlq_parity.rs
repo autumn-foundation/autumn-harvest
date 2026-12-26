@@ -228,9 +228,11 @@ async fn aggregate_invalid_group_by_returns_400() {
     host.close_all().await;
 }
 
-/// A slot that another host owns makes the list and the aggregate
-/// `partial`. Each names the slot, and the rows of the other files still
-/// show. Twin of the Postgres fan-out degradation of the dead-letter reads.
+/// The list reads a slot that another host owns through its owner, so it
+/// shows the rows of every file. The aggregate still makes that slot
+/// `partial`. It names the slot, and the rows of the other files still
+/// show. Twins of the Postgres `dead_letters_read_each_shard` and
+/// `dead_letters_aggregate_partial_carries_status`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slot_of_another_host_makes_the_reads_partial() {
     let dir = tempfile::tempdir().unwrap();
@@ -239,13 +241,13 @@ async fn a_slot_of_another_host_makes_the_reads_partial() {
     let here = run_on(&a, "slot_flow", 0, json!(false), "COMPLETED").await;
     let far = run_on(&b, "slot_flow", 8192, json!(false), "COMPLETED").await;
     let near = store_in(&a.slot_file(slot(0)), &here, "default", "boom");
-    store_in(&b.slot_file(slot(8192)), &far, "default", "boom");
+    let far_row = store_in(&b.slot_file(slot(8192)), &far, "default", "boom");
 
     let (status, body) = get(&a, "/dead-letters").await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["status"], "partial", "{body}");
-    assert_eq!(listed_ids(&body), vec![near], "{body}");
-    assert_eq!(body["unavailable_shards"][0]["shard_id"], 8192, "{body}");
+    assert!(body.is_array(), "a complete list is a bare array: {body}");
+    // The newest row comes first, and the far row is the newer one.
+    assert_eq!(listed_ids(&body), vec![far_row, near], "{body}");
 
     let (status, body) = get(&a, "/dead-letters/aggregate?group_by=queue_name").await;
     assert_eq!(status, 200, "{body}");
