@@ -79,6 +79,22 @@ pub enum RunState {
     QueueHeld(String),
 }
 
+impl RunState {
+    /// Whether the run ended in this state. No drive reads its history
+    /// again.
+    pub(crate) const fn ends_run(&self) -> bool {
+        matches!(
+            self,
+            Self::Completed(_)
+                | Self::Failed(_)
+                | Self::Cancelled(_)
+                | Self::Terminated(_)
+                | Self::TimedOut(_)
+                | Self::ContinuedAsNew(_)
+        )
+    }
+}
+
 /// The stored, non-driving outcome of an execution — a pure read accessor.
 #[derive(Debug, Clone)]
 pub enum ExecutionOutcome {
