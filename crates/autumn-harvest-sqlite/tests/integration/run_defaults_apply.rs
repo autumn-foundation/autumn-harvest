@@ -29,7 +29,7 @@ use autumn_harvest::policy::{RetryPolicy, Schedule, WorkflowSchedule};
 use autumn_harvest::prelude::*;
 use autumn_harvest::quota::{QuotaLimitsPatch, QuotaResource};
 use autumn_harvest::run_default_rules::RunDefaultChange;
-use autumn_harvest::run_defaults::{RUN_DEFAULTS_TTL, RunDefaultPatch, RunDefaultsCache};
+use autumn_harvest::run_defaults::{CapRaise, RUN_DEFAULTS_TTL, RunDefaultPatch, RunDefaultsCache};
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest::{ParentClosePolicy, UpdateId, WorkflowIdReusePolicy};
 use autumn_harvest_sqlite::{
@@ -1394,4 +1394,206 @@ async fn a_latest_wins_policy_keeps_its_code_limit() {
         f.rt.outcome(second).unwrap(),
         ExecutionOutcome::Running
     ));
+}
+
+// ── Concurrency raise ───────────────────────────────────────────────────────
+
+/// Waits for `go`. Five workflow tasks of each `k` run at a time.
+#[workflow(concurrency(key = "input.k", limit = 5))]
+async fn rd_keyed(ctx: &WorkflowContext, _input: Value) -> Result<Value, String> {
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())
+}
+
+/// Another type with the policy of [`rd_keyed`].
+#[workflow(concurrency(key = "input.k", limit = 5))]
+async fn rd_keyed_other(ctx: &WorkflowContext, _input: Value) -> Result<Value, String> {
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())
+}
+
+/// The code concurrency policy of [`rd_keyed`].
+fn keyed_code() -> autumn_harvest::concurrency::ConcurrencyPolicy {
+    rd_keyed_info().concurrency.expect("a concurrency policy")
+}
+
+/// A patch that sets the concurrency limit to `limit`.
+fn limit_patch(limit: u32) -> RunDefaultPatch {
+    RunDefaultPatch {
+        concurrency_limit: Some(Some(limit)),
+        ..RunDefaultPatch::default()
+    }
+}
+
+/// A fixture that registers [`rd_keyed`] and [`rd_keyed_other`].
+fn keyed_fixture() -> Fixture {
+    let mut f = Fixture::new();
+    f.rt.register_workflow(&rd_keyed_info());
+    f.rt.register_workflow(&rd_keyed_other_info());
+    f
+}
+
+/// Start `name` with the key `k`.
+fn keyed_start(f: &mut Fixture, name: &str, k: &str) -> ExecutionId {
+    f.rt.start_workflow(name, json!({ "k": k })).unwrap()
+}
+
+/// The stored concurrency limit of `exec`.
+fn stored_limit(f: &Fixture, exec: ExecutionId) -> Option<i64> {
+    raw(&f.path)
+        .query_row(
+            "SELECT concurrency_limit FROM harvest_executions WHERE exec_id = ?1",
+            rusqlite::params![exec.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// Set a column of `exec` with a raw update, as a fixture of the twin does.
+fn raw_set(f: &Fixture, exec: ExecutionId, assignment: &str) {
+    raw(&f.path)
+        .execute(
+            &format!("UPDATE harvest_executions SET {assignment} WHERE exec_id = ?1"),
+            rusqlite::params![exec.to_string()],
+        )
+        .unwrap();
+}
+
+/// Raise the live runs of `rd_keyed` on the file of `f` to `limit`.
+fn raise(f: &Fixture, control: Option<&rusqlite::Connection>, limit: u32) -> CapRaise {
+    run_defaults::raise_live_concurrency_limits(
+        &raw(&f.path),
+        control,
+        "rd_keyed",
+        keyed_code(),
+        limit,
+    )
+    .expect("raise")
+}
+
+/// A raise lifts the stored limit of each open run of the type, and
+/// nothing else. A paused run is open, so it is lifted too. Twin:
+/// `the_raise_pass_lifts_waiting_rows_only`.
+#[tokio::test]
+async fn the_raise_pass_lifts_live_runs_only() {
+    let mut f = keyed_fixture();
+    f.set("rd_keyed", limit_patch(1));
+    f.set("rd_keyed_other", limit_patch(1));
+    let running_a = keyed_start(&mut f, "rd_keyed", "a");
+    let running_b = keyed_start(&mut f, "rd_keyed", "b");
+    let paused = keyed_start(&mut f, "rd_keyed", "c");
+    f.rt.pause_workflow(paused, Some("hold"), "ops").unwrap();
+    let already_higher = keyed_start(&mut f, "rd_keyed", "d");
+    raw_set(&f, already_higher, "concurrency_limit = 9");
+    let no_key = keyed_start(&mut f, "rd_keyed", "e");
+    raw_set(&f, no_key, "concurrency_key = NULL");
+    let ended = keyed_start(&mut f, "rd_keyed", "f");
+    raw_set(&f, ended, "state = 'CANCELLED'");
+    let other_type = keyed_start(&mut f, "rd_keyed_other", "a");
+    assert_eq!(stored_limit(&f, running_a), Some(1), "the start stores 1");
+    f.set("rd_keyed", limit_patch(4));
+
+    assert_eq!(
+        raise(&f, None, 4),
+        CapRaise {
+            raised: 3,
+            superseded: false
+        }
+    );
+    assert_eq!(stored_limit(&f, running_a), Some(4));
+    assert_eq!(stored_limit(&f, running_b), Some(4));
+    assert_eq!(stored_limit(&f, paused), Some(4), "a paused run");
+    assert_eq!(
+        stored_limit(&f, already_higher),
+        Some(9),
+        "a raise never lowers a limit"
+    );
+    assert_eq!(stored_limit(&f, no_key), Some(1), "a run with no key");
+    assert_eq!(stored_limit(&f, ended), Some(1), "a terminal run");
+    assert_eq!(stored_limit(&f, other_type), Some(1), "another type");
+}
+
+/// A lower limit changes no stored limit. Twin: `a_lower_limit_changes_no_row`.
+#[tokio::test]
+async fn a_lower_limit_changes_no_run() {
+    let mut f = keyed_fixture();
+    let first = keyed_start(&mut f, "rd_keyed", "a");
+    let second = keyed_start(&mut f, "rd_keyed", "b");
+    f.set("rd_keyed", limit_patch(2));
+
+    assert_eq!(raise(&f, None, 2).raised, 0);
+    assert_eq!(stored_limit(&f, first), Some(5));
+    assert_eq!(stored_limit(&f, second), Some(5));
+}
+
+/// A newer change stops an older raise, so two changes never undo each
+/// other. Twin: `a_newer_change_stops_the_raise`.
+#[tokio::test]
+async fn a_newer_change_stops_the_raise() {
+    let mut f = keyed_fixture();
+    f.set("rd_keyed", limit_patch(1));
+    let waiting = keyed_start(&mut f, "rd_keyed", "a");
+    f.set("rd_keyed", limit_patch(2));
+
+    assert_eq!(
+        raise(&f, None, 6),
+        CapRaise {
+            raised: 0,
+            superseded: true
+        }
+    );
+    assert_eq!(stored_limit(&f, waiting), Some(1));
+}
+
+/// With no stored override, a raise to the code limit runs and is not
+/// superseded. Twin: `a_cleared_override_raises_to_the_code_limit`.
+#[tokio::test]
+async fn a_cleared_override_raises_to_the_code_limit() {
+    let mut f = keyed_fixture();
+    f.set("rd_keyed", limit_patch(1));
+    let waiting = keyed_start(&mut f, "rd_keyed", "a");
+    f.clear("rd_keyed");
+
+    let raised = raise(&f, None, 5);
+    assert_eq!(raised.raised, 1);
+    assert!(!raised.superseded);
+    assert_eq!(stored_limit(&f, waiting), Some(5));
+}
+
+/// A raise on a tenant file reads the override of the control file, as a
+/// Postgres raise on another shard reads the default shard. Twin:
+/// `a_raise_on_another_shard_waits_for_the_override_lock`.
+#[tokio::test]
+async fn a_raise_on_a_tenant_file_reads_the_control_file() {
+    let mut f = keyed_fixture();
+    f.set("rd_keyed", limit_patch(1));
+    let waiting = keyed_start(&mut f, "rd_keyed", "a");
+    let dir = tempfile::tempdir().unwrap();
+    let control_path = dir.path().join("control.db");
+    drop(SqliteRuntime::open(&control_path).unwrap());
+    let control = raw(&control_path);
+    let change = |limit: u32| RunDefaultChange {
+        workflow_name: "rd_keyed",
+        patch: limit_patch(limit),
+        clear: false,
+        actor: "ops",
+        reason: None,
+    };
+    run_defaults::write(&control, &change(2)).unwrap();
+
+    assert_eq!(
+        raise(&f, Some(&control), 4),
+        CapRaise {
+            raised: 0,
+            superseded: true
+        },
+        "the control file holds a newer limit"
+    );
+    run_defaults::write(&control, &change(4)).unwrap();
+    assert_eq!(
+        raise(&f, Some(&control), 4),
+        CapRaise {
+            raised: 1,
+            superseded: false
+        }
+    );
+    assert_eq!(stored_limit(&f, waiting), Some(4));
 }

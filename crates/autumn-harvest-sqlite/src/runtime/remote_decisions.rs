@@ -224,6 +224,14 @@ impl Decisions {
         }
     }
 
+    /// Whether `exec` has an admitted local activity that a pause took the
+    /// slot from.
+    pub(super) fn admission_lacks_slot(&self, exec: ExecutionId) -> bool {
+        self.admitted
+            .get(&exec)
+            .is_some_and(|admission| !admission.slot)
+    }
+
     /// Give the slot back to the admitted local activity of `exec`, once
     /// the slot gate admits it again.
     pub(super) fn regain_admitted_slot(&mut self, exec: ExecutionId) {

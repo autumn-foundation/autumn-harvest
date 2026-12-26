@@ -1868,9 +1868,13 @@ file, so only the control router serves the routes.
   [Shard ids in slot mode](#shard-ids-in-slot-mode). A file that fails is
   in `unavailable_shards`. A newer change sets `superseded`, and each later
   file then reads the newer value and moves no run.
-- `concurrency_raise` keeps the Postgres shape and condition. A SQLite file
-  stores no cap on a task row. It defers one workflow task at a time and
-  reads the limit at each claim. So the report has no raised task.
+- `concurrency_raise` keeps the Postgres shape and condition. Each run
+  stores the limit of its type at its start, as a Postgres task row
+  stores its cap. A higher override and a clear of a lower one raise the
+  stored limit of each open run of the type, on the same files as the
+  recompute. `raised_tasks` counts the raised runs. The raise never
+  lowers a limit, so a lower override applies to the next start only. It
+  runs again at each settle wait, as on Postgres.
 
 ### Activity defaults
 
@@ -2157,11 +2161,13 @@ reads merge the files and name the diverged queues and pairs.
   back to `PENDING` with no crash strike.
 - The limit of a keyed run is the limit that its start stored, as a
   Postgres task row keeps its cap. In a rolling deployment, a driver whose
-  build registers a wider limit keeps the frozen limit of a child. An
-  operator override raises the stored limit, and a lower one changes
-  nothing, as on Postgres. A paused run gives back the slot of its
-  admitted local activity. After the resume, the body waits until the key
-  has a free slot again.
+  build registers a wider limit keeps the frozen limit of a child. The
+  `PATCH` of an override raises the stored limit of each open run, as the
+  Postgres raise pass lifts each live task row. A clear raises it to the
+  code limit. A lower override changes no stored limit. A paused run gives
+  back the slot of its admitted local activity. A claim of its decision
+  during the pause gives the slot back to no body. After the resume, the
+  body waits until the key has a free slot again.
 - A decision runs in the fleet scope of the file of its run. So a local
   activity of a remote cycle sees its tenant or slot through
   `HarvestTenant::current()`, as an inline one does.

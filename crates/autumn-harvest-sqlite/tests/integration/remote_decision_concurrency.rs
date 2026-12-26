@@ -25,7 +25,7 @@ use std::time::Duration;
 use autumn_harvest::policy::RetryPolicy;
 use autumn_harvest::prelude::*;
 use autumn_harvest::run_default_rules::RunDefaultChange;
-use autumn_harvest::run_defaults::RunDefaultPatch;
+use autumn_harvest::run_defaults::{RunDefaultFields, RunDefaultPatch};
 use autumn_harvest::{ParentClosePolicy, WorkflowInfo};
 use autumn_harvest_sqlite::{
     DecisionAdmit, ExecutionOutcome, RemoteDecision, RunState, SqliteError, SqliteRuntime,
@@ -947,5 +947,154 @@ async fn a_retry_after_a_held_verdict_waits_for_its_slot() {
         );
         let history = rt.load_history(exec).unwrap();
         assert_replays("keyed_flaky", keyed_flaky_info().handler, history).await;
+    }
+}
+
+// A decider claims the body decision of a paused run. A paused run holds no
+// slot, so that claim gives the admitted body no slot. Another run of the
+// key then takes the slot. After the resume, the next claim of the body
+// finds the key full. Twin: `a_resumed_run_waits_for_its_key`.
+#[tokio::test]
+async fn a_claim_during_a_pause_gives_the_admitted_body_no_slot() {
+    let mut rt = driver();
+    let mut far = decider("decider-1");
+    let a = start_far(&mut rt, "q", 1);
+    let b = start_far(&mut rt, "q", 2);
+    let first_pass = pass(&mut rt).await;
+    assert_eq!(first_pass.len(), 1, "{:?}", runs_of(&first_pass));
+    let first = first_pass[0].exec_id;
+    let second = if first == a { b } else { a };
+    let scheduling = far.decide_remote(&first_pass[0]).await;
+    assert!(!scheduling.cycle.ran_a_local_body(), "{scheduling:?}");
+    assert!(rt.apply_remote_decision(scheduling).await.unwrap());
+
+    // The body decision waits in the market, and the run pauses.
+    let body = decision_of(&pass(&mut rt).await, first);
+    assert!(body.admitted_local.is_some(), "{body:?}");
+    assert!(rt.decision_market_synced(&[body.key()]));
+    rt.pause_workflow(first, Some("hold"), "operator").unwrap();
+
+    // A dead decider claims the body during the pause, and its claim goes
+    // back.
+    assert_eq!(
+        rt.admit_remote_decision(&body.key()).unwrap(),
+        DecisionAdmit::Admitted
+    );
+    assert!(rt.return_remote_decision(&body.key()));
+    let held = decision_of(&pass(&mut rt).await, second);
+    assert_eq!(
+        rt.admit_remote_decision(&held.key()).unwrap(),
+        DecisionAdmit::Admitted
+    );
+
+    rt.resume_workflow(first, "operator").unwrap();
+    assert_eq!(
+        rt.admit_remote_decision(&body.key()).unwrap(),
+        DecisionAdmit::Full,
+        "the other run holds the one slot"
+    );
+
+    let verdict = far.decide_remote(&held).await;
+    assert!(rt.apply_remote_decision(verdict).await.unwrap());
+    one_at_a_time(&mut rt, &mut far, &[a, b]).await;
+    for (exec, n) in [(a, 1), (b, 2)] {
+        assert!(
+            matches!(rt.outcome(exec).unwrap(), ExecutionOutcome::Completed(ref v) if v == &json!(n + 1)),
+            "{:?}",
+            rt.outcome(exec)
+        );
+        let history = rt.load_history(exec).unwrap();
+        assert_replays("keyed_local", keyed_local_info().handler, history).await;
+    }
+}
+
+/// Clear the operator override of `keyed_child` in the file `path`, then
+/// write the clear through to the cache of `rt`, as a route does.
+fn clear_child_override(rt: &SqliteRuntime, path: &std::path::Path) {
+    let change = RunDefaultChange {
+        workflow_name: "keyed_child",
+        patch: RunDefaultPatch::default(),
+        clear: true,
+        actor: "ops",
+        reason: Some("INC-1"),
+    };
+    let conn = rusqlite::Connection::open(path).unwrap();
+    run_defaults::write(&conn, &change).expect("clear the override");
+    rt.run_defaults()
+        .write_through("keyed_child", RunDefaultFields::default());
+}
+
+// Two runs start under an override of one, and the override then clears.
+// The raise of the clear lifts their stored limit to the code limit of
+// two. A later lower override keeps the raised limit, so both decide at
+// once. Twins: `a_cleared_override_raises_to_the_code_limit` and
+// `clearing_a_lower_limit_admits_waiting_starts`.
+#[tokio::test]
+async fn a_cleared_override_raises_live_runs_to_the_code_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("clear.db");
+    let mut rt = file_driver(&path);
+    let code = keyed_child_at(2);
+    rt.register_workflow(&code);
+    override_child_limit(&rt, &path, 1);
+    let start = |rt: &mut SqliteRuntime, n: i64| {
+        rt.start_workflow_with_options(
+            "keyed_child",
+            json!({ "doc": "c", "n": n }),
+            StartOptions::new().queue(FAR),
+        )
+        .unwrap()
+        .exec_id
+    };
+    let a = start(&mut rt, 1);
+    let b = start(&mut rt, 2);
+    let first = pass(&mut rt).await;
+    assert_eq!(
+        first.len(),
+        1,
+        "the override of one holds: {:?}",
+        runs_of(&first)
+    );
+
+    clear_child_override(&rt, &path);
+    let policy = code.concurrency.expect("a concurrency policy");
+    assert_eq!(
+        rt.concurrency_raise_batch(None, "keyed_child", policy, 2)
+            .unwrap(),
+        Some(2),
+        "the clear raises both runs"
+    );
+    override_child_limit(&rt, &path, 1);
+    let second = pass(&mut rt).await;
+    let mut published = runs_of(&first);
+    published.extend(runs_of(&second));
+    assert_eq!(
+        published,
+        HashSet::from([a, b]),
+        "the raised limit of two holds under the lower override"
+    );
+
+    let mut far = decider("decider-1");
+    let mut decisions: Vec<RemoteDecision> = first.into_iter().chain(second).collect();
+    for _ in 0..32 {
+        let most = decisions.len();
+        assert!(most <= 2, "{:?}", runs_of(&decisions));
+        for decision in &decisions {
+            let verdict = far.decide_remote(decision).await;
+            assert!(rt.apply_remote_decision(verdict).await.unwrap());
+        }
+        if !is_open(&rt, a) && !is_open(&rt, b) {
+            break;
+        }
+        decisions = pass(&mut rt).await;
+    }
+    for (exec, n) in [(a, 1), (b, 2)] {
+        assert!(
+            matches!(rt.outcome(exec).unwrap(), ExecutionOutcome::Completed(ref v) if v == &json!(n + 1)),
+            "{:?}",
+            rt.outcome(exec)
+        );
+        let history = rt.load_history(exec).unwrap();
+        assert_replays("keyed_child", keyed_child_info().handler, history).await;
     }
 }

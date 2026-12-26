@@ -2968,3 +2968,26 @@ SQLite tests are `an_unclaimed_remote_task_holds_no_slot_of_its_key`,
 The Postgres twins are `pending_keyed_row_on_an_unpolled_queue_holds_no_slot`,
 `returned_claim_frees_its_key_slot` and
 `per_key_concurrency_cap_enforced_across_fleet`.
+
+The SQLite `PATCH` of a workflow concurrency override now raises the stored
+limit of each open run of the type on every file, as the Postgres raise pass
+lifts each live task row. A clear raises it to the code limit, and no raise
+lowers it. Before, a clear left each live run at the lower limit of its
+start, and `concurrency_raise` reported no raised run. A claim of the
+decision of a paused run also no longer gives its admitted body the slot
+back, so the body passes the slot gate again after the resume. The SQLite
+tests are `the_raise_pass_lifts_live_runs_only`,
+`a_lower_limit_changes_no_run`, `a_newer_change_stops_the_raise`,
+`a_cleared_override_raises_to_the_code_limit`,
+`a_raise_on_a_tenant_file_reads_the_control_file`,
+`a_cleared_override_raises_live_runs_to_the_code_limit` and
+`a_claim_during_a_pause_gives_the_admitted_body_no_slot`, with the plugin
+tests `a_higher_limit_admits_waiting_starts` and
+`clearing_a_lower_limit_admits_waiting_starts`. The Postgres twins are
+`the_raise_pass_lifts_waiting_rows_only`, `a_lower_limit_changes_no_row`,
+`a_newer_change_stops_the_raise`,
+`a_cleared_override_raises_to_the_code_limit`,
+`a_raise_on_another_shard_waits_for_the_override_lock` and
+`a_resumed_run_waits_for_its_key`. The shared rule
+`raised_concurrency_limit` has the unit test
+`a_raise_targets_the_effective_limit`.

@@ -36,10 +36,14 @@
 //! verdict can freeze a limit that differs from the registry of the
 //! driver, for example in a rolling deployment.
 //!
-//! An operator override raises the base limit, as the Postgres raise pass
-//! lifts the stored cap of each live task row. A lower override changes no
-//! base limit, as on Postgres. Only a run of an older file with no stored
-//! limit reads the limit of the registry of the driver.
+//! The `PATCH` of an override raises the stored limit of each open run of
+//! the type, see `run_defaults::raise_live_concurrency_limits`. The
+//! Postgres raise pass lifts the stored cap of each live task row in the
+//! same way. A clear raises it to the code limit. No raise lowers a stored
+//! limit. The gate also reads a higher override of the driver at once.
+//! So a run that starts before the raise reaches it takes the new limit
+//! too. Only a run of an older file with no stored limit reads the limit
+//! of the registry of the driver.
 
 use autumn_harvest::ExecutionId;
 use rusqlite::{OptionalExtension, params};
@@ -85,7 +89,8 @@ impl SqliteRuntime {
     /// runtime with no held slot sends no query.
     ///
     /// A free slot goes back to the admitted local activity of `exec` that
-    /// a pause took the slot from.
+    /// a pause took the slot from, but only while `exec` is `RUNNING`. Only
+    /// that case reads the state of `exec`.
     ///
     /// Before the first market sync of a restarted driver, each run with a
     /// key reads a full key, see
@@ -108,7 +113,13 @@ impl SqliteRuntime {
             return Ok(false);
         };
         let taken = !holders.is_empty() && self.held_slots_full(exec, workflow_name, &holders)?;
-        if !taken {
+        // A paused run holds no slot. A claim of its decision during the
+        // pause passes this gate, but its admitted body must not get the
+        // slot back. Only a check of a `RUNNING` run gives it back.
+        if !taken
+            && self.remote_decisions.admission_lacks_slot(exec)
+            && crate::store::execution_state(&self.conn, exec)? == "RUNNING"
+        {
             self.remote_decisions.regain_admitted_slot(exec);
         }
         Ok(taken)

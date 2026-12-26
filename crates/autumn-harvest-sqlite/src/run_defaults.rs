@@ -33,9 +33,10 @@ use autumn_harvest::run_default_rules::{
 };
 use std::time::Duration;
 
+use autumn_harvest::concurrency::ConcurrencyPolicy;
 use autumn_harvest::run_defaults::{
-    RECOMPUTE_BATCH, RUN_DEFAULTS_TTL, Recompute, RunDefaultOverride, RunDefaultsCache,
-    recompute_sla,
+    CapRaise, RECOMPUTE_BATCH, RUN_DEFAULTS_TTL, Recompute, RunDefaultOverride, RunDefaultsCache,
+    raised_concurrency_limit, recompute_sla,
 };
 use jiff::Timestamp;
 use rusqlite::{
@@ -395,6 +396,118 @@ pub fn recompute_in_flight_sla(
         if i64::try_from(batch).unwrap_or(i64::MAX) < RECOMPUTE_BATCH {
             return Ok(Recompute {
                 moved,
+                superseded: false,
+            });
+        }
+    }
+}
+
+/// The batch of [`raise_batch`]. `:limit` is the new concurrency limit.
+///
+/// The gate of a workflow task reads the limit that each run stores, as a
+/// Postgres claim reads the cap of its task row. So the batch lifts each
+/// open run of the type with a key whose stored limit is below `:limit`. A
+/// run with a higher limit keeps it, so a raise never lowers a limit. The
+/// `<` filter skips a run that holds `:limit` already, so a loop of
+/// batches ends. A run with no stored limit reads the registry, so the
+/// filter skips it too.
+const RAISE_SQL: &str = "\
+    UPDATE harvest_executions SET concurrency_limit = :limit \
+    WHERE exec_id IN ( \
+        SELECT exec_id FROM harvest_executions \
+        WHERE workflow_name = :workflow_name \
+          AND state IN ('RUNNING', 'PAUSED') \
+          AND concurrency_key IS NOT NULL \
+          AND concurrency_limit < :limit \
+        ORDER BY exec_id \
+        LIMIT :batch)";
+
+/// Raise the stored concurrency limit of one batch of the open runs of one
+/// type to `limit`.
+///
+/// The batch is one `BEGIN IMMEDIATE` turn on `conn`, or joins the open
+/// transaction of `conn`. Inside it, the batch reads the stored override
+/// from `store`, the control file. `None` means that `conn` is the control
+/// file. When the shared rule [`raised_concurrency_limit`] with `code` no
+/// longer gives `limit`, a newer change replaced it. The batch then raises
+/// nothing and returns `None`. Otherwise it returns the count of raised
+/// runs, at most [`RECOMPUTE_BATCH`].
+///
+/// The write lock of the file holds from the start of the turn, as for
+/// [`recompute_batch`].
+///
+/// # Errors
+///
+/// [`SqliteError::Sqlite`] when a read or the update fails, and
+/// [`SqliteError::Corrupt`] for a stored override that does not decode.
+pub fn raise_batch(
+    conn: &Connection,
+    store: Option<&Connection>,
+    workflow_name: &str,
+    code: ConcurrencyPolicy,
+    limit: u32,
+) -> SqliteResult<Option<u64>> {
+    if !conn.is_autocommit() {
+        return raise_batch_in(conn, store, workflow_name, code, limit);
+    }
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let raised = raise_batch_in(&tx, store, workflow_name, code, limit)?;
+    tx.commit()?;
+    Ok(raised)
+}
+
+/// The body of [`raise_batch`], inside its write transaction.
+fn raise_batch_in(
+    conn: &Connection,
+    store: Option<&Connection>,
+    workflow_name: &str,
+    code: ConcurrencyPolicy,
+    limit: u32,
+) -> SqliteResult<Option<u64>> {
+    let stored = get_row(store.unwrap_or(conn), workflow_name)?;
+    if raised_concurrency_limit(stored.as_ref(), code) != limit {
+        return Ok(None);
+    }
+    let raised = conn.prepare_cached(RAISE_SQL)?.execute(named_params! {
+        ":limit": limit,
+        ":workflow_name": workflow_name,
+        ":batch": RECOMPUTE_BATCH,
+    })?;
+    Ok(Some(u64::try_from(raised).unwrap_or(u64::MAX)))
+}
+
+/// Raise the stored concurrency limit of the open runs of one type to
+/// `limit`, in batches, as its Postgres twin raises the live task rows of
+/// one shard.
+///
+/// A change that can raise the effective limit calls it: a higher override
+/// and a clear of a lower one. A lower limit raises nothing, so it applies
+/// to the next start only. Each batch is one [`raise_batch`]. The loop ends
+/// at a short batch, or when a newer change replaced `limit`. Call it on the
+/// control file and on each tenant file.
+///
+/// # Errors
+///
+/// As [`raise_batch`].
+pub fn raise_live_concurrency_limits(
+    conn: &Connection,
+    store: Option<&Connection>,
+    workflow_name: &str,
+    code: ConcurrencyPolicy,
+    limit: u32,
+) -> SqliteResult<CapRaise> {
+    let mut raised = 0_u64;
+    loop {
+        let Some(batch) = raise_batch(conn, store, workflow_name, code, limit)? else {
+            return Ok(CapRaise {
+                raised,
+                superseded: true,
+            });
+        };
+        raised += batch;
+        if i64::try_from(batch).unwrap_or(i64::MAX) < RECOMPUTE_BATCH {
+            return Ok(CapRaise {
+                raised,
                 superseded: false,
             });
         }

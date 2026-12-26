@@ -1881,9 +1881,18 @@ of the open runs of a type, as its Postgres twin does on one shard. It moves
 each `RUNNING` or `PAUSED` run that has not breached. It keeps the start
 anchor and clamps the SLA to the run timeout. It works in batches. Each batch
 reads the stored override first and stops when a newer change replaced the
-SLA. A tenant file reads the override from the control file. The concurrency
-limit needs no raise of a waiting start. The file defers one workflow task
-at a time and reads the limit at each claim.
+SLA. A tenant file reads the override from the control file.
+
+**The concurrency raise.** `run_defaults::raise_live_concurrency_limits`
+raises the stored concurrency limit of the open runs of a type, as its
+Postgres twin raises the live task rows of one shard. Each run stores the
+limit of its type at its start, and the slot gate of a workflow task reads
+it. The raise lifts each `RUNNING` or `PAUSED` run with a key whose limit is
+below the target. It never lowers a limit. It works in batches, and each
+batch reads the stored override first. The shared rule
+`autumn_harvest::run_defaults::raised_concurrency_limit` gives the target.
+A batch stops when a newer change replaced it. A tenant file reads the
+override from the control file.
 
 **The activity default overrides.** The control file holds
 `harvest_activity_default_overrides`, with the Postgres columns and bounds.
@@ -4221,11 +4230,16 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   limit of its type with its key, as a Postgres task row stores its cap.
   A remote verdict freezes that limit for each child that it starts. The
   stored limit wins over the registry of the driver, so an older build
-  with a wider limit cannot widen it. An operator override raises the
-  stored limit, as the Postgres raise pass does. A lower override changes
-  no stored limit. Only a run of an older file with no stored limit reads
-  the registry limit. A paused run holds its slot only while a decider
-  holds its decision. A verdict that waits for the resume and an admitted
+  with a wider limit cannot widen it. The `PATCH` of an override runs
+  `run_defaults::raise_live_concurrency_limits` on each file, as the
+  Postgres raise pass lifts each live task row. It raises the stored limit
+  of each open run to the new effective limit, the code limit after a
+  clear. It never lowers a stored limit. The gate also reads a live
+  higher override, for a run that starts before the raise reaches it.
+  Only a run of an older file with no stored limit reads the registry
+  limit. A paused run holds its slot only while a decider holds its
+  decision. A claim of that decision during the pause gives the admitted
+  body of the run no slot. A verdict that waits for the resume and an admitted
   local activity of a paused run hold no slot. A paused Postgres run holds
   no claimed workflow task either. After the resume, the admitted body of
   the run passes the slot gate again. A full key holds the body with no

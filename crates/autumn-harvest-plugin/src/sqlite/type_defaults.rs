@@ -28,9 +28,13 @@
 //! A file that does not open, or a batch that fails, is an unavailable
 //! shard, and its runs keep the old SLA.
 //!
-//! A change to the concurrency limit needs no raise of a waiting start on
-//! SQLite. The file defers one workflow task at a time and reads the limit
-//! at each claim. The report keeps the Postgres shape, with no raised task.
+//! A change that can raise the concurrency limit raises the stored limit of
+//! each open run of the type. It runs on the files of the recompute. Postgres
+//! raises the cap of each live task row in the same way. The slot gate of a
+//! workflow task reads the limit that each run stores. The raise never
+//! lowers a limit, so a lower override applies to the next start only. It
+//! runs again at each settle wait, as on Postgres, for a run that an app
+//! with a stale cache started.
 //!
 //! A change of an activity cap sets the stored cap of the live task rows on
 //! the same files as the recompute. It runs again at each settle wait, as on
@@ -69,9 +73,9 @@ use crate::activity_defaults_api::{
     view as activity_view, write_error as activity_write_error,
 };
 use crate::run_defaults_api::{
-    CodePolicies, ROUTE, RecomputeReport, Reports, RunDefaultsPatchRequest, RunDefaultsView,
-    SETTLE_MULTIPLES, attempts_ceiling, code_fields, effective_fields, no_raise, not_registered,
-    parse_request, raises_concurrency, refusal, view, write_error,
+    CodePolicies, ConcurrencyRaiseReport, ROUTE, RecomputeReport, Reports, RunDefaultsPatchRequest,
+    RunDefaultsView, SETTLE_MULTIPLES, attempts_ceiling, code_fields, effective_fields,
+    not_registered, parse_request, raises_concurrency, refusal, view, write_error,
 };
 use crate::shard_fanout::UnavailableShard;
 
@@ -352,7 +356,10 @@ async fn patch_run_defaults(
     } else {
         None
     };
-    let concurrency_raise = raises_concurrency(&request, &policies, effective).map(|_| no_raise());
+    let concurrency_raise = match raises_concurrency(&request, &policies, effective) {
+        Some((code, limit)) => Some(raise(&state, &handle, &workflow_name, code, limit).await?),
+        None => None,
+    };
     let reports = Reports {
         recompute,
         concurrency_raise,
@@ -380,6 +387,31 @@ async fn recompute(
     }
 }
 
+/// Raise the stored concurrency limit of the open runs of `workflow_name`
+/// on every file, now and again at each settle wait.
+async fn raise(
+    state: &ApiState,
+    control: &HarvestSqlite,
+    workflow_name: &str,
+    code: autumn_harvest::concurrency::ConcurrencyPolicy,
+    limit: u32,
+) -> Result<ConcurrencyRaiseReport, AutumnError> {
+    let job = FileJob {
+        name: workflow_name.to_owned(),
+        kind: JobKind::Raise {
+            code_limit: code.limit,
+            on_conflict: code.on_conflict,
+            limit,
+        },
+    };
+    let pass = settle_on_every_file(state, control, job).await?;
+    Ok(ConcurrencyRaiseReport {
+        raised_tasks: pass.changed,
+        unavailable_shards: pass.unavailable_shards,
+        superseded: pass.superseded,
+    })
+}
+
 /// What one [`FileJob`] changes.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(tag = "job", rename_all = "snake_case")]
@@ -391,6 +423,13 @@ pub enum JobKind {
     },
     /// Set the stored cap of the live task rows of an activity.
     ActivityCaps { code_cap: u32, cap: u32 },
+    /// Raise the stored concurrency limit of the open runs of a workflow
+    /// type. `code_limit` and `on_conflict` are the code policy of the type.
+    Raise {
+        code_limit: u32,
+        on_conflict: autumn_harvest::concurrency::ConcurrencyOnConflict,
+        limit: u32,
+    },
 }
 
 /// One change that a `PATCH` applies to the rows of a type on each file.
@@ -421,7 +460,7 @@ impl FileJob {
     /// file.
     const fn batch_size(&self) -> i64 {
         match self.kind {
-            JobKind::Sla { .. } => RECOMPUTE_BATCH,
+            JobKind::Sla { .. } | JobKind::Raise { .. } => RECOMPUTE_BATCH,
             JobKind::ActivityCaps { .. } => CAP_REWRITE_BATCH,
         }
     }
@@ -625,6 +664,17 @@ impl Forward for TypeDefaultsBatch {
                 }
                 JobKind::ActivityCaps { code_cap, cap } => {
                     runtime.activity_cap_batch(control.as_deref(), &name, code_cap, cap)
+                }
+                JobKind::Raise {
+                    code_limit,
+                    on_conflict,
+                    limit,
+                } => {
+                    // The batch reads only the limit and the conflict rule of
+                    // the code policy. The key path stays empty.
+                    let code = autumn_harvest::concurrency::ConcurrencyPolicy::new("", code_limit)
+                        .with_on_conflict(on_conflict);
+                    runtime.concurrency_raise_batch(control.as_deref(), &name, code, limit)
                 }
             })
             .await??;
