@@ -3031,3 +3031,22 @@ moves that deadline by the pause span, as on Postgres. The SQLite tests are
 Postgres twins are
 `a_held_task_past_both_deadlines_times_out_with_schedule_to_close` and
 `schedule_to_close_scanner_skips_running_tasks_of_paused_executions`.
+
+A remote activity admission that loses its market row to an unclaim now
+frees its slot and its rate token. The file admits a start before the row
+takes the admission. A put back of the claimant or a sweep of a dead
+claimant can unclaim the row between the two writes. Before, the task then
+stayed `RUNNING` in its file with no process to run it. It held the slot of
+its key and a rate token until its deadline. Now the market sync sees the
+admitted task on a `PENDING` row and takes the admission back. The task goes
+back to `PENDING` with its attempt and its reclaims, and the next claim
+passes each gate again. No claimant read the admission, so no body runs
+under it. A remote decision already gave back its slot in that case. The
+SQLite tests are `an_admission_that_loses_to_the_put_back_frees_its_slot_and_token`,
+`an_admission_that_loses_to_the_sweep_frees_its_slot_and_token`,
+`a_decision_admission_that_loses_to_the_put_back_frees_its_slot`,
+`a_revoked_admission_frees_the_slot_of_its_key` and
+`a_revoked_admission_gives_back_its_rate_token`. Postgres keeps a claim and
+its start in one row, so it has no such race. The Postgres twins are
+`every_task_runs_once_under_concurrent_claims`,
+`returned_claim_frees_its_key_slot` and `a_lost_lease_frees_the_key`.

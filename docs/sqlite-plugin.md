@@ -537,7 +537,9 @@ directory `app.harvest-slots`.
   its pauses, its compat pairs, its rate limit and its concurrency key. A
   task of a key holds a slot only from its admission, as a Postgres row
   holds one only from its claim. A full key gives the claim back with no
-  crash strike, and the task waits in its file until a slot frees. The body sees the LLM
+  crash strike, and the task waits in its file until a slot frees. An
+  admission that loses its row to an unclaim holds no slot either. The
+  next sync takes it back in the file, with its rate token. The body sees the LLM
   budget of its run, writes its ledger rows and runs in the scope of its
   slot. See
   [The task market](sqlite-backend.md#the-task-market-issue-2948).

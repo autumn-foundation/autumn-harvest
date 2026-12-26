@@ -388,6 +388,10 @@ pub struct RemoteRunning {
     /// sync writes it over the snapshot of a row that waits for a claim, so
     /// a compat change after the publish applies.
     pub builds: Option<Vec<String>>,
+    /// Whether this file admitted the start of the task. The market sync
+    /// takes back an admission whose row went back to `PENDING`. A remote
+    /// decision reads `false`.
+    pub admitted: bool,
 }
 
 impl RemoteRunning {
@@ -694,7 +698,7 @@ pub(crate) fn build_eligible(
 pub(crate) fn running(conn: &Connection) -> SqliteResult<Vec<RemoteRunning>> {
     let mut stmt = conn.prepare_cached(
         "SELECT task_id, attempt, reclaims, remote_at, schedule_to_start_at, \
-         schedule_to_close_at, exec_id FROM harvest_tasks \
+         schedule_to_close_at, exec_id, remote_started_at IS NOT NULL FROM harvest_tasks \
          WHERE state = 'RUNNING' AND remote_at IS NOT NULL \
          AND EXISTS (SELECT 1 FROM harvest_executions e \
                      WHERE e.exec_id = harvest_tasks.exec_id \
@@ -710,13 +714,14 @@ pub(crate) fn running(conn: &Connection) -> SqliteResult<Vec<RemoteRunning>> {
             row.get::<_, Option<i64>>(4)?,
             row.get::<_, Option<i64>>(5)?,
             row.get::<_, String>(6)?,
+            row.get::<_, bool>(7)?,
         ))
     })?;
     let mut running = Vec::new();
     // Many tasks of one run share its builds.
     let mut builds_of: HashMap<String, Option<Vec<String>>> = HashMap::new();
     for row in rows {
-        let (task_id, attempt, reclaims, published_at, start_at, close_at, exec) = row?;
+        let (task_id, attempt, reclaims, published_at, start_at, close_at, exec, admitted) = row?;
         let builds = if let Some(builds) = builds_of.get(&exec) {
             builds.clone()
         } else {
@@ -737,6 +742,7 @@ pub(crate) fn running(conn: &Connection) -> SqliteResult<Vec<RemoteRunning>> {
             schedule_to_start_at: start_at,
             schedule_to_close_at: close_at,
             builds,
+            admitted,
         });
     }
     Ok(running)
