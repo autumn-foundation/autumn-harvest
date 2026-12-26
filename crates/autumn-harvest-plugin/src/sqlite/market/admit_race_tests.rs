@@ -262,3 +262,142 @@ async fn an_admission_that_loses_to_the_sweep_frees_its_slot_and_token() {
     pass(&market, &sender).await;
     assert_taken_back(&market, &sender, &rt).await;
 }
+
+/// The serving loops of the worker `w-1` on `market`. It has no body, so a
+/// claim that it runs goes back before its admission.
+async fn serving(market: &Arc<Market>, dir: &Path) -> Serving {
+    let workers = Workers::open(None, dir.join("control.db"), &[], None, "w-1".to_owned())
+        .await
+        .unwrap();
+    Serving {
+        market: Arc::clone(market),
+        workers: Arc::new(workers),
+        handlers: HashMap::new(),
+        state: autumn_harvest::context::empty_shared_state(),
+        codecs: PayloadCodecs::default(),
+        worker_id: "w-1".to_owned(),
+        fleet: Arc::new(OnceLock::new()),
+        decider: Mutex::new(None),
+        labels: HashMap::new(),
+        cost_hold: None,
+        breakers: Arc::new(autumn_harvest::circuit_breaker::CircuitBreakerRegistry::empty()),
+        metrics: Arc::new(autumn_harvest::telemetry::NoOpMetrics),
+        worker_build: String::new(),
+        write_ledger: None,
+        result_caps: HashMap::new(),
+    }
+}
+
+/// What the file holds after a claim went back with no body. The task
+/// spent one reclaim and no attempt, and its rate token came back: the
+/// next claim gets an admission in the same second.
+async fn assert_token_back(market: &Market, sender: &mpsc::Sender<Command>) {
+    pass(market, sender).await;
+    let again = claim(market, "w-2").await;
+    assert_eq!((again.task.attempt, again.task.reclaims), (0, 1));
+    pass(market, sender).await;
+    assert!(
+        market
+            .admission_of(&again)
+            .await
+            .unwrap()
+            .flatten()
+            .is_some(),
+        "the rate token came back, so the next claim gets an admission"
+    );
+}
+
+/// A claimant that stops in its admission wait gives back an admitted
+/// claim with no body. The row goes `RETURNED` with no admission, and the
+/// next sync gives back the rate token of the task. Twins:
+/// `drain_hold::chaos_repro_1813_drain_releases_a_claim_that_never_started`
+/// and `capability_miss_tests::releasing_a_rate_limited_activity_refunds_its_token`.
+#[tokio::test]
+async fn a_stopping_put_back_of_an_admitted_claim_gives_back_its_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let market = Arc::new(ready_market(dir.path()).await);
+    let rt = file_driver(&dir.path().join("stopping.db"));
+    let sender = drive(Arc::clone(&rt));
+    start(&rt, "far").await;
+    pass(&market, &sender).await;
+
+    let held = claim(&market, "w-1").await;
+    pass(&market, &sender).await;
+    assert!(
+        market
+            .admission_of(&held)
+            .await
+            .unwrap()
+            .flatten()
+            .is_some(),
+        "the driver admits the claim"
+    );
+    let stop = CancellationToken::new();
+    stop.cancel();
+    let serving = serving(&market, dir.path()).await;
+    assert!(
+        serving.put_back(&held, &stop).await.is_none(),
+        "a stopping claimant runs no body"
+    );
+    let row = the_row(&market).await;
+    assert_eq!((row.state.as_str(), row.admission), ("RETURNED", None));
+
+    pass(&market, &sender).await;
+    assert_token_back(&market, &sender).await;
+}
+
+/// A claimant with no body gives back its claim after the file admitted
+/// it, and before the row took the admission. The next sync gives back
+/// the rate token of the task. Twin of
+/// `capability_miss_tests::releasing_a_rate_limited_activity_refunds_its_token`.
+#[tokio::test]
+async fn an_admission_that_loses_to_a_give_back_gives_back_its_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let market = Arc::new(ready_market(dir.path()).await);
+    let rt = file_driver(&dir.path().join("give-back.db"));
+    let sender = drive(Arc::clone(&rt));
+    start(&rt, "far").await;
+    pass(&market, &sender).await;
+
+    let held = claim(&market, "w-1").await;
+    let read = the_row(&market).await;
+    let admission = admit_in_file(&rt, &read).await;
+    let serving = serving(&market, dir.path()).await;
+    serving.run_claim(held, &CancellationToken::new()).await;
+    assert!(
+        !market.record_admission(&read, admission).await.unwrap(),
+        "the row takes no admission"
+    );
+    assert_eq!(the_row(&market).await.state, "RETURNED");
+
+    pass(&market, &sender).await;
+    assert_token_back(&market, &sender).await;
+}
+
+/// A give back that keeps its admission keeps the rate token. A body can
+/// run under that admission, as a Postgres attempt keeps the token of a
+/// polled handler.
+#[tokio::test]
+async fn a_give_back_with_its_admission_keeps_the_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let market = ready_market(dir.path()).await;
+    let rt = file_driver(&dir.path().join("kept.db"));
+    let sender = drive(Arc::clone(&rt));
+    start(&rt, "far").await;
+    pass(&market, &sender).await;
+
+    let held = claim(&market, "w-1").await;
+    pass(&market, &sender).await;
+    assert!(market.give_back(&held.fence(), None).await.unwrap());
+    pass(&market, &sender).await;
+
+    pass(&market, &sender).await;
+    let again = claim(&market, "w-2").await;
+    assert_eq!((again.task.attempt, again.task.reclaims), (0, 1));
+    pass(&market, &sender).await;
+    assert_eq!(
+        market.admission_of(&again).await.unwrap().flatten(),
+        None,
+        "the token stays spent, so the next claim gets no admission"
+    );
+}

@@ -1320,6 +1320,12 @@ impl Market {
                     self.delete(row).await?;
                 }
             }
+            // A returned row with no admission ran no body. Its claimant gave
+            // it back before an admission or at a stop, and its token goes
+            // back. A row that keeps its admission can have run a body.
+            "RETURNED" if row.admission.is_none() => {
+                run_on(own, move |runtime| runtime.return_unrun_remote_task(&key)).await;
+            }
             "RETURNED" => {
                 let heartbeat = row
                     .heartbeat
@@ -1907,6 +1913,31 @@ impl Market {
         let query = diesel::sql_query(sql)
             .into_boxed::<autumn_web::db::RuntimeBackend>()
             .bind::<Nullable<Text>, _>(heartbeat)
+            .bind::<BigInt, _>(now_ms());
+        let mut conn = self.conn().await?;
+        let changed = fenced(query, fence)
+            .execute(&mut conn)
+            .await
+            .map_err(|error| format!("task market give back: {error}"))?;
+        Ok(changed > 0)
+    }
+
+    /// Give back the claim `fence`, under which no body ran, with no crash
+    /// strike. The row goes `RETURNED` with no admission. The driver then
+    /// puts the task back to `PENDING` and gives back the rate token of an
+    /// admission that the file wrote. Returns `false` when the claim is no
+    /// longer current.
+    ///
+    /// The write clears the admission in the same statement. The driver can
+    /// write an admission between the last read of the claimant and this
+    /// write, and that admission then goes back too.
+    async fn give_back_unrun(&self, fence: &ClaimFence<'_>) -> Result<bool, String> {
+        let sql = format!(
+            "UPDATE harvest_fleet_tasks SET state = 'RETURNED', admission = NULL, \
+             updated_at = ? WHERE {FENCE}"
+        );
+        let query = diesel::sql_query(sql)
+            .into_boxed::<autumn_web::db::RuntimeBackend>()
             .bind::<BigInt, _>(now_ms());
         let mut conn = self.conn().await?;
         let changed = fenced(query, fence)
@@ -2574,7 +2605,7 @@ impl Serving {
     async fn run_claim(&self, claim: Claim, stop: &CancellationToken) {
         let _held = InFlight::hold(&self.market.in_flight);
         let Some(handler) = self.handlers.get(&claim.task.name).copied() else {
-            self.give_back(&claim.fence(), None, stop).await;
+            self.give_back_unrun(&claim.fence(), stop).await;
             return;
         };
         if let Some(bound) = autumn_harvest_sqlite::remote_task_bound(&claim.task, now_ms()) {
@@ -2583,7 +2614,7 @@ impl Serving {
                 %bound,
                 "a remote task passed its deadline before its claim and runs no body"
             );
-            self.give_back(&claim.fence(), None, stop).await;
+            self.give_back_unrun(&claim.fence(), stop).await;
             return;
         }
         let Some(admission) = self.admission(&claim, stop).await else {
@@ -2655,7 +2686,7 @@ impl Serving {
             Ok(admission) => Some(admission),
             Err(error) => {
                 tracing::warn!(%error, "harvest-sqlite task market admission is damaged");
-                self.give_back(&claim.fence(), None, stop).await;
+                self.give_back_unrun(&claim.fence(), stop).await;
                 None
             }
         }
@@ -2681,7 +2712,7 @@ impl Serving {
                         if !self.stopping(stop) {
                             return Some(admission);
                         }
-                        self.give_back(&claim.fence(), None, stop).await;
+                        self.give_back_unrun(&claim.fence(), stop).await;
                         return None;
                     }
                     Ok(Some(None)) => {}
@@ -2858,6 +2889,18 @@ impl Serving {
     ) {
         let given = self
             .post_until_settled(stop, || self.market.give_back(fence, heartbeat.clone()))
+            .await;
+        if given.is_none() {
+            tracing::warn!("harvest-sqlite cannot give back a task market claim");
+        }
+    }
+
+    /// Give back the claim `fence`, under which no body ran, with no crash
+    /// strike. The driver then gives back the rate token of its admission.
+    /// A failed write runs again, as in [`Self::give_back`].
+    async fn give_back_unrun(&self, fence: &ClaimFence<'_>, stop: &CancellationToken) {
+        let given = self
+            .post_until_settled(stop, || self.market.give_back_unrun(fence))
             .await;
         if given.is_none() {
             tracing::warn!("harvest-sqlite cannot give back a task market claim");

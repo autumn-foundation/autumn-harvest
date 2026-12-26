@@ -1047,7 +1047,8 @@ async fn a_revoked_admission_frees_the_slot_of_its_key() {
 
 /// A revoked admission gives back its rate token, so the next claim of the
 /// task gets an admission in the same second. Twin of
-/// `rate_limit_key_tests::ac3_static_rate_limit_still_buckets_under_static_key`.
+/// `capability_miss_tests::releasing_a_rate_limited_activity_refunds_its_token`,
+/// whose release of an unstarted claim gives back its token.
 #[tokio::test]
 async fn a_revoked_admission_gives_back_its_rate_token() {
     let dir = tempfile::tempdir().unwrap();
@@ -1064,6 +1065,46 @@ async fn a_revoked_admission_gives_back_its_rate_token() {
     assert!(
         matches!(admitted, RemoteAdmit::Admitted(_)),
         "the token came back: {admitted:?}"
+    );
+}
+
+/// A return with no body gives back the rate token of its admission, so
+/// the next claim gets an admission in the same second. A plain return
+/// keeps the token, because a body can run under its admission. Twin of
+/// `capability_miss_tests::releasing_a_rate_limited_activity_refunds_its_token`.
+#[tokio::test]
+async fn an_unrun_return_gives_back_its_rate_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, _path) = admitting(&dir);
+    let _clock = TestClock::install(&mut rt, T0);
+    admitted_run(&mut rt, "paced").await;
+    let task = rt.publish_remote_tasks(16).unwrap().remove(0);
+    let admitted = rt.admit_remote_start(&task.key(), "").unwrap();
+    assert!(matches!(admitted, RemoteAdmit::Admitted(_)), "{admitted:?}");
+    assert!(rt.return_unrun_remote_task(&task.key()).unwrap());
+    assert!(
+        !rt.return_unrun_remote_task(&task.key()).unwrap(),
+        "the claim is no longer current"
+    );
+
+    let again = rt.publish_remote_tasks(16).unwrap().remove(0);
+    assert_eq!(
+        (again.attempt, again.reclaims),
+        (task.attempt, task.reclaims + 1),
+        "the return spends a reclaim, as a plain return does"
+    );
+    let admitted = rt.admit_remote_start(&again.key(), "").unwrap();
+    assert!(
+        matches!(admitted, RemoteAdmit::Admitted(_)),
+        "the token came back: {admitted:?}"
+    );
+    assert!(rt.return_remote_task(&again.key()).unwrap());
+
+    let last = rt.publish_remote_tasks(16).unwrap().remove(0);
+    let admitted = rt.admit_remote_start(&last.key(), "").unwrap();
+    assert!(
+        matches!(admitted, RemoteAdmit::Withdrawn),
+        "a plain return keeps the token: {admitted:?}"
     );
 }
 

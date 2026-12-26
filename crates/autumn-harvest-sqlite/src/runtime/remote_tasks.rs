@@ -378,6 +378,33 @@ impl SqliteRuntime {
         remote_task::give_back(&self.conn, key)
     }
 
+    /// Put the remote task of `key` back to `PENDING` with one more reclaim,
+    /// and give back the rate token of its admission. Returns `false` when
+    /// the claim is no longer current.
+    ///
+    /// The market calls it for a returned row with no admission. Its
+    /// claimant ran no body: it gave back the claim before it read an
+    /// admission, or it stopped before the body. A Postgres drain release
+    /// of a handler that never ran gives back its token too. A task that
+    /// this file did not admit took no token, so none goes back.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub fn return_unrun_remote_task(&mut self, key: &RemoteKey) -> SqliteResult<bool> {
+        let now = (self.now_fn)().as_millisecond();
+        let tx = queue::begin_claim(&mut self.conn)?;
+        let Some((_, task)) = remote_task::fenced(&tx, key)? else {
+            return Ok(false);
+        };
+        worker::refund_remote_token(&tx, &task, now)?;
+        if !remote_task::give_back(&tx, key)? {
+            return Ok(false);
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Store the sealed `details` as the heartbeat of the remote task of
     /// `key`, while its claim is current. A returned task then starts its
     /// next attempt from the last checkpoint of the dead claimant.

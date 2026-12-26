@@ -3050,3 +3050,22 @@ SQLite tests are `an_admission_that_loses_to_the_put_back_frees_its_slot_and_tok
 its start in one row, so it has no such race. The Postgres twins are
 `every_task_runs_once_under_concurrent_claims`,
 `returned_claim_frees_its_key_slot` and `a_lost_lease_frees_the_key`.
+
+A remote activity claim that goes back with no body now gives back the
+rate token of its admission. A claimant that stops in its admission wait
+gives back an admitted claim before the body. A claimant with no body, a
+passed deadline or a damaged admission gives back its claim, and the driver
+can admit it just before. Before, the driver returned such a task and kept
+its token until the bucket refilled. Now such a give back clears the
+admission on its `RETURNED` row. The driver then returns the task and gives
+back the token of the admission. A row that keeps its admission can have
+run a body, so its token stays spent. A Postgres drain release of a handler
+that never ran also gives back its token. The SQLite tests are
+`an_unrun_return_gives_back_its_rate_token`,
+`a_stopping_put_back_of_an_admitted_claim_gives_back_its_token`,
+`an_admission_that_loses_to_a_give_back_gives_back_its_token` and
+`a_give_back_with_its_admission_keeps_the_token`. The Postgres twins are
+`releasing_a_rate_limited_activity_refunds_its_token` and
+`chaos_repro_1813_drain_releases_a_claim_that_never_started`. The twin of
+`a_revoked_admission_gives_back_its_rate_token` is also
+`releasing_a_rate_limited_activity_refunds_its_token`.
