@@ -3328,3 +3328,13 @@ start-to-close and the heartbeat timeouts still apply in a pause. The new
 SQLite tests are in `remote_close_pause` and `inline_close_pause`, and two
 unit tests in `worker`. The Postgres twin is
 `pause_tests::a_result_in_a_pause_past_the_total_deadline_is_kept`.
+
+Two new SQLite tests pin remote paths. The test
+`remote_frozen_triggers::closes::a_refused_recorded_fork_starts_no_failure_target`
+fails a recorded fork remotely with the refusal of its record. A recorded
+fork fires no completion trigger, so no target starts. Its Postgres twin is
+`fork_tests::only_a_recorded_fork_suppresses_completion_notifications`. The
+test `a_remote_result_inside_the_moved_total_deadline_is_kept` sends a
+remote result inside the total deadline that a resume moved. A resume that
+moves no deadline of an admitted task fails it. Its Postgres twin is
+`pause_tests::resume_shifts_schedule_to_close_at_by_pause_span`.
