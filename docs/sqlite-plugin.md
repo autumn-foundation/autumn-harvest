@@ -2699,9 +2699,9 @@ reaches every file and names the shard of each one. See
 - A queue pause with a `shard_id` holds the file of that shard, and
   `scope_shard_id` reads `null`. A shard that no file serves is the
   Postgres `400`.
-- A queue hold holds the activity tasks of the queue and the decision
-  cycles of each run on it, as a Postgres hold holds its workflow tasks. A
-  diagnosis of a held run that a drive has work for reads
+- A queue hold holds the activity tasks of the queue. It also holds the
+  decision cycles of each run on it, as a Postgres hold holds its workflow
+  tasks. A diagnosis of a held run that a drive has work for reads
   `workflow_queue_paused`.
 
 The rules of each hold are in

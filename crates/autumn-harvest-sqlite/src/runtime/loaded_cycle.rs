@@ -241,9 +241,9 @@ impl SqliteRuntime {
         self.close_open_cycle(exec, now, result, loaded)
     }
 
-    /// The state of an open run that runs no cycle now, such as a run past
-    /// its deadline, a retry in its backoff or a run on a held queue. `None`
-    /// lets the cycle run.
+    /// The state of an open run that runs no cycle now. A run past its
+    /// deadline, a retry in its backoff and a run on a held queue run no
+    /// cycle. `None` lets the cycle run.
     ///
     /// A plain function keeps these locals out of the frame that polls the
     /// workflow body in a debug build.

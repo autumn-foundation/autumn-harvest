@@ -16,8 +16,9 @@
 //! Postgres routes build each answer, so the two backends cannot drift on a
 //! field that an operator reads.
 //!
-//! A queue hold holds the activity tasks of the queue and the decision
-//! cycles of each run on it, as a Postgres hold holds its workflow tasks.
+//! A queue hold holds the activity tasks of the queue. It also holds the
+//! decision cycles of each run on it, as a Postgres hold holds its workflow
+//! tasks.
 //!
 //! One rule differs, because a file stores no shard scope. A queue pause
 //! with a `shard_id` holds the queue in the file of that shard and stores no

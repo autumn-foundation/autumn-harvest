@@ -1197,8 +1197,8 @@ impl SqliteRuntime {
     /// Whether the verdict of a run in `state` on `queue` waits for a
     /// resume: a pause of the run or a hold of its queue.
     ///
-    /// A hold of the queue holds the decision cycles of the run, so it
-    /// holds the verdict of a body that ran, as a pause of the run does.
+    /// A hold of the queue holds the decision cycles of the run. So it holds
+    /// the verdict of a body that ran, as a pause of the run does.
     fn holds_verdict(&self, state: &str, queue: &str) -> SqliteResult<bool> {
         Ok(state == crate::pause::PAUSED_STATE
             || (state == "RUNNING" && crate::dispatch_pause::queue_held(&self.conn, queue)?))
