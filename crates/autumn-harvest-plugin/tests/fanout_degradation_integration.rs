@@ -784,3 +784,123 @@ async fn fleet_decisions_fail_when_a_shard_is_down() {
     let (status, body) = get_json(&app, "/admin/schedules/decisions").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "got {body}");
 }
+
+/// The routing read and the compat read reach every shard, so no shard is
+/// a shard error. Twin of the SQLite
+/// `the_build_routing_reads_reach_a_slot_of_another_host`.
+#[tokio::test]
+async fn build_routing_reads_each_shard() {
+    let ((url0, url1), _guard) = setup_two_shards().await;
+    let app = build_app(&url0, &url1, false);
+
+    let (status, body) = get_json(&app, "/admin/build-routing").await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    assert_eq!(body["shard_errors"], serde_json::json!([]), "got {body}");
+    let (status, body) = get_json(&app, "/admin/build-routing/compat").await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    assert_eq!(body["shard_errors"], serde_json::json!([]), "got {body}");
+}
+
+/// The summary list reads every shard and answers. Twin of the SQLite
+/// `the_summary_list_reads_a_slot_of_another_host`.
+#[tokio::test]
+async fn summaries_read_each_shard() {
+    let ((url0, url1), _guard) = setup_two_shards().await;
+    let app = build_app(&url0, &url1, false);
+
+    let (status, body) = get_json(&app, "/workflows/summaries").await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    assert_eq!(body["summaries"], serde_json::json!([]), "got {body}");
+}
+
+/// The scaling signal sums the task counts of every shard and answers.
+/// Twin of the SQLite `the_scaling_signal_reads_a_slot_of_another_host`.
+#[tokio::test]
+async fn scaling_signal_reads_each_shard() {
+    let ((url0, url1), _guard) = setup_two_shards().await;
+    let app = build_app(&url0, &url1, false);
+
+    let (status, body) = get_json(&app, "/admin/queues/scaling").await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    assert!(body.is_array(), "got {body}");
+}
+
+/// The admission reads read every shard and answer. The quota view is
+/// complete. Twin of the SQLite
+/// `the_admission_reads_reach_a_slot_of_another_host`.
+#[tokio::test]
+async fn admission_reads_read_each_shard() {
+    let ((url0, url1), _guard) = setup_two_shards().await;
+    let app = build_app(&url0, &url1, false);
+
+    for uri in [
+        "/admin/debounce",
+        "/admin/concurrency",
+        "/admin/start-throttle",
+        "/batches/pending",
+    ] {
+        let (status, body) = get_json(&app, uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: got {body}");
+    }
+    let (status, body) = get_json(&app, "/admin/quotas").await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    assert_eq!(body["status"], "complete", "got {body}");
+}
+
+/// The run history of a schedule names the shard that holds it. Twin of
+/// the SQLite `the_run_history_of_a_slot_schedule_names_its_shard`.
+#[tokio::test]
+async fn schedule_runs_name_the_shard_of_the_schedule() {
+    let ((url0, url1), _guard) = setup_two_shards().await;
+    let id = seed_interval_schedule(&url1, "runs_on_one").await;
+    let app = build_app(&url0, &url1, false);
+
+    let (status, body) = get_json(&app, &format!("/admin/schedules/{id}/runs")).await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    let inspected_one = body["shards"]
+        .as_array()
+        .expect("shards")
+        .iter()
+        .filter(|shard| shard["status"] == "inspected")
+        .any(|shard| shard["shard_id"].as_i64() == Some(1));
+    assert!(inspected_one, "got {body}");
+}
+
+/// The run count reads every shard, so it is complete. Twin of the SQLite
+/// `the_run_count_reads_a_slot_of_another_host`.
+#[tokio::test]
+async fn workflow_count_reads_each_shard() {
+    let ((url0, url1), _guard) = setup_two_shards().await;
+    seed_execution(&url1, 1, "counted_on_one", "RUNNING").await;
+    let app = build_app(&url0, &url1, false);
+
+    let (status, body) = get_json(&app, "/workflows/count?workflow_name=counted_on_one").await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    assert_eq!(body["status"], "complete", "got {body}");
+    assert_eq!(body["total"], 1, "got {body}");
+}
+
+/// The paused-queue list reads every shard, so it is complete. Twin of the
+/// SQLite `the_paused_queue_list_reads_a_slot_of_another_host`.
+#[tokio::test]
+async fn paused_queues_read_each_shard() {
+    let ((url0, url1), _guard) = setup_two_shards().await;
+    let app = build_app(&url0, &url1, false);
+
+    let (status, body) = get_json(&app, "/admin/queues/paused").await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    assert_eq!(body["status"], "complete", "got {body}");
+}
+
+/// The dead-letter list reads every shard. A complete list is a bare
+/// array. Twin of the SQLite
+/// `the_dead_letter_list_reads_a_slot_of_another_host`.
+#[tokio::test]
+async fn dead_letters_read_each_shard() {
+    let ((url0, url1), _guard) = setup_two_shards().await;
+    let app = build_app(&url0, &url1, false);
+
+    let (status, body) = get_json(&app, "/dead-letters").await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    assert!(body.is_array(), "got {body}");
+}

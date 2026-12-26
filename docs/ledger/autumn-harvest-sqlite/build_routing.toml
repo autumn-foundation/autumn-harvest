@@ -6,6 +6,7 @@ backend = ["sqlite"]
 kind = ["read", "write"]
 tables = ["harvest_build_policies", "harvest_ramp_retired_ids"]
 measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/build_routing.md"
 
 ["allowed_builds"]
 driver = "per_tick"
@@ -85,6 +86,7 @@ backend = ["sqlite"]
 kind = ["read"]
 tables = ["harvest_build_policies"]
 measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/build_routing.md"
 
 ["retired"]
 driver = "per_request"
@@ -124,3 +126,4 @@ backend = ["sqlite"]
 kind = ["read"]
 tables = ["harvest_executions"]
 measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/build_routing.md"

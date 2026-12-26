@@ -3287,6 +3287,35 @@ seal after an error. The new SQLite tests are in
 `a_cancel_trigger_target_start_takes_the_declared_values`: the worker that
 seals the run fires each trigger with its own registry.
 
+In a slot fleet with many hosts, more SQLite fleet reads now reach a slot
+of another host through its owner, by the inbox. Before, such a slot was a
+`NotOwner` refusal. The build routing read named it as a shard error. The
+summaries, the scaling signal and the admission views answered `421`. The
+run count, the paused-queue list, the dead-letter list and the quota view
+answered `partial`. Each read now sends a read-only front op through
+`fanout::owner_files`, so each host reads every file, as Postgres reads
+every shard. A file that still fails keeps the Postgres answer of its
+route: `503` for a hard read, `partial` for a soft read. The run history
+`GET /admin/schedules/{id}/runs` now names the shard of the file that it
+read, not shard `0`. The other fan-out reads still answer `partial` for a
+slot of another host, and the slot-mode docs name each of them. The new
+SQLite tests are in `sqlite_plugin_slots/owner_read_parity.rs`. Their new
+Postgres twins are `build_routing_reads_each_shard`,
+`summaries_read_each_shard`, `scaling_signal_reads_each_shard`,
+`admission_reads_read_each_shard`,
+`schedule_runs_name_the_shard_of_the_schedule`,
+`workflow_count_reads_each_shard`, `paused_queues_read_each_shard` and
+`dead_letters_read_each_shard`.
+
+Both backends now test both body shapes of an activity pause and resume.
+Before, the SQLite test sent a pause with no body, and the Postgres test
+sent `{}`. The new Postgres test `an_activity_pause_and_resume_take_no_body`
+sends no body, and its SQLite twin
+`an_activity_pause_takes_an_empty_json_object` sends `{}`. The docs of both
+backends now state two SQLite gaps with their port issue, #3195:
+`load_shed` sheds no start, and a dispatched activity retries with no
+jitter.
+
 A SQLite remote result that comes back while its run is paused is now kept,
 past the total deadline of its claim too. Before, the driver compared the
 result with the deadline that the pause had not moved yet, and timed the

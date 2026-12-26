@@ -624,6 +624,34 @@ front_writes! {
     ScrubCrossSlotChildSpec(super::erase_fleet::ScrubCrossSlotChildSpec),
     /// `GET /admin/schedules/decisions`, for each file of the fleet.
     ReadScheduleDecisions(super::schedule_history::ReadScheduleDecisions),
+    /// The routing read of the build policies, for each file.
+    ReadBuildPolicies(super::build_routing::ReadBuildPolicies),
+    /// The compat read of the build pairs, for each file.
+    ReadBuildCompat(super::build_routing::ReadBuildCompat),
+    /// The reachability read of each build, for each file.
+    ReadBuildReachability(super::build_routing::ReadBuildReachability),
+    /// The retired-ramp check of a keyed ramp, for each file.
+    ReadRampRetired(super::build_routing::ReadRampRetired),
+    /// `GET /workflows/summaries`, for each file of the fleet.
+    ReadSummaries(super::reads::ReadSummaries),
+    /// `GET /admin/queues/scaling`, for each file of the fleet.
+    ReadQueueCounts(super::queues::ReadQueueCounts),
+    /// `GET /admin/debounce`, for each file of the fleet.
+    ReadHeldDebounces(super::admission::ReadAdmission<super::admission::HeldDebounces>),
+    /// `GET /batches/pending`, for each file of the fleet.
+    ReadHeldBatches(super::admission::ReadAdmission<super::admission::HeldBatches>),
+    /// `GET /admin/start-throttle`, for each file of the fleet.
+    ReadThrottleBacklogs(super::admission::ReadAdmission<super::admission::ThrottleBacklogs>),
+    /// `GET /admin/concurrency`, for each file of the fleet.
+    ReadConcurrencyUsages(super::admission::ReadAdmission<super::admission::ConcurrencyUsages>),
+    /// `GET /admin/quotas`, for each file of the fleet.
+    ReadQuotaUsages(super::admission::ReadAdmission<super::admission::QuotaUsages>),
+    /// `GET /workflows/count`, for each file of the fleet.
+    ReadCounts(super::reads::ReadCounts),
+    /// `GET /admin/queues/paused`, for each file of the fleet.
+    ReadPausedQueues(super::pause::ReadPausedQueues),
+    /// `GET /dead-letters`, for each file of the fleet.
+    ReadDeadLetters(super::dead_letters::ReadDeadLetters),
     /// One level of a lineage read, in each file of the fleet.
     ReadLineageLevel(super::lineage_reads::ReadLineageLevel),
     /// The probe of the unexpanded leaves of a tree read, in each file.

@@ -113,8 +113,9 @@ async fn list_and_count_report_each_shard_id() {
 }
 
 /// A slot that another host owns makes a fan-out read `partial`. It names
-/// the slot, and the rows of the other files still show. Twin of the
-/// Postgres fan-out degradation tests.
+/// the slot, and the rows of the other files still show. The run count
+/// reads that slot through its owner, so it counts both runs. Twins of the
+/// Postgres fan-out degradation tests and `workflow_count_reads_each_shard`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slot_of_another_host_is_partial_not_empty() {
     let dir = tempfile::tempdir().unwrap();
@@ -146,9 +147,9 @@ async fn a_slot_of_another_host_is_partial_not_empty() {
     let response = a.client.get("/harvest/workflows/count").send().await;
     response.assert_ok();
     let count: Value = response.json();
-    assert_eq!(count["status"], "partial", "{count}");
-    assert_eq!(count["total"], 1, "{count}");
-    assert_eq!(count["unavailable_shards"][0]["shard_id"], 8192, "{count}");
+    assert_eq!(count["status"], "complete", "{count}");
+    assert_eq!(count["total"], 2, "{count}");
+    assert_eq!(count["unavailable_shards"], json!([]), "{count}");
 
     for path in ["/harvest/admin/schedules", "/harvest/dags"] {
         let response = a.client.get(path).send().await;

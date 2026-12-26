@@ -21,10 +21,12 @@ Postgres backend would write, so it replays unchanged on the core
 
 - **Edge / local-first / embedded** — the workflow engine ships *inside* your
   binary; there is no separate service to deploy or operate.
-- **One volume** — each SQLite file has one writer process. Several plugin
-  processes on one volume elect that writer, take over the files of a process
-  that exits, and share tasks through the task market. Slot mode spreads the
-  runs over many files. See
+- **One volume, or a slot fleet over several hosts** — each SQLite file has
+  one writer process. Several plugin processes on one volume elect that
+  writer, take over the files of a process that exits, and share tasks
+  through the task market. Slot mode spreads the runs over many files, and
+  slot ownership spreads those files over several hosts. A slot of another
+  host answers through its owner. See
   [`docs/sqlite-plugin.md`](../../docs/sqlite-plugin.md#slot-mode).
 - **Development, tests, demos, CLIs** — an in-memory database gives you a full
   durable-workflow runtime with zero setup.
@@ -34,14 +36,24 @@ Postgres backend would write, so it replays unchanged on the core
 Reach for the Postgres core ([`autumn-harvest`](../autumn-harvest)) instead when
 you need:
 
-- **Crash recovery across hosts.** A process on the same volume takes over
-  the files of a process that exits. The files of a host that fails wait for
-  that host or its volume.
+- **Crash recovery across hosts with no data loss.** A process on the same
+  volume takes over the files of a process that exits. A slot fleet host
+  takes over the slot files of a failed host from their replica. It loses
+  up to `rpo_secs` of acknowledged writes, and Postgres loses none. Without
+  a replica, the new owner starts from its own copy of each file, or from
+  none. The control Harvest file does not move to another host (#2948).
 - **High throughput** — a single writer with `BEGIN IMMEDIATE` is not built for
   a fleet claiming thousands of tasks per second.
-- The full management API, or
-  sharding. These are gaps, not non-goals: each has an issue
-  under epic #2019 (see below).
+- **The rest of sharding and of the management API.** A search, a batch
+  operation and a runtime schedule still use the control file only. Some
+  fleet reads, such as the run list, read only the slot files of their own
+  host (#2949). Three task routes answer `501` (#2948).
+- **Load shedding, or the retry jitter of a dispatched activity.** The
+  `load_shed` option sheds no start, and a dispatched activity retries at
+  the base delay of its policy (#3195).
+
+These are gaps, not non-goals: each has an issue under epic #2019 (see
+below).
 
 A `#[dag]` runs here too: `register_dag` and `trigger_dag` (issue #2934).
 So does a worker session: `ctx.create_session(..)` pins its members to this
@@ -238,6 +250,9 @@ ships, a gap is rejected by name:
   slot files. An `all_writable_shards` schedule fires on each slot file.
   A `Distributed`, `Shard` or `ResidencyKey` child starts in the file of
   its slot through the relay.
+
+Two gaps are silent, not rejected: load shedding and the retry jitter of a
+dispatched activity (#3195). `docs/sqlite-backend.md` §12 states both.
 
 A batch that breaks a solo rule is not a gap. Postgres refuses it too: a
 mutex acquire or an external activity beside another awaitable, or a local

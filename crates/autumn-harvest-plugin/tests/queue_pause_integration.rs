@@ -197,6 +197,24 @@ async fn post_json(app: &HarvestApiApp, uri: &str, body: Value) -> (StatusCode, 
     read_json(response).await
 }
 
+/// A POST with no body and no content type, as a bare `curl -X POST` sends.
+async fn post_no_body(app: &HarvestApiApp, uri: &str) -> (StatusCode, Value) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("x-harvest-admin", "true")
+                .header("x-harvest-actor", TEST_ACTOR)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("POST request");
+    read_json(response).await
+}
+
 async fn get_json(app: &HarvestApiApp, uri: &str) -> (StatusCode, Value) {
     let response = app
         .clone()
@@ -1253,4 +1271,38 @@ async fn an_activity_pause_holds_its_type_until_the_resume() {
         "the refused resume is audited: {resumes:?}"
     );
     assert_eq!(resumes[0].status, "failed");
+}
+
+/// A pause and a resume with no body take the defaults, as `{}` does. The
+/// test above covers the `{}` shape. The SQLite test of the same name as
+/// the test above sends a bare pause, and its twin
+/// `an_activity_pause_takes_an_empty_json_object` sends `{}`.
+#[tokio::test]
+async fn an_activity_pause_and_resume_take_no_body() {
+    let (url, _c) = setup_database().await;
+    let pool = build_pool(&url);
+    let app = build_app(&pool);
+    seed_pending_activity_task(&pool, "charge").await;
+
+    let (status, body) = post_no_body(&app, "/activities/charge/pause").await;
+    assert_eq!(status, StatusCode::OK, "pause body: {body}");
+    wire_contract::activity_pause_shape(&body);
+    assert_eq!(body["activity_name"], "charge");
+    assert_eq!(body["newly_paused"], true);
+    assert_eq!(body["reason"], "operator pause (no reason given)");
+    assert_eq!(body["paused_by"], TEST_ACTOR);
+    assert_eq!(body["held_task_count"], 1);
+
+    let (status, body) = post_no_body(&app, "/activities/charge/resume").await;
+    assert_eq!(status, StatusCode::OK, "resume body: {body}");
+    wire_contract::activity_resume_shape(&body);
+    assert_eq!(body["newly_resumed"], true);
+    assert_eq!(body["released_task_count"], 1);
+
+    let pauses = audit_rows(&pool, "activity.pause").await;
+    assert_eq!(pauses.len(), 1, "{pauses:?}");
+    assert_eq!(pauses[0].status, "succeeded");
+    let resumes = audit_rows(&pool, "activity.resume").await;
+    assert_eq!(resumes.len(), 1, "{resumes:?}");
+    assert_eq!(resumes[0].status, "succeeded");
 }

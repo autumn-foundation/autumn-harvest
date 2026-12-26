@@ -52,6 +52,7 @@ use serde_json::{Value, json};
 use super::HarvestSqliteError;
 use super::api::{ApiState, map_error};
 use super::fanout::ShardFile;
+use super::front::Forward;
 use super::ops::{Audit, AuditOutcome, audit_outcome};
 use crate::api::HarvestApiState;
 
@@ -146,6 +147,10 @@ struct Read<T> {
 
 /// Run `read` on each file. A failed file does not stop the others, as a
 /// failed Postgres shard does not.
+///
+/// A slot of another host answers through its owner, so `read` sends a
+/// read-only front op. Each host then reads every file, as Postgres reads
+/// every shard.
 async fn read_each<T, F, Fut>(state: &ApiState, mut read: F) -> Read<T>
 where
     F: FnMut(super::HarvestSqlite) -> Fut,
@@ -155,7 +160,7 @@ where
         rows: Vec::new(),
         errors: Vec::new(),
     };
-    let mut files = super::fanout::files(state, false);
+    let mut files = super::fanout::owner_files(state);
     while let Some(ShardFile { shard_id, file }) = files.next().await {
         let outcome = match file {
             Ok(Some(handle)) => read(handle).await,
@@ -168,6 +173,85 @@ where
         }
     }
     done
+}
+
+/// The policies of one file, as a front op. The owner of a slot of
+/// another host answers it through the inbox.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadBuildPolicies {}
+
+impl Forward for ReadBuildPolicies {
+    type Output = Vec<BuildPolicy>;
+    const READ: bool = true;
+
+    /// A missing slot file holds no policy.
+    fn absent(&self) -> Result<Self::Output, HarvestSqliteError> {
+        Ok(Vec::new())
+    }
+
+    async fn apply(self, file: &super::HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        file.list_build_policies().await
+    }
+}
+
+/// The compat pairs of one file, as a front op.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadBuildCompat {}
+
+impl Forward for ReadBuildCompat {
+    type Output = Vec<BuildCompatEntry>;
+    const READ: bool = true;
+
+    /// A missing slot file holds no pair.
+    fn absent(&self) -> Result<Self::Output, HarvestSqliteError> {
+        Ok(Vec::new())
+    }
+
+    async fn apply(self, file: &super::HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        file.list_build_compat().await
+    }
+}
+
+/// The open runs and the pending tasks of each build of one file, as a
+/// front op.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadBuildReachability {}
+
+impl Forward for ReadBuildReachability {
+    type Output = Vec<BuildReachability>;
+    const READ: bool = true;
+
+    /// A missing slot file holds no run.
+    fn absent(&self) -> Result<Self::Output, HarvestSqliteError> {
+        Ok(Vec::new())
+    }
+
+    async fn apply(self, file: &super::HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        file.build_reachability().await
+    }
+}
+
+/// Whether one file retired a keyed ramp, as a front op.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadRampRetired {
+    queue_name: String,
+    target_build_id: String,
+    ramp_id: uuid::Uuid,
+}
+
+impl Forward for ReadRampRetired {
+    type Output = bool;
+    const READ: bool = true;
+
+    /// A missing slot file retired no ramp.
+    fn absent(&self) -> Result<Self::Output, HarvestSqliteError> {
+        Ok(false)
+    }
+
+    async fn apply(self, file: &super::HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        file.ramp_retired(&self.queue_name, &self.target_build_id, self.ramp_id)
+            .await
+    }
 }
 
 /// What a write on each file gave.
@@ -358,15 +442,13 @@ pub(super) struct RoutingRead {
 /// Read the policies and the reachability of each file, and merge them as
 /// the Postgres routing read does.
 pub(super) async fn routing_read(state: &ApiState) -> RoutingRead {
-    let policies = read_each(
-        state,
-        |handle| async move { handle.list_build_policies().await },
-    )
+    let policies = read_each(state, |handle| async move {
+        handle.forward(ReadBuildPolicies {}).await
+    })
     .await;
-    let reach = read_each(
-        state,
-        |handle| async move { handle.build_reachability().await },
-    )
+    let reach = read_each(state, |handle| async move {
+        handle.forward(ReadBuildReachability {}).await
+    })
     .await;
     let mut shard_errors = policies.errors;
     shard_errors.extend(reach.errors);
@@ -529,7 +611,12 @@ async fn set_build_ramp(
     // as the Postgres check before its fan-out does.
     if headers.contains_key(HEADER_IDEMPOTENCY_KEY) {
         let refused = read_each(&state, |handle| async move {
-            handle.ramp_retired(queue_name, target, ramp_id).await
+            let read = ReadRampRetired {
+                queue_name: queue_name.to_owned(),
+                target_build_id: target.to_owned(),
+                ramp_id,
+            };
+            handle.forward(read).await
         })
         .await;
         if let Some(error) = refused.errors.first() {
@@ -658,10 +745,9 @@ pub(super) struct CompatRead {
 /// Read the compat pairs of each file, and merge them as the Postgres
 /// compat read does.
 pub(super) async fn compat_read(state: &ApiState) -> CompatRead {
-    let read = read_each(
-        state,
-        |handle| async move { handle.list_build_compat().await },
-    )
+    let read = read_each(state, |handle| async move {
+        handle.forward(ReadBuildCompat {}).await
+    })
     .await;
     let read_none = read.rows.is_empty();
     let mut merged: HashMap<(String, String), BuildCompatEntry> = HashMap::new();
@@ -788,10 +874,9 @@ pub(super) async fn retire_check(
     state: &ApiState,
     build_id: &str,
 ) -> Result<BuildReachability, String> {
-    let read = read_each(
-        state,
-        |handle| async move { handle.build_reachability().await },
-    )
+    let read = read_each(state, |handle| async move {
+        handle.forward(ReadBuildReachability {}).await
+    })
     .await;
     if let Some(error) = read.errors.into_iter().next() {
         return Err(error["error"].as_str().unwrap_or_default().to_owned());

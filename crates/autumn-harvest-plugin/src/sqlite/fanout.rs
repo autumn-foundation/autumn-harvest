@@ -56,6 +56,7 @@ use autumn_web::error::AutumnError;
 use autumn_web::fleet_layout::FleetDbKey;
 
 use super::api::{ApiState, map_error};
+use super::front::Forward;
 use super::{HarvestFleet, HarvestSqlite, HarvestSqliteError};
 use crate::shard_fanout::ShardObservation;
 
@@ -712,26 +713,64 @@ where
     observations
 }
 
-/// Read each file and keep the rows of every shard. The first failed open
-/// or read fails the whole read, as the Postgres route of a plain list
-/// does.
+/// Read each file with the read-only front op that `op` gives for its
+/// shard, and keep the rows of every shard.
+///
+/// A slot of another host answers through its owner, as Postgres reads
+/// each shard. The first file that still fails fails the whole read, as
+/// the Postgres route of a plain list does.
 ///
 /// # Errors
 ///
 /// Returns the error of the first file that fails.
-pub(super) async fn gather<R, F, Fut>(state: &ApiState, mut read: F) -> Result<Vec<R>, AutumnError>
+pub(super) async fn gather_owned<W, R>(
+    state: &ApiState,
+    mut op: impl FnMut(i32) -> W,
+) -> Result<Vec<R>, AutumnError>
 where
-    F: FnMut(i32, HarvestSqlite) -> Fut,
-    Fut: Future<Output = Result<Vec<R>, AutumnError>>,
+    W: Forward<Output = Vec<R>>,
 {
     let mut rows = Vec::new();
-    let mut files = files(state, false);
+    let mut files = owner_files(state);
     while let Some(ShardFile { shard_id, file }) = files.next().await {
         if let Some(handle) = file.map_err(map_error)? {
-            rows.extend(read(shard_id, handle).await?);
+            rows.extend(handle.forward(op(shard_id)).await.map_err(map_error)?);
         }
     }
     Ok(rows)
+}
+
+/// Read each file into one observation of its shard, with the read-only
+/// front op that `op` gives for that shard.
+///
+/// A slot of another host answers through its owner, as Postgres reads
+/// each shard. A file that still fails is an unavailable shard, as for
+/// [`observe`].
+pub(super) async fn observe_owned<W, R>(
+    state: &ApiState,
+    mut op: impl FnMut(i32) -> W,
+) -> Vec<ShardObservation<R>>
+where
+    W: Forward<Output = Vec<R>>,
+{
+    let mut observations = Vec::new();
+    let mut files = owner_files(state);
+    while let Some(ShardFile { shard_id, file }) = files.next().await {
+        let (rows, error) = match file {
+            Ok(Some(handle)) => match handle.forward(op(shard_id)).await {
+                Ok(rows) => (rows, None),
+                Err(error) => (Vec::new(), Some(error.to_string())),
+            },
+            Ok(None) => (Vec::new(), None),
+            Err(error) => (Vec::new(), Some(error.to_string())),
+        };
+        observations.push(ShardObservation {
+            shard_id,
+            rows,
+            error,
+        });
+    }
+    observations
 }
 
 /// The cursor of a fan-out list: `shard:position` for each file that a

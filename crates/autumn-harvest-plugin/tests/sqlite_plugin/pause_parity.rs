@@ -644,6 +644,57 @@ async fn an_activity_pause_holds_its_type_until_the_resume() {
     assert_eq!(resumes[0]["status"], "failed");
 }
 
+/// A pause with an empty JSON object takes the defaults, and so does a
+/// resume with no body. The test above covers the other two shapes. The
+/// Postgres twin is `an_activity_pause_and_resume_take_no_body`, and the
+/// Postgres test of the same name as the test above sends `{}`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_activity_pause_takes_an_empty_json_object() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path(), "dev");
+
+    let paused = post(&client, "/activities/charge/pause", &json!({})).await;
+    assert_eq!(paused.status, 200, "{paused:?}");
+    contract::activity_pause_shape(&paused.body);
+    assert_eq!(paused.body["activity_name"], "charge");
+    assert_eq!(paused.body["newly_paused"], true);
+    assert_eq!(paused.body["reason"], "operator pause (no reason given)");
+    assert_eq!(paused.body["paused_by"], ACTOR);
+
+    let exec = start(&client, "pays", "e-1", json!(3)).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let repeat = post(&client, "/activities/charge/pause", &json!({})).await;
+        assert_eq!(repeat.status, 200, "{repeat:?}");
+        assert_eq!(repeat.body["newly_paused"], false);
+        if repeat.body["held_task_count"] == 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the task is not held: {repeat:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let resumed = post_empty(&client, "/activities/charge/resume").await;
+    assert_eq!(resumed.status, 200, "{resumed:?}");
+    contract::activity_resume_shape(&resumed.body);
+    assert_eq!(resumed.body["newly_resumed"], true);
+    assert_eq!(resumed.body["released_task_count"], 1);
+    wait_state(&client, &exec, "COMPLETED").await;
+
+    let pauses = audit_rows(&client, OP_ACTIVITY_PAUSE).await;
+    assert!(!pauses.is_empty(), "the pause is audited");
+    assert!(
+        pauses.iter().all(|row| row["status"] == "succeeded"),
+        "{pauses:?}"
+    );
+    let resumes = audit_rows(&client, OP_ACTIVITY_RESUME).await;
+    assert_eq!(resumes.len(), 1, "{resumes:?}");
+    assert_eq!(resumes[0]["status"], "succeeded");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_activity_pause_refuses_a_local_activity_and_a_bad_name() {
     let dir = tempfile::tempdir().unwrap();

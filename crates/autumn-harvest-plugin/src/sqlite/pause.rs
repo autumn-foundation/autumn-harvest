@@ -667,14 +667,37 @@ async fn resume_queue(
     hold_answer(body, partial)
 }
 
+/// The paused queues of one file, as a read-only front op. The owner of a
+/// slot of another host answers it through the inbox.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ReadPausedQueues {
+    /// The shard of the file, which each row names.
+    shard: i32,
+}
+
+impl super::front::Forward for ReadPausedQueues {
+    type Output = Vec<(i32, autumn_harvest::queue_pause::PausedQueue)>;
+    const READ: bool = true;
+
+    /// A missing slot file holds no pause.
+    fn absent(&self) -> Result<Self::Output, HarvestSqliteError> {
+        Ok(Vec::new())
+    }
+
+    async fn apply(self, file: &super::HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let shard = self.shard;
+        let rows = file.list_paused_queues().await?;
+        Ok(rows.into_iter().map(|row| (shard, row)).collect())
+    }
+}
+
 /// `GET /admin/queues/paused`. The entries take the Postgres merge of the
 /// rows of each file. A file that cannot be read makes the list `partial`.
 async fn list_paused_queues(State(state): State<ApiState>) -> Result<Json<Value>, AutumnError> {
-    let observations = super::fanout::observe(&state, |shard, handle| async move {
-        let rows = handle.list_paused_queues().await?;
-        Ok::<_, HarvestSqliteError>(rows.into_iter().map(|row| (shard, row)).collect())
-    })
-    .await;
+    // A slot of another host answers through its owner. A file that still
+    // fails is an unavailable shard.
+    let observations =
+        super::fanout::observe_owned(&state, |shard| ReadPausedQueues { shard }).await;
     let collected = crate::shard_fanout::collect_fanout_rows(observations);
     let expected = super::fanout::expected(&state);
     Ok(Json(json!({

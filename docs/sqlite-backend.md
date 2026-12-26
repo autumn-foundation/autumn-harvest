@@ -1058,8 +1058,9 @@ refused. The plugin ramp guard judges the merged counts of each file with
 slot of another host answers the guard through its owner. See
 [Build ramp guard](operations/build-ramp-guard.md#sqlite).
 
-Load shedding is a gap on this backend. The `load_shed` option stores its
-config and sheds no start. See
+Load shedding is a gap on this backend (#3195). The `load_shed` option
+stores its config and sheds no start. See
+[§12](#12-gaps-and-follow-ups) and
 [Automatic load shedding](operations/load-shedding.md#sqlite).
 
 The insert of a run stores its build in `assigned_build_id`. A fresh start,
@@ -4749,12 +4750,25 @@ implementation does not ship. The silent gaps follow the list.
   slot. A search, a batch operation and a runtime schedule
   still use the control file only.
 
-The silent gaps have issues too. Two retry rules differ. Postgres retries
-a start-to-close timeout per the retry policy, and this backend seals it.
-Postgres applies the jitter of a retry policy, and this backend waits the
-base delay. `GET /admin/preflight` runs
-a subset of the Postgres checks. These gaps have no child issue yet, so they
-cite the epic.
+The silent gaps have issues too. Two of them have a port issue, #3195:
+
+- **Load shedding does not run.** The plugin accepts the `load_shed`
+  option and stores its config, but no sampler reads the backlog of a
+  SQLite queue. So no start answers `429` for load. A SQLite app accepts
+  each start that the manual admission gates admit. See
+  [Automatic load shedding](operations/load-shedding.md#sqlite).
+- **A dispatched activity retries with no jitter.** A `RetryPolicy` with
+  `JitterPolicy::Full`, `Equal` or `Decorrelated` waits the base delay of
+  the policy on this backend. Postgres applies the seeded jitter. A local
+  activity and a workflow retry take the seeded jitter on both backends.
+  Several plugin processes can share the tasks of one queue, so many
+  failed tasks can retry at one time. See
+  [Retry jitter](retry-jitter.md#sqlite).
+
+The other silent gaps have no child issue yet, so they cite the epic.
+Postgres retries a start-to-close timeout per the retry policy, and this
+backend seals it. `GET /admin/preflight` runs a subset of the Postgres
+checks.
 
 ### The parity guard (issue #2942)
 

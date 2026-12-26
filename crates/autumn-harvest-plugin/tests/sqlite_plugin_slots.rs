@@ -106,6 +106,9 @@ mod schedule_fanout_parity;
 #[path = "sqlite_plugin_slots/ramp_guard_parity.rs"]
 mod ramp_guard_parity;
 
+#[path = "sqlite_plugin_slots/owner_read_parity.rs"]
+mod owner_read_parity;
+
 #[path = "support/wire_contract.rs"]
 mod wire_contract;
 

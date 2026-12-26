@@ -12,7 +12,7 @@ use super::deferred::millis;
 use super::throttle::{BUCKET_COLUMNS, ThrottleBucket, bucket_of};
 
 /// A start that a debounce holds.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HeldDebounce {
     /// The workflow type.
     pub workflow_name: String,
@@ -36,7 +36,7 @@ pub struct HeldDebounce {
 }
 
 /// An open event batch.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HeldBatch {
     /// The workflow type.
     pub workflow_name: String,
@@ -60,7 +60,7 @@ pub struct HeldBatch {
 }
 
 /// The held starts of one throttle key.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ThrottleBacklog {
     /// The workflow type.
     pub workflow_name: String,
@@ -75,7 +75,7 @@ pub struct ThrottleBacklog {
 }
 
 /// The open runs of one concurrency key of one workflow type.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ConcurrencyUsage {
     /// The workflow type.
     pub workflow_name: String,
@@ -86,7 +86,7 @@ pub struct ConcurrencyUsage {
 }
 
 /// The stock of one quota key of one workflow type.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct QuotaUsage {
     /// The workflow type.
     pub workflow_name: String,
