@@ -189,13 +189,14 @@ impl SqliteRuntime {
             .run_defaults()
             .get(workflow_name)?
             .concurrency_limit?;
-        match self.workflow_policies.get(workflow_name) {
-            None => Some(limit),
-            Some(policy) => policy
-                .admission()
-                .concurrency
-                .filter(|policy| !policy.on_conflict.is_cancel_running())
-                .map(|_| limit),
-        }
+        self.workflow_policies
+            .get(workflow_name)
+            .map_or(Some(limit), |policy| {
+                policy
+                    .admission()
+                    .concurrency
+                    .filter(|policy| !policy.on_conflict.is_cancel_running())
+                    .map(|_| limit)
+            })
     }
 }

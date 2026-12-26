@@ -117,7 +117,7 @@ fn keyed_child_at(limit: u32) -> WorkflowInfo {
 }
 
 /// Store an operator override of the limit of `keyed_child` in the file
-/// `path`, then write it through to the cache of `rt`, as a route does.
+/// `path`. Then write it through to the cache of `rt`, as a route does.
 fn override_child_limit(rt: &SqliteRuntime, path: &std::path::Path, limit: u32) {
     let change = RunDefaultChange {
         workflow_name: "keyed_child",
@@ -777,8 +777,8 @@ async fn a_frozen_limit_wins_over_a_wider_registration_of_the_driver() {
     );
 }
 
-// An operator override raises the limit of each live run of the type, as
-// the Postgres raise pass lifts the stored cap of each live task row. So
+// An operator override raises the limit of each live run of the type. The
+// Postgres raise pass also lifts the stored cap of each live task row. So
 // the children of a frozen limit of one decide at once under an override
 // of two. Twin: `the_raise_pass_lifts_waiting_rows_only`.
 #[tokio::test]
