@@ -687,6 +687,6 @@ mod tests {
         let tool: Arc<dyn Tool> = Arc::new(SetPrice {
             list: PriceList::new(),
         });
-        assert!(startup_lint(&[tool]).is_empty());
+        assert_eq!(startup_lint(&[tool]), []);
     }
 }
