@@ -184,9 +184,19 @@ pub enum DecisionAdmit {
     /// market deletes its row. The run publishes again once a slot frees.
     Full,
     /// The decision no longer waits. The market deletes its row. A hold
-    /// of the queue of the run drops the decision and answers this too.
+    /// of the queue of a keyed run drops the decision and answers this too.
     /// The run publishes again after the release.
     Gone,
+    /// The queue of the run is held, and the claim waits for the admission
+    /// of a local body only. The driver keeps the decision, and the market
+    /// keeps the row with no admission.
+    ///
+    /// A decider of an older build reads no body admission, so it can run
+    /// the body at once. Its verdict then waits for the release, as the
+    /// verdict of a paused run waits. A claim that waits gets no
+    /// admission. At the grace of the market it goes back to `PENDING`,
+    /// and the next sync withdraws the row and drops the decision.
+    Held,
 }
 
 /// A local activity whose body a decision runs.
@@ -699,6 +709,13 @@ pub struct RecordedAttempt {
     /// none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub staged_writes: Vec<autumn_harvest::write_ledger::WireStagedWrite>,
+    /// `true` when the deadline of the decision cut the body, and not the
+    /// own attempt budget of the activity. That deadline is frozen at the
+    /// publish, and a pause can move the deadline in force past it. The
+    /// settle then commits no attempt for the cut, and the next decision
+    /// runs the body again. A verdict of an older process has `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deadline_cut: bool,
 }
 
 impl WireCycle {
@@ -767,6 +784,7 @@ impl WireCycle {
                     result: Err(error.clone()),
                     llm_calls: Vec::new(),
                     staged_writes: Vec::new(),
+                    deadline_cut: attempt.deadline_cut,
                 })
                 .collect(),
         });

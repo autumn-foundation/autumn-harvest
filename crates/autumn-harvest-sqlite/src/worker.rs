@@ -444,9 +444,11 @@ pub struct RemoteServe<'a> {
 ///    poll.
 /// 4. The breaker hears the outcome, as for an inline attempt. A silent
 ///    attempt and a start-to-close overrun count as retryable failures.
-///    A total deadline overrun does not count. The serving process reads
-///    the deadline of the publish, and it cannot see a workflow pause. The
-///    driver applies the deadline in force.
+///    An attempt past the total deadline of the publish counts nothing
+///    here. The serving process cannot see a workflow pause, which moves
+///    that deadline. The result says so, and the driver counts the attempt
+///    by the deadline in force, see
+///    [`RemoteResult::past_publish_close`](crate::remote_task::RemoteResult::past_publish_close).
 ///
 /// The serving process records the metrics of the attempt on its own
 /// recorder, with its build. These are the attempt, a contained panic, each
@@ -526,26 +528,30 @@ pub async fn run_remote_task(
     let timed_out = post_body_timeout(elapsed, &claimed, Timestamp::now().as_millisecond());
     if run.silent {
         record_timed_out_attempt(recorder, &claimed, elapsed, TimeoutType::Heartbeat);
-    } else if let Some(timeout) = timed_out {
+    } else if let Some(timeout) = timed_out.clone() {
         record_timed_out_attempt(recorder, &claimed, elapsed, timeout);
     } else {
         record_attempt(recorder, &claimed, elapsed, &outcome, false);
     }
     // The total deadline of the task is the copy of the publish. The serving
-    // process cannot see a workflow pause or the move of a resume. So the
-    // breaker counts no total deadline overrun, and it hears the body result.
-    // The driver of the file applies the deadline in force, see
-    // `pause::close_deadline`. A Postgres worker breaker also hears the
-    // result of a finished body.
+    // process cannot see a workflow pause or the move of a resume. So an
+    // attempt past that deadline counts nothing here. The driver counts it
+    // by the deadline in force, as the Postgres timeout enforcer counts a
+    // timeout of a started handler.
     let attempt_overrun = run.silent || start_to_close_exceeded(elapsed, claimed.start_to_close_ms);
-    ticket.finish_and_record(
-        if attempt_overrun {
-            AttemptOutcome::RetryableFailure
-        } else {
-            breaker_outcome(&claimed, &outcome)
-        },
-        serve.metrics.as_ref(),
-    );
+    let past_publish_close = !attempt_overrun && timed_out == Some(TimeoutType::ScheduleToClose);
+    if past_publish_close {
+        ticket.cancel();
+    } else {
+        ticket.finish_and_record(
+            if attempt_overrun {
+                AttemptOutcome::RetryableFailure
+            } else {
+                breaker_outcome(&claimed, &outcome)
+            },
+            serve.metrics.as_ref(),
+        );
+    }
     let llm_calls = crate::llm_ledger::fill_unset_latency(run.llm_calls, elapsed);
     // Only a completion stores its entries, as inline.
     let staged_writes = match (&outcome, run.staged_writes) {
@@ -564,6 +570,7 @@ pub async fn run_remote_task(
             .iter()
             .map(crate::remote_task::RemoteLlmCall::from)
             .collect(),
+        past_publish_close,
         ..RemoteResult::without_body(task, serve.worker_id, outcome)
     }
 }
@@ -680,6 +687,11 @@ pub async fn apply_remote(
     // The run can be paused while the body runs, since the fence accepts a
     // `PAUSED` run. Then no total deadline applies, as on Postgres.
     refresh_close_deadline(conn, &mut task)?;
+    let breaker = DriverBreaker {
+        breakers: local.breakers,
+        metrics: local.metrics,
+        name: &task.name,
+    };
     let opening = Opening::Remote {
         result,
         now: failure_now(),
@@ -701,9 +713,25 @@ pub async fn apply_remote(
         return Ok(Some(exec_id));
     }
     let elapsed = std::time::Duration::from_millis(result.elapsed_ms);
+    // The serving process counted a retryable failure of the body only when
+    // it read the deadline of the publish as open.
+    let body_failed = breaker_outcome(&task, &result.outcome) == AttemptOutcome::RetryableFailure;
+    let serving_counted = !result.past_publish_close && body_failed;
     if let Some(timeout) = post_body_timeout(elapsed, &task, now) {
+        let total = timeout == TimeoutType::ScheduleToClose;
         finalize_timeout_opened(conn, exec_id, &task, timeout, opening)?;
+        // The serving process counted a start-to-close overrun. A total
+        // deadline timeout counts here once, as the Postgres timeout
+        // enforcer counts a timeout of a started handler.
+        if total && !serving_counted {
+            breaker.count_failure();
+        }
         return Ok(Some(exec_id));
+    }
+    // A pause moved the deadline, and the result lands. A retryable failure
+    // still counts once, as the breaker of a Postgres worker counts it.
+    if result.past_publish_close && body_failed {
+        breaker.count_failure();
     }
     let llm_calls: Vec<LlmCall> = result.llm_calls.iter().map(LlmCall::from).collect();
     let staged_writes = crate::write_ledger::from_remote(
@@ -814,8 +842,37 @@ fn remote_owner<'a>(
 pub struct RemoteApplyLocal<'a> {
     /// The recorder of the driver. A retry records on it.
     pub metrics: &'a dyn MetricsRecorder,
+    /// The circuit breakers of the driver. An attempt past the total
+    /// deadline of its publish counts here, see
+    /// [`RemoteResult::past_publish_close`](crate::remote_task::RemoteResult::past_publish_close).
+    pub breakers: &'a CircuitBreakerRegistry,
     /// The write ledger switch of the driver. `None` stores no entry.
     pub write_ledger: Option<&'a std::sync::Arc<autumn_harvest::write_ledger::WriteLedgerConfig>>,
+}
+
+/// The breaker of one remote activity in the driver of its file.
+///
+/// A serving process cannot see a workflow pause, so the driver counts
+/// each failure that depends on the total deadline in force. The count
+/// has no dispatch token, as the Postgres timeout enforcer counts a
+/// timeout of a claim of another process.
+pub struct DriverBreaker<'a> {
+    /// The circuit breakers of the driver.
+    pub breakers: &'a CircuitBreakerRegistry,
+    /// The recorder of the driver. A transition records on it.
+    pub metrics: &'a dyn MetricsRecorder,
+    /// The name of the activity.
+    pub name: &'a str,
+}
+
+impl DriverBreaker<'_> {
+    /// Count one retryable failure, and record a trip.
+    pub fn count_failure(&self) {
+        let transition = self
+            .breakers
+            .on_external_failure(self.name, std::time::Instant::now());
+        emit_circuit_transition(self.metrics, self.name, transition);
+    }
 }
 
 /// Give back the rate token that the admission of the remote `task` took.
@@ -3651,7 +3708,7 @@ impl LocalRun {
 
     /// The per-attempt budget: the declared one, capped at
     /// [`LOCAL_ACTIVITY_START_TO_CLOSE_CAP`].
-    fn budget(&self) -> std::time::Duration {
+    pub fn budget(&self) -> std::time::Duration {
         self.start_to_close
             .map_or(LOCAL_ACTIVITY_START_TO_CLOSE_CAP, |d| {
                 d.min(LOCAL_ACTIVITY_START_TO_CLOSE_CAP)
@@ -3792,7 +3849,7 @@ pub fn append_local_events(
 }
 
 /// The Postgres error text of a local attempt that ran past `budget`.
-fn local_timeout_error(run: &LocalRun, budget: std::time::Duration) -> String {
+pub fn local_timeout_error(run: &LocalRun, budget: std::time::Duration) -> String {
     format!("local activity '{}' timed out after {budget:?}", run.name)
 }
 

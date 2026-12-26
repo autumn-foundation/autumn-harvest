@@ -96,6 +96,28 @@ async fn paused_flow(ctx: &WorkflowContext, key: String) -> Result<String, Strin
         .map_err(|e| e.to_string())
 }
 
+/// Tells the test that the first body of [`cut_local`] runs.
+static CUT_BODY_STARTED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// A local activity with one attempt. Its first body never ends, so the
+/// run deadline of its decision cuts it. A second body ends at once.
+#[activity(local = true, retry = RetryPolicy::fixed(1, Duration::ZERO))]
+async fn cut_local(_ctx: &ActivityContext, key: String) -> Result<String, String> {
+    if count_body(&key) == 1 {
+        CUT_BODY_STARTED.notify_one();
+        std::future::pending::<()>().await;
+    }
+    Ok(format!("ran:{key}"))
+}
+
+/// Runs [`cut_local`] for `key`, under a one second run timeout.
+#[workflow(execution_timeout = "1s")]
+async fn cut_flow(ctx: &WorkflowContext, key: String) -> Result<String, String> {
+    ctx.execute_local_activity(&cut_local_info(), key)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Runs [`once_local`] for `key`.
 #[workflow]
 async fn once_flow(ctx: &WorkflowContext, key: String) -> Result<String, String> {
@@ -117,6 +139,7 @@ fn register(rt: &mut SqliteRuntime) {
     rt.register_workflow(&once_flow_info());
     rt.register_workflow(&flaky_flow_info());
     rt.register_workflow(&paused_flow_info());
+    rt.register_workflow(&cut_flow_info());
 }
 
 /// The driver of the file `path`. It serves only `default`.
@@ -136,6 +159,7 @@ fn decider() -> SqliteRuntime {
     rt.register_activity(&once_local_info());
     rt.register_activity(&flaky_local_info());
     rt.register_activity(&paused_local_info());
+    rt.register_activity(&cut_local_info());
     rt.set_worker_id("decider");
     rt
 }
@@ -517,6 +541,15 @@ async fn a_local_attempt_that_ends_in_a_pause_past_the_run_deadline_is_kept() {
         "the decider keeps the attempt that ran: {:?}",
         verdict.cycle.local
     );
+    assert!(
+        verdict
+            .cycle
+            .local
+            .as_ref()
+            .is_some_and(|local| local.attempts.iter().all(|attempt| !attempt.deadline_cut)),
+        "a body that ends by itself is no cut: {:?}",
+        verdict.cycle.local
+    );
     assert!(!rt.apply_remote_decision(verdict.clone()).await.unwrap());
     assert!(
         rt.remote_decision_waits(&verdict.decision_id),
@@ -525,6 +558,52 @@ async fn a_local_attempt_that_ends_in_a_pause_past_the_run_deadline_is_kept() {
     rt.resume_workflow(exec, "oncall").unwrap();
     assert!(rt.apply_remote_decision(verdict).await.unwrap());
     ends_once(&mut rt, &mut far, exec, (key, 1), paused_flow_info()).await;
+}
+
+// The run is paused while its admitted local body runs on the decider. The
+// body outlives the run deadline that the decision froze, so the decider
+// cuts it there, on the real timer. The resume moves the run deadline. The
+// settle then reads the moved deadline, and the cut spends no attempt:
+// that deadline never passed. The next decision runs the body again, and
+// the run completes. The decider cannot see the pause, so a Postgres
+// worker keeps such a body instead, see
+// `pause_tests::a_local_attempt_in_a_pause_past_the_run_deadline_is_kept`.
+#[tokio::test]
+async fn a_local_attempt_cut_at_the_frozen_deadline_in_a_pause_spends_no_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cut_local.db");
+    let mut rt = driver_at(&path);
+    let clock = TestClock::install(&mut rt, T0);
+    let mut far = decider();
+    clock.share(&mut far);
+    let key = "cut_local";
+    let exec = start_far(&mut rt, "cut_flow", key);
+    let verdict = scheduling(&mut rt, &mut far, exec).await;
+    assert!(rt.apply_remote_decision(verdict).await.unwrap());
+    let decision = published(&mut rt, exec).await;
+    assert!(decision.admitted_local.is_some(), "{decision:?}");
+    let deadline = decision.attempt_deadline().expect("the run deadline");
+
+    let (verdict, ()) = tokio::join!(far.decide_remote(&decision), async {
+        CUT_BODY_STARTED.notified().await;
+        rt.pause_workflow(exec, None, "oncall").unwrap();
+        clock.advance(deadline.saturating_sub(clock.now()).saturating_add(1_000));
+    });
+    assert_eq!(bodies(key), 1);
+    let local = verdict.cycle.local.as_ref().expect("the local activity");
+    assert!(
+        matches!(local.attempts.as_slice(), [cut] if cut.result.is_err() && cut.deadline_cut),
+        "the run deadline cuts the body: {local:?}"
+    );
+    assert!(!rt.apply_remote_decision(verdict.clone()).await.unwrap());
+    rt.resume_workflow(exec, "oncall").unwrap();
+    assert!(rt.apply_remote_decision(verdict).await.unwrap());
+    assert_eq!(
+        stored_of(&rt, exec, "LocalActivityFailed"),
+        0,
+        "a cut at a deadline that moved spends no attempt"
+    );
+    ends_once(&mut rt, &mut far, exec, (key, 2), cut_flow_info()).await;
 }
 
 // A decision of an older tail is not adopted: the run moved past it, and

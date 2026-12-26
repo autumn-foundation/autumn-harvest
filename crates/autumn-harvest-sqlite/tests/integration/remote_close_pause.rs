@@ -77,6 +77,22 @@ async fn paused_guarded(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n)
 }
 
+/// Answers on the `remote` queue after 5 ms, with a one second total
+/// budget, behind a breaker that two failures trip.
+#[activity(
+    queue = "remote",
+    schedule_to_close = "1s",
+    circuit_breaker = CircuitBreakerPolicy::new(
+        2,
+        Duration::from_secs(60),
+        Duration::from_secs(60)
+    )
+)]
+async fn paused_counted(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    Ok(n)
+}
+
 /// Runs the activity that `name` names, and reports how it ended.
 #[workflow]
 async fn paused_flow(ctx: &WorkflowContext, name: String) -> Result<String, String> {
@@ -85,6 +101,7 @@ async fn paused_flow(ctx: &WorkflowContext, name: String) -> Result<String, Stri
         "paused_attempt" => paused_attempt_info(),
         "paused_beat" => paused_beat_info(),
         "paused_guarded" => paused_guarded_info(),
+        "paused_counted" => paused_counted_info(),
         _ => paused_close_info(),
     };
     match ctx.execute_activity::<_, i64>(&info, 1).await {
@@ -103,6 +120,7 @@ fn clocked(dir: &tempfile::TempDir) -> (SqliteRuntime, TestClock) {
     rt.register_activity(&paused_attempt_info());
     rt.register_activity(&paused_beat_info());
     rt.register_activity(&paused_guarded_info());
+    rt.register_activity(&paused_counted_info());
     rt.set_served_queues(Some(vec!["default".to_owned()]));
     let clock = TestClock::install(&mut rt, T0);
     (rt, clock)
@@ -138,6 +156,7 @@ fn result_of(task: &RemoteTask, outcome: Result<Value, String>, elapsed_ms: u64)
         deferred_until: None,
         staged_writes: Vec::new(),
         result_cap: None,
+        past_publish_close: false,
     }
 }
 
@@ -170,6 +189,16 @@ async fn served(task: &RemoteTask) -> (RemoteResult, CircuitSnapshot) {
         .circuit_breaker
         .expect("the activity declares a breaker");
     let breakers = CircuitBreakerRegistry::new(HashMap::from([(task.name.clone(), policy)]));
+    served_on(task, &info, &breakers).await
+}
+
+/// Serve `task` with the handler of `info` and the breakers `breakers`.
+/// Returns the result and the breaker of the activity of `task`.
+async fn served_on(
+    task: &RemoteTask,
+    info: &ActivityInfo,
+    breakers: &CircuitBreakerRegistry,
+) -> (RemoteResult, CircuitSnapshot) {
     let codecs = autumn_harvest::payload_codec::PayloadCodecs::default();
     let state = autumn_harvest::context::empty_shared_state();
     let admission = autumn_harvest_sqlite::RemoteAdmission {
@@ -182,7 +211,7 @@ async fn served(task: &RemoteTask) -> (RemoteResult, CircuitSnapshot) {
         handler: &info.handler,
         state: &state,
         worker_id: "worker-a",
-        breakers: &breakers,
+        breakers,
         admission: &admission,
         metrics: &metrics,
         worker_build: "",
@@ -195,6 +224,13 @@ async fn served(task: &RemoteTask) -> (RemoteResult, CircuitSnapshot) {
         .snapshot(&task.name, Instant::now())
         .expect("the breaker tracks the activity");
     (result, snapshot)
+}
+
+/// The breaker of the activity `name` in the driver `rt`.
+fn driver_breaker(rt: &SqliteRuntime, name: &str) -> CircuitSnapshot {
+    rt.circuit_breakers()
+        .snapshot(name, Instant::now())
+        .expect("the driver tracks the breaker of the activity")
 }
 
 /// Assert that `snapshot` counts no failure.
@@ -429,10 +465,12 @@ async fn a_remote_success_inside_the_moved_deadline_counts_no_breaker_failure() 
 }
 
 /// The driver alone decides a total deadline overrun. A success past the
-/// moved deadline times the activity out at the driver, and the serving
-/// breaker hears the success of the body.
+/// moved deadline times the activity out at the driver, and the breaker of
+/// the driver counts that timeout. The serving breaker hears nothing of an
+/// attempt past the deadline of the publish. Twin of the timeout count of
+/// `ProvisionalTimeoutMark::confirm` in the Postgres timeout enforcer.
 #[tokio::test]
-async fn a_remote_success_past_the_moved_deadline_times_out_only_at_the_driver() {
+async fn a_remote_success_past_the_moved_deadline_trips_the_breaker_of_the_driver() {
     let dir = tempfile::tempdir().unwrap();
     let (mut rt, clock) = clocked(&dir);
     let (exec, task) = admitted(&mut rt, "paused_guarded").await;
@@ -446,7 +484,78 @@ async fn a_remote_success_past_the_moved_deadline_times_out_only_at_the_driver()
     counts_no_failure(&snapshot);
     assert!(rt.apply_remote_result(&result).await.unwrap());
     assert_eq!(outcomes(&rt, exec), (vec![TimeoutType::ScheduleToClose], 0));
+    let driver = driver_breaker(&rt, &task.name);
+    assert_eq!(
+        driver.state, "open",
+        "the timeout trips the breaker of the driver: {driver:?}"
+    );
     ends_with(&mut rt, exec, "timed out ScheduleToClose").await;
+}
+
+/// A run that never paused times out a success past its total deadline at
+/// the driver. The breaker of the driver counts the timeout, as the Postgres
+/// timeout enforcer counts a timeout of a started handler.
+#[tokio::test]
+async fn a_remote_success_past_the_deadline_of_a_running_run_trips_the_driver_breaker() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let (exec, task) = admitted(&mut rt, "paused_guarded").await;
+
+    clock.advance(1_500);
+    let (result, snapshot) = served(&task).await;
+    counts_no_failure(&snapshot);
+    assert!(result.past_publish_close, "{result:?}");
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+    assert_eq!(outcomes(&rt, exec), (vec![TimeoutType::ScheduleToClose], 0));
+    let driver = driver_breaker(&rt, &task.name);
+    assert_eq!(
+        driver.state, "open",
+        "the timeout trips the breaker of the driver: {driver:?}"
+    );
+    ends_with(&mut rt, exec, "timed out ScheduleToClose").await;
+}
+
+/// The driver times out a claim whose body still runs past the total
+/// deadline of a run that never paused. Its breaker counts the timeout, as
+/// the Postgres timeout enforcer counts a timeout of a started handler.
+#[tokio::test]
+async fn an_expired_running_claim_trips_the_driver_breaker() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let (exec, task) = admitted(&mut rt, "paused_guarded").await;
+
+    clock.advance(1_500);
+    assert!(rt.expire_remote_task(&task.key(), true).unwrap());
+    assert_eq!(outcomes(&rt, exec), (vec![TimeoutType::ScheduleToClose], 0));
+    let driver = driver_breaker(&rt, &task.name);
+    assert_eq!(
+        driver.state, "open",
+        "the timeout trips the breaker of the driver: {driver:?}"
+    );
+}
+
+/// The serving process and the driver share one registry, as the drivers
+/// and the serving loops of a slot-mode process do. A success past the
+/// total deadline of a run that never paused then counts one failure, as
+/// on Postgres. The breaker trips at two failures.
+#[tokio::test]
+async fn a_shared_registry_counts_one_failure_for_an_overrun() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let (exec, task) = admitted(&mut rt, "paused_counted").await;
+
+    clock.advance(1_500);
+    let shared = rt.circuit_breakers();
+    let (result, snapshot) = served_on(&task, &paused_counted_info(), &shared).await;
+    counts_no_failure(&snapshot);
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+    assert_eq!(outcomes(&rt, exec), (vec![TimeoutType::ScheduleToClose], 0));
+    let driver = driver_breaker(&rt, &task.name);
+    assert_eq!(
+        (driver.state, driver.rolling_failure_count),
+        ("closed", 1),
+        "the overrun counts once: {driver:?}"
+    );
 }
 
 /// An overrun of the attempt budget still counts a breaker failure in the
@@ -462,5 +571,31 @@ async fn a_remote_start_to_close_overrun_still_counts_a_breaker_failure() {
     assert_eq!(
         snapshot.state, "open",
         "one failure trips the breaker: {snapshot:?}"
+    );
+}
+
+/// A retryable failure that comes back in a pause, past the total deadline
+/// of the publish, lands. The serving breaker counted nothing, so the
+/// breaker of the driver counts the failure once. The breaker of a
+/// Postgres worker counts the failure of a finished body too.
+#[tokio::test]
+async fn a_failure_in_a_pause_past_the_publish_deadline_counts_at_the_driver() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let (exec, task) = admitted(&mut rt, "paused_guarded").await;
+
+    clock.advance(200);
+    pause(&mut rt, exec);
+    clock.advance(2_000);
+    let result = RemoteResult {
+        past_publish_close: true,
+        ..result_of(&task, Err("downstream refused".to_owned()), 2_000)
+    };
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+    assert_eq!(outcomes(&rt, exec).0, Vec::<TimeoutType>::new());
+    let driver = driver_breaker(&rt, &task.name);
+    assert_eq!(
+        driver.state, "open",
+        "the failure trips the breaker of the driver: {driver:?}"
     );
 }

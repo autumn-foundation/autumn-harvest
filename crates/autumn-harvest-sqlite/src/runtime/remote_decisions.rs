@@ -2071,9 +2071,15 @@ impl SqliteRuntime {
     ///
     /// - A decision that needs no admission is admitted at once. Its claim
     ///   decides with no wait, as the claim of an older driver does.
-    /// - A hold of the queue of the run drops the decision, and the answer
-    ///   is `Gone`. No decider ran it. The next drive after the release
-    ///   publishes again, and an admitted body keeps its admission.
+    /// - A hold of the queue of a keyed run drops the decision, and the
+    ///   answer is `Gone`. No decider ran it. The next drive after the
+    ///   release publishes again.
+    /// - A hold of the queue of a claim that waits for a body admission
+    ///   only answers `Held`. The driver keeps the decision, because a
+    ///   decider of an older build reads no body admission and can run the
+    ///   body. The market sync withdraws the row once the claim goes back
+    ///   to `PENDING`. An admitted body keeps its admission in the next
+    ///   publish.
     /// - A decision with no concurrency key needs no slot.
     /// - A decision that holds a slot keeps it.
     /// - Another decision takes a slot while its key has a free one. The
@@ -2115,7 +2121,14 @@ impl SqliteRuntime {
         if !waits {
             return Ok(DecisionAdmit::Admitted);
         }
+        // A decider of an older build waits for a slot admission, but it
+        // reads no body admission. So only a keyed claim surely ran
+        // nothing, and only its decision goes. The claim of a body keeps
+        // its decision: an older decider may run that body now.
         if crate::dispatch_pause::queue_held(&self.conn, &queue)? {
+            if !gated {
+                return Ok(DecisionAdmit::Held);
+            }
             self.remote_decisions.drop_waiting(exec);
             return Ok(DecisionAdmit::Gone);
         }

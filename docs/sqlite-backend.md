@@ -1039,10 +1039,16 @@ does not read the holds of a file, so the driver enforces the hold:
 - The hold withdraws each decision of the queue that the market has not
   taken yet. The market sync withdraws each pending decision row of a held
   queue, and the driver drops its decision.
-- The driver refuses the admission of each claim of a held queue. The
-  market then deletes the row, so the claimant decides nothing.
+- The driver refuses the admission of each claim of a keyed run in a
+  held queue. The market then deletes the row, so the claimant decides
+  nothing.
 - A claim of a decision that carries an admitted local body waits for its
-  admission, as a claim of a keyed run waits. So no body runs in the hold.
+  admission, as a claim of a keyed run waits. The driver grants it none
+  in the hold, so no body runs there. The driver keeps that decision and
+  its row, because a decider of an older build reads no body admission
+  and can run the body at once. Its verdict then waits for the release. A
+  claim that waits goes back to `PENDING` at the grace of the market, and
+  the next sync withdraws the row.
 - A claim with no admission runs no body. The driver reads its verdict as
   stale in the hold.
 
@@ -1213,8 +1219,14 @@ attempt that ran, also past that deadline. The deadline is frozen at the
 publish, and a pause in the body suspends it. So the driver applies the
 deadline in force at the settle. A run past it ends `TIMED_OUT`, and no
 result lands. A paused run holds the verdict, and after the resume the
-moved deadline applies. So the body never runs twice. The local
-activity keeps its own attempt budget. A recorded fork runs no
+moved deadline applies. The local activity keeps its own attempt budget.
+A body that ends by itself in a pause past the frozen deadline is kept,
+so it runs once. The decider still cuts a body at the frozen deadline,
+because it cannot see a pause. A cut body has no result. When a pause
+moved the deadline past the cut, the cut spends no attempt, and the next
+decision runs the body again. A Postgres worker does not bound a local
+body by the run deadline, so it keeps such a body. That gap stays until
+the decider can read the deadline in force. A recorded fork runs no
 local body that its record cannot serve. The decider applies the refusal
 rule of the settle to the history of the decision, before the body runs.
 A local body runs only after the driver admits it. An inline cycle commits
@@ -4220,11 +4232,14 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   as non-retryable never counts toward a trip, as on the inline drain. A
   task of an older process has no policy, and each of its failures counts
   as its typed payload says. A silent attempt and a start-to-close overrun
-  count as retryable failures. A total deadline overrun never counts. The
-  serving process reads the deadline of the publish, and it cannot see a
-  workflow pause or the move of a resume. The driver of the file applies
-  the deadline in force. A Postgres worker breaker also hears the result
-  of a finished body, and it reads no total deadline. In
+  count as retryable failures. An attempt past the total deadline of the
+  publish counts nothing in the serving process. That process cannot see
+  a workflow pause or the move of a resume. The driver of the file counts
+  such an attempt by the deadline in force, on its own breakers. A total
+  deadline timeout of a started body counts one failure there, as the
+  Postgres timeout enforcer counts a timeout of a started handler. A
+  retryable failure that lands after a pause counts one failure there
+  too. A success past the deadline of the publish clears no failure. In
   slot mode, each driver of the process shares the same breakers. An
   open `Defer` breaker sends the task back with no attempt spent. An open
   `FailFast` breaker fails it with `CircuitOpen`. Either short circuit
@@ -4449,7 +4464,9 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   verdict for a paused run waits for the resume, and replay skips the
   pause events. A local attempt that ends in a pause past the frozen run
   deadline is kept too. After the resume, the settle reads the moved
-  deadline, as Postgres times out only a `RUNNING` run. Another writer can append to the run while the decision is
+  deadline, as Postgres times out only a `RUNNING` run. A body that the
+  frozen deadline cut spends no attempt then, and the next decision runs
+  it again. Another writer can append to the run while the decision is
   out: an update and its result, a remote activity result, an operator
   activity failure, a child result or an outbox outcome. The driver then
   appends the verdict after those events. Replay finds each of them by its

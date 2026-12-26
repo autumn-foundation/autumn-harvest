@@ -3436,3 +3436,26 @@ and `remote_decision_concurrency::a_queue_hold_keeps_the_claim_of_an_older_drive
 A claim that needs no admission, such as one of an older driver, keeps
 its decision in the hold, so no body runs twice. The Postgres twin is
 `queue_pause_tests::a_queue_pause_holds_the_workflow_tasks_of_the_queue`.
+
+Three follow-ups on the SQLite task market. First, the driver of a file
+now counts an attempt past the total deadline of its publish on its own
+circuit breakers. The serving process cannot see a pause, so it counts
+nothing for such an attempt, and the result says so. A total deadline
+timeout of a started body counts one failure at the driver, as the Postgres
+timeout enforcer counts a timeout of a started handler. A run that never
+paused now trips the breaker again. Second, a remote local body that the
+frozen run deadline cuts has no result. When a pause moved the deadline in
+force past the cut, the settle commits no attempt for it, and the next
+decision runs the body again. Before, the cut landed as a failed attempt.
+A Postgres worker keeps such a body, so a gap stays until the decider can
+read the deadline in force. Third, a queue hold now keeps the claim of a
+decision that waits for a body admission only, with no admission. A
+decider of an older build reads no body admission and can run that body,
+so its verdict now waits for the release and settles. The new SQLite tests are
+`remote_close_pause::a_remote_success_past_the_deadline_of_a_running_run_trips_the_driver_breaker`,
+`remote_close_pause::an_expired_running_claim_trips_the_driver_breaker`,
+`remote_close_pause::a_shared_registry_counts_one_failure_for_an_overrun`,
+`remote_close_pause::a_failure_in_a_pause_past_the_publish_deadline_counts_at_the_driver`,
+`remote_decision_settle_retry::a_local_attempt_cut_at_the_frozen_deadline_in_a_pause_spends_no_attempt`,
+`remote_decisions::a_queue_hold_keeps_the_body_claim_of_an_older_decider`
+and `decision_hold_tests::a_hold_keeps_the_body_claim_of_an_older_decider`.

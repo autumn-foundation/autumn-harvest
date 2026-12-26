@@ -160,6 +160,25 @@ async fn local_gate_flow(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
         .map_err(|e| e.to_string())
 }
 
+/// The count of the bodies of [`quad_older`] that ran.
+static QUADS_OLDER: AtomicU32 = AtomicU32::new(0);
+
+/// A local activity with one attempt that only the decider registers, with
+/// its own counter.
+#[activity(local = true, retry = RetryPolicy::fixed(1, Duration::ZERO))]
+async fn quad_older(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    QUADS_OLDER.fetch_add(1, Ordering::SeqCst);
+    Ok(n * 4)
+}
+
+/// Runs [`quad_older`] as a local activity.
+#[workflow]
+async fn local_older_flow(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_local_activity(&quad_older_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// An activity of the `far` queue that only the decider registers.
 #[activity(queue = "far", retry = RetryPolicy::fixed(4, Duration::ZERO), start_to_close = "7s")]
 async fn far_bump(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
@@ -243,6 +262,7 @@ fn register(rt: &mut SqliteRuntime) {
     rt.register_workflow(&local_pause_flow_info());
     rt.register_workflow(&local_hold_flow_info());
     rt.register_workflow(&local_gate_flow_info());
+    rt.register_workflow(&local_older_flow_info());
     rt.register_workflow(&far_paced_flow_info());
     rt.register_workflow(&far_big_flow_info());
     rt.register_activity(&bump_info());
@@ -267,6 +287,7 @@ fn decider() -> SqliteRuntime {
     rt.register_activity(&quad_pause_info());
     rt.register_activity(&quad_hold_info());
     rt.register_activity(&quad_gate_info());
+    rt.register_activity(&quad_older_info());
     rt.register_activity(&far_paced_info());
     rt.register_activity(&far_big_info());
     rt.set_worker_id("decider");
@@ -583,6 +604,7 @@ async fn an_activity_only_the_decider_registers_is_published_and_runs() {
         deferred_until: None,
         staged_writes: Vec::new(),
         result_cap: None,
+        past_publish_close: false,
     };
     assert!(rt.apply_remote_result(&result).await.unwrap());
 
@@ -826,9 +848,10 @@ async fn a_queue_hold_while_a_local_decision_is_out_keeps_its_attempts() {
 
 // A decider claims the decision of an unkeyed run that carries an admitted
 // local body. Then an operator holds the queue of the run. Such a claim
-// waits for its admission, and the driver refuses it in the hold. So no
-// body runs in the hold. After the resume the run publishes again, and the
-// body runs once. Postgres twin:
+// waits for its admission, and the driver grants none in the hold. So no
+// body runs in the hold. The driver keeps the decision until the claim goes
+// back to `PENDING` and the market withdraws its row. After the resume the
+// run publishes again, and the body runs once. Postgres twin:
 // `a_queue_pause_holds_the_workflow_tasks_of_the_queue`.
 #[tokio::test]
 async fn a_queue_hold_refuses_the_admission_of_a_claimed_body_decision() {
@@ -843,8 +866,16 @@ async fn a_queue_hold_refuses_the_admission_of_a_claimed_body_decision() {
     rt.pause_queue(FAR, "decider outage", "oncall").unwrap();
     assert_eq!(
         rt.admit_remote_decision(&claimed.key()).unwrap(),
-        DecisionAdmit::Gone,
-        "a hold refuses the admission of a body"
+        DecisionAdmit::Held,
+        "a hold grants no admission to a body"
+    );
+    assert!(
+        rt.remote_decision_waits(&claimed.decision_id),
+        "a claim that may have run its body keeps its decision"
+    );
+    assert!(
+        rt.withdraw_held_decision(&claimed.key()),
+        "the market withdraws the row once the claim goes back"
     );
     assert!(!rt.remote_decision_waits(&claimed.decision_id));
     let state = rt.run_until_blocked(exec).await.unwrap();
@@ -1065,6 +1096,64 @@ async fn a_remote_recorded_fork_fails_before_its_local_activity_runs() {
     assert_replays("fork_probe_flow", fork_probe_flow_info().handler, history).await;
 }
 
+// A decider of an older build claims the decision of an unkeyed run that
+// carries an admitted local body. It reads no body admission, so it runs the
+// body at once. Then an operator holds the queue of the run. The driver
+// cannot tell that claim from one that waits, so it keeps the decision and
+// grants no admission. The verdict of the older decider then waits for the
+// release, as the verdict of a paused run waits, and the body runs once. Postgres twin:
+// `a_queue_pause_holds_the_workflow_tasks_of_the_queue`. A workflow task
+// claimed before the pause completes there too.
+#[tokio::test]
+async fn a_queue_hold_keeps_the_body_claim_of_an_older_decider() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("older-decider.db");
+    let mut rt = driver_on(SqliteRuntime::open(&path).unwrap());
+    let mut far = decider();
+    let exec = start_far(&mut rt, "local_older_flow", json!(5));
+    let before = QUADS_OLDER.load(Ordering::SeqCst);
+
+    let claimed = admitted(&mut rt, &mut far, exec).await;
+    assert!(claimed.needs_admission(), "{claimed:?}");
+    let verdict = far.decide_remote(&claimed).await;
+    assert!(verdict.cycle.ran_a_local_body(), "{verdict:?}");
+    assert_eq!(QUADS_OLDER.load(Ordering::SeqCst), before + 1);
+
+    rt.pause_queue(FAR, "decider outage", "oncall").unwrap();
+    assert_eq!(
+        rt.admit_remote_decision(&claimed.key()).unwrap(),
+        DecisionAdmit::Held,
+        "the driver keeps a claim that may have run its body"
+    );
+    assert!(rt.remote_decision_waits(&claimed.decision_id));
+    assert!(
+        !rt.apply_remote_decision(verdict.clone()).await.unwrap(),
+        "a verdict whose body ran waits for the release"
+    );
+    assert!(
+        rt.remote_decision_waits(&claimed.decision_id),
+        "the held verdict keeps its decision"
+    );
+
+    rt.resume_queue(FAR, "oncall").unwrap();
+    assert!(
+        rt.apply_remote_decision(verdict).await.unwrap(),
+        "the verdict of the older decider settles after the release"
+    );
+    let state = decide_to_the_end(&mut rt, &mut far, exec).await;
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == &json!(20)),
+        "{state:?}"
+    );
+    assert_eq!(
+        QUADS_OLDER.load(Ordering::SeqCst),
+        before + 1,
+        "the body runs once"
+    );
+    let history = rt.load_history(exec).unwrap();
+    assert_replays("local_older_flow", local_older_flow_info().handler, history).await;
+}
+
 /// Drive `info` on `far` on the real clock. The chain deadline is the
 /// first deadline of the run. Assert that it bounds the local attempt on
 /// the decider. The decider keeps the cut attempt, because the body ran.
@@ -1089,7 +1178,10 @@ async fn assert_the_chain_deadline_bounds_the_remote_attempt(info: &WorkflowInfo
         .expect("the chain deadline must end the remote attempt");
     let local = verdict.cycle.local.as_ref().expect("the local activity");
     assert!(
-        matches!(local.attempts.as_slice(), [cut] if cut.attempt == 1 && cut.result.is_err()),
+        matches!(
+            local.attempts.as_slice(),
+            [cut] if cut.attempt == 1 && cut.result.is_err() && cut.deadline_cut
+        ),
         "the decider keeps the cut attempt: {local:?}"
     );
     assert!(verdict.cycle.ran_a_local_body(), "{verdict:?}");
@@ -1191,6 +1283,7 @@ fn remote_result(task: &autumn_harvest_sqlite::RemoteTask, outcome: Value) -> Re
         deferred_until: None,
         staged_writes: Vec::new(),
         result_cap: None,
+        past_publish_close: false,
     }
 }
 

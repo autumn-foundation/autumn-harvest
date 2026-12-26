@@ -143,9 +143,13 @@ impl SqliteRuntime {
                 .seal_timed_out(exec, fired, now)
                 .map(AttemptEnd::Closed);
         }
+        // The deadline in force has not passed, so a pause moved it past a
+        // cut of the frozen deadline. The cut body has no result, and it
+        // spends no attempt. The next decision runs it again.
         let fresh = recorded
             .attempts
             .iter()
+            .filter(|attempt| !attempt.deadline_cut)
             .filter(|attempt| attempt.attempt > run.failed_attempts)
             .filter(|attempt| attempt.attempt <= run.max_attempts());
         let mut last = AttemptEnd::Done;
@@ -336,8 +340,12 @@ pub(super) enum AttemptEnd {
 /// cannot see a pause. A pause in the body suspends the run deadline, and
 /// the resume moves it. So the driver of the file applies the deadline in
 /// force at the settle. A run past that deadline ends `TIMED_OUT`, and no
-/// result lands. A paused run holds the verdict until its resume. A dropped
-/// attempt would let the next decision run the body again.
+/// result lands. A paused run holds the verdict until its resume.
+///
+/// A body that `deadline_at` cut has no result. Its attempt says so, see
+/// [`RecordedAttempt::deadline_cut`]. When a pause moved the deadline in
+/// force past the cut, the settle commits no attempt for it. A cut is then
+/// no failure of the body, and the next decision runs the body again.
 ///
 /// A completed attempt carries the write ledger entries that it staged,
 /// and the settle stores them. `queue` is the queue of the run. A panic
@@ -372,6 +380,8 @@ pub(super) async fn record_local_attempt(
         )),
         None => None,
     };
+    // The decision deadline binds only when it ends before the own budget.
+    let deadline_budget = left.filter(|left| *left < run.budget());
     let (result, llm_calls, staged_writes) = worker::run_local_attempt(
         exec,
         owner,
@@ -383,8 +393,12 @@ pub(super) async fn record_local_attempt(
         (now(), queue),
     )
     .await;
+    let deadline_cut = deadline_budget.is_some_and(|budget| {
+        result.as_ref().err() == Some(&worker::local_timeout_error(run, budget))
+    });
     recorded.attempts.push(RecordedAttempt {
         attempt,
+        deadline_cut,
         result,
         llm_calls: llm_calls.iter().map(RemoteLlmCall::from).collect(),
         staged_writes: staged_writes

@@ -304,8 +304,10 @@ impl SqliteRuntime {
         });
         let metrics = Arc::clone(&self.metrics);
         let write_ledger = self.write_ledger.clone();
+        let breakers = Arc::clone(&self.breakers);
         let local = worker::RemoteApplyLocal {
             metrics: metrics.as_ref(),
+            breakers: &breakers,
             write_ledger: write_ledger.as_ref(),
         };
         let applied = worker::apply_remote(
@@ -344,6 +346,10 @@ impl SqliteRuntime {
     /// task of a `PAUSED` run, an admitted one too. The resume then moves its
     /// total deadline by the pause span.
     ///
+    /// The total deadline timeout of an admitted claim counts one failure on
+    /// the breaker of this runtime. Its body started, and the serving process
+    /// cannot see the deadline in force.
+    ///
     /// # Errors
     ///
     /// Returns a persistence error.
@@ -362,9 +368,23 @@ impl SqliteRuntime {
         let Some(bound) = worker::passed_bound(&task, now) else {
             return Ok(false);
         };
+        let started = claimed && crate::remote_task::started_at(&tx, &task.task_id)?.is_some();
+        let total = bound == autumn_harvest::TimeoutType::ScheduleToClose;
         worker::finalize_timeout_within_tx(&tx, exec, &task, bound)?;
         tx.commit()?;
         self.history_cache.forget(exec);
+        // A started body ran past the total deadline in force. The breaker
+        // counts that timeout once, as the Postgres timeout enforcer counts
+        // a timeout of a started handler. The late result of the claim then
+        // changes nothing, and the serving process counts nothing for it.
+        if started && total {
+            worker::DriverBreaker {
+                breakers: &self.breakers,
+                metrics: self.metrics.as_ref(),
+                name: &task.name,
+            }
+            .count_failure();
+        }
         Ok(true)
     }
 
