@@ -372,9 +372,9 @@ struct Target<'a> {
 /// Whether the start of `trigger` in the remote settle of `exec` waits for
 /// a registration of its target type.
 ///
-/// A start with no frozen type on a process that does not register the
-/// type has no quota key, no concurrency limit and no run timeout. It never
-/// starts so when the decider could have frozen them, see
+/// A start can have no frozen type, on a process that does not register
+/// the type. It then has no quota key, no concurrency limit and no run
+/// timeout. It never starts so when the decider could have frozen them, see
 /// `FrozenRuns::awaits_type`. The start then waits in the outbox. The relay
 /// starts it once a restart of this process registers the type. An inline
 /// cycle and a cascade close never wait: the registry of this process

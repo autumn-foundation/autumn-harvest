@@ -164,7 +164,7 @@ impl FrozenRuns {
     ///
     /// The decider freezes nothing for a type that it does not register. So
     /// a held pair with no frozen target of its type has no limits on the
-    /// decider either, and it starts at once, as on Postgres. The decider
+    /// decider either. It starts at once, as on Postgres. The decider
     /// also freezes nothing for a trigger whose state no planned close
     /// reaches. Such a pair reads the registry of this process. A cascade
     /// close of another run never waits here.
