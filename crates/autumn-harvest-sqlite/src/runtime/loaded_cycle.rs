@@ -35,7 +35,7 @@ use super::completion::Fire;
 use super::fork::recorded_fork_refusal;
 use super::local_activity::AttemptEnd;
 use super::outcome::RunState;
-use super::remote_decisions::Recorded;
+use super::remote_decisions::{Recorded, open_local_activity};
 use super::run_rows::{FailedRun, retry_plan};
 use super::start_tx::SEALED_STATE;
 use super::support::drive_span_meta;
@@ -229,12 +229,6 @@ impl SqliteRuntime {
         if self.decides_elsewhere(&row.config)? {
             return self.publish_remote_cycle(exec, now, row);
         }
-        // A restarted driver adopts a claimed decision only at its first
-        // market sync. Until then the fence above cannot see that claim. So
-        // no run starts an inline cycle before that sync.
-        if self.remote_decisions.adopting {
-            return Ok(RunState::WaitingDelivery);
-        }
         // A remote decision of the same concurrency key can hold the last
         // slot, see `decision_slots`. The cycle then waits for the next pass.
         if self.workflow_slot_taken(exec, &row.workflow_name)? {
@@ -246,6 +240,14 @@ impl SqliteRuntime {
         // A cached event always came from a committed row, so the cache stays
         // right after a failed or a discarded cycle too.
         let mut loaded = self.history_cache.load(&self.conn, exec)?;
+        // A restarted driver adopts a claimed decision only at its first
+        // market sync. Until then the fence above cannot see that claim.
+        // Only a run with an open local activity can have an admitted body.
+        // So only such a run waits for that sync, and each other run runs.
+        if self.remote_decisions.adopting && open_local_activity(&loaded.events) {
+            self.history_cache.keep(exec, loaded);
+            return Ok(RunState::WaitingDelivery);
+        }
         self.record_first_cycle(exec, &row.workflow_name, row.start_pending)?;
         // The cycle sets the residence again only when its suspension
         // commits. Every other outcome keeps the history alone.
@@ -253,7 +255,9 @@ impl SqliteRuntime {
         let result =
             boxed(|| self.drive_loaded_cycle(exec, now, failure_now, row, &mut loaded, residence))
                 .await;
-        self.close_open_cycle(exec, now, result, loaded)
+        let state = self.close_open_cycle(exec, now, result, loaded)?;
+        self.settle_inline_admission(exec, &state)?;
+        Ok(state)
     }
 
     /// The state of an open run that runs no cycle now, such as a run past
@@ -340,15 +344,7 @@ impl SqliteRuntime {
             }
             other => other,
         };
-        if matches!(
-            result,
-            Ok(RunState::Completed(_)
-                | RunState::Failed(_)
-                | RunState::Cancelled(_)
-                | RunState::Terminated(_)
-                | RunState::TimedOut(_)
-                | RunState::ContinuedAsNew(_))
-        ) {
+        if result.as_ref().is_ok_and(RunState::ends_run) {
             // No drive reads the history of an ended run again.
             self.history_cache.forget(exec);
         } else {

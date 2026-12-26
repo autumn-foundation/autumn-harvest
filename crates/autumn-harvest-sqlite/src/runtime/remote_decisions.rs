@@ -108,7 +108,8 @@ pub(super) struct Decisions {
     /// takes them away after. `None` outside a remote settle.
     pub(super) frozen: Option<crate::frozen::FrozenRuns>,
     /// Whether the first market sync did not adopt the claimed decisions
-    /// yet. Until then each run with a concurrency key waits, see
+    /// yet. Until then each run with a concurrency key waits, and so does
+    /// each run with an open local activity, see
     /// [`SqliteRuntime::expect_decision_adoption`].
     pub(super) adopting: bool,
 }
@@ -470,11 +471,16 @@ impl SqliteRuntime {
         Ok(running)
     }
 
-    /// Drop each waiting or parked decision whose run is no longer live.
+    /// Drop each waiting or parked decision and each admission whose run
+    /// is no longer live.
     fn forget_closed_decisions(&mut self) -> SqliteResult<()> {
         let mut closed = Vec::new();
         let decisions = &self.remote_decisions;
-        let waiting = decisions.outstanding.keys().chain(decisions.parked.keys());
+        let waiting = decisions
+            .outstanding
+            .keys()
+            .chain(decisions.parked.keys())
+            .chain(decisions.admitted.keys());
         for &exec in waiting {
             let live = match store::execution_state(&self.conn, exec) {
                 Ok(state) => crate::pause::is_live(&state),
@@ -495,6 +501,45 @@ impl SqliteRuntime {
     /// run calls it.
     pub(super) fn forget_remote_decision(&mut self, exec: ExecutionId) {
         self.remote_decisions.forget(exec);
+    }
+
+    /// Drop the admission of `exec` after an inline cycle that ended in
+    /// `state`, once history shows its local activity as resolved.
+    ///
+    /// An inline cycle runs an open local activity itself. A returned claim
+    /// or a change of the config can send a run with an admission to such
+    /// a cycle. The admission then holds no body. Without this drop, it
+    /// holds the slot of its key in each later wait of the run, such as a
+    /// timer. A Postgres run in such a wait holds no claimed workflow task.
+    /// An ended run drops its admission at once. A run without an admission
+    /// sends no query.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub(super) fn settle_inline_admission(
+        &mut self,
+        exec: ExecutionId,
+        state: &RunState,
+    ) -> SqliteResult<()> {
+        let Some(activity_id) = self
+            .remote_decisions
+            .admitted
+            .get(&exec)
+            .map(|admission| admission.activity_id)
+        else {
+            return Ok(());
+        };
+        if !state.ends_run() {
+            let loaded = self.history_cache.load(&self.conn, exec)?;
+            let open = local_progress(&loaded.events, activity_id).is_some();
+            self.history_cache.keep(exec, loaded);
+            if open {
+                return Ok(());
+            }
+        }
+        self.remote_decisions.admitted.remove(&exec);
+        Ok(())
     }
 
     /// The cycle of a run that another process decides.
@@ -1935,18 +1980,21 @@ impl SqliteRuntime {
         Ok(DecisionAdmit::Admitted)
     }
 
-    /// Hold each inline cycle, and each run with a concurrency key, until
-    /// the first market sync ends, see
-    /// [`decision_market_synced`](Self::decision_market_synced).
+    /// Hold each run with a concurrency key until the first market sync
+    /// ends, see [`decision_market_synced`](Self::decision_market_synced).
+    /// Hold each inline cycle of a run with an open local activity too.
     ///
     /// A restarted driver holds no decision. A decider can still decide a
     /// decision of its last open, and the market keeps that claim. The
     /// first sync adopts it. Until then the driver knows no slot that the
-    /// claim holds, and no fence of its run. So it runs no inline cycle of
-    /// any run, and publishes no decision of a keyed run. The driver can
-    /// serve the queue of the run now, so an inline cycle could run the
-    /// body of the claim again. A Postgres claim reads the claimed rows of
-    /// the key and takes only a `PENDING` row, so it never needs this wait.
+    /// claim holds, and no fence of its run. So it publishes no decision of
+    /// a keyed run. The driver can serve the queue of the run now. An inline
+    /// cycle could then run the admitted body of the claim again. Only a
+    /// run with an open local activity can carry such a body, so only that
+    /// run runs no inline cycle. Each other run runs at once, also while
+    /// the market cannot be reached. A Postgres claim reads the claimed rows
+    /// of the key and takes only a `PENDING` row, so it never needs this
+    /// wait.
     pub const fn expect_decision_adoption(&mut self) {
         self.remote_decisions.adopting = true;
     }
@@ -2051,6 +2099,27 @@ fn local_progress(events: &[WorkflowEvent], activity_id: ActivityExecId) -> Opti
         }
     }
     scheduled.then_some(failed)
+}
+
+/// Whether `events` show a local activity with a schedule and no result.
+///
+/// Only such a run can carry an admitted body in a remote decision. A
+/// decider runs no other local body, see [`RemoteDecision::admits_local`].
+pub(super) fn open_local_activity(events: &[WorkflowEvent]) -> bool {
+    let mut open = std::collections::HashSet::new();
+    for event in events {
+        match event {
+            WorkflowEvent::LocalActivityScheduled { activity_id, .. } => {
+                open.insert(*activity_id);
+            }
+            WorkflowEvent::LocalActivityCompleted { activity_id, .. }
+            | WorkflowEvent::LocalActivityExhausted { activity_id, .. } => {
+                open.remove(activity_id);
+            }
+            _ => {}
+        }
+    }
+    !open.is_empty()
 }
 
 /// Whether `error` is a fault of the storage, not of the verdict. Such a
