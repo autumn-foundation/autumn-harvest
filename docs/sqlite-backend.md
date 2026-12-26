@@ -697,6 +697,7 @@ match rt.run_until_blocked(exec).await? {
     RunState::Terminated(reason) => println!("terminated: {reason}"),
     RunState::ContinuedAsNew(next) => println!("continued as new; drive {next}"),
     RunState::Paused            => println!("paused; resume it, then drive it again"),
+    RunState::QueueHeld(queue)  => println!("queue `{queue}` is held; drive it after the release"),
     RunState::InProgress        => {} // not returned by run_until_blocked
 }
 
