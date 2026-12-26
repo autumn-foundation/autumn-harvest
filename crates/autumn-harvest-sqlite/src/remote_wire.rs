@@ -362,14 +362,20 @@ pub fn open_cycle(codecs: &PayloadCodecs, mut cycle: WireCycle) -> WireCycle {
 /// text, so it never goes on the wire.
 fn failed_cycle(mut cycle: WireCycle, step: &str, error: &HarvestError) -> WireCycle {
     let kind = autumn_harvest::codec_rotation::sweep_error_kind(error);
-    if !cycle.ran_a_local_body() {
-        return WireCycle::task_failed(format!("the remote decision could not be {step}: {kind}"));
-    }
-    // The prefix is the text of the Postgres codec error, so the failed run
-    // reads as it reads on Postgres.
-    let (_, local) = cycle.take_recorded();
-    WireCycle::unsealed(
-        format!("payload codec failure: the remote decision could not be {step}: {kind}"),
-        local,
-    )
+    // A frozen policy holds no payload, so it keeps no plaintext. The
+    // failed task can still close the run, and its triggers read it.
+    let types = cycle.take_target_types();
+    let mut failed = if cycle.ran_a_local_body() {
+        // The prefix is the text of the Postgres codec error, so the failed
+        // run reads as it reads on Postgres.
+        let (_, local) = cycle.take_recorded();
+        WireCycle::unsealed(
+            format!("payload codec failure: the remote decision could not be {step}: {kind}"),
+            local,
+        )
+    } else {
+        WireCycle::task_failed(format!("the remote decision could not be {step}: {kind}"))
+    };
+    failed.target_types = types;
+    failed
 }

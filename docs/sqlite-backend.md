@@ -1169,10 +1169,24 @@ check, the gate owner, the input cap, the timeouts, the keys and the quota
 caps. A deferred fire keeps the frozen type on its outbox row, so the relay
 starts the target with it. A verdict of an older decider carries no target,
 so its fires read the registry of the driver. So does a cascade close of
-another run, and a close that the decider did not plan. Such a close has
-another state or another error, such as a history cap failure. Each target
-keeps the planned error, so a frozen key never applies to the input of
-another error. Each target also keeps the digest of the planned input. A
+another run. A close that the decider did not plan has another state or
+another error, such as a history cap failure. Each target keeps the planned
+error, so a frozen key never applies to the input of another error. The
+verdict also carries the policy of each target type of the held triggers
+that the decider registers, with no state and no input. That policy holds
+the timeouts, the retry policy, the owner, the input cap, the quota caps,
+the concurrency limit, the key expressions and the input schema. A fire
+that no frozen target matches reads it before the registry of the driver.
+It resolves the keys of its own input with the key expressions of the
+decider. So a trigger whose state no planned close reaches starts with the
+declared values of the decider, for example a `FAILED` trigger of a body
+that completed and then reached the history cap of the driver. Each
+verdict of a failed task carries that policy too. That is a body that passed
+the workflow task budget, a verdict that did not seal, and a decision whose
+targets did not resolve. A cut at the strike threshold, a pending cancel and
+a run whose local body ran can each close the run on such a verdict. A cut
+of a stalled claim has no verdict, so its close reads the registry of the
+driver. Each target also keeps the digest of the planned input. A
 trigger whose mapping changed before the settle plans another input. Its
 fire keeps the frozen owner, timeouts, retry policy, caps and limits. Only
 the keys depend on the input, so the fire resolves them with the key
@@ -1185,8 +1199,8 @@ after the publish. The decider then froze nothing for that target. A fire
 with no frozen type, on a driver that does not register the type, has no
 quota key, no concurrency limit and no run timeout. It never starts so when
 the decider could have frozen them. That is so when the decision did not
-hold the pair of the trigger and its target type. It is also so when the
-decider froze a target of that type for another close. Such a fire resolves
+hold the pair of the trigger and its target type. It is also so when a
+decider of an older build froze a target of that type for another close. Such a fire resolves
 its pair once, and its start waits in the outbox with the `awaits_type`
 mark. The relay backs off until a restart of the driver registers the type.
 It then starts the target with the limits and the input cap of that
@@ -1198,15 +1212,13 @@ terminal. The wait ends after 10 minutes. A driver can never register
 the type, for example when only a far worker of another queue serves it.
 So after the wait the relay starts the target with no declared values and
 no schema check, as a Postgres worker starts a type that it does not
-register. A pair that the
-decision held, with no frozen target of its type, starts at once in the
-same way. The decider freezes nothing for a type that it does not
-register. It also freezes nothing for a trigger whose state no planned
-close reaches, whether or not it registers the type. The verdict does not
-name the registered types of the decider, so the driver cannot tell the
-two cases apart. Such a target starts with no quota key, no concurrency
-limit and no run timeout. This is a known gap of the remote settle. An inline cycle and a cascade close read
-the registry of the driver too, as on Postgres. A target that a
+register. A pair that the decision held, with no frozen target and no
+frozen policy of its type, starts at once in the same way. The decider
+then does not register the type, so no process has limits for it. A
+verdict of an older decider carries no policy of a type. A held pair of
+such a verdict also starts at once when no frozen target of its type
+matches. An inline cycle and a cascade close read the registry of the
+driver too, as on Postgres. A target that a
 decider of an older build froze has no digest. Its frozen keys apply as
 they did on that build, also to the input of a changed mapping. A cancel seal counts a
 task row with frozen defaults as a registered activity, so it records

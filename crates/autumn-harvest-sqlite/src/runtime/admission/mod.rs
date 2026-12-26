@@ -166,9 +166,61 @@ impl AdmissionPolicy {
         Some(policy)
     }
 
-    /// The concurrency and quota keys of a run with `input`.
+    /// The key expressions of this policy.
+    pub(super) fn key_exprs(&self) -> KeyExprs<'static> {
+        KeyExprs {
+            concurrency: self.concurrency.map(|p| (p.key_expr, p.limit)),
+            // A policy with run LLM caps only does not use the key, so its
+            // key cannot refuse a start. The Postgres start skips it the
+            // same way.
+            quota: self
+                .quota
+                .filter(autumn_harvest::quota::QuotaPolicy::uses_key)
+                .map(|p| p.key_expr),
+            batch: self.batch.is_some(),
+        }
+    }
+
+    /// The concurrency and quota keys of a run with `input`, see
+    /// [`KeyExprs::run_keys`].
     ///
-    /// A quota policy with run LLM caps only gives no quota key.
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::PayloadTooLarge`] for a quota key over
+    /// [`MAX_QUOTA_KEY_BYTES`](autumn_harvest::quota::MAX_QUOTA_KEY_BYTES).
+    pub(super) fn run_keys(&self, input: &Value) -> SqliteResult<RunKeys> {
+        self.key_exprs().run_keys(input)
+    }
+
+    /// The keys of a run with `input`, or the refusal of its quota key, see
+    /// [`KeyExprs::frozen_keys`].
+    ///
+    /// # Errors
+    ///
+    /// Returns any error of [`run_keys`](Self::run_keys) other than the
+    /// refusal of the quota key.
+    pub(super) fn frozen_keys(
+        &self,
+        input: &Value,
+    ) -> SqliteResult<(RunKeys, Option<FrozenKeyRefusal>)> {
+        self.key_exprs().frozen_keys(input)
+    }
+}
+
+/// The key expressions of a policy. A registered policy and the frozen
+/// policy of a target type resolve their keys with the same rule.
+#[derive(Debug, Clone, Copy, Default)]
+pub(in crate::runtime) struct KeyExprs<'a> {
+    /// The concurrency key expression and the limit of the type.
+    pub(in crate::runtime) concurrency: Option<(&'a str, u32)>,
+    /// The quota key expression of a quota that uses its key.
+    pub(in crate::runtime) quota: Option<&'a str>,
+    /// Whether the type batches its starts.
+    pub(in crate::runtime) batch: bool,
+}
+
+impl KeyExprs<'_> {
+    /// The concurrency and quota keys of a run with `input`.
     ///
     /// A type with a batch policy takes a JSON array of payloads. Its keys
     /// resolve against the first payload. On Postgres the first admission
@@ -178,22 +230,17 @@ impl AdmissionPolicy {
     ///
     /// Returns [`SqliteError::PayloadTooLarge`] for a quota key over
     /// [`MAX_QUOTA_KEY_BYTES`](autumn_harvest::quota::MAX_QUOTA_KEY_BYTES).
-    pub(super) fn run_keys(&self, input: &Value) -> SqliteResult<RunKeys> {
+    pub(in crate::runtime) fn run_keys(self, input: &Value) -> SqliteResult<RunKeys> {
         let input = match input {
-            Value::Array(payloads) if self.batch.is_some() => {
-                payloads.first().unwrap_or(&Value::Null)
-            }
+            Value::Array(payloads) if self.batch => payloads.first().unwrap_or(&Value::Null),
             _ => input,
         };
         let concurrency = self
             .concurrency
-            .and_then(|p| concurrency::resolve_concurrency_key(p.key_expr, input));
-        // A policy with run LLM caps only does not use the key, so its key
-        // cannot refuse a start. The Postgres start skips it the same way.
+            .and_then(|(expr, _)| concurrency::resolve_concurrency_key(expr, input));
         let quota = self
             .quota
-            .filter(autumn_harvest::quota::QuotaPolicy::uses_key)
-            .and_then(|p| autumn_harvest::quota::resolve_quota_key(p.key_expr, input));
+            .and_then(|expr| autumn_harvest::quota::resolve_quota_key(expr, input));
         if let Some(key) = &quota
             && let Some(observed) = autumn_harvest::quota::quota_key_over_cap(key)
         {
@@ -205,7 +252,7 @@ impl AdmissionPolicy {
         let concurrency_limit = self
             .concurrency
             .filter(|_| concurrency.is_some())
-            .map(|policy| policy.limit);
+            .map(|(_, limit)| limit);
         Ok(RunKeys {
             concurrency,
             concurrency_limit,
@@ -223,8 +270,8 @@ impl AdmissionPolicy {
     ///
     /// Returns any error of [`run_keys`](Self::run_keys) other than the
     /// refusal of the quota key.
-    pub(super) fn frozen_keys(
-        &self,
+    pub(in crate::runtime) fn frozen_keys(
+        self,
         input: &Value,
     ) -> SqliteResult<(RunKeys, Option<FrozenKeyRefusal>)> {
         match self.run_keys(input) {

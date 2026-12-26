@@ -29,7 +29,8 @@
 //! A run that a remote verdict closes fires with the target types of the
 //! decider. The schema check, the gate owner, the input cap, the start and
 //! the outbox row read the frozen target first, see `frozen_or`. A fire
-//! with no frozen target reads the registry of this process. The frozen
+//! with no frozen target reads the frozen policy of its target type. Only
+//! a fire with neither reads the registry of this process. The frozen
 //! keys apply only to the input that the decider planned, see
 //! [`target_keys`]. A fire of another input waits in the outbox when this
 //! process has no key expression for it.
@@ -250,17 +251,19 @@ fn evaluate(
                 (state, source.error.as_deref()),
             )
         });
-        let schema = || {
-            frozen.map_or_else(
-                || {
-                    effects
-                        .infos
-                        .get(&trigger.target_workflow_name)
-                        .and_then(|info| info.input_schema)
-                        .map(|schema| schema())
-                },
-                |target| target.input_schema.clone(),
-            )
+        // The frozen policy of the type holds for a close with no frozen
+        // target, such as a close that the decider did not plan.
+        let typed = effects
+            .frozen
+            .and_then(|runs| runs.target_type(exec, &trigger.target_workflow_name));
+        let schema = || match (frozen, typed) {
+            (Some(target), _) => target.input_schema.clone(),
+            (None, Some(ty)) => ty.input_schema.clone(),
+            (None, None) => effects
+                .infos
+                .get(&trigger.target_workflow_name)
+                .and_then(|info| info.input_schema)
+                .map(|schema| schema()),
         };
         match plan_trigger_fire(trigger, state, source.output.as_ref(), &fire_source, schema) {
             FirePlan::Skip { reason } => reason.record(effects.metrics, &trigger.id.to_string()),
@@ -278,6 +281,11 @@ fn evaluate(
                 // The frozen type applies to each input. Only its keys
                 // depend on the planned input, see `target_keys`.
                 let frozen = frozen.and_then(|target| target.run.as_ref());
+                let thawed = match (frozen, typed) {
+                    (None, Some(ty)) => Some(thawed_type(ty, &input)?),
+                    _ => None,
+                };
+                let frozen = frozen.or(thawed.as_ref());
                 let target = Target {
                     trigger,
                     workflow_id: &target_workflow_id,
@@ -392,6 +400,38 @@ fn awaits_type(
             .frozen
             .is_some_and(|runs| runs.awaits_type(exec, trigger.id, name))
         && effects.policies.get(name).is_none()
+}
+
+/// The frozen type of a target run of the frozen policy `ty` with `input`.
+///
+/// The keys resolve with the key expressions of the decider, with the
+/// shared rule of a registered policy. The digest names `input`, so the
+/// keys apply to this input only, see [`FrozenRun::planned_for`].
+///
+/// # Errors
+///
+/// Returns an error of the key resolution other than a refused quota key.
+/// A refused key is frozen, so the start fails with it.
+fn thawed_type(
+    ty: &crate::remote_decision::FrozenTargetType,
+    input: &Value,
+) -> SqliteResult<FrozenRun> {
+    let exprs = super::admission::KeyExprs {
+        concurrency: ty
+            .concurrency_key_expr
+            .as_deref()
+            .zip(ty.policy.concurrency.map(|policy| policy.limit)),
+        quota: ty.quota_key_expr.as_deref(),
+        batch: ty.batch,
+    };
+    let (keys, quota_key_refusal) = exprs.frozen_keys(input)?;
+    Ok(FrozenRun {
+        concurrency_key: keys.concurrency,
+        quota_key: keys.quota,
+        quota_key_refusal,
+        input_digest: Some(Value::String(crate::remote_decision::input_digest(input))),
+        ..ty.policy.clone()
+    })
 }
 
 /// The policy of a target run of `name`: the type that a remote verdict

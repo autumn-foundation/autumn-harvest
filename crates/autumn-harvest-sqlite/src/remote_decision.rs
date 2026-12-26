@@ -354,6 +354,14 @@ pub struct WireCycle {
     /// none.
     #[serde(default)]
     pub targets: Vec<FrozenTarget>,
+    /// The policy of each target type of the triggers that the decision
+    /// held, as the serving process registers it, with no state. The
+    /// driver reads it for a fire that no target of [`Self::targets`]
+    /// matches, see [`FrozenTargetType`]. A cut and a failed task carry it
+    /// too, because each can close the run. A verdict of an older process
+    /// has none.
+    #[serde(default)]
+    pub target_types: Vec<FrozenTargetType>,
 }
 
 /// The target of one completion trigger, as the deciding process
@@ -386,6 +394,36 @@ pub struct FrozenTarget {
     /// input. `None` when the plan of the decider starts no target.
     #[serde(default)]
     pub run: Option<FrozenRun>,
+}
+
+/// The policy of one target type, as the deciding process registers it.
+///
+/// A [`FrozenTarget`] holds for one planned close only. The settle can
+/// seal a close that the decider did not plan, such as a history cap
+/// failure. A trigger can also fire for a state that no planned close
+/// reaches. So the decider also freezes each registered target type of
+/// the held triggers, with no state and no input. The driver then resolves
+/// the keys of its own input with the key expressions of this type. So a
+/// target never starts with no quota key, no concurrency limit and no run
+/// timeout when the decider registers its type.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FrozenTargetType {
+    /// The policy of the type, with no resolved key and no input digest.
+    pub policy: FrozenRun,
+    /// The concurrency key expression. `None` for a type with no limit.
+    #[serde(default)]
+    pub concurrency_key_expr: Option<String>,
+    /// The quota key expression. `None` for a type whose quota uses no
+    /// key, or a type with no quota.
+    #[serde(default)]
+    pub quota_key_expr: Option<String>,
+    /// Whether the type batches its starts. Its keys then resolve against
+    /// the first payload of the input array.
+    #[serde(default)]
+    pub batch: bool,
+    /// The input schema of the type. `None` for a type with no schema.
+    #[serde(default)]
+    pub input_schema: Option<Value>,
 }
 
 /// The quota of the type of a run, as the deciding process registers it.
@@ -745,6 +783,7 @@ impl WireCycle {
             run_quota: None,
             seal_failed: false,
             targets: Vec::new(),
+            target_types: Vec::new(),
         })
     }
 
@@ -762,6 +801,7 @@ impl WireCycle {
             run_quota: None,
             seal_failed: false,
             targets: Vec::new(),
+            target_types: Vec::new(),
         }
     }
 
@@ -889,6 +929,13 @@ impl WireCycle {
     #[must_use]
     pub fn take_targets(&mut self) -> Vec<FrozenTarget> {
         std::mem::take(&mut self.targets)
+    }
+
+    /// Take the frozen policy of each target type of this cycle.
+    /// [`into_core`](Self::into_core) drops them.
+    #[must_use]
+    pub fn take_target_types(&mut self) -> Vec<FrozenTargetType> {
+        std::mem::take(&mut self.target_types)
     }
 
     /// The core outcome and the pending commands.

@@ -12,9 +12,11 @@
 //! registration. The wait has a bound. After it, the relay starts the
 //! target with no declared values and no schema, as a Postgres worker does.
 //!
-//! The decider can also freeze the type for one close of a trigger, and
-//! the settle seals another close, such as a history cap failure. That fire
-//! waits in the same way.
+//! The decider can also plan one close, and the settle seals another, such
+//! as a history cap failure. No frozen target then matches the fire. The
+//! verdict also carries the policy of each target type that the decider
+//! registers, with no state. So such a fire starts at once with the
+//! declared values of the decider, and never waits.
 //!
 //! A trigger that the decision held, with a target type that neither
 //! process registers, starts at once with no declared values. The Postgres
@@ -223,14 +225,16 @@ async fn a_trigger_retargeted_after_the_publish_waits_for_the_target_type() {
 }
 
 // A history cap failure is a close that the decider did not plan, so it
-// froze no run for it. The decider registers the target type, so the fire
-// waits until the driver registers it too. The relay then takes the key of
-// the error that the run stores.
+// froze no run for it. The decider registers the target type, so the
+// verdict carries the policy of that type with no state. The fire starts
+// the target at once, though the driver lacks the type. Its quota key
+// comes from the key expression of the decider and the error that the run
+// stores.
 #[tokio::test]
-async fn a_history_cap_failure_waits_for_a_type_that_only_the_decider_registers() {
+async fn a_history_cap_failure_starts_a_type_that_only_the_decider_registers() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("late_capped.db");
-    let (mut rt, clock) = driver(&path);
+    let (mut rt, _clock) = driver(&path);
     rt.register_workflow(&tf_failing_info());
     let mut far = late_decider();
     far.register_workflow(&tf_failing_info());
@@ -243,23 +247,48 @@ async fn a_history_cap_failure_waits_for_a_type_that_only_the_decider_registers(
     rt.set_history_event_hard_cap(Some(1));
     drive_until_closed(&mut rt, &mut far, &path, source).await;
     assert_eq!(run_state(&path, source), "FAILED");
-    assert!(
-        super::target_of(&path, id, source).is_none(),
-        "the target never starts with no quota key"
-    );
-    assert_eq!(outbox_rows(&path), 1, "the fire waits in the outbox");
-    clock.advance(10_000);
-    rt.poll_once().await.unwrap();
-    assert_eq!(outbox_rows(&path), 1, "the driver still lacks the type");
-
-    rt.register_workflow(&tf_error_target_info());
-    relay_until_empty(&mut rt, &clock, &path).await;
+    assert_eq!(outbox_rows(&path), 0, "nothing waits");
     let error = run_error(&path, source).expect("the run stores its error");
-    let target = super::target_of(&path, id, source).expect("the relay starts the target");
+    let target = super::target_of(&path, id, source).expect("the fire starts the target");
     assert_eq!(
         target.quota_key.as_deref(),
         Some(error.as_str()),
-        "{target:?}"
+        "the target never starts with no quota key: {target:?}"
+    );
+}
+
+// A trigger that fires on `FAILED` only, on a source whose body completes.
+// The decider plans the `COMPLETED` close, so it freezes no target of the
+// trigger. The driver then reaches its history cap and seals `FAILED`. The
+// verdict also carries the policy of each target type that the decider
+// registers, with no state. So the fire starts the target at once with the
+// declared quota key, concurrency limit and run timeout, though the driver
+// lacks the type.
+//
+// A Postgres worker reads the triggers and writes the terminal in the
+// transaction of its decision, with its own registry. So it has no such
+// window, and this test has no Postgres twin.
+#[tokio::test]
+async fn a_history_cap_failure_of_a_completed_body_starts_the_target_with_the_declared_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("late_capped_completed.db");
+    let (mut rt, _clock) = driver(&path);
+    let mut far = late_decider();
+    let id = Uuid::new_v4();
+    let trigger = late_trigger(id, "tf_late_target").with_terminal_states(vec![
+        autumn_harvest::completion_trigger::TerminalState::Failed,
+    ]);
+    rt.put_completion_trigger(&trigger).unwrap();
+    let source = start_source(&mut rt, json!({ "tenant": "a" }));
+    rt.set_history_event_hard_cap(Some(1));
+    drive_until_closed(&mut rt, &mut far, &path, source).await;
+
+    assert_eq!(run_state(&path, source), "FAILED");
+    assert_eq!(outbox_rows(&path), 0, "nothing waits");
+    assert_eq!(
+        started(&path, id, source),
+        Some(declared_facts()),
+        "the target never starts with no quota key, no concurrency limit and no run timeout"
     );
 }
 

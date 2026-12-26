@@ -308,8 +308,23 @@ impl WorkflowPolicy {
         input: &Value,
     ) -> SqliteResult<crate::remote_decision::FrozenRun> {
         let (keys, quota_key_refusal) = self.admission.frozen_keys(input)?;
+        let mut run = self.frozen_policy(child_id, workflow_name);
+        run.concurrency_key = keys.concurrency;
+        run.quota_key = keys.quota;
+        run.quota_key_refusal = quota_key_refusal;
+        run.input_digest = Some(Value::String(crate::remote_decision::input_digest(input)));
+        Ok(run)
+    }
+
+    /// The frozen form of this policy with no input: no resolved key, no
+    /// refusal and no input digest.
+    fn frozen_policy(
+        &self,
+        child_id: Option<autumn_harvest::ExecutionId>,
+        workflow_name: &str,
+    ) -> crate::remote_decision::FrozenRun {
         let millis = |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
-        Ok(crate::remote_decision::FrozenRun {
+        crate::remote_decision::FrozenRun {
             child_id,
             workflow_name: workflow_name.to_owned(),
             execution_timeout_ms: self.execution_timeout.map(millis),
@@ -317,14 +332,14 @@ impl WorkflowPolicy {
             retry_policy: self.retry_policy.clone(),
             sla_ms: self.sla.map(millis),
             max_input_bytes: self.admission.max_input_bytes,
-            concurrency_key: keys.concurrency,
-            quota_key: keys.quota,
+            concurrency_key: None,
+            quota_key: None,
             quota: self
                 .admission
                 .quota
                 .as_ref()
                 .map(crate::remote_decision::FrozenQuota::of),
-            quota_key_refusal,
+            quota_key_refusal: None,
             owner: self.admission.owner.map(str::to_owned),
             concurrency: self.admission.concurrency.map(|policy| {
                 crate::remote_decision::FrozenConcurrency {
@@ -332,8 +347,27 @@ impl WorkflowPolicy {
                     on_conflict: policy.on_conflict,
                 }
             }),
-            input_digest: Some(Value::String(crate::remote_decision::input_digest(input))),
-        })
+            input_digest: None,
+        }
+    }
+
+    /// The frozen policy of the target type `workflow_name`, with no state
+    /// and no input. It keeps the key expressions, so the driver resolves
+    /// the keys of the input that it plans. `input_schema` is the schema
+    /// of the type.
+    pub(super) fn freeze_type(
+        &self,
+        workflow_name: &str,
+        input_schema: Option<Value>,
+    ) -> crate::remote_decision::FrozenTargetType {
+        let exprs = self.admission.key_exprs();
+        crate::remote_decision::FrozenTargetType {
+            policy: self.frozen_policy(None, workflow_name),
+            concurrency_key_expr: exprs.concurrency.map(|(expr, _)| expr.to_owned()),
+            quota_key_expr: exprs.quota.map(str::to_owned),
+            batch: exprs.batch,
+            input_schema,
+        }
     }
 
     /// The policy that `run` froze. Its admission holds the quota caps, the
