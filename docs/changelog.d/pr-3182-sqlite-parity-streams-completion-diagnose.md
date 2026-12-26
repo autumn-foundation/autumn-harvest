@@ -3377,15 +3377,13 @@ type. Such a start waits in the outbox with the new `awaits_type` mark.
 The relay backs off until the driver registers the type, then starts the
 target with its quota key, concurrency limit and run timeout. The same
 rule holds for a close that the decider did not plan, such as a history cap
-failure, when the decider froze the type for another close of the trigger.
+failure, when a decider of an older build froze the type for another close
+of the trigger.
 The wait ends after 10 minutes, because a driver can never register the
 type. The relay then starts the target with no declared values, as a
 Postgres worker starts a type that it does not register. A trigger that the
 decision held, with no frozen target of its type, starts at once in the
-same way. The verdict does not name the registered types of the decider.
-So a held trigger whose state no planned close reaches also starts with no
-declared values, whether or not the decider registers the type. The tests are
-in `remote_frozen_triggers::late`. The Postgres
+same way. The tests are in `remote_frozen_triggers::late`. The Postgres
 twin is
 `run_defaults_start_paths_tests::an_inline_target_of_a_type_the_worker_does_not_register_takes_no_declared_values`.
 
@@ -3415,3 +3413,21 @@ activity keeps its own attempt budget. The new SQLite tests are
 and `inline_close_pause::no_pause_lands_in_an_inline_local_body`. The
 Postgres twin is
 `pause_tests::a_local_attempt_in_a_pause_past_the_run_deadline_is_kept`.
+
+A remote verdict now carries the policy of each target type of the held
+completion triggers that the decider registers, with no state and no
+input. Before, the decider froze a target only for a close that it
+planned. A trigger whose state no planned close reaches had none, for
+example a `FAILED` trigger of a body that completed and then reached the
+history cap of the driver. A driver that lacked the type then started the
+target with no quota key, no concurrency limit and no run timeout. The fire
+now reads the frozen policy when no frozen target matches. It resolves the
+keys of its input with the key expressions of the decider, through the
+shared rule of a registered policy, and checks the input with the schema of
+the decider. A history cap failure of a failed body now starts its target
+at once with that policy too, and no longer waits in the outbox. The new
+field `target_types` has a serde default, so a verdict of an older decider
+still parses and reads the registry of the driver. A Postgres worker writes
+the terminal with its own registry, so it has no such window. The tests
+are `remote_frozen_triggers::late::a_history_cap_failure_of_a_completed_body_starts_the_target_with_the_declared_values`
+and `remote_frozen_triggers::late::a_history_cap_failure_starts_a_type_that_only_the_decider_registers`.

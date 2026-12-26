@@ -19,7 +19,8 @@ use crate::history_cache::LoadedHistory;
 use crate::history_cap::CapCheck;
 use crate::remote_decision::{
     AdmittedLocal, DecisionAdmit, FrozenActivity, FrozenQuota, FrozenRun, FrozenRunQuota,
-    FrozenTarget, RecordedLocal, RemoteDecision, RemoteVerdict, WireCycle, WireOutcome,
+    FrozenTarget, FrozenTargetType, RecordedLocal, RemoteDecision, RemoteVerdict, WireCycle,
+    WireOutcome,
 };
 use crate::remote_task::{RemoteKey, RemoteRunning};
 use crate::remote_wire;
@@ -927,6 +928,7 @@ impl SqliteRuntime {
             }
         };
         wire.targets = targets;
+        wire.target_types = self.frozen_target_types(decision);
         if let Some(run) = local {
             wire.local = Some(boxed(|| self.run_remote_local(decided, run)).await);
         }
@@ -947,7 +949,47 @@ impl SqliteRuntime {
         let targets = self.frozen_targets(decision, &outcome).unwrap_or_default();
         let mut wire = WireCycle::task_failed(error);
         wire.targets = targets;
+        wire.target_types = self.frozen_target_types(decision);
         wire
+    }
+
+    /// The frozen policy of each target type of the triggers of `decision`
+    /// that this process registers, with no state and no input.
+    ///
+    /// The settle can seal a close that no frozen target plans, such as a
+    /// history cap failure. A trigger of another state then has no frozen
+    /// target. The driver reads this policy for such a fire, and resolves
+    /// the keys of its input with the key expressions of the policy.
+    fn frozen_target_types(&self, decision: &RemoteDecision) -> Vec<FrozenTargetType> {
+        let mut types: Vec<FrozenTargetType> = Vec::new();
+        for trigger in &decision.triggers {
+            let name = trigger.target_workflow_name.as_str();
+            if types.iter().any(|ty| ty.policy.workflow_name == name) {
+                continue;
+            }
+            if let Some((policy, input_schema)) = self.target_registration(name) {
+                types.push(policy.freeze_type(name, input_schema));
+            }
+        }
+        types
+    }
+
+    /// The policy and the input schema of the target type `name`. `None`
+    /// for a type that this process does not register, or for a DAG.
+    fn target_registration(
+        &self,
+        name: &str,
+    ) -> Option<(super::spec::WorkflowPolicy, Option<Value>)> {
+        let policy = self.workflow_policies.get(name)?;
+        if !self.workflows.contains_key(name) || self.dags.contains_key(name) {
+            return None;
+        }
+        let input_schema = self
+            .workflow_infos
+            .get(name)
+            .and_then(|info| info.input_schema)
+            .map(|schema| schema());
+        Some((policy, input_schema))
     }
 
     /// The frozen target of each trigger of `decision` for each close that
@@ -1010,17 +1052,9 @@ impl SqliteRuntime {
             for trigger in &decision.triggers {
                 let name = trigger.target_workflow_name.as_str();
                 // A type that this process does not register has nothing to freeze.
-                let Some(policy) = self.workflow_policies.get(name) else {
+                let Some((policy, input_schema)) = self.target_registration(name) else {
                     continue;
                 };
-                if !self.workflows.contains_key(name) || self.dags.contains_key(name) {
-                    continue;
-                }
-                let input_schema = self
-                    .workflow_infos
-                    .get(name)
-                    .and_then(|info| info.input_schema)
-                    .map(|schema| schema());
                 let plan = plan_trigger_fire(trigger, close.state, close.output, &source, || {
                     input_schema.clone()
                 });
@@ -1309,7 +1343,8 @@ impl SqliteRuntime {
             .iter()
             .map(|trigger| (trigger.id, trigger.target_workflow_name.clone()));
         let frozen =
-            crate::frozen::FrozenRuns::of(exec, (cycle.take_runs(), cycle.take_targets()), held);
+            crate::frozen::FrozenRuns::of(exec, (cycle.take_runs(), cycle.take_targets()), held)
+                .with_types(cycle.take_target_types());
         self.remote_decisions.frozen = Some(frozen);
         let result = boxed(|| self.settle_remote(outstanding, cycle, &failure_now)).await;
         let applied = matches!(result, Ok(Some(_)));

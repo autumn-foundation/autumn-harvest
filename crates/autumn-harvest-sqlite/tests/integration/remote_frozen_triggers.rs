@@ -256,14 +256,17 @@ async fn drive_until_closed(
     drive_until_closed_with(rt, far, path, exec, |verdict| verdict).await;
 }
 
-/// The verdict of a decider of an older build: it freezes no target.
+/// The verdict of a decider of an older build: it freezes no target and no
+/// target type.
 fn older_decider(verdict: RemoteVerdict) -> RemoteVerdict {
     let mut wire = serde_json::to_value(verdict).unwrap();
-    wire["cycle"]
-        .as_object_mut()
-        .unwrap()
+    let cycle = wire["cycle"].as_object_mut().unwrap();
+    cycle
         .remove("targets")
         .expect("the newer decider freezes the targets");
+    cycle
+        .remove("target_types")
+        .expect("the newer decider freezes the target types");
     serde_json::from_value(wire).unwrap()
 }
 

@@ -26,7 +26,7 @@ use autumn_harvest::ExecutionId;
 use autumn_harvest::completion_trigger::TerminalState;
 use uuid::Uuid;
 
-use crate::remote_decision::{FrozenRun, FrozenTarget};
+use crate::remote_decision::{FrozenRun, FrozenTarget, FrozenTargetType};
 
 /// The frozen value, or the value of the local registry when the frozen
 /// data lacks it.
@@ -58,6 +58,9 @@ pub struct FrozenRuns {
     /// Each pair of a trigger id and a target type that the decision held.
     /// The decider froze a target only for such a pair.
     held: HashSet<(Uuid, String)>,
+    /// The frozen policy of each target type that the decider registers,
+    /// by the type name. It holds for each close and each state.
+    types: HashMap<String, FrozenTargetType>,
 }
 
 impl FrozenRuns {
@@ -93,6 +96,17 @@ impl FrozenRuns {
         frozen
     }
 
+    /// These frozen runs with the frozen policy of each target type of the
+    /// verdict, see [`FrozenTargetType`].
+    #[must_use]
+    pub fn with_types(mut self, types: Vec<FrozenTargetType>) -> Self {
+        self.types = types
+            .into_iter()
+            .map(|ty| (ty.policy.workflow_name.clone(), ty))
+            .collect();
+        self
+    }
+
     /// The frozen type of the child `child` of the type `workflow_name`.
     /// `None` when the verdict froze no such child.
     #[must_use]
@@ -119,9 +133,10 @@ impl FrozenRuns {
     /// decider did not plan: another state, or another error. The decider
     /// plans each close that the settle can seal before it reads the store,
     /// see `sealed_close`. A history cap failure is no such close, whether
-    /// the cycle completed or failed. The frozen keys come from the planned input, so they never
-    /// apply to the input of another error. A frozen target of another type
-    /// reads none too.
+    /// the cycle completed or failed. The frozen keys come from the planned
+    /// input, so they never apply to the input of another error. A frozen
+    /// target of another type reads none too. Such a fire reads the frozen
+    /// policy of its type, see [`Self::target_type`].
     ///
     /// The target type keeps the schema of the decider for the plan of the
     /// driver. The frozen keys apply only to the input that the decider
@@ -147,6 +162,22 @@ impl FrozenRuns {
         })
     }
 
+    /// The frozen policy of the target type `target_name` for a close of
+    /// `exec`. `None` when the decider does not register the type, or for a
+    /// cascade close of another run.
+    ///
+    /// The policy holds no state and no input. So it applies to a close
+    /// that the decider did not plan, and to a trigger whose state no
+    /// planned close reaches. The fire resolves the keys of its own input
+    /// with the key expressions of the policy.
+    #[must_use]
+    pub fn target_type(&self, exec: ExecutionId, target_name: &str) -> Option<&FrozenTargetType> {
+        if self.exec != Some(exec) {
+            return None;
+        }
+        self.types.get(target_name)
+    }
+
     /// Whether the start of `target_name` by the trigger `trigger` of the
     /// run `exec` waits for a registration of its type.
     ///
@@ -159,17 +190,18 @@ impl FrozenRuns {
     ///   or changed its target type after the publish, so the decider never
     ///   saw it.
     /// - The decider froze a target of the type for another close or
-    ///   another trigger. So it registers the type, and this close is one
-    ///   that it did not plan.
+    ///   another trigger, and no policy of the type. So it registers the
+    ///   type, and this close is one that it did not plan. Only a decider
+    ///   of an older build sends no policy of a type.
     ///
-    /// The decider freezes nothing for a type that it does not register. It
-    /// also freezes nothing for a trigger whose state no planned close
-    /// reaches, whether or not it registers the type. The verdict does not name
-    /// the registered types of the decider. So a held pair with no frozen
-    /// target of its type cannot tell the two cases apart. It starts at once
-    /// with the registry of this process, as on Postgres. The relay ends
-    /// each wait after a grace. A cascade close of another run never waits
-    /// here.
+    /// A decider of this build also freezes the policy of each registered
+    /// target type of the held pairs, see [`Self::target_type`]. A start
+    /// of such a type has a frozen type, so it never asks here. A held pair
+    /// with no frozen policy of its type then has a target type that the
+    /// decider does not register. It starts at once with the registry of
+    /// this process, as on Postgres. So does a held pair of a verdict of an
+    /// older decider with no frozen target of its type. The relay ends each
+    /// wait after a grace. A cascade close of another run never waits here.
     #[must_use]
     pub fn awaits_type(&self, exec: ExecutionId, trigger: Uuid, target_name: &str) -> bool {
         if self.exec != Some(exec) {
