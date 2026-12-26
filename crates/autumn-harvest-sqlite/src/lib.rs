@@ -1172,6 +1172,7 @@ pub use crate::auth::{
     StoredToken, insert_audit_row,
 };
 pub use crate::bloat::{BloatQuery, BloatRun, sort_bloat_runs};
+pub use crate::build_routing::RampStep;
 pub use crate::calendar::{CalendarDetail, CalendarRow};
 pub use crate::dead_letter::{DeadLetter, DeadLetterSelection};
 pub use crate::diagnose::{DiagnoseFacts, DiagnoseRunRow, DiagnoseTaskRow};

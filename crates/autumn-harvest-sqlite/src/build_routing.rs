@@ -15,8 +15,11 @@
 //!   a compat pair names both. A worker with no build runs no pinned run.
 //! - Each request id that a later write replaced or cleared is retired in
 //!   `harvest_ramp_retired_ids`. A late keyed retry of that request is then
-//!   refused, as on Postgres. This backend has no ramp guard, so a retired
-//!   id is the only mark of an aborted generation.
+//!   refused, as on Postgres. The ramp guard keeps no abort marker on this
+//!   backend, so a retired id is the only mark of an aborted generation.
+//! - [`ramp_steps`] reads each active ramp and the counts of its step.
+//!   [`abort_ramp`] clears one step by a compare-and-swap. The plugin ramp
+//!   guard judges the steps with the Postgres rule.
 //! - Each file keeps its own rows, as each Postgres shard does. The
 //!   management API writes each file.
 //!
@@ -28,6 +31,7 @@ use autumn_harvest::build_routing::{
     no_base_policy_error, ramp_caller_target_id, ramp_generation_id, superseded_policy_error,
     validate_ramp_percent,
 };
+use autumn_harvest::ramp_guard::BuildOutcomeStats;
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
@@ -539,6 +543,185 @@ pub fn clear_ramp(
     Ok(policy)
 }
 
+/// One active ramp of a file, with the outcome counts of its current step.
+///
+/// The step starts at the `updated_at` of the policy row, as on Postgres.
+/// The ramp guard merges the steps of each file and judges them with
+/// `autumn_harvest::ramp_guard::judge`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RampStep {
+    /// The queue of the ramp.
+    pub queue_name: String,
+    /// The base build of the queue.
+    pub base_build_id: String,
+    /// The target build of the ramp.
+    pub target_build_id: String,
+    /// The ramp percentage.
+    pub ramp_percent: i32,
+    /// The stored generation id of the ramp. `None` for a ramp with no id.
+    pub ramp_id: Option<Uuid>,
+    /// The start of the step: the `updated_at` of the policy row.
+    pub step: Timestamp,
+    /// The outcome counts of the base build in this step.
+    pub base: BuildOutcomeStats,
+    /// The outcome counts of the target build in this step.
+    pub target: BuildOutcomeStats,
+}
+
+/// The outcome counts of the two builds of one ramp step, as the Postgres
+/// `ramp_outcome_stats_query` reads them.
+///
+/// The binds are the queue, the base build, the target build, the step
+/// start in epoch microseconds and the canary probe prefix. A blocked run
+/// is `RUNNING`, or `PAUSED` when an operator paused it.
+const RAMP_OUTCOME_SQL: &str = "SELECT assigned_build_id, COUNT(*), \
+     COALESCE(SUM(state = 'COMPLETED'), 0), \
+     COALESCE(SUM(state IN ('FAILED', 'TIMED_OUT')), 0), \
+     COALESCE(SUM(state IN ('RUNNING', 'PAUSED') AND nd_blocked_at IS NOT NULL), 0) \
+     FROM harvest_executions \
+     WHERE queue_name = ?1 AND assigned_build_id IN (?2, ?3) AND started_at >= ?4 \
+       AND substr(workflow_name, 1, length(?5)) <> ?5 \
+     GROUP BY assigned_build_id";
+
+/// The outcome counts of `base` and of `target` on `queue_name` since
+/// `step`.
+fn step_stats(
+    conn: &Connection,
+    queue_name: &str,
+    base: &str,
+    target: &str,
+    step: Timestamp,
+) -> SqliteResult<(BuildOutcomeStats, BuildOutcomeStats)> {
+    let count = |n: i64| u64::try_from(n).unwrap_or(0);
+    let mut statement = conn.prepare_cached(RAMP_OUTCOME_SQL)?;
+    let rows = statement.query_map(
+        params![
+            queue_name,
+            base,
+            target,
+            step.as_microsecond(),
+            autumn_harvest::canary::CANARY_WORKFLOW_NAME_PREFIX
+        ],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        },
+    )?;
+    let mut base_stats = BuildOutcomeStats::default();
+    let mut target_stats = BuildOutcomeStats::default();
+    for row in rows {
+        let (build, started, completed, failed, nd_blocked) = row?;
+        let stats = BuildOutcomeStats {
+            started: count(started),
+            completed: count(completed),
+            failed: count(failed),
+            nd_blocked: count(nd_blocked),
+        };
+        if build == target {
+            target_stats = stats;
+        } else {
+            base_stats = stats;
+        }
+    }
+    Ok((base_stats, target_stats))
+}
+
+/// Each active ramp of the file on `conn`, with the counts of its step.
+///
+/// A ramp to its own base build is a promotion in progress, not a ramp, so
+/// the read skips it, as the Postgres guard does.
+///
+/// # Errors
+///
+/// Returns a persistence error, or a corrupt row.
+pub fn ramp_steps(conn: &Connection) -> SqliteResult<Vec<RampStep>> {
+    let raws = conn
+        .prepare_cached(&format!(
+            "SELECT {POLICY_COLUMNS} FROM harvest_build_policies \
+             WHERE target_build_id IS NOT NULL AND target_build_id <> build_id \
+             ORDER BY queue_name"
+        ))?
+        .query_map([], raw_policy)?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut steps = Vec::with_capacity(raws.len());
+    for raw in raws {
+        let row = policy_of(raw)?;
+        let Some(target) = row.policy.target_build_id else {
+            continue;
+        };
+        let step = row.policy.updated_at;
+        let (base, target_stats) = step_stats(
+            conn,
+            &row.policy.queue_name,
+            &row.policy.build_id,
+            &target,
+            step,
+        )?;
+        steps.push(RampStep {
+            queue_name: row.policy.queue_name,
+            base_build_id: row.policy.build_id,
+            target_build_id: target,
+            ramp_percent: row.policy.ramp_percent.unwrap_or(0),
+            ramp_id: row.ramp_id,
+            step,
+            base,
+            target: target_stats,
+        });
+    }
+    Ok(steps)
+}
+
+/// Clear the ramp of `queue_name` when it still ramps `base` to `target` at
+/// `step`, as the Postgres `abort_ramp` does. Returns `true` when this call
+/// cleared it.
+///
+/// The clear is a compare-and-swap on the step. A ramp that an operator
+/// moved to another target, another base build or a new step stays. The
+/// clear retires the stored ramp id, the request id and the request id of
+/// the target. A late keyed retry of that request is then refused, also
+/// after a base change. This backend keeps no abort marker, so a retired id
+/// is the mark of an aborted generation.
+///
+/// # Errors
+///
+/// Returns a persistence error if the write fails.
+pub fn abort_ramp(
+    conn: &mut Connection,
+    queue_name: &str,
+    base: &str,
+    target: &str,
+    step: Timestamp,
+    now: Timestamp,
+) -> SqliteResult<bool> {
+    let tx = begin(conn)?;
+    let Some(row) = policy_row(&tx, queue_name)? else {
+        return Ok(false);
+    };
+    let holds = row.policy.build_id == base
+        && row.policy.target_build_id.as_deref() == Some(target)
+        && row.policy.updated_at == step;
+    if !holds {
+        return Ok(false);
+    }
+    tx.prepare_cached(
+        "UPDATE harvest_build_policies SET target_build_id = NULL, ramp_percent = NULL, \
+         ramp_id = NULL, ramp_caller_id = NULL, updated_at = ?2 WHERE queue_name = ?1",
+    )?
+    .execute(params![queue_name, now.as_microsecond()])?;
+    let caller_target = row
+        .ramp_caller_id
+        .map(|caller| ramp_caller_target_id(caller, queue_name, target));
+    retire_replaced(&tx, queue_name, row.ids(), [None, None])?;
+    retire_replaced(&tx, queue_name, [caller_target, None], [None, None])?;
+    tx.commit()?;
+    Ok(true)
+}
+
 /// One compat row.
 fn compat_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, String, String, i64)> {
     Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
@@ -713,6 +896,15 @@ impl crate::SqliteReader {
         ramp_retired(&self.conn, queue_name, target_build_id, ramp_id)
     }
 
+    /// Each active ramp with the counts of its step. See [`ramp_steps`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error, or a corrupt row.
+    pub fn build_ramp_steps(&self) -> SqliteResult<Vec<RampStep>> {
+        ramp_steps(&self.conn)
+    }
+
     /// The open runs and the pending tasks of each build. See
     /// [`file_reachability`].
     ///
@@ -783,6 +975,143 @@ mod tests {
             matches!(refused, Err(SqliteError::InvalidPause(_))),
             "{refused:?}"
         );
+    }
+
+    /// Insert one run of `queue` on `build` in `state`, started at `started`.
+    fn run(conn: &Connection, queue: &str, build: &str, state: &str, started: Timestamp) {
+        run_named(conn, "flow", queue, build, state, started);
+    }
+
+    fn run_named(
+        conn: &Connection,
+        workflow_name: &str,
+        queue: &str,
+        build: &str,
+        state: &str,
+        started: Timestamp,
+    ) {
+        conn.execute(
+            "INSERT INTO harvest_executions \
+             (exec_id, workflow_name, input_json, state, started_at, queue_name, assigned_build_id) \
+             VALUES (?1, ?2, 'null', ?3, ?4, ?5, ?6)",
+            params![
+                Uuid::new_v4().to_string(),
+                workflow_name,
+                state,
+                started.as_microsecond(),
+                queue,
+                build
+            ],
+        )
+        .expect("insert a run");
+    }
+
+    /// The Postgres twins are `only_current_step_non_canary_runs_count_and_timeouts_fail`
+    /// and `nd_blocked_target_runs_abort_on_nd_block_rate`.
+    #[test]
+    fn a_ramp_step_counts_the_runs_of_each_build_since_the_step() {
+        let mut conn = file();
+        set_policy(&mut conn, "q", "v1", None, Uuid::new_v4(), at(10)).expect("set");
+        let ramp = Uuid::new_v4();
+        set_ramp(&mut conn, "q", "v2", 40, ramp, at(20)).expect("ramp");
+        // A run before the step, a run of another queue and a canary probe
+        // do not count.
+        run(&conn, "q", "v2", "FAILED", at(19));
+        run(&conn, "other", "v2", "FAILED", at(30));
+        let probe = format!("{}__q", autumn_harvest::canary::CANARY_WORKFLOW_NAME_PREFIX);
+        run_named(&conn, &probe, "q", "v2", "FAILED", at(30));
+        run(&conn, "q", "v1", "COMPLETED", at(20));
+        run(&conn, "q", "v1", "RUNNING", at(21));
+        run(&conn, "q", "v2", "FAILED", at(22));
+        run(&conn, "q", "v2", "TIMED_OUT", at(23));
+        run(&conn, "q", "v2", "COMPLETED", at(24));
+        run(&conn, "q", "v2", "PAUSED", at(25));
+        conn.execute(
+            "UPDATE harvest_executions SET nd_blocked_at = 1 WHERE state = 'PAUSED'",
+            [],
+        )
+        .expect("block");
+        let steps = ramp_steps(&conn).expect("read");
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        let step = &steps[0];
+        assert_eq!(
+            (step.queue_name.as_str(), step.base_build_id.as_str()),
+            ("q", "v1")
+        );
+        assert_eq!(
+            (step.target_build_id.as_str(), step.ramp_percent),
+            ("v2", 40)
+        );
+        assert_eq!(step.step, at(20));
+        assert_eq!(
+            step.ramp_id,
+            Some(ramp_generation_id(ramp, "q", "v1", "v2"))
+        );
+        assert_eq!(
+            step.base,
+            BuildOutcomeStats {
+                started: 2,
+                completed: 1,
+                failed: 0,
+                nd_blocked: 0
+            }
+        );
+        assert_eq!(
+            step.target,
+            BuildOutcomeStats {
+                started: 4,
+                completed: 1,
+                failed: 2,
+                nd_blocked: 1
+            }
+        );
+    }
+
+    /// The Postgres twin is `a_ramp_to_its_own_base_build_is_skipped`.
+    #[test]
+    fn a_ramp_step_skips_a_queue_with_no_ramp_and_a_promotion() {
+        let mut conn = file();
+        set_policy(&mut conn, "plain", "v1", None, Uuid::new_v4(), at(10)).expect("set");
+        set_policy(&mut conn, "promo", "v1", None, Uuid::new_v4(), at(10)).expect("set");
+        set_ramp(&mut conn, "promo", "v1", 100, Uuid::new_v4(), at(11)).expect("ramp");
+        assert_eq!(ramp_steps(&conn).expect("read"), [] as [RampStep; 0]);
+    }
+
+    /// The Postgres twins are `abort_does_not_clear_a_ramp_that_moved_to_another_target`,
+    /// `abort_does_not_clear_a_new_step_of_the_same_ramp` and
+    /// `a_ramp_write_does_not_restore_an_aborted_generation`.
+    #[test]
+    fn an_abort_clears_only_the_judged_step_and_retires_its_ids() {
+        let mut conn = file();
+        set_policy(&mut conn, "q", "v1", None, Uuid::new_v4(), at(10)).expect("set");
+        let ramp = Uuid::new_v4();
+        set_ramp(&mut conn, "q", "v2", 40, ramp, at(20)).expect("ramp");
+        // A verdict on another step, base or target clears nothing.
+        let stale = abort_ramp(&mut conn, "q", "v1", "v2", at(19), at(30)).expect("abort");
+        assert!(!stale, "an old step does not clear the new one");
+        assert!(!abort_ramp(&mut conn, "q", "v0", "v2", at(20), at(30)).expect("abort"));
+        assert!(!abort_ramp(&mut conn, "q", "v1", "v3", at(20), at(30)).expect("abort"));
+        assert!(!abort_ramp(&mut conn, "none", "v1", "v2", at(20), at(30)).expect("abort"));
+        assert!(abort_ramp(&mut conn, "q", "v1", "v2", at(20), at(30)).expect("abort"));
+        let policy = get_policy(&conn, "q").expect("read").expect("a row");
+        assert_eq!(policy.target_build_id, None);
+        assert_eq!(policy.ramp_percent, None);
+        assert_eq!(policy.build_id, "v1");
+        assert_eq!(policy.updated_at, at(30));
+        assert!(
+            !abort_ramp(&mut conn, "q", "v1", "v2", at(20), at(31)).expect("abort"),
+            "a second abort of the same step clears nothing"
+        );
+        // A late keyed retry of the request that set the ramp is refused.
+        let refused = set_ramp(&mut conn, "q", "v2", 40, ramp, at(40));
+        assert!(
+            matches!(refused, Err(SqliteError::BuildRoutingConflict(_))),
+            "{refused:?}"
+        );
+        assert!(ramp_retired(&conn, "q", "v2", ramp).expect("read"));
+        // The retry stays refused after a base change too.
+        set_policy(&mut conn, "q", "v5", None, Uuid::new_v4(), at(50)).expect("set");
+        assert!(ramp_retired(&conn, "q", "v2", ramp).expect("read"));
     }
 
     #[test]

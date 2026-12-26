@@ -538,6 +538,8 @@ front_writes! {
     SetBuildRamp(forwarded::SetBuildRamp),
     /// `DELETE /admin/build-routing/ramp/{queue_name}`, for each file.
     ClearBuildRamp(forwarded::ClearBuildRamp),
+    /// The ramp guard clear of one ramp step, for each file.
+    AbortBuildRamp(forwarded::AbortBuildRamp),
     /// `POST /admin/build-routing/compat`, for each file.
     DeclareBuildCompat(forwarded::DeclareBuildCompat),
     /// `DELETE /admin/build-routing/compat/{build_id}/{compat_with}`, for

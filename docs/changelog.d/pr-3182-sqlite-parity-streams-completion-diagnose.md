@@ -3098,3 +3098,21 @@ that never ran also gives back its token. The SQLite tests are
 `chaos_repro_1813_drain_releases_a_claim_that_never_started`. The twin of
 `a_revoked_admission_gives_back_its_rate_token` is also
 `releasing_a_rate_limited_activity_refunds_its_token`.
+
+`HarvestPlugin::ramp_guard` now runs on SQLite. Before, the option did
+nothing there. Each pass reads the active ramps of each Harvest file and
+the outcome counts of each build since the step. It merges the files of one
+ramp generation and judges the counts with `ramp_guard::judge`, the
+Postgres rule. An abort clears the step in each file by a compare-and-swap
+and retires the ids of the ramp. It writes the Postgres
+`build_routing.ramp.auto_abort` audit row and counts
+`harvest.build_ramp.aborted`. A failed clear is retried by the next pass.
+SQLite keeps no abort marker, so a restart drops a pending clear. The
+SQLite tests are in `build_routing.rs`, `sqlite/ramp_guard.rs` and
+`ramp_guard_parity.rs`. The Postgres twins are
+`ramp_aborts_automatically_when_target_build_fails_every_run`,
+`healthy_ramp_is_not_aborted`,
+`guard_merges_pools_clears_each_and_audits_once` and
+`abort_does_not_clear_a_new_step_of_the_same_ramp`. `load_shed` still does
+nothing on SQLite. The docs of both backends now state that gap.
+

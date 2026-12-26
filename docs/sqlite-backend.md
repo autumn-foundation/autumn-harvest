@@ -1038,6 +1038,19 @@ state of the file in `harvest_build_policies`, `harvest_build_compat` and
 retry that a later write superseded is `SqliteError::BuildRoutingConflict`.
 So is a ramp on a queue with no policy.
 
+`SqliteReader::build_ramp_steps` reads each active ramp of the file, with
+the outcome counts of each build since its step, as the Postgres guard
+counts them. `SqliteRuntime::abort_build_ramp` clears one step by a
+compare-and-swap on the base build, the target build and the step. It
+retires the ids of the ramp, so a late keyed retry of the request is
+refused. The plugin ramp guard judges the merged counts of each file with
+`ramp_guard::judge`, the Postgres rule. See
+[Build ramp guard](operations/build-ramp-guard.md#sqlite).
+
+Load shedding is a gap on this backend. The `load_shed` option stores its
+config and sheds no start. See
+[Automatic load shedding](operations/load-shedding.md#sqlite).
+
 The insert of a run stores its build in `assigned_build_id`. A fresh start,
 a retry, a re-run and a fork at event 0 take the build of the queue policy.
 A child, a continue-as-new, a reset and a later fork keep the build of their

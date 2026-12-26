@@ -260,7 +260,8 @@ impl HarvestPlugin {
     /// Turn on automatic load shedding for the queues in `config` (issue #1794).
     ///
     /// A queue with an old backlog then refuses new starts with `429` and
-    /// `Retry-After`. See `docs/operations/load-shedding.md`.
+    /// `Retry-After`. See `docs/operations/load-shedding.md`. On SQLite the
+    /// option sheds no start yet. That is a gap, which the same page states.
     #[must_use]
     pub fn load_shed(mut self, config: autumn_harvest::load_shed::LoadShedConfig) -> Self {
         self.builder = self.builder.load_shed(config);
@@ -270,7 +271,7 @@ impl HarvestPlugin {
     /// Turn on the build ramp guard (issue #1814).
     ///
     /// The guard aborts a build ramp when the target build fails or ND-blocks
-    /// more runs than the base build. See
+    /// more runs than the base build. It runs on both backends. See
     /// `docs/operations/build-ramp-guard.md`.
     #[must_use]
     pub fn ramp_guard(mut self, config: autumn_harvest::ramp_guard::RampGuardConfig) -> Self {

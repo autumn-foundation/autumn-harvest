@@ -205,6 +205,9 @@ mod queue_admin_parity;
 #[path = "sqlite_plugin/build_routing_parity.rs"]
 mod build_routing_parity;
 
+#[path = "sqlite_plugin/ramp_guard_parity.rs"]
+mod ramp_guard_parity;
+
 #[path = "sqlite_plugin/start_idempotency_parity.rs"]
 mod start_idempotency_parity;
 

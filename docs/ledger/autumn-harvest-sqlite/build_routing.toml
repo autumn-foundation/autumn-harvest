@@ -1,5 +1,12 @@
 # Ledger profiles for `crates/autumn-harvest-sqlite/src/build_routing.rs`. See `docs/ledger/README.md`.
 
+["abort_ramp"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_build_policies", "harvest_ramp_retired_ids"]
+measured = "unmeasured"
+
 ["allowed_builds"]
 driver = "per_tick"
 backend = ["sqlite"]
@@ -72,6 +79,13 @@ tables = ["harvest_build_policies"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/build_routing.md"
 
+["ramp_steps"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_build_policies"]
+measured = "unmeasured"
+
 ["retired"]
 driver = "per_request"
 backend = ["sqlite"]
@@ -103,3 +117,10 @@ kind = ["read", "write"]
 tables = ["harvest_build_policies", "harvest_ramp_retired_ids"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/build_routing.md"
+
+["step_stats"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions"]
+measured = "unmeasured"

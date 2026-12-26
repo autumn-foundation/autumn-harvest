@@ -1290,6 +1290,29 @@ impl HarvestSqlite {
         .await
     }
 
+    /// Clear the ramp of `queue_name` when it still ramps `base` to
+    /// `target` at `step`, as `SqliteRuntime::abort_build_ramp` does.
+    /// Returns `true` when this call cleared it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal or [`HarvestSqliteError::Stopped`].
+    pub async fn abort_build_ramp(
+        &self,
+        queue_name: &str,
+        base: &str,
+        target: &str,
+        step: jiff::Timestamp,
+    ) -> Result<bool, HarvestSqliteError> {
+        self.forward(super::forwarded::AbortBuildRamp {
+            queue: queue_name.to_owned(),
+            base: base.to_owned(),
+            target: target.to_owned(),
+            step,
+        })
+        .await
+    }
+
     /// Declare a compat pair, as `SqliteRuntime::declare_build_compat`
     /// does.
     ///

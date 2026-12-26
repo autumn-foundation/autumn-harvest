@@ -441,6 +441,39 @@ impl Forward for ClearBuildRamp {
     }
 }
 
+/// The ramp guard clear of one ramp step. The answer is `true` when this
+/// write cleared the ramp.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AbortBuildRamp {
+    pub queue: String,
+    pub base: String,
+    pub target: String,
+    /// The step that the verdict judged: the `updated_at` of the policy.
+    pub step: Timestamp,
+}
+
+impl Forward for AbortBuildRamp {
+    type Output = bool;
+
+    /// A file that does not exist holds no ramp to clear.
+    fn absent(&self) -> Result<Self::Output, HarvestSqliteError> {
+        Ok(false)
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self {
+            queue,
+            base,
+            target,
+            step,
+        } = self;
+        on_driver(file, move |runtime| {
+            runtime.abort_build_ramp(&queue, &base, &target, step)
+        })
+        .await
+    }
+}
+
 /// A compat pair: a worker of `build` may run the runs of `with`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeclareBuildCompat {

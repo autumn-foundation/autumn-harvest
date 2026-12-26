@@ -95,6 +95,23 @@ impl SqliteRuntime {
         crate::build_routing::clear_ramp(&mut self.conn, queue_name, now)
     }
 
+    /// Clear the ramp of `queue_name` when it still ramps `base` to
+    /// `target` at `step`. See [`crate::build_routing::abort_ramp`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error if the write fails.
+    pub fn abort_build_ramp(
+        &mut self,
+        queue_name: &str,
+        base: &str,
+        target: &str,
+        step: jiff::Timestamp,
+    ) -> SqliteResult<bool> {
+        let now = (self.now_fn)();
+        crate::build_routing::abort_ramp(&mut self.conn, queue_name, base, target, step, now)
+    }
+
     /// Declare that a worker of `build_id` may run the runs of
     /// `compatible_with`, as the Postgres `build_routing::declare_compat`
     /// does.

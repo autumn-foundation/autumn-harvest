@@ -3406,9 +3406,19 @@ These options do nothing on SQLite, because they tune Postgres machinery that
 this backend does not have: `worker(..)` other than
 `max_concurrent_sessions`, `labels`, `cost_hold`, `build_id`,
 `workflow_task_timeout`, `poison_pill_threshold` and
-`max_workflow_pause_duration`,
-`load_shed`, `ramp_guard`, the durable-route limits, the status
+`max_workflow_pause_duration`, the durable-route limits, the status
 thresholds and `harvest.outbox.claim_ttl_ms`.
+
+`load_shed` does nothing on SQLite yet. This is a gap, not a design
+choice: the backend has named queues, but no sampler reads their backlog
+and no start answers `429`. An app that needs load shedding runs on
+Postgres. See
+[Automatic load shedding](operations/load-shedding.md#sqlite).
+
+`ramp_guard` runs on SQLite. The guard reads and clears each Harvest file,
+and writes its audit row to the control store. See
+[Build ramp guard](operations/build-ramp-guard.md#sqlite) for the
+differences from Postgres.
 
 ## Tests
 

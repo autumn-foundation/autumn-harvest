@@ -2231,12 +2231,20 @@ fn add_queue_name(conn: &Connection) -> SqliteResult<()> {
 
 /// Add the worker build of a run to an older file. An old run reads NULL,
 /// so any build runs it, as a Postgres run from before build routing.
+///
+/// The index serves the step counts of the ramp guard, as the Postgres
+/// `idx_harvest_we_ramp_guard_outcome` does. It needs the queue column, so
+/// it comes after that column too.
 fn add_assigned_build(conn: &Connection) -> SqliteResult<()> {
     add_column_if_absent(
         conn,
         "harvest_executions",
         "assigned_build_id",
         "ALTER TABLE harvest_executions ADD COLUMN assigned_build_id TEXT",
+    )?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_harvest_executions_ramp_guard \
+         ON harvest_executions (queue_name, assigned_build_id, started_at)",
     )?;
     Ok(())
 }

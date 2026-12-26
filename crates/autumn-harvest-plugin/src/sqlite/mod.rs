@@ -81,6 +81,7 @@ mod payload_scope;
 mod progress_relay;
 mod queue_metrics;
 mod queues;
+mod ramp_guard;
 mod rate_limits;
 mod reads;
 mod registry;
@@ -282,6 +283,8 @@ struct Slot {
     heartbeat: Option<Relay>,
     /// The claims and the sweep of the task market.
     market: Option<Relay>,
+    /// The build ramp guard, when `HarvestPlugin::ramp_guard` turns it on.
+    ramp_guard: Option<Relay>,
     /// The broker connectors. The startup hook starts them after the
     /// driver. The shutdown hook stops them before it (issue #2471).
     #[cfg(feature = "connectors")]
@@ -362,6 +365,8 @@ struct StartParts {
     /// The completion-callback config, resolved as on Postgres. With no
     /// deliverer from the builder, the HTTP deliverer sends each callback.
     completion_callbacks: Option<Arc<autumn_harvest::completion_callback::CallbackRuntimeConfig>>,
+    /// `HarvestPlugin::ramp_guard`. The default config runs no guard.
+    ramp_guard: autumn_harvest::ramp_guard::RampGuardConfig,
 }
 
 impl StartParts {
@@ -410,6 +415,7 @@ impl StartParts {
             cost_deferral,
             audit_export: crate::audit_sink::runtime_config(builder.audit_export_config()),
             completion_callbacks: completion_callback_config(builder),
+            ramp_guard: builder.ramp_guard_config(),
         }
     }
 
@@ -782,6 +788,8 @@ async fn stop_loop(task: Option<Relay>, what: &str) {
 /// The connectors and the relay stop first. Neither may send a start to a
 /// driver that is stopping.
 async fn stop(slot: &Mutex<Slot>) {
+    // The ramp guard clears through the drivers, so it stops before them.
+    stop_loop(take_loop(slot, |slot| slot.ramp_guard.take()), "ramp guard").await;
     // The market claims stop first, so no claim starts on a stopping worker.
     stop_loop(take_loop(slot, |slot| slot.market.take()), "task market").await;
     // The row goes `Stopped` first, so no reader counts a stopping worker.
@@ -1430,6 +1438,7 @@ async fn install_control_stores(
     Ok(auth_store)
 }
 
+#[allow(clippy::too_many_lines)] // the boot steps run in one fixed order
 async fn start(
     state: &AppState,
     slot: &Arc<Mutex<Slot>>,
@@ -1538,7 +1547,32 @@ async fn start(
     if let Some(spread) = boot.start(state, slot, files, tenant_replica).await? {
         let _ = handles.fleet.set(spread);
     }
+    let metrics = Arc::clone(&workers.registry.metrics);
+    serve_ramp_guard(slot, handles, api_state, parts.ramp_guard, metrics);
     workers.start(state, slot, handles, api_state).await
+}
+
+/// Spawn the build ramp guard into `slot`, when `config` turns it on.
+fn serve_ramp_guard(
+    slot: &Mutex<Slot>,
+    handles: &Handles,
+    api_state: &HarvestApiState,
+    config: autumn_harvest::ramp_guard::RampGuardConfig,
+    metrics: Arc<dyn autumn_harvest::telemetry::MetricsRecorder>,
+) {
+    let guard_state = api::ApiState {
+        handle: Arc::clone(&handles.control),
+        fleet: Arc::clone(&handles.fleet),
+        workers: Arc::clone(&handles.workers),
+        inbox: Arc::clone(&handles.inbox),
+        gates: Arc::clone(&handles.gates),
+        serving_breakers: Arc::clone(&handles.serving_breakers),
+        flags: api_state.clone(),
+    };
+    let guard = ramp_guard::spawn(guard_state, config, metrics);
+    slot.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .ramp_guard = guard;
 }
 
 /// What the boot of the worker registry needs.

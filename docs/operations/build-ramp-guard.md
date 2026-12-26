@@ -387,6 +387,35 @@ The guard fails safe: when it cannot read, it does not abort.
   clear. Shutdown therefore waits for one bounded clear at most, plus the
   audit write of a clear that the pass made.
 
+## SQLite
+
+`HarvestPlugin::ramp_guard` turns the guard on in an embedded SQLite app
+too. The verdict is the same: both backends call `ramp_guard::judge` and
+write the same audit summary with `ramp_guard::abort_summary`.
+
+- Each Harvest file is one shard. A pass reads each active ramp of each
+  file with `SqliteReader::build_ramp_steps`. The counts follow the
+  Postgres query, with the run start as the start time.
+- A pass merges the files of one ramp generation, and judges the merged
+  counts. A file that cannot be read makes the pass judge nothing.
+- An abort clears the step in each file with
+  `SqliteRuntime::abort_build_ramp`, a compare-and-swap on the base build,
+  the target build and the step. The clear retires the ids of the ramp, so
+  a late keyed retry of the request is refused.
+- The audit row, its fields and `harvest.build_ramp.aborted` are those of
+  Postgres. The row goes to the control store.
+
+This backend keeps no abort marker and no report ledger. These are the
+differences:
+
+- A file that fails its clear stays pending in the process. The next pass
+  clears it again, and the audit row names its shard. A restart drops the
+  pending clears. The next verdict then judges only the files that still
+  ramp.
+- Each process that clears a file writes its own audit row. A process
+  that stopped after its clear and before its row writes no row later, so
+  `report_grace` has no effect.
+
 ## `build_id` metric label
 
 The worker labels these metric families with its own build id (`build_id`):
