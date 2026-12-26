@@ -145,6 +145,7 @@ fn completed(claim: &Claim) -> RemoteResult {
         deferred_until: None,
         staged_writes: vec![staged()],
         result_cap: None,
+        past_publish_close: false,
     }
 }
 
@@ -276,6 +277,7 @@ fn staged_verdict(decision: &RemoteDecision) -> RemoteVerdict {
             result: Ok(json!({ "local": "done" })),
             llm_calls: Vec::new(),
             staged_writes: vec![staged()],
+            deadline_cut: false,
         }],
     });
     RemoteVerdict {

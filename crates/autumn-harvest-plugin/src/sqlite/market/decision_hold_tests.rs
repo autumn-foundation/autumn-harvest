@@ -57,6 +57,24 @@ async fn hold_local(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
         .map_err(|e| e.to_string())
 }
 
+/// The count of the bodies of [`older_body`] that ran.
+static OLDER_BODIES: AtomicU32 = AtomicU32::new(0);
+
+/// A local activity with one attempt that only the deciders register.
+#[activity(local = true, retry = autumn_harvest::policy::RetryPolicy::fixed(1, std::time::Duration::ZERO))]
+async fn older_body(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    OLDER_BODIES.fetch_add(1, Ordering::SeqCst);
+    Ok(n * 3)
+}
+
+/// An unkeyed type that runs [`older_body`] as a local activity.
+#[workflow]
+async fn hold_older(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_local_activity(&older_body_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// A driver that the test and the driver task share.
 type Shared = Arc<tokio::sync::Mutex<SqliteRuntime>>;
 
@@ -82,6 +100,7 @@ fn register(rt: &mut SqliteRuntime) {
     rt.register_workflow(&hold_plain_info());
     rt.register_workflow(&hold_keyed_info());
     rt.register_workflow(&hold_local_info());
+    rt.register_workflow(&hold_older_info());
 }
 
 /// The driver of the file `path`. It sends the runs of `remote` to the
@@ -99,6 +118,7 @@ fn decider() -> SqliteRuntime {
     let mut rt = SqliteRuntime::open_in_memory().unwrap();
     register(&mut rt);
     rt.register_activity(&hold_body_info());
+    rt.register_activity(&older_body_info());
     rt.set_worker_id("w-1");
     rt
 }
@@ -356,9 +376,10 @@ async fn a_hold_refuses_the_admission_of_a_claimed_keyed_decision() {
 }
 
 /// The decision of an unkeyed run that carries an admitted local body
-/// waits for its admission. A hold placed after its claim refuses that
-/// admission, so no body runs in the hold. After the release, the run
-/// publishes again, and the body runs once. Twin:
+/// waits for its admission. A hold placed after its claim grants no
+/// admission, so no body runs in the hold. The claim goes back to
+/// `PENDING` at the grace, and the next sync withdraws its row. After the
+/// release, the run publishes again, and the body runs once. Twin:
 /// `a_queue_pause_holds_the_workflow_tasks_of_the_queue`.
 #[tokio::test]
 async fn a_hold_runs_no_admitted_body_of_an_unkeyed_claim() {
@@ -388,14 +409,19 @@ async fn a_hold_runs_no_admitted_body_of_an_unkeyed_claim() {
 
     hold(&rt).await;
     pass(&market, &sender).await;
-    assert!(
-        row_of(&market, &body).await.is_none(),
-        "the driver refuses the admission in the hold"
-    );
     assert_eq!(
         market.admission_at(&claimed.fence()).await.unwrap(),
-        None,
-        "the claim is gone, so its claimant runs no body"
+        Some(None),
+        "the driver grants no admission in the hold"
+    );
+    assert!(
+        market.unclaim(&claimed.fence()).await.unwrap(),
+        "the claimant puts the claim back at the grace"
+    );
+    pass(&market, &sender).await;
+    assert!(
+        row_of(&market, &body).await.is_none(),
+        "the sync withdraws the row of a held queue"
     );
     assert_held(&rt, exec).await;
     assert_eq!(HOLD_BODIES.load(Ordering::SeqCst), before, "no body ran");
@@ -417,5 +443,72 @@ async fn a_hold_runs_no_admitted_body_of_an_unkeyed_claim() {
         HOLD_BODIES.load(Ordering::SeqCst),
         before + 1,
         "one body ran"
+    );
+}
+
+/// A decider of an older build claims the decision of an unkeyed run that
+/// carries an admitted local body. It reads no body admission, so it runs
+/// the body at once. Then an operator holds the queue. The driver cannot
+/// tell that claim from one that waits, so the sync keeps its row and its
+/// decision, and grants no admission. The verdict then waits for the
+/// release, as the verdict of a paused run waits, and the body runs once.
+/// Twin:
+/// `a_queue_pause_holds_the_workflow_tasks_of_the_queue`.
+#[tokio::test]
+async fn a_hold_keeps_the_body_claim_of_an_older_decider() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("older.db");
+    let market = ready_market(dir.path()).await;
+    let rt = file_driver(&path);
+    let sender = drive(Arc::clone(&rt));
+    let exec = start(&rt, "hold_older", json!(4)).await;
+
+    let scheduling = one_decision(&rt, exec).await;
+    pass_with(&market, &sender, std::slice::from_ref(&scheduling)).await;
+    let first = claim(&market, "hold_older").await;
+    decide_and_settle(&market, &sender, &first).await;
+
+    let body = one_decision(&rt, exec).await;
+    assert!(body.needs_admission(), "{body:?}");
+    pass_with(&market, &sender, std::slice::from_ref(&body)).await;
+    let claimed = claim(&market, "hold_older").await;
+    let before = OLDER_BODIES.load(Ordering::SeqCst);
+    let verdict = decider().decide_remote(&claimed.decision).await;
+    assert!(verdict.cycle.ran_a_local_body(), "{verdict:?}");
+    assert_eq!(OLDER_BODIES.load(Ordering::SeqCst), before + 1);
+
+    hold(&rt).await;
+    pass(&market, &sender).await;
+    assert!(
+        row_of(&market, &body)
+            .await
+            .is_some_and(|row| row.state == "RUNNING" && row.admission.is_none()),
+        "the sync keeps the claim, and grants no admission in the hold"
+    );
+    assert!(
+        market.post_verdict(&claimed, &verdict).await.unwrap(),
+        "the claim of the older decider is current"
+    );
+    pass(&market, &sender).await;
+    assert!(
+        row_of(&market, &body).await.is_some(),
+        "the verdict waits for the release"
+    );
+
+    release(&rt).await;
+    pass(&market, &sender).await;
+    assert!(
+        row_of(&market, &body).await.is_none(),
+        "the verdict settles after the release"
+    );
+    let state = decide_to_the_end(&market, &sender, &rt, exec).await;
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == &json!(12)),
+        "{state:?}"
+    );
+    assert_eq!(
+        OLDER_BODIES.load(Ordering::SeqCst),
+        before + 1,
+        "the body runs once"
     );
 }

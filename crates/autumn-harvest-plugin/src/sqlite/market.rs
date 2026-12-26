@@ -63,7 +63,11 @@
 //!   withdraws each pending decision row of a held queue, and its driver
 //!   drops the decision. The driver refuses the admission of each claim of
 //!   a held queue. So no body runs in the hold. After the release, the next
-//!   drive of the run publishes again.
+//!   drive of the run publishes again. A claim that waits for a body
+//!   admission only keeps its row and its decision. A decider of an older
+//!   build reads no body admission, and its verdict then waits for the
+//!   release. A claim that waits goes back to `PENDING` at the grace, and
+//!   the next sync withdraws it.
 //! - Each commit on the control database wakes the drivers with remote
 //!   tasks, and each serving process. The poll interval stays the floor.
 //! - The sync times out a remote task past a deadline, as the Postgres
@@ -1211,8 +1215,10 @@ impl Market {
     /// of its queue, then a slot of the concurrency key of its run.
     ///
     /// An admitted claim gets its admission, and its claimant decides it. A
-    /// full key or a held queue drops the decision in the driver, so the
-    /// row goes. The claimant then reads no row, and claims other work.
+    /// full key, or a held queue of a keyed run, drops the decision in the
+    /// driver, so the row goes. The claimant then reads no row, and claims
+    /// other work. A held queue of a claim that waits for a body admission
+    /// only keeps the row with no admission, see `DecisionAdmit::Held`.
     async fn admit_decision(
         &self,
         row: &Row,
@@ -1232,7 +1238,10 @@ impl Market {
                 Ok(())
             }
             Some(DecisionAdmit::Full | DecisionAdmit::Gone) => self.delete(row).await,
-            None => Ok(()),
+            // The row keeps its claim with no admission. A claimant that
+            // waits puts it back at the grace, and the next sync withdraws
+            // it. A decider of an older build posts its verdict.
+            Some(DecisionAdmit::Held) | None => Ok(()),
         }
     }
 
@@ -3290,6 +3299,7 @@ mod tests {
             deferred_until: None,
             staged_writes: Vec::new(),
             result_cap: None,
+            past_publish_close: false,
         };
         let codecs = PayloadCodecs::default();
         assert!(!market.post(&first, &result(&first), &codecs).await.unwrap());
@@ -3561,6 +3571,7 @@ mod tests {
             deferred_until: None,
             staged_writes: Vec::new(),
             result_cap: None,
+            past_publish_close: false,
         };
         assert!(market.post(&claim, &result, &codecs).await.unwrap());
 
