@@ -1,6 +1,7 @@
 //! Session acquisition from a workflow.
 
 use crate::context::WorkflowContext;
+use crate::context::activity_input::ActivityInput;
 use crate::context::command::WorkflowCommand;
 use crate::context::session::{
     SESSION_ACQUIRE_ACTIVITY_NAME, SESSION_DROP_RELEASE_ACTIVITY_NAME, Session, SessionOptions,
@@ -221,7 +222,7 @@ impl WorkflowContext {
         let raw = self
             .execute_activity_raw_full(
                 SESSION_ACQUIRE_ACTIVITY_NAME,
-                serde_json::json!(session_id.to_string()),
+                ActivityInput::ready(serde_json::json!(session_id.to_string())),
                 &options.queue,
                 None,
                 None,

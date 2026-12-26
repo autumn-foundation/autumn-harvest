@@ -4,6 +4,7 @@ use crate::context::WorkflowContext;
 use crate::context::activity::{
     FailureLimit, classify_fan_out_slot, fan_out_item, join_fan_out_wave,
 };
+use crate::context::activity_input::ActivityInput;
 use crate::context::command::{LoserCancelReason, WorkflowCommand};
 use crate::error::{HarvestError, HarvestResult, PayloadKind};
 use crate::replay::HistoryMatch;
@@ -1044,7 +1045,15 @@ impl WorkflowContext {
             async move {
                 classify_fan_out_slot(
                     self.execute_activity_raw_full(
-                        &name, input, &queue, retry, timeout, None, None, None, writer,
+                        &name,
+                        ActivityInput::ready(input),
+                        &queue,
+                        retry,
+                        timeout,
+                        None,
+                        None,
+                        None,
+                        writer,
                     )
                     .await,
                 )

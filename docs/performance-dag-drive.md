@@ -4,7 +4,9 @@
 SQLite. Each cold decision walks it from the first level again. The other
 DAG pages measure offline tools. This page measures the run itself.
 
-Baseline at `trunk-dev` `131c5f4`.
+Baseline at `trunk-dev` `131c5f4`. The [change](#change) below builds the
+input of a node only at its dispatch: -24.39% `Ir` and -42.42% heap blocks
+for a cold 24-layer graph.
 
 ## Workload
 
@@ -110,3 +112,53 @@ If the dispatch takes a function that builds the input, a replayed node
 copies nothing. The bound outputs do not change after their level, so a later
 build gives the same input. In the cold `graph` run that removes up to 45% of
 the blocks. The resident run dispatches each node once, so it keeps its copies.
+
+## Change
+
+`run_unified_dag` passes a function that builds the input of a node, or of
+one mapped instance. `WorkflowContext::execute_activity_deferred` runs it
+only for a live dispatch or for the strict matcher. The walker borrows the
+mapped array and does not copy it. The walker also no longer keeps a copy of
+the input of each node with a compensator. The unwind builds that input from
+the same outputs. The commands, the events and the errors do not change.
+
+Same harness, same session, callgrind whole program:
+
+| Shape | N | Mode | Before `Ir` | After `Ir` | Delta |
+|---|---:|---|---:|---:|---:|
+| `graph` | 6 | cold | 271,003,316 | 250,317,820 | -7.63% |
+| `graph` | 12 | cold | 623,346,334 | 528,209,519 | -15.26% |
+| `graph` | 24 | cold | 1,630,245,681 | 1,232,684,873 | -24.39% |
+| `mapped` | 200 | cold | 229,694,135 | 212,839,240 | -7.34% |
+| `mapped` | 400 | cold | 419,318,232 | 385,595,578 | -8.04% |
+| `mapped` | 800 | cold | 800,666,938 | 734,410,047 | -8.28% |
+| `graph` | 6 | resident | 228,532,788 | 229,741,625 | +0.53% |
+| `graph` | 12 | resident | 437,728,561 | 440,261,681 | +0.58% |
+| `graph` | 24 | resident | 857,726,562 | 862,659,416 | +0.58% |
+| `mapped` | 200 | resident | 233,732,463 | 232,032,913 | -0.73% |
+| `mapped` | 400 | resident | 495,247,720 | 491,760,803 | -0.70% |
+| `mapped` | 800 | resident | 1,216,315,488 | 1,208,709,137 | -0.63% |
+
+Dhat, whole program:
+
+| Shape | N | Mode | Bytes before | Bytes after | Delta | Blocks before | Blocks after | Delta |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| `graph` | 6 | cold | 55,902,970 | 49,425,476 | -11.59% | 321,739 | 257,742 | -19.89% |
+| `graph` | 24 | cold | 356,804,381 | 238,216,845 | -33.24% | 2,767,442 | 1,593,467 | -42.42% |
+| `mapped` | 200 | cold | 53,600,586 | 49,687,173 | -7.30% | 199,343 | 161,512 | -18.98% |
+| `mapped` | 800 | cold | 188,211,661 | 172,558,948 | -8.32% | 732,936 | 581,698 | -20.63% |
+| `graph` | 24 | resident | 167,489,656 | 167,506,568 | +0.01% | 898,485 | 898,494 | +0.00% |
+| `mapped` | 800 | resident | 497,624,108 | 495,736,054 | -0.38% | 843,592 | 826,775 | -1.99% |
+
+The gain is in the cold replay. A run that stays resident dispatches each
+node once, so it still copies each input once. The resident `graph` run
+costs up to 0.58% more `Ir`, with the same heap blocks.
+
+## What is left
+
+- `scan_activity_terminal` copies each recorded output out of the history:
+  39.7% of the blocks of the cold `graph` run at N=24 after the change.
+- The last reader of an output could take it and not copy it. That would cut
+  the copies of a live dispatch too. It needs a count of the readers of each
+  output, compensators and conditions included.
+- The resident `mapped` run is still quadratic. See issue #3166.

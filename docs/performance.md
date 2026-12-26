@@ -3195,7 +3195,8 @@ standalone note rather than part of the claim-path attribution table above:
   — a `#[dag]` run from its trigger to its end, on `SqliteRuntime`. The
   walker copied the input of each node before it matched the node, and a
   replayed node dropped the copy unread: 45.9% of the heap blocks of a cold
-  24-layer graph.
+  24-layer graph. Only a dispatch builds the input now: -24.39% `Ir` and
+  -42.42% heap blocks for that graph.
 * [`docs/performance-agent-model-turn.md`](performance-agent-model-turn.md)
   — `AgentHarness::model_turn`, the activity side of one agent model turn
   (issues #1973, #2264); baseline only. The delta form re-hashes the whole

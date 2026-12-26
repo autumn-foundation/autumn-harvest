@@ -3047,6 +3047,85 @@ async fn context_replays_completed_activity() -> Result<(), crate::error::Harves
     Ok(())
 }
 
+/// Runs one deferred activity call on `ctx` until it waits or ends. Returns
+/// the result and the number of times that the input was built.
+fn poll_deferred_activity(ctx: &WorkflowContext, input: &Value) -> (Option<Value>, usize) {
+    use futures::FutureExt as _;
+
+    let builds = std::sync::atomic::AtomicUsize::new(0);
+    let result = ctx
+        .execute_activity_deferred(
+            "send_email",
+            || {
+                builds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                input.clone()
+            },
+            "default",
+            None,
+            None,
+        )
+        .now_or_never();
+    (result.map(Result::unwrap), builds.into_inner())
+}
+
+/// A started run with one completed `send_email` call of `input`.
+fn completed_send_email(input: &Value) -> Vec<WorkflowEvent> {
+    let activity_id = ActivityExecId::new();
+    vec![
+        WorkflowEvent::WorkflowStarted {
+            input: Value::Null,
+            timestamp: Timestamp::now(),
+            last_completion_result: None,
+            last_error: None,
+            scheduled_time: None,
+        },
+        WorkflowEvent::ActivityScheduled {
+            activity_id,
+            name: "send_email".into(),
+            input: input.clone(),
+            queue: "default".into(),
+        },
+        WorkflowEvent::ActivityCompleted {
+            activity_id,
+            output: serde_json::json!("sent"),
+        },
+    ]
+}
+
+#[test]
+fn a_replayed_deferred_activity_does_not_build_its_input() {
+    let input = serde_json::json!({"to": "alice@example.com"});
+    let ctx = WorkflowContext::for_replay(ExecutionId::new(), completed_send_email(&input));
+
+    let (result, builds) = poll_deferred_activity(&ctx, &input);
+
+    assert_eq!(result, Some(serde_json::json!("sent")));
+    assert_eq!(builds, 0, "a replayed call never reads its input");
+    assert!(ctx.drain_commands().is_empty());
+}
+
+#[test]
+fn a_live_deferred_activity_schedules_the_built_input() {
+    let input = serde_json::json!({"to": "alice@example.com"});
+    let mut events = completed_send_email(&input);
+    events.truncate(1);
+    let ctx = WorkflowContext::for_replay(ExecutionId::new(), events);
+
+    let (result, builds) = poll_deferred_activity(&ctx, &input);
+
+    assert_eq!(result, None, "a live call waits for its worker");
+    assert_eq!(builds, 1);
+    let commands = ctx.drain_commands();
+    assert!(
+        matches!(
+            commands.as_slice(),
+            [WorkflowCommand::ScheduleActivity { name, input: scheduled, .. }]
+                if name == "send_email" && *scheduled == input
+        ),
+        "{commands:?}"
+    );
+}
+
 #[tokio::test]
 async fn context_replays_failed_activity() {
     let activity_id = ActivityExecId::new();

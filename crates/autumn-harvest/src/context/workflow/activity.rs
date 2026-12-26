@@ -1,6 +1,7 @@
 //! Activity calls from a workflow.
 
 use crate::context::WorkflowContext;
+use crate::context::activity_input::ActivityInput;
 use crate::context::command::WorkflowCommand;
 use crate::error::{HarvestError, HarvestResult, PayloadKind};
 use crate::replay::HistoryMatch;
@@ -31,6 +32,7 @@ impl WorkflowContext {
         input: Value,
         queue: &str,
     ) -> HarvestResult<Value> {
+        let input = ActivityInput::ready(input);
         self.execute_activity_raw_full(name, input, queue, None, None, None, None, None, false)
             .await
     }
@@ -50,7 +52,38 @@ impl WorkflowContext {
     ) -> HarvestResult<Value> {
         self.execute_activity_raw_full(
             name,
-            input,
+            ActivityInput::ready(input),
+            queue,
+            retry_policy_override,
+            start_to_close_override,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+    }
+
+    /// [`execute_activity_raw_with_opts`](Self::execute_activity_raw_with_opts)
+    /// for an input that is expensive to build.
+    ///
+    /// A replayed call matches by name and never runs `build_input`. A live
+    /// dispatch and the strict matcher run it. So `build_input` must be pure,
+    /// and its result must not depend on when it runs.
+    pub(crate) async fn execute_activity_deferred<F>(
+        &self,
+        name: &str,
+        build_input: F,
+        queue: &str,
+        retry_policy_override: Option<crate::policy::RetryPolicy>,
+        start_to_close_override: Option<std::time::Duration>,
+    ) -> HarvestResult<Value>
+    where
+        F: FnOnce() -> Value + Send,
+    {
+        self.execute_activity_raw_full(
+            name,
+            ActivityInput::Deferred(build_input),
             queue,
             retry_policy_override,
             start_to_close_override,
@@ -72,10 +105,10 @@ impl WorkflowContext {
     /// three is byte-identical to the pre-#606 behavior of the two public
     /// wrappers above.
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-    pub(in crate::context) async fn execute_activity_raw_full(
+    pub(in crate::context) async fn execute_activity_raw_full<F>(
         &self,
         name: &str,
-        input: Value,
+        input: ActivityInput<F>,
         queue: &str,
         retry_policy_override: Option<crate::policy::RetryPolicy>,
         start_to_close_override: Option<std::time::Duration>,
@@ -83,11 +116,16 @@ impl WorkflowContext {
         session_worker_id: Option<String>,
         schedule_to_start_override: Option<std::time::Duration>,
         result_writer: bool,
-    ) -> HarvestResult<Value> {
-        let history_match = if self.strict_replay {
-            self.match_history(|m| m.match_activity_strict(name, &input))
+    ) -> HarvestResult<Value>
+    where
+        F: FnOnce() -> Value + Send,
+    {
+        let (history_match, input) = if self.strict_replay {
+            let input = input.into_value();
+            let matched = self.match_history(|m| m.match_activity_strict(name, &input));
+            (matched, ActivityInput::Ready(input))
         } else {
-            self.match_history(|m| m.match_activity(name))
+            (self.match_history(|m| m.match_activity(name)), input)
         };
 
         match history_match {
@@ -151,6 +189,7 @@ impl WorkflowContext {
                 )
             }
             HistoryMatch::NoMatch => {
+                let input = input.into_value();
                 self.check_payload_depth(PayloadKind::ActivityInput, Some(name), &input)?;
                 self.check_strict_replay_no_match(&format!("ActivityScheduled({name})"))?;
 
