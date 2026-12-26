@@ -408,6 +408,12 @@ pub struct RemoteRunning {
     /// takes back an admission whose row went back to `PENDING`. A remote
     /// decision reads `false`.
     pub admitted: bool,
+    /// Whether an operator hold of its queue holds the decision now. The
+    /// market sync withdraws a pending row of such a decision, see
+    /// [`withdraw_held_decision`](crate::SqliteRuntime::withdraw_held_decision).
+    /// A remote task reads `false`. A hold puts each unadmitted task back
+    /// to `PENDING` in its file at once.
+    pub held: bool,
 }
 
 impl RemoteRunning {
@@ -759,6 +765,7 @@ pub(crate) fn running(conn: &Connection) -> SqliteResult<Vec<RemoteRunning>> {
             schedule_to_close_at: close_at,
             builds,
             admitted,
+            held: false,
         });
     }
     Ok(running)

@@ -594,6 +594,91 @@ async fn a_held_queue_with_an_admitted_body_frees_the_slot() {
     }
 }
 
+// A decider claims a keyed decision, and then an operator holds the queue
+// of its run. The driver refuses the admission of that claim, so the
+// claimant decides nothing in the hold. The held run publishes nothing.
+// After the resume, the run publishes again and its claim is admitted.
+// Postgres twin: `a_queue_pause_holds_the_workflow_tasks_of_the_queue`.
+#[tokio::test]
+async fn a_queue_hold_refuses_the_admission_of_a_claimed_keyed_decision() {
+    let mut rt = driver();
+    let mut far = decider("decider-1");
+    let exec = start_far(&mut rt, "hk", 4);
+    let claimed = decision_of(&pass(&mut rt).await, exec);
+    assert!(claimed.slot_admission, "{claimed:?}");
+
+    rt.pause_queue(FAR, "decider outage", "oncall").unwrap();
+    assert_eq!(
+        rt.admit_remote_decision(&claimed.key()).unwrap(),
+        DecisionAdmit::Gone,
+        "a hold refuses the admission"
+    );
+    assert!(
+        !rt.remote_decision_waits(&claimed.decision_id),
+        "the driver drops the refused decision"
+    );
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(&state, RunState::QueueHeld(queue) if queue == FAR),
+        "{state:?}"
+    );
+    assert!(
+        rt.take_remote_decisions().is_empty(),
+        "a held run publishes nothing"
+    );
+
+    rt.resume_queue(FAR, "oncall").unwrap();
+    let again = decision_of(&pass(&mut rt).await, exec);
+    assert_eq!(
+        rt.admit_remote_decision(&again.key()).unwrap(),
+        DecisionAdmit::Admitted,
+        "the resume admits the next claim"
+    );
+    let verdict = far.decide_remote(&again).await;
+    assert!(rt.apply_remote_decision(verdict).await.unwrap());
+    one_at_a_time(&mut rt, &mut far, &[exec]).await;
+    assert!(
+        matches!(rt.outcome(exec).unwrap(), ExecutionOutcome::Completed(ref v) if v == &json!(5)),
+        "{:?}",
+        rt.outcome(exec)
+    );
+    let history = rt.load_history(exec).unwrap();
+    assert_replays("keyed_local", keyed_local_info().handler, history).await;
+}
+
+// The claim of a decision of an older driver decides at once. So its
+// decider can run a body in a hold placed after the claim. The driver keeps
+// that decision in the hold, so its verdict settles and no body runs twice.
+// Postgres twin: `a_queue_pause_holds_the_workflow_tasks_of_the_queue`. A
+// workflow task claimed before the hold completes there too.
+#[tokio::test]
+async fn a_queue_hold_keeps_the_claim_of_an_older_driver() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("older-hold.db");
+    let mut first = file_driver(&path);
+    let remote = start_far(&mut first, "oh", 1);
+    let published = decision_of(&pass(&mut first).await, remote);
+    drop(first);
+    let old = RemoteDecision {
+        slot_admission: false,
+        ..published
+    };
+    assert!(!old.needs_admission(), "{old:?}");
+
+    let mut rt = file_driver(&path);
+    assert!(
+        rt.adopt_remote_decision_with_slot(old.clone(), None, true)
+            .unwrap()
+    );
+    rt.pause_queue(FAR, "decider outage", "oncall").unwrap();
+    assert_eq!(
+        rt.admit_remote_decision(&old.key()).unwrap(),
+        DecisionAdmit::Admitted,
+        "a claim that decides at once keeps its decision"
+    );
+    assert!(rt.remote_decision_waits(&old.decision_id));
+}
+
 // A restarted driver knows no claimed decision of its runs until its first
 // market sync adopts them. Until then an inline cycle of a key waits. The
 // adopted decision then holds its slot until its verdict settles. Postgres

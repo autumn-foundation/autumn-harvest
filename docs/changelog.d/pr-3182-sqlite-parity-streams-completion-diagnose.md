@@ -3431,3 +3431,24 @@ still parses and reads the registry of the driver. A Postgres worker writes
 the terminal with its own registry, so it has no such window. The tests
 are `remote_frozen_triggers::late::a_history_cap_failure_of_a_completed_body_starts_the_target_with_the_declared_values`
 and `remote_frozen_triggers::late::a_history_cap_failure_starts_a_type_that_only_the_decider_registers`.
+
+A SQLite queue hold now holds the remote decisions that the task market
+published before the hold. Before, a decider could still claim such a
+decision, and a decision that carried an admitted local body ran that body
+in the hold. A Postgres claim takes no workflow task of a held queue. Now
+the hold withdraws each unpublished decision of the queue, and the market
+sync withdraws each pending decision row of a held queue. The driver
+refuses the admission of each claim of a held queue. A claim of a decision
+with an admitted local body now waits for that admission, as a keyed claim
+waits. After the resume, the run publishes again, and each decision decides
+once. The new SQLite tests are
+`decision_hold_tests::a_decision_published_before_a_hold_is_not_claimed_in_the_hold`,
+`decision_hold_tests::a_hold_refuses_the_admission_of_a_claimed_keyed_decision`,
+`decision_hold_tests::a_hold_runs_no_admitted_body_of_an_unkeyed_claim`,
+`remote_decisions::a_queue_hold_refuses_the_admission_of_a_claimed_body_decision`,
+`remote_decisions::a_queue_hold_withdraws_an_unpublished_decision` and
+`remote_decision_concurrency::a_queue_hold_refuses_the_admission_of_a_claimed_keyed_decision`
+and `remote_decision_concurrency::a_queue_hold_keeps_the_claim_of_an_older_driver`.
+A claim that needs no admission, such as one of an older driver, keeps
+its decision in the hold, so no body runs twice. The Postgres twin is
+`queue_pause_tests::a_queue_pause_holds_the_workflow_tasks_of_the_queue`.

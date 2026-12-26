@@ -25,7 +25,8 @@ use autumn_harvest::policy::RetryPolicy;
 use autumn_harvest::prelude::*;
 use autumn_harvest_sqlite::fence::WriteFence;
 use autumn_harvest_sqlite::{
-    RemoteDecision, RemoteResult, RemoteVerdict, RunState, SqliteError, SqliteRuntime, StartOptions,
+    DecisionAdmit, RemoteDecision, RemoteResult, RemoteRunning, RemoteVerdict, RunState,
+    SqliteError, SqliteRuntime, StartOptions,
 };
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -141,6 +142,24 @@ async fn local_hold_flow(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
         .map_err(|e| e.to_string())
 }
 
+/// The count of the bodies of [`quad_gate`] that ran.
+static QUADS_GATE: AtomicU32 = AtomicU32::new(0);
+
+/// A local activity that only the decider registers, with its own counter.
+#[activity(local = true)]
+async fn quad_gate(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    QUADS_GATE.fetch_add(1, Ordering::SeqCst);
+    Ok(n * 4)
+}
+
+/// Runs [`quad_gate`] as a local activity.
+#[workflow]
+async fn local_gate_flow(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_local_activity(&quad_gate_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// An activity of the `far` queue that only the decider registers.
 #[activity(queue = "far", retry = RetryPolicy::fixed(4, Duration::ZERO), start_to_close = "7s")]
 async fn far_bump(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
@@ -223,6 +242,7 @@ fn register(rt: &mut SqliteRuntime) {
     rt.register_workflow(&local_then_go_flow_info());
     rt.register_workflow(&local_pause_flow_info());
     rt.register_workflow(&local_hold_flow_info());
+    rt.register_workflow(&local_gate_flow_info());
     rt.register_workflow(&far_paced_flow_info());
     rt.register_workflow(&far_big_flow_info());
     rt.register_activity(&bump_info());
@@ -246,6 +266,7 @@ fn decider() -> SqliteRuntime {
     rt.register_activity(&quad_signal_info());
     rt.register_activity(&quad_pause_info());
     rt.register_activity(&quad_hold_info());
+    rt.register_activity(&quad_gate_info());
     rt.register_activity(&far_paced_info());
     rt.register_activity(&far_big_info());
     rt.set_worker_id("decider");
@@ -801,6 +822,98 @@ async fn a_queue_hold_while_a_local_decision_is_out_keeps_its_attempts() {
     );
     let history = rt.load_history(exec).unwrap();
     assert_replays("local_hold_flow", local_hold_flow_info().handler, history).await;
+}
+
+// A decider claims the decision of an unkeyed run that carries an admitted
+// local body. Then an operator holds the queue of the run. Such a claim
+// waits for its admission, and the driver refuses it in the hold. So no
+// body runs in the hold. After the resume the run publishes again, and the
+// body runs once. Postgres twin:
+// `a_queue_pause_holds_the_workflow_tasks_of_the_queue`.
+#[tokio::test]
+async fn a_queue_hold_refuses_the_admission_of_a_claimed_body_decision() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lg.db");
+    let mut rt = driver_on(SqliteRuntime::open(&path).unwrap());
+    let mut far = decider();
+    let exec = start_far(&mut rt, "local_gate_flow", json!(3));
+    let before = QUADS_GATE.load(Ordering::SeqCst);
+
+    let claimed = admitted(&mut rt, &mut far, exec).await;
+    rt.pause_queue(FAR, "decider outage", "oncall").unwrap();
+    assert_eq!(
+        rt.admit_remote_decision(&claimed.key()).unwrap(),
+        DecisionAdmit::Gone,
+        "a hold refuses the admission of a body"
+    );
+    assert!(!rt.remote_decision_waits(&claimed.decision_id));
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(&state, RunState::QueueHeld(queue) if queue == FAR),
+        "{state:?}"
+    );
+    assert!(
+        rt.take_remote_decisions().is_empty(),
+        "a held run publishes nothing"
+    );
+    assert_eq!(QUADS_GATE.load(Ordering::SeqCst), before, "no body ran");
+
+    rt.resume_queue(FAR, "oncall").unwrap();
+    let again = published(&mut rt, exec).await;
+    assert_eq!(again.admitted_local, claimed.admitted_local);
+    assert_eq!(
+        rt.admit_remote_decision(&again.key()).unwrap(),
+        DecisionAdmit::Admitted
+    );
+    let verdict = far.decide_remote(&again).await;
+    assert!(verdict.cycle.ran_a_local_body(), "{verdict:?}");
+    assert!(rt.apply_remote_decision(verdict).await.unwrap());
+    let state = decide_to_the_end(&mut rt, &mut far, exec).await;
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == &json!(12)),
+        "{state:?}"
+    );
+    assert_eq!(
+        QUADS_GATE.load(Ordering::SeqCst),
+        before + 1,
+        "one body ran"
+    );
+    let history = rt.load_history(exec).unwrap();
+    assert_replays("local_gate_flow", local_gate_flow_info().handler, history).await;
+}
+
+// A drive publishes a decision, and an operator holds the queue of its run
+// before the market takes it. No decider can hold that decision, so the
+// hold withdraws it. After the resume the run publishes again. Postgres
+// twin: `a_queue_pause_holds_the_workflow_tasks_of_the_queue`.
+#[tokio::test]
+async fn a_queue_hold_withdraws_an_unpublished_decision() {
+    let mut rt = driver_on(SqliteRuntime::open_in_memory().unwrap());
+    let mut far = decider();
+    let exec = start_far(&mut rt, "bumped_flow", json!(1));
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::WaitingDelivery), "{state:?}");
+
+    rt.pause_queue(FAR, "decider outage", "oncall").unwrap();
+    assert!(
+        rt.take_remote_decisions().is_empty(),
+        "the hold withdraws the unpublished decision"
+    );
+    assert_eq!(
+        rt.remote_decisions_running().unwrap(),
+        [] as [RemoteRunning; 0],
+        "no decision waits"
+    );
+
+    rt.resume_queue(FAR, "oncall").unwrap();
+    let again = published(&mut rt, exec).await;
+    let verdict = far.decide_remote(&again).await;
+    assert!(rt.apply_remote_decision(verdict).await.unwrap());
+    let state = decide_to_the_end(&mut rt, &mut far, exec).await;
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == &json!(3)),
+        "{state:?}"
+    );
 }
 
 /// The count of the bodies of [`fork_probe`] that ran.

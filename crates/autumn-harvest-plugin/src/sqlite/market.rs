@@ -56,7 +56,14 @@
 //!   driver, as a claimed activity row does. The driver admits the claim
 //!   while the key has a free slot. At a full key, it drops the decision,
 //!   and the row goes. A pending row holds no slot, as a Postgres `PENDING`
-//!   task does. A decision with no key gets its admission at the publish.
+//!   task does. A claim of a decision that carries an admitted local body
+//!   waits for its driver too. Any other decision with no key gets its
+//!   admission at the publish.
+//! - A Postgres claim takes no workflow task of a held queue. The sync
+//!   withdraws each pending decision row of a held queue, and its driver
+//!   drops the decision. The driver refuses the admission of each claim of
+//!   a held queue. So no body runs in the hold. After the release, the next
+//!   drive of the run publishes again.
 //! - Each commit on the control database wakes the drivers with remote
 //!   tasks, and each serving process. The poll interval stays the floor.
 //! - The sync times out a remote task past a deadline, as the Postgres
@@ -323,8 +330,8 @@ impl Row {
 
     /// Whether this row is a claimed decision with no admission. Its
     /// claimant decides nothing before the admission, if the decision asks
-    /// for one. A decision of an older driver asks for none, see
-    /// [`Market::awaits_slot`].
+    /// for one, see `RemoteDecision::needs_admission`. A decision of an
+    /// older driver asks for none, see [`Market::awaits_slot`].
     fn waits_for_slot(&self) -> bool {
         self.kind == DECISION && self.state == "RUNNING" && self.admission.is_none()
     }
@@ -995,6 +1002,9 @@ impl Market {
                 {
                     self.expire(row, own).await?;
                 }
+                Some(row) if row.kind == DECISION && row.state == "PENDING" && remote.held => {
+                    self.withdraw_held(row, own).await?;
+                }
                 Some(row) if row.state == "PENDING" => self.refresh_builds(row, remote).await?,
                 Some(row) if row.waits_for_slot() => self.admit_decision(row, own).await?,
                 Some(row) if row.kind == DECISION && row.state == "RUNNING" => {
@@ -1197,12 +1207,12 @@ impl Market {
         }
     }
 
-    /// Admit the claimed decision `row` to a slot of the concurrency key of
-    /// its run, through the driver `own`.
+    /// Admit the claimed decision `row` through the driver `own`: the hold
+    /// of its queue, then a slot of the concurrency key of its run.
     ///
     /// An admitted claim gets its admission, and its claimant decides it. A
-    /// full key drops the decision in the driver, so the row goes. The
-    /// claimant then reads no row, and claims other work.
+    /// full key or a held queue drops the decision in the driver, so the
+    /// row goes. The claimant then reads no row, and claims other work.
     async fn admit_decision(
         &self,
         row: &Row,
@@ -1224,6 +1234,27 @@ impl Market {
             Some(DecisionAdmit::Full | DecisionAdmit::Gone) => self.delete(row).await,
             None => Ok(()),
         }
+    }
+
+    /// Withdraw the pending decision `row` of a held queue, and drop its
+    /// decision in the driver `own`.
+    ///
+    /// A Postgres claim takes no workflow task of a held queue. The market
+    /// does not read the holds of a file, so the sync takes the row away. A
+    /// claim that took the row first keeps it. A claim that needs an
+    /// admission then gets none in the hold. Any other claim runs no body,
+    /// and the driver reads its verdict as stale in the hold. The next
+    /// drive after the release publishes again.
+    async fn withdraw_held(
+        &self,
+        row: &Row,
+        own: &mpsc::WeakSender<Command>,
+    ) -> Result<(), String> {
+        if self.withdraw(row).await? {
+            let key = row.key();
+            run_on(own, move |runtime| Ok(runtime.withdraw_held_decision(&key))).await;
+        }
+        Ok(())
     }
 
     /// Write the admitted start `text` to the claim of `row`, while the
@@ -1482,7 +1513,7 @@ impl Market {
             builds: builds_json(decision.builds.as_deref())?,
             exec: decision.exec_id.to_string(),
             requires: None,
-            admission: (!decision.slot_admission).then_some(DECISION_ADMITTED),
+            admission: (!decision.needs_admission()).then_some(DECISION_ADMITTED),
         };
         self.publish_row(row).await
     }
@@ -1985,15 +2016,15 @@ impl Market {
         Ok(rows.into_iter().map(|row| row.target_key).collect())
     }
 
-    /// Whether `row` is a claim that waits for a slot of the concurrency key
-    /// of its run. Only a decision with a slot admission waits. A claim of
-    /// an older driver decides at once, with no admission.
+    /// Whether `row` is a claim that waits for the admission of its driver.
+    /// Only a decision that needs an admission waits: a keyed run or an
+    /// admitted local body. A claim of an older driver decides at once.
     async fn awaits_slot(&self, row: &Row) -> Result<bool, String> {
         if !row.waits_for_slot() {
             return Ok(false);
         }
         let decision = self.decision_of(&row.target_key, &row.task_id).await?;
-        Ok(decision.is_some_and(|decision| decision.slot_admission))
+        Ok(decision.is_some_and(|decision| decision.needs_admission()))
     }
 
     /// Move the claim of `row` to `state`, with one more crash strike and
@@ -2508,18 +2539,19 @@ impl Serving {
         }
     }
 
-    /// Wait for the driver of the file of `claim` to admit it to a slot of
-    /// the concurrency key of its run.
+    /// Wait for the driver of the file of `claim` to admit it. The driver
+    /// checks the hold of its queue, then a slot of the key of its run.
     ///
     /// A Postgres worker runs a workflow task only after its claim passed
-    /// the key gate. A decision with no key needs no admission. `false`
-    /// when the claim is gone: the key was full, or the run closed. A wait
-    /// past the grace of the market puts the claim back to `PENDING`, as
-    /// the wait of an activity admission does. A stop puts it back too. A
-    /// failed write at a stop leaves the claim to the sweep, which puts it
-    /// back with no crash strike.
+    /// the hold and the key gate. A decision with no key and no admitted
+    /// local body runs no body, so it needs no admission. `false` when the
+    /// claim is gone: the queue was held, the key was full, or the run
+    /// closed. A wait past the grace of the market puts the claim back to
+    /// `PENDING`, as the wait of an activity admission does. A stop puts it
+    /// back too. A failed write at a stop leaves the claim to the sweep,
+    /// which puts it back with no crash strike.
     async fn decision_admitted(&self, claim: &DecisionClaim, stop: &CancellationToken) -> bool {
-        if !claim.decision.slot_admission {
+        if !claim.decision.needs_admission() {
             return true;
         }
         let fence = claim.fence();
@@ -3002,6 +3034,9 @@ mod decision_slot_tests;
 
 #[cfg(test)]
 mod admit_race_tests;
+
+#[cfg(test)]
+mod decision_hold_tests;
 
 #[cfg(test)]
 mod tests {

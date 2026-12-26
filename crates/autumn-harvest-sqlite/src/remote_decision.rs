@@ -168,13 +168,14 @@ pub struct RemoteDecision {
     /// key of its run, see
     /// [`SqliteRuntime::admit_remote_decision`](crate::SqliteRuntime::admit_remote_decision).
     /// The claimant decides only after the driver admits the claim. A
-    /// publish from an older process has `false`.
+    /// publish from an older process has `false`. A claim of a decision
+    /// with an admitted local body waits too, see [`Self::needs_admission`].
     #[serde(default)]
     pub slot_admission: bool,
 }
 
-/// The answer of the driver to a claim of a decision that waits for a slot
-/// of its concurrency key.
+/// The answer of the driver to a claim of a decision that waits for its
+/// admission, see [`RemoteDecision::needs_admission`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecisionAdmit {
     /// The decision holds a slot of its key. Its claimant decides it.
@@ -182,7 +183,9 @@ pub enum DecisionAdmit {
     /// The key has no free slot. The driver drops the decision, so the
     /// market deletes its row. The run publishes again once a slot frees.
     Full,
-    /// The decision no longer waits. The market deletes its row.
+    /// The decision no longer waits. The market deletes its row. A hold
+    /// of the queue of the run drops the decision and answers this too.
+    /// The run publishes again after the release.
     Gone,
 }
 
@@ -241,6 +244,20 @@ impl RemoteDecision {
             || self
                 .admitted_local
                 .is_some_and(|admitted| admitted.activity_id == activity_id)
+    }
+
+    /// Whether a claim of this decision waits for its admission by the
+    /// driver, see
+    /// [`SqliteRuntime::admit_remote_decision`](crate::SqliteRuntime::admit_remote_decision).
+    ///
+    /// A claim of a keyed run waits for a slot of its key. A claim that
+    /// carries an admitted local body waits too. A queue hold placed after
+    /// the publish then refuses the admission, so no body runs in the hold.
+    /// A decision with neither runs no body, and its claimant decides it at
+    /// once.
+    #[must_use]
+    pub const fn needs_admission(&self) -> bool {
+        self.slot_admission || (self.admits_locals && self.admitted_local.is_some())
     }
 
     /// Whether `task_id` names a decision.
