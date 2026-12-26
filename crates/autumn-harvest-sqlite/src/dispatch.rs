@@ -715,9 +715,10 @@ pub fn cost_holds(hold: Option<&autumn_harvest::cost_hold::CostHold>, name: &str
 
 /// The count of `RUNNING` rows of the concurrency key, across all runs.
 ///
-/// A remote task counts from its publish. So the market never holds more
-/// tasks of a key than its cap, and the admission of a start needs no
-/// second count.
+/// A remote task counts from the admission of its start, not from its
+/// publish. Postgres counts only the claimed rows of a key. So a published
+/// task that no process claims holds no slot. The admission counts the key
+/// again in the transaction that records the start.
 ///
 /// # Errors
 ///
@@ -727,7 +728,8 @@ pub fn running_with_key(conn: &Connection, key: &str) -> SqliteResult<i64> {
     Ok(conn
         .prepare_cached(
             "SELECT COUNT(*) FROM harvest_tasks \
-             WHERE state = 'RUNNING' AND concurrency_key = ?1",
+             WHERE state = 'RUNNING' AND concurrency_key = ?1 \
+             AND (remote_at IS NULL OR remote_started_at IS NOT NULL)",
         )?
         .query_row(params![key], |row| row.get(0))?)
 }

@@ -133,10 +133,10 @@ impl SqliteRuntime {
     ///   the compat pairs that the file holds now.
     /// - The rate limit takes its token here. With no token, the task waits
     ///   for the next one.
-    ///
-    /// The concurrency cap needs no check here. The publish counts the task
-    /// on its key, so the market never holds more tasks of a key than its
-    /// cap.
+    /// - The concurrency cap counts the inline attempts and the admitted
+    ///   remote starts of the key. A full key holds the task. A published
+    ///   task that no process claims holds no slot, as a Postgres `PENDING`
+    ///   row holds none.
     ///
     /// A held task goes back to `PENDING` and spends no attempt, so the next
     /// publish hands it out again. An admitted task records its start time,
@@ -195,11 +195,11 @@ impl SqliteRuntime {
             return Ok(RemoteAdmit::Withdrawn);
         }
         let spec = self.activities.get(&task.name);
-        // The serving process checked the labels of its claim. The publish
-        // counted the task on its concurrency key.
+        // The serving process checked the labels of its claim. The gate
+        // counts the concurrency key here, as a Postgres claim counts it. A
+        // full key withdraws the claim with no strike and no attempt.
         let mut rated = task.clone();
         rated.dispatch.required_capabilities = None;
-        rated.dispatch.concurrency_key = None;
         let gates = dispatch::Gates {
             labels: &HashMap::new(),
             rate: spec.and_then(|spec| spec.dispatch.rate_limit.as_ref()),

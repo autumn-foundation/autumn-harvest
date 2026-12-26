@@ -2920,3 +2920,17 @@ detached thread with a runtime of its own, and runs to its end there. The
 plugin tests time the wait on each runtime flavor. The test of a stop
 during a heartbeat write now checks that the give back stores the last
 beat, not the beat of the write in flight.
+
+A remote activity of a concurrency key now takes its slot when its file
+admits the claimed start, not at the publish. A published task that no
+process claims held the key with no body, so an inline task of the key
+waited without end. The count now skips a remote task with no admission,
+and the admission checks the key in the transaction that records the
+start. A full key gives the claim back with no strike and no attempt. The
+SQLite tests are `an_unclaimed_remote_task_holds_no_slot_of_its_key`,
+`the_admission_binds_the_key_across_remote_and_inline_starts`,
+`an_inline_attempt_in_flight_refuses_a_remote_admission_of_its_key` and
+`a_returned_claim_frees_its_key_and_an_admitted_one_survives_a_restart`.
+The Postgres twins are `pending_keyed_row_on_an_unpolled_queue_holds_no_slot`,
+`returned_claim_frees_its_key_slot` and
+`per_key_concurrency_cap_enforced_across_fleet`.

@@ -4015,8 +4015,8 @@ driver pass ──► apply the result, fenced by attempt and reclaims
 
 - **The publish runs the readiness steps.** A task past its start or
   total deadline times out at the publish. A full concurrency key leaves
-  it `PENDING`, and a published task counts on its key. The publish takes
-  no rate token. It marks the task `RUNNING` with its publish time in
+  it `PENDING`. A published task holds no slot of its key until the file
+  admits its start. The publish takes no rate token. It marks the task `RUNNING` with its publish time in
   `harvest_tasks.remote_at`. An open never reclaims such a task.
 - **The claim runs the gates of the serving process.** A row carries the
   frozen `requires` expression of its task. A serving process claims a
@@ -4030,8 +4030,11 @@ driver pass ──► apply the result, fenced by attempt and reclaims
 - **The file admits each start.** A claimed activity row runs no body
   until the driver of its file admits the start, in one transaction of
   the file. A pause of the queue, the activity or the run holds the task.
-  So do a build that the compat pairs of now do not allow, and an empty
-  rate bucket. A held task goes back to `PENDING` in its file, with its
+  So do a build that the compat pairs of now do not allow, an empty
+  rate bucket and a full concurrency key. The key counts the inline
+  attempts and the admitted remote starts, as a Postgres claim counts the
+  claimed rows of the key. So a task that no process claims blocks no
+  other task of its key. A held task goes back to `PENDING` in its file, with its
   attempt and its reclaims, and the market row goes. A task past a deadline times out. The
   admission takes the rate token, and records the start time in
   `harvest_tasks.remote_started_at`. A claim that no driver admits in the

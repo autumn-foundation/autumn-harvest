@@ -11473,6 +11473,74 @@ async fn per_key_concurrency_does_not_block_other_keys() {
     );
 }
 
+/// Enqueue one due activity row of `name` on `queue`, under `key` with one
+/// slot.
+async fn enqueue_keyed_activity(conn: &mut AsyncPgConnection, queue: &str, name: &str, key: &str) {
+    let mut params = EnqueueParams::new(queue, TaskType::Activity, serde_json::json!({}));
+    params.activity_name = Some(name.into());
+    params.concurrency_key = Some(key.to_owned());
+    params.max_concurrent = Some(1);
+    params.scheduled_at = Timestamp::now() - jiff::SignedDuration::from_secs(1);
+    queue::enqueue(conn, &params)
+        .await
+        .expect("enqueue a keyed activity");
+}
+
+/// A `PENDING` row of a key on a queue that no worker polls holds no slot.
+/// A claim counts only the `RUNNING` rows of the key. Twin of the `SQLite`
+/// `remote_tasks::an_unclaimed_remote_task_holds_no_slot_of_its_key`.
+#[tokio::test]
+async fn pending_keyed_row_on_an_unpolled_queue_holds_no_slot() {
+    const KEY: &str = "tenant:unpolled";
+    let (mut conn, _container) = setup_test_db().await;
+    enqueue_keyed_activity(&mut conn, "unpolled", "far_step", KEY).await;
+    enqueue_keyed_activity(&mut conn, "default", "near_step", KEY).await;
+
+    let polled = vec!["default".to_owned()];
+    let task = queue::claim_task(&mut conn, &polled, "worker-polled", "", None, &[], &[])
+        .await
+        .expect("claim query")
+        .expect("the pending row of the other queue holds no slot");
+    assert_eq!(task.concurrency_key.as_deref(), Some(KEY));
+
+    let other = vec!["unpolled".to_owned()];
+    let blocked = queue::claim_task(&mut conn, &other, "worker-other", "", None, &[], &[])
+        .await
+        .expect("claim query");
+    assert!(blocked.is_none(), "the running row holds the one slot");
+}
+
+/// A claim that goes back unstarted frees its slot, and the next claim of
+/// the key takes it. Twin of the `SQLite`
+/// `remote_tasks::a_returned_claim_frees_its_key_and_an_admitted_one_survives_a_restart`.
+#[tokio::test]
+async fn returned_claim_frees_its_key_slot() {
+    const KEY: &str = "tenant:returned";
+    let (mut conn, _container) = setup_test_db().await;
+    enqueue_keyed_activity(&mut conn, "default", "keyed_step", KEY).await;
+    enqueue_keyed_activity(&mut conn, "default", "keyed_step", KEY).await;
+    let queues = vec!["default".to_owned()];
+
+    let first = queue::claim_task(&mut conn, &queues, "worker-a", "", None, &[], &[])
+        .await
+        .expect("claim query")
+        .expect("the first row takes the slot");
+    let full = queue::claim_task(&mut conn, &queues, "worker-b", "", None, &[], &[])
+        .await
+        .expect("claim query");
+    assert!(full.is_none(), "the key has one slot");
+
+    let claim = TaskClaim::of(&first).expect("a claimed row has a claim");
+    let write = queue::release_unstarted_claim(&mut conn, &claim)
+        .await
+        .expect("release");
+    assert_eq!(write, queue::ClaimWrite::Applied);
+    let next = queue::claim_task(&mut conn, &queues, "worker-b", "", None, &[], &[])
+        .await
+        .expect("claim query");
+    assert!(next.is_some(), "the returned claim freed its slot");
+}
+
 // ──────────── ActivityContext::attempt() / previous_failure() via worker ─────
 
 /// Shared state captured by the retry-aware activity across all attempts.
