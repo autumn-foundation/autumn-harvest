@@ -884,7 +884,9 @@ back to `RUNNING`. It shifts the open deadlines by the pause span: the run
 deadline, the `schedule_to_close` deadline of an open task, and the
 deadline of a pending external activity. The shift has the Postgres bound
 of 100 years. The pause held each pending task, so the start budget gets
-the credit of an activity or queue hold, and `run_at` moves with it. A
+the credit of an activity or queue hold, and `run_at` moves with it. The
+pause puts a task that waits in the task market and that no file admitted
+back to `PENDING`, so it gets the same credit. A
 task with no start deadline yet keeps the credit for its first claim. A
 task with no total deadline yet keeps the pause span the same way, because
 Postgres sets that deadline at the schedule and shifts it. A task that is
@@ -975,7 +977,10 @@ on every run and survives a reopen. A held task stays `PENDING` and spends
 no attempt. A task that already runs is not touched. Its start budget does
 not apply while it is held. Its `schedule_to_close` deadline still applies,
 so the drive times out a held task at that deadline. `next_wake` counts only
-that deadline for a held task. A held task with none is no wake.
+that deadline for a held task. A held task with none is no wake. A task that
+waits in the task market and that no file admitted goes back to `PENDING` at
+the pause, so the hold covers it too. See
+[The task market](#the-task-market-issue-2948).
 
 **Idempotency.** A repeat pause succeeds with `newly_paused = false` and
 keeps the first reason, actor and time. A resume of a name with no hold
@@ -4055,6 +4060,24 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   driver can admit the claim just before that unclaim. The unclaim then
   changes no row, and the serving process reads the admission again. The
   admitted body runs, or goes back at a stop.
+- **A pause holds a published task that no file admitted.** An activity
+  hold, a queue hold or a run pause puts each such task in its scope back
+  to `PENDING`, in the transaction of the pause. On Postgres such a task is
+  a `PENDING` row that no worker claimed. So the rules of a held pending
+  task apply. Its start budget does not apply in the pause, and the
+  resume credits the held time. An activity or a queue hold keeps the
+  total deadline, so the publish times the task out at that deadline. A
+  run pause moves that deadline by the pause span at the resume. A later
+  claim of the market row fails its fence and runs no body. The pause
+  spends no attempt and no reclaim. An admitted task started, so a pause
+  does not touch it.
+- **A held task times out on its total deadline only.** The publish reads
+  the hold of a task, as the inline claim does. So a held task with a start
+  and a total budget times out with `ScheduleToClose`, as on Postgres.
+- **A run pause holds the total deadline of an admitted task.** The market
+  sync times out no task of a `PAUSED` run, as the Postgres scanner skips
+  each task of a paused execution. The resume moves the total deadline of
+  the admitted task by the pause span.
 - **A remote attempt is an inline attempt.** The serving process asks its
   circuit breakers before the body and reports the outcome to them. The
   task carries its frozen retry policy. So a failure that the policy lists

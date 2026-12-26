@@ -105,6 +105,13 @@ kind = ["read"]
 tables = ["harvest_tasks"]
 measured = "unmeasured"
 
+["withdraw_unadmitted"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_tasks"]
+measured = "unmeasured"
+
 ["withdraw"]
 driver = "per_task"
 backend = ["sqlite"]

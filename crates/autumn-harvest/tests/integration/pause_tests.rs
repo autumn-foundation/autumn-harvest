@@ -555,6 +555,64 @@ async fn schedule_to_close_scanner_skips_paused_executions() {
     );
 }
 
+/// The scan skips a `RUNNING` task of a `PAUSED` execution too. A remote
+/// SQLite task that a file admitted is the twin of that row.
+#[tokio::test]
+async fn schedule_to_close_scanner_skips_running_tasks_of_paused_executions() {
+    use autumn_harvest::timeout::{TimeoutReason, find_timed_out_tasks};
+
+    let (url, _c) = setup().await;
+    let mut conn = connect(&url).await;
+    let exec_id = start(&mut conn, "wf", "s2c-pause-running-1").await;
+    let task_id = insert_pending_activity_task(
+        &mut conn,
+        exec_id,
+        jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1),
+    )
+    .await;
+    diesel::sql_query(
+        "UPDATE harvest_task_queue SET state = 'RUNNING', started_at = NOW() WHERE id = $1",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(task_id)
+    .execute(&mut conn)
+    .await
+    .expect("mark the task running");
+
+    pause_workflow_execution(&mut conn, exec_id, Some("contain"), "oncall", &NoOpMetrics)
+        .await
+        .expect("pause should succeed");
+    let timed_out = find_timed_out_tasks(&mut conn)
+        .await
+        .expect("scan should succeed");
+    assert!(
+        !timed_out
+            .iter()
+            .any(|(t, r)| t.id == task_id && *r == TimeoutReason::ScheduleToClose),
+        "a running task of a paused execution keeps its total deadline"
+    );
+
+    resume_workflow_execution(&mut conn, exec_id, "oncall", &NoOpMetrics)
+        .await
+        .expect("resume should succeed");
+    diesel::sql_query(
+        "UPDATE harvest_task_queue \
+         SET schedule_to_close_at = NOW() - INTERVAL '1 second' WHERE id = $1",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(task_id)
+    .execute(&mut conn)
+    .await
+    .expect("backdate deadline");
+    let timed_out = find_timed_out_tasks(&mut conn)
+        .await
+        .expect("scan should succeed");
+    assert!(
+        timed_out
+            .iter()
+            .any(|(t, r)| t.id == task_id && *r == TimeoutReason::ScheduleToClose),
+        "after the resume the total deadline of a running task applies again"
+    );
+}
+
 #[tokio::test]
 async fn resume_shifts_schedule_to_close_at_by_pause_span() {
     // AC5 (issue #609) × #378: resume pushes each open task's

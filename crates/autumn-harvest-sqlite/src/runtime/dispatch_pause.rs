@@ -20,6 +20,7 @@ use jiff::Timestamp;
 
 use crate::dispatch_pause::{self as stored, Hold, HoldRow};
 use crate::error::{SqliteError, SqliteResult};
+use crate::remote_task::{self, PauseScope};
 
 use super::SqliteRuntime;
 
@@ -53,8 +54,9 @@ impl SqliteRuntime {
     /// The hold is a durable row that the claim reads, on every run. Each
     /// `PENDING` task of the type stays `PENDING` and spends no attempt. Its
     /// start budget does not apply while it is held, and its total deadline
-    /// still does. A task that already runs is not touched. The call writes
-    /// nothing to the history.
+    /// still does. A published task that no file admitted goes back to
+    /// `PENDING` first, so the hold covers it too. A task that already runs
+    /// is not touched. The call writes nothing to the history.
     ///
     /// A repeat pause succeeds with `newly_paused` set to `false` and keeps
     /// the first reason, actor and time. `held_task_count` is the count of
@@ -227,6 +229,11 @@ impl SqliteRuntime {
 
     /// Count the held backlog and place the hold in one transaction.
     /// Returns the stored row, the count and whether this call placed it.
+    ///
+    /// A published task that no file admitted goes back to `PENDING` first,
+    /// see [`withdraw_unadmitted`](crate::remote_task::withdraw_unadmitted).
+    /// So the count includes it, as the Postgres count includes a `PENDING`
+    /// row that no worker claimed.
     fn place_hold(
         &mut self,
         hold: Hold,
@@ -236,6 +243,11 @@ impl SqliteRuntime {
     ) -> SqliteResult<(HoldRow, i64, bool)> {
         let paused_at = (self.now_fn)().as_microsecond();
         let tx = self.conn.transaction()?;
+        let scope = match hold {
+            Hold::Activity => PauseScope::Activity(name),
+            Hold::Queue => PauseScope::Queue(name),
+        };
+        remote_task::withdraw_unadmitted(&tx, scope)?;
         let backlog = stored::held_count(&tx, hold, name)?;
         let (row, added) = stored::place(&tx, hold, name, reason, paused_by, paused_at)?;
         tx.commit()?;

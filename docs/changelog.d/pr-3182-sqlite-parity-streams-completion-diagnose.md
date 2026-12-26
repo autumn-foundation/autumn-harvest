@@ -3013,3 +3013,34 @@ tests are `a_sealed_verdict_holds_no_plain_digest_and_keeps_the_frozen_keys`,
 `a_sealed_outbox_digest_still_fences_a_mapping_change` and
 `the_sweep_re_encrypts_the_outbox_input_digest`. Postgres has no frozen
 path and stores no digest.
+
+An operator pause now holds a remote task that waits in the task market and
+that no file admitted. An activity hold, a queue hold and a run pause put
+each such task back to `PENDING` in its file, in the transaction of the
+pause. So the rules of a held pending task apply: the start budget does not
+apply in the pause, and the resume credits the held time. An activity or a
+queue hold keeps the total deadline. A run pause moves it by the pause span
+at the resume. Before, the market sync timed such a task out with
+`ScheduleToStart` in the pause, and the resume gave it no credit. The pause
+count now includes it. An admitted task is not touched. The SQLite tests
+are in `remote_task_pause.rs`. The Postgres twins are
+`resume_credits_the_held_time_only_not_the_whole_wait`,
+`schedule_to_start_is_suspended_while_paused_and_after_resume`,
+`queue_pause_suppresses_only_schedule_to_start`,
+`resume_shifts_scheduled_at_for_frozen_rows_only`,
+`schedule_to_close_scanner_skips_paused_executions`,
+`resume_shifts_schedule_to_close_at_by_pause_span` and
+`pause_does_not_abort_in_flight_instances`.
+
+A held remote task with a start and a total budget now times out with
+`ScheduleToClose` at its total deadline. Before, the publish read the start
+deadline first and recorded `ScheduleToStart`, unlike the inline claim and
+Postgres. A run pause now also holds the total deadline of an admitted
+remote task. Before, the market sync timed it out in the pause. The resume
+moves that deadline by the pause span, as on Postgres. The SQLite tests are
+`an_activity_hold_times_out_a_published_task_on_its_total_deadline`,
+`a_queue_hold_times_out_a_published_task_on_its_total_deadline` and
+`a_workflow_pause_moves_the_total_deadline_of_an_admitted_task`. The
+Postgres twins are
+`a_held_task_past_both_deadlines_times_out_with_schedule_to_close` and
+`schedule_to_close_scanner_skips_running_tasks_of_paused_executions`.

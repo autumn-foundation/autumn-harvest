@@ -582,6 +582,63 @@ pub(crate) fn withdraw(conn: &Connection, task_id: &str) -> SqliteResult<()> {
     Ok(())
 }
 
+/// The scope of a new operator pause.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PauseScope<'a> {
+    /// A hold on one activity type.
+    Activity(&'a str),
+    /// A hold on one queue.
+    Queue(&'a str),
+    /// A pause of one run.
+    Run(ExecutionId),
+}
+
+/// The update of [`withdraw_unadmitted`] without its scope filter. The
+/// partial index `idx_harvest_tasks_remote_running` holds its rows.
+macro_rules! withdraw_unadmitted_sql {
+    () => {
+        "UPDATE harvest_tasks SET state = 'PENDING', remote_at = NULL \
+         WHERE state = 'RUNNING' AND remote_at IS NOT NULL AND remote_started_at IS NULL"
+    };
+}
+
+/// Put each published task in `scope` that no file admitted back to
+/// `PENDING`, with no reclaim and no spent attempt. Returns the count.
+///
+/// A pause calls it in its own transaction. On Postgres such a task is a
+/// `PENDING` row that no worker claimed, so the pause holds it. Here the
+/// task then waits in its file as an inline task does. Thus the rules of
+/// a held `PENDING` task apply to it:
+///
+/// - Its start budget does not apply in the pause.
+/// - The resume credits the held time to that budget.
+/// - An activity or a queue hold keeps its total deadline. The publish
+///   times it out at that deadline.
+///
+/// A claim of the market row that comes later fails its fence, so it runs
+/// no body. An admitted task started, so it stays `RUNNING`.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub(crate) fn withdraw_unadmitted(conn: &Connection, scope: PauseScope<'_>) -> SqliteResult<usize> {
+    let (sql, key) = match scope {
+        PauseScope::Activity(name) => (
+            concat!(withdraw_unadmitted_sql!(), " AND name = ?1"),
+            name.to_owned(),
+        ),
+        PauseScope::Queue(name) => (
+            concat!(withdraw_unadmitted_sql!(), " AND queue = ?1"),
+            name.to_owned(),
+        ),
+        PauseScope::Run(exec) => (
+            concat!(withdraw_unadmitted_sql!(), " AND exec_id = ?1"),
+            exec.to_string(),
+        ),
+    };
+    Ok(conn.prepare_cached(sql)?.execute(params![key])?)
+}
+
 /// Whether an operator pause holds the task `task_id` now: a pause of its
 /// queue, of its activity or of its run. The rule is that of the publish,
 /// which reads only the tasks of a `RUNNING` run.

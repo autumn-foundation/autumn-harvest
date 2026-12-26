@@ -8,6 +8,9 @@
 //!   does not apply while it is held. Its total deadline still applies, so
 //!   the claim takes a held task once that deadline passes, and the drain
 //!   times it out.
+//! - A published task that no file admitted goes back to `PENDING` at the
+//!   pause. On Postgres it is a `PENDING` row that no worker claimed. So the
+//!   two rules above apply to it, and the resume credits it too.
 //! - A repeat pause keeps the first row, so the first reason, actor and time
 //!   survive.
 //! - A resume deletes the row and credits the held time to the start budget

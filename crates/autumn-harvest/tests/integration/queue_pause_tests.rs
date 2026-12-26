@@ -571,6 +571,44 @@ async fn schedule_to_start_is_suspended_while_paused_and_after_resume() {
     );
 }
 
+/// A queue pause suspends the start budget only. A held task past its start
+/// and total deadlines times out with `ScheduleToClose`, never with
+/// `ScheduleToStart`. The SQLite publish and inline claim record the same type.
+#[tokio::test]
+async fn a_held_task_past_both_deadlines_times_out_with_schedule_to_close() {
+    use diesel_async::RunQueryDsl;
+    let (mut conn, _c) = setup_db().await;
+    let q = unique_queue("both");
+    let task = enqueue_activity(&mut conn, &q, Some(jiff::SignedDuration::from_secs(1))).await;
+
+    queue_pause::pause_queue(&mut conn, &q, "warehouse down", "alice", None)
+        .await
+        .expect("pause");
+    backdate_scheduled_at(&mut conn, task, 600).await;
+    backdate_paused_at(&mut conn, &q, 600).await;
+    diesel::sql_query(
+        "UPDATE harvest_task_queue \
+         SET schedule_to_close_at = NOW() - INTERVAL '1 second' WHERE id = $1",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(task)
+    .execute(&mut conn)
+    .await
+    .expect("backdate the total deadline");
+
+    let reasons: Vec<TimeoutReason> = timeout::find_timed_out_tasks(&mut conn)
+        .await
+        .expect("scan")
+        .into_iter()
+        .filter(|(t, _)| t.id == task)
+        .map(|(_, reason)| reason)
+        .collect();
+    assert_eq!(
+        reasons,
+        [TimeoutReason::ScheduleToClose],
+        "a held task times out on its total deadline only"
+    );
+}
+
 /// The resume shift credits held time back to `scheduled_at` without ever
 /// pushing it into the future, and preserves pre-pause waiting.
 #[tokio::test]
