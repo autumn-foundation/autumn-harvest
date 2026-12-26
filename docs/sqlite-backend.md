@@ -4238,7 +4238,11 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   moved deadline applies. The start-to-close and the heartbeat timeouts
   still apply in a pause, as on Postgres. The driver holds the writer lock
   of its file while an inline body runs, so no pause lands in an inline
-  body.
+  body. A pause lands between two drives, and a paused run runs no cycle.
+  So no next local body and no local retry starts in the pause. A Postgres
+  worker keeps a local attempt that a pause lands in, and parks the task
+  before another local body or retry starts. It also reads the run state
+  after a local backoff.
 - **A remote attempt is an inline attempt.** The serving process asks its
   circuit breakers before the body and reports the outcome to them. The
   task carries its frozen retry policy. So a failure that the policy lists

@@ -1,5 +1,6 @@
 //! Inline runs of local activities inside a workflow task.
 
+use super::activity_timeout::owning_execution_is_paused;
 use super::capability_miss::CapabilityMissKind;
 use super::commands::DetachedSpawnPersistence;
 use super::extract::{
@@ -446,7 +447,8 @@ const fn inline_end(events: Vec<WorkflowEvent>, paused: bool) -> LocalActivityIn
 /// exhausted retry policy still returns
 /// [`LocalActivityInlineOutcome::Complete`], because the failure is in history.
 /// Returns [`LocalActivityInlineOutcome::Paused`] when an attempt lands after
-/// a pause that still holds. No other body then runs in this cycle.
+/// a pause that still holds, or when a pause holds after a backoff. No other
+/// body then runs in this cycle.
 ///
 /// # Errors
 ///
@@ -1000,6 +1002,13 @@ pub(super) async fn run_local_activity_inline(
                     local_retry_delay(policy_delay, typed.as_ref(), registry.retry_after_ceiling)
                 {
                     tokio::time::sleep(delay).await;
+                }
+                // A pause can also land in the backoff. No marker then comes
+                // before the next attempt, so the run state decides before
+                // the retry body starts. The park re-checks it under the row
+                // lock.
+                if owning_execution_is_paused(conn, exec_id).await? {
+                    return Ok(LocalActivityInlineOutcome::Paused(all_new_events));
                 }
             }
         }

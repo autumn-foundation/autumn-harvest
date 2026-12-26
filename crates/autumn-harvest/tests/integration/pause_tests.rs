@@ -2134,6 +2134,119 @@ async fn a_pause_in_a_local_attempt_holds_the_next_local_activity() {
     );
 }
 
+/// The bodies of [`backoff_in_pause_local`] that ran.
+static BACKOFF_IN_PAUSE_RUNS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Local activity handler whose first body fails at once. A later body
+/// succeeds at once.
+fn backoff_in_pause_local<'a>(
+    _ctx: &'a autumn_harvest::ActivityContext,
+    _input: Value,
+) -> Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>> {
+    Box::pin(async move {
+        if BACKOFF_IN_PAUSE_RUNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+            return Ok(serde_json::json!("retried"));
+        }
+        Err("the first attempt fails".to_string())
+    })
+}
+
+/// Runs [`backoff_in_pause_local`] with two attempts and an exact 3s
+/// backoff.
+fn backoff_in_pause_wf<'a>(
+    ctx: &'a WorkflowContext,
+    _input: Value,
+) -> Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>> {
+    Box::pin(async move {
+        ctx.execute_local_activity_raw(
+            "backoff_in_pause_local",
+            Value::Null,
+            Some(
+                autumn_harvest::policy::RetryPolicy::fixed(2, Duration::from_secs(3))
+                    .with_jitter(autumn_harvest::policy::JitterPolicy::None),
+            ),
+            Some(30),
+        )
+        .await
+        .map_err(|e| e.to_string())
+    })
+}
+
+/// A pause that lands in the backoff of a local retry holds the retry
+/// until the resume.
+///
+/// The failed attempt commits before the pause, so no pause marker comes
+/// before it. The cycle reads the run state after the backoff and parks
+/// the run. A cycle that goes on runs the retry body in the pause. The
+/// SQLite twin is `inline_close_pause::a_pause_in_a_local_backoff_holds_the_retry`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pause_in_a_local_backoff_holds_the_retry() {
+    let (url, _c) = setup().await;
+    let mut conn = connect(&url).await;
+    let exec_id = start(&mut conn, "backoff_in_pause_wf", "local-pause-backoff").await;
+
+    let registry = Arc::new(HandlerRegistry::new(
+        vec![wf_info("backoff_in_pause_wf", backoff_in_pause_wf)],
+        vec![local_info("backoff_in_pause_local", backoff_in_pause_local)],
+    ));
+    let worker = Arc::new(make_worker(registry));
+    let pool = build_pool(&url);
+    let runner = Arc::clone(&worker);
+    let handle = tokio::spawn(async move {
+        let _ = tokio::time::timeout(Duration::from_secs(40), runner.run(&pool)).await;
+    });
+
+    wait_for_event(&mut conn, exec_id, |e| {
+        matches!(e, WorkflowEvent::LocalActivityFailed { attempt: 1, .. })
+    })
+    .await;
+    pause_workflow_execution(&mut conn, exec_id, Some("contain"), "oncall", &NoOpMetrics)
+        .await
+        .expect("pause should succeed");
+    // The backoff ends in the pause.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(
+        BACKOFF_IN_PAUSE_RUNS.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "no retry body starts in the pause"
+    );
+    assert_eq!(get_state(&mut conn, exec_id).await, "PAUSED");
+
+    resume_workflow_execution(&mut conn, exec_id, "oncall", &NoOpMetrics)
+        .await
+        .expect("resume should succeed");
+    wait_for_state(&mut conn, exec_id, &["COMPLETED", "FAILED", "TIMED_OUT"]).await;
+    worker.shutdown();
+    let _ = handle.await;
+
+    assert_eq!(get_state(&mut conn, exec_id).await, "COMPLETED");
+    assert_eq!(
+        BACKOFF_IN_PAUSE_RUNS.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "the resume runs the second attempt"
+    );
+    let events = history(&mut conn, exec_id).await;
+    assert_eq!(
+        events
+            .iter()
+            .filter_map(|e| match e {
+                WorkflowEvent::LocalActivityFailed { attempt, .. } => Some(*attempt),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        [1],
+        "one failed attempt: {events:?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, WorkflowEvent::LocalActivityCompleted { .. }))
+            .count(),
+        1,
+        "one completed attempt: {events:?}"
+    );
+}
+
 // ── Issue #609 hardening: pause after the gate ──────────────────────────────
 
 /// Activity handler that reproduces an operator pause that commits inside a

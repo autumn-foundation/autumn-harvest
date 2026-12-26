@@ -3554,3 +3554,16 @@ the two backends agree. The Postgres tests are
 `pause_tests::a_pause_in_a_failed_local_attempt_holds_the_retry` and
 `pause_tests::a_pause_in_a_local_attempt_holds_the_next_local_activity`. The
 SQLite twins have the same names in `remote_decision_settle_retry`.
+
+A pause that lands in the backoff of a Postgres local retry now holds the
+retry too. The failed attempt commits before the pause, so no pause marker
+comes before the next attempt. The cycle now reads the run state after the
+backoff and parks a paused run before the retry body starts. The SQLite
+inline path ends the drive at a backoff, and a paused run runs no cycle. A
+pause there lands between two drives only, because the driver holds the
+writer lock of its file while an inline body runs. The Postgres test is
+`pause_tests::a_pause_in_a_local_backoff_holds_the_retry`. The SQLite
+inline twins are in `inline_close_pause`:
+`a_pause_in_a_local_backoff_holds_the_retry`,
+`no_pause_lands_in_a_local_body_before_the_next_one` and
+`no_pause_lands_in_a_failing_local_body_before_its_retry`.
