@@ -431,8 +431,8 @@ async fn as_older_driver(market: &Market, decision: &RemoteDecision) {
 }
 
 /// The decision of a new run of `workflow` with the key `doc` in the file
-/// `path`, as an older driver publishes it: with no slot admission. Its row
-/// is `PENDING`.
+/// `path`. It is published as an older driver publishes it: with no slot
+/// admission. Its row is `PENDING`.
 async fn older_decision(market: &Market, path: &Path, workflow: &str, doc: &str) -> RemoteDecision {
     let rt: Shared = Arc::new(tokio::sync::Mutex::new(file_driver(path)));
     let a = start(&rt, workflow, doc, "remote").await;
