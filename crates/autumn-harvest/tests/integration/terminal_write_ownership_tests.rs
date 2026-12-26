@@ -705,6 +705,7 @@ async fn a_dispatcher_that_still_owns_the_claim_is_released_when_skip_locked_is_
     // (by `conn_lock`, above), not transferred. The standalone release
     // blocks on the held lock rather than skipping it, so this must run
     // concurrently with the lock hold.
+    let (guard_done, guard_ended) = tokio::sync::oneshot::channel();
     let dispatch_handle = tokio::spawn({
         let url = url.clone();
         let task = task.clone();
@@ -736,6 +737,7 @@ async fn a_dispatcher_that_still_owns_the_claim_is_released_when_skip_locked_is_
             .terminal_write_claim_ambiguous()
             .expect("must be the ambiguous-claim sentinel");
             let probe_elapsed = probe_started.elapsed();
+            let _ = guard_done.send(());
 
             // The standalone release, exactly as `process_task` performs it
             // (via `handle_ambiguous_terminal_write_claim`) after the
@@ -753,7 +755,14 @@ async fn a_dispatcher_that_still_owns_the_claim_is_released_when_skip_locked_is_
         }
     });
 
-    // Give the spawned probe time to run and reach the blocking release
+    // Hold the lock until the guard ends. A slow connect otherwise starts the
+    // guard after the commit, and the guard then finds no contention.
+    tokio::time::timeout(Duration::from_secs(5), guard_ended)
+        .await
+        .expect("the guard must end while the row is locked")
+        .expect("the guard must report the ambiguous claim");
+
+    // Give the dispatch time to reach the blocking release
     // before the lock is released.
     tokio::time::sleep(Duration::from_millis(300)).await;
 
