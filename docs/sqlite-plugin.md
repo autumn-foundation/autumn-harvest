@@ -544,7 +544,10 @@ directory `app.harvest-slots`.
   seconds. So a task that no process can take never blocks a task of its
   key that another process can run. An
   admission that loses its row to an unclaim holds no slot either. The
-  next sync takes it back in the file, with its rate token. The body sees the LLM
+  next sync takes it back in the file, with its rate token. The serving
+  process reads the total deadline again after its admission wait. A
+  claim that reads its admission past that deadline runs no body, and its
+  task times out with `ScheduleToClose`. The body sees the LLM
   budget of its run, writes its ledger rows and runs in the scope of its
   slot. See
   [The task market](sqlite-backend.md#the-task-market-issue-2948).

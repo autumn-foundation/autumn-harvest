@@ -4211,6 +4211,17 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   late claim runs no body: it goes back, and the publish times it out
   with `ScheduleToStart` or `ScheduleToClose`. The driver passes at least
   once every five seconds, so a timeout can come that much late.
+- **The total deadline holds after the admission wait.** A poll or a slow
+  read of the market can bring an admission to its claimant after the
+  total deadline. The serving process reads that deadline again after the
+  wait, so such a claim runs no body. It goes back with no admission, and
+  its rate token goes back. The admission started the task, so its start
+  deadline no longer applies. The driver times the task out with
+  `ScheduleToClose`, and no attempt starts. A Postgres claim checks the
+  deadline and starts the task in one statement, so it has no such wait.
+  A decider can also read its admission after the first deadline of the
+  run. Its local body then never starts, and the settle ends the run
+  `TIMED_OUT`, as a Postgres claim skips a task of an expired run.
 - **A failed post keeps its result.** A serving process retries a post
   that fails, with a backoff from 100 milliseconds to 5 seconds, until the
   row takes it or the fence shows that the claim is gone. A Postgres

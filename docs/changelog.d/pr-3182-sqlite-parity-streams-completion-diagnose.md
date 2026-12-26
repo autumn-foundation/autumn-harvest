@@ -3156,3 +3156,20 @@ tests are `a_reset_strips_the_divergence_diagnostic_from_the_fork`,
 `the_queue_name_filter_samples_one_queue`. The docs no longer say that a
 SQLite run has no queue, that a schedule refuses a queue, or that SQLite has
 no erasure. The SQLite crate doc now states the activity retry jitter gap.
+
+A serving process on SQLite now reads the total deadline of a remote task
+again after its admission wait. A poll or a slow read of the market can
+bring an admission after that deadline. Before, the body then ran, and the
+driver dropped its result as a timeout. Now the claim runs no body and goes
+back with its rate token. The admission started the task, so the driver
+times it out with `ScheduleToClose`, not `ScheduleToStart`. A remote local
+activity already reads the first deadline of its run at its start, so a
+late decider starts no local body. The SQLite tests are
+`an_admission_read_after_the_close_deadline_runs_no_body`,
+`an_admitted_claim_given_back_past_its_total_deadline_times_out_on_it` and
+`a_decision_decided_past_the_chain_deadline_starts_no_local_body`. The
+Postgres twins are
+`scanner_times_out_pending_task_with_expired_schedule_to_close`,
+`scanner_times_out_running_task_with_expired_schedule_to_close` and
+`chain_deadline_also_stops_the_claim`. A Postgres claim checks both
+deadlines in its claim statement.

@@ -20,7 +20,7 @@ use autumn_harvest::prelude::*;
 use autumn_harvest::{HarvestError, TimeoutType, WorkflowEvent};
 use autumn_harvest_sqlite::{
     REMOTE_PUBLISH_HOLD_MS, RemoteAdmit, RemoteResult, RemoteRunning, RemoteServe, RemoteTask,
-    RunState, SqliteRuntime, remote_task_bound, run_remote_task,
+    RunState, SqliteRuntime, admitted_task_bound, remote_task_bound, run_remote_task,
 };
 use serde_json::json;
 
@@ -135,6 +135,7 @@ async fn run_remote(task: &RemoteTask, worker: &str) -> RemoteResult {
         "far" => far_info().handler,
         "flaky" => flaky_info().handler,
         "bounded" => bounded_info().handler,
+        "prompt_bounded" => prompt_bounded_info().handler,
         "capped" => capped_info().handler,
         "capped_far" => capped_far_info().handler,
         other => panic!("no remote body for {other}"),
@@ -499,6 +500,13 @@ async fn bounded(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n)
 }
 
+/// Answers at once on the `remote` queue, with a one second start budget
+/// and a two second total budget.
+#[activity(queue = "remote", schedule_to_start = "1s", schedule_to_close = "2s")]
+async fn prompt_bounded(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
 /// One slot of the `busy` key on the `remote` queue.
 #[activity(queue = "remote", max_concurrent = 1, concurrency_key = "busy")]
 async fn capped(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
@@ -553,6 +561,7 @@ async fn deadline_flow(ctx: &WorkflowContext, name: String) -> Result<String, St
     let info = match name.as_str() {
         "prompt" => prompt_info(),
         "bounded" => bounded_info(),
+        "prompt_bounded" => prompt_bounded_info(),
         "capped_near" => capped_near_info(),
         "capped_far" => capped_far_info(),
         "capped_gpu" => capped_gpu_info(),
@@ -585,6 +594,7 @@ fn register_deadlines(rt: &mut SqliteRuntime) {
     rt.register_workflow(&deadline_flow_info());
     rt.register_activity(&prompt_info());
     rt.register_activity(&bounded_info());
+    rt.register_activity(&prompt_bounded_info());
     rt.register_activity(&capped_info());
     rt.register_activity(&capped_near_info());
     rt.register_activity(&capped_far_info());
@@ -706,6 +716,46 @@ async fn a_late_claim_past_schedule_to_start_runs_no_body() {
         (vec![TimeoutType::ScheduleToStart], false)
     );
     ends_with(&mut rt, exec, "timed out ScheduleToStart").await;
+}
+
+/// A claim that the file admits in time can read its admission only after
+/// the total deadline. The serving process then runs no body and gives the
+/// claim back unrun. The admission started the task, so its start deadline
+/// no longer applies. The driver times it out with `ScheduleToClose`, and
+/// no attempt started. A Postgres claim starts the task in the claim
+/// statement. The scanner times out such a `RUNNING` row at its total
+/// deadline only. Twin of
+/// `schedule_to_close_tests::scanner_times_out_running_task_with_expired_schedule_to_close`.
+#[tokio::test]
+async fn an_admitted_claim_given_back_past_its_total_deadline_times_out_on_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let (exec, task) = published(&mut rt, "prompt_bounded").await;
+    assert_eq!(task.schedule_to_start_at, Some(T0 + 1_000));
+    assert_eq!(task.schedule_to_close_at, Some(T0 + 2_000));
+    let admitted = rt.admit_remote_start(&task.key(), "").unwrap();
+    assert!(matches!(admitted, RemoteAdmit::Admitted(_)), "{admitted:?}");
+    assert_eq!(
+        admitted_task_bound(&task, T0 + 1_999),
+        None,
+        "no start bound"
+    );
+    assert_eq!(
+        admitted_task_bound(&task, T0 + 2_000),
+        Some(TimeoutType::ScheduleToClose)
+    );
+
+    clock.advance(2_000);
+    assert!(rt.return_unrun_remote_task(&task.key()).unwrap());
+    assert_eq!(rt.publish_remote_tasks(16).unwrap(), [] as [RemoteTask; 0]);
+    let history = rt.load_history(exec).unwrap();
+    assert_eq!(
+        timeouts(&history),
+        (vec![TimeoutType::ScheduleToClose], false)
+    );
+    let late = run_remote(&task, "worker-b").await;
+    assert!(!rt.apply_remote_result(&late).await.unwrap());
+    ends_with(&mut rt, exec, "timed out ScheduleToClose").await;
 }
 
 /// A ready task behind a full page of tasks of a saturated key still goes

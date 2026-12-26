@@ -32,6 +32,16 @@ async fn late(_ctx: &ActivityContext, _input: Value) -> Result<Value, String> {
     Ok(Value::Null)
 }
 
+/// The runs of [`closed`]. Only one test runs it.
+static CLOSED_RUNS: AtomicUsize = AtomicUsize::new(0);
+
+/// Answers at once, and counts its runs.
+#[activity(queue = "remote")]
+async fn closed(_ctx: &ActivityContext, _input: Value) -> Result<Value, String> {
+    CLOSED_RUNS.fetch_add(1, Ordering::SeqCst);
+    Ok(Value::Null)
+}
+
 /// The runs of [`unadmitted`]. No test admits a claim of it to its body,
 /// so each test reads zero.
 static UNADMITTED_RUNS: AtomicUsize = AtomicUsize::new(0);
@@ -158,6 +168,7 @@ async fn serving(market: &Arc<Market>, dir: &std::path::Path) -> Serving {
         handlers: HashMap::from([
             ("quick".to_owned(), quick_info().handler),
             ("late".to_owned(), late_info().handler),
+            ("closed".to_owned(), closed_info().handler),
             ("stall".to_owned(), stall_info().handler),
             ("unadmitted".to_owned(), unadmitted_info().handler),
             ("raced".to_owned(), raced_info().handler),
@@ -345,6 +356,54 @@ async fn a_claim_past_its_start_deadline_runs_no_body() {
 
 /// The admission that the driver of a file writes.
 const ADMISSION: &str = r#"'{"started_at":0,"llm_budget":null}'"#;
+
+/// The driver can admit a claim before the total deadline of its task,
+/// while the claimant reads that admission only after the deadline. The
+/// claim then runs no body. It goes back with no admission and no crash
+/// strike, and the driver times the task out. A Postgres claim admits and
+/// checks `schedule_to_close_at` in one statement, so it has no such wait.
+/// Postgres twin:
+/// `schedule_to_close_tests::scanner_times_out_pending_task_with_expired_schedule_to_close`.
+#[tokio::test]
+async fn an_admission_read_after_the_close_deadline_runs_no_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let market = market(dir.path());
+    market.ready().await.unwrap();
+    let close_at = now_ms() + 700;
+    let closing = RemoteTask {
+        schedule_to_close_at: Some(close_at),
+        ..task("closed")
+    };
+    market.publish("slot-0", &closing).await.unwrap();
+    let stop = CancellationToken::new();
+    let loops = tokio::spawn(serving(&market, dir.path()).await.run(stop.clone()));
+    wait_for(&market, "RUNNING", Duration::from_secs(10)).await;
+    // The claimant read no admission. Its next read comes one poll later.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut conn = market.conn().await.unwrap();
+    conn.batch_execute(&format!(
+        "UPDATE harvest_fleet_tasks SET admission = {ADMISSION} WHERE state = 'RUNNING'"
+    ))
+    .await
+    .unwrap();
+    assert!(
+        now_ms() < close_at,
+        "the admission comes before the deadline"
+    );
+
+    let start = Instant::now();
+    while row_of(&market).await.0 == "RUNNING" {
+        assert!(start.elapsed() < Duration::from_secs(10), "the claim stays");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(CLOSED_RUNS.load(Ordering::SeqCst), 0, "no body ran");
+    let row = market.rows_of("slot-0").await.unwrap().remove(0);
+    assert_eq!(row.state, "RETURNED", "{row:?}");
+    assert_eq!(row.admission, None, "the rate token goes back: {row:?}");
+    assert_eq!(row.crash_strikes, 0, "no crash strike: {row:?}");
+    stop.cancel();
+    loops.await.unwrap();
+}
 
 /// A trigger that admits a claim inside its unclaim. The driver then wins
 /// the race against the unclaim, and the unclaim changes no row.

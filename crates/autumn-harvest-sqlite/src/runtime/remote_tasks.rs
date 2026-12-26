@@ -391,16 +391,32 @@ impl SqliteRuntime {
     /// of a handler that never ran gives back its token too. A task that
     /// this file did not admit took no token, so none goes back.
     ///
+    /// An admitted task started, so only its total deadline applies to it.
+    /// Its claimant gives it back unrun when it reads the admission past
+    /// that deadline. The task then times out with `ScheduleToClose`, as
+    /// the Postgres scanner times out a `RUNNING` row. A `PAUSED` run times
+    /// out no task here, as in [`Self::expire_remote_task`].
+    ///
     /// # Errors
     ///
     /// Returns a persistence error.
     pub fn return_unrun_remote_task(&mut self, key: &RemoteKey) -> SqliteResult<bool> {
         let now = (self.now_fn)().as_millisecond();
         let tx = queue::begin_claim(&mut self.conn)?;
-        let Some((_, task)) = remote_task::fenced(&tx, key)? else {
+        let Some((exec, mut task)) = remote_task::fenced(&tx, key)? else {
             return Ok(false);
         };
+        let admitted = remote_task::started_at(&tx, &task.task_id)?.is_some();
         worker::refund_remote_token(&tx, &task, now)?;
+        if admitted && store::execution_state(&tx, exec)? != crate::pause::PAUSED_STATE {
+            task.schedule_to_start_at = None;
+            if let Some(bound) = worker::passed_bound(&task, now) {
+                worker::finalize_timeout_within_tx(&tx, exec, &task, bound)?;
+                tx.commit()?;
+                self.history_cache.forget(exec);
+                return Ok(true);
+            }
+        }
         if !remote_task::give_back(&tx, key)? {
             return Ok(false);
         }
