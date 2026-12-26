@@ -62,7 +62,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::HarvestSqliteError;
-use super::api::{ApiState, map_error};
+use super::api::ApiState;
 use super::fanout::{ShardFile, write_every_file};
 use super::market::claim_state::{self, ClaimStates, FileCounts};
 use super::ops::{Audit, audit_row};
@@ -355,6 +355,40 @@ async fn queues_scaling(
     Ok(Json(signals).into_response())
 }
 
+/// The task counts of one file, as a read-only front op. The owner of a
+/// slot of another host answers it through the inbox.
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+pub struct ReadQueueCounts {
+    /// The instant that splits backlog from scheduled tasks.
+    now: Timestamp,
+}
+
+impl super::front::Forward for ReadQueueCounts {
+    type Output = Vec<FileCounts>;
+    const READ: bool = true;
+
+    /// A missing slot file holds no task.
+    fn absent(&self) -> Result<Self::Output, super::HarvestSqliteError> {
+        Ok(Vec::new())
+    }
+
+    async fn apply(
+        self,
+        file: &super::HarvestSqlite,
+    ) -> Result<Self::Output, super::HarvestSqliteError> {
+        let key = claim_state::key_of(file);
+        let now = self.now;
+        file.read(move |reader| {
+            Ok(vec![FileCounts {
+                key,
+                counts: reader.queue_task_counts(now)?,
+                remote: reader.remote_tasks(now)?,
+            }])
+        })
+        .await
+    }
+}
+
 /// The scaling signal of each queue, as the Postgres aggregate gives it.
 ///
 /// The task counts add up over each file. A file that fails to read fails
@@ -363,20 +397,9 @@ async fn queues_scaling(
 /// registry row that names the queue.
 async fn scaling_signals(state: &ApiState) -> Result<Vec<QueueScalingSignal>, AutumnError> {
     let now = Timestamp::now();
-    let files = super::fanout::gather(state, |_, handle| async move {
-        let key = claim_state::key_of(&handle);
-        handle
-            .read(move |reader| {
-                Ok(vec![FileCounts {
-                    key,
-                    counts: reader.queue_task_counts(now)?,
-                    remote: reader.remote_tasks(now)?,
-                }])
-            })
-            .await
-            .map_err(map_error)
-    })
-    .await?;
+    // A slot of another host answers through its owner, which names the
+    // market key of its file.
+    let files = super::fanout::gather_owned(state, |_| ReadQueueCounts { now }).await?;
     let counts = claim_state::settle_counts(
         state.workers.get().map(std::sync::Arc::as_ref),
         state.flags.worker_stale_threshold(),

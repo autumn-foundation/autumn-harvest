@@ -252,8 +252,10 @@ impl ClaimStates {
     }
 }
 
-/// The activity task counts of one file, with its remote tasks.
-pub(in crate::sqlite) struct FileCounts {
+/// The activity task counts of one file, with its remote tasks. The owner
+/// of a slot of another host sends it through the inbox.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct FileCounts {
     /// The market key of the file.
     pub(in crate::sqlite) key: String,
     /// The counts of the file. They leave each remote task out.

@@ -192,21 +192,12 @@ pub(super) async fn summaries(
     };
     let ascending = query.ascending;
     let probe = u32::try_from(filters.limit.saturating_add(1)).unwrap_or(u32::MAX);
-    // Each file gives one row past the page. A file that cannot be read
-    // fails the call, as an unreachable Postgres shard does.
-    let mut rows = super::fanout::gather(&state, |shard, handle| {
-        let query = query.clone();
-        async move {
-            handle
-                .read(move |reader| reader.list_summaries(&query, probe))
-                .await
-                .map_err(map_error)?
-                .into_iter()
-                .map(|row| execution_summary(row, shard))
-                .collect::<Result<Vec<_>, AutumnError>>()
-        }
-    })
-    .await?;
+    // Each file gives one row past the page. A slot of another host answers
+    // through its owner. A file that still fails fails the call, as an
+    // unreachable Postgres shard does.
+    let mut rows =
+        super::fanout::gather_owned(&state, |shard| ReadSummaries::of(&query, probe, shard))
+            .await?;
     rows.sort_by(|left, right| {
         let order = left
             .completed_at
@@ -232,6 +223,74 @@ pub(super) async fn summaries(
         summaries,
         next_cursor,
     }))
+}
+
+/// One page of the summaries of one file, as a read-only front op. The
+/// owner of a slot of another host answers it through the inbox.
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+pub struct ReadSummaries {
+    workflow_name: Option<String>,
+    workflow_id: Option<String>,
+    states: Vec<String>,
+    completed_after: Option<Timestamp>,
+    completed_before: Option<Timestamp>,
+    search_attrs: Vec<serde_json::Value>,
+    cursor: Option<(Timestamp, uuid::Uuid)>,
+    ascending: bool,
+    /// The rows to read, one past the page.
+    probe: u32,
+    /// The shard of the file, which each summary names.
+    shard: i32,
+}
+
+impl ReadSummaries {
+    /// The read of `query` in the file of `shard`.
+    fn of(query: &SummaryQuery, probe: u32, shard: i32) -> Self {
+        Self {
+            workflow_name: query.workflow_name.clone(),
+            workflow_id: query.workflow_id.clone(),
+            states: query.states.clone(),
+            completed_after: query.completed_after,
+            completed_before: query.completed_before,
+            search_attrs: query.search_attrs.clone(),
+            cursor: query.cursor,
+            ascending: query.ascending,
+            probe,
+            shard,
+        }
+    }
+}
+
+impl super::front::Forward for ReadSummaries {
+    type Output = Vec<ExecutionSummary>;
+    const READ: bool = true;
+
+    /// A missing slot file holds no summary.
+    fn absent(&self) -> Result<Self::Output, super::HarvestSqliteError> {
+        Ok(Vec::new())
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, super::HarvestSqliteError> {
+        let query = SummaryQuery {
+            workflow_name: self.workflow_name,
+            workflow_id: self.workflow_id,
+            states: self.states,
+            completed_after: self.completed_after,
+            completed_before: self.completed_before,
+            search_attrs: self.search_attrs,
+            cursor: self.cursor,
+            ascending: self.ascending,
+        };
+        let (probe, shard) = (self.probe, self.shard);
+        file.read(move |reader| reader.list_summaries(&query, probe))
+            .await?
+            .into_iter()
+            .map(|row| {
+                execution_summary(row, shard)
+                    .map_err(|error| super::HarvestSqliteError::Read(error.to_string()))
+            })
+            .collect()
+    }
 }
 
 /// A stored summary in the Postgres shape, on the shard of its file. A file

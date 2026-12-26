@@ -199,14 +199,9 @@ async fn read(
     filter: DecisionFilter,
     limit: u32,
 ) -> Result<Vec<ScheduleDecision>, AutumnError> {
-    let mut rows = Vec::new();
-    let mut files = super::fanout::owner_files(state);
-    while let Some(super::fanout::ShardFile { shard_id, file }) = files.next().await {
-        if let Some(handle) = file.map_err(map_error)? {
-            let read = ReadScheduleDecisions::of(shard_id, &filter);
-            rows.extend(handle.forward(read).await.map_err(map_error)?);
-        }
-    }
+    let rows =
+        super::fanout::gather_owned(state, |shard| ReadScheduleDecisions::of(shard, &filter))
+            .await?;
     let merged = crate::shard_fanout::FanoutRows {
         rows,
         status: crate::shard_fanout::FanoutStatus::Complete,
@@ -343,8 +338,10 @@ pub(super) async fn runs_response(
         })
         .await
         .map_err(map_error)?;
+    // The observation names the shard of the file that the read reached: a
+    // slot file in slot mode, else the one file.
     let observation = crate::schedule_runs::ShardRunsObservation {
-        shard_id: 0,
+        shard_id: super::fanout::shard_of(state, &handle),
         runs: runs.into_iter().map(run_of).collect(),
         summary: summary
             .into_iter()
