@@ -180,3 +180,86 @@ async fn the_run_history_of_a_slot_schedule_names_its_shard() {
     assert_eq!(shards, [i64::from(home.as_i32())], "{runs}");
     host.close_all().await;
 }
+
+/// The run count of host `a` counts the run on the slot of host `b`, which
+/// its owner reads. The count is complete. Twin of the Postgres
+/// `workflow_count_reads_each_shard`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_run_count_reads_a_slot_of_another_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = two_hosts(dir.path());
+    let far = id_on(2, "slot_flow", slot(8192), "count");
+    start(&b.client, "slot_flow", &far, json!(true)).await;
+
+    let count = get_ok(&a.client, "/workflows/count?workflow_name=slot_flow").await;
+    assert_eq!(count["status"], "complete", "{count}");
+    assert_eq!(count["unavailable_shards"], json!([]), "{count}");
+    assert_eq!(count["total"], 1, "{count}");
+    a.close_all().await;
+    b.close_all().await;
+}
+
+/// The paused-queue list of host `a` reads the slot of host `b` through its
+/// owner, so it is complete. Twin of the Postgres
+/// `paused_queues_read_each_shard`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_paused_queue_list_reads_a_slot_of_another_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = two_hosts(dir.path());
+    let paused = get_ok(&a.client, "/admin/queues/paused").await;
+    assert_eq!(paused["status"], "complete", "{paused}");
+    assert_eq!(paused["unavailable_shards"], json!([]), "{paused}");
+    a.close_all().await;
+    b.close_all().await;
+}
+
+/// The dead-letter list of host `a` reads the slot of host `b` through its
+/// owner. A complete list is a bare array. Twin of the Postgres
+/// `dead_letters_read_each_shard`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_dead_letter_list_reads_a_slot_of_another_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = two_hosts(dir.path());
+    let listed = get_ok(&a.client, "/dead-letters").await;
+    assert_eq!(listed, json!([]), "a complete list is a bare array");
+    a.close_all().await;
+    b.close_all().await;
+}
+
+/// A slot file that cannot open keeps the Postgres failure of each read. A
+/// hard read answers `503`. A soft read answers `partial` and names the
+/// slot. Twins of the Postgres `fleet_decisions_fail_when_a_shard_is_down`
+/// and `get_dead_letters_partial_names_down_shard`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slot_file_that_cannot_open_keeps_the_postgres_failure_of_each_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 2, None);
+    let id = id_on(2, "slot_flow", slot(8192), "broken");
+    start(&host.client, "slot_flow", &id, json!(false)).await;
+    host.close_open().await;
+    let broken = host.slot_file(slot(8192));
+    for suffix in ["-wal", "-shm"] {
+        let mut side = broken.clone().into_os_string();
+        side.push(suffix);
+        let _ = std::fs::remove_file(side);
+    }
+    std::fs::write(
+        &broken,
+        b"this is not a SQLite database, it is damaged on purpose",
+    )
+    .expect("damage the slot file");
+
+    for path in ["/workflows/summaries", "/admin/debounce"] {
+        let response = host.client.get(&format!("/harvest{path}")).send().await;
+        assert_eq!(response.status.as_u16(), 503, "{path}");
+    }
+    for path in ["/admin/quotas", "/admin/queues/paused", "/workflows/count"] {
+        let body = get_ok(&host.client, path).await;
+        assert_eq!(body["status"], "partial", "{path}: {body}");
+        assert_eq!(
+            body["unavailable_shards"][0]["shard_id"], 8192,
+            "{path}: {body}"
+        );
+    }
+    host.close_all().await;
+}

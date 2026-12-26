@@ -145,29 +145,55 @@ pub(super) async fn count(
         .contains(&WorkflowCountDimension::WorkflowName);
     // The merge sums the rows of one key, so a dimension that is not grouped
     // folds its groups together.
-    let observations = super::fanout::observe(&state, |_, handle| {
-        let filter = filter.clone();
-        async move {
-            let rows = handle
-                .read(move |reader| reader.count_executions(&filter))
-                .await?;
-            Ok::<_, super::HarvestSqliteError>(
-                rows.into_iter()
-                    .map(|row| WorkflowCountRow {
-                        state: by_state.then_some(row.state),
-                        workflow_name: by_name.then_some(row.workflow_name),
-                        count: row.count,
-                    })
-                    .collect(),
-            )
-        }
+    // A slot of another host answers through its owner. A file that still
+    // fails is an unavailable shard.
+    let observations = super::fanout::observe_owned(&state, |_| ReadCounts {
+        filter: filter.clone(),
     })
-    .await;
+    .await
+    .into_iter()
+    .map(|observation| crate::shard_fanout::ShardObservation {
+        shard_id: observation.shard_id,
+        rows: observation
+            .rows
+            .into_iter()
+            .map(|row| WorkflowCountRow {
+                state: by_state.then_some(row.state),
+                workflow_name: by_name.then_some(row.workflow_name),
+                count: row.count,
+            })
+            .collect(),
+        error: observation.error,
+    })
+    .collect();
     Ok(Json(crate::workflow_count::build_count_response(
         Timestamp::now(),
         usize::try_from(params.limit_groups).unwrap_or(usize::MAX),
         observations,
     )))
+}
+
+/// The run counts of one file, as a read-only front op. The owner of a
+/// slot of another host answers it through the inbox.
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+pub struct ReadCounts {
+    filter: CountFilter,
+}
+
+impl super::front::Forward for ReadCounts {
+    type Output = Vec<autumn_harvest_sqlite::ExecutionCount>;
+    const READ: bool = true;
+
+    /// A missing slot file holds no run.
+    fn absent(&self) -> Result<Self::Output, super::HarvestSqliteError> {
+        Ok(Vec::new())
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, super::HarvestSqliteError> {
+        let filter = self.filter;
+        file.read(move |reader| reader.count_executions(&filter))
+            .await
+    }
 }
 
 /// `GET /workflows/summaries` (issue #752).

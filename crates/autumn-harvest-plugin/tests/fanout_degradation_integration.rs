@@ -866,3 +866,42 @@ async fn schedule_runs_name_the_shard_of_the_schedule() {
         .collect();
     assert!(inspected.contains(&1), "got {body}");
 }
+
+/// The run count reads every shard, so it is complete. Twin of the SQLite
+/// `the_run_count_reads_a_slot_of_another_host`.
+#[tokio::test]
+async fn workflow_count_reads_each_shard() {
+    let ((url0, url1), _guard) = setup_two_shards().await;
+    seed_execution(&url1, 1, "counted_on_one", "RUNNING").await;
+    let app = build_app(&url0, &url1, false);
+
+    let (status, body) = get_json(&app, "/workflows/count?workflow_name=counted_on_one").await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    assert_eq!(body["status"], "complete", "got {body}");
+    assert_eq!(body["total"], 1, "got {body}");
+}
+
+/// The paused-queue list reads every shard, so it is complete. Twin of the
+/// SQLite `the_paused_queue_list_reads_a_slot_of_another_host`.
+#[tokio::test]
+async fn paused_queues_read_each_shard() {
+    let ((url0, url1), _guard) = setup_two_shards().await;
+    let app = build_app(&url0, &url1, false);
+
+    let (status, body) = get_json(&app, "/admin/queues/paused").await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    assert_eq!(body["status"], "complete", "got {body}");
+}
+
+/// The dead-letter list reads every shard. A complete list is a bare
+/// array. Twin of the SQLite
+/// `the_dead_letter_list_reads_a_slot_of_another_host`.
+#[tokio::test]
+async fn dead_letters_read_each_shard() {
+    let ((url0, url1), _guard) = setup_two_shards().await;
+    let app = build_app(&url0, &url1, false);
+
+    let (status, body) = get_json(&app, "/dead-letters").await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    assert!(body.is_array(), "got {body}");
+}

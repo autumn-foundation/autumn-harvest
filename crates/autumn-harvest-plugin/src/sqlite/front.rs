@@ -646,6 +646,12 @@ front_writes! {
     ReadConcurrencyUsages(super::admission::ReadAdmission<super::admission::ConcurrencyUsages>),
     /// `GET /admin/quotas`, for each file of the fleet.
     ReadQuotaUsages(super::admission::ReadAdmission<super::admission::QuotaUsages>),
+    /// `GET /workflows/count`, for each file of the fleet.
+    ReadCounts(super::reads::ReadCounts),
+    /// `GET /admin/queues/paused`, for each file of the fleet.
+    ReadPausedQueues(super::pause::ReadPausedQueues),
+    /// `GET /dead-letters`, for each file of the fleet.
+    ReadDeadLetters(super::dead_letters::ReadDeadLetters),
     /// One level of a lineage read, in each file of the fleet.
     ReadLineageLevel(super::lineage_reads::ReadLineageLevel),
     /// The probe of the unexpanded leaves of a tree read, in each file.

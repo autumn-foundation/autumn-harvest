@@ -17,7 +17,7 @@ use crate::error::{SqliteError, SqliteResult};
 use crate::remote_task::RemoteKey;
 
 /// Which runs a count reads. All set filters combine with AND.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CountFilter {
     /// Only runs of this workflow.
     pub workflow_name: Option<String>,
@@ -30,7 +30,7 @@ pub struct CountFilter {
 }
 
 /// The number of runs of one `(state, workflow_name)` group.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ExecutionCount {
     /// The state of the group.
     pub state: String,

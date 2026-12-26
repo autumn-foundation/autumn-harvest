@@ -78,7 +78,7 @@ use crate::api::{
     ReplayDeadLetterResponse, dlq_bulk_empty_filter_response, dlq_bulk_flash, dlq_form_redirect,
     parse_bulk_dlq_request, parse_bulk_replay_request,
 };
-use crate::shard_fanout::{FanoutRows, collect_fanout_rows, newest_first};
+use crate::shard_fanout::{FanoutRows, ShardObservation, collect_fanout_rows, newest_first};
 
 const LIST_ROUTE: &str = "GET /dead-letters";
 const REPLAY_ROUTE: &str = "POST /dead-letters/{id}/replay";
@@ -176,20 +176,25 @@ async fn list(
 ) -> Result<Json<Value>, AutumnError> {
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     let owner = query.owner;
-    let observations = super::fanout::observe(&state, |_, handle| {
-        let owner = owner.clone();
-        async move {
-            let rows = handle
-                .read(move |reader| reader.list_dead_letters(limit, owner.as_deref()))
-                .await?;
-            Ok::<_, HarvestSqliteError>(
-                rows.into_iter()
-                    .map(|dead_letter| listed(&handle, dead_letter))
-                    .collect::<Vec<_>>(),
-            )
-        }
+    // A slot of another host answers through its owner. Each host keeps the
+    // same workflow types, so the runbook comes from the catalog here.
+    let catalog = state.handle()?;
+    let observations = super::fanout::observe_owned(&state, |_| ReadDeadLetters {
+        limit,
+        owner: owner.clone(),
     })
-    .await;
+    .await
+    .into_iter()
+    .map(|observation| ShardObservation {
+        shard_id: observation.shard_id,
+        rows: observation
+            .rows
+            .into_iter()
+            .map(|dead_letter| listed(&catalog, dead_letter))
+            .collect(),
+        error: observation.error,
+    })
+    .collect();
     let FanoutRows {
         rows: mut listed,
         status,
@@ -220,6 +225,30 @@ async fn list(
         }
     }
     crate::api::fanout_list_json("dead_letters", listed, status, &unavailable_shards)
+}
+
+/// The newest dead letters of one file, as a read-only front op. The owner
+/// of a slot of another host answers it through the inbox.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadDeadLetters {
+    limit: i64,
+    owner: Option<String>,
+}
+
+impl super::front::Forward for ReadDeadLetters {
+    type Output = Vec<DeadLetter>;
+    const READ: bool = true;
+
+    /// A missing slot file holds no dead letter.
+    fn absent(&self) -> Result<Self::Output, HarvestSqliteError> {
+        Ok(Vec::new())
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { limit, owner } = self;
+        file.read(move |reader| reader.list_dead_letters(limit, owner.as_deref()))
+            .await
+    }
 }
 
 /// `dead_letter` with the runbook of its workflow type in `handle`.
