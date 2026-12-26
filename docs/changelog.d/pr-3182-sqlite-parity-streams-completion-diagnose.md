@@ -3271,3 +3271,18 @@ new SQLite tests are
 `a_restart_runs_a_run_with_no_open_local_before_the_adoption`. The
 Postgres twin is `a_lost_lease_frees_the_key`: a run in a timer wait holds
 no claimed workflow task.
+
+A SQLite decider now freezes each completion trigger target for the close
+that the settle of the driver seals. A pending cancel seals `CANCELLED`
+over a cleanup that completes, fails or fails its task, and a deadline that
+passes during the decision seals `TIMED_OUT`. A result past the depth cap
+seals `FAILED`. Before, the decider froze the targets of the outcome of the
+body only. So a target type that only the decider registered started with
+no quota key, no concurrency limit and no run timeout. The inline settle
+and the decider now read one rule in
+`crates/autumn-harvest-sqlite/src/runtime/sealed_close.rs`. The frozen
+targets hold for each seal of the settle, also the deadline gate and the
+seal after an error. The new SQLite tests are in
+`remote_frozen_triggers::closes`. The Postgres twin is
+`a_cancel_trigger_target_start_takes_the_declared_values`: the worker that
+seals the run fires each trigger with its own registry.

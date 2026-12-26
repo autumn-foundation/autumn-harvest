@@ -767,10 +767,13 @@ impl SqliteRuntime {
                 .map(|opened| (handler, opened))
         });
         let cycle = match opened {
-            Some(Err(error)) => WireCycle::task_failed(format!(
-                "the remote decision could not be decoded: {}",
-                autumn_harvest::codec_rotation::sweep_error_kind(&error)
-            )),
+            Some(Err(error)) => self.failed_verdict(
+                decision,
+                format!(
+                    "the remote decision could not be decoded: {}",
+                    autumn_harvest::codec_rotation::sweep_error_kind(&error)
+                ),
+            ),
             Some(Ok((handler, opened))) => {
                 let mut span_meta = drive_span_meta(
                     &decision.workflow_name,
@@ -830,10 +833,13 @@ impl SqliteRuntime {
                     Err(cut) => WireCycle::cut(cut),
                 }
             }
-            None => WireCycle::task_failed(format!(
-                "workflow type {} is not registered on this worker",
-                decision.workflow_name
-            )),
+            None => self.failed_verdict(
+                decision,
+                format!(
+                    "workflow type {} is not registered on this worker",
+                    decision.workflow_name
+                ),
+            ),
         };
         let verdict = RemoteVerdict {
             decision_id: decision.decision_id.clone(),
@@ -868,37 +874,25 @@ impl SqliteRuntime {
             WorkflowOutcome::Suspended { commands } => commands,
             _ => &[],
         };
+        let decision = decided.decision;
         let frozen = match self.frozen_defaults(commands, decided.input) {
             Ok(frozen) => frozen,
             Err(error) => {
-                return WireCycle::task_failed(format!(
-                    "the remote decision could not resolve its activity defaults: {error}"
-                ));
+                return self.failed_verdict(
+                    decision,
+                    format!("the remote decision could not resolve its activity defaults: {error}"),
+                );
             }
         };
         // The settle refuses this cycle before the batch applies. So no
         // body runs here, and no registration of the body is needed.
         let refused = fork_effects_refusal(decided.fork, &cycle.outcome, &cycle.pending).is_some();
-        let local = match self.first_local_activity(decided.decision, commands) {
+        let local = match self.first_local_activity(decision, commands) {
             _ if refused => None,
             Ok(local) => local,
-            Err(error) => return WireCycle::task_failed(error),
+            Err(error) => return self.failed_verdict(decision, error),
         };
-        let mut wire = match WireCycle::of(cycle.outcome, cycle.pending) {
-            Ok(wire) => wire,
-            Err(error) => return WireCycle::task_failed(error),
-        };
-        wire.frozen = frozen;
-        wire.run_quota = Some(self.frozen_run_quota(&decided.decision.workflow_name));
-        wire.runs = match self.frozen_runs(&wire) {
-            Ok(runs) => runs,
-            Err(error) => {
-                return WireCycle::task_failed(format!(
-                    "the remote decision could not resolve the types of its new runs: {error}"
-                ));
-            }
-        };
-        wire.targets = match self.frozen_targets(decided.decision, &wire.outcome) {
+        let targets = match self.frozen_targets(decision, &cycle.outcome) {
             Ok(targets) => targets,
             Err(error) => {
                 return WireCycle::task_failed(format!(
@@ -906,85 +900,143 @@ impl SqliteRuntime {
                 ));
             }
         };
+        let mut wire = match WireCycle::of(cycle.outcome, cycle.pending) {
+            Ok(wire) => wire,
+            Err(error) => return self.failed_verdict(decision, error),
+        };
+        wire.frozen = frozen;
+        wire.run_quota = Some(self.frozen_run_quota(&decision.workflow_name));
+        wire.runs = match self.frozen_runs(&wire) {
+            Ok(runs) => runs,
+            Err(error) => {
+                return self.failed_verdict(
+                    decision,
+                    format!(
+                        "the remote decision could not resolve the types of its new runs: {error}"
+                    ),
+                );
+            }
+        };
+        wire.targets = targets;
         if let Some(run) = local {
             wire.local = Some(boxed(|| self.run_remote_local(decided, run)).await);
         }
         wire
     }
 
-    /// The frozen target of each trigger of `decision` that a terminal
-    /// `outcome` fires, for each target type that this process registers.
+    /// A failed task for `decision` with `error`. It carries the frozen
+    /// target of each trigger for each close that the settle can seal.
+    ///
+    /// The settle of a failed task seals `CANCELLED` under a pending cancel,
+    /// and `TIMED_OUT` past a deadline. So the decider freezes those targets
+    /// too, as for any other outcome. A target whose keys do not resolve
+    /// freezes nothing. The task fails all the same.
+    fn failed_verdict(&self, decision: &RemoteDecision, error: String) -> WireCycle {
+        let outcome = WorkflowOutcome::TaskFailed {
+            error: error.clone(),
+        };
+        let targets = self.frozen_targets(decision, &outcome).unwrap_or_default();
+        let mut wire = WireCycle::task_failed(error);
+        wire.targets = targets;
+        wire
+    }
+
+    /// The frozen target of each trigger of `decision` for each close that
+    /// the settle of `outcome` can seal. Only a target type that this
+    /// process registers has one.
+    ///
+    /// The closes come from the rule of the settle, see `sealed_close`. A
+    /// pending cancel seals `CANCELLED` over a body that completed or failed
+    /// in its cleanup. A deadline that passes before the settle seals
+    /// `TIMED_OUT` over any outcome. So each trigger can freeze a target for
+    /// each close. The timeout closes come first, and the close of the
+    /// outcome comes last, see [`WireCycle::targets`].
     ///
     /// The plan is the shared `plan_trigger_fire`, with the schema of this
     /// process. Each target keeps the schema, so the fire of the driver
     /// refuses the same input. A plan that starts the target also freezes
     /// its type, with the keys and the digest of the planned input. Each
     /// target keeps the planned error too, so a close with another error
-    /// reads none. A fire that plans another input reads no frozen keys. An
-    /// outcome that does not close the run freezes nothing.
+    /// reads none. A fire that plans another input reads no frozen keys.
     ///
     /// # Errors
     ///
-    /// Returns an error of the key resolution, other than a refused quota
-    /// key. The decision then fails, so no target starts with a type that
-    /// this process did not freeze.
+    /// Returns an error of the key resolution of a close that the outcome
+    /// seals, other than a refused quota key. The decision then fails, so no
+    /// target starts with a type that this process did not freeze. A close
+    /// that the settle may not reach freezes nothing on such an error. So a
+    /// run that does not reach that close never fails for it.
     fn frozen_targets(
         &self,
         decision: &RemoteDecision,
-        outcome: &WireOutcome,
+        outcome: &WorkflowOutcome,
     ) -> SqliteResult<Vec<FrozenTarget>> {
         use autumn_harvest::completion_trigger::{
-            FirePlan, FireSource, TerminalState, plan_trigger_fire,
+            FirePlan, FireSkipReason, FireSource, plan_trigger_fire,
         };
-        // The driver stores the decoded message of a failure, so the plan
-        // reads the same error text.
-        let (state, output, error) = match outcome {
-            WireOutcome::Completed { output, .. } => (TerminalState::Completed, Some(output), None),
-            WireOutcome::Failed {
-                error,
-                non_deterministic_details: None,
-                ..
-            } => (
-                TerminalState::Failed,
-                None,
-                Some(autumn_harvest::failure::decode_workflow_failure(error).message),
-            ),
-            _ => return Ok(Vec::new()),
-        };
-        let source = FireSource {
-            exec_id: decision.exec_id,
-            workflow_id: &decision.workflow_id,
-            workflow_name: &decision.workflow_name,
-            error: error.as_deref(),
-        };
+
+        use super::sealed_close::{SealedClose, sealed_close, timeout_closes};
+
+        let child = decision.parent.is_some();
+        let mut closes: Vec<(SealedClose<'_>, bool)> = timeout_closes(
+            &decision.workflow_name,
+            decision.deadline_at,
+            decision.first_deadline_at,
+        )
+        .into_iter()
+        .map(|close| (close, false))
+        .collect();
+        if let Some(close) = sealed_close(outcome, decision.cancel_reason.as_deref(), child) {
+            let certain = !matches!(outcome, WorkflowOutcome::Suspended { .. });
+            closes.push((close, certain));
+        }
         let mut targets = Vec::new();
-        for trigger in &decision.triggers {
-            let name = trigger.target_workflow_name.as_str();
-            // A type that this process does not register has nothing to freeze.
-            let Some(policy) = self.workflow_policies.get(name) else {
-                continue;
+        for (close, certain) in &closes {
+            let source = FireSource {
+                exec_id: decision.exec_id,
+                workflow_id: &decision.workflow_id,
+                workflow_name: &decision.workflow_name,
+                error: close.error.as_deref(),
             };
-            if !self.workflows.contains_key(name) || self.dags.contains_key(name) {
-                continue;
+            for trigger in &decision.triggers {
+                let name = trigger.target_workflow_name.as_str();
+                // A type that this process does not register has nothing to freeze.
+                let Some(policy) = self.workflow_policies.get(name) else {
+                    continue;
+                };
+                if !self.workflows.contains_key(name) || self.dags.contains_key(name) {
+                    continue;
+                }
+                let input_schema = self
+                    .workflow_infos
+                    .get(name)
+                    .and_then(|info| info.input_schema)
+                    .map(|schema| schema());
+                let plan = plan_trigger_fire(trigger, close.state, close.output, &source, || {
+                    input_schema.clone()
+                });
+                let run = match plan {
+                    FirePlan::Start { input, .. } => match policy.freeze(None, name, &input) {
+                        Ok(run) => Some(run),
+                        Err(error) if *certain => return Err(error),
+                        Err(_) => continue,
+                    },
+                    // A trigger of another state does not fire for this
+                    // close, so the verdict carries nothing for it.
+                    FirePlan::Skip {
+                        reason: FireSkipReason::StateMismatch,
+                    } => continue,
+                    FirePlan::Skip { .. } | FirePlan::Record { .. } => None,
+                };
+                targets.push(FrozenTarget {
+                    trigger_id: trigger.id,
+                    workflow_name: name.to_owned(),
+                    state: close.state,
+                    error: close.error.clone(),
+                    input_schema,
+                    run,
+                });
             }
-            let input_schema = self
-                .workflow_infos
-                .get(name)
-                .and_then(|info| info.input_schema)
-                .map(|schema| schema());
-            let plan = plan_trigger_fire(trigger, state, output, &source, || input_schema.clone());
-            let run = match plan {
-                FirePlan::Start { input, .. } => Some(policy.freeze(None, name, &input)?),
-                FirePlan::Skip { .. } | FirePlan::Record { .. } => None,
-            };
-            targets.push(FrozenTarget {
-                trigger_id: trigger.id,
-                workflow_name: name.to_owned(),
-                state,
-                error: error.clone(),
-                input_schema,
-                run,
-            });
         }
         Ok(targets)
     }
@@ -1228,7 +1280,7 @@ impl SqliteRuntime {
         self.clear_task_timeout_strikes(exec);
         let now_fn = self.now_fn.clone();
         let failure_now = move || now_fn().as_millisecond();
-        let cycle = remote_wire::open_cycle(&self.payload_codecs, verdict.cycle);
+        let mut cycle = remote_wire::open_cycle(&self.payload_codecs, verdict.cycle);
         if let Some(error) = cycle.unsealed_error() {
             let error = error.to_owned();
             return self.settle_remote_unsealed(outstanding, &error, &failure_now);
@@ -1239,6 +1291,12 @@ impl SqliteRuntime {
         // A settle dropped mid-way can leave its watch. That settle
         // committed nothing, so this settle starts with no watch.
         self.cycle_watch = None;
+        // The frozen runs and targets hold for each seal of the settle. That
+        // is the deadline gate, the cycle, the attempts of a stored batch and
+        // the seal after an error. Each seal then finds the target that the
+        // decider froze for its close.
+        let frozen = crate::frozen::FrozenRuns::of(exec, cycle.take_runs(), cycle.take_targets());
+        self.remote_decisions.frozen = Some(frozen);
         let result = boxed(|| self.settle_remote(outstanding, cycle, &failure_now)).await;
         let applied = matches!(result, Ok(Some(_)));
         let result = result.map(|state| state.unwrap_or(RunState::WaitingDelivery));
@@ -1246,6 +1304,7 @@ impl SqliteRuntime {
         self.record_settle_end(exec, (&run.0, &run.1), began.elapsed(), &result);
         // The settle commits now, so a failure seal reads the clock now.
         let result = self.seal_after_error(exec, result, failure_now(), &failure_now);
+        self.remote_decisions.frozen = None;
         // The settle records what it delivered, as an inline cycle does.
         self.record_cycle_watch(&result, failure_now());
         result?;
@@ -1490,8 +1549,6 @@ impl SqliteRuntime {
         let seen = loaded.events.len();
         let suspended = matches!(cycle.outcome, WireOutcome::Suspended { .. });
         let (frozen, local) = cycle.take_recorded();
-        let runs = cycle.take_runs();
-        let targets = cycle.take_targets();
         let run_quota = cycle.run_quota;
         let (outcome, pending) = cycle.into_core();
         let lent = LentCycle {
@@ -1516,10 +1573,8 @@ impl SqliteRuntime {
         };
         let now = failure_now();
         self.remote_decisions.admitting = None;
-        self.remote_decisions.frozen = Some(crate::frozen::FrozenRuns::of(exec, runs, targets));
         let result =
             boxed(|| self.settle_cycle(exec, now, failure_now, &mut loaded, decided, lent)).await;
-        self.remote_decisions.frozen = None;
         let admitting = self.remote_decisions.admitting.take();
         // A rolled-back settle, such as a child over its quota, waits for
         // its backoff and then runs again. So it parks no key.

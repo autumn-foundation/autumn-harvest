@@ -59,6 +59,7 @@ mod schedule_activity;
 mod schedule_backfill;
 mod schedule_fire;
 mod schedules;
+mod sealed_close;
 mod sealed_runs;
 mod sessions;
 mod signal;

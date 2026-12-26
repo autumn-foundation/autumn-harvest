@@ -1110,9 +1110,16 @@ The failure text is the Postgres text, which names the type of the refused
 run and the `QuotaKey` kind. A cross-slot child carries the frozen
 admission to its target file. A type that neither the decider nor the
 driver registers fails the start, as on Postgres. Each decision also
-carries the completion triggers of the type of its run. A cycle that
-completes or fails the run plans each fire with the shared
-`plan_trigger_fire` and the input schema of the decider. The verdict
+carries the completion triggers of the type of its run. The decider plans
+a fire for each close that the settle can seal, with the shared
+`plan_trigger_fire` and the input schema of the decider. The closes come
+from the rule of the settle in
+`crates/autumn-harvest-sqlite/src/runtime/sealed_close.rs`. A completed or
+a failed body closes the run in its own state. A pending cancel seals
+`CANCELLED` over a cleanup that completes, fails or fails its task. A
+deadline that passes before the settle seals `TIMED_OUT` over any outcome.
+A result past the depth cap and a child that continues as new fail the
+run. So one trigger can carry a target for each close. The verdict
 carries the schema and the frozen type of each target that the decider
 registers. That type also holds the owner and the concurrency limit of the
 target. The fire of the driver reads the frozen target first: the schema

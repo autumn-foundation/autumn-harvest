@@ -318,9 +318,13 @@ pub struct WireCycle {
     /// `false`.
     #[serde(default)]
     pub seal_failed: bool,
-    /// The target of each completion trigger of the run that a terminal
-    /// outcome fires, as the serving process registers its type. A
-    /// verdict of an older process has none.
+    /// The target of each completion trigger of the run for each close
+    /// that the settle can seal, as the serving process registers its
+    /// type. A pending cancel or a deadline can seal another state than
+    /// the outcome, so one trigger can have a target for each close. The
+    /// likeliest close comes last for each trigger: a driver of an older
+    /// build keeps only the last one. A verdict of an older process has
+    /// none.
     #[serde(default)]
     pub targets: Vec<FrozenTarget>,
 }
