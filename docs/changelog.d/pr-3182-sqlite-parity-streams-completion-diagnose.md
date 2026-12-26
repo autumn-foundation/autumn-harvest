@@ -2921,6 +2921,21 @@ plugin tests time the wait on each runtime flavor. The test of a stop
 during a heartbeat write now checks that the give back stores the last
 beat, not the beat of the write in flight.
 
+A SQLite decision of an older driver now keeps its concurrency slot until
+it settles. Such a decision asks for no admission, so its claim decides at
+once. A restarted driver that adopted its pending row gave the slot back,
+and another run of the key could run beside it. A dead claim that waits
+for its slot admission now goes back to `PENDING` with no crash strike, as
+an activity claim that waits for its admission does. The SQLite tests are
+`a_decision_of_an_older_driver_holds_its_slot`,
+`an_older_driver_pending_decision_holds_its_slot`,
+`an_older_driver_claim_holds_its_slot_after_a_restart`,
+`a_restarted_driver_admits_one_of_two_waiting_claims_of_a_key`,
+`a_dead_claim_that_waits_for_its_slot_returns_with_no_strike` and
+`a_dead_claim_of_an_older_driver_gets_a_strike`. The Postgres twins are the
+new `a_task_that_waits_for_its_key_gets_no_strike` and
+`two_workflow_tasks_of_one_key_never_run_at_once`.
+
 A remote activity of a concurrency key now takes its slot when its file
 admits the claimed start, not at the publish. A published task that no
 process claims held the key with no body, so an inline task of the key

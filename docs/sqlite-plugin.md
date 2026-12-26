@@ -2150,7 +2150,11 @@ reads merge the files and name the diverged queues and pairs.
   hold no slot, as a Postgres task in `PENDING` holds none. A restarted
   driver runs no keyed cycle before its first sync adopts the claimed rows
   of its file. A decider of an older build does not wait for the
-  admission, so mix builds only while no run uses a concurrency key.
+  admission, so mix builds only while no run uses a concurrency key. A
+  decision of an older driver asks for no admission, and its claim decides
+  at once. So it holds its slot from the adoption to its settle. A dead
+  claim that waits for its admission ran no decision. The sweep puts it
+  back to `PENDING` with no crash strike.
 - A decision runs in the fleet scope of the file of its run. So a local
   activity of a remote cycle sees its tenant or slot through
   `HarvestTenant::current()`, as an inline one does.

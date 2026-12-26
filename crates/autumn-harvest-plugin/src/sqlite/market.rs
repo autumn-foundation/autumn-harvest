@@ -316,9 +316,10 @@ impl Row {
         self.kind == ACTIVITY && self.state == "RUNNING" && self.admission.is_none()
     }
 
-    /// Whether this row is a claimed decision that waits for a slot of the
-    /// concurrency key of its run. Its claimant decides nothing before the
-    /// admission.
+    /// Whether this row is a claimed decision with no admission. Its
+    /// claimant decides nothing before the admission, if the decision asks
+    /// for one. A decision of an older driver asks for none, see
+    /// [`Market::awaits_slot`].
     fn waits_for_slot(&self) -> bool {
         self.kind == DECISION && self.state == "RUNNING" && self.admission.is_none()
     }
@@ -403,12 +404,11 @@ struct ClaimedDecisionRow {
 }
 
 impl ClaimedDecisionRow {
-    /// Whether `decision` of this row holds a slot of its key: its verdict
-    /// is posted, or its claimant decides it. A claim of a decision that
-    /// waits for its admission holds no slot before the admission.
-    fn holds_slot(&self, decision: &RemoteDecision) -> bool {
-        let deciding = self.admission.is_some() || !decision.slot_admission;
-        self.state == "DONE" || (self.state == "RUNNING" && deciding)
+    /// Whether the decision of this row holds a slot of its key: its claim
+    /// was admitted, or its verdict is posted. The driver keeps the slot
+    /// of a decision with no slot admission in any state.
+    fn holds_slot(&self) -> bool {
+        self.state == "DONE" || (self.state == "RUNNING" && self.admission.is_some())
     }
 }
 
@@ -1112,7 +1112,7 @@ impl Market {
                 .get(&decision.exec_id)
                 .is_none_or(|(_, seen, _)| decision.published_at > seen.published_at);
             if newer {
-                let holds = row.holds_slot(&decision);
+                let holds = row.holds_slot();
                 last.insert(decision.exec_id, (row.task_id, decision, holds));
             }
         }
@@ -1914,6 +1914,17 @@ impl Market {
         Ok(rows.into_iter().map(|row| row.target_key).collect())
     }
 
+    /// Whether `row` is a claim that waits for a slot of the concurrency key
+    /// of its run. Only a decision with a slot admission waits. A claim of
+    /// an older driver decides at once, with no admission.
+    async fn awaits_slot(&self, row: &Row) -> Result<bool, String> {
+        if !row.waits_for_slot() {
+            return Ok(false);
+        }
+        let decision = self.decision_of(&row.target_key, &row.task_id).await?;
+        Ok(decision.is_some_and(|decision| decision.slot_admission))
+    }
+
     /// Move the claim of `row` to `state`, with one more crash strike and
     /// `error`. Returns `false` when the claim changed since the read.
     async fn strike(&self, row: &Row, state: &str, error: Option<&str>) -> Result<bool, String> {
@@ -2004,9 +2015,10 @@ impl Market {
             }
         }
         for (row, claim, error) in moves {
-            // No body ran on a claim that waits for its admission. So it goes
-            // back to `PENDING` with no crash strike.
-            if row.waits_for_admission() {
+            // No body ran on a claim that waits for its admission. No decision
+            // ran on a claim that waits for its slot. So each one goes back to
+            // `PENDING` with no crash strike.
+            if row.waits_for_admission() || self.awaits_slot(&row).await? {
                 let fence = ClaimFence {
                     target_key: &row.target_key,
                     key: row.key(),
@@ -2433,7 +2445,8 @@ impl Serving {
     /// when the claim is gone: the key was full, or the run closed. A wait
     /// past the grace of the market puts the claim back to `PENDING`, as
     /// the wait of an activity admission does. A stop puts it back too. A
-    /// failed write at a stop leaves the claim to the sweep.
+    /// failed write at a stop leaves the claim to the sweep, which puts it
+    /// back with no crash strike.
     async fn decision_admitted(&self, claim: &DecisionClaim, stop: &CancellationToken) -> bool {
         if !claim.decision.slot_admission {
             return true;

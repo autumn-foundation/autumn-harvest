@@ -419,3 +419,215 @@ async fn a_decider_waits_for_the_admission_of_a_keyed_claim() {
     stop.cancel();
     loops.await.unwrap();
 }
+
+/// Write the row of `decision` as an older driver does: with no admission.
+async fn as_older_driver(market: &Market, decision: &RemoteDecision) {
+    let mut conn = market.conn().await.unwrap();
+    diesel::sql_query("UPDATE harvest_fleet_tasks SET admission = NULL WHERE task_id = ?")
+        .bind::<Text, _>(decision.decision_id.clone())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+}
+
+/// The decision of a new run of `workflow` with the key `doc` in the file
+/// `path`. It is published as an older driver publishes it: with no slot
+/// admission. Its row is `PENDING`.
+async fn older_decision(market: &Market, path: &Path, workflow: &str, doc: &str) -> RemoteDecision {
+    let rt: Shared = Arc::new(tokio::sync::Mutex::new(file_driver(path)));
+    let a = start(&rt, workflow, doc, "remote").await;
+    let published = one_decision(&rt, a).await;
+    drop(rt);
+    let old = RemoteDecision {
+        slot_admission: false,
+        ..published
+    };
+    market.publish_decision(KEY, &old).await.unwrap();
+    as_older_driver(market, &old).await;
+    old
+}
+
+/// A restarted driver that waits for its first adoption, and its task.
+fn restarted(path: &Path) -> (Shared, mpsc::Sender<Command>) {
+    let mut fresh = file_driver(path);
+    fresh.expect_decision_adoption();
+    let rt: Shared = Arc::new(tokio::sync::Mutex::new(fresh));
+    let sender = drive(Arc::clone(&rt));
+    (rt, sender)
+}
+
+/// The sweep with `claimant` dead.
+async fn sweep_dead(market: &Market, claimant: &str) {
+    let rows = market.running_rows().await.unwrap();
+    let dead = HashMap::from([(claimant.to_owned(), Sighting::Dead)]);
+    market
+        .sweep_rows(rows, &dead, Instant::now())
+        .await
+        .unwrap();
+}
+
+/// A claim of an older driver decides at once, with no admission. So a
+/// restarted driver keeps that claim, and the claim holds its slot. Twin:
+/// `two_workflow_tasks_of_one_key_never_run_at_once`.
+#[tokio::test]
+async fn an_older_driver_claim_holds_its_slot_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("older-claim.db");
+    let market = ready_market(dir.path()).await;
+    let old = older_decision(&market, &path, "slot_near", "o").await;
+    let held = claim(&market, &["slot_near"], "w-1").await;
+    assert!(!held.decision.slot_admission, "{:?}", held.decision);
+
+    // The first sync adopts the claim, and the next one admits it.
+    let (rt, sender) = restarted(&path);
+    pass(&market, &sender).await;
+    pass(&market, &sender).await;
+    assert!(admitted(&market, &old).await, "the driver keeps the claim");
+    let inline = start(&rt, "slot_inline", "o", "default").await;
+    let (state, _) = drive_and_take(&rt, inline).await;
+    assert!(
+        matches!(state, RunState::WaitingDelivery),
+        "the claim of the older driver holds the slot: {state:?}"
+    );
+
+    let verdict = decider().decide_remote(&held.decision).await;
+    assert!(market.post_verdict(&held, &verdict).await.unwrap());
+    pass(&market, &sender).await;
+    let (state, _) = drive_and_take(&rt, inline).await;
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == &json!({ "doc": "o" })),
+        "{state:?}"
+    );
+}
+
+/// A pending decision of an older driver holds its slot. Its next claim
+/// decides at once, so the driver cannot gate that claim. The decision
+/// keeps the slot through its claim and its return. Twin:
+/// `two_workflow_tasks_of_one_key_never_run_at_once`.
+#[tokio::test]
+async fn an_older_driver_pending_decision_holds_its_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("older-pending.db");
+    let market = ready_market(dir.path()).await;
+    let old = older_decision(&market, &path, "slot_near", "p").await;
+
+    let (rt, sender) = restarted(&path);
+    pass(&market, &sender).await;
+    let inline = start(&rt, "slot_inline", "p", "default").await;
+    let (state, _) = drive_and_take(&rt, inline).await;
+    assert!(
+        matches!(state, RunState::WaitingDelivery),
+        "the pending decision holds the slot: {state:?}"
+    );
+
+    let held = claim(&market, &["slot_near"], "w-1").await;
+    pass(&market, &sender).await;
+    assert!(admitted(&market, &old).await, "the driver keeps the claim");
+    let (state, _) = drive_and_take(&rt, inline).await;
+    assert!(
+        matches!(state, RunState::WaitingDelivery),
+        "the claim holds the slot: {state:?}"
+    );
+
+    assert!(market.give_back(&held.fence(), None).await.unwrap());
+    pass(&market, &sender).await;
+    let (state, again) = drive_and_take(&rt, inline).await;
+    assert!(
+        matches!(state, RunState::WaitingDelivery),
+        "the returned decision holds the slot: {state:?}"
+    );
+    let ids: Vec<&str> = again.iter().map(|d| d.decision_id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [old.decision_id.as_str()],
+        "the decision publishes again"
+    );
+}
+
+/// A restarted driver adopts two claims of one key that wait for their
+/// admission. Neither holds a slot, so the driver admits one and drops the
+/// other. Twin: `two_workflow_tasks_of_one_key_never_run_at_once`.
+#[tokio::test]
+async fn a_restarted_driver_admits_one_of_two_waiting_claims_of_a_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("two-waiting.db");
+    let market = ready_market(dir.path()).await;
+    let rt: Shared = Arc::new(tokio::sync::Mutex::new(file_driver(&path)));
+    let sender = drive(Arc::clone(&rt));
+    let a = start(&rt, "slot_near", "q", "remote").await;
+    let first = one_decision(&rt, a).await;
+    pass_with(&market, &sender, std::slice::from_ref(&first)).await;
+    let b = start(&rt, "slot_near", "q", "remote").await;
+    let second = one_decision(&rt, b).await;
+    pass_with(&market, &sender, std::slice::from_ref(&second)).await;
+    claim(&market, &["slot_near"], "w-1").await;
+    claim(&market, &["slot_near"], "w-2").await;
+    drop(sender);
+    let mut ended = false;
+    for _ in 0..200 {
+        if Arc::strong_count(&rt) == 1 {
+            ended = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(ended, "the driver task ends");
+    drop(rt);
+
+    // The first sync adopts the claims, and the next one admits them.
+    let (_rt, sender) = restarted(&path);
+    pass(&market, &sender).await;
+    pass(&market, &sender).await;
+    let rows = market.rows_of(KEY).await.unwrap();
+    assert_eq!(rows.len(), 1, "the driver drops the second claim: {rows:?}");
+    assert!(rows[0].admission.is_some(), "{rows:?}");
+}
+
+/// A claim that waits for its slot ran no decision. When its decider dies,
+/// the sweep puts it back to `PENDING` with no crash strike. A Postgres
+/// claim passes the key gate before it exists, so a task that waits for
+/// its key holds no claim. Twin: `a_task_that_waits_for_its_key_gets_no_strike`.
+#[tokio::test]
+async fn a_dead_claim_that_waits_for_its_slot_returns_with_no_strike() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sweep-wait.db");
+    let market = ready_market(dir.path()).await;
+    let rt: Shared = Arc::new(tokio::sync::Mutex::new(file_driver(&path)));
+    let a = start(&rt, "slot_near", "s", "remote").await;
+    let decision = one_decision(&rt, a).await;
+    market.publish_decision(KEY, &decision).await.unwrap();
+    claim(&market, &["slot_near"], "dead").await;
+
+    sweep_dead(&market, "dead").await;
+    let row = row_of(&market, &decision).await.unwrap();
+    assert_eq!(
+        (
+            row.state.as_str(),
+            row.crash_strikes,
+            row.claimant.as_deref()
+        ),
+        ("PENDING", 0, None),
+        "{row:?}"
+    );
+}
+
+/// A claim of an older driver decides with no admission. When its decider
+/// dies, the sweep returns it with a crash strike, as it does for any
+/// decision that ran. Twin:
+/// `dead_worker_stuck_workflow_task_goes_through_the_crash_strike_path_only`.
+#[tokio::test]
+async fn a_dead_claim_of_an_older_driver_gets_a_strike() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sweep-older.db");
+    let market = ready_market(dir.path()).await;
+    let old = older_decision(&market, &path, "slot_near", "t").await;
+    claim(&market, &["slot_near"], "dead").await;
+
+    sweep_dead(&market, "dead").await;
+    let row = row_of(&market, &old).await.unwrap();
+    assert_eq!(
+        (row.state.as_str(), row.crash_strikes),
+        ("RETURNED", 1),
+        "{row:?}"
+    );
+}
