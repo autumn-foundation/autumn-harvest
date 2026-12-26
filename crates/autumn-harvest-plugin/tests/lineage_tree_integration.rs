@@ -1007,9 +1007,10 @@ async fn the_leaf_probe_counts_a_pending_cross_shard_start() {
 }
 
 /// A parent with more pending cross-shard starts than `max_nodes` gives a
-/// tree within the budget that reports the cut. The relay rows come back in
-/// one bounded window, so the backlog is never loaded whole. Twin of the
-/// SQLite `a_pending_backlog_past_max_nodes_truncates_the_tree`.
+/// tree within the budget that reports the cut. The walk names the parent
+/// of a row past the budget. `the_relay_rows_of_a_level_stop_at_the_fetch_window`
+/// proves the bounded read. Twin of the SQLite
+/// `a_pending_backlog_past_max_nodes_truncates_the_tree`.
 #[tokio::test]
 async fn a_pending_backlog_past_max_nodes_truncates_the_tree() {
     let (admin, _guard) = setup_server().await;
@@ -1069,6 +1070,93 @@ async fn a_pending_backlog_past_max_nodes_truncates_the_tree() {
     assert_eq!(status, StatusCode::OK, "{summary}");
     assert_eq!(summary["truncated"], true, "{summary}");
     assert_eq!(summary["total_descendants"], 2, "{summary}");
+}
+
+/// Add one relay row on `conn` of `parent` that waits for its start of
+/// `child` on shard 1, recorded at `recorded_at`.
+async fn insert_pending_start_at(
+    conn: &mut AsyncPgConnection,
+    parent: ExecutionId,
+    child: uuid::Uuid,
+    recorded_at: Timestamp,
+) {
+    use autumn_harvest::schema::harvest_cross_shard_children as relay;
+
+    diesel::insert_into(relay::table)
+        .values(&autumn_harvest::models::NewCrossShardChildRow {
+            child_exec_id: child,
+            parent_exec_id: parent.as_uuid(),
+            target_shard: 1,
+            status: "PENDING_START".to_owned(),
+            parent_close_policy: None,
+            workflow_name: "child_wf".to_owned(),
+            child_spec: json!({}),
+        })
+        .execute(conn)
+        .await
+        .expect("insert the relay row");
+    diesel::update(relay::table.filter(relay::child_exec_id.eq(child)))
+        .set(relay::created_at.eq(recorded_at.to_diesel()))
+        .execute(conn)
+        .await
+        .expect("set the record time");
+}
+
+/// A tree level reads at most one window of relay rows from each shard, and
+/// a full window reports the cut. The window here holds a cycle row and the
+/// real child. The cycle row takes a slot of the window but no node of the
+/// budget. So the walk admits the child, sees no row past the budget, and
+/// only the full window reports the cut. A read past the window would see
+/// the third row and name the parent. Twin of the SQLite
+/// `the_relay_rows_of_a_level_stop_at_the_fetch_window`.
+#[tokio::test]
+async fn the_relay_rows_of_a_level_stop_at_the_fetch_window() {
+    let (admin, _guard) = setup_server().await;
+    let url0 = create_shard_db(&admin, &unique("lineage_w0")).await;
+    let url1 = create_shard_db(&admin, &unique("lineage_w1")).await;
+    let mut conn0 = AsyncPgConnection::establish(&url0).await.expect("shard 0");
+
+    let root = insert(&mut conn0, Spec::root("root")).await;
+    let child = ExecutionId::new_for_shard(ShardId::new(1));
+    let past = ExecutionId::new_for_shard(ShardId::new(1));
+    let base = Timestamp::now() - SignedDuration::from_mins(1);
+    // A cycle row before the child and one more row after it. The walk has
+    // seen the root, so it skips the cycle row.
+    for (row, at) in [
+        (root, base - SignedDuration::from_secs(1)),
+        (child, base),
+        (past, base + SignedDuration::from_secs(1)),
+    ] {
+        insert_pending_start_at(&mut conn0, root, row.as_uuid(), at).await;
+    }
+
+    let mut pools = BTreeMap::new();
+    pools.insert(ShardId::new(0), build_pool(&url0));
+    pools.insert(ShardId::new(1), build_pool(&url1));
+    let app = build_app(
+        HarvestDbPool::sharded(ShardedDbPool::from_map(pools, ShardId::new(0))),
+        router_for(&[0, 1]),
+    );
+
+    for query in ["max_nodes=2", "max_nodes=2&summary=true"] {
+        let (status, tree) = get_json(&app, &format!("/workflows/{root}/tree?{query}")).await;
+        assert_eq!(status, StatusCode::OK, "{query}: {tree}");
+        assert_eq!(tree["status"], "complete", "{query}: {tree}");
+        assert_eq!(tree["truncated"], true, "{query}: {tree}");
+        assert_eq!(tree["truncation_reason"], "max_nodes", "{query}: {tree}");
+        assert_eq!(
+            tree["truncated_parent_ids"],
+            json!([]),
+            "the row past the window is never read: {query}: {tree}"
+        );
+    }
+    let (_, tree) = get_json(&app, &format!("/workflows/{root}/tree?max_nodes=2")).await;
+    wire_contract::tree_shape(&tree);
+    assert_eq!(tree["node_count"], 2, "{tree}");
+    let below = children_of(&tree["root"]);
+    assert_eq!(below.len(), 1, "{tree}");
+    assert_eq!(below[0]["execution_id"], child.to_string(), "{tree}");
+    assert_eq!(below[0]["state"], "PENDING_START", "{tree}");
 }
 
 /// A shard that the children read cannot reach makes it partial. The answer
