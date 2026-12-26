@@ -3452,3 +3452,18 @@ and `remote_decision_concurrency::a_queue_hold_keeps_the_claim_of_an_older_drive
 A claim that needs no admission, such as one of an older driver, keeps
 its decision in the hold, so no body runs twice. The Postgres twin is
 `queue_pause_tests::a_queue_pause_holds_the_workflow_tasks_of_the_queue`.
+
+Each failed task of a remote verdict now carries the policy of each target
+type too. Before, a body that passed the workflow task budget, a verdict
+that did not seal and a decision whose targets did not resolve sent no
+policy. A cut at the strike threshold, a pending cancel or a run whose local
+body ran then closed the run, and a target type that only the decider
+registers started with no quota key, no concurrency limit and no run
+timeout. The cut settle and the settle of a verdict that did not seal now
+read the frozen policy of each target type, as each other settle does. A
+frozen policy holds no payload, so a verdict that did not seal keeps it. A
+Postgres worker writes the terminal with its own registry, so it has no
+such window. The tests are
+`remote_frozen_triggers::failed::a_threshold_cut_starts_the_target_with_the_declared_values`,
+`remote_frozen_triggers::failed::an_unsealed_result_under_a_cancel_starts_the_target_with_the_declared_values`
+and `remote_frozen_triggers::failed::an_unsealed_local_body_starts_the_target_with_the_declared_values`.

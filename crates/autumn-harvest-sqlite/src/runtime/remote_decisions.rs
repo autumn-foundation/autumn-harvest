@@ -886,7 +886,7 @@ impl SqliteRuntime {
                         };
                         boxed(|| self.record_remote_steps(decided, cycle)).await
                     }
-                    Err(cut) => WireCycle::cut(cut),
+                    Err(cut) => self.cut_verdict(decision, cut),
                 }
             }
             None => self.failed_verdict(
@@ -951,9 +951,12 @@ impl SqliteRuntime {
         let targets = match self.frozen_targets(decision, &cycle.outcome) {
             Ok(targets) => targets,
             Err(error) => {
-                return WireCycle::task_failed(format!(
-                    "the remote decision could not resolve the targets of its triggers: {error}"
-                ));
+                return self.failed_verdict(
+                    decision,
+                    format!(
+                        "the remote decision could not resolve the targets of its triggers: {error}"
+                    ),
+                );
             }
         };
         let mut wire = match WireCycle::of(cycle.outcome, cycle.pending) {
@@ -995,6 +998,18 @@ impl SqliteRuntime {
         let targets = self.frozen_targets(decision, &outcome).unwrap_or_default();
         let mut wire = WireCycle::task_failed(error);
         wire.targets = targets;
+        wire.target_types = self.frozen_target_types(decision);
+        wire
+    }
+
+    /// A cycle of `decision` whose body passed the budget `cut`.
+    ///
+    /// A cut at the strike threshold fails the run, and the failure fires
+    /// the triggers. So the cycle carries the frozen policy of each target
+    /// type. It carries no frozen target, because the driver writes the
+    /// error of the failure.
+    fn cut_verdict(&self, decision: &RemoteDecision, cut: std::time::Duration) -> WireCycle {
+        let mut wire = WireCycle::cut(cut);
         wire.target_types = self.frozen_target_types(decision);
         wire
     }
@@ -1356,7 +1371,13 @@ impl SqliteRuntime {
         // The decision names the run. A verdict field never does.
         let exec = outstanding.decision.exec_id;
         if let Some(budget) = verdict.cycle.cut_budget() {
+            // A cut at the threshold fails the run. Its triggers read the
+            // frozen policy of each target type, as a settle does.
+            let mut cycle = verdict.cycle;
+            self.remote_decisions.frozen =
+                Some(typed_only(&outstanding.decision, cycle.take_target_types()));
             let cut = self.settle_remote_cut(&outstanding.decision, budget);
+            self.remote_decisions.frozen = None;
             // A cut that counted its strike returns `WorkflowTaskTimedOut`.
             // Any other error counted nothing, so the same verdict comes again.
             if matches!(&cut, Err(error) if !matches!(error, SqliteError::WorkflowTaskTimedOut { .. }))
@@ -1372,7 +1393,13 @@ impl SqliteRuntime {
         let mut cycle = remote_wire::open_cycle(&self.payload_codecs, verdict.cycle);
         if let Some(error) = cycle.unsealed_error() {
             let error = error.to_owned();
-            return self.settle_remote_unsealed(outstanding, &error, &failure_now);
+            // The failure of the run fires its triggers. They read the
+            // frozen policy of each target type, as a settle does.
+            self.remote_decisions.frozen =
+                Some(typed_only(&outstanding.decision, cycle.take_target_types()));
+            let settled = self.settle_remote_unsealed(outstanding, &error, &failure_now);
+            self.remote_decisions.frozen = None;
+            return settled;
         }
         let decision = &outstanding.decision;
         let run = (decision.workflow_name.clone(), decision.queue.clone());
@@ -2257,6 +2284,23 @@ impl SqliteRuntime {
         self.history_cache.forget(exec);
         Ok(true)
     }
+}
+
+/// The frozen policy of each target type in `types`, for a verdict of
+/// `decision` that froze no run and no target.
+///
+/// A cut and a cycle that did not seal fail their task. Each can still
+/// close the run, so the triggers of that close read these policies.
+fn typed_only(
+    decision: &RemoteDecision,
+    types: Vec<FrozenTargetType>,
+) -> crate::frozen::FrozenRuns {
+    let held = decision
+        .triggers
+        .iter()
+        .map(|trigger| (trigger.id, trigger.target_workflow_name.clone()));
+    crate::frozen::FrozenRuns::of(decision.exec_id, (Vec::new(), Vec::new()), held)
+        .with_types(types)
 }
 
 /// The count of the failed attempts of the local activity `activity_id`

@@ -1174,7 +1174,13 @@ that no frozen target matches reads it before the registry of the driver.
 It resolves the keys of its own input with the key expressions of the
 decider. So a trigger whose state no planned close reaches starts with the
 declared values of the decider, for example a `FAILED` trigger of a body
-that completed and then reached the history cap of the driver. Each target also keeps the digest of the planned input. A
+that completed and then reached the history cap of the driver. Each
+verdict of a failed task carries that policy too. That is a body that passed
+the workflow task budget, a verdict that did not seal, and a decision whose
+targets did not resolve. A cut at the strike threshold, a pending cancel and
+a run whose local body ran can each close the run on such a verdict. A cut
+of a stalled claim has no verdict, so its close reads the registry of the
+driver. Each target also keeps the digest of the planned input. A
 trigger whose mapping changed before the settle plans another input. Its
 fire keeps the frozen owner, timeouts, retry policy, caps and limits. Only
 the keys depend on the input, so the fire resolves them with the key

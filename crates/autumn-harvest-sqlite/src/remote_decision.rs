@@ -347,7 +347,8 @@ pub struct WireCycle {
     /// The policy of each target type of the triggers that the decision
     /// held, as the serving process registers it, with no state. The
     /// driver reads it for a fire that no target of [`Self::targets`]
-    /// matches, see [`FrozenTargetType`]. A verdict of an older process
+    /// matches, see [`FrozenTargetType`]. A cut and a failed task carry it
+    /// too, because each can close the run. A verdict of an older process
     /// has none.
     #[serde(default)]
     pub target_types: Vec<FrozenTargetType>,

@@ -195,7 +195,8 @@ impl FrozenRuns {
     ///   of an older build sends no policy of a type.
     ///
     /// A decider of this build also freezes the policy of each registered
-    /// target type of the held pairs, see [`Self::target_type`]. A start
+    /// target type of the held pairs, see [`Self::target_type`]. Each of
+    /// its verdicts carries it, a cut and a failed task too. A start
     /// of such a type has a frozen type, so it never asks here. A held pair
     /// with no frozen policy of its type then has a target type that the
     /// decider does not register. It starts at once with the registry of
