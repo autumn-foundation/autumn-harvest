@@ -11,8 +11,11 @@
 //! decision of the run waits for its verdict, the driver runs no inline
 //! cycle of the run and publishes no second decision. A restarted driver
 //! waits for its first market sync, because only that sync adopts a
-//! claimed decision. Once the verdict settles, the claim returns or a cut
-//! drops it, the next pass decides again from the config of now.
+//! claimed decision. Only a run with an open local activity waits, because
+//! only such a run can carry an admitted body. Once the verdict settles,
+//! the claim returns or a cut drops it, the next pass decides again from
+//! the config of now. An inline cycle that runs an admitted body drops its
+//! admission, so the run holds no slot of its key in a later wait.
 //!
 //! Postgres twin: `every_task_runs_once_under_concurrent_claims` in
 //! `crates/autumn-harvest/tests/integration/claim_concurrency_tests.rs`.
@@ -24,6 +27,10 @@
 //! worker may claim a pending task.
 //!
 //! Each history replays with `ReplaySucceeded` on the core.
+#![allow(
+    clippy::used_underscore_binding,
+    reason = "the workflow macro reads the unused input of a body"
+)]
 // The `#[workflow]` and `#[activity]` macros need an `async fn`.
 #![allow(clippy::unused_async)]
 
@@ -32,9 +39,9 @@ use std::sync::Mutex;
 
 use autumn_harvest::prelude::*;
 use autumn_harvest_sqlite::{RemoteDecision, RunState, SqliteRuntime, StartOptions};
-use serde_json::json;
+use serde_json::{Value, json};
 
-use super::dispatch_support::assert_replays;
+use super::dispatch_support::{T0, TestClock, assert_replays};
 
 /// The queue that only the decider serves at first.
 const FAR: &str = "far";
@@ -76,10 +83,33 @@ async fn fence_flow(ctx: &WorkflowContext, key: String) -> Result<String, String
         .map_err(|e| e.to_string())
 }
 
+/// Runs [`fence_local`] for the `doc` of its input, then waits on a timer
+/// of three days. One workflow task of each `doc` runs at a time.
+#[workflow(concurrency(key = "input.doc", limit = 1))]
+async fn fence_keyed(ctx: &WorkflowContext, input: Value) -> Result<String, String> {
+    let key = input["doc"].as_str().unwrap_or_default().to_owned();
+    let ran = ctx
+        .execute_local_activity(&fence_local_info(), key)
+        .await
+        .map_err(|e| e.to_string())?;
+    ctx.timer("nap", 3 * 86_400)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(ran)
+}
+
+/// Another type with the key of [`fence_keyed`].
+#[workflow(concurrency(key = "input.doc", limit = 1))]
+async fn fence_peer(_ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    Ok(input)
+}
+
 /// Register the types of this suite on `rt`. The driver registers the
 /// local activity too, so a cycle of the driver can run its body.
 fn register(rt: &mut SqliteRuntime) {
     rt.register_workflow(&fence_flow_info());
+    rt.register_workflow(&fence_keyed_info());
+    rt.register_workflow(&fence_peer_info());
     rt.register_activity(&fence_local_info());
 }
 
@@ -272,6 +302,114 @@ async fn a_returned_decision_goes_back_to_the_config_of_now() {
     );
     assert_eq!(bodies(key), 1, "the inline cycle runs the body once");
     assert!(rt.take_remote_decisions().is_empty());
+    let history = rt.load_history(exec).unwrap();
+    assert_replays("fence_flow", fence_flow_info().handler, history).await;
+}
+
+/// Start [`fence_keyed`] for the `doc` `key` on the queue [`FAR`].
+fn start_keyed(rt: &mut SqliteRuntime, key: &str) -> ExecutionId {
+    rt.start_workflow_with_options(
+        "fence_keyed",
+        json!({ "doc": key }),
+        StartOptions::new().queue(FAR),
+    )
+    .unwrap()
+    .exec_id
+}
+
+/// Drive `exec` of the `doc` `key` inline until its timer, then start and
+/// drive a [`fence_peer`] run of the same key. Then move `clock` past the
+/// timer and drive `exec` to its end.
+///
+/// The run of `exec` waits on its timer and holds no workflow task. A
+/// Postgres run in a timer wait holds no claimed task either, so the peer
+/// runs at once.
+async fn assert_timer_holds_no_slot(
+    rt: &mut SqliteRuntime,
+    clock: &TestClock,
+    exec: ExecutionId,
+    key: &str,
+) {
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::WaitingTimer), "{state:?}");
+    assert_eq!(bodies(key), 1, "the inline cycle runs the body once");
+    let peer = rt
+        .start_workflow("fence_peer", json!({ "doc": key }))
+        .unwrap();
+    let state = rt.run_until_blocked(peer).await.unwrap();
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == &json!({ "doc": key })),
+        "a run in a timer wait holds no slot of its key: {state:?}"
+    );
+    clock.advance(3 * 86_400_000 + 1_000);
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == &json!(format!("ran:{key}"))),
+        "{state:?}"
+    );
+    assert_eq!(bodies(key), 1, "the body runs exactly once");
+    let history = rt.load_history(exec).unwrap();
+    assert_replays("fence_keyed", fence_keyed_info().handler, history).await;
+}
+
+// A returned claim of a keyed run with an admitted body goes back to the
+// driver, which now serves the queue of the run. The inline cycle runs the
+// body. The run then waits on a long timer, and holds no slot of its key.
+// Postgres twin: `a_lost_lease_frees_the_key`.
+#[tokio::test]
+async fn an_inline_body_after_a_return_frees_the_slot_of_its_key() {
+    let key = "fence-keyed-return";
+    let mut rt = driver();
+    let clock = TestClock::install(&mut rt, T0);
+    let mut far = decider();
+    let exec = start_keyed(&mut rt, key);
+    let decision = admitted_decision(&mut rt, &mut far, exec).await;
+
+    rt.set_served_queues(Some(vec!["default".to_owned(), FAR.to_owned()]));
+    assert!(!rt.return_remote_decision(&decision.key()));
+    assert_timer_holds_no_slot(&mut rt, &clock, exec, key).await;
+}
+
+// A settle admits the body of a keyed run. The driver then starts to serve
+// the queue of the run before it publishes the body. The inline cycle runs
+// the body, and the run holds no slot of its key in its timer wait.
+// Postgres twin: `a_lost_lease_frees_the_key`.
+#[tokio::test]
+async fn an_inline_body_after_a_settle_frees_the_slot_of_its_key() {
+    let key = "fence-keyed-settle";
+    let mut rt = driver();
+    let clock = TestClock::install(&mut rt, T0);
+    let mut far = decider();
+    let exec = start_keyed(&mut rt, key);
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::WaitingDelivery), "{state:?}");
+    let first = rt.take_remote_decisions();
+    assert_eq!(first.len(), 1, "one decision is published");
+    let verdict = far.decide_remote(&first[0]).await;
+    assert!(rt.apply_remote_decision(verdict).await.unwrap());
+    assert_eq!(bodies(key), 0, "the first decision runs no body");
+
+    rt.set_served_queues(Some(vec!["default".to_owned(), FAR.to_owned()]));
+    assert_timer_holds_no_slot(&mut rt, &clock, exec, key).await;
+    assert!(rt.take_remote_decisions().is_empty());
+}
+
+// A restarted driver adopts the claimed decisions at its first market
+// sync. Only a run with an open local activity can have an admitted body.
+// So a run with none runs inline before that sync, also while the market
+// cannot be reached. A Postgres worker needs no sync to claim a task.
+#[tokio::test]
+async fn a_restart_runs_a_run_with_no_open_local_before_the_adoption() {
+    let key = "fence-fresh";
+    let mut rt = driver();
+    rt.expect_decision_adoption();
+    let exec = start(&mut rt, "default", key);
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == &json!(format!("ran:{key}"))),
+        "a run with no open local activity runs before the sync: {state:?}"
+    );
+    assert_eq!(bodies(key), 1, "the inline cycle runs the body once");
     let history = rt.load_history(exec).unwrap();
     assert_replays("fence_flow", fence_flow_info().handler, history).await;
 }

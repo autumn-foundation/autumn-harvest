@@ -6,9 +6,7 @@ use autumn_harvest::builder::{DEFAULT_MAX_ACTIVITY_INPUT_BYTES, DEFAULT_MAX_SIGN
 use autumn_harvest::context::DEFAULT_CURRENT_DETAILS_CAP_BYTES;
 use autumn_harvest::executor::{LentCycle, run_workflow_lending_history_keep};
 use autumn_harvest::frame::boxed;
-use autumn_harvest::payload_depth::{
-    MAX_PAYLOAD_DEPTH, PAYLOAD_TOO_DEEP_ERROR_TYPE, nests_past_cap,
-};
+use autumn_harvest::payload_depth::nests_past_cap;
 use autumn_harvest::resident::{Residency, ResumeDeclined};
 use autumn_harvest::telemetry::{
     ResidentOutcome, collect_update_result_metrics, update_result_command_source,
@@ -35,8 +33,9 @@ use super::completion::Fire;
 use super::fork::recorded_fork_refusal;
 use super::local_activity::AttemptEnd;
 use super::outcome::RunState;
-use super::remote_decisions::Recorded;
+use super::remote_decisions::{Recorded, open_local_activity};
 use super::run_rows::{FailedRun, retry_plan};
+use super::sealed_close::{CancelSeal, cancel_seal, depth_capped};
 use super::start_tx::SEALED_STATE;
 use super::support::drive_span_meta;
 use super::task_timeout::under_budget;
@@ -229,12 +228,6 @@ impl SqliteRuntime {
         if self.decides_elsewhere(&row.config)? {
             return self.publish_remote_cycle(exec, now, row);
         }
-        // A restarted driver adopts a claimed decision only at its first
-        // market sync. Until then the fence above cannot see that claim. So
-        // no run starts an inline cycle before that sync.
-        if self.remote_decisions.adopting {
-            return Ok(RunState::WaitingDelivery);
-        }
         // A remote decision of the same concurrency key can hold the last
         // slot, see `decision_slots`. The cycle then waits for the next pass.
         if self.workflow_slot_taken(exec, &row.workflow_name)? {
@@ -246,6 +239,14 @@ impl SqliteRuntime {
         // A cached event always came from a committed row, so the cache stays
         // right after a failed or a discarded cycle too.
         let mut loaded = self.history_cache.load(&self.conn, exec)?;
+        // A restarted driver adopts a claimed decision only at its first
+        // market sync. Until then the fence above cannot see that claim.
+        // Only a run with an open local activity can have an admitted body.
+        // So only such a run waits for that sync, and each other run runs.
+        if self.remote_decisions.adopting && open_local_activity(&loaded.events) {
+            self.history_cache.keep(exec, loaded);
+            return Ok(RunState::WaitingDelivery);
+        }
         self.record_first_cycle(exec, &row.workflow_name, row.start_pending)?;
         // The cycle sets the residence again only when its suspension
         // commits. Every other outcome keeps the history alone.
@@ -253,7 +254,9 @@ impl SqliteRuntime {
         let result =
             boxed(|| self.drive_loaded_cycle(exec, now, failure_now, row, &mut loaded, residence))
                 .await;
-        self.close_open_cycle(exec, now, result, loaded)
+        let state = self.close_open_cycle(exec, now, result, loaded)?;
+        self.settle_inline_admission(exec, &state)?;
+        Ok(state)
     }
 
     /// The state of an open run that runs no cycle now. A run past its
@@ -348,15 +351,7 @@ impl SqliteRuntime {
             }
             other => other,
         };
-        if matches!(
-            result,
-            Ok(RunState::Completed(_)
-                | RunState::Failed(_)
-                | RunState::Cancelled(_)
-                | RunState::Terminated(_)
-                | RunState::TimedOut(_)
-                | RunState::ContinuedAsNew(_))
-        ) {
+        if result.as_ref().is_ok_and(RunState::ends_run) {
             // No drive reads the history of an ended run again.
             self.history_cache.forget(exec);
         } else {
@@ -919,28 +914,10 @@ impl SqliteRuntime {
         // Issue #2224: a result nested past the cap cannot be read back. The
         // body has already returned, so it cannot handle the error. The run
         // fails with a typed failure instead of storing the value.
-        let outcome = match outcome {
-            WorkflowOutcome::Completed {
-                output,
-                unhandled_signals,
-            } if nests_past_cap(&output) => {
-                tracing::warn!(%exec, "workflow result nests past the depth cap; failing the run");
-                let failure = autumn_harvest::failure::WorkflowFailure::new(
-                    PAYLOAD_TOO_DEEP_ERROR_TYPE,
-                    format!("workflow result nests more than {MAX_PAYLOAD_DEPTH} levels"),
-                )
-                .non_retryable();
-                WorkflowOutcome::Failed {
-                    error: autumn_harvest::failure::IntoWorkflowErrorString::into_workflow_error_payload(
-                        failure,
-                    ),
-                    non_deterministic_details: None,
-                    handler_panic: false,
-                    unhandled_signals,
-                }
-            }
-            other => other,
-        };
+        if matches!(&outcome, WorkflowOutcome::Completed { output, .. } if nests_past_cap(output)) {
+            tracing::warn!(%exec, "workflow result nests past the depth cap; failing the run");
+        }
+        let outcome = depth_capped(outcome);
 
         // Issue #2021: a pending cancel request ends the run here.
         // - A body that returns `Ok` or `Err` has done its cleanup. Its
@@ -958,23 +935,20 @@ impl SqliteRuntime {
                 pending,
                 caps,
             };
-            match &outcome {
-                WorkflowOutcome::Completed { .. }
-                | WorkflowOutcome::ContinuedAsNew { .. }
-                | WorkflowOutcome::Failed {
-                    non_deterministic_details: None,
-                    ..
-                } => {
+            // The decider of a remote cycle reads the same rule, see
+            // `sealed_close`. So it freezes each trigger target for this seal.
+            match cancel_seal(&outcome) {
+                Some(CancelSeal::KeepBatch) => {
                     return self
                         .seal_cancelled(exec, reason, Some(batch(&pending)), decided_at)
                         .map(Settle::Done);
                 }
-                WorkflowOutcome::Failed { .. } | WorkflowOutcome::TaskFailed { .. } => {
+                Some(CancelSeal::DropBatch) => {
                     return self
                         .seal_cancelled(exec, reason, Some(batch(&[])), decided_at)
                         .map(Settle::Done);
                 }
-                WorkflowOutcome::Suspended { .. } => {}
+                None => {}
             }
         }
 

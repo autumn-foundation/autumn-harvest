@@ -1260,7 +1260,8 @@ impl Driver {
         );
         runtime.set_decision_market(market.is_some());
         // The first market sync adopts the claimed decisions of the file.
-        // Until then a keyed run of this driver waits.
+        // Until then a keyed run of this driver waits. So does an inline
+        // cycle of a run with an open local activity.
         if market.is_some() {
             runtime.expect_decision_adoption();
         }

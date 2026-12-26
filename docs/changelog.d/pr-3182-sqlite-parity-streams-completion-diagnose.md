@@ -3259,6 +3259,34 @@ are `a_served_queue_change_runs_no_cycle_beside_the_decision`,
 `every_task_runs_once_under_concurrent_claims`: a workflow task is one row
 that one worker claims, so no config change starts a second claim.
 
+The adoption wait of a restarted SQLite driver now holds only a run with
+an open local activity, because only such a run can carry an admitted
+body. Each other run runs inline before the first market sync, also while
+the market cannot be reached. An inline cycle that runs an admitted body
+now drops its admission. Before, the run held the slot of its key in each
+later wait, such as a timer, and blocked the other runs of the key. The
+new SQLite tests are
+`an_inline_body_after_a_return_frees_the_slot_of_its_key`,
+`an_inline_body_after_a_settle_frees_the_slot_of_its_key` and
+`a_restart_runs_a_run_with_no_open_local_before_the_adoption`. The
+Postgres twin is `a_lost_lease_frees_the_key`: a run in a timer wait holds
+no claimed workflow task.
+
+A SQLite decider now freezes each completion trigger target for the close
+that the settle of the driver seals. A pending cancel seals `CANCELLED`
+over a cleanup that completes, fails or fails its task, and a deadline that
+passes during the decision seals `TIMED_OUT`. A result past the depth cap
+seals `FAILED`. Before, the decider froze the targets of the outcome of the
+body only. So a target type that only the decider registered started with
+no quota key, no concurrency limit and no run timeout. The inline settle
+and the decider now read one rule in
+`crates/autumn-harvest-sqlite/src/runtime/sealed_close.rs`. The frozen
+targets hold for each seal of the settle, also the deadline gate and the
+seal after an error. The new SQLite tests are in
+`remote_frozen_triggers::closes`. The Postgres twin is
+`a_cancel_trigger_target_start_takes_the_declared_values`: the worker that
+seals the run fires each trigger with its own registry.
+
 In a slot fleet with many hosts, more SQLite fleet reads now reach a slot
 of another host through its owner, by the inbox. Before, such a slot was a
 `NotOwner` refusal. The build routing read named it as a shard error. The

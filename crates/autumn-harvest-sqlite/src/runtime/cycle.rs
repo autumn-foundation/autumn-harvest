@@ -383,15 +383,8 @@ impl SqliteRuntime {
         now: i64,
     ) -> SqliteResult<RunState> {
         let (workflow_name, queue) = store::name_and_queue_of(&self.conn, exec)?;
-        let timeout_type = match kind {
-            TimeoutKind::Chain => autumn_harvest::TimeoutType::WorkflowChain,
-            TimeoutKind::Run => autumn_harvest::TimeoutType::WorkflowExecution,
-        };
-        let error = autumn_harvest::HarvestError::Timeout {
-            timeout_type,
-            task_name: workflow_name.clone(),
-        }
-        .to_string();
+        // The decider of a remote cycle freezes trigger targets for this text.
+        let error = super::sealed_close::timeout_error(&workflow_name, kind);
         let at = autumn_harvest::time::from_millisecond_clamped;
         let tx = self.conn.transaction()?;
         let event = WorkflowEvent::WorkflowExecutionTimedOut {

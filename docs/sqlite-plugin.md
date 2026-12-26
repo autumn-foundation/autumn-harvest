@@ -2257,7 +2257,10 @@ reads merge the files and name the diverged queues and pairs.
 - A completion trigger of a run that a remote verdict closes reads the
   target type of the decider. Each decision carries the triggers of its
   type. The decider plans each fire with its own schema, and freezes the
-  schema and the type of each target that it registers. The fire and the
+  schema and the type of each target that it registers. It plans a fire
+  for each close that the settle can seal. A pending cancel seals
+  `CANCELLED` over a cleanup that completes or fails, and a deadline that
+  passes before the settle seals `TIMED_OUT`. The fire and the
   outbox relay of the driver read the frozen target first. A verdict of an
   older decider carries none, so its fires read the registry of the driver.
   A close with another state or another error than the decider planned,

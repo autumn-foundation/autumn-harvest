@@ -164,6 +164,11 @@ pub async fn drive_report(rt: &mut SqliteRuntime, run: &str) -> Result<(), Strin
             RunState::Paused => {
                 return Err(format!("the report {run} is paused; resume it first"));
             }
+            RunState::QueueHeld(queue) => {
+                return Err(format!(
+                    "the queue {queue} of the report {run} is held; release it first"
+                ));
+            }
             RunState::Failed(why)
             | RunState::Cancelled(why)
             | RunState::TimedOut(why)

@@ -22,8 +22,12 @@
 //! claim blocks no other run of its key.
 //!
 //! A restarted driver knows no claim of its last open until the first
-//! market sync adopts it. Until then each keyed run waits, and no run starts
-//! an inline cycle.
+//! market sync adopts it. Until then each keyed run waits. So does each
+//! inline cycle of a run with an open local activity.
+//!
+//! An inline cycle runs an open local activity itself. So an admission
+//! whose body an inline cycle resolved goes, and the run holds no slot in
+//! its next wait.
 //!
 //! A paused run holds its slot only while a decider holds its decision. A
 //! paused Postgres run holds no claimed workflow task once its task in

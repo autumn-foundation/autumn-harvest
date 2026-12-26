@@ -51,9 +51,10 @@ pub struct FrozenRuns {
     children: HashMap<ExecutionId, FrozenRun>,
     /// The frozen type of the successor of a cross-type continue-as-new.
     successor: Option<FrozenRun>,
-    /// The frozen target of each completion trigger of the run, by the
-    /// trigger id.
-    targets: HashMap<Uuid, FrozenTarget>,
+    /// The frozen targets of each completion trigger of the run, by the
+    /// trigger id. A trigger can hold one target for each close that the
+    /// settle can seal, such as a completion and a timeout.
+    targets: HashMap<Uuid, Vec<FrozenTarget>>,
 }
 
 impl FrozenRuns {
@@ -63,12 +64,15 @@ impl FrozenRuns {
     pub fn of(exec: ExecutionId, runs: Vec<FrozenRun>, targets: Vec<FrozenTarget>) -> Self {
         let mut frozen = Self {
             exec: Some(exec),
-            targets: targets
-                .into_iter()
-                .map(|target| (target.trigger_id, target))
-                .collect(),
             ..Self::default()
         };
+        for target in targets {
+            frozen
+                .targets
+                .entry(target.trigger_id)
+                .or_default()
+                .push(target);
+        }
         for run in runs {
             match run.child_id {
                 Some(child) => {
@@ -103,9 +107,10 @@ impl FrozenRuns {
     /// target.
     ///
     /// A cascade close of another run reads none. So does a close that the
-    /// decider did not plan: another state, or another error. A history cap
-    /// failure of a cycle is such a close, whether the cycle completed or
-    /// failed. The frozen keys come from the planned input, so they never
+    /// decider did not plan: another state, or another error. The decider
+    /// plans each close that the settle can seal before it reads the store,
+    /// see `sealed_close`. A history cap failure is no such close, whether
+    /// the cycle completed or failed. The frozen keys come from the planned input, so they never
     /// apply to the input of another error. A frozen target of another type
     /// reads none too.
     ///
@@ -126,7 +131,7 @@ impl FrozenRuns {
         if self.exec != Some(exec) {
             return None;
         }
-        self.targets.get(&trigger).filter(|target| {
+        self.targets.get(&trigger)?.iter().find(|target| {
             target.state == state
                 && target.error.as_deref() == error
                 && target.workflow_name == target_name

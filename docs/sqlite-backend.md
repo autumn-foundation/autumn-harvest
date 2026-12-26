@@ -697,6 +697,7 @@ match rt.run_until_blocked(exec).await? {
     RunState::Terminated(reason) => println!("terminated: {reason}"),
     RunState::ContinuedAsNew(next) => println!("continued as new; drive {next}"),
     RunState::Paused            => println!("paused; resume it, then drive it again"),
+    RunState::QueueHeld(queue)  => println!("queue `{queue}` is held; drive it after the release"),
     RunState::InProgress        => {} // not returned by run_until_blocked
 }
 
@@ -1109,9 +1110,16 @@ The failure text is the Postgres text, which names the type of the refused
 run and the `QuotaKey` kind. A cross-slot child carries the frozen
 admission to its target file. A type that neither the decider nor the
 driver registers fails the start, as on Postgres. Each decision also
-carries the completion triggers of the type of its run. A cycle that
-completes or fails the run plans each fire with the shared
-`plan_trigger_fire` and the input schema of the decider. The verdict
+carries the completion triggers of the type of its run. The decider plans
+a fire for each close that the settle can seal, with the shared
+`plan_trigger_fire` and the input schema of the decider. The closes come
+from the rule of the settle in
+`crates/autumn-harvest-sqlite/src/runtime/sealed_close.rs`. A completed or
+a failed body closes the run in its own state. A pending cancel seals
+`CANCELLED` over a cleanup that completes, fails or fails its task. A
+deadline that passes before the settle seals `TIMED_OUT` over any outcome.
+A result past the depth cap and a child that continues as new fail the
+run. So one trigger can carry a target for each close. The verdict
 carries the schema and the frozen type of each target that the decider
 registers. That type also holds the owner and the concurrency limit of the
 target. The fire of the driver reads the frozen target first: the schema
@@ -4306,11 +4314,14 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   one fence before it picks a path. While a decision of the run waits, the
   driver runs no inline cycle and publishes no second decision. A
   restarted driver adopts the claimed decisions at its first market sync.
-  Until then it runs no inline cycle of any run. The next pass after a
+  Until then it runs no inline cycle of a run with an open local activity.
+  Only such a run can carry an admitted body. Each other run runs at once,
+  also while the market cannot be reached. The next pass after a
   settled verdict, a cut claim or a returned claim decides again from the
   config of now. A claim that returns while the driver decides the run
   itself does not publish again, so the driver runs the body once,
-  inline. A Postgres workflow task is one row that one worker claims, and
+  inline. The inline cycle then drops the admission of that body, so the
+  run holds no slot of its key in a later wait. A Postgres workflow task is one row that one worker claims, and
   a claim takes only a `PENDING` row. So a change of builds or of queues
   starts no second claim there either.
 - **A concurrency key bounds the decisions of a file.** A Postgres claim
@@ -4328,7 +4339,8 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   publishes again once a slot frees. So a decision that no decider can
   claim blocks no other run of its key. A restarted driver adopts the
   claimed decisions of its file at its first market sync. Until then each
-  keyed run waits, and no run starts an inline cycle. A decision of an older driver asks for no admission. So
+  keyed run waits, and so does each inline cycle of a run with an open
+  local activity. A decision of an older driver asks for no admission. So
   it keeps its slot until it settles, as before. Each run stores the
   limit of its type with its key, as a Postgres task row stores its cap.
   A remote verdict freezes that limit for each child that it starts. The

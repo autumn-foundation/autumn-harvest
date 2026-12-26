@@ -1841,6 +1841,10 @@ async fn drive_one(
         Ok(RunState::Paused) => {
             note(blocked, exec, "paused".to_string(), None);
         }
+        // A held queue keeps the session live. A release lets a later tick drive it.
+        Ok(RunState::QueueHeld(queue)) => {
+            note(blocked, exec, format!("queue `{queue}` is held"), None);
+        }
         Ok(RunState::Completed(output)) => {
             retire(blocked, live, exec);
             // The output holds the model's own answer, and this log reaches a
