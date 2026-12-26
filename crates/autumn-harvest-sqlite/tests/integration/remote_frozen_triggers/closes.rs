@@ -133,9 +133,9 @@ fn start_on_far(rt: &mut SqliteRuntime, source: &str, input: Value) -> Execution
 }
 
 // A pending cancel seals `CANCELLED` over a cleanup that completes. The
-// decider freezes the cancel target, so the target type that only the
-// decider registers keeps its quota key, its concurrency limit and its run
-// timeout. Twin of the Postgres
+// decider freezes the cancel target. So a target type that only the decider
+// registers keeps its quota key, its concurrency limit and its run timeout.
+// Twin of the Postgres
 // `run_defaults_start_paths_tests::a_cancel_trigger_target_start_takes_the_declared_values`.
 #[tokio::test]
 async fn a_cancel_target_of_a_cleanup_that_completes_takes_the_frozen_admission() {
