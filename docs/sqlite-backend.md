@@ -4207,7 +4207,8 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   publishes again once a slot frees. So a decision that no decider can
   claim blocks no other run of its key. A restarted driver adopts the
   claimed decisions of its file at its first market sync. Until then each
-  keyed run waits. The driver reads the limit, with its override, from its own
+  keyed run waits. A decision of an older driver asks for no admission. So
+  it keeps its slot until it settles, as before. The driver reads the limit, with its override, from its own
   registry. Each run also stores the limit of its type with its key. A
   remote verdict freezes that limit for a child of a type that only the
   decider registers. So a driver that does not register the type applies

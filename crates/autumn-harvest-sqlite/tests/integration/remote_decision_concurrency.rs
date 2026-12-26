@@ -597,3 +597,66 @@ async fn a_returned_claim_frees_the_slot() {
         "the new claim holds the one slot"
     );
 }
+
+// A decision of an older driver has no slot admission. Its claim decides
+// at once, so the driver cannot gate that claim. A restarted driver that
+// adopts it keeps its slot while the row is pending, at the admission and
+// through a return. Postgres twin:
+// `two_workflow_tasks_of_one_key_never_run_at_once`.
+#[tokio::test]
+async fn a_decision_of_an_older_driver_holds_its_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("older.db");
+    let mut first = file_driver(&path);
+    let remote = start_far(&mut first, "o", 1);
+    let published = decision_of(&pass(&mut first).await, remote);
+    drop(first);
+    let old = RemoteDecision {
+        slot_admission: false,
+        ..published
+    };
+
+    let mut rt = file_driver(&path);
+    rt.expect_decision_adoption();
+    assert!(
+        rt.adopt_remote_decision_with_slot(old.clone(), None, false)
+            .unwrap()
+    );
+    rt.decision_market_synced(&[old.key()]);
+    let inline = rt
+        .start_workflow("keyed_inline", json!({ "doc": "o" }))
+        .unwrap();
+    let state = rt.run_until_blocked(inline).await.unwrap();
+    assert!(
+        matches!(state, RunState::WaitingDelivery),
+        "the pending decision holds the slot: {state:?}"
+    );
+    assert_eq!(
+        rt.admit_remote_decision(&old.key()).unwrap(),
+        DecisionAdmit::Admitted
+    );
+    assert!(rt.return_remote_decision(&old.key()));
+    let again = pass(&mut rt).await;
+    assert_eq!(
+        runs_of(&again),
+        HashSet::from([remote]),
+        "it publishes again"
+    );
+    let state = rt.run_until_blocked(inline).await.unwrap();
+    assert!(
+        matches!(state, RunState::WaitingDelivery),
+        "the returned decision holds the slot: {state:?}"
+    );
+
+    let mut far = decider("decider-1");
+    let verdict = far.decide_remote(&old).await;
+    assert!(rt.apply_remote_decision(verdict).await.unwrap());
+    one_at_a_time(&mut rt, &mut far, &[remote]).await;
+    let state = rt.run_until_blocked(inline).await.unwrap();
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == &json!({ "doc": "o" })),
+        "{state:?}"
+    );
+    let history = rt.load_history(remote).unwrap();
+    assert_replays("keyed_local", keyed_local_info().handler, history).await;
+}

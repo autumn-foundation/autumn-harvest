@@ -167,12 +167,13 @@ impl Decisions {
     ///
     /// A published decision holds its slot until the market reports its row
     /// unclaimed, or until its claim goes back. It holds the slot again once
-    /// the driver admits a claim of it.
+    /// the driver admits a claim of it. A decision with no slot admission
+    /// holds its slot until it settles, see [`Outstanding::holds_slot`].
     pub(super) fn slot_holders(&self, exec: ExecutionId) -> Option<SlotHolders> {
         let holds = self
             .outstanding
             .get(&exec)
-            .is_some_and(|outstanding| outstanding.slot);
+            .is_some_and(Outstanding::holds_slot);
         if holds || self.admitted.contains_key(&exec) {
             return None;
         }
@@ -184,7 +185,7 @@ impl Decisions {
         let (held, in_flight): (Vec<_>, Vec<_>) = self
             .outstanding
             .iter()
-            .filter(|(_, outstanding)| outstanding.slot || outstanding.held)
+            .filter(|(_, outstanding)| outstanding.holds_slot() || outstanding.held)
             .partition(|(_, outstanding)| outstanding.held);
         let running = held
             .into_iter()
@@ -277,6 +278,20 @@ pub(super) struct Outstanding {
     /// Whether the decision holds a slot of the concurrency key of its run,
     /// see [`Decisions::slot_holders`].
     slot: bool,
+}
+
+impl Outstanding {
+    /// Whether the decision holds a slot of the concurrency key of its run.
+    ///
+    /// A decision with no [`RemoteDecision::slot_admission`] always holds
+    /// it. An older driver publishes such a decision for a keyed run. Its
+    /// claim decides at once, so the driver cannot hold that claim back.
+    /// So the decision keeps its slot while its row is pending, at a claim
+    /// and through a return. A run with no key counts toward no key, so
+    /// the rule changes nothing for its decision.
+    const fn holds_slot(&self) -> bool {
+        self.slot || !self.decision.slot_admission
+    }
 }
 
 /// What the settle of a verdict read before its batch committed.
@@ -1665,7 +1680,9 @@ impl SqliteRuntime {
     /// A decision whose claim the last driver admitted holds it. So does a
     /// decision with a posted verdict. A pending decision and a claim that
     /// waits for its admission hold none. The new driver then admits such
-    /// a claim only while the key has a free slot.
+    /// a claim only while the key has a free slot. A decision with no slot
+    /// admission holds its slot whatever `holds_slot` says. Its claim
+    /// decides with no admission.
     ///
     /// # Errors
     ///
@@ -1789,8 +1806,9 @@ impl SqliteRuntime {
         let Some(waiting) = self.remote_decisions.waiting(&key.task_id) else {
             return Ok(DecisionAdmit::Gone);
         };
-        // A decision with no concurrency key needs no slot. So does one of
-        // an older driver, which never asks for an admission.
+        // A decision with no concurrency key needs no slot. One of an older
+        // driver never asks for an admission, and it holds its slot until it
+        // settles.
         if !waiting.decision.slot_admission {
             return Ok(DecisionAdmit::Admitted);
         }
@@ -1845,6 +1863,8 @@ impl SqliteRuntime {
     /// `PENDING` does not count toward its key. A decider that cannot claim
     /// it then blocks no other run of the key. A claim of it takes a slot
     /// again through [`admit_remote_decision`](Self::admit_remote_decision).
+    /// A decision with no slot admission keeps its slot. Its claim decides
+    /// with no admission.
     ///
     /// Returns `true` when a run can move now: the sync ended the wait of
     /// [`expect_decision_adoption`](Self::expect_decision_adoption), or a
@@ -1859,7 +1879,8 @@ impl SqliteRuntime {
             pending.iter().map(|key| key.task_id.as_str()).collect();
         for outstanding in decisions.outstanding.values_mut() {
             let unclaimed = pending.contains(outstanding.decision.decision_id.as_str());
-            if unclaimed && outstanding.slot && !outstanding.held {
+            let gated = outstanding.decision.slot_admission;
+            if unclaimed && gated && outstanding.slot && !outstanding.held {
                 outstanding.slot = false;
                 moved = true;
             }

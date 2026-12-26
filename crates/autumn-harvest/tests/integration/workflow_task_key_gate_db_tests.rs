@@ -215,3 +215,51 @@ async fn a_pending_task_blocks_no_claim_of_its_key() {
     let second = claim(&mut conn, &far, "w2").await.expect("the key is free");
     assert_eq!(second.workflow_exec_id, Some(a));
 }
+
+/// The claim state of one task row.
+#[derive(diesel::QueryableByName)]
+struct ClaimRow {
+    #[diesel(sql_type = Text)]
+    state: String,
+    #[diesel(sql_type = diesel::sql_types::Nullable<Text>)]
+    worker_id: Option<String>,
+    #[diesel(sql_type = diesel::sql_types::Integer)]
+    crash_strikes: i32,
+}
+
+/// A workflow task that waits for its key holds no claim. So a worker
+/// that dies while it waits leaves no claim, and the task gets no crash
+/// strike. SQLite twin:
+/// `a_dead_claim_that_waits_for_its_slot_returns_with_no_strike`.
+#[tokio::test]
+async fn a_task_that_waits_for_its_key_gets_no_strike() {
+    let (url, _container) = setup_test_database_url_or_env().await;
+    let mut conn = connect(&url).await;
+    let queue = unique("wtkg-strike");
+    let key = unique("doc");
+    let a = enqueue(&mut conn, &queue, &key, 1).await;
+    let b = enqueue(&mut conn, &queue, &key, 1).await;
+
+    let first = claim(&mut conn, &queue, "w1").await.expect("one task");
+    assert!(
+        claim(&mut conn, &queue, "w2").await.is_none(),
+        "the other task waits for its key"
+    );
+    let waiting = if first.workflow_exec_id == Some(a) {
+        b
+    } else {
+        a
+    };
+    let row: ClaimRow = diesel::sql_query(
+        "SELECT state, worker_id, crash_strikes FROM harvest_task_queue \
+         WHERE workflow_exec_id = $1",
+    )
+    .bind::<SqlUuid, _>(waiting)
+    .get_result(&mut conn)
+    .await
+    .expect("the waiting task");
+    assert_eq!(
+        (row.state.as_str(), row.worker_id, row.crash_strikes),
+        ("PENDING", None, 0)
+    );
+}
