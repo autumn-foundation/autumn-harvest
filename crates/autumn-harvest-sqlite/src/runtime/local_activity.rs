@@ -328,8 +328,17 @@ pub(super) enum AttemptEnd {
 /// The attempt follows the rules of an inline drive: it starts after the
 /// failures that history records. `deadline_at` is the first deadline of
 /// the decision: the run deadline or the chain deadline, as an inline
-/// attempt reads it. An attempt never starts past it, and an attempt that
-/// ends past it records nothing. The driver then ends the run `TIMED_OUT`.
+/// attempt reads it. An attempt never starts past it, and it bounds the
+/// body together with the own attempt budget of the activity.
+///
+/// The decider keeps each attempt that ran, also when it ends past
+/// `deadline_at`. That deadline is frozen at the publish, and the decider
+/// cannot see a pause. A pause in the body suspends the run deadline, and
+/// the resume moves it. So the driver of the file applies the deadline in
+/// force at the settle. A run past that deadline ends `TIMED_OUT`, and no
+/// result lands. A paused run holds the verdict until its resume. A dropped
+/// attempt would let the next decision run the body again.
+///
 /// A completed attempt carries the write ledger entries that it staged,
 /// and the settle stores them. `queue` is the queue of the run. A panic
 /// counter names it, as the counter of an inline attempt does.
@@ -374,9 +383,6 @@ pub(super) async fn record_local_attempt(
         (now(), queue),
     )
     .await;
-    if deadline_at.is_some_and(|at| now() >= at) {
-        return recorded;
-    }
     recorded.attempts.push(RecordedAttempt {
         attempt,
         result,

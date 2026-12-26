@@ -1673,6 +1673,157 @@ async fn a_result_in_a_pause_past_the_total_deadline_is_kept() {
     assert_eq!(get_state(&mut conn, exec_id).await, "RUNNING");
 }
 
+/// The database of [`pausing_local_activity`]. Only one test runs it.
+static PAUSING_LOCAL_DB_URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The bodies of [`pausing_local_activity`] that ran.
+static PAUSING_LOCAL_RUNS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Local activity handler that pauses its own run, then outlives the run
+/// deadline in the pause, then succeeds.
+fn pausing_local_activity<'a>(
+    ctx: &'a autumn_harvest::ActivityContext,
+    _input: Value,
+) -> Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>> {
+    Box::pin(async move {
+        PAUSING_LOCAL_RUNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let db_url = PAUSING_LOCAL_DB_URL.get().expect("the test sets the url");
+        let mut conn = <AsyncPgConnection as AsyncConnection>::establish(db_url)
+            .await
+            .map_err(|e| e.to_string())?;
+        pause_workflow_execution(
+            &mut conn,
+            ctx.execution_id(),
+            Some("contain"),
+            "oncall",
+            &NoOpMetrics,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        Ok(serde_json::json!("kept"))
+    })
+}
+
+/// Runs [`pausing_local_activity`] with one attempt.
+fn pausing_local_wf<'a>(
+    ctx: &'a WorkflowContext,
+    _input: Value,
+) -> Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>> {
+    Box::pin(async move {
+        ctx.execute_local_activity_raw(
+            "pausing_local_activity",
+            Value::Null,
+            Some(autumn_harvest::policy::RetryPolicy::fixed(
+                1,
+                Duration::ZERO,
+            )),
+            Some(30),
+        )
+        .await
+        .map_err(|e| e.to_string())
+    })
+}
+
+/// A local attempt that ends in a pause past the run deadline is kept. The
+/// pause suspends the run deadline: the scanner times out only a `RUNNING`
+/// run, and the resume moves the deadline. So the body runs once, although
+/// the activity has one attempt, and the run completes after the resume.
+/// The SQLite twin is
+/// `remote_decision_settle_retry::a_local_attempt_that_ends_in_a_pause_past_the_run_deadline_is_kept`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_attempt_in_a_pause_past_the_run_deadline_is_kept() {
+    use autumn_harvest::info::ActivityInfo;
+
+    let (url, _c) = setup().await;
+    PAUSING_LOCAL_DB_URL
+        .set(url.clone())
+        .expect("only this test sets the url");
+    let mut conn = connect(&url).await;
+    let exec_id = start(&mut conn, "pausing_local_wf", "local-pause-deadline").await;
+    // The run deadline passes while the body sleeps in the pause.
+    diesel::sql_query(
+        "UPDATE harvest_workflow_executions \
+         SET deadline_at = NOW() + INTERVAL '3 seconds' WHERE id = $1",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(exec_id.as_uuid())
+    .execute(&mut conn)
+    .await
+    .expect("set the run deadline");
+
+    let registry = Arc::new(HandlerRegistry::new(
+        vec![wf_info("pausing_local_wf", pausing_local_wf)],
+        vec![ActivityInfo {
+            name: "pausing_local_activity",
+            module: "pause_tests",
+            default_retry_policy: None,
+            default_start_to_close: None,
+            default_heartbeat_timeout: None,
+            default_schedule_to_start: None,
+            default_schedule_to_close: None,
+            default_queue: None,
+            max_concurrent: None,
+            concurrency_key: None,
+            rate_limit_rps: None,
+            rate_limit_burst: None,
+            rate_limit_key: None,
+            rate_limit_key_expr: None,
+            circuit_breaker: None,
+            is_local: true,
+            max_input_bytes: None,
+            max_result_bytes: None,
+            requires: None,
+            handler: pausing_local_activity,
+            input_schema: None,
+            output_schema: None,
+        }],
+    ));
+    let worker = Arc::new(make_worker(registry));
+    let pool = build_pool(&url);
+    let runner = Arc::clone(&worker);
+    let handle = tokio::spawn(async move {
+        let _ = tokio::time::timeout(Duration::from_secs(40), runner.run(&pool)).await;
+    });
+
+    wait_for_event(&mut conn, exec_id, |e| {
+        matches!(e, WorkflowEvent::LocalActivityCompleted { .. })
+    })
+    .await;
+    assert_eq!(get_state(&mut conn, exec_id).await, "PAUSED");
+    scan_timeouts_once(&mut conn).await;
+    assert_eq!(
+        get_state(&mut conn, exec_id).await,
+        "PAUSED",
+        "no run deadline applies in a pause"
+    );
+    resume_workflow_execution(&mut conn, exec_id, "oncall", &NoOpMetrics)
+        .await
+        .expect("resume should succeed");
+    wait_for_state(&mut conn, exec_id, &["COMPLETED", "TIMED_OUT", "FAILED"]).await;
+    worker.shutdown();
+    let _ = handle.await;
+
+    assert_eq!(get_state(&mut conn, exec_id).await, "COMPLETED");
+    assert_eq!(
+        PAUSING_LOCAL_RUNS.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the body runs once"
+    );
+    let events = history(&mut conn, exec_id).await;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(
+                e,
+                WorkflowEvent::LocalActivityCompleted { output, .. }
+                    if output == &serde_json::json!("kept")
+            ))
+            .count(),
+        1,
+        "the attempt is kept once: {events:?}"
+    );
+}
+
 // ── Issue #609 hardening: pause after the gate ──────────────────────────────
 
 /// Activity handler that reproduces an operator pause that commits inside a

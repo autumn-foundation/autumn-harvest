@@ -954,7 +954,9 @@ async fn a_remote_recorded_fork_fails_before_its_local_activity_runs() {
 
 /// Drive `info` on `far` on the real clock. The chain deadline is the
 /// first deadline of the run. Assert that it bounds the local attempt on
-/// the decider. Assert that the driver ends the run as a chain timeout.
+/// the decider. The decider keeps the cut attempt, because the body ran.
+/// Assert that the driver ends the run as a chain timeout, and that no
+/// result of the attempt lands.
 ///
 /// The test bound is shorter than the run timeout and the local cap. So a
 /// decider that ignores the chain deadline fails here and does not hang.
@@ -972,15 +974,12 @@ async fn assert_the_chain_deadline_bounds_the_remote_attempt(info: &WorkflowInfo
     let verdict = tokio::time::timeout(Duration::from_secs(10), far.decide_remote(&decision))
         .await
         .expect("the chain deadline must end the remote attempt");
+    let local = verdict.cycle.local.as_ref().expect("the local activity");
     assert!(
-        verdict
-            .cycle
-            .local
-            .as_ref()
-            .is_some_and(|local| local.attempts.is_empty()),
-        "a late attempt records no result: {:?}",
-        verdict.cycle.local
+        matches!(local.attempts.as_slice(), [cut] if cut.attempt == 1 && cut.result.is_err()),
+        "the decider keeps the cut attempt: {local:?}"
     );
+    assert!(verdict.cycle.ran_a_local_body(), "{verdict:?}");
     rt.apply_remote_decision(verdict).await.unwrap();
     let state = rt.run_until_blocked(exec).await.unwrap();
     let expected = autumn_harvest::HarvestError::Timeout {

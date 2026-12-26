@@ -3401,3 +3401,17 @@ register. The tests are in `remote_frozen_triggers::late`. The Postgres
 twins are `completion_triggers_integration::test_trigger_evaluations_schema_validation`
 and
 `run_defaults_start_paths_tests::an_inline_target_of_a_type_the_worker_does_not_register_takes_no_declared_values`.
+
+A SQLite remote local attempt that ends in a workflow pause past the run
+deadline is now kept. Before, the decider compared the end of the body
+with the run deadline of the publish, and dropped the attempt. That
+deadline is frozen, and a pause suspends the real one. So the verdict read
+as stale, and after the resume the next decision ran the body again, also
+with one attempt. The decider now keeps each attempt that ran, and the
+driver applies the deadline in force at the settle. A paused run holds the
+verdict, and after the resume the moved deadline applies. The local
+activity keeps its own attempt budget. The new SQLite tests are
+`remote_decision_settle_retry::a_local_attempt_that_ends_in_a_pause_past_the_run_deadline_is_kept`
+and `inline_close_pause::no_pause_lands_in_an_inline_local_body`. The
+Postgres twin is
+`pause_tests::a_local_attempt_in_a_pause_past_the_run_deadline_is_kept`.
