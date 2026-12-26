@@ -147,6 +147,8 @@ total by about 0.1%.
 
 ## Ideas, not implemented
 
+Idea 1 shipped. See [the window page](performance-agent-window-share.md).
+
 1. **Borrow the window for a delta turn.** `measured_request` still clones the
    window, and `send_turn` drops it when the turn sends only the new messages.
    `measured_request` is 28.61% of the N=100 replay after this change. The
