@@ -950,8 +950,12 @@ fn resolved_max_attempts(task: &ClaimedTask, spec: &ActivitySpec) -> u32 {
 /// `ScheduleToStart`, once. A
 /// session acquire has no spec, so `session::acquire` checks its start
 /// bound before this check runs.
+///
+/// An operator hold suspends the start budget, as the Postgres scan skips a
+/// held row. So a `held` task times out only with `ScheduleToClose`. The
+/// publish of a remote task reads this rule, as the inline claim does.
 pub fn passed_bound(task: &ClaimedTask, claim_now: i64) -> Option<TimeoutType> {
-    if schedule_to_close_exceeded(claim_now, task.schedule_to_start_at) {
+    if !task.held && schedule_to_close_exceeded(claim_now, task.schedule_to_start_at) {
         return Some(TimeoutType::ScheduleToStart);
     }
     schedule_to_close_exceeded(claim_now, task.schedule_to_close_at)

@@ -3018,3 +3018,16 @@ are in `remote_task_pause.rs`. The Postgres twins are
 `schedule_to_close_scanner_skips_paused_executions`,
 `resume_shifts_schedule_to_close_at_by_pause_span` and
 `pause_does_not_abort_in_flight_instances`.
+
+A held remote task with a start and a total budget now times out with
+`ScheduleToClose` at its total deadline. Before, the publish read the start
+deadline first and recorded `ScheduleToStart`, unlike the inline claim and
+Postgres. A run pause now also holds the total deadline of an admitted
+remote task. Before, the market sync timed it out in the pause. The resume
+moves that deadline by the pause span, as on Postgres. The SQLite tests are
+`an_activity_hold_times_out_a_published_task_on_its_total_deadline`,
+`a_queue_hold_times_out_a_published_task_on_its_total_deadline` and
+`a_workflow_pause_moves_the_total_deadline_of_an_admitted_task`. The
+Postgres twins are
+`a_held_task_past_both_deadlines_times_out_with_schedule_to_close` and
+`schedule_to_close_scanner_skips_running_tasks_of_paused_executions`.

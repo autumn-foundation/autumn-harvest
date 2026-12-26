@@ -4071,6 +4071,13 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   claim of the market row fails its fence and runs no body. The pause
   spends no attempt and no reclaim. An admitted task started, so a pause
   does not touch it.
+- **A held task times out on its total deadline only.** The publish reads
+  the hold of a task, as the inline claim does. So a held task with a start
+  and a total budget times out with `ScheduleToClose`, as on Postgres.
+- **A run pause holds the total deadline of an admitted task.** The market
+  sync times out no task of a `PAUSED` run, as the Postgres scanner skips
+  each task of a paused execution. The resume moves the total deadline of
+  the admitted task by the pause span.
 - **A remote attempt is an inline attempt.** The serving process asks its
   circuit breakers before the body and reports the outcome to them. The
   task carries its frozen retry policy. So a failure that the policy lists

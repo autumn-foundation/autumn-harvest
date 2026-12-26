@@ -8,7 +8,8 @@
 //! - An activity or a queue hold keeps the total deadline.
 //! - A workflow pause moves the total deadline by the pause span.
 //!
-//! An admitted task already started, so a pause does not touch it.
+//! An admitted task already started, so a pause does not touch it. A
+//! workflow pause still holds its total deadline, as on Postgres.
 //!
 //! Each helper reads the market as its sync does: it publishes, and then
 //! it expires each unclaimed task past a deadline.
@@ -35,13 +36,20 @@ async fn held_close(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n)
 }
 
+/// Answers on the `remote` queue, with a one second start budget and a
+/// ten second total budget.
+#[activity(queue = "remote", schedule_to_start = "1s", schedule_to_close = "10s")]
+async fn held_both(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
 /// Runs the activity that `name` names, and reports how it ended.
 #[workflow]
 async fn held_flow(ctx: &WorkflowContext, name: String) -> Result<String, String> {
-    let info = if name == "held_start" {
-        held_start_info()
-    } else {
-        held_close_info()
+    let info = match name.as_str() {
+        "held_start" => held_start_info(),
+        "held_both" => held_both_info(),
+        _ => held_close_info(),
     };
     match ctx.execute_activity::<_, i64>(&info, 1).await {
         Ok(n) => Ok(format!("ran {n}")),
@@ -64,6 +72,7 @@ fn clocked(dir: &tempfile::TempDir) -> (SqliteRuntime, TestClock) {
     rt.register_workflow(&held_flow_info());
     rt.register_activity(&held_start_info());
     rt.register_activity(&held_close_info());
+    rt.register_activity(&held_both_info());
     rt.set_served_queues(Some(vec!["default".to_owned()]));
     let clock = TestClock::install(&mut rt, T0);
     (rt, clock)
@@ -324,6 +333,92 @@ async fn a_pause_leaves_an_admitted_remote_task_running() {
     assert_eq!(running[0].key, task.key());
 
     clock.advance(800);
+    market_pass(&mut rt, clock.now(), true);
+    assert_eq!(timeouts(&rt, exec).0, [TimeoutType::ScheduleToClose]);
+}
+
+/// A hold suspends the start budget, so a held task with a start and a
+/// total budget times out with `ScheduleToClose` at its total deadline.
+/// The inline claim and the Postgres scan record the same type.
+async fn a_hold_times_out_a_held_task_on_its_total_deadline(scope: Scope) {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let (exec, task) = published(&mut rt, "held_both").await;
+    assert_eq!(
+        (task.schedule_to_start_at, task.schedule_to_close_at),
+        (Some(T0 + 1_000), Some(T0 + 10_000))
+    );
+
+    clock.advance(500);
+    pause(&mut rt, scope, exec, "held_both");
+    clock.advance(9_499);
+    market_pass(&mut rt, clock.now(), false);
+    assert_eq!(timeouts(&rt, exec), (Vec::new(), false), "{scope:?}");
+
+    clock.advance(1);
+    assert_eq!(
+        market_pass(&mut rt, clock.now(), false),
+        [] as [RemoteTask; 0]
+    );
+    assert_eq!(
+        timeouts(&rt, exec),
+        (vec![TimeoutType::ScheduleToClose], false),
+        "{scope:?}: the start budget does not apply to a held task"
+    );
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == &json!("timed out ScheduleToClose")),
+        "{scope:?}: {state:?}"
+    );
+}
+
+/// Twin of `queue_pause_tests::a_held_task_past_both_deadlines_times_out_with_schedule_to_close`.
+#[tokio::test]
+async fn an_activity_hold_times_out_a_published_task_on_its_total_deadline() {
+    a_hold_times_out_a_held_task_on_its_total_deadline(Scope::Activity).await;
+}
+
+/// Twin of `queue_pause_tests::a_held_task_past_both_deadlines_times_out_with_schedule_to_close`.
+#[tokio::test]
+async fn a_queue_hold_times_out_a_published_task_on_its_total_deadline() {
+    a_hold_times_out_a_held_task_on_its_total_deadline(Scope::Queue).await;
+}
+
+/// A workflow pause holds the total deadline of an admitted task too. The
+/// market times out nothing in the pause. The resume moves the deadline
+/// by the pause span: from `T0 + 1000` to `T0 + 5800`.
+/// Twins: `pause_tests::schedule_to_close_scanner_skips_running_tasks_of_paused_executions`
+/// and `pause_tests::resume_shifts_schedule_to_close_at_by_pause_span`.
+#[tokio::test]
+async fn a_workflow_pause_moves_the_total_deadline_of_an_admitted_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let (exec, task) = published(&mut rt, "held_close").await;
+    assert!(matches!(
+        rt.admit_remote_start(&task.key(), "").unwrap(),
+        RemoteAdmit::Admitted(_)
+    ));
+
+    clock.advance(200);
+    pause(&mut rt, Scope::Workflow, exec, "held_close");
+    clock.advance(4_800);
+    market_pass(&mut rt, clock.now(), true);
+    assert_eq!(
+        timeouts(&rt, exec).0,
+        [] as [TimeoutType; 0],
+        "the total deadline does not apply in a workflow pause"
+    );
+
+    resume(&mut rt, Scope::Workflow, exec, "held_close");
+    let running = rt.remote_running_tasks().unwrap();
+    assert_eq!(running.len(), 1, "{running:?}");
+    assert_eq!(running[0].key, task.key());
+    assert_eq!(running[0].schedule_to_close_at, Some(T0 + 5_800));
+
+    clock.advance(799);
+    market_pass(&mut rt, clock.now(), true);
+    assert_eq!(timeouts(&rt, exec).0, [] as [TimeoutType; 0]);
+    clock.advance(1);
     market_pass(&mut rt, clock.now(), true);
     assert_eq!(timeouts(&rt, exec).0, [TimeoutType::ScheduleToClose]);
 }

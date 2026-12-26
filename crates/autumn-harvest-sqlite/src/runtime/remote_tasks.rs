@@ -303,6 +303,10 @@ impl SqliteRuntime {
     /// file admitted. The pause puts such a task back to `PENDING`, so its
     /// fence fails here. The hold rules of a `PENDING` task then apply.
     ///
+    /// A paused run times out no task here. The Postgres scanner skips each
+    /// task of a `PAUSED` run, an admitted one too. The resume then moves its
+    /// total deadline by the pause span.
+    ///
     /// # Errors
     ///
     /// Returns a persistence error.
@@ -312,6 +316,9 @@ impl SqliteRuntime {
         let Some((exec, mut task)) = remote_task::fenced(&tx, key)? else {
             return Ok(false);
         };
+        if store::execution_state(&tx, exec)? == crate::pause::PAUSED_STATE {
+            return Ok(false);
+        }
         if claimed {
             task.schedule_to_start_at = None;
         }
