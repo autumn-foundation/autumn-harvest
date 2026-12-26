@@ -26,8 +26,20 @@
 //!
 //! A paused run holds its slot only while a decider holds its decision. A
 //! paused Postgres run holds no claimed workflow task once its task in
-//! flight completes. Each run stores the limit of its type with its key.
-//! So a driver that does not register the type applies the limit too.
+//! flight completes. A resumed run with an admitted local activity passes
+//! the gate again before its body runs. A Postgres task of a resumed run
+//! passes the key gate of its claim again too.
+//!
+//! Each run stores the limit of its type with its key, as a Postgres task
+//! row stores its cap at the start. That stored limit is the base limit of
+//! the run. A registration of the driver never replaces it. A remote
+//! verdict can freeze a limit that differs from the registry of the
+//! driver, for example in a rolling deployment.
+//!
+//! An operator override raises the base limit, as the Postgres raise pass
+//! lifts the stored cap of each live task row. A lower override changes no
+//! base limit, as on Postgres. Only a run of an older file with no stored
+//! limit reads the limit of the registry of the driver.
 
 use autumn_harvest::ExecutionId;
 use rusqlite::{OptionalExtension, params};
@@ -39,23 +51,26 @@ use super::SqliteRuntime;
 /// The count of the runs that hold a slot of the concurrency key of the
 /// run `?1`, and the limit of that key. `?2` is a JSON array of the runs
 /// that hold a slot while open. `?3` is a JSON array of the runs that hold
-/// one while `RUNNING`. `?4` is the limit of the registry of the driver.
-/// The limit that the run stored applies without it. A run with no key
-/// matches none.
+/// one while `RUNNING`. A run with no key matches none.
+///
+/// The limit is the stored limit of the run, raised to the override `?5`.
+/// The multi-argument `MAX` of `SQLite` is `NULL` when an argument is
+/// `NULL`. So a run with no stored limit reads the registry limit `?4`.
 const HELD_SLOTS_SQL: &str = "\
 SELECT \
   (SELECT COUNT(*) FROM harvest_executions \
     WHERE ((exec_id IN (SELECT value FROM json_each(?2)) AND state IN ('RUNNING', 'PAUSED')) \
         OR (exec_id IN (SELECT value FROM json_each(?3)) AND state = 'RUNNING')) \
       AND concurrency_key = run.concurrency_key), \
-  COALESCE(?4, run.concurrency_limit) \
+  COALESCE(MAX(run.concurrency_limit, COALESCE(?5, run.concurrency_limit)), ?4) \
 FROM harvest_executions AS run WHERE run.exec_id = ?1";
 
-/// The concurrency limit of the run `?1`. `?2` is the limit of the
-/// registry of the driver. The limit that the run stored applies without
-/// it. A run with no key reads no row.
+/// The concurrency limit of the run `?1`, as [`HELD_SLOTS_SQL`] reads it.
+/// `?2` is the registry limit and `?3` is the override. A run with no key
+/// reads no row.
 const SLOT_LIMIT_SQL: &str = "\
-SELECT COALESCE(?2, concurrency_limit) FROM harvest_executions \
+SELECT COALESCE(MAX(concurrency_limit, COALESCE(?3, concurrency_limit)), ?2) \
+FROM harvest_executions \
 WHERE exec_id = ?1 AND concurrency_key IS NOT NULL";
 
 impl SqliteRuntime {
@@ -65,13 +80,12 @@ impl SqliteRuntime {
     /// The other runs with a published decision or an admitted local
     /// activity hold the slots, see [`slot_holders`]. Each type with the
     /// key counts, as a Postgres claim counts each workflow task with the
-    /// key. The limit is the one of the type of `exec`, with its override.
-    /// A run that holds a slot keeps it. A runtime with no held slot sends
-    /// no query.
+    /// key. The limit is the stored limit of `exec`, raised to an operator
+    /// override, see the module docs. A run that holds a slot keeps it. A
+    /// runtime with no held slot sends no query.
     ///
-    /// A driver that does not register the type of `exec` reads the limit
-    /// that the run stored with its key. A remote verdict froze that limit
-    /// for a child of a type that only the decider registers.
+    /// A free slot goes back to the admitted local activity of `exec` that
+    /// a pause took the slot from.
     ///
     /// Before the first market sync of a restarted driver, each run with a
     /// key reads a full key, see
@@ -83,7 +97,7 @@ impl SqliteRuntime {
     ///
     /// Returns a persistence error.
     pub(super) fn workflow_slot_taken(
-        &self,
+        &mut self,
         exec: ExecutionId,
         workflow_name: &str,
     ) -> SqliteResult<bool> {
@@ -93,25 +107,42 @@ impl SqliteRuntime {
         let Some(holders) = self.remote_decisions.slot_holders(exec) else {
             return Ok(false);
         };
-        if holders.is_empty() {
-            return Ok(false);
+        let taken = !holders.is_empty() && self.held_slots_full(exec, workflow_name, &holders)?;
+        if !taken {
+            self.remote_decisions.regain_admitted_slot(exec);
         }
-        let limit = self.registry_limit(workflow_name);
+        Ok(taken)
+    }
+
+    /// True when `holders` fill the concurrency key of `exec`.
+    fn held_slots_full(
+        &self,
+        exec: ExecutionId,
+        workflow_name: &str,
+        holders: &super::remote_decisions::SlotHolders,
+    ) -> SqliteResult<bool> {
         let in_flight = serde_json::to_string(&holders.in_flight)?;
         let running = serde_json::to_string(&holders.running)?;
         let held = self
             .conn
             .prepare_cached(HELD_SLOTS_SQL)?
             .query_row(
-                params![exec.to_string(), in_flight, running, limit],
+                params![
+                    exec.to_string(),
+                    in_flight,
+                    running,
+                    self.registry_limit(workflow_name),
+                    self.override_limit(workflow_name)
+                ],
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?)),
             )
             .optional()?;
         Ok(matches!(held, Some((held, Some(limit))) if held >= limit))
     }
 
-    /// The concurrency limit of `exec`, with its override. `None` when the
-    /// run has no concurrency key.
+    /// The concurrency limit of `exec`, as
+    /// [`workflow_slot_taken`](Self::workflow_slot_taken) reads it. `None`
+    /// when the run has no concurrency key.
     ///
     /// # Errors
     ///
@@ -121,11 +152,14 @@ impl SqliteRuntime {
         exec: ExecutionId,
         workflow_name: &str,
     ) -> SqliteResult<Option<i64>> {
-        let limit = self.registry_limit(workflow_name);
+        let limits = (
+            self.registry_limit(workflow_name),
+            self.override_limit(workflow_name),
+        );
         let found = self
             .conn
             .prepare_cached(SLOT_LIMIT_SQL)?
-            .query_row(params![exec.to_string(), limit], |row| {
+            .query_row(params![exec.to_string(), limits.0, limits.1], |row| {
                 row.get::<_, Option<i64>>(0)
             })
             .optional()?;
@@ -133,11 +167,35 @@ impl SqliteRuntime {
     }
 
     /// The concurrency limit of `workflow_name` in the registry of the
-    /// driver, with its override.
+    /// driver, with its override. Only a run with no stored limit reads it.
     fn registry_limit(&self, workflow_name: &str) -> Option<u32> {
         self.workflow_policies
             .get(workflow_name)
             .and_then(|policy| policy.admission().concurrency)
             .map(|policy| policy.limit)
+    }
+
+    /// The limit of the operator override of `workflow_name`, when it
+    /// applies.
+    ///
+    /// The rule of `RunDefaultFields::apply_concurrency` holds. A
+    /// latest-wins policy of the registry takes no override. Neither does
+    /// a registered type with no concurrency policy. A type that the driver
+    /// does not register takes the override, because its runs stored a
+    /// limit of the decider.
+    fn override_limit(&self, workflow_name: &str) -> Option<u32> {
+        let limit = self
+            .workflow_policies
+            .run_defaults()
+            .get(workflow_name)?
+            .concurrency_limit?;
+        match self.workflow_policies.get(workflow_name) {
+            None => Some(limit),
+            Some(policy) => policy
+                .admission()
+                .concurrency
+                .filter(|policy| !policy.on_conflict.is_cancel_running())
+                .map(|_| limit),
+        }
     }
 }

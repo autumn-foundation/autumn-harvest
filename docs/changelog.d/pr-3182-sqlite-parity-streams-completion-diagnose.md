@@ -2935,3 +2935,22 @@ an activity claim that waits for its admission does. The SQLite tests are
 `a_dead_claim_of_an_older_driver_gets_a_strike`. The Postgres twins are the
 new `a_task_that_waits_for_its_key_gets_no_strike` and
 `two_workflow_tasks_of_one_key_never_run_at_once`.
+
+The SQLite workflow concurrency limit of a keyed run is now the limit that
+the run stored at its start. The registry of the driver replaced it, so a
+driver of an older build with a wider limit let two children of a frozen
+limit of one decide at once. An operator override raises the stored limit,
+and a lower one changes nothing, as the Postgres raise pass does. A run
+with no stored limit reads the registry. A resumed run with an admitted
+local activity now passes the slot gate again before its body runs, as a
+Postgres task of a resumed run passes the key gate of its claim. The
+SQLite tests are
+`a_frozen_limit_wins_over_a_wider_registration_of_the_driver`,
+`an_override_raises_the_frozen_limit`,
+`a_lower_override_keeps_the_stored_limit`,
+`a_run_with_no_stored_limit_takes_the_registry_limit`,
+`a_resumed_run_with_an_admitted_body_waits_for_its_slot` and
+`a_retry_after_a_held_verdict_waits_for_its_slot`. The Postgres twins are
+the new `a_start_time_cap_wins_over_a_later_registration` and
+`a_resumed_run_waits_for_its_key`, with `the_raise_pass_lifts_waiting_rows_only`
+and `a_lower_limit_changes_no_row`.

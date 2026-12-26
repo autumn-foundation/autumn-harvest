@@ -4214,14 +4214,19 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   claim blocks no other run of its key. A restarted driver adopts the
   claimed decisions of its file at its first market sync. Until then each
   keyed run waits. A decision of an older driver asks for no admission. So
-  it keeps its slot until it settles, as before. The driver reads the limit, with its override, from its own
-  registry. Each run also stores the limit of its type with its key. A
-  remote verdict freezes that limit for a child of a type that only the
-  decider registers. So a driver that does not register the type applies
-  the stored limit. A paused run holds its slot only while a decider holds
-  its decision. A verdict that waits for the resume and an admitted local
-  activity of a paused run hold no slot. A paused Postgres run holds no
-  claimed workflow task either.
+  it keeps its slot until it settles, as before. Each run stores the
+  limit of its type with its key, as a Postgres task row stores its cap.
+  A remote verdict freezes that limit for each child that it starts. The
+  stored limit wins over the registry of the driver, so an older build
+  with a wider limit cannot widen it. An operator override raises the
+  stored limit, as the Postgres raise pass does. A lower override changes
+  no stored limit. Only a run of an older file with no stored limit reads
+  the registry limit. A paused run holds its slot only while a decider
+  holds its decision. A verdict that waits for the resume and an admitted
+  local activity of a paused run hold no slot. A paused Postgres run holds
+  no claimed workflow task either. After the resume, the admitted body of
+  the run passes the slot gate again. A full key holds the body with no
+  strike, as a Postgres claim skips the task of a full key.
 - **A verdict with local attempts keeps them.** Its body ran, so the
   apply does not discard it for input that arrived later. The driver
   appends the planned events that the decision read, then the batch. New

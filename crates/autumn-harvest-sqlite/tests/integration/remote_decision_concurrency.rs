@@ -20,12 +20,16 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
-use autumn_harvest::ParentClosePolicy;
+use autumn_harvest::policy::RetryPolicy;
 use autumn_harvest::prelude::*;
+use autumn_harvest::run_default_rules::RunDefaultChange;
+use autumn_harvest::run_defaults::RunDefaultPatch;
+use autumn_harvest::{ParentClosePolicy, WorkflowInfo};
 use autumn_harvest_sqlite::{
     DecisionAdmit, ExecutionOutcome, RemoteDecision, RunState, SqliteError, SqliteRuntime,
-    StartOptions,
+    StartOptions, run_defaults,
 };
 use serde_json::{Value, json};
 
@@ -81,10 +85,63 @@ async fn keyed_parent(ctx: &WorkflowContext, input: Value) -> Result<(), String>
     Ok(())
 }
 
+/// The count of the calls of [`flaky_body`].
+static FLAKY_CALLS: AtomicU32 = AtomicU32::new(0);
+
+/// A local activity that only the deciders register. Its first call in the
+/// process fails, and the retry runs at once.
+#[activity(local = true, retry = RetryPolicy::fixed(2, Duration::ZERO))]
+async fn flaky_body(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    if FLAKY_CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
+        return Err("the first call fails".to_owned());
+    }
+    Ok(n + 1)
+}
+
+/// Runs [`flaky_body`] as a local activity. One workflow task of each
+/// `doc` runs at a time.
+#[workflow(concurrency(key = "input.doc", limit = 1))]
+async fn keyed_flaky(ctx: &WorkflowContext, input: Value) -> Result<i64, String> {
+    let n = input["n"].as_i64().unwrap_or_default();
+    ctx.execute_local_activity(&flaky_body_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// [`keyed_child`] as an older build registers it, with the limit `limit`.
+fn keyed_child_at(limit: u32) -> WorkflowInfo {
+    let mut info = keyed_child_info();
+    let policy = info.concurrency.as_mut().expect("a concurrency policy");
+    policy.limit = limit;
+    info
+}
+
+/// Store an operator override of the limit of `keyed_child` in the file
+/// `path`, then write it through to the cache of `rt`, as a route does.
+fn override_child_limit(rt: &SqliteRuntime, path: &std::path::Path, limit: u32) {
+    let change = RunDefaultChange {
+        workflow_name: "keyed_child",
+        patch: RunDefaultPatch {
+            concurrency_limit: Some(Some(limit)),
+            ..RunDefaultPatch::default()
+        },
+        clear: false,
+        actor: "ops",
+        reason: Some("INC-1"),
+    };
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let stored = run_defaults::write(&conn, &change).expect("store the override");
+    rt.run_defaults().write_through(
+        "keyed_child",
+        stored.map(|row| row.fields).unwrap_or_default(),
+    );
+}
+
 fn register(rt: &mut SqliteRuntime) {
     rt.register_workflow(&keyed_local_info());
     rt.register_workflow(&keyed_inline_info());
     rt.register_workflow(&keyed_parent_info());
+    rt.register_workflow(&keyed_flaky_info());
 }
 
 /// The driver of an in-memory file: it serves `default`, with the decision
@@ -112,6 +169,7 @@ fn decider(name: &str) -> SqliteRuntime {
     register(&mut rt);
     rt.register_workflow(&keyed_child_info());
     rt.register_activity(&keyed_body_info());
+    rt.register_activity(&flaky_body_info());
     rt.set_worker_id(name);
     rt
 }
@@ -659,4 +717,235 @@ async fn a_decision_of_an_older_driver_holds_its_slot() {
     );
     let history = rt.load_history(remote).unwrap();
     assert_replays("keyed_local", keyed_local_info().handler, history).await;
+}
+
+/// Start [`keyed_parent`] on `far`, then decide each decision until both
+/// children end. Returns the most decisions of the children in one pass.
+async fn children_at_once(rt: &mut SqliteRuntime, doc: &str) -> usize {
+    let mut far = decider("decider-1");
+    let parent = rt
+        .start_workflow_with_options(
+            "keyed_parent",
+            json!({ "doc": doc }),
+            StartOptions::new().queue(FAR),
+        )
+        .unwrap()
+        .exec_id;
+    let mut children: Vec<ExecutionId> = Vec::new();
+    let mut most = 0;
+    for _ in 0..32 {
+        let decisions = pass(rt).await;
+        let of_children = decisions
+            .iter()
+            .filter(|decision| decision.workflow_name == "keyed_child")
+            .count();
+        most = most.max(of_children);
+        for decision in &decisions {
+            if decision.workflow_name == "keyed_child" && !children.contains(&decision.exec_id) {
+                children.push(decision.exec_id);
+            }
+            let verdict = far.decide_remote(decision).await;
+            assert!(rt.apply_remote_decision(verdict).await.unwrap());
+        }
+        if children.len() == 2 && children.iter().all(|exec| !is_open(rt, *exec)) {
+            break;
+        }
+    }
+    assert!(!is_open(rt, parent), "the parent ended");
+    assert_eq!(children.len(), 2, "both children ran: {children:?}");
+    for exec in children {
+        assert!(!is_open(rt, exec), "the child {exec} ended");
+        let history = rt.load_history(exec).unwrap();
+        assert_replays("keyed_child", keyed_child_info().handler, history).await;
+    }
+    most
+}
+
+// The decider freezes a limit of one for each child. An older build of the
+// driver registers the type with a limit of two. The limit that each run
+// stored wins, so the children never decide at once. A Postgres claim
+// reads the cap of the task row, never the registry. Twin:
+// `a_start_time_cap_wins_over_a_later_registration`.
+#[tokio::test]
+async fn a_frozen_limit_wins_over_a_wider_registration_of_the_driver() {
+    let mut rt = driver();
+    rt.register_workflow(&keyed_child_at(2));
+    assert_eq!(
+        children_at_once(&mut rt, "w").await,
+        1,
+        "the stored limit of one holds"
+    );
+}
+
+// An operator override raises the limit of each live run of the type, as
+// the Postgres raise pass lifts the stored cap of each live task row. So
+// the children of a frozen limit of one decide at once under an override
+// of two. Twin: `the_raise_pass_lifts_waiting_rows_only`.
+#[tokio::test]
+async fn an_override_raises_the_frozen_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("raise.db");
+    let mut rt = file_driver(&path);
+    override_child_limit(&rt, &path, 2);
+    assert_eq!(
+        children_at_once(&mut rt, "v").await,
+        2,
+        "the override of two applies"
+    );
+}
+
+// An override under the stored limit changes nothing, as a lower Postgres
+// limit changes no stored cap. Two runs start under a limit of two. A later
+// override of one then leaves both of them free to decide at once. Twin:
+// `a_lower_limit_changes_no_row`.
+#[tokio::test]
+async fn a_lower_override_keeps_the_stored_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lower.db");
+    let mut rt = file_driver(&path);
+    rt.register_workflow(&keyed_child_at(2));
+    let start = |rt: &mut SqliteRuntime, n: i64| {
+        rt.start_workflow_with_options(
+            "keyed_child",
+            json!({ "doc": "l", "n": n }),
+            StartOptions::new().queue(FAR),
+        )
+        .unwrap()
+        .exec_id
+    };
+    let a = start(&mut rt, 1);
+    let b = start(&mut rt, 2);
+    override_child_limit(&rt, &path, 1);
+    assert_eq!(
+        runs_of(&pass(&mut rt).await),
+        HashSet::from([a, b]),
+        "the stored limit of two holds"
+    );
+}
+
+// A run of an older file stored no limit with its key. The limit of the
+// registry of the driver then applies. A Postgres task row always carries
+// its cap, so no twin applies.
+#[tokio::test]
+async fn a_run_with_no_stored_limit_takes_the_registry_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unstored.db");
+    let mut rt = file_driver(&path);
+    let a = start_far(&mut rt, "s", 1);
+    let b = start_far(&mut rt, "s", 2);
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute(
+        "UPDATE harvest_executions SET concurrency_limit = NULL WHERE concurrency_key = 's'",
+        [],
+    )
+    .unwrap();
+    drop(raw);
+    let published = runs_of(&pass(&mut rt).await);
+    assert_eq!(
+        published.len(),
+        1,
+        "the registry limit of one holds: {published:?}"
+    );
+    assert!(published.contains(&a) || published.contains(&b));
+}
+
+// A paused run frees its slot, and another run of the key takes it. The
+// resume then checks the slot again before the admitted body runs. A
+// Postgres task of a resumed run goes through the key gate of the claim.
+// Twin: `a_resumed_run_waits_for_its_key`.
+#[tokio::test]
+async fn a_resumed_run_with_an_admitted_body_waits_for_its_slot() {
+    let mut rt = driver();
+    let mut far = decider("decider-1");
+    let a = start_far(&mut rt, "z", 1);
+    let b = start_far(&mut rt, "z", 2);
+    let first_pass = pass(&mut rt).await;
+    assert_eq!(first_pass.len(), 1, "{:?}", runs_of(&first_pass));
+    let first = first_pass[0].exec_id;
+    let second = if first == a { b } else { a };
+    let scheduling = far.decide_remote(&first_pass[0]).await;
+    assert!(!scheduling.cycle.ran_a_local_body(), "{scheduling:?}");
+    assert!(rt.apply_remote_decision(scheduling).await.unwrap());
+
+    rt.pause_workflow(first, Some("hold"), "operator").unwrap();
+    let taken = pass(&mut rt).await;
+    let held = decision_of(&taken, second);
+    rt.resume_workflow(first, "operator").unwrap();
+    let after_resume = pass(&mut rt).await;
+    assert!(
+        !runs_of(&after_resume).contains(&first),
+        "the resumed body waits for the slot: {:?}",
+        runs_of(&after_resume)
+    );
+    assert!(is_open(&rt, first), "the resumed run waits with no strike");
+
+    let verdict = far.decide_remote(&held).await;
+    assert!(rt.apply_remote_decision(verdict).await.unwrap());
+    one_at_a_time(&mut rt, &mut far, &[a, b]).await;
+    for (exec, n) in [(a, 1), (b, 2)] {
+        assert!(
+            matches!(rt.outcome(exec).unwrap(), ExecutionOutcome::Completed(ref v) if v == &json!(n + 1)),
+            "{:?}",
+            rt.outcome(exec)
+        );
+        let history = rt.load_history(exec).unwrap();
+        assert_replays("keyed_local", keyed_local_info().handler, history).await;
+    }
+}
+
+// A verdict whose body ran waits while its run is paused. Another run of
+// the key takes the slot. After the resume the verdict settles and admits
+// the retry of its body. That retry checks the slot again first.
+#[tokio::test]
+async fn a_retry_after_a_held_verdict_waits_for_its_slot() {
+    let mut rt = driver();
+    let mut far = decider("decider-1");
+    let start = |rt: &mut SqliteRuntime, n: i64| {
+        rt.start_workflow_with_options(
+            "keyed_flaky",
+            json!({ "doc": "y", "n": n }),
+            StartOptions::new().queue(FAR),
+        )
+        .unwrap()
+        .exec_id
+    };
+    let a = start(&mut rt, 1);
+    let b = start(&mut rt, 2);
+    let first_pass = pass(&mut rt).await;
+    assert_eq!(first_pass.len(), 1, "{:?}", runs_of(&first_pass));
+    let first = first_pass[0].exec_id;
+    let second = if first == a { b } else { a };
+    let scheduling = far.decide_remote(&first_pass[0]).await;
+    assert!(rt.apply_remote_decision(scheduling).await.unwrap());
+
+    // The first attempt fails on the decider while the run pauses.
+    let body = decision_of(&pass(&mut rt).await, first);
+    let failed = far.decide_remote(&body).await;
+    assert!(failed.cycle.ran_a_local_body(), "{failed:?}");
+    rt.pause_workflow(first, Some("hold"), "operator").unwrap();
+    assert!(!rt.apply_remote_decision(failed.clone()).await.unwrap());
+    let taken = pass(&mut rt).await;
+    let held = decision_of(&taken, second);
+
+    rt.resume_workflow(first, "operator").unwrap();
+    assert!(rt.apply_remote_decision(failed).await.unwrap());
+    let after_resume = pass(&mut rt).await;
+    assert!(
+        !runs_of(&after_resume).contains(&first),
+        "the retry waits for the slot: {:?}",
+        runs_of(&after_resume)
+    );
+
+    let verdict = far.decide_remote(&held).await;
+    assert!(rt.apply_remote_decision(verdict).await.unwrap());
+    one_at_a_time(&mut rt, &mut far, &[a, b]).await;
+    for (exec, n) in [(a, 1), (b, 2)] {
+        assert!(
+            matches!(rt.outcome(exec).unwrap(), ExecutionOutcome::Completed(ref v) if v == &json!(n + 1)),
+            "{:?}",
+            rt.outcome(exec)
+        );
+        let history = rt.load_history(exec).unwrap();
+        assert_replays("keyed_flaky", keyed_flaky_info().handler, history).await;
+    }
 }

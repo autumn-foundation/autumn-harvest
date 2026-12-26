@@ -124,6 +124,9 @@ struct Admission {
     activity_id: ActivityExecId,
     /// What the settle of the batch read: the caps of the attempts.
     read: Resume,
+    /// Whether the admission holds the slot of its key. A pause gives the
+    /// slot back. The body then waits until the slot gate admits it again.
+    slot: bool,
 }
 
 impl Decisions {
@@ -165,6 +168,11 @@ impl Decisions {
     /// resume of its run and an admitted local activity hold it only while
     /// the run is `RUNNING`. A paused Postgres run holds no claimed task.
     ///
+    /// A pause takes the slot from an admitted local activity. After the
+    /// resume, the run counts toward no slot until the gate admits it
+    /// again. A Postgres task of a resumed run also passes the key gate of
+    /// its claim again.
+    ///
     /// A published decision holds its slot until the market reports its row
     /// unclaimed, or until its claim goes back. It holds the slot again once
     /// the driver admits a claim of it. A decision with no slot admission
@@ -174,7 +182,12 @@ impl Decisions {
             .outstanding
             .get(&exec)
             .is_some_and(Outstanding::holds_slot);
-        if holds || self.admitted.contains_key(&exec) {
+        if holds
+            || self
+                .admitted
+                .get(&exec)
+                .is_some_and(|admission| admission.slot)
+        {
             return None;
         }
         let ids = |runs: Vec<&ExecutionId>| {
@@ -190,12 +203,33 @@ impl Decisions {
         let running = held
             .into_iter()
             .map(|(run, _)| run)
-            .chain(self.admitted.keys())
+            .chain(
+                self.admitted
+                    .iter()
+                    .filter(|(_, admission)| admission.slot)
+                    .map(|(run, _)| run),
+            )
             .collect();
         Some(SlotHolders {
             in_flight: ids(in_flight.into_iter().map(|(run, _)| run).collect()),
             running: ids(running),
         })
+    }
+
+    /// Take the slot from the admitted local activity of `exec`. A pause
+    /// calls it, so a resumed run passes the slot gate again.
+    pub(super) fn release_admitted_slot(&mut self, exec: ExecutionId) {
+        if let Some(admission) = self.admitted.get_mut(&exec) {
+            admission.slot = false;
+        }
+    }
+
+    /// Give the slot back to the admitted local activity of `exec`, once
+    /// the slot gate admits it again.
+    pub(super) fn regain_admitted_slot(&mut self, exec: ExecutionId) {
+        if let Some(admission) = self.admitted.get_mut(&exec) {
+            admission.slot = true;
+        }
     }
 
     /// Put back the decision of a verdict that did not settle, so that the
@@ -1318,7 +1352,7 @@ impl SqliteRuntime {
         }
         if let Some(rest) = &outstanding.resume {
             let (settled, next) = self.settle_remote_rest(exec, &row, rest, cycle, failure_now)?;
-            self.admit_next(exec, next, rest);
+            self.admit_next(exec, next, rest, !outstanding.held);
             return Ok(settled);
         }
         // The body of an admitted local activity ran. Its batch is stored,
@@ -1327,7 +1361,7 @@ impl SqliteRuntime {
         if let Some(read) = self.admitted_read(decision, &cycle, &row)? {
             let (settled, next) = self.settle_remote_rest(exec, &row, &read, cycle, failure_now)?;
             self.remote_decisions.admitted.remove(&exec);
-            self.admit_next(exec, next, &read);
+            self.admit_next(exec, next, &read, !outstanding.held);
             return Ok(settled);
         }
         if self.open_cycle_gate(exec, failure_now(), &row)?.is_some() {
@@ -1445,7 +1479,12 @@ impl SqliteRuntime {
         suspended: bool,
         read: Option<&Resume>,
     ) -> SqliteResult<()> {
-        let Outstanding { decision, key, .. } = outstanding;
+        let Outstanding {
+            decision,
+            key,
+            held,
+            ..
+        } = outstanding;
         let exec = decision.exec_id;
         if store::execution_state(&self.conn, exec)? != "RUNNING" {
             return Ok(());
@@ -1455,9 +1494,14 @@ impl SqliteRuntime {
         if let Some(activity_id) = admitting
             && let Some(read) = read.cloned()
         {
-            self.remote_decisions
-                .admitted
-                .insert(exec, Admission { activity_id, read });
+            self.remote_decisions.admitted.insert(
+                exec,
+                Admission {
+                    activity_id,
+                    read,
+                    slot: !held,
+                },
+            );
         } else if suspended && store::next_seq(&self.conn, exec)? == key.tail_seq.saturating_add(1)
         {
             self.remote_decisions.parked.insert(exec, key.clone());
@@ -1523,13 +1567,23 @@ impl SqliteRuntime {
     /// the history while the body of an attempt runs. The settle of that
     /// attempt counts those events, so no body runs after an attempt whose
     /// commit reaches a cap.
-    fn admit_next(&mut self, exec: ExecutionId, next: Option<ActivityExecId>, read: &Resume) {
+    ///
+    /// `slot` is false after a verdict that waited for the resume of its
+    /// run. The pause gave the slot back, so the attempt waits for the gate.
+    fn admit_next(
+        &mut self,
+        exec: ExecutionId,
+        next: Option<ActivityExecId>,
+        read: &Resume,
+        slot: bool,
+    ) {
         if let Some(activity_id) = next {
             self.remote_decisions.admitted.insert(
                 exec,
                 Admission {
                     activity_id,
                     read: read.clone(),
+                    slot,
                 },
             );
         }
