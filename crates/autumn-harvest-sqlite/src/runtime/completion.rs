@@ -691,6 +691,12 @@ fn defer_to_outbox(
         .codecs
         .encode_column(&target.input)
         .map_err(crate::codec::user_error)?;
+    // The digest of the planned input takes the column rule of the input.
+    let frozen = target
+        .frozen
+        .map(|run| run.map_digest(|digest| effects.codecs.encode_column(digest)))
+        .transpose()
+        .map_err(crate::codec::user_error)?;
     let priority = serde_json::to_string(&autumn_harvest::types::Priority::default())?;
     stored::insert_outbox(
         conn,
@@ -707,7 +713,7 @@ fn defer_to_outbox(
             max_workflow_input_bytes: admission.input_cap(),
             tenant: source.tenant.as_deref(),
             queue_name: target.trigger.queue_name.as_deref(),
-            frozen: target.frozen,
+            frozen: frozen.as_ref(),
         },
         now * 1000,
     )?;

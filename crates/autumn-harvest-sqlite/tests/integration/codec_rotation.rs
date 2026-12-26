@@ -1414,6 +1414,66 @@ async fn the_sweep_re_encrypts_the_completion_columns() {
     assert_replays(&rt, exec).await;
 }
 
+/// A deferred start of a remote verdict keeps the digest of its planned
+/// input in its frozen target, in the column form of its input. The census
+/// counts that digest, and the sweep moves it onto the active key. The
+/// Postgres outbox stores no frozen target, so this test has no twin.
+#[tokio::test]
+async fn the_sweep_re_encrypts_the_outbox_input_digest() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rotation.db");
+    let codecs = two_key_registry();
+    let mut rt = runtime(&path, &codecs);
+    let exec = completed_echo(&mut rt, json!({ "n": 1 })).await;
+    let digest = json!("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+    let frozen = json!({
+        "workflow_name": "echo_wf",
+        "input_digest": encode_under(&codecs, "k1", &digest),
+    });
+    let raw = Connection::open(&path).unwrap();
+    raw.execute(
+        "INSERT INTO harvest_completion_trigger_outbox \
+           (id, source_exec_id, trigger_id, target_shard, target_workflow_name, \
+            target_workflow_id, target_input, priority, max_workflow_input_bytes, \
+            created_at_us, next_attempt_at, frozen_target_json) \
+         VALUES (?1, ?2, 'trigger', 0, 'echo_wf', 'target', '{}', '\"Normal\"', 1024, 0, ?3, ?4)",
+        params![
+            uuid::Uuid::new_v4().to_string(),
+            exec.to_string(),
+            i64::MAX / 2,
+            frozen.to_string()
+        ],
+    )
+    .unwrap();
+    let events = events_under(&path, "k1");
+    assert_eq!(
+        rt.codec_rotation_progress()
+            .unwrap()
+            .rows_by_key_id
+            .get("k1"),
+        Some(&(events + 1)),
+        "the census counts the outbox digest"
+    );
+    codecs.set_active_key("k2").unwrap();
+
+    while rt.sweep_codec_reencryption_once(100).unwrap() > 0 {}
+
+    let text: String = raw
+        .query_row(
+            "SELECT frozen_target_json FROM harvest_completion_trigger_outbox",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let stored: Value = serde_json::from_str(&text).unwrap();
+    let cell = &stored["input_digest"];
+    assert_eq!(cell[CODEC_ENVELOPE_KID_KEY], "k2", "{cell}");
+    assert_eq!(codecs.decode_payload(cell).unwrap(), digest);
+    assert_eq!(stored["workflow_name"], "echo_wf", "{stored}");
+    let progress = rt.codec_rotation_progress().unwrap();
+    assert_eq!(progress.rows_remaining(), 0, "{progress:?}");
+}
+
 /// Mirrors `the_column_sweep_loses_to_an_erasure` for the completion
 /// columns. The erasure tombstones the delivery payload and the dead letter
 /// input, and deletes the waiting start. The sweep writes no ciphertext

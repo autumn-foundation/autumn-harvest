@@ -22,7 +22,9 @@
 //!   froze. Its gate and its start read that type first, see `frozen_or`.
 //!   A row whose input differs from the frozen input resolves its keys
 //!   with the key expressions of the registry, see `target_keys`. A row
-//!   with no key expression for its input backs off.
+//!   with no key expression for its input backs off. The row holds the
+//!   digest of the frozen input under the column rule, and a digest that
+//!   does not decode keeps the row.
 //!
 //! One writer holds the file, so a relay needs no claim lock. Each row
 //! commits in its own transaction, and the counters follow the commit.
@@ -92,6 +94,28 @@ fn relay_gate(
     )
 }
 
+/// The frozen type of `row`, with its digest open.
+///
+/// The row seals the digest of the planned input under the column rule, as
+/// it seals the input. A digest that does not decode logs a warning and
+/// gives `Err`, so the row stays pending.
+fn open_frozen(
+    effects: &TerminalEffects<'_>,
+    row: &OutboxRow,
+) -> autumn_harvest::error::HarvestResult<Option<FrozenRun>> {
+    row.frozen
+        .as_ref()
+        .map(|run| run.map_digest(|digest| effects.codecs.decode_column(digest)))
+        .transpose()
+        .inspect_err(|error| {
+            tracing::warn!(
+                outbox_id = %row.id,
+                error = %error,
+                "outbox input digest could not be decoded; the row stays pending"
+            );
+        })
+}
+
 /// Relay one outbox row in the open transaction `conn`.
 fn relay_row(
     conn: &Connection,
@@ -115,7 +139,10 @@ fn relay_row(
     };
     // The frozen type applies to each input. Only its keys depend on the
     // planned input, see `target_keys`.
-    let frozen = row.frozen.as_ref();
+    let Ok(opened) = open_frozen(effects, row) else {
+        return backoff(conn);
+    };
+    let frozen = opened.as_ref();
     let name = row.target_workflow_name.as_str();
     if store::newest_execution_by_key(conn, name, &row.target_workflow_id)?.is_some() {
         stored::delete_outbox(conn, &row.id)?;

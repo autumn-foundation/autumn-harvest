@@ -1911,7 +1911,11 @@ market holds the same envelopes as the file of the run. The driver seals
 the input, the history and the context headers of a remote task or
 decision. The serving process seals the heartbeat, the result and each
 command payload of a remote attempt or cycle. Only a serving process opens
-them, in memory. A close of a run fails its remote work, and an erasure
+them, in memory. The verdict also seals the input digest of each frozen
+run and trigger target, because a plain digest of a low-entropy input
+yields to a guess. A deferred trigger start keeps that digest in
+`frozen_target_json` under the column rule of its input, and the
+rotation sweep reaches it. A close of a run fails its remote work, and an erasure
 deletes the market rows of each erased run. The rotation sweep does not
 reach a market row, as it does not reach a Postgres `staged_task`. Do not
 retire a key while the market holds a row sealed under it. A row that does

@@ -799,3 +799,5 @@ async fn a_frozen_target_with_no_input_digest_keeps_its_keys() {
     assert_eq!(target.timeout_ms, Some(DECIDER_TIMEOUT_MS), "{target:?}");
     assert_eq!(target.quota_key.as_deref(), Some("a"), "{target:?}");
 }
+
+mod sealed;

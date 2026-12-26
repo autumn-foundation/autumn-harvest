@@ -15,6 +15,9 @@
 //!   an attempt and each payload of a command. A staged write value takes
 //!   this rule too. The active codec always
 //!   encodes it, as the insert of its event does.
+//! - The input digest of a frozen run or a frozen trigger target takes the
+//!   event rule too. A plain digest of a low-entropy input yields to a
+//!   guess, so it never goes out in clear next to a sealed payload.
 //!
 //! A text that the file keeps in clear stays in clear on the wire too. That
 //! is the error text of a failed workflow, a log line and the search

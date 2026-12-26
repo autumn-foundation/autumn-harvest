@@ -3000,3 +3000,16 @@ still count only the started tasks, so a task in the market blocks no
 inline start. The SQLite test is
 `a_publish_puts_no_more_tasks_of_a_key_in_the_market_than_its_cap`. The
 Postgres twin is `concurrency_cap_limits_concurrent_claims_cluster_wide`.
+
+The input digest of a frozen SQLite run or trigger target no longer sits
+in clear next to a sealed input. A plain SHA-256 of a low-entropy input
+yields to a guess. The verdict now seals the digest under the event rule,
+and the outbox row keeps it under the column rule of its input. The
+driver and the relay open it in memory, so the fence of a changed mapping
+still holds. The rotation sweep reaches the outbox digest. The SQLite
+tests are `a_sealed_verdict_holds_no_plain_digest_and_keeps_the_frozen_keys`,
+`a_sealed_digest_still_fences_a_mapping_change`,
+`an_outbox_row_seals_its_digest_and_the_relay_keeps_the_frozen_keys`,
+`a_sealed_outbox_digest_still_fences_a_mapping_change` and
+`the_sweep_re_encrypts_the_outbox_input_digest`. Postgres has no frozen
+path and stores no digest.

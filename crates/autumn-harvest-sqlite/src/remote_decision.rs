@@ -421,8 +421,15 @@ pub struct FrozenRun {
     pub concurrency: Option<FrozenConcurrency>,
     /// The digest of the input whose keys this type holds, see
     /// [`input_digest`]. A run of an older process has none.
+    ///
+    /// A plain digest of a low-entropy input yields to a guess. So the
+    /// digest takes the rule of the input that it sits next to. A sealed
+    /// verdict holds it under the event rule, see
+    /// [`WireCycle::payloads_mut`]. An outbox row holds it under the column
+    /// rule. Only a serving process opens it, in memory. An open digest is
+    /// a JSON string.
     #[serde(default)]
-    pub input_digest: Option<String>,
+    pub input_digest: Option<Value>,
 }
 
 /// The lowercase hex SHA-256 of the JSON text of `input`.
@@ -474,9 +481,34 @@ impl FrozenRun {
     /// never admit the new one. So the caller resolves the keys of `input`
     /// again, with the key expressions of its own registry. The other
     /// frozen values still apply. A type with no digest matches no input.
+    ///
+    /// A sealed digest matches no input. So a digest that the caller did not
+    /// open never admits a start under foreign keys.
     #[must_use]
     pub fn planned_for(&self, input: &Value) -> bool {
-        self.input_digest.as_deref() == Some(input_digest(input).as_str())
+        self.input_digest.as_ref().and_then(Value::as_str) == Some(input_digest(input).as_str())
+    }
+
+    /// This type with its digest mapped by `codec`, such as a seal or an
+    /// open of the column rule. A type with no digest stays as it is.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of `codec`.
+    pub fn map_digest(
+        &self,
+        codec: impl FnOnce(&Value) -> autumn_harvest::error::HarvestResult<Value>,
+    ) -> autumn_harvest::error::HarvestResult<Self> {
+        let mut run = self.clone();
+        if let Some(digest) = run.input_digest.as_mut() {
+            *digest = codec(digest)?;
+        }
+        Ok(run)
+    }
+
+    /// The digest of this type, for the seal and the open of a verdict.
+    const fn digest_mut(&mut self) -> Option<&mut Value> {
+        self.input_digest.as_mut()
     }
 }
 
@@ -761,6 +793,10 @@ impl WireCycle {
     /// These are the fields that the file stores as event payloads. A text
     /// that the file keeps in clear is not listed: an error text, a log
     /// line, the current details and the search attributes.
+    ///
+    /// The input digest of each frozen run and each frozen target is listed
+    /// too. It comes from a payload of the cycle, so it takes the event rule
+    /// of that payload.
     pub(crate) fn payloads_mut(&mut self) -> Vec<&mut Value> {
         let mut payloads = self.outcome.payloads_mut();
         for command in &mut self.pending {
@@ -782,6 +818,16 @@ impl WireCycle {
                 );
             }
         }
+        let targets = self
+            .targets
+            .iter_mut()
+            .filter_map(|target| target.run.as_mut());
+        payloads.extend(
+            self.runs
+                .iter_mut()
+                .chain(targets)
+                .filter_map(FrozenRun::digest_mut),
+        );
         payloads
     }
 

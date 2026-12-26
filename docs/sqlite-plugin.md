@@ -2223,7 +2223,9 @@ reads merge the files and name the diverged queues and pairs.
   keeps the other frozen values, and resolves the keys with the key
   expressions of the driver. A driver with no key expression waits in the
   outbox until it registers the type. A frozen target of an older decider
-  has no input digest, so its frozen keys apply to each input.
+  has no input digest, so its frozen keys apply to each input. The input
+  digest takes the codec rule of the input next to it. A verdict seals it
+  under the event rule, and an outbox row under the column rule.
 - Gap: a session of a run that the driver may not run waits, because a
   session task never leaves its file.
 - `POST /admin/build-routing/retire` counts the open runs and the pending
