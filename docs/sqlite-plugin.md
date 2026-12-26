@@ -820,10 +820,32 @@ Each file is one shard, and each row names the shard of its file:
   the control file. Each row names its shard.
 - **A slot with no file holds no row.** A read never creates a slot file,
   so the read counts that slot as read.
-- **A slot that this process cannot open is unavailable.** A slot of
-  another host is one. A soft read then answers `partial` and names the
-  slot in `unavailable_shards`, never an empty list. A hard read, such as
-  the summaries and the held starts, fails the request, as on Postgres.
+- **A fleet read reaches a slot of another host through its owner.** The
+  read sends a read-only op through the inbox, and the owner of the slot
+  answers it. So each host reads every file, as Postgres reads every
+  shard. These reads do so: the build routing read, the compat read and
+  the retire check, `GET {api}/workflows/summaries`,
+  `GET {api}/workflows/count`, `GET {api}/admin/queues/scaling`, the
+  admission views (`/admin/debounce`, `/batches/pending`,
+  `/admin/start-throttle`, `/admin/concurrency` and `/admin/quotas`),
+  `GET {api}/admin/queues/paused`, `GET {api}/dead-letters`, the fleet
+  decision log and the ramp guard.
+- **A slot that this process cannot open is unavailable.** A file that
+  cannot open, or a host that does not answer, is one. A soft read then
+  answers `partial` and names the slot in `unavailable_shards`, never an
+  empty list. A hard read, such as the summaries and the held starts,
+  fails the request with `503`, as on Postgres.
+- **Some fleet reads still miss a slot of another host.** The run list,
+  the Vantage run list, the stalled and bloat lists, the dead-letter
+  aggregate, the schedule and DAG lists, the herd forecast, the schedule
+  overrides, the usage and codec rotation reports, the version gate
+  reports, the hold and handoff lists, the queue coverage and fairness
+  reports, the shard health report, the status summary, the replay
+  canary, the history exports and the Vantage pages read only the files
+  that this host can open. Each treats a slot of another host as a down
+  shard. Postgres reads every shard, so this is a gap of the SQLite
+  backend. A by-id schedule route on a slot of another host answers
+  `503`.
 - **A fan-out write reaches a slot of another host through the inbox.**
   This covers each admin write over the slot files: a hold, a calendar
   write, a pacing write and its clear, a build routing write, a
@@ -2736,10 +2758,12 @@ own tenant route. In slot mode a route reads each slot file and the
 control file:
 
 - The list merges the rows of each file, newest first, and keeps the
-  newest `limit`. The aggregate merges the partial of each file. A file
-  that fails to read, such as a slot of another host, makes the answer
-  `partial` and names its shard. The list then answers the Postgres
-  envelope with `dead_letters`, `status` and `unavailable_shards`.
+  newest `limit`. The list reads a slot of another host through its owner.
+  The aggregate merges the partial of each file. A file that fails to
+  read makes the answer `partial` and names its shard. For the aggregate,
+  a slot of another host is such a file. The list then answers the
+  Postgres envelope with `dead_letters`, `status` and
+  `unavailable_shards`.
 - A bulk call and a redrive cap their rows over all files, in shard
   order. A file past the cap only counts its matches, so `matched` counts
   every file. A call over several files gives each file the spread window

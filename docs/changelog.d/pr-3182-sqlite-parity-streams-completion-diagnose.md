@@ -3258,3 +3258,23 @@ are `a_served_queue_change_runs_no_cycle_beside_the_decision`,
 `a_returned_decision_goes_back_to_the_config_of_now`. The Postgres twin is
 `every_task_runs_once_under_concurrent_claims`: a workflow task is one row
 that one worker claims, so no config change starts a second claim.
+
+In a slot fleet with many hosts, more SQLite fleet reads now reach a slot
+of another host through its owner, by the inbox. Before, such a slot was a
+`NotOwner` refusal. The build routing read named it as a shard error. The
+summaries, the scaling signal and the admission views answered `421`. The
+run count, the paused-queue list, the dead-letter list and the quota view
+answered `partial`. Each read now sends a read-only front op through
+`fanout::owner_files`, so each host reads every file, as Postgres reads
+every shard. A file that still fails keeps the Postgres answer of its
+route: `503` for a hard read, `partial` for a soft read. The run history
+`GET /admin/schedules/{id}/runs` now names the shard of the file that it
+read, not shard `0`. The other fan-out reads still answer `partial` for a
+slot of another host, and the slot-mode docs name each of them. The new
+SQLite tests are in `sqlite_plugin_slots/owner_read_parity.rs`. Their new
+Postgres twins are `build_routing_reads_each_shard`,
+`summaries_read_each_shard`, `scaling_signal_reads_each_shard`,
+`admission_reads_read_each_shard`,
+`schedule_runs_name_the_shard_of_the_schedule`,
+`workflow_count_reads_each_shard`, `paused_queues_read_each_shard` and
+`dead_letters_read_each_shard`.
