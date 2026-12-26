@@ -141,6 +141,9 @@ ran.
 
 > On a `max_nodes` truncation the named list can be *incomplete*: a parent whose
 > children all fell beyond the per-shard fetch window is not observed.
+> The window is one row past the remaining budget. It bounds the child runs
+> and the children that wait for the relay to start them, on both backends.
+> A full window marks the tree as truncated.
 > `truncated: true` is the authoritative "this tree is incomplete" signal;
 > `truncated_parent_ids` is the actionable, bounded subset.
 

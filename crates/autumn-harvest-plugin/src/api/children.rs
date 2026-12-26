@@ -144,11 +144,12 @@ async fn workflow_children_multi_on_shard(
 }
 
 /// One shard's relay rows of `parents` whose start the relay has not run
-/// yet. A parent writes each relay row on its own shard.
+/// yet, at most `limit`. A parent writes each relay row on its own shard.
 async fn pending_starts_on_shard(
     shard_id: i32,
     shard_pool: Option<autumn_harvest::worker::DbPool>,
     parents: Vec<uuid::Uuid>,
+    limit: Option<i64>,
 ) -> ShardObservation<PendingStart> {
     let Some(shard_pool) = shard_pool else {
         return lineage_shard_unavailable(
@@ -160,7 +161,7 @@ async fn pending_starts_on_shard(
         Ok(conn) => conn,
         Err(error) => return lineage_shard_unavailable(shard_id, error.to_string()),
     };
-    match store::load_pending_cross_shard_starts(&mut conn, &parents).await {
+    match store::load_pending_cross_shard_starts(&mut conn, &parents, limit).await {
         Ok(rows) => ShardObservation {
             shard_id,
             rows: rows.into_iter().map(pending_start).collect(),
@@ -186,14 +187,20 @@ fn pending_start(row: store::PendingCrossShardStart) -> PendingStart {
 }
 
 /// The relay rows of `parents` that wait for their start, from every
-/// expected shard.
+/// expected shard, at most `limit` from each shard.
 async fn pending_starts_from_shards(
     pools: &BTreeMap<i32, DbPool>,
     expected: &BTreeSet<i32>,
     parents: &[uuid::Uuid],
+    limit: Option<i64>,
 ) -> Vec<ShardObservation<PendingStart>> {
     futures::future::join_all(expected.iter().map(|shard_id| {
-        pending_starts_on_shard(*shard_id, pools.get(shard_id).cloned(), parents.to_vec())
+        pending_starts_on_shard(
+            *shard_id,
+            pools.get(shard_id).cloned(),
+            parents.to_vec(),
+            limit,
+        )
     }))
     .await
 }
@@ -223,7 +230,9 @@ async fn load_workflow_children_page_from_shards(
     // A shard that cannot give its relay rows may hide a child, so its
     // error makes the read partial too.
     let mut pending = Vec::new();
-    for observation in pending_starts_from_shards(&pools, &expected, &[parent_id.as_uuid()]).await {
+    for observation in
+        pending_starts_from_shards(&pools, &expected, &[parent_id.as_uuid()], None).await
+    {
         if let Some(error) = observation.error {
             if let Some(failed) = observations
                 .iter_mut()
@@ -390,7 +399,8 @@ async fn load_workflow_children_tree_from_shards(
         // A child whose start the relay has not run yet is only a relay row
         // on the shard of its parent. It has no children yet.
         let mut pending = Vec::new();
-        for observation in pending_starts_from_shards(&pools, &expected, &parent_uuids).await {
+        for observation in pending_starts_from_shards(&pools, &expected, &parent_uuids, None).await
+        {
             if let Some(reason) = observation.error {
                 shard_errors.entry(observation.shard_id).or_insert(reason);
                 continue;
@@ -583,30 +593,31 @@ async fn build_lineage_report(
             break;
         }
         // Fetch one past the remaining budget so an overflow is *observed*
-        // (and its parent named) instead of silently fitting.
-        let fetch_limit =
-            i64::try_from(walk.remaining_budget().saturating_add(1)).unwrap_or(i64::MAX);
+        // (and its parent named) instead of silently fitting. The relay rows
+        // use the same window, so a relay backlog costs one window too.
+        let window = walk.fetch_window();
         let observations = futures::future::join_all(expected.iter().map(|shard_id| {
             lineage_children_on_shard(
                 *shard_id,
                 pools.get(shard_id).cloned(),
                 frontier.clone(),
-                fetch_limit,
+                window.sql_limit(),
             )
         }))
         .await;
+        let pending_observations =
+            pending_starts_from_shards(&pools, &expected, &frontier, Some(window.sql_limit()))
+                .await;
 
         // A shard whose window came back full may have had rows cut by the
         // SQL LIMIT that the budget sentinel never got to observe.
-        let saturated = observations
-            .iter()
-            .any(|o| i64::try_from(o.rows.len()).unwrap_or(i64::MAX) >= fetch_limit);
+        let saturated = observations.iter().any(|o| window.is_full(o.rows.len()))
+            || pending_observations
+                .iter()
+                .any(|o| window.is_full(o.rows.len()));
         let mut rows = absorb_lineage_observations(observations, &mut shard_errors, &mut observed);
-        let pending = absorb_lineage_observations(
-            pending_starts_from_shards(&pools, &expected, &frontier).await,
-            &mut shard_errors,
-            &mut observed,
-        );
+        let pending =
+            absorb_lineage_observations(pending_observations, &mut shard_errors, &mut observed);
         let found: HashSet<uuid::Uuid> = rows.iter().map(|row| row.exec_id.as_uuid()).collect();
         rows.extend(
             crate::lineage::unstarted(pending, |child| found.contains(&child.as_uuid()))
@@ -736,13 +747,14 @@ async fn lineage_probe_on_shard(
         Ok(rows) => rows,
         Err(error) => return lineage_shard_unavailable(shard_id, error.to_string()),
     };
-    // A child whose start the relay has not run yet is a child too.
-    match store::load_pending_cross_shard_starts(&mut conn, &parents).await {
+    // A child whose start the relay has not run yet is a child too. The
+    // probe reads its parents only, so a relay backlog costs no rows.
+    match store::load_parents_with_pending_cross_shard_starts(&mut conn, &parents).await {
         Ok(pending) => {
             let mut rows = with_children;
-            for start in pending {
-                if !rows.contains(&start.parent_exec_id) {
-                    rows.push(start.parent_exec_id);
+            for parent in pending {
+                if !rows.contains(&parent) {
+                    rows.push(parent);
                 }
             }
             ShardObservation {

@@ -3381,7 +3381,10 @@ of the Postgres `cross_shard_child` module:
   on its target shard, with the status `PendingStart` in the children read
   and the state `PENDING_START` in the tree read, as on Postgres. The
   children filter `?status=PendingStart` selects these rows only. Each
-  other status value leaves them out.
+  other status value leaves them out. Each level of the tree read reads
+  at most one row past the remaining `max_nodes` budget of these rows
+  from each file, as Postgres reads each shard. A full window makes the
+  tree `truncated` with the reason `max_nodes`.
 - A child that ends while no relay runs leaves the row in place. The next
   relay pulls the terminal from the file of the child, so no wake is lost.
 - A failed step waits five seconds for each failure, up to thirty seconds,

@@ -3519,6 +3519,22 @@ and `remote_decisions::an_earlier_chain_deadline_ends_a_run_past_a_remote_local_
 The Postgres twin is
 `pause_tests::a_local_attempt_in_a_pause_past_the_run_deadline_is_kept`.
 
+The tree read now bounds the relay rows of a child that waits for its
+start. Before, each level loaded every such row of its frontier, so one
+parent with a large relay backlog made a small `max_nodes` read load and
+sort that whole backlog. Each level now reads at most one row past the
+remaining budget of these rows from each shard or slot file, in a stable
+order. A full window marks the tree as truncated with the reason
+`max_nodes`, as a full window of child runs does. The leaf probe now
+reads only the parents of these rows. One rule, `FetchWindow` in
+`crates/autumn-harvest-plugin/src/lineage.rs`, sets the window for both
+backends. The tests are
+`a_pending_backlog_past_max_nodes_truncates_the_tree` on each backend,
+`the_pending_start_read_stops_at_its_window` on each backend,
+`the_pending_start_read_carries_its_window_as_a_limit`,
+`the_fetch_window_is_one_row_past_the_remaining_budget` and
+`a_full_window_of_pending_starts_truncates_within_the_budget`.
+
 A pause that lands in a Postgres local attempt now stops the cycle after
 that attempt. The attempt goes after the pause marker, as before. When the
 pause still holds, the cycle parks the run. Before, the cycle went on in the

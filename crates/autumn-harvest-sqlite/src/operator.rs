@@ -479,8 +479,9 @@ pub fn children(
 pub fn pending_child_starts(
     conn: &Connection,
     parents: &[ExecutionId],
+    limit: Option<u32>,
 ) -> SqliteResult<Vec<PendingChildStart>> {
-    if parents.is_empty() {
+    if parents.is_empty() || limit == Some(0) {
         return Ok(Vec::new());
     }
     let mut statement = conn.prepare_cached(
@@ -489,9 +490,10 @@ pub fn pending_child_starts(
          FROM harvest_cross_shard_children \
          WHERE status = 'PENDING_START' \
            AND parent_exec_id IN (SELECT value FROM json_each(?1)) \
-         ORDER BY created_at, child_exec_id",
+         ORDER BY created_at, child_exec_id LIMIT ?2",
     )?;
-    let rows = statement.query_map([id_array(parents)?], |row| {
+    let limit = limit.map_or(-1, i64::from);
+    let rows = statement.query_map(params![id_array(parents)?, limit], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
@@ -515,6 +517,27 @@ pub fn pending_child_starts(
             parent_close_policy: policy,
             recorded_at: autumn_harvest::time::from_millisecond_clamped(created_at),
         })
+    })
+    .collect()
+}
+
+/// See [`SqliteReader::parents_with_pending_child_starts`](crate::SqliteReader::parents_with_pending_child_starts).
+pub fn parents_with_pending_child_starts(
+    conn: &Connection,
+    parents: &[ExecutionId],
+) -> SqliteResult<Vec<ExecutionId>> {
+    if parents.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut statement = conn.prepare_cached(
+        "SELECT DISTINCT parent_exec_id FROM harvest_cross_shard_children \
+         WHERE status = 'PENDING_START' \
+           AND parent_exec_id IN (SELECT value FROM json_each(?1))",
+    )?;
+    let rows = statement.query_map([id_array(parents)?], |row| row.get::<_, String>(0))?;
+    rows.map(|row| {
+        row?.parse()
+            .map_err(|_| SqliteError::corrupt("harvest_cross_shard_children.parent_exec_id"))
     })
     .collect()
 }
@@ -709,10 +732,56 @@ mod tests {
     use rusqlite::Connection;
 
     use super::{
-        COUNT_SQL, QUEUE_TASK_COUNTS_SQL, QueueTaskCounts, REMOTE_TASKS_SQL, queue_task_counts,
-        remote_tasks, running_task_ids,
+        COUNT_SQL, ExecutionId, PendingChildStart, QUEUE_TASK_COUNTS_SQL, QueueTaskCounts,
+        REMOTE_TASKS_SQL, parents_with_pending_child_starts, pending_child_starts,
+        queue_task_counts, remote_tasks, running_task_ids,
     };
     use crate::schema::SCHEMA;
+
+    /// Add one relay row of `parent` that waits for its start, recorded at
+    /// `created_at`.
+    fn relay_row(conn: &Connection, parent: ExecutionId, created_at: i64) -> ExecutionId {
+        let child = ExecutionId::new();
+        conn.execute(
+            "INSERT INTO harvest_cross_shard_children (child_exec_id, parent_exec_id, \
+             target_shard, workflow_name, child_spec, created_at) \
+             VALUES (?1, ?2, 1, 'child', '{}', ?3)",
+            rusqlite::params![child.to_string(), parent.to_string(), created_at],
+        )
+        .unwrap();
+        child
+    }
+
+    /// A tree read passes its fetch window. The read gives the oldest rows
+    /// of the window, in a stable order, and no more. The leaf probe names
+    /// each parent once, however long its backlog.
+    #[test]
+    fn the_pending_start_read_stops_at_its_window() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        let parent = ExecutionId::new();
+        let other = ExecutionId::new();
+        let mut backlog: Vec<ExecutionId> = (0..6).map(|n| relay_row(&conn, parent, n)).collect();
+        backlog.push(relay_row(&conn, other, 100));
+
+        let window = pending_child_starts(&conn, &[parent, other], Some(3)).unwrap();
+        let read: Vec<ExecutionId> = window.iter().map(|start| start.child).collect();
+        assert_eq!(read, backlog[..3], "the oldest three rows, in record order");
+        assert_eq!(
+            pending_child_starts(&conn, &[parent, other], Some(0)).unwrap(),
+            [] as [PendingChildStart; 0]
+        );
+        assert_eq!(
+            pending_child_starts(&conn, &[parent, other], None)
+                .unwrap()
+                .len(),
+            7
+        );
+
+        let parents = parents_with_pending_child_starts(&conn, &[parent, other]).unwrap();
+        assert_eq!(parents.len(), 2, "{parents:?}");
+        assert!(parents.contains(&parent) && parents.contains(&other));
+    }
 
     /// Add one task of `queue` in `state`, due at `run_at`.
     fn task(conn: &Connection, id: &str, queue: &str, state: &str, run_at: i64) {

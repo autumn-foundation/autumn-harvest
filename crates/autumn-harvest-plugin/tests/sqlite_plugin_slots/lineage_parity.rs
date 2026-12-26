@@ -233,16 +233,9 @@ fn holds(path: &Path, child: &str) -> bool {
         .is_ok_and(|count| count > 0)
 }
 
-/// A child whose start the relay could not run yet is only a relay row in
-/// the file of its parent. The children read and the tree read show it as
-/// a pending start on its target shard, and the read stays complete. Once
-/// the relay starts it, the read shows the child of the target file, once.
-/// Twin of the Postgres `a_pending_cross_shard_start_shows_in_children_and_tree`.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_undelivered_cross_slot_start_shows_as_a_pending_start() {
-    let dir = tempfile::tempdir().unwrap();
-    let host = boot(dir.path(), "a", 2, None);
-    let away = 8192;
+/// Make the file of the slot `away` refuse each `xlineage_leaf` run, so
+/// each relay row for that file stays pending. Returns the file.
+async fn refuse_leaves_on(host: &Host, away: i32) -> PathBuf {
     // A run on the away slot creates its file.
     let warm = id_on(2, "slot_flow", slot(away), "warm");
     start(&host.client, "slot_flow", &warm, json!(true)).await;
@@ -254,13 +247,15 @@ async fn an_undelivered_cross_slot_start_shows_as_a_pending_start() {
              BEGIN SELECT RAISE(ABORT, 'the test refuses the child'); END;",
         )
         .expect("create the refusal trigger");
+    away_file
+}
 
-    let id = id_on(2, "xlineage_pinned", slot(0), "pending");
-    let parent = start(&host.client, "xlineage_pinned", &id, json!(away)).await;
-    let home_file = host.slot_file(slot(0));
+/// The child that `parent` recorded, once its relay row in `home_file`
+/// waits for its start.
+async fn recorded_pending_child(client: &TestClient, parent: &str, home_file: &Path) -> String {
     let deadline = Instant::now() + Duration::from_secs(20);
-    let child = loop {
-        let history = read(&host.client, &format!("/workflows/{parent}/history")).await;
+    loop {
+        let history = read(client, &format!("/workflows/{parent}/history")).await;
         let started = history["events"]
             .as_array()
             .into_iter()
@@ -269,16 +264,34 @@ async fn an_undelivered_cross_slot_start_shows_as_a_pending_start() {
             .and_then(|event| event["data"]["child_id"].as_str())
             .map(str::to_owned);
         if let Some(child) = started
-            && relay_status(&home_file, &child).as_deref() == Some("PENDING_START")
+            && relay_status(home_file, &child).as_deref() == Some("PENDING_START")
         {
-            break child;
+            return child;
         }
         assert!(
             Instant::now() < deadline,
             "the parent never recorded its child"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
-    };
+    }
+}
+
+/// A child whose start the relay could not run yet is only a relay row in
+/// the file of its parent. The children read and the tree read show it as
+/// a pending start on its target shard, and the read stays complete. Once
+/// the relay starts it, the read shows the child of the target file, once.
+/// Twin of the Postgres `a_pending_cross_shard_start_shows_in_children_and_tree`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_undelivered_cross_slot_start_shows_as_a_pending_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 2, None);
+    let away = 8192;
+    let away_file = refuse_leaves_on(&host, away).await;
+
+    let id = id_on(2, "xlineage_pinned", slot(0), "pending");
+    let parent = start(&host.client, "xlineage_pinned", &id, json!(away)).await;
+    let home_file = host.slot_file(slot(0));
+    let child = recorded_pending_child(&host.client, &parent, &home_file).await;
     // The relay tries the start at each pass of the parent file. The target
     // file refuses each try, so the row stays pending.
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -331,6 +344,64 @@ async fn an_undelivered_cross_slot_start_shows_as_a_pending_start() {
         "{started}"
     );
     assert_eq!(item(&started, &child)["status"], "Completed", "{started}");
+    host.close_all().await;
+}
+
+/// A parent with more pending cross-slot starts than `max_nodes` gives a
+/// tree within the budget that reports the cut. Each file gives its relay
+/// rows in one bounded window, so the backlog is never loaded whole. Twin
+/// of the Postgres `a_pending_backlog_past_max_nodes_truncates_the_tree`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pending_backlog_past_max_nodes_truncates_the_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 2, None);
+    let away = 8192;
+    let away_file = refuse_leaves_on(&host, away).await;
+    let id = id_on(2, "xlineage_pinned", slot(0), "backlog");
+    let parent = start(&host.client, "xlineage_pinned", &id, json!(away)).await;
+    let home_file = host.slot_file(slot(0));
+    let child = recorded_pending_child(&host.client, &parent, &home_file).await;
+    // Five more relay rows of the parent, each for a child of the away file.
+    let home = open(&home_file);
+    for _ in 0..5 {
+        let more = ExecutionId::new_for_shard(slot(away)).to_string();
+        home.execute(
+            "INSERT INTO harvest_cross_shard_children (child_exec_id, parent_exec_id, \
+             target_shard, status, parent_close_policy, workflow_name, child_spec, created_at) \
+             SELECT ?1, parent_exec_id, target_shard, status, parent_close_policy, \
+                    workflow_name, child_spec, created_at + 1 \
+             FROM harvest_cross_shard_children WHERE child_exec_id = ?2",
+            [more.as_str(), child.as_str()],
+        )
+        .expect("add a relay row");
+        assert!(!holds(&away_file, &more), "the target file holds no child");
+    }
+
+    let tree = read(
+        &host.client,
+        &format!("/workflows/{parent}/tree?max_nodes=3"),
+    )
+    .await;
+    wire_contract::tree_shape(&tree);
+    assert_eq!(tree["node_count"], 3, "{tree}");
+    assert_eq!(tree["status"], "complete", "{tree}");
+    assert_eq!(tree["truncated"], true, "{tree}");
+    assert_eq!(tree["truncation_reason"], "max_nodes", "{tree}");
+    assert_eq!(tree["truncated_parent_ids"], json!([parent]), "{tree}");
+    let below = nodes(&tree["root"]);
+    assert_eq!(below.len(), 2, "{tree}");
+    assert!(
+        below.iter().all(|node| node["state"] == "PENDING_START"),
+        "{tree}"
+    );
+
+    let summary = read(
+        &host.client,
+        &format!("/workflows/{parent}/tree?max_nodes=3&summary=true"),
+    )
+    .await;
+    assert_eq!(summary["truncated"], true, "{summary}");
+    assert_eq!(summary["total_descendants"], 2, "{summary}");
     host.close_all().await;
 }
 

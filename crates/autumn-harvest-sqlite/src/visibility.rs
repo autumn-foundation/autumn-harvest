@@ -1325,11 +1325,12 @@ impl SqliteReader {
     }
 
     /// The children of `parents` that wait for their start in another file,
-    /// oldest record first.
+    /// oldest record first. `limit` caps the rows over all parents.
     ///
     /// A parent records a child for another slot file with a relay row in
     /// this file. Until the relay creates the child there, the relay row is
-    /// all that any file holds of it. A lineage read shows it from here.
+    /// all that any file holds of it. A lineage read shows it from here. A
+    /// tree read passes its fetch window as `limit`, as on Postgres.
     ///
     /// # Errors
     ///
@@ -1337,8 +1338,22 @@ impl SqliteReader {
     pub fn pending_child_starts(
         &self,
         parents: &[ExecutionId],
+        limit: Option<u32>,
     ) -> SqliteResult<Vec<crate::PendingChildStart>> {
-        crate::operator::pending_child_starts(&self.conn, parents)
+        crate::operator::pending_child_starts(&self.conn, parents, limit)
+    }
+
+    /// The runs of `parents` that have at least one child that waits for
+    /// its start in another file. Each parent shows once.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`children`](Self::children).
+    pub fn parents_with_pending_child_starts(
+        &self,
+        parents: &[ExecutionId],
+    ) -> SqliteResult<Vec<ExecutionId>> {
+        crate::operator::parents_with_pending_child_starts(&self.conn, parents)
     }
 
     /// The runs of `parents` that have at least one child.

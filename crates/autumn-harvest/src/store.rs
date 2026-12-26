@@ -2698,30 +2698,31 @@ pub struct PendingCrossShardStart {
     pub created_at: jiff::Timestamp,
 }
 
-/// Load the cross-shard children of `parent_ids` on this shard whose start
-/// the relay has not run yet, oldest record first.
+/// The SQL types of one [`PendingCrossShardStart`] row.
+type PendingCrossShardStartSql = (
+    diesel::sql_types::Uuid,
+    diesel::sql_types::Uuid,
+    diesel::sql_types::Text,
+    diesel::sql_types::Integer,
+    diesel::sql_types::Nullable<diesel::sql_types::Text>,
+    diesel::sql_types::Timestamptz,
+);
+
+/// The read of [`load_pending_cross_shard_starts`], unsent.
 ///
-/// The index `idx_harvest_cross_shard_children_parent` serves the parent
-/// filter, so the read visits the relay rows of `parent_ids` only. The
-/// SQLite schema has the same index.
-///
-/// Returns an empty vector without a query when `parent_ids` is empty.
-///
-/// # Errors
-///
-/// Returns [`crate::error::HarvestError::Database`] on query failure.
-pub async fn load_pending_cross_shard_starts(
-    conn: &mut AsyncPgConnection,
-    parent_ids: &[uuid::Uuid],
-) -> HarvestResult<Vec<PendingCrossShardStart>> {
+/// The order is total: `child_exec_id` is the key of the table. So a
+/// `LIMIT` cuts the same rows on each read.
+fn pending_cross_shard_starts_query(
+    parents: Vec<uuid::Uuid>,
+    limit: Option<i64>,
+) -> crate::schema::harvest_cross_shard_children::BoxedQuery<
+    'static,
+    diesel::pg::Pg,
+    PendingCrossShardStartSql,
+> {
     use crate::schema::harvest_cross_shard_children as relay;
 
-    if parent_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let parents: Vec<uuid::Uuid> = parent_ids.to_vec();
-    relay::table
+    let query = relay::table
         .filter(relay::status.eq(crate::shard::CrossShardChildStatus::PendingStart.as_db_str()))
         .filter(relay::parent_exec_id.eq_any(parents))
         .order((relay::created_at.asc(), relay::child_exec_id.asc()))
@@ -2733,6 +2734,39 @@ pub async fn load_pending_cross_shard_starts(
             relay::parent_close_policy,
             relay::created_at,
         ))
+        .into_boxed();
+    match limit {
+        Some(limit) => query.limit(limit),
+        None => query,
+    }
+}
+
+/// Load the cross-shard children of `parent_ids` on this shard whose start
+/// the relay has not run yet, oldest record first, at most `limit`.
+///
+/// A tree read passes its fetch window as `limit`. A parent with a large
+/// relay backlog then costs the read one window, not the whole backlog.
+///
+/// The index `idx_harvest_cross_shard_children_parent` serves the parent
+/// filter, so the read visits the relay rows of `parent_ids` only. The
+/// SQLite schema has the same index.
+///
+/// Returns an empty vector without a query when `parent_ids` is empty or
+/// `limit` is not positive.
+///
+/// # Errors
+///
+/// Returns [`crate::error::HarvestError::Database`] on query failure.
+pub async fn load_pending_cross_shard_starts(
+    conn: &mut AsyncPgConnection,
+    parent_ids: &[uuid::Uuid],
+    limit: Option<i64>,
+) -> HarvestResult<Vec<PendingCrossShardStart>> {
+    if parent_ids.is_empty() || limit.is_some_and(|limit| limit <= 0) {
+        return Ok(Vec::new());
+    }
+
+    pending_cross_shard_starts_query(parent_ids.to_vec(), limit)
         .load::<(
             uuid::Uuid,
             uuid::Uuid,
@@ -2764,6 +2798,38 @@ pub async fn load_pending_cross_shard_starts(
                 )
                 .collect()
         })
+}
+
+/// The parents of `parent_ids` with at least one cross-shard child on this
+/// shard whose start the relay has not run yet.
+///
+/// The leaf probe of a tree read needs only the parents. The result is
+/// `DISTINCT`, so it is bounded by `parent_ids`, not by the relay backlog.
+///
+/// Returns an empty vector without a query when `parent_ids` is empty.
+///
+/// # Errors
+///
+/// Returns [`crate::error::HarvestError::Database`] on query failure.
+pub async fn load_parents_with_pending_cross_shard_starts(
+    conn: &mut AsyncPgConnection,
+    parent_ids: &[uuid::Uuid],
+) -> HarvestResult<Vec<uuid::Uuid>> {
+    use crate::schema::harvest_cross_shard_children as relay;
+
+    if parent_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let parents: Vec<uuid::Uuid> = parent_ids.to_vec();
+    relay::table
+        .filter(relay::status.eq(crate::shard::CrossShardChildStatus::PendingStart.as_db_str()))
+        .filter(relay::parent_exec_id.eq_any(parents))
+        .select(relay::parent_exec_id)
+        .distinct()
+        .load::<uuid::Uuid>(conn)
+        .await
+        .map_err(crate::error::database_error)
 }
 
 /// Merge-patch the `search_attrs` JSONB column for a workflow execution.
@@ -3464,6 +3530,32 @@ mod tests {
     use crate::event::WorkflowEvent;
     use crate::types::{ActivityExecId, ExecutionId};
     use jiff::Timestamp;
+
+    /// A tree read bounds its relay rows with its fetch window. The read
+    /// carries the window as a `LIMIT` bind, after a total order, so a
+    /// large backlog costs one window and the cut is stable.
+    #[test]
+    fn the_pending_start_read_carries_its_window_as_a_limit() {
+        let parents = vec![uuid::Uuid::nil()];
+        let bounded = diesel::debug_query::<diesel::pg::Pg, _>(&pending_cross_shard_starts_query(
+            parents.clone(),
+            Some(4),
+        ))
+        .to_string();
+        assert!(
+            bounded.contains(
+                r#"ORDER BY "harvest_cross_shard_children"."created_at" ASC, "harvest_cross_shard_children"."child_exec_id" ASC LIMIT $3"#
+            ),
+            "{bounded}"
+        );
+        assert!(bounded.ends_with("4]"), "the window is the bind: {bounded}");
+
+        let unbounded = diesel::debug_query::<diesel::pg::Pg, _>(
+            &pending_cross_shard_starts_query(parents, None),
+        )
+        .to_string();
+        assert!(!unbounded.contains("LIMIT"), "{unbounded}");
+    }
 
     #[test]
     fn stored_event_has_sequential_event_id() {
