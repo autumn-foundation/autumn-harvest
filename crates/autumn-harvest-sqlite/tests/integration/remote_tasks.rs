@@ -19,8 +19,8 @@ use autumn_harvest::policy::RetryPolicy;
 use autumn_harvest::prelude::*;
 use autumn_harvest::{HarvestError, TimeoutType, WorkflowEvent};
 use autumn_harvest_sqlite::{
-    RemoteAdmit, RemoteResult, RemoteRunning, RemoteServe, RemoteTask, RunState, SqliteRuntime,
-    remote_task_bound, run_remote_task,
+    REMOTE_PUBLISH_HOLD_MS, RemoteAdmit, RemoteResult, RemoteRunning, RemoteServe, RemoteTask,
+    RunState, SqliteRuntime, remote_task_bound, run_remote_task,
 };
 use serde_json::json;
 
@@ -136,6 +136,7 @@ async fn run_remote(task: &RemoteTask, worker: &str) -> RemoteResult {
         "flaky" => flaky_info().handler,
         "bounded" => bounded_info().handler,
         "capped" => capped_info().handler,
+        "capped_far" => capped_far_info().handler,
         other => panic!("no remote body for {other}"),
     };
     let state = autumn_harvest::context::empty_shared_state();
@@ -504,6 +505,25 @@ async fn capped(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n)
 }
 
+/// One slot of the `busy` key on the `elsewhere` queue. That queue is not
+/// served either, so its tasks go to the market too.
+#[activity(queue = "elsewhere", max_concurrent = 1, concurrency_key = "busy")]
+async fn capped_far(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+/// One slot of the `busy` key on the `remote` queue, for a process with the
+/// `gpu` label only.
+#[activity(
+    queue = "remote",
+    max_concurrent = 1,
+    concurrency_key = "busy",
+    requires = "gpu = true"
+)]
+async fn capped_gpu(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
 /// One slot of the `busy` key on the served `default` queue.
 #[activity(max_concurrent = 1, concurrency_key = "busy")]
 async fn capped_near(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
@@ -534,6 +554,8 @@ async fn deadline_flow(ctx: &WorkflowContext, name: String) -> Result<String, St
         "prompt" => prompt_info(),
         "bounded" => bounded_info(),
         "capped_near" => capped_near_info(),
+        "capped_far" => capped_far_info(),
+        "capped_gpu" => capped_gpu_info(),
         "held_near" => held_near_info(),
         _ => capped_info(),
     };
@@ -565,6 +587,8 @@ fn register_deadlines(rt: &mut SqliteRuntime) {
     rt.register_activity(&bounded_info());
     rt.register_activity(&capped_info());
     rt.register_activity(&capped_near_info());
+    rt.register_activity(&capped_far_info());
+    rt.register_activity(&capped_gpu_info());
     rt.register_activity(&held_near_info());
 }
 
@@ -794,9 +818,10 @@ async fn the_admission_binds_the_key_across_remote_and_inline_starts() {
     assert_eq!((again.attempt, again.reclaims), (0, 0));
 }
 
-/// The market holds at most the cap of a key. A published task that no
-/// process admitted keeps its place, so a later pass publishes no other task
-/// of the key. A freed slot publishes one task, not the backlog. Twin of
+/// The market holds at most the cap of a key for tasks of one shape. A
+/// published task that no process admitted keeps its place, so a later pass
+/// publishes no other task of the key. A freed slot publishes one task, not
+/// the backlog. Twin of
 /// `concurrency_cap_limits_concurrent_claims_cluster_wide`.
 #[tokio::test]
 async fn a_publish_puts_no_more_tasks_of_a_key_in_the_market_than_its_cap() {
@@ -839,6 +864,137 @@ async fn a_publish_puts_no_more_tasks_of_a_key_in_the_market_than_its_cap() {
         "a freed slot publishes one task: {second:?}"
     );
     assert_eq!(pending(&path), 1);
+}
+
+/// A young publication holds the place of its key on each queue. A key
+/// with a backlog on two queues then publishes one task for a freed slot.
+/// The admission withdraws no second task. A Postgres claim guard
+/// also skips a row of a full key with no claim. Twin of
+/// `concurrency_cap_limits_concurrent_claims_cluster_wide`.
+#[tokio::test]
+async fn a_young_publication_holds_its_key_on_each_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, _clock, path) = clocked_file(&dir);
+    let near = blocked_run(&mut rt, "capped").await;
+    let far = blocked_run(&mut rt, "capped_far").await;
+
+    let tasks = rt.publish_remote_tasks(16).unwrap();
+    let names: Vec<&str> = tasks.iter().map(|task| task.name.as_str()).collect();
+    assert_eq!(names, ["capped"], "one slot publishes one task");
+    assert_eq!(task_states(&path, near), ["RUNNING"]);
+    assert_eq!(task_states(&path, far), ["PENDING"]);
+}
+
+/// An old publication of a key keeps its place for each later task of the
+/// same queue, activity, `requires` and run build. A process that can take
+/// the later task can take the old one too. So the old one waits because
+/// its processes are busy or absent, and the market gets no second task of
+/// the key. Twin of `concurrency_cap_limits_concurrent_claims_cluster_wide`.
+#[tokio::test]
+async fn an_old_publication_keeps_the_place_of_its_key_for_its_own_shape() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock, path) = clocked_file(&dir);
+    let (old_exec, _old) = published(&mut rt, "capped").await;
+    let next = blocked_run(&mut rt, "capped").await;
+
+    for _ in 0..60 {
+        clock.advance(REMOTE_PUBLISH_HOLD_MS);
+        assert_eq!(
+            rt.publish_remote_tasks(16).unwrap(),
+            [] as [RemoteTask; 0],
+            "busy processes add no task of the key to the market"
+        );
+    }
+    assert_eq!(task_states(&path, old_exec), ["RUNNING"]);
+    assert_eq!(task_states(&path, next), ["PENDING"]);
+}
+
+/// An old publication blocks no task of its key on another queue. The task
+/// of the other queue goes to the market once the old one passes
+/// [`REMOTE_PUBLISH_HOLD_MS`], and its admission takes the free slot. Twin
+/// of `pending_keyed_row_on_an_unpolled_queue_holds_no_slot`.
+#[tokio::test]
+async fn an_unclaimed_publication_blocks_no_task_of_its_key_on_another_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock, path) = clocked_file(&dir);
+    let (stuck_exec, stuck) = published(&mut rt, "capped").await;
+    let other = blocked_run(&mut rt, "capped_far").await;
+    assert_eq!(
+        rt.publish_remote_tasks(16).unwrap(),
+        [] as [RemoteTask; 0],
+        "a young publication holds the place of its key"
+    );
+
+    clock.advance(REMOTE_PUBLISH_HOLD_MS);
+    let tasks = rt.publish_remote_tasks(16).unwrap();
+    let names: Vec<&str> = tasks.iter().map(|task| task.name.as_str()).collect();
+    assert_eq!(names, ["capped_far"], "the other queue gets its task");
+    let admitted = rt.admit_remote_start(&tasks[0].key(), "").unwrap();
+    assert!(
+        matches!(admitted, RemoteAdmit::Admitted(_)),
+        "the unclaimed task holds no slot: {admitted:?}"
+    );
+    let result = run_remote(&tasks[0], "worker-b").await;
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+    ends_with(&mut rt, other, "ran 1").await;
+    assert_eq!(task_states(&path, stuck_exec), ["RUNNING"]);
+    assert_eq!(stuck.queue, "remote");
+}
+
+/// An old publication gives way to a task of its key on the same queue with
+/// other `requires`. No process may meet the labels of the old task, and a
+/// process may still take the new one. A Postgres worker also claims past a
+/// row whose labels it does not meet. The admission still binds the cap.
+/// Twin of `pending_keyed_row_that_no_worker_meets_holds_no_slot`.
+#[tokio::test]
+async fn a_stale_publication_gives_way_to_the_next_task_of_its_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock, path) = clocked_file(&dir);
+    let (stuck_exec, stuck) = published(&mut rt, "capped_gpu").await;
+    let next = blocked_run(&mut rt, "capped").await;
+    assert_eq!(
+        rt.publish_remote_tasks(16).unwrap(),
+        [] as [RemoteTask; 0],
+        "a fresh publication keeps the place of its key"
+    );
+
+    clock.advance(REMOTE_PUBLISH_HOLD_MS);
+    let tasks = rt.publish_remote_tasks(16).unwrap();
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    assert_eq!(tasks[0].exec_id, next);
+    assert_eq!(stuck.queue, tasks[0].queue, "both wait on one queue");
+    let admitted = rt.admit_remote_start(&tasks[0].key(), "").unwrap();
+    assert!(matches!(admitted, RemoteAdmit::Admitted(_)), "{admitted:?}");
+    assert_eq!(
+        rt.admit_remote_start(&stuck.key(), "").unwrap(),
+        RemoteAdmit::Withdrawn,
+        "the admission binds the cap"
+    );
+    assert_eq!(task_states(&path, stuck_exec), ["PENDING"]);
+}
+
+/// An old publication gives way to a task of its key whose run has another
+/// build. No live process may have the build of the old run, and a process
+/// may still take the new task. A Postgres claim also passes over a row
+/// with no eligible build. Twin of
+/// `pending_keyed_row_that_no_worker_meets_holds_no_slot`.
+#[tokio::test]
+async fn an_old_publication_of_another_run_build_gives_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock, path) = clocked_file(&dir);
+    let (old_exec, _old) = published(&mut rt, "capped").await;
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute(
+        "UPDATE harvest_executions SET assigned_build_id = 'v-retired' WHERE exec_id = ?1",
+        [old_exec.to_string()],
+    )
+    .unwrap();
+    let next = blocked_run(&mut rt, "capped").await;
+
+    clock.advance(REMOTE_PUBLISH_HOLD_MS);
+    let tasks = rt.publish_remote_tasks(16).unwrap();
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    assert_eq!(tasks[0].exec_id, next);
 }
 
 /// An inline attempt in flight holds the slot of its key. A remote claim

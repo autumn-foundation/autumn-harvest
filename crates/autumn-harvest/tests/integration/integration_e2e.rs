@@ -11510,6 +11510,62 @@ async fn pending_keyed_row_on_an_unpolled_queue_holds_no_slot() {
     assert!(blocked.is_none(), "the running row holds the one slot");
 }
 
+/// A `PENDING` row of a key whose labels no worker meets holds no slot. A
+/// worker on the same queue claims the next row of the key, and that row
+/// then holds the one slot. Twin of the `SQLite`
+/// `remote_tasks::a_stale_publication_gives_way_to_the_next_task_of_its_key`.
+#[tokio::test]
+async fn pending_keyed_row_that_no_worker_meets_holds_no_slot() {
+    const KEY: &str = "tenant:unmet";
+    let (database_url, _container) = setup_test_database_url().await;
+    let mut conn = <AsyncPgConnection as diesel_async::AsyncConnection>::establish(&database_url)
+        .await
+        .expect("connect to test DB");
+    let mut gpu = EnqueueParams::new("default", TaskType::Activity, serde_json::json!({}));
+    gpu.activity_name = Some("gpu_step".into());
+    gpu.concurrency_key = Some(KEY.to_owned());
+    gpu.max_concurrent = Some(1);
+    gpu.scheduled_at = Timestamp::now() - jiff::SignedDuration::from_secs(2);
+    let requirements = vec![autumn_harvest::eligibility::Requirement::Exact {
+        key: "gpu".to_owned(),
+        value: "true".to_owned(),
+    }];
+    gpu.required_capabilities = Some(serde_json::to_value(&requirements).unwrap());
+    let gpu_id = queue::enqueue(&mut conn, &gpu)
+        .await
+        .expect("enqueue gpu row");
+    enqueue_keyed_activity(&mut conn, "default", "plain_step", KEY).await;
+    let queues = vec!["default".to_owned()];
+    autumn_harvest::workers::register_worker(
+        &mut conn,
+        "worker-plain",
+        &queues,
+        &[0],
+        4,
+        "localhost",
+        None,
+        "v1",
+        None,
+        &std::collections::HashMap::new(),
+        0,
+        &[],
+    )
+    .await
+    .expect("register worker");
+
+    let task = queue::claim_task(&mut conn, &queues, "worker-plain", "v1", None, &[], &[])
+        .await
+        .expect("claim query")
+        .expect("the row with unmet labels holds no slot");
+    assert_eq!(task.activity_name.as_deref(), Some("plain_step"));
+    assert_ne!(task.id, gpu_id);
+
+    let full = queue::claim_task(&mut conn, &queues, "worker-plain", "v1", None, &[], &[])
+        .await
+        .expect("claim query");
+    assert!(full.is_none(), "the running row holds the one slot");
+}
+
 /// A claim that goes back unstarted frees its slot, and the next claim of
 /// the key takes it. Twin of the `SQLite`
 /// `remote_tasks::a_returned_claim_frees_its_key_and_an_admitted_one_survives_a_restart`.

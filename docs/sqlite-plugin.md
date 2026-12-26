@@ -537,7 +537,12 @@ directory `app.harvest-slots`.
   its pauses, its compat pairs, its rate limit and its concurrency key. A
   task of a key holds a slot only from its admission, as a Postgres row
   holds one only from its claim. A full key gives the claim back with no
-  crash strike, and the task waits in its file until a slot frees. An
+  crash strike, and the task waits in its file until a slot frees. The
+  publish puts at most the cap of a key in the market for each queue,
+  activity, `requires` and run build. Busy processes add no task of a key.
+  A publication of another such shape blocks no publish after ten
+  seconds. So a task that no process can take never blocks a task of its
+  key that another process can run. An
   admission that loses its row to an unclaim holds no slot either. The
   next sync takes it back in the file, with its rate token. The body sees the LLM
   budget of its run, writes its ledger rows and runs in the scope of its

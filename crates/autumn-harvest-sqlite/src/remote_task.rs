@@ -34,6 +34,22 @@ use std::collections::HashMap;
 use crate::error::{SqliteError, SqliteResult};
 use crate::queue::{ClaimRow, ClaimedTask, claimed_task, read_claim_row};
 
+/// How long a published task of a concurrency key holds the place of its
+/// key against a task of another shape, in milliseconds.
+///
+/// The shape of a task is its queue, its activity, its `requires` and the
+/// build of its run. A publication always holds its place against a task
+/// of its own shape. A process that can take one task of a shape can take
+/// each one. So an unclaimed task of the shape shows busy or absent
+/// processes, and one more task of the shape only waits too.
+///
+/// Against a task of another shape, a publication holds its place only for
+/// this long. Its processes can be busy, or no process can take it. The
+/// publish cannot tell the two apart. So after the hold, a task of another
+/// shape goes to the market too. Each shape puts at most the cap of a key
+/// in the market. The admission still binds the cap across all shapes.
+pub const REMOTE_PUBLISH_HOLD_MS: i64 = 10_000;
+
 /// The fence of one remote claim.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RemoteKey {

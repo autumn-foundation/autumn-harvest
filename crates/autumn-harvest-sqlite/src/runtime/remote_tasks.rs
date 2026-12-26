@@ -42,14 +42,17 @@ impl SqliteRuntime {
     /// Each task passes the readiness steps of an inline claim first. A
     /// task past its start or total deadline times out here. The freeze
     /// resolves its defaults. A full concurrency key leaves it `PENDING`.
-    /// Here the key counts its running tasks and each published task that
-    /// waits for an admission
-    /// ([`running_or_published_with_key`](dispatch::running_or_published_with_key)).
-    /// So the market holds at most the cap of a key. A published task still
-    /// holds no slot against an inline start until its admission. The
-    /// publish then marks it `RUNNING` with its publish time. Session
-    /// tasks never leave this runtime. With no served list, nothing is
-    /// published.
+    /// Here the key counts its started tasks, and each publication of the
+    /// key that waits for an admission
+    /// ([`publish_load_of_key`](dispatch::publish_load_of_key)). A
+    /// publication of another queue, activity, `requires` or run build
+    /// stops counting after
+    /// [`REMOTE_PUBLISH_HOLD_MS`](crate::REMOTE_PUBLISH_HOLD_MS). So the
+    /// market holds at most the cap of a key for each such shape. A
+    /// published task still holds no slot against an inline start until
+    /// its admission. The publish then marks it `RUNNING` with its publish
+    /// time. Session tasks never leave this runtime. With no served list,
+    /// nothing is published.
     ///
     /// The publish takes no rate token. Each gate whose state lives in this
     /// file runs again when a serving process claims the task, in
@@ -525,15 +528,22 @@ impl Publisher<'_> {
             worker::finalize_timeout_within_tx(tx, exec, &task, bound)?;
             return Ok(None);
         }
-        // The publish also counts the published tasks of the key that wait
-        // for an admission. So one pass never fills the market with a backlog
+        // The publish also counts the publications of the key that wait for
+        // an admission. So one pass never fills the market with a backlog
         // that the admission then withdraws.
         if let (Some(key), Some(cap)) = (
             task.dispatch.concurrency_key.as_deref(),
             task.dispatch.concurrency_cap,
-        ) && dispatch::running_or_published_with_key(tx, key)? >= i64::from(cap)
-        {
-            return Ok(None);
+        ) {
+            let shape = dispatch::KeyShape {
+                queue: &task.queue,
+                name: &task.name,
+                requires: task.dispatch.required_capabilities.as_deref(),
+                exec,
+            };
+            if dispatch::publish_load_of_key(tx, key, &shape, now)? >= i64::from(cap) {
+                return Ok(None);
+            }
         }
         let mut unlabelled = task.clone();
         unlabelled.dispatch.required_capabilities = None;
