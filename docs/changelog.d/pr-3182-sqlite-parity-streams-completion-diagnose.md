@@ -2861,6 +2861,20 @@ until the resume. The SQLite tests are in `remote_decision_concurrency.rs`.
 The Postgres twins are `two_workflow_tasks_of_one_key_never_run_at_once`
 and `a_paused_run_holds_no_slot_after_its_task`.
 
+The SQLite decision slot of a concurrency key now counts at the claim, as
+a Postgres claim counts the claimed workflow tasks of its key. Before, a
+pending decision that no decider could claim blocked each other run of
+its key. A returned claim kept its slot, and a restarted driver could run
+a keyed cycle before it adopted a claimed decision of the key. Now a
+pending row and a returned claim hold no slot. The claim of a keyed
+decision waits until the driver admits it, and a full key drops the
+decision until a slot frees. A restarted driver runs no keyed cycle before
+its first market sync. The SQLite tests are in
+`remote_decision_concurrency.rs` and the plugin `decision_slot_tests.rs`.
+The Postgres twins are the new `a_pending_task_blocks_no_claim_of_its_key`,
+`a_lost_lease_frees_the_key` and
+`two_workflow_tasks_of_one_key_never_run_at_once`.
+
 A stop of a SQLite serving process no longer drops a database call in
 flight. A dropped `SyncConnectionWrapper` call panics on a current-thread
 runtime, and on a multi-thread runtime it blocks a worker thread. The

@@ -24,7 +24,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use autumn_harvest::ParentClosePolicy;
 use autumn_harvest::prelude::*;
 use autumn_harvest_sqlite::{
-    ExecutionOutcome, RemoteDecision, RunState, SqliteError, SqliteRuntime, StartOptions,
+    DecisionAdmit, ExecutionOutcome, RemoteDecision, RunState, SqliteError, SqliteRuntime,
+    StartOptions,
 };
 use serde_json::{Value, json};
 
@@ -90,6 +91,15 @@ fn register(rt: &mut SqliteRuntime) {
 /// market.
 fn driver() -> SqliteRuntime {
     let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    register(&mut rt);
+    rt.set_served_queues(Some(vec!["default".to_owned()]));
+    rt.set_decision_market(true);
+    rt
+}
+
+/// The driver of the file `path`, as [`driver`] configures it.
+fn file_driver(path: &std::path::Path) -> SqliteRuntime {
+    let mut rt = SqliteRuntime::open(path).unwrap();
     register(&mut rt);
     rt.set_served_queues(Some(vec!["default".to_owned()]));
     rt.set_decision_market(true);
@@ -439,5 +449,151 @@ async fn a_held_verdict_of_a_paused_run_frees_the_slot() {
         runs_of(&after_pause),
         HashSet::from([second]),
         "the held verdict frees the slot"
+    );
+}
+
+// A restarted driver knows no claimed decision of its runs until its first
+// market sync adopts them. Until then an inline cycle of a key waits. The
+// adopted decision then holds its slot until its verdict settles. Postgres
+// twin: `two_workflow_tasks_of_one_key_never_run_at_once`. The claimed task
+// row holds the slot there, whichever worker restarts.
+#[tokio::test]
+async fn a_restarted_driver_admits_no_run_of_the_key_before_it_adopts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("restart.db");
+    let mut first = file_driver(&path);
+    let remote = start_far(&mut first, "r", 1);
+    let published = pass(&mut first).await;
+    let claimed = decision_of(&published, remote);
+    assert!(claimed.slot_admission, "{claimed:?}");
+    assert_eq!(
+        first.admit_remote_decision(&claimed.key()).unwrap(),
+        DecisionAdmit::Admitted
+    );
+    drop(first);
+
+    let mut rt = file_driver(&path);
+    rt.expect_decision_adoption();
+    let inline = rt
+        .start_workflow("keyed_inline", json!({ "doc": "r" }))
+        .unwrap();
+    let state = rt.run_until_blocked(inline).await.unwrap();
+    assert!(
+        matches!(state, RunState::WaitingDelivery),
+        "the inline cycle waits for the first market sync: {state:?}"
+    );
+    assert!(rt.adopt_remote_decision(claimed.clone(), None).unwrap());
+    assert!(rt.decision_market_synced(&[]), "the sync ends the wait");
+    let state = rt.run_until_blocked(inline).await.unwrap();
+    assert!(
+        matches!(state, RunState::WaitingDelivery),
+        "the adopted decision holds the slot: {state:?}"
+    );
+    assert!(is_open(&rt, inline), "the inline run ran no cycle");
+
+    let mut far = decider("decider-1");
+    let verdict = far.decide_remote(&claimed).await;
+    assert!(rt.apply_remote_decision(verdict).await.unwrap());
+    one_at_a_time(&mut rt, &mut far, &[remote]).await;
+    let state = rt.run_until_blocked(inline).await.unwrap();
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == &json!({ "doc": "r" })),
+        "{state:?}"
+    );
+    let history = rt.load_history(remote).unwrap();
+    assert_replays("keyed_local", keyed_local_info().handler, history).await;
+}
+
+// A pending decision that no decider claims holds no slot once the market
+// reports its row unclaimed. Another run of the key then publishes, and its
+// claim takes the slot. A claim of the first decision then finds the key
+// full, so the driver drops that decision until the slot frees. Postgres
+// twin: `a_pending_task_blocks_no_claim_of_its_key`.
+#[tokio::test]
+async fn an_unclaimed_decision_blocks_no_other_run_of_its_key() {
+    let mut rt = driver();
+    let mut far = decider("decider-1");
+    let a = start_far(&mut rt, "u", 1);
+    let first_pass = pass(&mut rt).await;
+    let stuck = decision_of(&first_pass, a);
+    assert!(stuck.slot_admission, "{stuck:?}");
+    let b = start_far(&mut rt, "u", 2);
+    assert!(
+        !runs_of(&pass(&mut rt).await).contains(&b),
+        "a decision that the market did not report holds the slot"
+    );
+
+    // The market reports the row of `a` as still pending.
+    assert!(rt.decision_market_synced(&[stuck.key()]));
+    let second_pass = pass(&mut rt).await;
+    let claimable = decision_of(&second_pass, b);
+    assert!(claimable.slot_admission, "{claimable:?}");
+    assert_eq!(
+        rt.admit_remote_decision(&claimable.key()).unwrap(),
+        DecisionAdmit::Admitted
+    );
+
+    // The limit holds at the claim.
+    assert_eq!(
+        rt.admit_remote_decision(&stuck.key()).unwrap(),
+        DecisionAdmit::Full
+    );
+    assert!(
+        !rt.remote_decision_waits(&stuck.decision_id),
+        "the driver drops the refused decision"
+    );
+    let inline = rt
+        .start_workflow("keyed_inline", json!({ "doc": "u" }))
+        .unwrap();
+    let state = rt.run_until_blocked(inline).await.unwrap();
+    assert!(
+        matches!(state, RunState::WaitingDelivery),
+        "the admitted claim holds the slot: {state:?}"
+    );
+
+    let verdict = far.decide_remote(&claimable).await;
+    assert!(rt.apply_remote_decision(verdict).await.unwrap());
+    one_at_a_time(&mut rt, &mut far, &[a, b]).await;
+    for exec in [a, b] {
+        let history = rt.load_history(exec).unwrap();
+        assert_replays("keyed_local", keyed_local_info().handler, history).await;
+    }
+}
+
+// A returned claim frees its slot until the next claim. Another run of the
+// key then publishes, and the first claim of the two takes the slot. A
+// Postgres task whose lease ends goes back to `PENDING` and no longer
+// counts. Twin: `a_lost_lease_frees_the_key`.
+#[tokio::test]
+async fn a_returned_claim_frees_the_slot() {
+    let mut rt = driver();
+    let a = start_far(&mut rt, "t", 1);
+    let b = start_far(&mut rt, "t", 2);
+    let first_pass = pass(&mut rt).await;
+    assert_eq!(first_pass.len(), 1, "{:?}", runs_of(&first_pass));
+    let lost = first_pass[0].clone();
+    let waiter = if lost.exec_id == a { b } else { a };
+    assert_eq!(
+        rt.admit_remote_decision(&lost.key()).unwrap(),
+        DecisionAdmit::Admitted
+    );
+
+    // The sweep returned the claim of a dead decider.
+    assert!(rt.return_remote_decision(&lost.key()));
+    let after = pass(&mut rt).await;
+    assert_eq!(
+        runs_of(&after),
+        HashSet::from([lost.exec_id, waiter]),
+        "the returned decision publishes again, and the slot is free"
+    );
+    let next = decision_of(&after, waiter);
+    assert_eq!(
+        rt.admit_remote_decision(&next.key()).unwrap(),
+        DecisionAdmit::Admitted
+    );
+    assert_eq!(
+        rt.admit_remote_decision(&lost.key()).unwrap(),
+        DecisionAdmit::Full,
+        "the new claim holds the one slot"
     );
 }

@@ -2139,6 +2139,15 @@ reads merge the files and name the diverged queues and pairs.
   go. A row of a closed run goes. Postgres differs: a failed commit of a
   workflow task completion leaves the task to its lease, and the next
   claim runs the local body again.
+- The claim of a decision of a run with a concurrency key waits for the
+  driver of its file. The driver admits it while the key has a free slot,
+  as a Postgres claim counts the claimed workflow tasks of the key. At a
+  full key, the driver drops the decision and the row goes. The run
+  publishes again once a slot frees. A pending row and a returned claim
+  hold no slot, as a Postgres task in `PENDING` holds none. A restarted
+  driver runs no keyed cycle before its first sync adopts the claimed rows
+  of its file. A decider of an older build does not wait for the
+  admission, so mix builds only while no run uses a concurrency key.
 - A decision runs in the fleet scope of the file of its run. So a local
   activity of a remote cycle sees its tenant or slot through
   `HarvestTenant::current()`, as an inline one does.

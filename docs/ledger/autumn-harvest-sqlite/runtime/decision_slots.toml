@@ -6,3 +6,10 @@ backend = ["sqlite"]
 kind = ["read"]
 tables = ["harvest_executions"]
 measured = "unmeasured"
+
+["SqliteRuntime::slot_limit"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions"]
+measured = "unmeasured"

@@ -1259,6 +1259,11 @@ impl Driver {
                 .or_else(|| registry.served_queues.clone()),
         );
         runtime.set_decision_market(market.is_some());
+        // The first market sync adopts the claimed decisions of the file.
+        // Until then a keyed run of this driver waits.
+        if market.is_some() {
+            runtime.expect_decision_adoption();
+        }
         runtime.set_worker_build(registry.worker_build.clone());
         runtime
             .set_worker_labels(registry.worker_labels.clone())

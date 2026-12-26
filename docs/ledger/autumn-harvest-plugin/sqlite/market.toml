@@ -142,7 +142,7 @@ kind = ["write"]
 tables = ["harvest_fleet_tasks"]
 measured = "unmeasured"
 
-["Market::admission_of"]
+["Market::admission_at"]
 driver = "per_task"
 backend = ["postgres", "sqlite"]
 kind = ["read"]

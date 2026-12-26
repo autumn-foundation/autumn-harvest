@@ -12,7 +12,9 @@
 //!    [`remote_wire`](crate::remote_wire) describes.
 //! 2. A serving process runs the cycle with the core executor, through
 //!    [`decide_remote`](crate::SqliteRuntime::decide_remote). It posts a
-//!    [`RemoteVerdict`] with the outcome and the command batch.
+//!    [`RemoteVerdict`] with the outcome and the command batch. A claim of
+//!    a run with a concurrency key first waits for a slot of the key, see
+//!    [`admit_remote_decision`](crate::SqliteRuntime::admit_remote_decision).
 //! 3. [`apply_remote_decision`](crate::SqliteRuntime::apply_remote_decision)
 //!    settles the batch as a local cycle would. It does so only when the
 //!    tail seq and the planned events of the run still match the decision.
@@ -162,6 +164,26 @@ pub struct RemoteDecision {
     /// none.
     #[serde(default)]
     pub triggers: Vec<autumn_harvest::completion_trigger::CompletionTriggerView>,
+    /// Whether a claim of this decision waits for a slot of the concurrency
+    /// key of its run, see
+    /// [`SqliteRuntime::admit_remote_decision`](crate::SqliteRuntime::admit_remote_decision).
+    /// The claimant decides only after the driver admits the claim. A
+    /// publish from an older process has `false`.
+    #[serde(default)]
+    pub slot_admission: bool,
+}
+
+/// The answer of the driver to a claim of a decision that waits for a slot
+/// of its concurrency key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecisionAdmit {
+    /// The decision holds a slot of its key. Its claimant decides it.
+    Admitted,
+    /// The key has no free slot. The driver drops the decision, so the
+    /// market deletes its row. The run publishes again once a slot frees.
+    Full,
+    /// The decision no longer waits. The market deletes its row.
+    Gone,
 }
 
 /// A local activity whose body a decision runs.

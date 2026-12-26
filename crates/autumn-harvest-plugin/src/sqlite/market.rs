@@ -47,6 +47,11 @@
 //!   claimed or posted decision row of a restarted driver is adopted, so
 //!   the driver publishes no fresh decision of that tail. So a local body
 //!   that a claimant ran never runs again.
+//! - A claim of a decision of a run with a concurrency key waits for its
+//!   driver, as a claimed activity row does. The driver admits the claim
+//!   while the key has a free slot. At a full key, it drops the decision,
+//!   and the row goes. A pending row holds no slot, as a Postgres `PENDING`
+//!   task does. A decision with no key gets its admission at the publish.
 //! - Each commit on the control database wakes the drivers with remote
 //!   tasks, and each serving process. The poll interval stays the floor.
 //! - The sync times out a remote task past a deadline, as the Postgres
@@ -74,8 +79,8 @@ use autumn_harvest::payload_codec::PayloadCodecs;
 use autumn_harvest::poison_pill::{OrphanClaim, OrphanWitness, ReclaimAction, quarantine_decision};
 use autumn_harvest_sqlite::remote_wire;
 use autumn_harvest_sqlite::{
-    ContextFn, RemoteAdmission, RemoteAdmit, RemoteDecision, RemoteKey, RemoteResult,
-    RemoteRunning, RemoteTask, RemoteVerdict, SqliteError, SqliteRuntime,
+    ContextFn, DecisionAdmit, RemoteAdmission, RemoteAdmit, RemoteDecision, RemoteKey,
+    RemoteResult, RemoteRunning, RemoteTask, RemoteVerdict, SqliteError, SqliteRuntime,
 };
 use autumn_web::db::RuntimeConnection;
 use diesel::sql_types::{BigInt, Integer, Nullable, Text};
@@ -182,15 +187,15 @@ const EXEC_INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS idx_harvest_fleet_tasks
 /// its crash strikes. A new attempt starts at none.
 const PUBLISH_SQL: &str = "INSERT INTO harvest_fleet_tasks \
      (target_key, task_id, attempt, reclaims, name, queue, kind, task, builds, exec_id, requires, \
-      state, posted_at, updated_at) \
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?) \
+      admission, state, posted_at, updated_at) \
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?) \
      ON CONFLICT (target_key, task_id) DO UPDATE SET \
       crash_strikes = CASE WHEN harvest_fleet_tasks.attempt = excluded.attempt \
                       THEN harvest_fleet_tasks.crash_strikes ELSE 0 END, \
       attempt = excluded.attempt, reclaims = excluded.reclaims, name = excluded.name, \
       queue = excluded.queue, kind = excluded.kind, task = excluded.task, state = 'PENDING', \
       builds = excluded.builds, exec_id = excluded.exec_id, requires = excluded.requires, \
-      claimant = NULL, claimed_at = NULL, claimant_build = NULL, admission = NULL, \
+      claimant = NULL, claimed_at = NULL, claimant_build = NULL, admission = excluded.admission, \
       heartbeat = NULL, result = NULL, error = NULL, progress = NULL, \
       posted_at = excluded.posted_at, updated_at = excluded.updated_at";
 
@@ -206,7 +211,7 @@ const RUNNING_SQL: &str = "SELECT target_key, task_id, attempt, reclaims, kind, 
 
 /// The decision rows of one file that a driver can adopt: pending, claimed
 /// or posted. A claim can take a pending row at any time.
-const CLAIMED_DECISIONS_SQL: &str = "SELECT task_id FROM harvest_fleet_tasks \
+const CLAIMED_DECISIONS_SQL: &str = "SELECT task_id, state, admission FROM harvest_fleet_tasks \
      WHERE target_key = ? AND kind = 'decision' AND state IN ('PENDING', 'RUNNING', 'DONE')";
 
 /// The published task of one decision row.
@@ -214,10 +219,14 @@ const DECISION_TASK_SQL: &str = "SELECT task FROM harvest_fleet_tasks \
      WHERE target_key = ? AND task_id = ? AND kind = 'decision'";
 
 /// The files whose rows wait for their driver: a settled row, or a claimed
-/// activity row that waits for its admission.
+/// row that waits for its admission.
 const SETTLED_KEYS_SQL: &str = "SELECT DISTINCT target_key FROM harvest_fleet_tasks \
      WHERE state IN ('DONE', 'RETURNED', 'QUARANTINED') \
-     OR (state = 'RUNNING' AND kind = 'activity' AND admission IS NULL)";
+     OR (state = 'RUNNING' AND admission IS NULL)";
+
+/// The admission of a decision that holds a slot of its key, or that needs
+/// none. A decider reads only whether the row has one.
+const DECISION_ADMITTED: &str = "true";
 
 /// The fence of a claim: file, task, attempt, reclaims, claimant, `RUNNING`.
 const FENCE: &str = "target_key = ? AND task_id = ? AND attempt = ? AND reclaims = ? \
@@ -307,6 +316,13 @@ impl Row {
         self.kind == ACTIVITY && self.state == "RUNNING" && self.admission.is_none()
     }
 
+    /// Whether this row is a claimed decision that waits for a slot of the
+    /// concurrency key of its run. Its claimant decides nothing before the
+    /// admission.
+    fn waits_for_slot(&self) -> bool {
+        self.kind == DECISION && self.state == "RUNNING" && self.admission.is_none()
+    }
+
     /// The fence of this row in its file.
     fn key(&self) -> RemoteKey {
         RemoteKey {
@@ -375,11 +391,25 @@ struct KeyRow {
     target_key: String,
 }
 
-/// The task id of a row.
+/// One decision row that a driver can adopt.
 #[derive(diesel::QueryableByName)]
-struct TaskIdRow {
+struct ClaimedDecisionRow {
     #[diesel(sql_type = Text)]
     task_id: String,
+    #[diesel(sql_type = Text)]
+    state: String,
+    #[diesel(sql_type = Nullable<Text>)]
+    admission: Option<String>,
+}
+
+impl ClaimedDecisionRow {
+    /// Whether `decision` of this row holds a slot of its key: its verdict
+    /// is posted, or its claimant decides it. A claim of a decision that
+    /// waits for its admission holds no slot before the admission.
+    fn holds_slot(&self, decision: &RemoteDecision) -> bool {
+        let deciding = self.admission.is_some() || !decision.slot_admission;
+        self.state == "DONE" || (self.state == "RUNNING" && deciding)
+    }
 }
 
 /// The published task of a row.
@@ -471,6 +501,9 @@ struct Published<'a> {
     exec: String,
     /// The frozen `requires` expression of an activity, if any.
     requires: Option<String>,
+    /// The admission at the publish. Only a decision with no concurrency
+    /// key has one.
+    admission: Option<&'static str>,
 }
 
 /// The builds of a published row as a JSON array. `None` lets each build
@@ -844,7 +877,9 @@ impl Market {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&key);
         let idle = published.is_empty() && decisions.is_empty() && running.is_empty();
-        if idle && !was_active && !fresh_driver && !dirty {
+        // A driver that waits for its first adoption syncs until one ends.
+        let adopting = runtime.awaits_decision_adoption();
+        if idle && !was_active && !fresh_driver && !dirty && !adopting {
             return;
         }
         self.syncing
@@ -917,6 +952,20 @@ impl Market {
             }
         }
         let rows = self.rows_of(key).await?;
+        // The adoption ended, and each pending decision row gives back the
+        // slot of its decision. A run that can move then gets a pass.
+        let pending: Vec<RemoteKey> = rows
+            .iter()
+            .filter(|row| row.kind == DECISION && row.state == "PENDING")
+            .map(Row::key)
+            .collect();
+        let synced = ask_on(own, move |runtime| {
+            Ok(runtime.decision_market_synced(&pending))
+        })
+        .await;
+        if synced == Some(true) {
+            poke(own);
+        }
         let now = now_ms();
         let by_task: HashMap<&str, &Row> =
             rows.iter().map(|row| (row.task_id.as_str(), row)).collect();
@@ -939,6 +988,7 @@ impl Market {
                     self.expire(row, own).await?;
                 }
                 Some(row) if row.state == "PENDING" => self.refresh_builds(row, remote).await?,
+                Some(row) if row.waits_for_slot() => self.admit_decision(row, own).await?,
                 Some(row) if row.kind == DECISION && row.state == "RUNNING" => {
                     self.watch_decision(row, own).await?;
                 }
@@ -1033,6 +1083,10 @@ impl Market {
     /// went. So of the rows of one run, only the last published one can
     /// wait. The older rows are not adopted. Each row that the driver does
     /// not adopt goes at the end of the sync.
+    ///
+    /// An adopted decision holds a slot of its key when its claim was
+    /// admitted or its verdict is posted. Any other claim of it waits for a
+    /// new admission.
     async fn adopt_decisions<'f>(
         &self,
         key: &str,
@@ -1045,23 +1099,24 @@ impl Market {
             .iter()
             .map(|remote| remote.key.task_id.as_str())
             .collect();
-        let mut last: HashMap<autumn_harvest::ExecutionId, (String, RemoteDecision)> =
+        let mut last: HashMap<autumn_harvest::ExecutionId, (String, RemoteDecision, bool)> =
             HashMap::new();
-        for task_id in self.claimed_decisions(key).await? {
-            if held.contains(task_id.as_str()) {
+        for row in self.claimed_decisions(key).await? {
+            if held.contains(row.task_id.as_str()) {
                 continue;
             }
-            let Some(decision) = self.decision_of(key, &task_id).await? else {
+            let Some(decision) = self.decision_of(key, &row.task_id).await? else {
                 continue;
             };
             let newer = last
                 .get(&decision.exec_id)
-                .is_none_or(|(_, seen)| decision.published_at > seen.published_at);
+                .is_none_or(|(_, seen, _)| decision.published_at > seen.published_at);
             if newer {
-                last.insert(decision.exec_id, (task_id, decision));
+                let holds = row.holds_slot(&decision);
+                last.insert(decision.exec_id, (row.task_id, decision, holds));
             }
         }
-        for (task_id, decision) in last.into_values() {
+        for (task_id, decision, holds) in last.into_values() {
             let unpublished = fresh
                 .decisions
                 .iter()
@@ -1069,7 +1124,7 @@ impl Market {
                 .map(|other| other.decision_id.as_str());
             let replaced = unpublished.map(ToOwned::to_owned);
             let taken = run_on(own, move |runtime| {
-                runtime.adopt_remote_decision(decision, replaced.as_deref())
+                runtime.adopt_remote_decision_with_slot(decision, replaced.as_deref(), holds)
             })
             .await;
             if taken == Some(true) {
@@ -1107,6 +1162,28 @@ impl Market {
                 self.record_admission(row, text).await
             }
             RemoteAdmit::Withdrawn | RemoteAdmit::Settled => self.delete(row).await,
+        }
+    }
+
+    /// Admit the claimed decision `row` to a slot of the concurrency key of
+    /// its run, through the driver `own`.
+    ///
+    /// An admitted claim gets its admission, and its claimant decides it. A
+    /// full key drops the decision in the driver, so the row goes. The
+    /// claimant then reads no row, and claims other work.
+    async fn admit_decision(
+        &self,
+        row: &Row,
+        own: &mpsc::WeakSender<Command>,
+    ) -> Result<(), String> {
+        let key = row.key();
+        match ask_on(own, move |runtime| runtime.admit_remote_decision(&key)).await {
+            Some(DecisionAdmit::Admitted) => {
+                self.record_admission(row, DECISION_ADMITTED.to_owned())
+                    .await
+            }
+            Some(DecisionAdmit::Full | DecisionAdmit::Gone) => self.delete(row).await,
+            None => Ok(()),
         }
     }
 
@@ -1340,6 +1417,7 @@ impl Market {
             builds: builds_json(task.builds.as_deref())?,
             exec: task.exec_id.to_string(),
             requires: task.required_capabilities.clone(),
+            admission: None,
         };
         self.publish_row(row).await
     }
@@ -1358,6 +1436,7 @@ impl Market {
             builds: builds_json(decision.builds.as_deref())?,
             exec: decision.exec_id.to_string(),
             requires: None,
+            admission: (!decision.slot_admission).then_some(DECISION_ADMITTED),
         };
         self.publish_row(row).await
     }
@@ -1379,6 +1458,7 @@ impl Market {
             .bind::<Nullable<Text>, _>(row.builds)
             .bind::<Text, _>(row.exec)
             .bind::<Nullable<Text>, _>(row.requires)
+            .bind::<Nullable<Text>, _>(row.admission)
             .bind::<BigInt, _>(now)
             .bind::<BigInt, _>(now)
             .execute(&mut conn)
@@ -1387,17 +1467,15 @@ impl Market {
         Ok(())
     }
 
-    /// The ids of the claimed and the posted decision rows of the file
-    /// `key`.
-    async fn claimed_decisions(&self, key: &str) -> Result<Vec<String>, String> {
+    /// The pending, claimed and posted decision rows of the file `key`.
+    async fn claimed_decisions(&self, key: &str) -> Result<Vec<ClaimedDecisionRow>, String> {
         let mut conn = self.conn().await?;
-        let rows: Vec<TaskIdRow> = diesel::sql_query(CLAIMED_DECISIONS_SQL)
+        diesel::sql_query(CLAIMED_DECISIONS_SQL)
             .into_boxed::<autumn_web::db::RuntimeBackend>()
             .bind::<Text, _>(key.to_owned())
             .load(&mut conn)
             .await
-            .map_err(|error| format!("task market read: {error}"))?;
-        Ok(rows.into_iter().map(|row| row.task_id).collect())
+            .map_err(|error| format!("task market read: {error}"))
     }
 
     /// The published decision of the row `task_id` of the file `key`.
@@ -1604,8 +1682,8 @@ impl Market {
         let now = now_ms();
         let rows: Vec<ClaimedRow> = diesel::sql_query(format!(
             "UPDATE harvest_fleet_tasks SET state = 'RUNNING', claimant = ?, claimed_at = ?, \
-             claimant_build = ?, admission = NULL, heartbeat = NULL, progress = NULL, \
-             updated_at = ? \
+             claimant_build = ?, admission = CASE WHEN kind = 'decision' THEN admission END, \
+             heartbeat = NULL, progress = NULL, updated_at = ? \
              WHERE target_key = ? AND task_id = ? AND state = 'PENDING' AND {ELIGIBLE} \
              RETURNING target_key, task"
         ))
@@ -1627,10 +1705,16 @@ impl Market {
     /// longer current. `Ok(Some(None))` while the claim waits for its
     /// admission.
     async fn admission_of(&self, claim: &Claim) -> Result<Option<Option<String>>, String> {
+        self.admission_at(&claim.fence()).await
+    }
+
+    /// The admission of the claim `fence`, as [`admission_of`](Self::admission_of)
+    /// reads it.
+    async fn admission_at(&self, fence: &ClaimFence<'_>) -> Result<Option<Option<String>>, String> {
         let sql = format!("SELECT admission FROM harvest_fleet_tasks WHERE {FENCE}");
         let query = diesel::sql_query(sql).into_boxed::<autumn_web::db::RuntimeBackend>();
         let mut conn = self.conn().await?;
-        let rows: Vec<AdmissionRow> = fenced(query, &claim.fence())
+        let rows: Vec<AdmissionRow> = fenced(query, fence)
             .load(&mut conn)
             .await
             .map_err(|error| format!("task market read: {error}"))?;
@@ -2260,6 +2344,9 @@ impl Serving {
             match self.market.claim_decision(&names, &self.worker_id).await {
                 Ok(Some(claim)) => {
                     let _held = InFlight::hold(&self.market.in_flight);
+                    if !self.decision_admitted(&claim, stop).await {
+                        continue;
+                    }
                     let claim = Arc::new(claim);
                     let verdict = self.decide_beating(&mut decider, &claim, stop).await;
                     let posted = match &verdict {
@@ -2335,6 +2422,52 @@ impl Serving {
         tokio::select! {
             () = stop.cancelled() => {}
             () = self.market.releasing.cancelled() => {}
+        }
+    }
+
+    /// Wait for the driver of the file of `claim` to admit it to a slot of
+    /// the concurrency key of its run.
+    ///
+    /// A Postgres worker runs a workflow task only after its claim passed
+    /// the key gate. A decision with no key needs no admission. `false`
+    /// when the claim is gone: the key was full, or the run closed. A wait
+    /// past the grace of the market puts the claim back to `PENDING`, as
+    /// the wait of an activity admission does. A stop puts it back too. A
+    /// failed write at a stop leaves the claim to the sweep.
+    async fn decision_admitted(&self, claim: &DecisionClaim, stop: &CancellationToken) -> bool {
+        if !claim.decision.slot_admission {
+            return true;
+        }
+        let fence = claim.fence();
+        let mut wake = self.market.wake();
+        let until = Instant::now() + self.market.grace;
+        loop {
+            match self.market.admission_at(&fence).await {
+                Ok(None) => return false,
+                Ok(Some(Some(_))) => return true,
+                Ok(Some(None)) => {}
+                Err(error) => tracing::warn!(%error, "harvest-sqlite task market read failed"),
+            }
+            if Instant::now() >= until || self.stopping(stop) {
+                match self.market.unclaim(&fence).await {
+                    Ok(true) => return false,
+                    // The driver wrote the admission or took the row first.
+                    // The next read tells which.
+                    Ok(false) => continue,
+                    Err(error) => {
+                        tracing::warn!(%error, "harvest-sqlite cannot put back a decision claim");
+                        if self.stopping(stop) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            tokio::select! {
+                () = stop.cancelled() => {}
+                () = self.market.releasing.cancelled() => {}
+                () = tokio::time::sleep(POLL) => {}
+                () = wake.changed() => {}
+            }
         }
     }
 
@@ -2752,6 +2885,9 @@ mod sealed_staged_tests;
 
 #[cfg(test)]
 mod settle_retry_tests;
+
+#[cfg(test)]
+mod decision_slot_tests;
 
 #[cfg(test)]
 mod tests {
