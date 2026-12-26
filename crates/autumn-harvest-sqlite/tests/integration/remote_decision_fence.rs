@@ -17,8 +17,8 @@
 //! Postgres twin: `every_task_runs_once_under_concurrent_claims` in
 //! `crates/autumn-harvest/tests/integration/claim_concurrency_tests.rs`.
 //! A Postgres workflow task is one row, and one worker claims it. A claim
-//! takes only a `PENDING` row, so a change of the builds or of the queues
-//! of a worker cannot start a second claim of a claimed task.
+//! takes only a `PENDING` row. So a new build or queue of a worker cannot
+//! start a second claim of a claimed task.
 //! `declared_compat_allows_new_worker_to_claim_old_task` in
 //! `build_routing_tests.rs` shows that a compat pair changes only which
 //! worker may claim a pending task.
