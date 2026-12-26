@@ -211,6 +211,31 @@ async fn an_inline_target_start_takes_the_declared_values() {
     assert_eq!(row.chain_execution_timeout, chrono_of(2 * HOUR));
 }
 
+/// The worker that writes the terminal does not register the target type.
+/// Its registry has no declared values, so the inline start takes none. The
+/// SQLite twins are
+/// `remote_frozen_triggers::late::a_held_trigger_of_a_type_that_no_process_registers_starts_at_once`
+/// and `an_inline_trigger_of_a_type_the_driver_does_not_register_starts_at_once`.
+/// A SQLite remote settle defers the start instead when the decider could
+/// have frozen the values. Postgres has no such settle.
+#[tokio::test]
+async fn an_inline_target_of_a_type_the_worker_does_not_register_takes_no_declared_values() {
+    let (url, _container) = setup_test_database_url_or_env().await;
+    let (source, target) = (leaked("rd_src"), leaked("rd_tgt"));
+    let _globals = Globals::install(
+        leaked("rd_other"),
+        (Some(HOUR), Some(2 * HOUR), Some(30 * MINUTE)),
+        None,
+        (None, None),
+    )
+    .await;
+    let row = inline_target(&url, source, target).await;
+    assert_eq!(row.execution_timeout, None);
+    assert_eq!(row.chain_execution_timeout, None);
+    assert!(row.deadline_at.is_none(), "no run deadline");
+    assert!(row.sla_deadline_at.is_none(), "no SLA deadline");
+}
+
 /// AC1: the cancel seal fires a cancel trigger with the declared values of
 /// the target type. The worker that seals the run reads its own registry,
 /// as for a completed source. The SQLite twin is

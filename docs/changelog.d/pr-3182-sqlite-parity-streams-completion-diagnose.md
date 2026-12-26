@@ -3368,3 +3368,17 @@ as failures. The driver of the file alone decides a total deadline
 timeout. The new SQLite tests are in `remote_close_pause`. The Postgres
 twin `pause_tests::a_result_in_a_pause_past_the_total_deadline_is_kept`
 now asserts that the worker breaker counts no failure.
+
+A remote settle no longer starts a completion trigger target with no
+limits when the decider could have frozen them. An operator can add a
+trigger or change its target type between the publish and the settle. The
+decider then froze nothing, and a driver of an older build can lack the
+type. Such a start waits in the outbox with the new `awaits_type` mark.
+The relay backs off until the driver registers the type, then starts the
+target with its quota key, concurrency limit and run timeout. The same
+rule holds for a close that the decider did not plan, such as a history cap
+failure, when the decider registers the type. A trigger that the decision
+held, with a type that no process registers, starts at once, as on
+Postgres. The tests are in `remote_frozen_triggers::late`. The Postgres
+twin is
+`run_defaults_start_paths_tests::an_inline_target_of_a_type_the_worker_does_not_register_takes_no_declared_values`.

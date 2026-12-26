@@ -1304,7 +1304,12 @@ impl SqliteRuntime {
         // is the deadline gate, the cycle, the attempts of a stored batch and
         // the seal after an error. Each seal then finds the target that the
         // decider froze for its close.
-        let frozen = crate::frozen::FrozenRuns::of(exec, cycle.take_runs(), cycle.take_targets());
+        let held = decision
+            .triggers
+            .iter()
+            .map(|trigger| (trigger.id, trigger.target_workflow_name.clone()));
+        let frozen =
+            crate::frozen::FrozenRuns::of(exec, (cycle.take_runs(), cycle.take_targets()), held);
         self.remote_decisions.frozen = Some(frozen);
         let result = boxed(|| self.settle_remote(outstanding, cycle, &failure_now)).await;
         let applied = matches!(result, Ok(Some(_)));

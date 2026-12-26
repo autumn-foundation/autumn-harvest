@@ -1649,6 +1649,8 @@ CREATE INDEX IF NOT EXISTS idx_harvest_completion_trigger_fires_fired_at
 -- them. NULL means that the row is due at once. `tenant` is the tenant of
 -- the source run, and the target run gets it. `frozen_target_json` holds
 -- the target type that a remote verdict froze. NULL reads the registry.
+-- `awaits_type` marks a start with no frozen type and no registration of
+-- its type. The relay keeps it until the driver registers the type.
 CREATE TABLE IF NOT EXISTS harvest_completion_trigger_outbox (
     id                       TEXT    PRIMARY KEY,
     source_exec_id           TEXT    NOT NULL,
@@ -1665,7 +1667,8 @@ CREATE TABLE IF NOT EXISTS harvest_completion_trigger_outbox (
     created_at_us            INTEGER NOT NULL,
     next_attempt_at          INTEGER,
     tenant                   TEXT,
-    frozen_target_json       TEXT
+    frozen_target_json       TEXT,
+    awaits_type              INTEGER NOT NULL DEFAULT 0
 );
 -- The relay reads the due rows, the oldest first.
 CREATE INDEX IF NOT EXISTS idx_harvest_completion_trigger_outbox_next_attempt
@@ -2120,6 +2123,14 @@ fn add_frozen_target(conn: &Connection) -> SqliteResult<()> {
         "harvest_completion_trigger_outbox",
         "frozen_target_json",
         "ALTER TABLE harvest_completion_trigger_outbox ADD COLUMN frozen_target_json TEXT",
+    )?;
+    // An old row waits for no type, so its relay starts it as before.
+    add_column_if_absent(
+        conn,
+        "harvest_completion_trigger_outbox",
+        "awaits_type",
+        "ALTER TABLE harvest_completion_trigger_outbox \
+         ADD COLUMN awaits_type INTEGER NOT NULL DEFAULT 0",
     )?;
     Ok(())
 }

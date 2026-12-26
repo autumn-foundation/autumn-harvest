@@ -801,4 +801,5 @@ async fn a_frozen_target_with_no_input_digest_keeps_its_keys() {
 }
 
 mod closes;
+mod late;
 mod sealed;
