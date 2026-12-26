@@ -3306,3 +3306,12 @@ Postgres twins are `build_routing_reads_each_shard`,
 `schedule_runs_name_the_shard_of_the_schedule`,
 `workflow_count_reads_each_shard`, `paused_queues_read_each_shard` and
 `dead_letters_read_each_shard`.
+
+Both backends now test both body shapes of an activity pause and resume.
+Before, the SQLite test sent a pause with no body, and the Postgres test
+sent `{}`. The new Postgres test `an_activity_pause_and_resume_take_no_body`
+sends no body, and its SQLite twin
+`an_activity_pause_takes_an_empty_json_object` sends `{}`. The docs of both
+backends now state two SQLite gaps with their port issue, #3195:
+`load_shed` sheds no start, and a dispatched activity retries with no
+jitter.
