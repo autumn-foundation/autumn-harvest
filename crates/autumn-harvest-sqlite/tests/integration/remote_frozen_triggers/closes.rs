@@ -57,6 +57,26 @@ async fn tf_deep_source(_ctx: &WorkflowContext, input: Value) -> Result<Value, S
     Ok(value)
 }
 
+/// A local activity of [`tf_fork_source`]. A recorded fork refuses it, so
+/// it never runs here.
+#[activity(local = true)]
+async fn tf_fork_probe(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+/// A source type that runs [`tf_fork_probe`] only when its input asks for
+/// it. It returns its input.
+#[workflow]
+async fn tf_fork_source(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    if input["local"] == json!(true) {
+        let _: i64 = ctx
+            .execute_local_activity(&tf_fork_probe_info(), 1)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(input)
+}
+
 /// A serving process of the newer build that registers `sources` and the
 /// close target type.
 fn close_decider(sources: &[WorkflowInfo]) -> SqliteRuntime {
@@ -231,4 +251,38 @@ async fn a_failure_target_of_a_result_past_the_depth_cap_takes_the_frozen_admiss
 
     assert_eq!(run_state(&path, source), "FAILED");
     assert_eq!(admitted(&path, id, source), Some(frozen_facts()));
+}
+
+// A recorded fork that takes a new local-activity branch fails on the
+// driver with the refusal of the record. A recorded fork fires no
+// completion trigger, so that close needs no frozen target, and no target
+// starts. Twin of the Postgres
+// `fork_tests::only_a_recorded_fork_suppresses_completion_notifications`.
+#[tokio::test]
+async fn a_refused_recorded_fork_starts_no_failure_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fork_refused.db");
+    let (mut rt, _clock) = driver(&path);
+    rt.register_workflow(&tf_fork_source_info());
+    let mut far = close_decider(&[tf_fork_source_info()]);
+    far.register_activity(&tf_fork_probe_info());
+    let id = close_trigger(&mut rt, "tf_fork_source", TerminalState::Failed);
+    let source = start_on_far(&mut rt, "tf_fork_source", json!({ "local": false }));
+    super::drive_until_closed(&mut rt, &mut far, &path, source).await;
+    assert_eq!(run_state(&path, source), "COMPLETED");
+
+    let request = autumn_harvest::fork_plan::WorkflowForkRequest {
+        reason: "what-if".to_owned(),
+        operator_id: "tester".to_owned(),
+        effects: autumn_harvest::event::ForkEffects::Recorded,
+        input: Some(json!({ "local": true })),
+        ..autumn_harvest::fork_plan::WorkflowForkRequest::default()
+    };
+    let forked = rt.fork(source, request).unwrap().new_exec_id;
+    super::drive_until_closed(&mut rt, &mut far, &path, forked).await;
+
+    assert_eq!(run_state(&path, forked), "FAILED");
+    assert_eq!(admitted(&path, id, forked), None);
+    let history = rt.load_history(forked).unwrap();
+    assert_replays("tf_fork_source", tf_fork_source_info().handler, history).await;
 }

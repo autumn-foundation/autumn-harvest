@@ -205,6 +205,32 @@ async fn a_remote_result_after_the_resume_meets_the_moved_total_deadline() {
     ends_with(&mut rt, exec, "timed out ScheduleToClose").await;
 }
 
+/// A result inside the moved window is kept. The pause from `T0 + 200` to
+/// `T0 + 2200` moves the total deadline from `T0 + 1000` to `T0 + 3000`. A
+/// result at `T0 + 2900` meets only the moved deadline. So a resume that
+/// moves no deadline of an admitted task fails here. Twin of
+/// `pause_tests::resume_shifts_schedule_to_close_at_by_pause_span`.
+#[tokio::test]
+async fn a_remote_result_inside_the_moved_total_deadline_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let (exec, task) = admitted(&mut rt, "paused_close").await;
+
+    clock.advance(200);
+    pause(&mut rt, exec);
+    clock.advance(2_000);
+    resume(&mut rt, exec);
+    clock.advance(700);
+    let result = result_of(&task, Ok(json!(1)), 2_900);
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+    assert_eq!(
+        outcomes(&rt, exec),
+        (Vec::new(), 1),
+        "the moved deadline keeps the result"
+    );
+    ends_with(&mut rt, exec, "ran 1").await;
+}
+
 /// A failed attempt in a pause retries past the total deadline, as the
 /// Postgres retry path skips that deadline for a `PAUSED` run. The resume
 /// moves the deadline, and the next attempt completes the run. Twin of
