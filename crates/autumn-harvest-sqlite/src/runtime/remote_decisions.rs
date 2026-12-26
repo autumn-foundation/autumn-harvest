@@ -330,7 +330,7 @@ pub(super) struct Outstanding {
     /// The next try appends only the local attempts that history lacks.
     resume: Option<Resume>,
     /// Whether the verdict came back and waits for the resume of its
-    /// paused run. No decider then holds the decision.
+    /// paused run or of its held queue. No decider then holds the decision.
     held: bool,
     /// Whether the decision holds a slot of the concurrency key of its run,
     /// see [`Decisions::slot_holders`].
@@ -375,7 +375,8 @@ enum Settled {
     Done(RunState),
     /// The verdict read a tail that the run no longer shows.
     Stale,
-    /// The run is paused. The verdict waits for the resume.
+    /// The run is paused, or its queue is held. The verdict waits for the
+    /// resume.
     Held,
 }
 
@@ -1252,14 +1253,24 @@ impl SqliteRuntime {
         Ok(applied)
     }
 
+    /// Whether the verdict of a run in `state` on `queue` waits for a
+    /// resume: a pause of the run or a hold of its queue.
+    ///
+    /// A hold of the queue holds the decision cycles of the run. So it holds
+    /// the verdict of a body that ran, as a pause of the run does.
+    fn holds_verdict(&self, state: &str, queue: &str) -> SqliteResult<bool> {
+        Ok(state == crate::pause::PAUSED_STATE
+            || (state == "RUNNING" && crate::dispatch_pause::queue_held(&self.conn, queue)?))
+    }
+
     /// Fail the run of a verdict whose local body ran and whose cycle did
     /// not seal or open, see [`WireCycle::unsealed`]. Returns whether the
     /// verdict settled.
     ///
     /// An inline attempt whose result does not encode fails its run in the
     /// same way, as on Postgres. So no later decision runs the body again.
-    /// A paused run keeps the decision until its resume. A failed seal keeps
-    /// it too, so the same verdict comes again.
+    /// A paused run or a run on a held queue keeps the decision until its
+    /// resume. A failed seal keeps it too, so the same verdict comes again.
     fn settle_remote_unsealed(
         &mut self,
         outstanding: Outstanding,
@@ -1278,7 +1289,14 @@ impl SqliteRuntime {
                 return Err(read);
             }
         };
-        if state == crate::pause::PAUSED_STATE {
+        let held = match self.holds_verdict(&state, &outstanding.decision.queue) {
+            Ok(held) => held,
+            Err(read) => {
+                self.remote_decisions.keep(outstanding);
+                return Err(read);
+            }
+        };
+        if held {
             self.remote_decisions.keep(Outstanding {
                 held: true,
                 ..outstanding
@@ -1397,8 +1415,9 @@ impl SqliteRuntime {
     ///
     /// A verdict with local attempts reports a body that ran. It settles
     /// also after staged input, a pause or an event of another writer, see
-    /// [`moved_view`](Self::moved_view). A verdict of a paused run waits
-    /// for the resume. `resume` gets what the settle read before its batch.
+    /// [`moved_view`](Self::moved_view). A verdict of a paused run, or of a
+    /// run on a held queue, waits for the resume. `resume` gets what the
+    /// settle read before its batch.
     async fn settle_remote_view(
         &mut self,
         outstanding: &Outstanding,
@@ -1410,7 +1429,7 @@ impl SqliteRuntime {
         let exec = decision.exec_id;
         let ran_local = cycle.ran_a_local_body();
         let row = store::cycle_row(&self.conn, exec)?;
-        if ran_local && row.state == crate::pause::PAUSED_STATE {
+        if ran_local && self.holds_verdict(&row.state, row.config.queue())? {
             return Ok(Settled::Held);
         }
         // A verdict whose body ran settles also when this driver now serves

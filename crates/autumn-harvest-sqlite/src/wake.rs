@@ -78,18 +78,25 @@ use crate::error::SqliteResult;
 /// apply while it is held. So only its close deadline counts, and a held
 /// task with none is no deadline. Its due time is in the past, so a read
 /// that counted it would wake a host again at once, with no work to do.
+///
+/// A run on a held queue runs no cycle, so its timers, its tasks and its
+/// backoffs are no deadline either. Its run deadline, its chain deadline and
+/// its SLA deadline still count, because a drive enforces each of them in
+/// the hold.
 const NEXT_WAKE_AT_SQL: &str = concat!(
     "\
 WITH running AS MATERIALIZED (
     SELECT exec_id, deadline_at, chain_deadline_at, start_at, local_retry_at, sla_deadline_at,
-           sla_breached, COALESCE(local_retry_at, 0) AS gate
+           sla_breached, COALESCE(local_retry_at, 0) AS gate, ",
+    crate::dispatch_pause::held_run_sql!("harvest_executions"),
+    " AS held
       FROM harvest_executions
      WHERE cast(state as blob) = cast('RUNNING' as blob)
 )
 SELECT MIN(at) FROM (
     SELECT MAX(t.fire_at, r.gate) AS at
       FROM running r CROSS JOIN harvest_timers t ON t.exec_id = r.exec_id
-     WHERE t.fired = 0
+     WHERE t.fired = 0 AND r.held = 0
     UNION ALL
     SELECT MAX(r.gate, CASE WHEN ",
     crate::dispatch_pause::held_task_sql!("k"),
@@ -100,7 +107,7 @@ SELECT MIN(at) FROM (
                 ELSE MIN(COALESCE(k.schedule_to_start_at, k.schedule_to_close_at),
                          COALESCE(k.schedule_to_close_at, k.schedule_to_start_at)) END)
       FROM running r CROSS JOIN harvest_tasks k ON k.exec_id = r.exec_id
-     WHERE k.state = 'PENDING'
+     WHERE k.state = 'PENDING' AND r.held = 0
     UNION ALL
     SELECT deadline_at FROM running
     UNION ALL
@@ -108,9 +115,9 @@ SELECT MIN(at) FROM (
     UNION ALL
     SELECT MIN(sla_deadline_at, 9223372036854775806) + 1 FROM running WHERE sla_breached = 0
     UNION ALL
-    SELECT start_at FROM running WHERE start_at > ?1
+    SELECT start_at FROM running WHERE start_at > ?1 AND held = 0
     UNION ALL
-    SELECT local_retry_at FROM running WHERE local_retry_at > ?1
+    SELECT local_retry_at FROM running WHERE local_retry_at > ?1 AND held = 0
     UNION ALL
     SELECT (paused_at + 999) / 1000 + ?5 FROM harvest_executions
      WHERE cast(state as blob) = cast('PAUSED' as blob) AND ?5 IS NOT NULL
@@ -205,6 +212,8 @@ fn names_json(names: &[String]) -> String {
 /// Whether a running run has a ready task of one of `names` at `now`.
 ///
 /// A ready task is `PENDING`, due, not parked and not held by an operator.
+/// A hold on the queue of its run holds it too, because that run runs no
+/// cycle.
 /// A cost hold skips such a task, so the host must come back for it. A task
 /// that is due later has its own wake in [`next_wake_after`].
 ///
@@ -232,6 +241,8 @@ SELECT EXISTS (
        AND k.name IN (SELECT value FROM json_each(?1))
        AND NOT ",
     crate::dispatch_pause::held_task_sql!("k"),
+    " AND NOT ",
+    crate::dispatch_pause::held_run_sql!("r"),
     ")"
 );
 

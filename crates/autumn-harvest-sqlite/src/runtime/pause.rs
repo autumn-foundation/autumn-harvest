@@ -46,8 +46,7 @@ pub const AUTO_RESUME_ACTOR: &str = "auto-resume(timeout)";
 const MAX_PAUSE_SHIFT_MICROS: i64 = 100 * 365 * 24 * 3600 * 1_000_000;
 
 /// The result of [`SqliteRuntime::pause_workflow`]. The fields match the
-/// Postgres `PausedWorkflowExecution`. A run on this backend has no task
-/// queue, so the queue name is absent.
+/// Postgres `PausedWorkflowExecution`, without the queue name.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct PausedWorkflowExecution {

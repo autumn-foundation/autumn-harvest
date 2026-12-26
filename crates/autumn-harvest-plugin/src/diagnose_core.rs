@@ -182,8 +182,8 @@ pub struct DiagnoseWorkflowTask {
     pub created_at: Option<jiff::Timestamp>,
     /// The timer fire instant that the row records.
     pub timer_fires_at: Option<jiff::Timestamp>,
-    /// Whether an operator hold on `queue_name` holds the row. A backend
-    /// whose queue holds cover only activity tasks sets it `false`.
+    /// Whether an operator hold on `queue_name` holds the row. Each backend
+    /// holds both activity and workflow tasks under a queue hold.
     pub held_by_queue_pause: bool,
 }
 

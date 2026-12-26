@@ -697,6 +697,7 @@ match rt.run_until_blocked(exec).await? {
     RunState::Terminated(reason) => println!("terminated: {reason}"),
     RunState::ContinuedAsNew(next) => println!("continued as new; drive {next}"),
     RunState::Paused            => println!("paused; resume it, then drive it again"),
+    RunState::QueueHeld(queue)  => println!("queue `{queue}` is held; drive it after the release"),
     RunState::InProgress        => {} // not returned by run_until_blocked
 }
 
@@ -1011,10 +1012,19 @@ refuses a blank reason.
 Neither call writes to the history, so a held run replays as if it never
 waited.
 
+**The decision cycles of a held queue.** A run stores its task queue, and
+a queue hold holds the decision cycles of each run on the queue. A Postgres
+hold holds the workflow tasks of the queue in the same way. A drive of a
+held run runs no cycle and returns `RunState::QueueHeld`, so its timers and
+its inline activities wait too. A run deadline still ends a held run. The
+wake read skips the timers, the tasks and the backoffs of a held run. A
+decision that the task market published before the hold can still run on
+a decider. Its verdict waits for the resume, as the verdict of a paused run
+waits.
+
 **Two differences from Postgres.** This backend has one shard, so every
-hold is fleet-wide and `scope_shard_id` is `None`. A run has no task queue
-on this backend, so a queue hold holds activity tasks only. The decision
-cycles of a run on that queue keep going.
+hold is fleet-wide and `scope_shard_id` is `None`. A run has no workflow
+task row, so the held count of a queue hold counts its activity tasks only.
 
 ### Fairness weights and queue demand
 

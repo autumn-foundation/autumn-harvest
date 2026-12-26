@@ -308,7 +308,8 @@ impl SqliteRuntime {
                     | RunState::WaitingWorkflow(_)
                     | RunState::WaitingDelivery
                     | RunState::WaitingMutex(_)
-                    | RunState::Paused,
+                    | RunState::Paused
+                    | RunState::QueueHeld(_),
                 ) => {}
                 Ok(_) => progress = true,
                 Err(err) => {
@@ -381,7 +382,8 @@ impl SqliteRuntime {
                     | RunState::WaitingWorkflow(_)
                     | RunState::WaitingDelivery
                     | RunState::WaitingMutex(_)
-                    | RunState::Paused,
+                    | RunState::Paused
+                    | RunState::QueueHeld(_),
                 ) => {}
                 Ok(_) => progress = true,
                 Err(err) => record_fleet_error(exec, err, &mut first_error),

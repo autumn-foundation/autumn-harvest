@@ -45,6 +45,14 @@ Statements: 4. Backend: SQLite. Tables with no usable index: none.
 | 3 | `INSERT OR IGNORE INTO harvest_queue_pauses (queue_name, reason, paused_by, paused_at) VALUES (?1, ?2...` | no table |
 | 4 | `SELECT queue_name, reason, paused_by, paused_at FROM harvest_queue_pauses WHERE queue_name = ?1` | `harvest_queue_pauses`: Search on `sqlite_autoindex_harvest_queue_pauses_1` |
 
+## `queue_held`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT EXISTS (SELECT 1 FROM harvest_queue_pauses WHERE queue_name = ?1)` | `harvest_queue_pauses`: Search on `sqlite_autoindex_harvest_queue_pauses_1` |
+
 ## `release`
 
 Statements: 4. Backend: SQLite. Tables with no usable index: none.

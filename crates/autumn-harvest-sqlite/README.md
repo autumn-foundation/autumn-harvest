@@ -153,8 +153,8 @@ A complete, runnable version is in
   actor)` and `pause_queue(name, reason, actor)` hold the pending tasks of
   one activity type or one queue. A resume credits the held time to the
   start budget of each held task. The rules and result types follow
-  Postgres. A run has no queue here, so a queue hold holds activity tasks
-  only.
+  Postgres. A queue hold also holds the decision cycles of each run on the
+  queue, as a Postgres hold holds its workflow tasks.
 - **Fork and rerun (issue #2939).** `fork(exec, request)` copies a history
   prefix of a run to a new run, and leaves the source as it was.
   `rerun(exec, request)` starts a new run from the recorded start parameters

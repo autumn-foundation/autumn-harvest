@@ -3216,6 +3216,33 @@ twins are `guard_merges_pools_clears_each_and_audits_once`,
 `fleet_decisions_name_the_shard_of_each_row` and
 `fleet_decisions_fail_when_a_shard_is_down`.
 
+A SQLite run stores its task queue, and two paths now read it. The stall
+diagnosis named the queue `default` for the decision cycles of every
+run. It now names the queue of the run, as the Postgres report reads it
+from the workflow task row. A queue hold held the activity tasks of the
+queue only, so the decision cycles of a run on that queue kept going. A
+Postgres hold holds the workflow tasks of the queue too, because its claim
+gate has no task-type guard. A SQLite hold now holds the decision cycles
+of each run on the queue. A drive of a held run runs no cycle and returns
+the new `RunState::QueueHeld`. The wake read skips the timers, the tasks
+and the backoffs of a held run, and a run deadline still ends it. A
+remote verdict whose body ran waits for the resume, as the verdict of a
+paused run waits. The diagnosis of a held run reads
+`workflow_queue_paused`. The new SQLite tests are
+`the_workflow_task_of_a_due_run_names_the_queue_of_the_run`,
+`pending_workflow_task_with_no_live_worker_reports_workflow_no_worker`,
+`a_queue_pause_holds_the_decision_cycles_of_its_runs`,
+`a_queue_pause_holds_the_timers_of_its_runs`,
+`a_queue_hold_while_a_local_decision_is_out_keeps_its_attempts` and
+`a_due_run_on_a_paused_workflow_queue_reports_queue_paused`. The test
+`a_queue_pause_does_not_hold_decision_cycles` is gone, because it pinned
+the old rule. The Postgres twins are
+`pending_workflow_task_with_no_live_worker_reports_workflow_no_worker`,
+`sleeping_timer_on_a_paused_workflow_queue_reports_queue_paused` and the
+new `a_queue_pause_holds_the_workflow_tasks_of_the_queue`. The held count
+of a SQLite queue hold still counts its activity tasks only, because a
+SQLite run has no workflow task row.
+
 A SQLite driver no longer runs an inline cycle beside a remote decision
 that waits for its verdict. A build compat pair, a new served queue or a
 restart with other queues let the driver decide the run itself. The next

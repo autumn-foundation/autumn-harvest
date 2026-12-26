@@ -16,12 +16,13 @@
 //! Postgres routes build each answer, so the two backends cannot drift on a
 //! field that an operator reads.
 //!
-//! Two rules differ, because a file stores no shard scope and no run queue:
+//! A queue hold holds the activity tasks of the queue. It also holds the
+//! decision cycles of each run on it, as a Postgres hold holds its workflow
+//! tasks.
 //!
-//! - A queue pause with a `shard_id` holds the queue in the file of that
-//!   shard and stores no scope. So `scope_shard_id` reads `null`.
-//! - A queue hold holds activity tasks only. A run has no task queue here,
-//!   so its decision cycles keep going.
+//! One rule differs, because a file stores no shard scope. A queue pause
+//! with a `shard_id` holds the queue in the file of that shard and stores no
+//! scope. So `scope_shard_id` reads `null`.
 
 // An audit route label such as `POST /workflows/{id}/pause` names an axum
 // path parameter, not a format argument.

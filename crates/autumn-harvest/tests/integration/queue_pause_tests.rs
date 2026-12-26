@@ -122,6 +122,14 @@ async fn enqueue_activity(
     queue::enqueue(conn, &params).await.expect("enqueue")
 }
 
+/// Enqueue the workflow task of a new run on `queue`.
+async fn enqueue_workflow_task(conn: &mut AsyncPgConnection, queue: &str) -> Uuid {
+    let exec_id = insert_execution(conn).await;
+    let mut params = EnqueueParams::new(queue, TaskType::Workflow, serde_json::json!({}));
+    params.workflow_exec_id = Some(exec_id);
+    queue::enqueue(conn, &params).await.expect("enqueue")
+}
+
 async fn task_state(conn: &mut AsyncPgConnection, id: Uuid) -> String {
     use diesel_async::RunQueryDsl;
     #[derive(diesel::QueryableByName)]
@@ -415,6 +423,48 @@ async fn pause_holds_dispatch_and_resume_releases_it() {
         claim_one(&mut conn, &q).await,
         Some(task),
         "AC5: held tasks are immediately claimable after resume"
+    );
+}
+
+/// A queue hold holds the workflow tasks of the queue too. The claim gate has
+/// no task-type guard, so no worker takes the next decision of a run on a
+/// held queue. A workflow task on another queue is still claimed. The `SQLite`
+/// twin is `a_queue_pause_holds_the_decision_cycles_of_its_runs`.
+#[tokio::test]
+async fn a_queue_pause_holds_the_workflow_tasks_of_the_queue() {
+    let (mut conn, _c) = setup_db().await;
+    let held_q = unique_queue("wf-held");
+    let live_q = unique_queue("wf-live");
+    let held = enqueue_workflow_task(&mut conn, &held_q).await;
+    let live = enqueue_workflow_task(&mut conn, &live_q).await;
+
+    let outcome = queue_pause::pause_queue(&mut conn, &held_q, "decider outage", "alice", None)
+        .await
+        .expect("pause");
+    assert_eq!(
+        outcome.held_task_count, 1,
+        "the workflow task counts as held"
+    );
+
+    assert_eq!(
+        claim_one(&mut conn, &held_q).await,
+        None,
+        "no worker takes a workflow task of a held queue"
+    );
+    assert_eq!(task_state(&mut conn, held).await, "PENDING");
+    assert_eq!(
+        claim_one(&mut conn, &live_q).await,
+        Some(live),
+        "a workflow task of another queue is not held"
+    );
+
+    queue_pause::resume_queue(&mut conn, &held_q, "alice")
+        .await
+        .expect("resume");
+    assert_eq!(
+        claim_one(&mut conn, &held_q).await,
+        Some(held),
+        "the resume releases the workflow task"
     );
 }
 
