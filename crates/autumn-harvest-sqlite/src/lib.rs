@@ -1218,8 +1218,8 @@ pub use crate::remote_decision::{
     AdmittedLocal, DECISION_BEAT_INTERVAL, DecisionAdmit, RemoteDecision, RemoteVerdict,
 };
 pub use crate::remote_task::{
-    RemoteAdmission, RemoteAdmit, RemoteKey, RemoteLlmBudget, RemoteLlmCall, RemoteResult,
-    RemoteRunning, RemoteTask, ServedResultCap,
+    REMOTE_PUBLISH_HOLD_MS, RemoteAdmission, RemoteAdmit, RemoteKey, RemoteLlmBudget,
+    RemoteLlmCall, RemoteResult, RemoteRunning, RemoteTask, ServedResultCap,
 };
 pub use crate::retention::{PURGE_BATCH, PurgeCursor, PurgePolicy, PurgeReport};
 pub use crate::retention_archive::{

@@ -4029,9 +4029,16 @@ driver pass ──► apply the result, fenced by attempt and reclaims
 
 - **The publish runs the readiness steps.** A task past its start or
   total deadline times out at the publish. A full concurrency key leaves
-  it `PENDING`. The publish counts each published task of the key that
-  waits for an admission, so the market holds at most the cap of a key. A
-  freed slot publishes one task, not the backlog. A published task holds
+  it `PENDING`. The publish counts the started tasks of the key, and each
+  published task of the key on the same queue that waits for an
+  admission. So each queue holds at most the free slots of a key in the
+  market, and a freed slot publishes one task, not the backlog. A
+  publication on another queue never counts. So a queue with no worker
+  blocks no task of the key on a queue with workers. A publication older
+  than `REMOTE_PUBLISH_HOLD_MS` (ten seconds) stops counting too. A
+  process claims a ready row within its poll interval, so an older row
+  has no process that can take it now. The next task of its key then goes
+  out, and the admission still binds the cap. A published task holds
   no slot against an inline start until the file admits its start. The
   publish takes no rate token. It marks the task `RUNNING` with its publish time in
   `harvest_tasks.remote_at`. An open never reclaims such a task.

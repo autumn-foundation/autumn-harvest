@@ -3069,3 +3069,15 @@ that never ran also gives back its token. The SQLite tests are
 `chaos_repro_1813_drain_releases_a_claim_that_never_started`. The twin of
 `a_revoked_admission_gives_back_its_rate_token` is also
 `releasing_a_rate_limited_activity_refunds_its_token`.
+
+The publish bound of a concurrency key on SQLite now counts per queue. It
+counts the started tasks of the key, and each publication of the key on
+the same queue that is younger than `REMOTE_PUBLISH_HOLD_MS`. Before, a
+task that sat on a queue with no worker kept the only slot of its key in
+the market. A task of the key on a polled queue then stayed `PENDING`
+with no end. Postgres lets a polled worker claim it, because a `PENDING`
+row holds no slot. The admission still binds the cap across all queues.
+The SQLite tests are
+`an_unclaimed_publication_blocks_no_task_of_its_key_on_another_queue` and
+`a_stale_publication_gives_way_to_the_next_task_of_its_key`. The Postgres
+twin of both is `pending_keyed_row_on_an_unpolled_queue_holds_no_slot`.

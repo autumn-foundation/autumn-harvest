@@ -734,25 +734,43 @@ pub fn running_with_key(conn: &Connection, key: &str) -> SqliteResult<i64> {
         .query_row(params![key], |row| row.get(0))?)
 }
 
-/// The count of `RUNNING` rows of the concurrency key, with each published
-/// remote task that no start was admitted for.
+/// The publish load of the concurrency key on `queue` at `now`.
 ///
-/// The publish gates the key on this count, so the market holds at most the
-/// cap of a key. A freed slot then publishes one task, not the backlog. The
-/// inline claim and the admission use [`running_with_key`], so a task in the
-/// market blocks no start.
+/// The count holds the inline attempts and the admitted remote starts of
+/// the key, on each queue. It adds each published task of the key on
+/// `queue` that waits for an admission, if its publish is younger than
+/// [`REMOTE_PUBLISH_HOLD_MS`](crate::remote_task::REMOTE_PUBLISH_HOLD_MS).
+///
+/// The publish gates the key on this count. So one pass puts at most the
+/// free slots of a key on each queue in the market, not the backlog. A
+/// publication on another queue never counts. So a queue with no worker
+/// never blocks the tasks of the key on a queue with workers. An old
+/// publication no longer counts either. So a task that no process can
+/// claim never blocks the next task of its key forever.
+///
+/// The inline claim and the admission use [`running_with_key`], so a task
+/// in the market blocks no start. The admission binds the cap across all
+/// queues.
 ///
 /// # Errors
 ///
 /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the read
 /// fails.
-pub fn running_or_published_with_key(conn: &Connection, key: &str) -> SqliteResult<i64> {
+pub fn publish_load_of_key(
+    conn: &Connection,
+    key: &str,
+    queue: &str,
+    now: i64,
+) -> SqliteResult<i64> {
+    let fresh_after = now.saturating_sub(crate::remote_task::REMOTE_PUBLISH_HOLD_MS);
     Ok(conn
         .prepare_cached(
             "SELECT COUNT(*) FROM harvest_tasks \
-             WHERE state = 'RUNNING' AND concurrency_key = ?1",
+             WHERE state = 'RUNNING' AND concurrency_key = ?1 \
+             AND (remote_at IS NULL OR remote_started_at IS NOT NULL \
+                  OR (queue = ?2 AND remote_at > ?3))",
         )?
-        .query_row(params![key], |row| row.get(0))?)
+        .query_row(params![key, queue, fresh_after], |row| row.get(0))?)
 }
 
 /// What a claim does with one ready row.

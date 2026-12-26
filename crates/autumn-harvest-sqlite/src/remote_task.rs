@@ -34,6 +34,16 @@ use std::collections::HashMap;
 use crate::error::{SqliteError, SqliteResult};
 use crate::queue::{ClaimRow, ClaimedTask, claimed_task, read_claim_row};
 
+/// How long a published task of a concurrency key keeps its place in the
+/// publish bound of its key and queue, in milliseconds.
+///
+/// A serving process claims a ready row within its poll interval. A row
+/// that waits longer has no process that can take it now. Its queue can
+/// lack a worker, or no worker meets its labels or its builds. It then
+/// gives way, so the next task of its key can go to the market. The
+/// admission still binds the cap of the key.
+pub const REMOTE_PUBLISH_HOLD_MS: i64 = 10_000;
+
 /// The fence of one remote claim.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RemoteKey {

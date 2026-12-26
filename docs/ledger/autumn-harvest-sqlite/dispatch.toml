@@ -28,7 +28,7 @@ kind = ["read"]
 tables = ["harvest_tasks"]
 measured = "unmeasured"
 
-["running_or_published_with_key"]
+["publish_load_of_key"]
 driver = "per_task"
 backend = ["sqlite"]
 kind = ["read"]
