@@ -94,13 +94,14 @@
 //!   no policy non-retryable list). It also covers a zero-interval policy like
 //!   `RetryPolicy::fixed(n, 0ms)`. Only a POSITIVE backoff anchors to
 //!   `failure_now`.
-//!   **Retry jitter is an accepted v0.1 simplification.** A `RetryPolicy` with
-//!   `JitterPolicy::Full`/`Equal`/`Decorrelated` retries at the deterministic
-//!   base delay (`compute_retry_delay`), not the seeded jitter helper. Jitter
-//!   exists to de-synchronize a FLEET of concurrent workers. This backend is
-//!   single-writer and single-server, so it has no fleet to de-synchronize.
-//!   Retry timing (`run_at`) is not recorded in `harvest_events`. So the base
-//!   delay is behaviorally equivalent, with ZERO replay or byte-identity impact
+//!   **Retry jitter of a dispatched activity is a gap.** A `RetryPolicy` with
+//!   `JitterPolicy::Full`/`Equal`/`Decorrelated` retries such an activity at
+//!   the deterministic base delay (`compute_retry_delay`). Postgres applies
+//!   the seeded jitter, so many failed tasks do not all retry at one time.
+//!   Several plugin processes can share the work of this backend, so it
+//!   needs the jitter too. A local activity and a workflow retry already take the seeded
+//!   jitter of Postgres. Retry timing (`run_at`) is not recorded in
+//!   `harvest_events`, so the gap has no replay or byte-identity impact
 //!   (issue #1069).
 //! - **Activity `start_to_close` timeouts are honored.** The declared or per-call
 //!   `start_to_close` comes from `#[activity(start_to_close = "…")]` or

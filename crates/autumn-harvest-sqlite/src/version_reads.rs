@@ -101,6 +101,7 @@ pub struct CanarySample {
 pub fn canary_sample(
     conn: &Connection,
     workflow_name: Option<&str>,
+    queue_name: Option<&str>,
     skipped: &[String],
     limit: usize,
 ) -> SqliteResult<Vec<CanarySample>> {
@@ -112,11 +113,12 @@ pub fn canary_sample(
           WHERE cast(state as blob) = cast('RUNNING' as blob) \
             AND (?1 IS NULL OR workflow_name = ?1) \
             AND workflow_name NOT IN (SELECT value FROM json_each(?2)) \
+            AND (?4 IS NULL OR queue_name = ?4) \
           ORDER BY COALESCE(started_at, 0) DESC, exec_id DESC \
           LIMIT ?3",
     )?;
     let rows = statement
-        .query_map(params![workflow_name, skipped, limit], |row| {
+        .query_map(params![workflow_name, skipped, limit, queue_name], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,

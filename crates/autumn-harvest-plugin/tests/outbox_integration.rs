@@ -117,6 +117,47 @@ async fn outbox_relay_records_outbox_source() {
     assert_eq!(row.start_source_ref, None);
 }
 
+/// A run that the outbox relay starts takes the queue of its request.
+/// The SQLite twin is `an_outbox_start_keeps_the_queue_of_its_request`.
+#[tokio::test]
+async fn outbox_start_keeps_the_queue_of_its_request() {
+    #[derive(Debug, QueryableByName)]
+    struct QueueRow {
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        queue_name: String,
+    }
+
+    let (state, mut app_conn, _app_url, harvest_url, _container) =
+        setup_split_test_databases(true).await;
+    let request = WorkflowStartRequest {
+        workflow_name: "user_onboarding".to_string(),
+        workflow_id: "user-onboarding:queue".to_string(),
+        queue_name: "fast".to_string(),
+        input: serde_json::json!({ "user_id": 8 }),
+        memo: None,
+        search_attrs: None,
+    };
+    enqueue_workflow_start_outbox(&mut app_conn, &request)
+        .await
+        .expect("outbox row should persist in the app database");
+    let delivered = drain_workflow_start_outbox_once(&state, 32)
+        .await
+        .expect("outbox drain should succeed");
+    assert_eq!(delivered, 1, "one row should be delivered");
+
+    let mut harvest_conn = <AsyncPgConnection as AsyncConnection>::establish(&harvest_url)
+        .await
+        .expect("failed to connect to harvest database");
+    let row: QueueRow = diesel::sql_query(
+        "SELECT queue_name FROM harvest_workflow_executions \
+         WHERE workflow_id = 'user-onboarding:queue'",
+    )
+    .get_result(&mut harvest_conn)
+    .await
+    .expect("the relay started one run");
+    assert_eq!(row.queue_name, "fast");
+}
+
 fn noop_handler<'a>(
     _ctx: &'a autumn_harvest::WorkflowContext,
     _input: serde_json::Value,

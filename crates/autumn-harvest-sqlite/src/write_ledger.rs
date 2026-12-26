@@ -11,8 +11,8 @@
 //! in a savepoint, so it commits whole inside the caller's transaction or
 //! on its own.
 //!
-//! Erasure on this backend is issue #2945. Until then [`destroy_key`] is the
-//! operation that such an erase calls.
+//! A payload erasure of a run calls [`destroy_key`], as the Postgres erasure
+//! does. It destroys the digest key and leaves a marker.
 //! [`SqliteRuntime::destroy_write_ledger_key`](crate::SqliteRuntime::destroy_write_ledger_key)
 //! runs it on a runtime (issue #3075). A retention purge deletes the key row
 //! with the run.

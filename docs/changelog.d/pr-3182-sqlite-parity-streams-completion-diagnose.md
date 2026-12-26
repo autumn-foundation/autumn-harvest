@@ -3140,3 +3140,19 @@ SQLite tests are
 are `concurrency_cap_limits_concurrent_claims_cluster_wide`,
 `pending_keyed_row_on_an_unpolled_queue_holds_no_slot` and the new
 `pending_keyed_row_that_no_worker_meets_holds_no_slot`.
+
+A reset or a fork on SQLite now drops the six replay divergence keys from
+the search attributes of the new run, as on Postgres. Both backends call the
+shared `reset_plan::fork_search_attrs`. The SQLite outbox now takes a
+`queue_name` other than `default`, and the relay starts the run on it. The
+SQLite replay canary now filters on the stored queue of each run. Before,
+`default` matched every run and any other queue matched none. The SQLite
+tests are `a_reset_strips_the_divergence_diagnostic_from_the_fork`,
+`an_outbox_start_keeps_the_queue_of_its_request`,
+`the_queue_name_filter_samples_one_queue` and
+`the_sample_takes_the_queue_of_each_run`. The Postgres twins are
+`reset_strips_stale_nd_diagnostic_search_attrs_from_fork` and the new
+`outbox_start_keeps_the_queue_of_its_request` and
+`the_queue_name_filter_samples_one_queue`. The docs no longer say that a
+SQLite run has no queue, that a schedule refuses a queue, or that SQLite has
+no erasure. The SQLite crate doc now states the activity retry jitter gap.

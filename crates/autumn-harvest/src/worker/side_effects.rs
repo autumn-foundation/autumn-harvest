@@ -220,8 +220,8 @@ pub(super) fn apply_search_attrs_patch_in_memory(
 /// silently discard it into a fresh empty object. Every current caller passes
 /// that shape: the six-key diagnostic strip of
 /// [`nd_search_attrs_clear_patch`](super::nd_search_attrs_clear_patch).
-/// The rerun (#777) and reset-fork (#148/#538) clones and the #603 recovery
-/// clear use it. Only a patch with at least one INSERTION coerces a non-object
+/// The rerun (#777) clone and the #603 recovery clear use it. A reset fork
+/// uses the shared `reset_plan::fork_search_attrs`, which has the same result. Only a patch with at least one INSERTION coerces a non-object
 /// base to a map. New key/value data requires an object shape, and there is no
 /// faithful alternative.
 pub fn apply_raw_search_attrs_patch_in_memory(

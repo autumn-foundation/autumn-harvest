@@ -539,20 +539,34 @@ async fn the_sample_size_clamps_to_the_cap() {
     assert_eq!(report.body["verdict"], "pass");
 }
 
-/// This backend has no task queue column. Every run is on `default`, so
-/// `default` samples each run and any other queue samples none.
+/// Mirrors `the_queue_name_filter_samples_one_queue`. Each run keeps the
+/// queue of its start, so `queue_name` samples the runs of that queue only.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_queue_name_filter_reads_every_run_as_default() {
+async fn the_queue_name_filter_samples_one_queue() {
     let dir = tempfile::tempdir().unwrap();
     let client = app(dir.path(), "dev");
     let exec = parked_hello(&client).await;
+    let started = post(
+        &client,
+        "/workflows/canary_hello/start",
+        &json!({ "input": "hi", "queue": "billing" }),
+    )
+    .await;
+    assert_eq!(started.status, 201, "{started:?}");
+    let billing = started.body["execution_id"].as_str().unwrap().to_owned();
+    wait_history(&client, &billing, "WorkflowStarted").await;
 
     let default = canary(&client, &json!({ "queue_name": "default" })).await;
     assert_eq!(default.status, 200, "{default:?}");
     assert_eq!(default.body["sampled"], 1, "{default:?}");
     let other = canary(&client, &json!({ "queue_name": "billing" })).await;
     assert_eq!(other.status, 200, "{other:?}");
-    assert_eq!(other.body["sampled"], 0, "{other:?}");
+    assert_eq!(other.body["sampled"], 1, "{other:?}");
+    let none = canary(&client, &json!({ "queue_name": "email" })).await;
+    assert_eq!(none.status, 200, "{none:?}");
+    assert_eq!(none.body["sampled"], 0, "{none:?}");
+    let all = canary(&client, &json!({})).await;
+    assert_eq!(all.body["sampled"], 2, "{all:?}");
     release(&client, &exec, canary_hello_info()).await;
 }
 

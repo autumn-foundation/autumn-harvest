@@ -293,7 +293,9 @@ pub fn append_raw_events(
 /// source, as on Postgres. The
 /// schedule does not, because a reset is an operator action, not a
 /// schedule fire. The fork is a new write, so the memo takes the shared copy
-/// rule of Postgres.
+/// rule of Postgres. The search attributes take the shared rule
+/// [`fork_search_attrs`](autumn_harvest::reset_plan::fork_search_attrs), so
+/// the fork drops a stale replay divergence diagnostic.
 ///
 /// # Errors
 ///
@@ -305,21 +307,32 @@ pub fn stamp_fork_row(
     start_source: &str,
     started_at: i64,
 ) -> SqliteResult<()> {
+    let source: Option<String> = conn
+        .prepare_cached("SELECT search_attrs FROM harvest_executions WHERE exec_id = ?1")?
+        .query_row(params![from.to_string()], |row| row.get(0))
+        .optional()?
+        .flatten();
+    let source = source
+        .map(|text| serde_json::from_str::<Value>(&text))
+        .transpose()
+        .map_err(|_| SqliteError::corrupt("search_attrs"))?;
+    let search_attrs =
+        autumn_harvest::reset_plan::fork_search_attrs(source).map(|attrs| attrs.to_string());
     conn.prepare_cached(
         "UPDATE harvest_executions SET \
-           (memo, search_attrs, concurrency_key, quota_key, completion_callbacks, \
-            context_headers) = \
-           (SELECT harvest_recode_column(memo), search_attrs, concurrency_key, quota_key, \
+           (memo, concurrency_key, quota_key, completion_callbacks, context_headers) = \
+           (SELECT harvest_recode_column(memo), concurrency_key, quota_key, \
                    completion_callbacks, context_headers \
               FROM harvest_executions WHERE exec_id = ?1), \
-           started_at = ?3, start_source = ?4, start_source_ref = ?1 \
+           search_attrs = ?5, started_at = ?3, start_source = ?4, start_source_ref = ?1 \
          WHERE exec_id = ?2",
     )?
     .execute(params![
         from.to_string(),
         to.to_string(),
         started_at,
-        start_source
+        start_source,
+        search_attrs
     ])?;
     Ok(())
 }

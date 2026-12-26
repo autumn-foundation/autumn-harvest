@@ -21,7 +21,11 @@ Postgres backend would write, so it replays unchanged on the core
 
 - **Edge / local-first / embedded** — the workflow engine ships *inside* your
   binary; there is no separate service to deploy or operate.
-- **Single server** — one writer process against one SQLite file.
+- **One volume** — each SQLite file has one writer process. Several plugin
+  processes on one volume elect that writer, take over the files of a process
+  that exits, and share tasks through the task market. Slot mode spreads the
+  runs over many files. See
+  [`docs/sqlite-plugin.md`](../../docs/sqlite-plugin.md#slot-mode).
 - **Development, tests, demos, CLIs** — an in-memory database gives you a full
   durable-workflow runtime with zero setup.
 
@@ -30,7 +34,9 @@ Postgres backend would write, so it replays unchanged on the core
 Reach for the Postgres core ([`autumn-harvest`](../autumn-harvest)) instead when
 you need:
 
-- **Distributed / multi-worker** execution or **multi-server** crash recovery.
+- **Crash recovery across hosts.** A process on the same volume takes over
+  the files of a process that exits. The files of a host that fails wait for
+  that host or its volume.
 - **High throughput** — a single writer with `BEGIN IMMEDIATE` is not built for
   a fleet claiming thousands of tasks per second.
 - The full management API, or

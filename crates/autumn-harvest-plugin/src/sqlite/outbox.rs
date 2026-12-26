@@ -76,8 +76,8 @@ const INSERT_SQL: &str = "INSERT INTO harvest_workflow_outbox \
 
 /// The due rows, oldest first. The partial index on `id` answers it, so a
 /// poll reads the undelivered rows only.
-const DUE_SQL: &str = "SELECT id, workflow_name, workflow_id, input, memo, search_attrs, \
-     delivery_attempts FROM harvest_workflow_outbox \
+const DUE_SQL: &str = "SELECT id, workflow_name, workflow_id, queue_name, input, memo, \
+     search_attrs, delivery_attempts FROM harvest_workflow_outbox \
      WHERE delivered_at IS NULL AND next_attempt_at <= ? ORDER BY id LIMIT ?";
 
 /// The mark of a delivered row. It counts once, so a repeat mark is a no-op.
@@ -89,9 +89,6 @@ const DELIVERED_SQL: &str = "UPDATE harvest_workflow_outbox \
 const FAILED_SQL: &str = "UPDATE harvest_workflow_outbox \
      SET delivery_attempts = delivery_attempts + 1, last_error = ?, next_attempt_at = ? \
      WHERE id = ? AND delivered_at IS NULL";
-
-/// The one queue of the SQLite backend.
-const QUEUE: &str = "default";
 
 /// The refusal of a write to a database with no outbox table.
 const NO_TABLE: &str = "this database has no harvest_workflow_outbox table. Write the start on \
@@ -122,8 +119,10 @@ const ON_DRIVER: &str = "the outbox cannot flush inside an activity or a workflo
 /// cannot honour is a `QueryBuilderError`, and the query never runs:
 ///
 /// - an empty or blank `workflow_id`;
-/// - a `queue_name` other than `"default"`;
 /// - a `search_attrs` that is not an object of JSON primitives.
+///
+/// The relay starts the run on the `queue_name` of the request, as on
+/// Postgres.
 ///
 /// A database with no outbox table, such as a fleet tenant database, is a
 /// `QueryBuilderError` that names autumn-harvest#2470.
@@ -157,13 +156,6 @@ fn check_request(request: &WorkflowStartRequest) -> Result<(), String> {
     // The driver refuses a blank id. Such a row could never start.
     if request.workflow_id.trim().is_empty() {
         return Err("workflow_id must not be empty".to_owned());
-    }
-    if request.queue_name != QUEUE {
-        return Err(format!(
-            "queue_name {:?} is not available on the SQLite backend: it has one queue, \
-             {QUEUE:?} (autumn-harvest#2470)",
-            request.queue_name
-        ));
     }
     match &request.search_attrs {
         None | Some(Value::Null) => Ok(()),
@@ -277,6 +269,8 @@ struct DueRow {
     workflow_name: String,
     #[diesel(sql_type = Text)]
     workflow_id: String,
+    #[diesel(sql_type = Text)]
+    queue_name: String,
     #[diesel(sql_type = Text)]
     input: String,
     #[diesel(sql_type = Nullable<Text>)]
@@ -612,6 +606,7 @@ fn options_of(row: &DueRow) -> Result<StartOptions, String> {
     // Postgres dispatcher does.
     let mut options = StartOptions::new()
         .workflow_id(row.workflow_id.clone())
+        .queue(row.queue_name.clone())
         .start_source(autumn_harvest::StartSource::Outbox);
     if let Some(memo) = &row.memo {
         options.memo = Some(serde_json::from_str(memo).map_err(|error| format!("memo: {error}"))?);
@@ -636,7 +631,7 @@ mod tests {
         WorkflowStartRequest {
             workflow_name: "ship".to_owned(),
             workflow_id: workflow_id.to_owned(),
-            queue_name: QUEUE.to_owned(),
+            queue_name: "default".to_owned(),
             input: json!({ "order": workflow_id }),
             memo: None,
             search_attrs: None,
@@ -717,8 +712,6 @@ mod tests {
         let mut conn = connection(dir.path(), true).await;
         let mut empty = request("");
         empty.workflow_id.clear();
-        let mut queue = request("o-q");
-        queue.queue_name = "fast".to_owned();
         let mut not_object = request("o-a");
         not_object.search_attrs = Some(json!(["web"]));
         let mut nested = request("o-n");
@@ -728,7 +721,6 @@ mod tests {
         for (request, want) in [
             (empty, "workflow_id must not be empty"),
             (blank, "workflow_id must not be empty"),
-            (queue, "queue_name \"fast\""),
             (not_object, "search_attrs must be a JSON object"),
             (nested, "search attribute \"tags\""),
         ] {
@@ -747,6 +739,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows(&mut conn).await, 1);
+
+        // A named queue passes, as on Postgres. The relay starts the run on it.
+        let mut queue = request("o-q");
+        queue.queue_name = "fast".to_owned();
+        enqueue_workflow_start_outbox(&mut conn, &queue)
+            .await
+            .unwrap();
+        assert_eq!(rows(&mut conn).await, 2);
     }
 
     /// A tenant database has no table. The refusal names the issue, so the
@@ -817,6 +817,7 @@ mod tests {
             id: 1,
             workflow_name: "ship".to_owned(),
             workflow_id: "o-1".to_owned(),
+            queue_name: "fast".to_owned(),
             input: "\"o-1\"".to_owned(),
             memo: Some("{\"a\":1}".to_owned()),
             search_attrs: Some("{\"channel\":\"web\"}".to_owned()),
@@ -824,6 +825,7 @@ mod tests {
         };
         let options = options_of(&row).unwrap();
         assert_eq!(options.workflow_id.as_deref(), Some("o-1"));
+        assert_eq!(options.queue.as_deref(), Some("fast"));
         assert_eq!(options.memo, Some(json!({ "a": 1 })));
         assert_eq!(
             options.search_attributes.get("channel"),

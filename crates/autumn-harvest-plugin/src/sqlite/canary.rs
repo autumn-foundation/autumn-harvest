@@ -9,9 +9,9 @@
 //! configured queue has one probe, on that shard. One writer drains every
 //! queue, so a probe of any queue completes while the writer runs.
 //!
-//! The file stores no queue on a run. The probe queue is the part of the
-//! workflow name after the reserved prefix, as `register_canary_on` names
-//! the probe.
+//! A single-writer probe schedule sets no queue, so each probe run is on
+//! the `default` queue. The probe queue is the part of the workflow name
+//! after the reserved prefix, as `register_canary_on` names the probe.
 
 use autumn_harvest::canary::probe_queue;
 use autumn_harvest_sqlite::CanaryRun;

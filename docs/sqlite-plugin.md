@@ -1378,9 +1378,9 @@ conn.transaction(async |conn| {
   `drain_workflow_start_outbox_once` drain the SQLite outbox, as on
   Postgres. An activity or a workflow cannot call them: they run on the
   driver task, and the start would wait for that task.
-- **Refusals.** The writer refuses an empty or blank `workflow_id`, a
-  `queue_name` other than `"default"`, and `search_attrs` that is not an
-  object of JSON primitives. A duplicate key is a no-op. An unknown workflow
+- **Refusals.** The writer refuses an empty or blank `workflow_id`, and
+  `search_attrs` that is not an object of JSON primitives. The relay starts
+  each run on the `queue_name` of its row, as on Postgres. A duplicate key is a no-op. An unknown workflow
   or an input over the cap fails at start, and the relay retries it, as on
   Postgres.
 - **Split and external mode.** No SQLite relay runs. The boot warns when
@@ -1553,7 +1553,7 @@ stores, so it can be a subset of the Postgres body.
 | `GET`, `PATCH /admin/workflow-types/{workflow_name}/run-defaults` | admin only. See [Run defaults](#run-defaults) |
 | `GET`, `PATCH /admin/activity-types/{activity_name}/defaults` | admin only. See [Activity defaults](#activity-defaults) |
 | `POST /workflows/{id}/replay-diagnosis` | admin only. It writes nothing |
-| `POST /admin/workflows/replay-canary` | admin only. `sample_size`, `workflow_name`, `queue_name`. Each run reads as a run of the `default` queue |
+| `POST /admin/workflows/replay-canary` | admin only. `sample_size`, `workflow_name`, `queue_name`. `queue_name` matches the stored queue of each run |
 | `GET /admin/schedules`, `GET /admin/schedules/{id}` | [Schedules](#schedules-and-retention) (#2471) |
 | `POST /admin/schedules/workflow` | upserts, and answers `201` |
 | `PATCH`, `DELETE /admin/schedules/{id}` | a `PATCH` of a code schedule sets an override |
@@ -1955,9 +1955,8 @@ router serves the routes.
   on Postgres. The body, the cap of `sample_size`, the report and the audit
   row are those of Postgres. Each history decodes with the codecs of the
   runtime. The replay uses the history policy and the app state of the
-  drive. This backend has no task queue column, so each run reads as a run
-  of the `default` queue. A `queue_name` of `default` matches each run, and
-  another name matches none. Each DAG runs as a unified DAG with a shadow
+  drive. A `queue_name` samples only the runs that store that queue, as on
+  Postgres. Each DAG runs as a unified DAG with a shadow
   workflow, so the canary replays a DAG run on that handler.
 
 ### Metrics
@@ -3054,8 +3053,8 @@ HarvestPlugin::new()
   with the same validation and the same `400` messages. That includes
   `catchup`, `jitter_secs`, `calendar`, `skip_policy`, `end_at`,
   `max_runs`, `catchup_policy` and `retry_policy`. A calendar must exist,
-  as on Postgres. A `queue_name` other than `default` is a `400` that names
-  it (#2948). An API schedule gets the default jitter, as on Postgres.
+  as on Postgres. A `queue_name` is stored, and each run of the schedule
+  runs on it, as on Postgres. An API schedule gets the default jitter, as on Postgres.
 - **Calendars.** `/calendars` lists, creates, replaces and deletes named
   calendars, with the Postgres status codes. Each write needs harvest
   admin. A built-in calendar cannot be deleted. In slot mode each write

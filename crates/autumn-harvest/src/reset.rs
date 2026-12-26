@@ -792,21 +792,11 @@ pub(crate) async fn insert_fork_row(
         .and_then(|d| crate::time::checked_add_chrono_range(now, d));
     // Provenance ref for a reset fork is the source execution id (#740).
     let source_exec_id_str = source.id.to_string();
-    // Strip the six replay-non-determinism diagnostic keys unconditionally
-    // (issue #603). The source can be a currently-ND-blocked RUNNING execution,
-    // the documented escalation path for a stuck block. Its search_attrs still
-    // carries the diagnostic. The fresh fork has never diverged, so it must not
-    // display a phantom "blocked" reason. Guarded on `Some`, so a source with
-    // no search_attrs at all does not gain a stray `{}` object.
-    // `apply_raw_search_attrs_patch_in_memory` always returns `Some`, like the
-    // DB semantics of `store::update_search_attrs`.
-    let fork_search_attrs = source.search_attrs.as_ref().map(|_| {
-        crate::worker::apply_raw_search_attrs_patch_in_memory(
-            source.search_attrs.clone(),
-            &crate::worker::nd_search_attrs_clear_patch(),
-        )
-        .unwrap_or_default()
-    });
+    // Strip the six replay-non-determinism diagnostic keys (issue #603). The
+    // source can be a currently-ND-blocked RUNNING execution, the documented
+    // escalation path for a stuck block. The shared rule keeps a source with
+    // no search_attrs at none, so the fork gains no stray `{}` object.
+    let fork_search_attrs = crate::reset_plan::fork_search_attrs(source.search_attrs.clone());
 
     let row = NewWorkflowExecution {
         continued_from_exec_id: None,

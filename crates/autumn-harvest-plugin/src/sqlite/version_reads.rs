@@ -579,9 +579,6 @@ const CANARY_ROUTE: &str = "POST /admin/workflows/replay-canary";
 /// The most replays of a canary that run at one time, as on Postgres.
 const CANARY_CONCURRENCY: usize = 20;
 
-/// The one task queue of a run on this backend.
-const CANARY_QUEUE: &str = "default";
-
 /// `POST /admin/workflows/replay-canary`, as on Postgres.
 ///
 /// The body, the clamp of `sample_size` and the report are those of
@@ -589,9 +586,8 @@ const CANARY_QUEUE: &str = "default";
 /// `truncated` when more runs wait. A classic DAG run has no handler, so
 /// the canary leaves it out of the sample.
 ///
-/// This backend has no task queue column. Each run reads as a run of the
-/// `default` queue. So a `queue_name` of `default` matches each run, and
-/// another name matches none.
+/// A `queue_name` samples only the runs that store that queue, as on
+/// Postgres.
 ///
 /// Each history decodes with the codecs of the runtime. The replay uses the
 /// history policy and the app state of the drive, and no build id, as the
@@ -629,19 +625,12 @@ async fn run_replay_canary(
     use futures::StreamExt as _;
 
     let sample_size = options.effective_sample_size();
-    if options
-        .queue_name
-        .as_deref()
-        .is_some_and(|queue| queue != CANARY_QUEUE)
-    {
-        return Ok(autumn_harvest::testing::fold_canary_reports([], false));
-    }
     let catalog = handle.catalog();
     let dags = catalog.dags.iter().map(|dag| dag.name.to_owned());
     let skipped = autumn_harvest::testing::canary_skipped_names(dags, |name| {
         catalog.workflows.iter().any(|info| info.name == name)
     });
-    let workflow_name = options.workflow_name;
+    let (workflow_name, queue_name) = (options.workflow_name, options.queue_name);
     let mut rows = Vec::new();
     let mut files = super::fanout::files(state, false);
     while let Some(file) = files.next().await {
@@ -649,9 +638,11 @@ async fn run_replay_canary(
             continue;
         };
         let (workflow_name, skipped) = (workflow_name.clone(), skipped.clone());
+        let queue_name = queue_name.clone();
         let read = file.read(move |reader| {
             reader.canary_sample(
                 workflow_name.as_deref(),
+                queue_name.as_deref(),
                 &skipped,
                 sample_size.saturating_add(1),
             )

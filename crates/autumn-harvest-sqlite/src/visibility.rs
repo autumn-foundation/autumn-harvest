@@ -1168,8 +1168,9 @@ impl SqliteReader {
     /// The running runs of the replay canary, newest first, with the replay
     /// input of each run. The input decodes with the codecs of this reader.
     ///
-    /// `workflow_name` narrows the rows to one type. A run of a name in
-    /// `skipped` is left out. At most `limit` runs come back.
+    /// `workflow_name` narrows the rows to one type, and `queue_name` to the
+    /// runs of one queue, as on Postgres. A run of a name in `skipped` is
+    /// left out. At most `limit` runs come back.
     ///
     /// # Errors
     ///
@@ -1179,10 +1180,11 @@ impl SqliteReader {
     pub fn canary_sample(
         &self,
         workflow_name: Option<&str>,
+        queue_name: Option<&str>,
         skipped: &[String],
         limit: usize,
     ) -> SqliteResult<Vec<crate::CanarySample>> {
-        crate::version_reads::canary_sample(&self.conn, workflow_name, skipped, limit)
+        crate::version_reads::canary_sample(&self.conn, workflow_name, queue_name, skipped, limit)
     }
 
     /// The newest runs of the synthetic liveness canary, at most `limit`.
