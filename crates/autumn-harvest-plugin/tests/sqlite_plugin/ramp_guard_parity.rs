@@ -170,7 +170,15 @@ async fn the_guard_aborts_a_failing_target_and_audits_it() {
         assert!(Instant::now() < deadline, "the guard did not abort: {row}");
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    let rows = abort_rows(&client).await;
+    // The guard clears the step before it writes the audit row, so the row
+    // can land after the clear is visible.
+    let rows = loop {
+        let rows = abort_rows(&client).await;
+        if !rows.is_empty() || Instant::now() >= deadline {
+            break rows;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
     assert_eq!(rows.len(), 1, "{rows:?}");
     let row = &rows[0];
     assert_eq!(row["actor"], "system", "{row}");
