@@ -4289,6 +4289,21 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   meanwhile waits for the verdict. Its claimant can run a local activity,
   so a second decision could run that body twice. A Postgres run also has
   one workflow task at a time.
+- **A config change starts no second cycle.** An operator can declare the
+  build of the driver compatible with a run, or the driver can start to
+  serve its queue, also at a restart. The driver then decides the run
+  itself. But a decision of the run can still wait for its verdict, and
+  its decider can run an admitted local activity. So the driver checks
+  one fence before it picks a path. While a decision of the run waits, the
+  driver runs no inline cycle and publishes no second decision. A
+  restarted driver adopts the claimed decisions at its first market sync.
+  Until then it runs no inline cycle of any run. The next pass after a
+  settled verdict, a cut claim or a returned claim decides again from the
+  config of now. A claim that returns while the driver decides the run
+  itself does not publish again, so the driver runs the body once,
+  inline. A Postgres workflow task is one row that one worker claims, and
+  a claim takes only a `PENDING` row. So a change of builds or of queues
+  starts no second claim there either.
 - **A concurrency key bounds the decisions of a file.** A Postgres claim
   of a workflow task counts the claimed workflow tasks of its key, against
   the limit of its type. The driver gives each run with a published
@@ -4304,7 +4319,7 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   publishes again once a slot frees. So a decision that no decider can
   claim blocks no other run of its key. A restarted driver adopts the
   claimed decisions of its file at its first market sync. Until then each
-  keyed run waits. A decision of an older driver asks for no admission. So
+  keyed run waits, and no run starts an inline cycle. A decision of an older driver asks for no admission. So
   it keeps its slot until it settles, as before. Each run stores the
   limit of its type with its key, as a Postgres task row stores its cap.
   A remote verdict freezes that limit for each child that it starts. The

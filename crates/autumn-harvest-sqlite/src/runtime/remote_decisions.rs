@@ -151,6 +151,20 @@ impl Decisions {
         self.outstanding.remove(&exec)
     }
 
+    /// Whether a published decision of `exec` waits for its verdict. A
+    /// verdict that waits for the resume of its run counts too.
+    pub(super) fn waits_for_verdict(&self, exec: ExecutionId) -> bool {
+        self.outstanding.contains_key(&exec)
+    }
+
+    /// Drop the waiting decision of `exec` and its unpublished copy. The
+    /// parked key and the admitted body of the run stay. The next drive
+    /// then decides the run again.
+    fn drop_waiting(&mut self, exec: ExecutionId) {
+        self.outstanding.remove(&exec);
+        self.outbox.retain(|decision| decision.exec_id != exec);
+    }
+
     /// Drop the waiting decision of `exec` and its unpublished copy. A
     /// closed or erased run calls it, so the market sync deletes its row.
     pub(super) fn forget(&mut self, exec: ExecutionId) {
@@ -1826,9 +1840,33 @@ impl SqliteRuntime {
 
     /// Publish the decision of `key` again, after the sweep returned the
     /// claim of a dead claimant. Returns `false` when it no longer waits.
+    ///
+    /// The driver can decide the run itself now, after a change of its
+    /// served queues or of the build compat pairs. The decision then goes,
+    /// and the next pass decides the run again from the config of now. A
+    /// read error keeps the decision, so it publishes again.
     pub fn return_remote_decision(&mut self, key: &RemoteKey) -> bool {
         if let Err(error) = self.forget_closed_decisions() {
             tracing::warn!(%error, "harvest-sqlite cannot read the runs of its decisions");
+        }
+        let Some(exec) = self
+            .remote_decisions
+            .waiting(&key.task_id)
+            .map(|outstanding| outstanding.decision.exec_id)
+        else {
+            return false;
+        };
+        let elsewhere =
+            store::run_config(&self.conn, exec).and_then(|config| self.decides_elsewhere(&config));
+        match elsewhere {
+            Ok(true) => {}
+            Ok(false) => {
+                self.remote_decisions.drop_waiting(exec);
+                return false;
+            }
+            Err(error) => {
+                tracing::warn!(%error, %exec, "harvest-sqlite cannot read the run of a returned decision");
+            }
         }
         let Some(outstanding) = self.remote_decisions.waiting_mut(&key.task_id) else {
             return false;
@@ -1888,9 +1926,7 @@ impl SqliteRuntime {
             return Ok(DecisionAdmit::Gone);
         }
         if !holds && self.workflow_slot_taken(exec, &workflow_name)? {
-            let decisions = &mut self.remote_decisions;
-            decisions.outstanding.remove(&exec);
-            decisions.outbox.retain(|queued| queued.exec_id != exec);
+            self.remote_decisions.drop_waiting(exec);
             return Ok(DecisionAdmit::Full);
         }
         if let Some(waiting) = self.remote_decisions.waiting_mut(&key.task_id) {
@@ -1899,15 +1935,18 @@ impl SqliteRuntime {
         Ok(DecisionAdmit::Admitted)
     }
 
-    /// Hold each run with a concurrency key until the first market sync
-    /// ends, see [`decision_market_synced`](Self::decision_market_synced).
+    /// Hold each inline cycle, and each run with a concurrency key, until
+    /// the first market sync ends, see
+    /// [`decision_market_synced`](Self::decision_market_synced).
     ///
     /// A restarted driver holds no decision. A decider can still decide a
     /// decision of its last open, and the market keeps that claim. The
     /// first sync adopts it. Until then the driver knows no slot that the
-    /// claim holds. So it runs no inline cycle and publishes no decision of
-    /// a keyed run. A Postgres claim reads the claimed rows of the key, so
-    /// it never needs this wait.
+    /// claim holds, and no fence of its run. So it runs no inline cycle of
+    /// any run, and publishes no decision of a keyed run. The driver can
+    /// serve the queue of the run now, so an inline cycle could run the
+    /// body of the claim again. A Postgres claim reads the claimed rows of
+    /// the key and takes only a `PENDING` row, so it never needs this wait.
     pub const fn expect_decision_adoption(&mut self) {
         self.remote_decisions.adopting = true;
     }

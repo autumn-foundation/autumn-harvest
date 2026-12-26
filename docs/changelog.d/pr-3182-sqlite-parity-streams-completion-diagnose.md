@@ -3215,3 +3215,19 @@ SQLite tests are `the_guard_judges_a_ramp_over_the_slots_of_two_hosts`,
 twins are `guard_merges_pools_clears_each_and_audits_once`,
 `fleet_decisions_name_the_shard_of_each_row` and
 `fleet_decisions_fail_when_a_shard_is_down`.
+
+A SQLite driver no longer runs an inline cycle beside a remote decision
+that waits for its verdict. A build compat pair, a new served queue or a
+restart with other queues let the driver decide the run itself. The next
+drive then started an inline cycle, and the decider and the driver could
+both run the same admitted local activity. One fence now holds the run
+until the verdict settles, the claim is cut or the claim returns. A
+restarted driver runs no inline cycle before its first market sync. A
+returned claim of a run that the driver now decides does not publish
+again, so the next pass runs the body once, inline. The new SQLite tests
+are `a_served_queue_change_runs_no_cycle_beside_the_decision`,
+`a_build_compat_change_runs_no_cycle_beside_the_decision`,
+`a_restart_with_the_queue_runs_no_cycle_before_the_adoption` and
+`a_returned_decision_goes_back_to_the_config_of_now`. The Postgres twin is
+`every_task_runs_once_under_concurrent_claims`: a workflow task is one row
+that one worker claims, so no config change starts a second claim.

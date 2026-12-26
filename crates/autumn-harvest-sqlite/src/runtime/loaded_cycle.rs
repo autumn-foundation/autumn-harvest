@@ -213,12 +213,27 @@ impl SqliteRuntime {
         if let Some(state) = self.open_cycle_gate(exec, now, &row)? {
             return Ok(state);
         }
+        // A run whose decision waits for its verdict runs no other cycle,
+        // whichever path the config of now picks. Its decider can run an
+        // admitted local activity, so an inline cycle could run that body
+        // again. A Postgres workflow task is one row that one worker claims.
+        // So a change of builds or of queues starts no second claim of it.
+        // The pass after the verdict, a return or a cut decides again.
+        if self.remote_decisions.waits_for_verdict(exec) {
+            return Ok(RunState::WaitingDelivery);
+        }
         // A run of a queue that this process does not serve goes to the
         // decision market. A Postgres worker also leaves the workflow task of
         // another queue to the workers that poll it. A run of a build that
         // this worker may not run goes there too.
         if self.decides_elsewhere(&row.config)? {
             return self.publish_remote_cycle(exec, now, row);
+        }
+        // A restarted driver adopts a claimed decision only at its first
+        // market sync. Until then the fence above cannot see that claim. So
+        // no run starts an inline cycle before that sync.
+        if self.remote_decisions.adopting {
+            return Ok(RunState::WaitingDelivery);
         }
         // A remote decision of the same concurrency key can hold the last
         // slot, see `decision_slots`. The cycle then waits for the next pass.
