@@ -734,23 +734,48 @@ pub fn running_with_key(conn: &Connection, key: &str) -> SqliteResult<i64> {
         .query_row(params![key], |row| row.get(0))?)
 }
 
-/// The publish load of the concurrency key on `queue` at `now`.
+/// The claim shape of a task that the publish gates on its concurrency key.
+///
+/// A serving process that can take one task of a shape can take each task
+/// of that shape. Its queue, its activity name, its `requires` and its
+/// eligible builds decide the claim. The build of the run decides the
+/// eligible builds.
+#[derive(Debug, Clone, Copy)]
+pub struct KeyShape<'a> {
+    /// The queue of the task.
+    pub queue: &'a str,
+    /// The activity name of the task.
+    pub name: &'a str,
+    /// The frozen `requires` expression of the task.
+    pub requires: Option<&'a str>,
+    /// The run of the task. Its assigned build sets the eligible builds.
+    pub exec: autumn_harvest::ExecutionId,
+}
+
+/// The publish load of the concurrency key for a task of `shape` at `now`.
 ///
 /// The count holds the inline attempts and the admitted remote starts of
-/// the key, on each queue. It adds each published task of the key on
-/// `queue` that waits for an admission, if its publish is younger than
+/// the key. It adds each published task of the key that waits for an
+/// admission, if its shape is `shape`. It also adds each such task of
+/// another shape whose publish is younger than
 /// [`REMOTE_PUBLISH_HOLD_MS`](crate::remote_task::REMOTE_PUBLISH_HOLD_MS).
 ///
-/// The publish gates the key on this count. So one pass puts at most the
-/// free slots of a key on each queue in the market, not the backlog. A
-/// publication on another queue never counts. So a queue with no worker
-/// never blocks the tasks of the key on a queue with workers. An old
-/// publication no longer counts either. So a task that no process can
-/// claim never blocks the next task of its key forever.
+/// The publish gates the key on this count. A process that can take the
+/// candidate can also take each publication of its shape. So such a
+/// publication waits because its processes are busy or absent. One more
+/// task of that shape then only waits too. So the market holds at most the
+/// cap of a key for each shape, also while each process is busy.
+///
+/// A young publication of another shape also counts. So a freed slot
+/// publishes one task, not one task for each queue with a backlog. An old
+/// publication of another shape stops counting. No process can take it,
+/// or its processes are busy, and the publish cannot tell which. So a task
+/// that no process can take never blocks a task of its key that a process
+/// can take.
 ///
 /// The inline claim and the admission use [`running_with_key`], so a task
 /// in the market blocks no start. The admission binds the cap across all
-/// queues.
+/// shapes.
 ///
 /// # Errors
 ///
@@ -759,18 +784,33 @@ pub fn running_with_key(conn: &Connection, key: &str) -> SqliteResult<i64> {
 pub fn publish_load_of_key(
     conn: &Connection,
     key: &str,
-    queue: &str,
+    shape: &KeyShape<'_>,
     now: i64,
 ) -> SqliteResult<i64> {
     let fresh_after = now.saturating_sub(crate::remote_task::REMOTE_PUBLISH_HOLD_MS);
     Ok(conn
         .prepare_cached(
-            "SELECT COUNT(*) FROM harvest_tasks \
-             WHERE state = 'RUNNING' AND concurrency_key = ?1 \
-             AND (remote_at IS NULL OR remote_started_at IS NOT NULL \
-                  OR (queue = ?2 AND remote_at > ?3))",
+            "SELECT COUNT(*) FROM harvest_tasks t \
+             WHERE t.state = 'RUNNING' AND t.concurrency_key = ?1 \
+             AND (t.remote_at IS NULL OR t.remote_started_at IS NOT NULL \
+                  OR t.remote_at > ?2 \
+                  OR (t.queue = ?3 AND t.name = ?4 AND t.required_capabilities IS ?5 \
+                      AND (SELECT e.assigned_build_id FROM harvest_executions e \
+                           WHERE e.exec_id = t.exec_id) \
+                       IS (SELECT e.assigned_build_id FROM harvest_executions e \
+                           WHERE e.exec_id = ?6)))",
         )?
-        .query_row(params![key, queue, fresh_after], |row| row.get(0))?)
+        .query_row(
+            params![
+                key,
+                fresh_after,
+                shape.queue,
+                shape.name,
+                shape.requires,
+                shape.exec.to_string()
+            ],
+            |row| row.get(0),
+        )?)
 }
 
 /// What a claim does with one ready row.

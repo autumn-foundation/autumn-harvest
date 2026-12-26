@@ -34,14 +34,20 @@ use std::collections::HashMap;
 use crate::error::{SqliteError, SqliteResult};
 use crate::queue::{ClaimRow, ClaimedTask, claimed_task, read_claim_row};
 
-/// How long a published task of a concurrency key keeps its place in the
-/// publish bound of its key and queue, in milliseconds.
+/// How long a published task of a concurrency key holds the place of its
+/// key against a task of another shape, in milliseconds.
 ///
-/// A serving process claims a ready row within its poll interval. A row
-/// that waits longer has no process that can take it now. Its queue can
-/// lack a worker, or no worker meets its labels or its builds. It then
-/// gives way, so the next task of its key can go to the market. The
-/// admission still binds the cap of the key.
+/// The shape of a task is its queue, its activity, its `requires` and the
+/// build of its run. A publication always holds its place against a task
+/// of its own shape. A process that can take one task of a shape can take
+/// each one. So an unclaimed task of the shape shows busy or absent
+/// processes, and one more task of the shape only waits too.
+///
+/// Against a task of another shape, a publication holds its place only for
+/// this long. Its processes can be busy, or no process can take it. The
+/// publish cannot tell the two apart. So after the hold, a task of another
+/// shape goes to the market too. Each shape puts at most the cap of a key
+/// in the market. The admission still binds the cap across all shapes.
 pub const REMOTE_PUBLISH_HOLD_MS: i64 = 10_000;
 
 /// The fence of one remote claim.

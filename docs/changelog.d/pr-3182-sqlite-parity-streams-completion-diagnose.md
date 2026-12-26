@@ -2993,9 +2993,10 @@ tests `a_higher_limit_admits_waiting_starts` and
 `a_raise_targets_the_effective_limit`.
 
 The publish of a remote task again bounds a concurrency key at its cap. It
-counts each published task of the key that waits for an admission. Before,
-one pass could put a whole backlog of a full key in the market, and the
-admission then withdrew all but one. The inline claim and the admission
+counts the published tasks of the key that wait for an admission, by the
+shape rule that a later paragraph gives. Before, one pass could put a whole
+backlog of a full key in the market, and the admission then withdrew all
+but one. The inline claim and the admission
 still count only the started tasks, so a task in the market blocks no
 inline start. The SQLite test is
 `a_publish_puts_no_more_tasks_of_a_key_in_the_market_than_its_cap`. The
@@ -3070,14 +3071,26 @@ that never ran also gives back its token. The SQLite tests are
 `a_revoked_admission_gives_back_its_rate_token` is also
 `releasing_a_rate_limited_activity_refunds_its_token`.
 
-The publish bound of a concurrency key on SQLite now counts per queue. It
-counts the started tasks of the key, and each publication of the key on
-the same queue that is younger than `REMOTE_PUBLISH_HOLD_MS`. Before, a
+The publish bound of a concurrency key on SQLite now counts by shape. The
+shape of a task is its queue, its activity, its `requires` and the build of
+its run. The bound counts the started tasks of the key, and each
+publication of the key of the same shape. It also counts a publication of
+another shape while it is younger than `REMOTE_PUBLISH_HOLD_MS`. Before, a
 task that sat on a queue with no worker kept the only slot of its key in
 the market. A task of the key on a polled queue then stayed `PENDING`
 with no end. Postgres lets a polled worker claim it, because a `PENDING`
-row holds no slot. The admission still binds the cap across all queues.
-The SQLite tests are
-`an_unclaimed_publication_blocks_no_task_of_its_key_on_another_queue` and
-`a_stale_publication_gives_way_to_the_next_task_of_its_key`. The Postgres
-twin of both is `pending_keyed_row_on_an_unpolled_queue_holds_no_slot`.
+row holds no slot. The admission still binds the cap across all shapes.
+
+A process that can take a task can take each publication of its shape. So
+busy processes never add a task of a key to the market, and the market
+holds at most the cap of a key for each shape. A young publication also
+holds its key on each queue, so a freed slot publishes one task. The
+SQLite tests are
+`an_old_publication_keeps_the_place_of_its_key_for_its_own_shape`,
+`a_young_publication_holds_its_key_on_each_queue`,
+`an_unclaimed_publication_blocks_no_task_of_its_key_on_another_queue`,
+`a_stale_publication_gives_way_to_the_next_task_of_its_key` and
+`an_old_publication_of_another_run_build_gives_way`. The Postgres twins
+are `concurrency_cap_limits_concurrent_claims_cluster_wide`,
+`pending_keyed_row_on_an_unpolled_queue_holds_no_slot` and the new
+`pending_keyed_row_that_no_worker_meets_holds_no_slot`.
