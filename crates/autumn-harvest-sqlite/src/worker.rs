@@ -442,7 +442,11 @@ pub struct RemoteServe<'a> {
 /// 3. The body runs with the context of an inline attempt and the LLM
 ///    budget of the admission. `beat` gets the latest heartbeat of each
 ///    poll.
-/// 4. The breaker hears the outcome, as for an inline attempt.
+/// 4. The breaker hears the outcome, as for an inline attempt. A silent
+///    attempt and a start-to-close overrun count as retryable failures.
+///    A total deadline overrun does not count. The serving process reads
+///    the deadline of the publish, and it cannot see a workflow pause. The
+///    driver applies the deadline in force.
 ///
 /// The serving process records the metrics of the attempt on its own
 /// recorder, with its build. These are the attempt, a contained panic, each
@@ -522,13 +526,20 @@ pub async fn run_remote_task(
     let timed_out = post_body_timeout(elapsed, &claimed, Timestamp::now().as_millisecond());
     if run.silent {
         record_timed_out_attempt(recorder, &claimed, elapsed, TimeoutType::Heartbeat);
-    } else if let Some(timeout) = timed_out.clone() {
+    } else if let Some(timeout) = timed_out {
         record_timed_out_attempt(recorder, &claimed, elapsed, timeout);
     } else {
         record_attempt(recorder, &claimed, elapsed, &outcome, false);
     }
+    // The total deadline of the task is the copy of the publish. The serving
+    // process cannot see a workflow pause or the move of a resume. So the
+    // breaker counts no total deadline overrun, and it hears the body result.
+    // The driver of the file applies the deadline in force, see
+    // `pause::close_deadline`. A Postgres worker breaker also hears the
+    // result of a finished body.
+    let attempt_overrun = run.silent || start_to_close_exceeded(elapsed, claimed.start_to_close_ms);
     ticket.finish_and_record(
-        if run.silent || timed_out.is_some() {
+        if attempt_overrun {
             AttemptOutcome::RetryableFailure
         } else {
             breaker_outcome(&claimed, &outcome)

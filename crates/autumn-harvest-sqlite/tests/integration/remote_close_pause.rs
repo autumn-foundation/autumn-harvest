@@ -11,14 +11,22 @@
 //! total deadline, and its completion write reads no total deadline. Each
 //! test names its twin. Each history replays with `ReplaySucceeded` on the
 //! core.
+//!
+//! A serving process reads the total deadline of the publish, and it cannot
+//! see a pause. So its circuit breaker hears no total deadline overrun. The
+//! driver of the file applies the deadline in force.
 
 // The `#[workflow]` and `#[activity]` macros need an `async fn`.
 #![allow(clippy::unused_async)]
 
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use autumn_harvest::policy::RetryPolicy;
+use autumn_harvest::circuit_breaker::{CircuitBreakerRegistry, CircuitSnapshot};
+use autumn_harvest::policy::{CircuitBreakerPolicy, RetryPolicy};
 use autumn_harvest::prelude::*;
+use autumn_harvest::telemetry::{MetricsRecorder, NoOpMetrics};
 use autumn_harvest::{HarvestError, TimeoutType, WorkflowEvent};
 use autumn_harvest_sqlite::{RemoteAdmit, RemoteResult, RemoteTask, RunState, SqliteRuntime};
 use serde_json::{Value, json};
@@ -53,6 +61,22 @@ async fn paused_beat(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n)
 }
 
+/// Answers on the `remote` queue after 5 ms, with a one second total
+/// budget, behind a breaker that one failure trips.
+#[activity(
+    queue = "remote",
+    schedule_to_close = "1s",
+    circuit_breaker = CircuitBreakerPolicy::new(
+        1,
+        Duration::from_secs(60),
+        Duration::from_secs(60)
+    )
+)]
+async fn paused_guarded(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    Ok(n)
+}
+
 /// Runs the activity that `name` names, and reports how it ended.
 #[workflow]
 async fn paused_flow(ctx: &WorkflowContext, name: String) -> Result<String, String> {
@@ -60,6 +84,7 @@ async fn paused_flow(ctx: &WorkflowContext, name: String) -> Result<String, Stri
         "paused_retry" => paused_retry_info(),
         "paused_attempt" => paused_attempt_info(),
         "paused_beat" => paused_beat_info(),
+        "paused_guarded" => paused_guarded_info(),
         _ => paused_close_info(),
     };
     match ctx.execute_activity::<_, i64>(&info, 1).await {
@@ -77,6 +102,7 @@ fn clocked(dir: &tempfile::TempDir) -> (SqliteRuntime, TestClock) {
     rt.register_activity(&paused_retry_info());
     rt.register_activity(&paused_attempt_info());
     rt.register_activity(&paused_beat_info());
+    rt.register_activity(&paused_guarded_info());
     rt.set_served_queues(Some(vec!["default".to_owned()]));
     let clock = TestClock::install(&mut rt, T0);
     (rt, clock)
@@ -130,6 +156,54 @@ fn outcomes(rt: &SqliteRuntime, exec: ExecutionId) -> (Vec<TimeoutType>, usize) 
         .filter(|event| matches!(event, WorkflowEvent::ActivityCompleted { .. }))
         .count();
     (timeouts, completions)
+}
+
+/// Serve `task` as a serving process of the task market does, with its own
+/// breakers. Returns the result and the breaker of `paused_guarded`.
+///
+/// The serving process reads the real clock. That clock is always past the
+/// frozen total deadline `T0 + 1000`, so each serve reads that deadline as
+/// passed.
+async fn served(task: &RemoteTask) -> (RemoteResult, CircuitSnapshot) {
+    let info = paused_guarded_info();
+    let policy = info
+        .circuit_breaker
+        .expect("the activity declares a breaker");
+    let breakers = CircuitBreakerRegistry::new(HashMap::from([(task.name.clone(), policy)]));
+    let codecs = autumn_harvest::payload_codec::PayloadCodecs::default();
+    let state = autumn_harvest::context::empty_shared_state();
+    let admission = autumn_harvest_sqlite::RemoteAdmission {
+        started_at: 0,
+        llm_budget: None,
+    };
+    let metrics: Arc<dyn MetricsRecorder> = Arc::new(NoOpMetrics);
+    let serve = autumn_harvest_sqlite::RemoteServe {
+        codecs: &codecs,
+        handler: &info.handler,
+        state: &state,
+        worker_id: "worker-a",
+        breakers: &breakers,
+        admission: &admission,
+        metrics: &metrics,
+        worker_build: "",
+        write_ledger: None,
+        progress: None,
+        max_result_bytes: None,
+    };
+    let result = autumn_harvest_sqlite::run_remote_task(task, &serve, &mut |_| {}).await;
+    let snapshot = breakers
+        .snapshot(&task.name, Instant::now())
+        .expect("the breaker tracks the activity");
+    (result, snapshot)
+}
+
+/// Assert that `snapshot` counts no failure.
+fn counts_no_failure(snapshot: &CircuitSnapshot) {
+    assert_eq!(
+        (snapshot.state, snapshot.rolling_failure_count),
+        ("closed", 0),
+        "the serving breaker counts no total deadline overrun: {snapshot:?}"
+    );
 }
 
 /// Pause `exec` as an operator does.
@@ -304,4 +378,89 @@ async fn a_silent_remote_attempt_in_a_pause_times_out_on_its_heartbeat() {
 
     resume(&mut rt, exec);
     ends_with(&mut rt, exec, "timed out Heartbeat").await;
+}
+
+/// A success that comes back in a pause, past the frozen total deadline,
+/// counts no breaker failure in the serving process. The driver keeps the
+/// result. Twin of
+/// `pause_tests::a_result_in_a_pause_past_the_total_deadline_is_kept`,
+/// whose worker breaker hears the success.
+#[tokio::test]
+async fn a_remote_success_in_a_pause_counts_no_breaker_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let (exec, task) = admitted(&mut rt, "paused_guarded").await;
+    assert_eq!(task.schedule_to_close_at, Some(T0 + 1_000));
+
+    clock.advance(200);
+    pause(&mut rt, exec);
+    clock.advance(2_000);
+    let (result, snapshot) = served(&task).await;
+    assert_eq!(result.outcome, Ok(json!(1)));
+    counts_no_failure(&snapshot);
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+    assert_eq!(outcomes(&rt, exec), (Vec::new(), 1));
+
+    clock.advance(100);
+    resume(&mut rt, exec);
+    ends_with(&mut rt, exec, "ran 1").await;
+}
+
+/// A success inside the deadline that the resume moved counts no breaker
+/// failure in the serving process, though the publish froze an earlier
+/// deadline. The driver keeps the result. Twin of
+/// `pause_tests::a_result_in_a_pause_past_the_total_deadline_is_kept`.
+#[tokio::test]
+async fn a_remote_success_inside_the_moved_deadline_counts_no_breaker_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let (exec, task) = admitted(&mut rt, "paused_guarded").await;
+
+    clock.advance(200);
+    pause(&mut rt, exec);
+    clock.advance(2_000);
+    resume(&mut rt, exec);
+    clock.advance(700);
+    let (result, snapshot) = served(&task).await;
+    counts_no_failure(&snapshot);
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+    assert_eq!(outcomes(&rt, exec), (Vec::new(), 1));
+    ends_with(&mut rt, exec, "ran 1").await;
+}
+
+/// The driver alone decides a total deadline overrun. A success past the
+/// moved deadline times the activity out at the driver, and the serving
+/// breaker hears the success of the body.
+#[tokio::test]
+async fn a_remote_success_past_the_moved_deadline_times_out_only_at_the_driver() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let (exec, task) = admitted(&mut rt, "paused_guarded").await;
+
+    clock.advance(200);
+    pause(&mut rt, exec);
+    clock.advance(2_000);
+    resume(&mut rt, exec);
+    clock.advance(800);
+    let (result, snapshot) = served(&task).await;
+    counts_no_failure(&snapshot);
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+    assert_eq!(outcomes(&rt, exec), (vec![TimeoutType::ScheduleToClose], 0));
+    ends_with(&mut rt, exec, "timed out ScheduleToClose").await;
+}
+
+/// An overrun of the attempt budget still counts a breaker failure in the
+/// serving process. The body takes 5 ms against a 1 ms budget.
+#[tokio::test]
+async fn a_remote_start_to_close_overrun_still_counts_a_breaker_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, _clock) = clocked(&dir);
+    let (_exec, mut task) = admitted(&mut rt, "paused_guarded").await;
+    task.start_to_close_ms = Some(1);
+
+    let (_result, snapshot) = served(&task).await;
+    assert_eq!(
+        snapshot.state, "open",
+        "one failure trips the breaker: {snapshot:?}"
+    );
 }
