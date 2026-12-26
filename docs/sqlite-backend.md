@@ -286,7 +286,7 @@ it. A task that a gate holds back stays `PENDING` and spends no attempt.
 | `schedule_to_start` | A task that does not start in time ends with `ActivityTimedOut { ScheduleToStart }`. Each retry and each circuit defer moves the start. A rate-limit wait does not. `schedule_to_start_override` wins over the default. |
 | `circuit_breaker` | The core `CircuitBreakerRegistry` admits each attempt. An open circuit defers the task, or fails it fast with `ActivityFailure::circuit_open`. A rate-limited task takes its token only after the breaker allows the call. A local activity is not tracked. |
 | `rate_limit_*` | A token bucket per key, in `harvest_rate_limit_buckets`. A task with no token waits for the next token. A dynamic key reads the workflow input, as on Postgres. The burst must be at least one token. |
-| `max_concurrent` | A task waits while its `concurrency_key` has a full count of `RUNNING` tasks, across runs and activity names. With no key, the key is the activity name. A key with no `max_concurrent` is refused. |
+| `max_concurrent` | A task waits while its `concurrency_key` has a full count of started tasks, across runs and activity names. A published remote task counts from the admission of its start. With no key, the key is the activity name. A key with no `max_concurrent` is refused. |
 | `requires` | A task waits until the worker labels meet it. Set them with `rt.set_worker_labels(..)`. `HarvestPlugin` passes `WorkerConfig::labels`. |
 | A cost hold (autumn#1720) | While the signal of `rt.set_cost_hold(..)` is high, a task of a held type stays `PENDING` and spends no attempt. Its start and close deadlines still apply. The wake is the recheck time of the hold. `HarvestPlugin` passes `cost_deferrable_activities` and `WorkerConfig::with_cost_hold`. |
 | `max_input_bytes`, `max_result_bytes` | The larger of the declared and the global cap applies. A declared cap never lowers the global cap. |
@@ -4024,8 +4024,11 @@ driver pass ──► apply the result, fenced by attempt and reclaims
 
 - **The publish runs the readiness steps.** A task past its start or
   total deadline times out at the publish. A full concurrency key leaves
-  it `PENDING`. A published task holds no slot of its key until the file
-  admits its start. The publish takes no rate token. It marks the task `RUNNING` with its publish time in
+  it `PENDING`. The publish counts each published task of the key that
+  waits for an admission, so the market holds at most the cap of a key. A
+  freed slot publishes one task, not the backlog. A published task holds
+  no slot against an inline start until the file admits its start. The
+  publish takes no rate token. It marks the task `RUNNING` with its publish time in
   `harvest_tasks.remote_at`. An open never reclaims such a task.
 - **The claim runs the gates of the serving process.** A row carries the
   frozen `requires` expression of its task. A serving process claims a

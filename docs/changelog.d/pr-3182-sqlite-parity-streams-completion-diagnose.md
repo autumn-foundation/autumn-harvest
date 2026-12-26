@@ -2991,3 +2991,12 @@ tests `a_higher_limit_admits_waiting_starts` and
 `a_resumed_run_waits_for_its_key`. The shared rule
 `raised_concurrency_limit` has the unit test
 `a_raise_targets_the_effective_limit`.
+
+The publish of a remote task again bounds a concurrency key at its cap. It
+counts each published task of the key that waits for an admission. Before,
+one pass could put a whole backlog of a full key in the market, and the
+admission then withdrew all but one. The inline claim and the admission
+still count only the started tasks, so a task in the market blocks no
+inline start. The SQLite test is
+`a_publish_puts_no_more_tasks_of_a_key_in_the_market_than_its_cap`. The
+Postgres twin is `concurrency_cap_limits_concurrent_claims_cluster_wide`.

@@ -750,11 +750,10 @@ async fn an_unclaimed_remote_task_holds_no_slot_of_its_key() {
     ends_with(&mut rt, remote_exec, "ran 1").await;
 }
 
-/// The cap binds at the admission. Two published tasks of a key with one
-/// slot get one admission. The admitted claim holds the slot against an
-/// inline task. The refused claim goes back to `PENDING` with its attempt
-/// and its reclaims, so it spends nothing. Twin of
-/// `per_key_concurrency_cap_enforced_across_fleet`.
+/// The cap binds across remote and inline starts. A key with one slot
+/// puts one of its two tasks in the market. The admitted claim holds the
+/// slot against an inline task. The other task goes out once the slot frees.
+/// Twin of `per_key_concurrency_cap_enforced_across_fleet`.
 #[tokio::test]
 async fn the_admission_binds_the_key_across_remote_and_inline_starts() {
     let dir = tempfile::tempdir().unwrap();
@@ -762,21 +761,20 @@ async fn the_admission_binds_the_key_across_remote_and_inline_starts() {
     let first = blocked_run(&mut rt, "capped").await;
     let second = blocked_run(&mut rt, "capped").await;
     let tasks = rt.publish_remote_tasks(16).unwrap();
-    assert_eq!(tasks.len(), 2, "a publish takes no slot: {tasks:?}");
+    assert_eq!(
+        tasks.len(),
+        1,
+        "the market holds the cap of the key: {tasks:?}"
+    );
 
     let admitted = rt.admit_remote_start(&tasks[0].key(), "").unwrap();
     assert!(matches!(admitted, RemoteAdmit::Admitted(_)), "{admitted:?}");
-    assert_eq!(
-        rt.admit_remote_start(&tasks[1].key(), "").unwrap(),
-        RemoteAdmit::Withdrawn,
-        "the key has one slot"
-    );
-    let (held, refused) = if tasks[0].exec_id == first {
+    let (held, waiting) = if tasks[0].exec_id == first {
         (first, second)
     } else {
         (second, first)
     };
-    assert_eq!(task_states(&path, refused), ["PENDING"]);
+    assert_eq!(task_states(&path, waiting), ["PENDING"]);
     assert_eq!(task_states(&path, held), ["RUNNING"]);
 
     let inline = blocked_run(&mut rt, "capped_near").await;
@@ -792,17 +790,60 @@ async fn the_admission_binds_the_key_across_remote_and_inline_starts() {
     ends_with(&mut rt, held, "ran 1").await;
     ends_with(&mut rt, inline, "ran 1").await;
     let again = rt.publish_remote_tasks(16).unwrap().remove(0);
-    assert_eq!(again.exec_id, refused);
+    assert_eq!(again.exec_id, waiting);
+    assert_eq!((again.attempt, again.reclaims), (0, 0));
+}
+
+/// The market holds at most the cap of a key. A published task that no
+/// process admitted keeps its place, so a later pass publishes no other task
+/// of the key. A freed slot publishes one task, not the backlog. Twin of
+/// `concurrency_cap_limits_concurrent_claims_cluster_wide`.
+#[tokio::test]
+async fn a_publish_puts_no_more_tasks_of_a_key_in_the_market_than_its_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, _clock, path) = clocked_file(&dir);
+    let mut runs = Vec::new();
+    for _ in 0..3 {
+        runs.push(blocked_run(&mut rt, "capped").await);
+    }
+    let pending = |path: &Path| {
+        runs.iter()
+            .filter(|exec| task_states(path, **exec) == ["PENDING"])
+            .count()
+    };
+
+    let first = rt.publish_remote_tasks(16).unwrap();
+    assert_eq!(first.len(), 1, "the key has one slot: {first:?}");
+    assert_eq!(pending(&path), 2, "the backlog stays PENDING");
     assert_eq!(
-        (again.attempt, again.reclaims),
-        (tasks[1].attempt, tasks[1].reclaims),
-        "the refused claim spent no attempt and no reclaim"
+        rt.publish_remote_tasks(16).unwrap(),
+        [] as [RemoteTask; 0],
+        "the unadmitted task keeps the place of its key"
     );
+
+    let admitted = rt.admit_remote_start(&first[0].key(), "").unwrap();
+    assert!(matches!(admitted, RemoteAdmit::Admitted(_)), "{admitted:?}");
+    assert_eq!(
+        rt.publish_remote_tasks(16).unwrap(),
+        [] as [RemoteTask; 0],
+        "the admitted task holds the slot"
+    );
+    let result = run_remote(&first[0], "worker-b").await;
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+    ends_with(&mut rt, first[0].exec_id, "ran 1").await;
+
+    let second = rt.publish_remote_tasks(16).unwrap();
+    assert_eq!(
+        second.len(),
+        1,
+        "a freed slot publishes one task: {second:?}"
+    );
+    assert_eq!(pending(&path), 1);
 }
 
 /// An inline attempt in flight holds the slot of its key. A remote claim
-/// that the driver admits while that body runs goes back to `PENDING`.
-/// Twin of `per_key_concurrency_cap_enforced_across_fleet`.
+/// that the driver admits while that body runs goes back to `PENDING`. The
+/// refused claim spends no attempt and no reclaim. Twin of `per_key_concurrency_cap_enforced_across_fleet`.
 #[tokio::test]
 async fn an_inline_attempt_in_flight_refuses_a_remote_admission_of_its_key() {
     let dir = tempfile::tempdir().unwrap();
@@ -828,6 +869,11 @@ async fn an_inline_attempt_in_flight_refuses_a_remote_admission_of_its_key() {
 
     ends_with(&mut rt, inline, "ran 1").await;
     let again = rt.publish_remote_tasks(16).unwrap().remove(0);
+    assert_eq!(
+        (again.attempt, again.reclaims),
+        (remote.attempt, remote.reclaims),
+        "the refused claim spent no attempt and no reclaim"
+    );
     let admitted = rt.admit_remote_start(&again.key(), "").unwrap();
     assert!(
         matches!(admitted, RemoteAdmit::Admitted(_)),
