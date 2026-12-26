@@ -477,8 +477,8 @@ fn raise_batch_in(
 }
 
 /// Raise the stored concurrency limit of the open runs of one type to
-/// `limit`, in batches, as its Postgres twin raises the live task rows of
-/// one shard.
+/// `limit`, in batches. Its Postgres twin raises the live task rows of one
+/// shard in the same way.
 ///
 /// A change that can raise the effective limit calls it: a higher override
 /// and a clear of a lower one. A lower limit raises nothing, so it applies
