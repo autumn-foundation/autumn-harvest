@@ -8,8 +8,9 @@
 //! the type, so its registry has no quota key, no concurrency limit and no
 //! run timeout either. The fire never starts such a target with no limits.
 //! It waits in the outbox, and the relay starts it once the driver
-//! registers the type. The wait has a bound. After it, the relay starts the
-//! target with no declared values, as a Postgres worker does.
+//! registers the type. Its input must then meet the schema of that
+//! registration. The wait has a bound. After it, the relay starts the
+//! target with no declared values and no schema, as a Postgres worker does.
 //!
 //! The decider can also freeze the type for one close of a trigger, and
 //! the settle seals another close, such as a history cap failure. That fire
@@ -339,4 +340,136 @@ async fn an_inline_trigger_of_a_type_the_driver_does_not_register_starts_at_once
     let target = started(&path, id, source).expect("the target starts at once");
     assert_eq!(target.timeout_ms, None, "{target:?}");
     assert_eq!(target.quota_key, None, "{target:?}");
+}
+
+/// The input schema of the late target type in the schema tests. It needs
+/// a `tenant` string.
+fn tenant_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["tenant"],
+        "properties": { "tenant": { "type": "string" } }
+    })
+}
+
+/// The late target type with the input schema [`tenant_schema`].
+fn schema_late_target_info() -> WorkflowInfo {
+    let mut info = tf_late_target_info();
+    info.input_schema = Some(tenant_schema);
+    info
+}
+
+/// A recorder that keeps each fire metric of a trigger.
+#[derive(Default)]
+struct Fires(std::sync::Mutex<Vec<(String, String)>>);
+
+impl Fires {
+    fn take(&self) -> Vec<(String, String)> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+impl autumn_harvest::telemetry::MetricsRecorder for Fires {
+    fn record_completion_trigger_fired(&self, trigger_id: &str, outcome: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .push((trigger_id.to_owned(), outcome.to_owned()));
+    }
+}
+
+/// Settle a source run whose trigger `trigger` an operator stores after
+/// the publish. The decider registers `decider_type`. Returns the source
+/// run, after the fire waits in the outbox for its target type.
+async fn settle_late_trigger(
+    rt: &mut SqliteRuntime,
+    clock: &super::TestClock,
+    path: &Path,
+    trigger: &CompletionTrigger,
+    decider_type: &WorkflowInfo,
+) -> ExecutionId {
+    let mut far = late_decider();
+    far.register_workflow(decider_type);
+    let source = start_source(rt, json!({ "tenant": "a" }));
+    drive_until_closed_changing(rt, &mut far, path, source, |rt| {
+        rt.put_completion_trigger(trigger).unwrap();
+    })
+    .await;
+    assert_eq!(run_state(path, source), "COMPLETED");
+    assert_waits_for_the_type(rt, clock, path, (trigger.id, source)).await;
+    source
+}
+
+// The driver registers the target type after the fire. The input breaks
+// the schema of that registration. So the relay skips the start as the
+// fire plan does. The pair keeps no fires row, and the fire counts
+// `validation_failed`. Twin of the Postgres
+// `completion_triggers_integration::test_trigger_evaluations_schema_validation`.
+#[tokio::test]
+async fn a_late_target_whose_input_breaks_the_registered_schema_starts_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("late_schema_invalid.db");
+    let (mut rt, clock) = driver(&path);
+    let fires = std::sync::Arc::new(Fires::default());
+    rt.set_metrics(fires.clone());
+    let id = Uuid::new_v4();
+    let mut trigger = late_trigger(id, "tf_late_target");
+    trigger.input_mapping = InputMapping::Static(json!({ "tenant": 7 }));
+    let source =
+        settle_late_trigger(&mut rt, &clock, &path, &trigger, &schema_late_target_info()).await;
+    fires.take();
+
+    rt.register_workflow(&schema_late_target_info());
+    relay_until_empty(&mut rt, &clock, &path).await;
+    assert_eq!(started(&path, id, source), None, "the relay starts nothing");
+    assert!(
+        rt.completion_trigger_fire(source, id).unwrap().is_none(),
+        "the skip leaves no fires row, as the fire plan does"
+    );
+    assert_eq!(
+        fires.take(),
+        vec![(id.to_string(), "validation_failed".to_owned())]
+    );
+}
+
+// The same late target with an input that meets the registered schema
+// starts with the limits of that registration.
+#[tokio::test]
+async fn a_late_target_whose_input_meets_the_registered_schema_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("late_schema_valid.db");
+    let (mut rt, clock) = driver(&path);
+    let id = Uuid::new_v4();
+    let trigger = late_trigger(id, "tf_late_target");
+    let source =
+        settle_late_trigger(&mut rt, &clock, &path, &trigger, &schema_late_target_info()).await;
+
+    rt.register_workflow(&schema_late_target_info());
+    relay_until_empty(&mut rt, &clock, &path).await;
+    assert_eq!(started(&path, id, source), Some(declared_facts()));
+}
+
+// No registration comes within the grace, so the driver has no schema of
+// the type. The relay then starts the target with no check of its input,
+// even an input that the schema of the decider refuses. A Postgres worker
+// starts a type that it does not register the same way. Twin of the
+// Postgres
+// `run_defaults_start_paths_tests::an_inline_target_of_a_type_the_worker_does_not_register_takes_no_declared_values`.
+#[tokio::test]
+async fn a_late_target_released_after_the_grace_has_no_schema_to_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("late_schema_grace.db");
+    let (mut rt, clock) = driver(&path);
+    let id = Uuid::new_v4();
+    let mut trigger = late_trigger(id, "tf_late_target");
+    trigger.input_mapping = InputMapping::Static(json!({ "tenant": 7 }));
+    let source =
+        settle_late_trigger(&mut rt, &clock, &path, &trigger, &schema_late_target_info()).await;
+
+    clock.advance(AWAITS_TYPE_GRACE_MS);
+    relay_until_empty(&mut rt, &clock, &path).await;
+    assert_eq!(
+        started(&path, id, source),
+        Some(unregistered_facts("tf_late_target"))
+    );
 }

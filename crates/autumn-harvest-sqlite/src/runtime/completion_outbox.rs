@@ -27,15 +27,19 @@
 //!   does not decode keeps the row.
 //! - A row that waits for its target type backs off until this process
 //!   registers the type, see `awaits_type`. Its start then takes the limits
-//!   and the input cap of the registration. After [`AWAITS_TYPE_GRACE_MS`]
-//!   the row stops its wait. Its start then has no declared values, as a
-//!   Postgres worker starts a type that it does not register.
+//!   and the input cap of the registration. Its input must also meet the
+//!   schema of the registration, see `drop_invalid`. After
+//!   [`AWAITS_TYPE_GRACE_MS`] the row stops its wait. Its start then has no
+//!   declared values and no schema, as a Postgres worker starts a type that
+//!   it does not register.
 //!
 //! One writer holds the file, so a relay needs no claim lock. Each row
 //! commits in its own transaction, and the counters follow the commit.
 
 use autumn_harvest::admission_gate::{AdmissionGate, StartProducer};
-use autumn_harvest::completion_trigger::{OUTCOME_ADMISSION_BLOCKED, OUTCOME_PAYLOAD_TOO_LARGE};
+use autumn_harvest::completion_trigger::{
+    FireSkipReason, OUTCOME_ADMISSION_BLOCKED, OUTCOME_PAYLOAD_TOO_LARGE, check_target_input,
+};
 use rusqlite::{Connection, TransactionBehavior};
 
 use crate::completion_trigger::{self as stored, OutboxRow};
@@ -75,6 +79,9 @@ enum Relayed {
     Blocked { scope_kind: String, reason: String },
     /// The input never fits. The row is gone.
     TooLarge,
+    /// The input breaks the schema of a late registration. The row and its
+    /// fires row are gone.
+    Invalid,
     /// The row waits for its next attempt.
     BackedOff,
 }
@@ -195,6 +202,43 @@ fn drop_oversized(
     Ok(Some(Relayed::TooLarge))
 }
 
+/// Drop the row `row` when it waited for its target type, and its input
+/// breaks the input schema of the registration that ended the wait.
+/// Returns `None` for an input that passes.
+///
+/// The fire plan had no schema of the target type, so it passed each
+/// input. The relay applies the check of the fire plan to the late schema.
+/// A skip of the fire plan writes no fires row, so the relay deletes the
+/// fires row of the pair. The caller counts the skip. A row whose wait
+/// ended with no registration has no schema here. Its input passes, as a
+/// Postgres worker starts a type that it does not register.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+fn drop_invalid(
+    conn: &Connection,
+    effects: &TerminalEffects<'_>,
+    row: &OutboxRow,
+    input: &serde_json::Value,
+) -> SqliteResult<Option<Relayed>> {
+    if !row.awaits_type {
+        return Ok(None);
+    }
+    let name = row.target_workflow_name.as_str();
+    let schema = effects
+        .infos
+        .get(name)
+        .and_then(|info| info.input_schema)
+        .map(|schema| schema());
+    if check_target_input(row.trigger_id, name, schema.as_ref(), input).is_ok() {
+        return Ok(None);
+    }
+    stored::delete_outbox(conn, &row.id)?;
+    stored::delete_fire(conn, row.source_exec_id, row.trigger_id)?;
+    Ok(Some(Relayed::Invalid))
+}
+
 /// Relay one outbox row in the open transaction `conn`.
 fn relay_row(
     conn: &Connection,
@@ -230,6 +274,10 @@ fn relay_row(
     let Some(cap) = relay_cap(effects, row, now) else {
         return backoff(conn);
     };
+    // The fire plan checks the schema before the gate, so the relay does too.
+    if let Some(relayed) = drop_invalid(conn, effects, row, &input)? {
+        return Ok(relayed);
+    }
     // The relay resolves the queue of the target run again, as the Postgres
     // relay does. A row with no queue takes the queue of a schedule.
     let queue = target_queue(conn, effects, row.queue_name.as_deref(), name);
@@ -328,6 +376,8 @@ impl SqliteRuntime {
                         autumn_harvest::admission_gate::reason_label(&reason),
                     );
                 }
+                Relayed::Invalid => FireSkipReason::ValidationFailed
+                    .record(&*self.metrics, &row.trigger_id.to_string()),
                 Relayed::TooLarge | Relayed::BackedOff => {}
             }
         }

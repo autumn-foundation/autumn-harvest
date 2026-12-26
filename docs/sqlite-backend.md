@@ -1171,10 +1171,15 @@ decider froze a target of that type for another close. Such a fire resolves
 its pair once, and its start waits in the outbox with the `awaits_type`
 mark. The relay backs off until a restart of the driver registers the type.
 It then starts the target with the limits and the input cap of that
-registration. The wait ends after 10 minutes. A driver can never register
+registration. The input must also meet the input schema of that
+registration. The relay applies the schema check of the fire, so an input
+that breaks it starts nothing. The pair then keeps no fires row, and the
+fire counts `validation_failed`, as a fire that the schema refuses at the
+terminal. The wait ends after 10 minutes. A driver can never register
 the type, for example when only a far worker of another queue serves it.
-So after the wait the relay starts the target with no declared values, as
-a Postgres worker starts a type that it does not register. A pair that the
+So after the wait the relay starts the target with no declared values and
+no schema check, as a Postgres worker starts a type that it does not
+register. A pair that the
 decision held, with no frozen target of its type, starts at once in the
 same way. The decider freezes nothing for a type that it does not
 register. It also freezes nothing for a trigger whose state no planned
